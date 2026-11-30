@@ -227,6 +227,9 @@ export function spark(values) {
 }
 
 const RING_CIRC = 47.12; // 2 * Math.PI * 7.5
+// 非零占比的最小可见弧(%):3% 的真实弧长在 15px 环上不到 1.5px,读起来像噪点而不是仪表。
+// 只影响绘制,数值文字仍是真实值;颜色阈值也按真实值判断。
+const RING_MIN_PCT = 12;
 
 function setRing(id, pct) {
   const ring = $(id);
@@ -238,7 +241,8 @@ function setRing(id, pct) {
     return;
   }
   const clamped = Math.min(100, Math.max(0, pct));
-  if (fg) fg.style.strokeDashoffset = (RING_CIRC * (1 - clamped / 100)).toFixed(2);
+  const drawn = clamped > 0 ? Math.max(clamped, RING_MIN_PCT) : 0;
+  if (fg) fg.style.strokeDashoffset = (RING_CIRC * (1 - drawn / 100)).toFixed(2);
   ring.classList?.toggle('ring-warn', clamped >= 70 && clamped < 85);
   ring.classList?.toggle('ring-danger', clamped >= 85);
 }

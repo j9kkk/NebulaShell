@@ -336,7 +336,6 @@ export function updateRdpStatusbar(pane) {
   const bar = $('#statusbar');
   const dot = $('#status-dot');
   const text = $('#status-text');
-  const pulse = $('#session-pulse');
   if (!dot || !text || !pane) return;
   bar?.classList.remove('session-idle');
   const host = pane.host || {};
@@ -344,7 +343,6 @@ export function updateRdpStatusbar(pane) {
   const connected = pane.phase === 'connected';
   const busy = pane.phase === 'connecting' || pane.phase === 'cert';
   const stateKey = connected ? 'connected' : busy ? 'connecting' : pane.phase === 'down' ? 'disconnected' : 'idle';
-  if (pulse) pulse.dataset.state = stateKey;
   dot.className = `dot ${stateKey}`;
   text.textContent = connected ? `已连接 ${label} · RDP`
     : busy ? `正在连接 ${label} · RDP`

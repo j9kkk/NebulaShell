@@ -2326,7 +2326,6 @@ export function updateStatusbar(session, error = session?.lastError) {
   const bar = $('#statusbar');
   const dot = $('#status-dot');
   const text = $('#status-text');
-  const pulse = $('#session-pulse');
   const btnRe = $('#btn-reconnect');
   const btnDis = $('#btn-disconnect');
   const btnMore = $('#btn-session-more');
@@ -2356,7 +2355,6 @@ export function updateStatusbar(session, error = session?.lastError) {
   };
   if (!session) {
     bar?.classList?.add?.('session-idle');
-    if (pulse?.dataset) pulse.dataset.state = 'idle';
     if (dot) dot.className = 'dot idle';
     if (text) { text.textContent = '就绪 — 尚未建立连接'; text.title = ''; }
     for (const b of [btnRe, btnDis, btnMore, btnRo, btnClear, btnLog]) setBtn(b, false, '未建立连接');
@@ -2394,12 +2392,6 @@ export function updateStatusbar(session, error = session?.lastError) {
     logBadge.classList?.toggle?.('paused', logPaused);
     logBadge.title = logTitle;
     if (logBadgeText) logBadgeText.textContent = logPaused ? '日志暂停' : '记录中';
-  }
-  if (pulse?.dataset) {
-    pulse.dataset.state = logOn ? 'recording'
-      : connected ? 'connected'
-        : connecting ? 'connecting'
-          : 'disconnected';
   }
   if (connected) {
     session._diagSummary = '';

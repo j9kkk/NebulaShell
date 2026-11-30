@@ -141,7 +141,7 @@
      (模型 chip 容器、模型下拉)也能引用同一把尺子。 */
   --ctl-h: 30px;
   --footer-h: 45px;
-  --sessionbar-h: 34px;
+  --sessionbar-h: 28px;
   /* 顶层标题栏(窗口级:logo、面板开关、一级菜单、拖拽区、窗口按钮) */
   --titlebar-h: 36px;
   /* 标签栏高度:#tabbar 与 AI 面板 .ai-header 共用,保证两者底部分隔线横向对齐
@@ -297,8 +297,6 @@
   background: none; border: none; box-shadow: none;
 }
 [data-theme="light"] .ai-context-popover { background: var(--bg2); }
-[data-theme="light"] .mon-deck { background: var(--bg2); border-color: var(--border); }
-[data-theme="light"] .mon-lat-item .mon-item { background: var(--bg2); border-color: var(--border); }
 /* AI 上下文环的底槽:同一个 .mon-ring-bg 在监控里要跟 --progress-track 走,
    在触发钮里要跟 --ring-track 走,两条规则同特异性、后者位置更靠后 —— 
    所以亮色下必须显式压一次(暗色两值相同,压不压都一样)。 */
@@ -388,35 +386,60 @@ select:disabled { opacity: 0.5; cursor: not-allowed; }
 .muted { color: var(--muted); font-size: var(--fs-sm); }
 .spacer { flex: 1; }
 
-/* 纵向:顶层 #titlebar 在上,#app 承载画布底板(--canvas)与三块 8px 缝隙浮岛(D1) */
+/* 纵向:顶层 #titlebar 在上,#app 承载画布底板(--canvas)与三块浮岛。
+   列缝只有一个来源:两条 .resizer 各占 6px 槽位,#app 自身 gap 为 0、面板不带横向
+   margin —— 此前 gap 8px 会在 0 宽把手两侧各算一次,再叠面板 8px margin,
+   实际列缝成了 8+8+8=24px,且关右栏时右缘比左缘多 8px。外框四周统一 6px(顶部贴标题栏 4px)。 */
 body { display: flex; flex-direction: column; }
 #app {
   display: flex; flex: 1 1 auto; min-height: 0;
   position: relative;
   background: var(--canvas);
-  padding: 4px 8px 8px;
-  gap: 8px;
+  padding: 4px 6px 6px;
+  gap: 0;
 }
 
-/* 面板边界拖拽把手:落在两块浮岛之间的 8px 缝隙中央。
-   热区覆盖整条 8px 缝隙,悬停/拖动时亮起一根 2px 居中强调竖条,不占布局宽度。 */
+/* 面板边界拖拽把手 = 两块浮岛之间唯一的 6px 缝。
+   热区左右各外扩 3px(共 12px);三态:
+     静止  中央 2×24 微胶囊(28% muted),只提示"这里能拖"
+     悬停  全高 1px 首尾渐隐导轨 + 胶囊伸到 3×40 点亮 accent + 柔光
+     拖动  导轨加粗到 2px + 胶囊拉长到 3×56 + 更强光晕
+   导轨上下各让 12px,避开浮岛 10px 圆角。 */
 .resizer {
-  flex: 0 0 auto; width: 0; position: relative; z-index: var(--z-local);
+  flex: 0 0 6px; width: 6px; position: relative; z-index: var(--z-local);
   cursor: col-resize; touch-action: none; user-select: none;
 }
 .resizer::after {
-  content: ''; position: absolute; top: 0; bottom: 0; left: -4px; width: 8px;
+  content: ''; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px;
 }
-#sidebar-resizer::after { left: -8px; width: 8px; }
-#ai-resizer::after { left: 0; width: 8px; }
 .resizer::before {
-  content: ''; position: absolute; top: 18%; bottom: 18%; width: 2px;
-  border-radius: var(--radius-pill); background: transparent; pointer-events: none;
-  transition: background var(--dur-2) var(--ease-out-expo), opacity var(--dur-2) var(--ease-out-expo);
+  content: ''; position: absolute; top: 12px; bottom: 12px; left: 50%; width: 1px;
+  transform: translateX(-50%);
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 45%, transparent) 18%, color-mix(in srgb, var(--accent) 45%, transparent) 82%, transparent 100%);
+  opacity: 0; pointer-events: none;
+  transition: opacity var(--dur-2) var(--ease-out-expo), width var(--dur-2) var(--ease-out-expo);
 }
-#sidebar-resizer::before { left: -5px; }
-#ai-resizer::before { left: 3px; }
-.resizer:hover::before, .resizer.dragging::before { background: var(--accent); }
+.resizer-grip {
+  position: absolute; left: 50%; top: 50%; width: 2px; height: 24px;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--muted) 28%, transparent);
+  pointer-events: none;
+  transition: width var(--dur-2) var(--ease-out-expo), height var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo), box-shadow var(--dur-2) var(--ease-out-expo);
+}
+.resizer:hover::before { opacity: 1; }
+.resizer:hover .resizer-grip {
+  width: 3px; height: 40px; background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.resizer.dragging::before {
+  opacity: 1; width: 2px;
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 78%, transparent) 18%, color-mix(in srgb, var(--accent) 78%, transparent) 82%, transparent 100%);
+}
+.resizer.dragging .resizer-grip {
+  width: 3px; height: 56px; background: var(--accent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 60%, transparent);
+}
 body.resizing { cursor: col-resize; user-select: none; }
 body.resizing iframe, body.resizing xterm { pointer-events: none; }
 
@@ -428,7 +451,6 @@ body.resizing iframe, body.resizing xterm { pointer-events: none; }
   width: 288px;
   flex-shrink: 0; min-height: 0;
   min-width: 224px; max-width: 50vw;
-  margin-right: 8px;
   background: var(--panel);
   border-radius: var(--radius);
   box-shadow: var(--shadow-island);
@@ -741,8 +763,8 @@ body.resizing iframe, body.resizing xterm { pointer-events: none; }
 .host-empty .he-link:hover { background: var(--row-active); }
 
 
-/* 主区域浮岛(D1):靠 --shadow-island 与 8px 画布缝隙分层;不加 overflow:hidden,
-   避免状态栏锚定的传输/监控浮层被裁;上下圆角分别落在 #tabbar 与 #statusbar,
+/* 主区域浮岛(D1):靠 --shadow-island 与 6px 画布缝隙分层;不加 overflow:hidden,
+   避免状态栏锚定的传输/监控浮层被裁;上下圆角分别落在 #tabbar 与底部 #statusbar,
    中段 #term-stack 保持严格直角、零圆角裁剪、零 filter。 */
 #main {
   flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0;
@@ -1170,32 +1192,33 @@ body.is-fullscreen #win-controls { display: none; }
 .cloud-banner-desc { font-size: var(--fs-xs); color: var(--muted); line-height: 1.5; }
 .cloud-banner-btn { align-self: flex-start; margin-top: 2px; }
 
-/* E2 会话条(#statusbar 升格到 #tabbar 正下方，取代原 45px 全局底部状态栏):
-   空欢迎态自动收起到 0px，活动会话时展开为 34px 轻薄会话条，
-   仅保留状态 + 紧凑延迟/CPU 药丸 + 重连/断开/⋯ 更多，底缘由 2px #session-pulse 承接。 */
+/* 会话底条(#statusbar):贴 #main 浮岛底缘的 28px 轻薄条,取代原「顶部 34px 会话条 +
+   底缘 2px 脉冲线」。空欢迎态收起到 0px。
+   左:状态点 + 连接文案 │ 遥测胶囊(延迟 + CPU)+ 条件徽标;右:重连 / 断开 / ⋯。
+   遥测胶囊在动作按钮左侧,数据变化只伸缩胶囊自身,不推动右侧按钮(e2e T49)。 */
 #statusbar {
   position: relative;
   display: flex; align-items: center; gap: 8px;
-  border-top: 0;
-  border-bottom: 1px solid var(--border-subtle);
-  border-radius: 0;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 0;
+  border-radius: 0 0 var(--radius) var(--radius);
   background: color-mix(in srgb, var(--canvas) 22%, var(--panel));
-  padding: 0 12px;
+  padding: 0 10px;
   font-size: var(--fs-xs); color: var(--muted);
   height: var(--sessionbar-h); min-height: var(--sessionbar-h); flex: none;
   flex-wrap: nowrap;
-  overflow-x: auto; overflow-y: hidden;
-  scrollbar-width: none;
+  overflow: hidden;
   container-type: inline-size;
   transition: height var(--dur-3) var(--ease-out-expo), min-height var(--dur-3) var(--ease-out-expo), opacity var(--dur-2) var(--ease-in-out);
 }
 #statusbar.session-idle {
   height: 0; min-height: 0;
   padding-top: 0; padding-bottom: 0;
-  border-bottom-width: 0;
-  opacity: 0; overflow: hidden; pointer-events: none;
+  border-top-width: 0;
+  opacity: 0; pointer-events: none;
 }
-#statusbar::-webkit-scrollbar { height: 0; }
+#statusbar > #status-dot { width: 7px; height: 7px; }
+#statusbar > #status-dot.connected { box-shadow: var(--ring-ok); }
 #statusbar > #status-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 500; }
 #statusbar > #status-hint { flex: 0 0 auto; color: var(--accent); font-weight: 500; white-space: nowrap; }
 #statusbar > #status-hint.hidden { display: none; }
@@ -1209,13 +1232,13 @@ body.is-fullscreen #win-controls { display: none; }
 .session-cmd-proxies[hidden] { display: none; }
 .session-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 #statusbar .session-act {
-  --ctl-h: 26px; width: 26px; height: 26px; padding: 0;
+  --ctl-h: 22px; width: 22px; height: 22px; padding: 0;
   background: transparent; border-color: transparent;
   color: var(--text);
   border-radius: var(--radius-sm);
   transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-#statusbar .session-act svg { width: 14px; height: 14px; transition: transform var(--dur-1) var(--ease-out-expo); }
+#statusbar .session-act svg { width: 13px; height: 13px; transition: transform var(--dur-1) var(--ease-out-expo); }
 #statusbar .session-act:not(:disabled):hover {
   background: var(--hover-bg); color: var(--text); border-color: transparent;
   transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
@@ -1229,7 +1252,7 @@ body.is-fullscreen #win-controls { display: none; }
 /* 录制中实时徽标:仅在录制会话日志时浮现在会话条，点击即可停止 */
 .log-badge {
   display: inline-flex; align-items: center; gap: 5px;
-  height: 22px; padding: 0 8px; border-radius: var(--radius-pill);
+  height: 20px; padding: 0 8px; border-radius: var(--radius-pill);
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   color: var(--danger); font-size: var(--fs-2xs); font-weight: 500; cursor: pointer;
@@ -1245,31 +1268,6 @@ body.is-fullscreen #win-controls { display: none; }
   color: var(--warn);
 }
 .log-badge.paused .log-badge-dot { animation: none; }
-/* 会话条内监控精简:只显示延迟与 CPU 紧凑药丸,其余完整监控卡片进右侧抽屉(E3) */
-#statusbar.session-bar .mon-mem-item,
-#statusbar.session-bar .mon-disk-item,
-#statusbar.session-bar .mon-net-item,
-#statusbar.session-bar .mon-spark { display: none; }
-#statusbar.session-bar #monitor-bar { gap: 6px; margin-left: 6px; font-size: var(--fs-xs); }
-#statusbar.session-bar .mon-lat-item { padding-right: 0; border-right: 0; }
-#statusbar.session-bar .mon-lat-item .mon-item { height: 22px; padding: 0 8px; }
-#statusbar.session-bar .mon-deck {
-  height: 22px; padding: 0 8px; gap: 0;
-  border-radius: var(--radius-pill);
-}
-#statusbar.session-bar .mon-cpu-item { padding: 0 2px; margin: 0; gap: 5px; }
-/* 主区域底缘 2px 状态细线脉冲(E2):不占高度、不裁切 #term-stack 终端画布 */
-.session-pulse {
-  height: 2px; flex: none;
-  border-radius: 0 0 var(--radius) var(--radius);
-  background: transparent;
-  transition: background var(--dur-3) var(--ease-out-expo), opacity var(--dur-3) var(--ease-out-expo);
-}
-.session-pulse[data-state="connected"] { background: color-mix(in srgb, var(--accent2) 60%, transparent); }
-.session-pulse[data-state="connecting"] { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
-.session-pulse[data-state="recording"] { background: var(--danger); animation: pulse 1.1s ease-in-out infinite; }
-.session-pulse[data-state="disconnected"],
-.session-pulse[data-state="error"] { background: color-mix(in srgb, var(--danger) 55%, transparent); }
 #btn-log-toggle.recording { color: var(--danger); animation: pulse 1s infinite; }
 #btn-log-toggle.paused { color: var(--danger); }
 .dot { width: 8px; height: 8px; border-radius: var(--radius-pill); }
@@ -1278,19 +1276,19 @@ body.is-fullscreen #win-controls { display: none; }
 .dot.connected { background: var(--accent2); }
 .dot.exited, .dot.error, .dot.disconnected { background: var(--danger); }
 
+
 /* AI 面板浮岛(D1):靠 --canvas → --panel 表面台阶 + --shadow-island + 8px 左缝隙分层,
-   不再画通栏左侧描边。展开/收起做宽度与 margin-left 过渡;visibility 一并过渡是关键:
+   不再画通栏左侧描边;与主区之间的 6px 缝由 #ai-resizer 承担。展开/收起做宽度过渡;visibility 一并过渡是关键:
    收起时面板在整个动画期间保持可见,展开时立即可见。overflow:hidden 裁掉过渡期间的挤动。 */
 #ai-panel {
   width: 360px; min-width: 260px; max-width: 60vw; flex-shrink: 0; min-height: 0;
-  margin-left: 8px;
   background: var(--panel);
   border-radius: var(--radius);
   box-shadow: var(--shadow-island);
   display: flex; flex-direction: column;
   overflow: hidden;
   position: relative;
-  transition: width var(--dur-4) var(--ease-out-expo), min-width var(--dur-4) var(--ease-out-expo), margin-left var(--dur-4) var(--ease-out-expo), visibility var(--dur-4) var(--ease-out-expo);
+  transition: width var(--dur-4) var(--ease-out-expo), min-width var(--dur-4) var(--ease-out-expo), visibility var(--dur-4) var(--ease-out-expo);
 }
 /* 展开时内部区块方向性滑入 + 轻量交错(24ms);收起时快退且零延迟,拖拽调宽时禁用过渡 */
 #ai-panel > .ai-header,
@@ -1298,15 +1296,14 @@ body.is-fullscreen #win-controls { display: none; }
   transition: transform var(--dur-4) var(--ease-out-expo), opacity var(--dur-3) var(--ease-out-expo);
 }
 #ai-panel > .rp-pages { transition-delay: var(--stagger-1); }
-/* 收起态仍留在布局里(宽度与左缝隙压到 0 + visibility:hidden),宽度过渡才能双向生效,
+/* 收起态仍留在布局里(宽度压到 0 + visibility:hidden),宽度过渡才能双向生效,
    因此显式覆盖 .hidden 的 display:none !important(width 需 !important 压过拖拽写入的内联宽)。 */
 #ai-panel.hidden {
   display: flex !important;
   width: 0 !important; min-width: 0 !important;
-  margin-left: 0 !important;
   box-shadow: none;
   visibility: hidden;
-  transition: width var(--dur-3) var(--ease-in-out), min-width var(--dur-3) var(--ease-in-out), margin-left var(--dur-3) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
+  transition: width var(--dur-3) var(--ease-in-out), min-width var(--dur-3) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
 }
 #ai-panel.hidden > .ai-header,
 #ai-panel.hidden > .rp-pages {
@@ -1319,9 +1316,8 @@ body.is-fullscreen #win-controls { display: none; }
    抽屉改为浮层滑入,不占用 flex 文档流,保护主终端可视宽度。 */
 body.rp-overlay #ai-resizer { display: none !important; }
 body.rp-overlay #ai-panel {
-  position: absolute; top: 4px; right: 8px; bottom: 8px; z-index: var(--z-drawer-overlay);
+  position: absolute; top: 4px; right: 6px; bottom: 6px; z-index: var(--z-drawer-overlay);
   width: 340px; min-width: 280px; max-width: calc(100vw - 56px);
-  margin-left: 0;
   border: 1px solid var(--border);
   box-shadow: var(--shadow-panel);
   transform: translateX(0); opacity: 1;
@@ -1329,7 +1325,6 @@ body.rp-overlay #ai-panel {
 }
 body.rp-overlay #ai-panel.hidden {
   width: 340px !important; min-width: 280px !important;
-  margin-left: 0 !important;
   transform: translateX(calc(100% + 16px));
   opacity: 0; pointer-events: none; visibility: hidden;
   transition: transform var(--dur-3) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
@@ -1681,17 +1676,6 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .rp-net-rx { color: var(--net-rx-color); }
 .rp-net-tx { color: var(--net-tx-color); }
-#statusbar.session-bar .mon-lat-item,
-#statusbar.session-bar #mon-cpu-trigger { cursor: pointer; }
-#statusbar.session-bar .mon-cpu-hint {
-  display: inline-block;
-  transition: transform var(--dur-2) var(--ease-out-expo);
-}
-body.rp-monitor-open #statusbar.session-bar .mon-deck {
-  background: var(--active-bg);
-  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
-}
-body.rp-monitor-open #statusbar.session-bar .mon-cpu-hint { transform: rotate(-90deg); }
 /* (.ai-quick 快捷按钮区已移除:入口迁移至终端选区悬浮按钮与右键菜单,2026-10-08) */
 /* (.ai-thread-bar / .ai-thread-menu 已在 M3 与 #ai-drawer 抽屉合并为单一对话管理入口) */
 .ai-thread-view { display: none; flex-direction: column; gap: 10px; }
@@ -3869,41 +3853,59 @@ textarea.ai-confirm-cmd:hover { border-color: var(--border); }
 .help-link { color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 .help-link:hover { color: var(--accent2); }
 
-/* 资源监控(固定显示在状态栏,与"已连接 xxx@ip"同一行)
-   采样值长度会变(9.2% ↔ 100%、890B/s ↔ 12.5GB/s、内存 (488/976MB) ↔ (128/128GB)),
-   每 3s 刷新一次;若按内容自然定宽,右侧按钮会被反复推动、数值够长时还会折行。
-   因此每个数值字段占定长槽位:tabular-nums 等宽 + 左对齐 —— 标签与数值的间距
-   恒定,位数增减只吃槽内右侧空白(右对齐会让"标签↔数值"的间隙忽大忽小,正是
-   间距混乱的来源);值变化只改槽内字形。
-   容器查询的容器是 #statusbar(宽度由 #main 决定、与内容无关)——不能挂在 #monitor-bar
-   自身:container-type 的尺寸隔离会让它的宽度不再由内容决定,在 flex 行里直接塌成 0。 */
+/* 遥测胶囊(#monitor-bar,会话底条左侧):延迟 │ CPU 微环 + 占比 › ,整颗是一个按钮。
+   三态只作用在胶囊本身,内部不再有任何子块底色(旧版 CPU 段 hover 画 4px 方框,
+   套在全圆角胶囊里成了"圆角里套方框"):
+     默认  --surface-inset-dim + --border-subtle
+     悬停  中性微亮 --surface-hover + --border-hover
+     展开  右侧监控抽屉打开时品牌蓝 --active-bg + 48% accent 描边,箭头转 180°
+   胶囊左侧 1×12px 竖线用 ::before 画在胶囊外,随胶囊一起显隐。
+   数值不再占 42px 定长槽:槽位留白读起来是"空洞";数值变化只伸缩胶囊自身,
+   右侧是弹性留白与动作按钮,不会被推动。 */
 #monitor-bar {
-  display: flex; align-items: center; gap: 10px;
-  font-size: var(--fs-sm); color: var(--muted);
-  /* flex: 0 0 auto:监控条绝不收缩 —— 收缩压力由状态文字缓冲(缩到省略号)。
-     所有宽度适配交给 @container 档位。 */
-  flex: 0 0 auto; min-width: 0; overflow: hidden;
+  position: relative;
+  display: inline-flex; align-items: center; gap: 6px;
+  flex: 0 0 auto; min-width: 0;
+  height: 22px; margin: 0 0 0 9px; padding: 0 8px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-pill);
+  background: var(--surface-inset-dim);
+  color: var(--muted); font: inherit; font-size: var(--fs-xs); line-height: 1;
+  white-space: nowrap; cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out-expo), border-color var(--dur-2) var(--ease-out-expo);
+}
+#monitor-bar::before {
+  content: ''; position: absolute; left: -10px; top: 50%; width: 1px; height: 12px;
+  transform: translateY(-50%);
+  background: var(--border-subtle); pointer-events: none;
 }
 #monitor-bar.hidden { display: none; }
-
-/* 三舱分区：中舱仪表控制台(深色微内嵌底板) */
-.mon-deck {
-  display: inline-flex; align-items: center; gap: 12px;
-  background: var(--surface-sunken);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-hairline);
-  padding: 0 10px;
-  height: 26px;
-  flex: 0 0 auto;
+#monitor-bar:hover { background: var(--surface-hover); border-color: var(--border-hover); }
+body.rp-monitor-open #monitor-bar {
+  background: var(--active-bg);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
 }
+#monitor-bar .mon-item { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+#monitor-bar .mon-val {
+  color: var(--text); font-weight: 600; font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.mon-pill-sep { width: 1px; height: 12px; background: var(--border); flex: none; }
+#monitor-bar .mon-ring { width: 15px; height: 15px; flex: 0 0 15px; }
+#monitor-bar .mon-ring svg { width: 15px; height: 15px; }
+#monitor-bar .mon-ring .mon-ring-bg { stroke: color-mix(in srgb, var(--muted) 32%, transparent); }
+.mon-pill-chev {
+  margin-left: 2px; color: var(--muted); flex: none;
+  transform: rotate(-90deg);
+  transition: transform var(--dur-3) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
+}
+.mon-pill-chev svg { width: 12px; height: 12px; }
+#monitor-bar:hover .mon-pill-chev { color: var(--text); }
+body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--accent); }
+.mon-note { color: var(--muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.mon-note:empty { display: none; }
+.mon-hidden-slots[hidden] { display: none; }
 
-/* 分组:组内紧凑对齐，配合微型环状仪表实现极速认读 */
-.mon-group { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; min-width: 0; overflow: hidden; }
-#monitor-bar b { color: var(--text); font-weight: 600; }
-#monitor-bar .mon-item { flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
-
-/* 微型环状仪表(Micro Rings: 18×18px SVG 圆环) */
+/* 微型环状仪表(18×18px SVG 圆环;会话底条里缩到 15px,AI 上下文环沿用 18px) */
 .mon-ring {
   display: inline-flex; align-items: center; justify-content: center;
   width: 18px; height: 18px; flex: 0 0 18px;
@@ -3930,77 +3932,24 @@ textarea.ai-confirm-cmd:hover { border-color: var(--border); }
 .mon-ring.ring-warn .mon-ring-fg { stroke: var(--warn); }
 .mon-ring.ring-danger .mon-ring-fg { stroke: var(--danger); }
 
-/* CPU/内存/网络 悬停走势触发项交互 */
-.mon-cpu-item, .mon-mem-item, .mon-net-item {
-  cursor: pointer;
-  border-radius: var(--radius-xs);
-  padding: 1px 4px;
-  margin: -1px -4px;
-  transition: background var(--dur-2) var(--ease-out-expo);
-}
-.mon-cpu-item:hover, .mon-mem-item:hover, .mon-net-item:hover {
-  background: var(--hover-bg);
-}
-.mon-cpu-hint {
-  font-size: var(--fs-2xs);
-  color: var(--muted);
-  opacity: 0.6;
-  margin-left: -2px;
-  transition: opacity var(--dur-2) var(--ease-out-expo);
-}
-.mon-cpu-item:hover .mon-cpu-hint { opacity: 1; color: var(--text); }
+.mon-val, .mon-det { display: inline-block; white-space: nowrap; }
 
-/* 定长数值槽:tabular-nums 使同一槽内宽度恒定。
-   overflow:hidden 兜底 —— 极端值只在自己槽内被裁,绝不推动邻居;完整值放 title 悬停可读。 */
-.mon-val, .mon-det {
-  display: inline-block; font-variant-numeric: tabular-nums; white-space: nowrap;
-  overflow: hidden;
-}
-.mon-val { text-align: left; }
-/* 槽宽按"现实可达极值"加粗实测(#monitor-bar b 是 font-weight:600,约 7.4px/字符):
-   百分比 "99.9%"=39.5;速率 100GbE "12.5GB/s"=59;内存/磁盘详情 "(10240/10240GB)"=112;
-   延迟 "999ms"=39.5。再大(1TB 内存 / 100TB 盘)属极端机型,已由 TB 换算兜住一层,
-   仍超出的由 overflow:hidden + title 兜底。 */
-#mon-cpu, #mon-mem, #mon-disk, #mon-lat { width: 42px; }
-#mon-rx, #mon-tx { width: 68px; }
-/* 括号详情(used/total)单独占槽,不再跟着百分号一起伸缩。
-   min-height:1lh 让"暂无数据"的空槽也保留一行高度,免得自身盒高在 0↔1 行之间跳。 */
-.mon-det { text-align: left; font-style: normal; color: var(--muted); min-height: 1lh; }
-#mon-mem-det, #mon-disk-det { width: 116px; }
-/* 网络 ↑↓ 方向符:弱化成标签色,让数值本身(前景亮色)成为视觉主体 */
-.mon-dir { font-style: normal; }
-.mon-dir.mon-up { color: var(--net-rx-color); }
-.mon-dir.mon-down { color: var(--net-tx-color); }
-
-/* 左舱：连接延迟作为独立胶囊，右侧分界线隔离连接区与仪表区 */
-.mon-lat-item {
-  padding-right: 10px;
-  border-right: 1px solid var(--border);
-}
-.mon-lat-item .mon-item {
-  background: var(--surface-inset-dim);
-  padding: 2px 7px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-hairline);
-}
-/* 连接延迟按阈值着色(阈值同 monitor.js setLat):#monitor-bar b 的颜色是 ID 级,
+/* 连接延迟按阈值着色(阈值同 monitor.js setLat):#monitor-bar .mon-val 是类级颜色,
    这里用 ID+类 压过它。 */
 #mon-lat.lat-ok { color: var(--accent2); }
 #mon-lat.lat-mid { color: var(--warn); }
 #mon-lat.lat-bad { color: var(--danger); }
 
-/* E2 紧凑会话条只留延迟 + CPU(~160px),容器断点同步下调,多面板同开仍能看到核心指标 */
+/* 窄宽档(容器 = #statusbar,宽度由 #main 决定):先收微环,再收「延迟 / CPU」文字标签,
+   最后整颗收起,保证连接文案与右侧动作按钮单行、不重叠。 */
 @container (max-width: 560px) { #monitor-bar .mon-ring { display: none; } }
-@container (max-width: 480px) { #monitor-bar .mon-cpu-item { display: none; } }
-@container (max-width: 400px) { #statusbar #monitor-bar { display: none; } }
+@container (max-width: 480px) { #monitor-bar .mon-lbl { display: none; } }
+@container (max-width: 380px) { #statusbar #monitor-bar { display: none; } }
 
-/* "暂不支持"是终态而非数值状态:整组隐藏,只留说明与延迟 */
-#monitor-bar.mon-unsupported .mon-group { display: none; }
-#monitor-bar.mon-unsupported .mon-lat-item { display: inline-flex; }
-#monitor-bar.mon-unsupported .mon-spark { display: none; }
-#mon-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-/* (.mon-cpu-popover 已在 M3 移除，点击延迟/CPU 胶囊直达右侧监控抽屉) */
+/* "暂不支持"是终态而非数值状态:只留延迟与说明 */
+#monitor-bar.mon-unsupported .mon-ring,
+#monitor-bar.mon-unsupported .mon-cpu-item { display: none; }
+/* (.mon-cpu-popover 已在 M3 移除，点击遥测胶囊直达右侧监控抽屉) */
 #mon-cpu-grad stop:first-child { stop-color: var(--accent); }
 #mon-cpu-grad stop:last-child { stop-color: var(--accent); }
 
@@ -4306,7 +4255,8 @@ body.file-dragging { user-select: none; cursor: grabbing; }
    点「主机」= 侧栏开关（展开态收起 / 收起态展开），与标题栏开关、⌘B、把手双击同一条
    toggleSidebar 路径，不另浮停靠卡：同一个图标只有一种结果，永远不改变别的表面。
    约束：#sidebar 宽度 ≤44（e2e T63f）。 */
-#sidebar.collapsed { width: 44px; min-width: 44px; max-width: 44px; overflow: visible; z-index: var(--z-drawer-overlay); }
+/* 收起时 #sidebar-resizer 隐藏,6px 列缝改由窄条自身右侧 margin 补上 */
+#sidebar.collapsed { width: 44px; min-width: 44px; max-width: 44px; margin-right: 6px; overflow: visible; z-index: var(--z-drawer-overlay); }
 #sidebar.collapsed .side-rail {
   border-right-color: transparent;
   border-radius: var(--radius);

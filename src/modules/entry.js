@@ -1040,10 +1040,8 @@ export function bindEvents() {
   if ($('#btn-session-more')) {
     bindMenuButton($('#btn-session-more'), sessionMoreItems, { label: '更多会话操作' });
   }
-  // E3:点击顶部会话条的延迟/CPU 胶囊即可打开/切换右侧「监控」抽屉
-  const openMonDrawer = () => toggleRightTab('monitor');
-  $('#mon-cpu-trigger')?.addEventListener('click', openMonDrawer);
-  document.querySelector('#monitor-bar .mon-lat-item')?.addEventListener('click', openMonDrawer);
+  // 会话底条的遥测胶囊(整颗是一个按钮)打开/切换右侧「监控」抽屉
+  $('#monitor-bar')?.addEventListener('click', () => toggleRightTab('monitor'));
   // E3:断开态双层诊断卡按钮(立即重连 / 用 AI 诊断 / 复制技术诊断详情)
   $('#rp-diag-reconnect')?.addEventListener('click', () => executeCommand('session.reconnect'));
   $('#rp-diag-ai')?.addEventListener('click', () => executeCommand('session.diagnose'));
