@@ -888,12 +888,12 @@ async function aiCommandBlockRegressions() {
   const openTargetMenu = () => evalJs(`const m = document.querySelector('#ai-scope-menu');
     if (m.classList.contains('hidden')) document.querySelector('#ai-scope-trigger').click();
     return 1`);
-  const clearTargetScope = () => evalJs(`const b = document.querySelector('#ai-scope-menu .ai-pick-clear');
+  const clearTargetScope = () => evalJs(`const b = document.querySelector('#ai-scope-menu .ai-pick-quick-right');
     if (b) b.click();
     return 1`);
   const selectAllTargetScope = () => evalJs(`for (const d of document.querySelectorAll('#ai-scope-menu .ai-pick-dir')) {
-      const box = d.querySelector('.ai-pick-dir-box');
-      if (d.getAttribute('aria-checked') !== 'true' && box) box.click();
+      const box = d.querySelector('.ai-pick-dir-chk');
+      if (box && box.dataset.state !== 'all') box.click();
     }
     return 1`);
   const targetName = () => evalJs(`return document.querySelector('#ai-scope-name')?.textContent || ''`);
@@ -963,12 +963,14 @@ async function aiHostToolRegressions() {
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     const menuShape = asObj(await evalJs(`return JSON.stringify({
       hasSearch: !!document.querySelector('#ai-scope-menu .ai-pick-search .inp'),
-      hasSelbar: !!document.querySelector('#ai-scope-menu .ai-pick-selbar'),
+      hasQuick: !!document.querySelector('#ai-scope-menu .ai-pick-quick [data-scope-action="clear"]'),
       dirs: document.querySelectorAll('#ai-scope-menu .ai-pick-dir').length,
       foot: !!document.querySelector('#ai-scope-menu .ai-pick-foot'),
+      legacySwitch: !!document.querySelector('#ai-scope-menu .ai-pick-sw'),
+      chk: document.querySelectorAll('#ai-scope-menu input.ai-pick-chk').length,
     })`));
-    check('T-TM2 主机范围选择器结构齐备:搜索行 + 已选汇总条 + 目录分组列表 + 底栏',
-      menuShape.hasSearch && menuShape.hasSelbar && menuShape.dirs >= 1 && menuShape.foot,
+    check('T-TM2 主机范围选择器 2 层极简:搜索行 + 快捷行 + 目录三态复选框,底栏/滑动开关已移除',
+      menuShape.hasSearch && menuShape.hasQuick && menuShape.chk >= 1 && !menuShape.foot && !menuShape.legacySwitch,
       JSON.stringify(menuShape));
 
     // T-AT9a:点「清空」切到纯对话(0 台可操作)→ 主机钮「未选主机」,执行档位钮隐藏并显示「纯对话 · 不调用主机工具」。
@@ -996,7 +998,7 @@ async function aiHostToolRegressions() {
     await openTargetMenu();
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     await selectAllTargetScope();
-    await evalJs(`document.querySelector('#ai-scope-menu .ai-pick-done')?.click(); return 1`);
+    await evalJs(`document.querySelector('#ai-scope-trigger')?.click(); return 1`);
     await waitEval(`return document.querySelector('#ai-mode-trigger')?.dataset?.mode`, 'manual');
     // 范围落盘要过一次 IPC,主机钮文案在回复到达后才更新;同步读会读到上一帧的
     // 「未选主机」(慢渲染/软件 GL 环境下必然踩到)。这里退化为有上限的轮询,
@@ -1158,10 +1160,15 @@ async function aiHostToolRegressions() {
     await openModeMenu();
     await pickMode('auto');
     await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'auto');
-    await evalJs(`document.querySelector('#ai-thread-clear').click(); return 1`);
+    await evalJs(`document.querySelector('#ai-drawer-toggle').click(); return 1`);
+    await waitEval(`return !document.querySelector('#ai-drawer').classList.contains('hidden')`, 'true');
+    await evalJs(`document.querySelector('#ai-drawer-more').click(); return 1`);
+    await waitEval(`return !document.querySelector('#ctx-menu').classList.contains('hidden')`, 'true');
+    await evalJs(`[...document.querySelectorAll('#ctx-menu .ctx-item')].find((b) => b.textContent.includes('清空当前对话')).click(); return 1`);
     await waitEval(`return !document.querySelector('#modal-confirm').classList.contains('hidden')`, 'true');
     await evalJs(`document.querySelector('#btn-confirm-ok').click(); return 1`);
     await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'manual');
+    await evalJs(`document.querySelector('#ai-drawer-close').click(); return 1`);
     await openModeMenu();
     await pickMode('auto');
     await waitEval(`return !document.querySelector('#modal-confirm').classList.contains('hidden')`, 'true');
@@ -2120,23 +2127,23 @@ async function main() {
     thA_after?.historyLength === thA_before.historyLength + 2,
     JSON.stringify({ thA_before, thA_after, thB_after, lastBubbleB }));
 
-  // T9q3: 未读提示与切回清除
+  // T9q3: 未读提示与切回清除(会话入口统一走 #ai-drawer-toggle + 行式抽屉)
   const unreadBefore = asObj(await evalJs(`
-    const tr = document.querySelector('#ai-thread-trigger');
+    const tr = document.querySelector('#ai-drawer-toggle');
     const thA = (window.__nbTest.aiThreads() || []).find(t => t.id === ${JSON.stringify(thA_before.id)});
     return JSON.stringify({
       hasUnread: tr ? tr.classList.contains('has-unread') : false,
       aUnread: !!thA?.unread
     });
   `));
-  await evalJs(`document.querySelector('#ai-thread-trigger').click(); return 1`);
+  await evalJs(`document.querySelector('#ai-drawer-toggle').click(); return 1`);
   await evalJs(`
-    const item = document.querySelector('#ai-thread-menu .ai-thread-menu-item[data-thread-id="${thA_before.id}"]');
+    const item = document.querySelector('#ai-drawer-list .ai-drawer-row[data-thread-id="${thA_before.id}"]');
     if (item) item.click();
     return 1;
   `);
   const unreadAfter = asObj(await evalJs(`
-    const tr = document.querySelector('#ai-thread-trigger');
+    const tr = document.querySelector('#ai-drawer-toggle');
     const thA = (window.__nbTest.aiThreads() || []).find(t => t.id === ${JSON.stringify(thA_before.id)});
     return JSON.stringify({
       hasUnread: tr ? tr.classList.contains('has-unread') : false,
@@ -2148,10 +2155,16 @@ async function main() {
     unreadAfter.hasUnread === false && unreadAfter.aUnread === false,
     JSON.stringify({ unreadBefore, unreadAfter }));
 
-  // T9q4: 删除非空会话二次确认
-  await evalJs(`document.querySelector('#ai-thread-trigger').click(); return 1`);
+  // T9q4: 删除非空会话二次确认(行右侧 ⋯ → #ctx-menu → 删除对话)
+  await evalJs(`document.querySelector('#ai-drawer-toggle').click(); return 1`);
   await evalJs(`
-    const del = document.querySelector('#ai-thread-menu [data-del-thread="${thB_id}"]');
+    const row = document.querySelector('#ai-drawer-list .ai-drawer-row[data-thread-id="${thB_id}"]');
+    const more = row && row.querySelector('.ai-drawer-row-more');
+    if (more) more.click();
+    return 1;
+  `);
+  await evalJs(`
+    const del = [...document.querySelectorAll('#ctx-menu .ctx-item')].find((b) => b.textContent.includes('删除对话'));
     if (del) del.click();
     return 1;
   `);
@@ -2171,6 +2184,9 @@ async function main() {
   check('T9q4 删除有内容的会话二次确认,确认后移除会话并保留活动会话',
     delState.hasB === false && delState.activeId === thA_before.id && delState.viewsCount === 1,
     JSON.stringify(delState));
+  // 抽屉关掉,避免遮挡后续用例的点击(删除动作不再自动收起抽屉)
+  await evalJs(`document.querySelector('#ai-drawer-close')?.click(); return 1`);
+  await sleep(150);
 
   // 还原 base,后续用例仍走正常端点
   await openAiSettings();
@@ -3774,9 +3790,22 @@ async function main() {
     const tr = tabbar ? tabbar.getBoundingClientRect() : { height: 0 };
     return {
       open: !panel.classList.contains('hidden'),
-      hasTrigger: !!panel.querySelector('#ai-thread-trigger'),
-      hasNew: !!panel.querySelector('#ai-thread-new'),
-      hasDrawerToggle: !!panel.querySelector('#ai-drawer-toggle'),
+      headerBtnCount: header ? header.querySelectorAll('button').length : 0,
+      headerActionCount: header
+        ? [...header.querySelectorAll('button')].filter((b) => !b.closest('.rp-tabs')).length
+        : 0,
+      hasHeadActs: !!panel.querySelector('.ai-header .rp-head-acts'),
+      headerOnlyClose: (() => {
+        const btns = header ? [...header.querySelectorAll('button')].filter((b) => !b.closest('.rp-tabs')) : [];
+        return btns.length === 1 && btns[0].id === 'rp-close';
+      })(),
+      subbarHeight: (() => {
+        const sb = panel.querySelector('.ai-thread-subbar');
+        return sb ? Math.round(sb.getBoundingClientRect().height) : 0;
+      })(),
+      subbarHasToggle: !!panel.querySelector('.ai-thread-subbar #ai-drawer-toggle'),
+      subbarHasNew: !!panel.querySelector('.ai-thread-subbar #ai-thread-new'),
+      subbarTitle: (panel.querySelector('#ai-thread-title')?.textContent || '').trim(),
       hasCountBadge: !!panel.querySelector('#ai-thread-count-badge'),
       hasClear: !!panel.querySelector('#ai-thread-clear'),
       hasDrawer: !!panel.querySelector('#ai-drawer'),
@@ -3797,7 +3826,10 @@ async function main() {
       hasSearch: !!drawer.querySelector('#ai-drawer-search'),
       hasList: !!drawer.querySelector('#ai-drawer-list'),
       hasClose: !!drawer.querySelector('#ai-drawer-close'),
+      hasMore: !!drawer.querySelector('#ai-drawer-more'),
       hasNew: !!drawer.querySelector('#ai-drawer-new'),
+      headBtnCount: drawer.querySelectorAll('.ai-drawer-head button').length,
+      hasRows: !!drawer.querySelector('.ai-drawer-row, .ai-drawer-empty'),
       btnExpanded: document.querySelector('#ai-drawer-toggle').getAttribute('aria-expanded'),
     };
   })())`));
@@ -3815,10 +3847,15 @@ async function main() {
   await sleep(200);
   const aiReopened = await evalJs(`return !document.querySelector('#ai-panel').classList.contains('hidden')`);
 
-  check('T44 AI 面板纯净化:单层 36px 顶栏对齐标签栏,内置会话抽屉展开与收起,标题栏开关面板',
-    aiHeaderSnap.open && aiHeaderSnap.hasTrigger && aiHeaderSnap.hasNew && aiHeaderSnap.hasDrawerToggle
-      && aiHeaderSnap.hasClear && aiHeaderSnap.drawerHidden && Math.abs(aiHeaderSnap.headerHeight - aiHeaderSnap.tabbarHeight) <= 1
+  check('T44 AI 面板净化:顶栏 0 个 AI 业务钮(只剩 #rp-close),28px 会话标题条承载当前会话与新建,抽屉头 2 钮',
+    aiHeaderSnap.open && aiHeaderSnap.headerOnlyClose && aiHeaderSnap.headerActionCount === 1 && !aiHeaderSnap.hasHeadActs
+      && aiHeaderSnap.subbarHasToggle && aiHeaderSnap.subbarHasNew && aiHeaderSnap.subbarTitle.length > 0
+      && aiHeaderSnap.subbarHeight >= 26 && aiHeaderSnap.subbarHeight <= 30
+      && !aiHeaderSnap.hasClear && aiHeaderSnap.hasDrawer && aiHeaderSnap.drawerHidden
+      && Math.abs(aiHeaderSnap.headerHeight - aiHeaderSnap.tabbarHeight) <= 1
       && drawerOpen.open && drawerOpen.hasSearch && drawerOpen.hasList && drawerOpen.btnExpanded === 'true'
+      && drawerOpen.hasClose && drawerOpen.hasMore && !drawerOpen.hasNew && drawerOpen.headBtnCount === 2
+      && drawerOpen.hasRows
       && drawerClosed === true && aiClosed === true && aiReopened === true,
     JSON.stringify({ aiHeaderSnap, drawerOpen, drawerClosed, aiClosed, aiReopened }));
 

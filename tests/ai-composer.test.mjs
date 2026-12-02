@@ -217,9 +217,13 @@ test('ai-composer: @ 触发检测、#ai-mention-pop 渲染与键盘选择插入 
   input.listeners.get('input')?.();
   assert.equal(composer.isMentionPopOpen(), true);
   assert.equal(pop.classList.contains('hidden'), false);
-  const rows = pop.querySelectorAll('.ai-mention-row');
+  const rows = [...pop.querySelectorAll('.ai-mention-row')].filter((r) => !r.classList.contains('all'));
   assert.equal(rows.length, 2);
   assert.equal(rows[0].classList.contains('active'), true);
+  // 多机范围首行额外提供 @全部主机（不参与 ↑/↓ 候选索引）
+  const allRow = pop.querySelectorAll('.ai-mention-row').find((r) => r.classList.contains('all'));
+  assert.ok(allRow, '多机范围首行提供 @全部主机');
+  assert.match(allRow.textContent, /全部主机/);
 
   // 3. 按 ArrowDown 切换到第 2 台（db-prod-02），按 Enter 插入 chip
   const downConsumed = composer.handleComposerKeydown({ key: 'ArrowDown', preventDefault() {} }, input);

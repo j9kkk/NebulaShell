@@ -25,13 +25,24 @@ const EXEC_MODE_LINES = {
 
 export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMode, linkedHosts, scopeHosts, mentions } = {}) {
   const modeLine = EXEC_MODE_LINES[execMode] || EXEC_MODE_LINES.manual;
+  const tagsOf = (h) => (Array.isArray(h.tags) ? h.tags.map((t) => String(t).trim()).filter(Boolean) : []);
   const scopeMetaLine = Array.isArray(scopeHosts) && scopeHosts.length
     ? '本会话主机范围详情：' + scopeHosts.map((h) => (
       `${h.name || h.hostId}`
       + (h.group ? `（目录：${h.group}）` : '')
       + (h.address ? ` [${h.address}]` : '')
+      + (tagsOf(h).length ? `（标签：${tagsOf(h).join('/')}）` : '')
       + (h.unreachable ? `（不可达：${h.errorText || '连接超时'}）` : '')
-    )).join('；') + '。可根据用户的自然语言描述（如地区、目录、环境、角色）匹配范围内的目标主机；若指令未指明目标且无法从范围唯一判定，必须先向用户反问确认，不得盲猜。严禁连接或操作上述允许范围之外的任何主机。'
+    )).join('；') + '。可根据用户的自然语言描述（如地区、目录、环境、角色、标签）匹配范围内的目标主机；若指令未指明目标且无法从范围唯一判定，必须先向用户反问确认，不得盲猜。严禁连接或操作上述允许范围之外的任何主机。'
+    : '';
+  // 生产标签(prod / production / 生产 / 线上)必须换来更保守的操作约束:
+  // 标签是用户在主机库里手工标的运维事实,不能只当装饰。
+  const isProdTag = (t) => /^(prod|prd|production|生产|线上|正式)$/i.test(String(t).trim());
+  const prodHosts = (Array.isArray(scopeHosts) ? scopeHosts : []).filter((h) => tagsOf(h).some(isProdTag));
+  const prodLine = prodHosts.length
+    ? `生产环境约束：${prodHosts.map((h) => h.name || h.hostId).join('、')} 属于生产（标签含生产类标记）。` +
+      '对这些主机的任何写操作必须先做只读确认（现状快照、目标路径、影响面），给出可回滚方案并取得用户明确同意后才执行；' +
+      '禁止执行不可逆或影响在线的操作（重启关键服务、清空数据、改防火墙/SSH 配置、批量删除），除非用户逐条确认并接受风险。'
     : '';
   const mentionLabels = Array.isArray(mentions)
     ? mentions.map((m) => {
@@ -44,7 +55,7 @@ export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMod
   const mentionLine = mentionLabels.length
     ? `用户在当前消息中通过 @ 明确点名了以下范围内主机：${mentionLabels.join('、')}（优先作为操作对象参考；若任务属于跨主机对比或联调，仍可按语义操作本会话允许范围内的其他主机）。`
     : '';
-  const extraLines = [scopeMetaLine, mentionLine].filter(Boolean);
+  const extraLines = [scopeMetaLine, prodLine, mentionLine].filter(Boolean);
   // 多主机:目标是一组主机,exec 必须用 host 参数指名;给定该参数即为多主机轮次。
   if (Array.isArray(linkedHosts) && linkedHosts.length) {
     return [
@@ -230,21 +241,37 @@ export async function runAgentTurn(ctx) {
     adapter.stepEnd?.(step, res);
   }
 
-  async function runExec(step, args) {
+  async function runExec(step, args, { initialRes = null, forced = null } = {}) {
     let cmd = String(args.cmd || '').trim();
     let edited = false;
     let confirmedTier = null;
     let password = null;
-    let res = await exec(step, { tool: AI_EXEC_TOOL, args });
+    // B-4：sudo 密码缓存按「目标主机会话」隔离。多机并发/串行时用 ctx.sessionId
+    // 会把 A 机的密码串到 B 机、或在 A 机失败时误删 B 机的缓存。
+    // 顺序：本次执行回执的 sessionId → 按 args.host 解析出的会话 → 未被改派时预检回执
+    // 的 sessionId → args.host 本身（确认卡改派主机后 args.host 才是新目标）→ 全局 ctx.sessionId。
+    // 改派后 initialRes 里带的是旧主机的 sessionId，必须让位给 sessionIdForHost，
+    // 否则密码会写进旧主机的缓存键。
+    let reassigned = false;
+    const sudoKey = () => (
+      res?.sessionId
+      || ctx.sessionIdForHost?.(args?.host)
+      || (!reassigned && initialRes?.sessionId)
+      || args?.host
+      || ctx.sessionId
+    );
+    let res = initialRes || await exec(step, { tool: AI_EXEC_TOOL, args });
     for (let round = 0; round < 8 && !aborted(); round++) {
       if (res.status === 'needs-confirm') {
-        const answer = await untilAbort(adapter.requestConfirm?.({
+        const answer = forced || await untilAbort(adapter.requestConfirm?.({
           ...res,
           cmd,
           step,
           signal,
           ...(ctx.scopeHosts ? { scopeHosts: ctx.scopeHosts } : {}),
         }), signal);
+        // 批量确认只对「这一轮的首条 needs-confirm」生效：后续改派/升档仍逐条问。
+        forced = null;
         if (aborted()) break;
         const d = answer || { decision: 'skip' };
         if (d.decision === 'skip') {
@@ -256,6 +283,8 @@ export async function runAgentTurn(ctx) {
         if (d.host || d.hostKey) {
           const nextHost = String(d.host || d.hostKey).trim();
           if (nextHost) {
+            // 记录改派：initialRes / 预检回执里的 sessionId 属于改派前的主机，不能再用作缓存键。
+            if (String(nextHost) !== String(args.host || '')) reassigned = true;
             args = { ...args, host: nextHost };
             step.args = { ...args, cmd };
             step.hostName = d.host || nextHost;
@@ -271,8 +300,9 @@ export async function runAgentTurn(ctx) {
         }
         confirmedTier = res.tier;
       } else if (res.status === 'needs-sudo-password') {
-        const cached = !res.error && sudoCache?.get(ctx.sessionId);
-        if (res.error) sudoCache?.delete(ctx.sessionId);
+        const key = sudoKey();
+        const cached = !res.error && sudoCache?.get(key);
+        if (res.error) sudoCache?.delete(key);
         if (cached && cached !== password) {
           password = cached;
         } else {
@@ -284,7 +314,7 @@ export async function runAgentTurn(ctx) {
             return '用户取消输入 sudo 密码，命令未执行。';
           }
           password = got.useSaved ? SAVED_PASSWORD : got.password;
-          if (got.remember) sudoCache?.set(ctx.sessionId, password);
+          if (got.remember) sudoCache?.set(key, password);
         }
       } else {
         break;
@@ -315,34 +345,177 @@ export async function runAgentTurn(ctx) {
     return edited ? '实际执行：' + cmd + '\n' + content : content;
   }
 
-  async function runToolCall(call) {
+  /// 只读工具：可在同一轮里并发（上限 5），互不依赖。
+  const READ_ONLY_TOOLS = new Set(['read_file', 'tail_file', 'search_file', 'list_dir', 'file_size', 'read_journal', 'host_info']);
+  const READ_CONCURRENCY = 5;
+  const alive = () => !aborted() && status === 'done';
+
+  function prepareToolCall(call) {
     const step = { id: call.id, tool: call.name, args: {}, status: 'running' };
     let args = null;
     try { args = call.arguments ? JSON.parse(call.arguments) : {}; } catch { args = null; }
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
       adapter.stepStart?.(step);
       finish(step, { status: 'error', message: '参数不是合法 JSON' });
-      return '工具参数不是合法 JSON，请重新生成这次调用。';
+      return { step, args: null, content: '工具参数不是合法 JSON，请重新生成这次调用。' };
     }
     step.args = args;
     if (args.host) step.hostName = String(args.host).trim();
     adapter.stepStart?.(step);
-    if (!KNOWN_TOOLS.has(call.name)) {
-      const res = { status: 'error', code: 'unsupported', message: '未知工具：' + call.name };
+    return { step, args };
+  }
+
+  async function runPrepared(prep, opts) {
+    const { step, args } = prep;
+    if (prep.content) return prep.content;
+    if (!KNOWN_TOOLS.has(step.tool)) {
+      const res = { status: 'error', code: 'unsupported', message: '未知工具：' + step.tool };
       finish(step, res);
-      return formatToolResult(call.name, args, res);
+      return formatToolResult(step.tool, args, res);
     }
-    if (call.name === 'read_terminal') {
+    if (step.tool === 'read_terminal') {
       const text = ctx.readTerminal ? String(ctx.readTerminal(args.lines) ?? '') : '';
       const res = { status: 'done', output: text || '（终端没有可读内容）' };
       finish(step, res);
-      return formatToolResult(call.name, args, res);
+      return formatToolResult(step.tool, args, res);
     }
-    if (call.name === AI_EXEC_TOOL) return runExec(step, args);
-    const res = await exec(step, { tool: call.name, args });
+    if (step.tool === AI_EXEC_TOOL) return runExec(step, args, opts);
+    const res = await exec(step, { tool: step.tool, args });
     trackScopeOutcome(step, args, res);
     finish(step, res);
-    return formatToolResult(call.name, args, res);
+    return formatToolResult(step.tool, args, res);
+  }
+
+  function isProdTarget(name) {
+    const want = String(name || '').replace(/^@/, '').trim().toLowerCase();
+    if (!want) return false;
+    const entry = (ctx.scopeHosts || []).find(
+      (h) => String(h?.name || h?.hostKey || h?.hostId || '').toLowerCase() === want,
+    );
+    const tags = Array.isArray(entry?.tags) ? entry.tags : [];
+    return tags.some((t) => /^(prod|prd|production|生产|线上|正式)$/i.test(String(t).trim()));
+  }
+
+  async function mapLimit(items, limit, fn) {
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < items.length) {
+        const cur = items[cursor++];
+        await fn(cur);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  }
+
+  /// 跑一轮工具调用：先识别「同一命令、多台非 prod 主机」的批量确认卡；
+  /// 只读工具按并发上限 5 并发；返回内容数组（严格按调用顺序）。
+  async function runToolCalls(calls) {
+    const items = calls.map((call) => prepareToolCall(call));
+    const contents = new Array(items.length).fill(null);
+
+    const execIdx = [];
+    items.forEach((it, i) => {
+      if (!it.content && it.args && calls[i].name === AI_EXEC_TOOL) execIdx.push(i);
+    });
+
+    let batch = null;
+    if (execIdx.length >= 2 && execIdx.length === items.length && typeof adapter.requestBatchConfirm === 'function') {
+      const cmds = new Set(execIdx.map((i) => String(items[i].args.cmd || '').trim()).filter(Boolean));
+      const hosts = execIdx.map((i) => String(items[i].args.host || '').replace(/^@/, '').trim());
+      const uniqHosts = new Set(hosts.map((h) => h.toLowerCase()).filter(Boolean));
+      // 铁律：prod / 高危 / 外联 / 差异参数 / 文件修改一律拆独立确认卡。
+      // 这里只把「非 prod 主机 + 同一条命令 + 后端判定普通档」的组交给批量卡。
+      if (cmds.size === 1 && uniqHosts.size === execIdx.length && uniqHosts.size === hosts.length) {
+        if (!hosts.some((h) => isProdTarget(h))) batch = { indices: execIdx, cmd: [...cmds][0], hosts };
+      }
+    }
+
+    if (batch) {
+      const prefetched = [];
+      for (const i of batch.indices) {
+        prefetched.push({ i, res: await exec(items[i].step, { tool: AI_EXEC_TOOL, args: items[i].args }) });
+        if (!alive()) break;
+      }
+      const allNormal = prefetched.length === batch.indices.length
+        && prefetched.every(({ res }) => res && res.status === 'needs-confirm' && (res.tier || 'normal') === 'normal');
+      const decision = allNormal
+        ? await untilAbort(adapter.requestBatchConfirm({
+          cmd: batch.cmd,
+          hosts: batch.hosts,
+          steps: batch.indices.map((i) => items[i].step),
+          scopeHosts: ctx.scopeHosts || [],
+          signal,
+        }), signal)
+        : null;
+
+      if (decision?.decision === 'abort' || aborted()) {
+        // 用户在批量确认卡等待期间中止:按「已中止」收束,不能记成「已跳过」——
+        // 跳过是用户对这条命令做的决定,中止是整轮被打断。
+        for (const { i } of prefetched) {
+          const p = items[i];
+          finish(p.step, { status: 'aborted' });
+          execs.push({
+            cmd: batch.cmd,
+            tier: 'normal',
+            decision: 'aborted',
+            status: 'aborted',
+            ...(p.step.hostName ? { host: p.step.hostName } : {}),
+          });
+          adapter.audit?.({ cmd: batch.cmd, tier: 'normal', decision: 'aborted' });
+          contents[i] = '用户已中止';
+        }
+      } else if (decision?.decision === 'skip') {
+        for (const { i } of prefetched) {
+          const p = items[i];
+          finish(p.step, { status: 'skipped' });
+          execs.push({ cmd: batch.cmd, tier: 'normal', decision: 'skipped', ...(p.step.hostName ? { host: p.step.hostName } : {}) });
+          adapter.audit?.({ cmd: batch.cmd, tier: 'normal', decision: 'skipped' });
+          contents[i] = '用户拒绝执行该命令。不要换一种写法重试同一操作，先询问用户或调整方案。';
+        }
+      } else {
+        const runSet = decision?.decision === 'run'
+          ? new Set((decision.hosts || []).map((h) => String(h).replace(/^@/, '').trim().toLowerCase()))
+          : null;
+        for (const { i, res } of prefetched) {
+          if (!alive()) { contents[i] = '用户已中止'; continue; }
+          const hostName = String(items[i].args.host || '').replace(/^@/, '').trim().toLowerCase();
+          if (runSet && !runSet.has(hostName)) {
+            // 批量卡上取消了这台主机：按「跳过」收束，单台结果与逐条跳过文案一致。
+            finish(items[i].step, { status: 'skipped' });
+            execs.push({ cmd: batch.cmd, tier: 'normal', decision: 'skipped', ...(items[i].step.hostName ? { host: items[i].step.hostName } : {}) });
+            contents[i] = '用户拒绝执行该命令。不要换一种写法重试同一操作，先询问用户或调整方案。';
+            continue;
+          }
+          // 「执行全部」= run；「逐台确认」= 不带 forced，各走各的确认卡。
+          const forced = decision?.decision === 'run' ? { decision: 'run' } : null;
+          contents[i] = await runExec(items[i].step, items[i].args, { initialRes: res, forced });
+        }
+      }
+      return contents;
+    }
+
+    // 串行 + 相邻只读块并发（上限 5），结果仍按调用顺序返回。
+    let i = 0;
+    while (i < items.length) {
+      if (!alive()) {
+        for (; i < items.length; i += 1) if (contents[i] == null) contents[i] = '用户已中止';
+        break;
+      }
+      const it = items[i];
+      if (!it.content && it.args && READ_ONLY_TOOLS.has(calls[i].name)) {
+        let j = i;
+        while (j < items.length && !items[j].content && items[j].args && READ_ONLY_TOOLS.has(calls[j].name)) j += 1;
+        const slice = items.slice(i, j);
+        await mapLimit(slice, READ_CONCURRENCY, async (prep) => {
+          contents[items.indexOf(prep)] = await runPrepared(prep);
+        });
+        i = j;
+        continue;
+      }
+      contents[i] = await runPrepared(it);
+      i += 1;
+    }
+    return contents;
   }
 
   // 回合内始终写开始时的那份历史：线程被清空或删除后，迟到的结果写进旧数组，不会污染新对话。
@@ -384,13 +557,13 @@ export async function runAgentTurn(ctx) {
       }
       if (msg.content || msg.toolCalls) history.push(msg);
       if (!msg.toolCalls) break;
-      for (const call of msg.toolCalls) {
-        if (aborted() || status !== 'done') break;
-        // 没有步数上限：一个回合里 AI 可以连续执行任意多条命令，中途只受「停止」打断。
-        const content = await runToolCall(call);
-        history.push({ role: 'tool', toolCallId: call.id, name: call.name, content });
+      // 没有步数上限：一个回合里 AI 可以连续执行任意多条命令，中途只受「停止」打断。
+      // 同一轮的只读调用并发（上限 5），exec 保持顺序，批量确认在 runToolCalls 内处理。
+      const contents = await runToolCalls(msg.toolCalls);
+      for (let i = 0; i < msg.toolCalls.length; i += 1) {
+        const call = msg.toolCalls[i];
+        history.push({ role: 'tool', toolCallId: call.id, name: call.name, content: contents[i] ?? '（未执行）' });
         steps.push({ id: call.id, tool: call.name });
-        if (status !== 'done') break;
       }
       if (status !== 'done') break;
     }

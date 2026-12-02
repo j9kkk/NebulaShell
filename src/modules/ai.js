@@ -1,5 +1,5 @@
 // AI 助手:流式对话、模型切换、设置弹窗、诊断
-import { $, api, askConfirm, askPrompt, closeModal, copyText, openModal, state, toast } from './core.js';
+import { $, api, askConfirm, askPrompt, closeModal, copyText, openModal, showCtxMenu, state, toast } from './core.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 import { icon } from '../shared/icons.js';
@@ -27,7 +27,8 @@ import {
   setComposerSegs,
 } from './ai-composer.js';
 import { commandBlockTargetStatus, getCommandBlockTarget, submitCommandBlock } from './terminal.js';
-import { renderMarkdown } from '../shared/markdown.js';
+import { addSnippetFromCmd } from './monitor.js';
+import { renderMarkdown, renderMarkdownBlocks } from '../shared/markdown.js';
 import { stripTerminalNoise } from '../shared/term-text.js';
 import { classifyCommandBlock } from '../shared/ai-command-blocks.js';
 import { AI_PRESETS, AI_SYSTEM_PROMPT } from '../shared/ai-presets.js';
@@ -367,10 +368,24 @@ export function endAiTurn(thread, token) {
   const pinned = nodes.filter((n) => n !== keep && n.classList.contains('ai-notice'));
   const others = nodes.filter((n) => n !== keep && !n.classList.contains('ai-notice'));
   const countIn = (sel) => others.reduce((n, x) => n + (x.matches(sel) ? 1 : x.querySelectorAll(sel).length), 0);
+  const collectIn = (sel) => others.flatMap((x) => (x.matches(sel) ? [x] : [...x.querySelectorAll(sel)]));
   const stepCount = countIn('.ai-step');
   // 没有工具步骤（模型直接作答）不折叠：一轮只有一条回复时，折叠块只是噪音。
   if (!stepCount) return;
   const execCount = countIn('.ai-step[data-tool="exec"]');
+  const failedCount = countIn('.ai-step[data-status="error"]');
+  // 多机回合：折叠头要点出「几台机器、几步、几步失败」（SPEC §7.2 #4）。
+  // 主机数取步骤行上的 @主机 徽标去重——每步都带自己那台，单机自然只有 1 个。
+  // 作用域声明条（`作用域：@a、@b（2 台·手动确认）`）声明的台数取二者较大值：
+  // 有主机一步都没跑成（不可达）时，徽标只能数到跑过的那几台。
+  const observedHosts = new Set(
+    collectIn('.ai-step-host')
+      .map((b) => String(b.textContent || '').replace(/^@/, '').trim().toLowerCase())
+      .filter(Boolean),
+  ).size;
+  const scopeBar = collectIn('.ai-scope-bar')[0];
+  const declaredHosts = Number((/(\d+)\s*台/.exec(scopeBar?.textContent || '') || [])[1] || 0);
+  const hostCount = Math.max(observedHosts, declaredHosts);
   const fold = document.createElement('div');
   fold.className = 'ai-turn-fold';
   const head = document.createElement('button');
@@ -379,7 +394,12 @@ export function endAiTurn(thread, token) {
   head.setAttribute('aria-expanded', 'false');
   head.innerHTML = icon('chevronDown', { size: 12 });
   const label = document.createElement('span');
-  label.textContent = `执行过程 · ${stepCount} 步${execCount ? `，${execCount} 条命令` : ''}`;
+  // 多机：`执行过程 · 3 台主机 · 9 步（1 失败）`；单机：`执行过程 · N 步，M 条命令`。
+  // 多机已经有「主机数 + 步数 + 失败数」三个维度，再叠命令数会把 260px 宽度撑爆。
+  const hostsPart = hostCount > 1 ? `${hostCount} 台主机 · ` : '';
+  const cmdPart = hostCount > 1 || !execCount ? '' : `，${execCount} 条命令`;
+  const failPart = failedCount ? `（${failedCount} 失败）` : '';
+  label.textContent = `执行过程 · ${hostsPart}${stepCount} 步${failPart}${cmdPart}`;
   head.appendChild(label);
   const body = document.createElement('div');
   body.className = 'ai-turn-fold-body';
@@ -449,6 +469,7 @@ function discardHolder(h) {
   h.discarded = true;
   clearTimeout(h.idleTimer);
   if (h.raf) { cancelAnimationFrame(h.raf); h.raf = 0; }
+  if (h.thinkRaf) { cancelAnimationFrame(h.thinkRaf); h.thinkRaf = 0; }
   api('ai:abort', { requestId: h.id }).catch(() => {});
   h.resolve({ ok: true, aborted: true, text: h.acc });
 }
@@ -735,15 +756,19 @@ export function renderAiThreadBar() {
   const thread = activeAiThread();
   const toggleBtn = $('#ai-drawer-toggle');
   const countBadge = $('#ai-thread-count-badge');
+  const titleEl = $('#ai-thread-title');
   if (!thread) {
     if (toggleBtn) {
       toggleBtn.title = '全部历史对话';
       toggleBtn.classList.remove('has-busy', 'has-unread');
     }
+    if (titleEl) titleEl.textContent = '新对话';
     if (countBadge) countBadge.classList.remove('visible');
     return;
   }
   const baseTitle = thread.title || '新对话';
+  // 会话标题条:左半边显示当前活动会话标题(单行省略,完整标题进 title)
+  if (titleEl) titleEl.textContent = baseTitle;
   const nonActiveBusy = [...state.aiThreads.values()].some((th) => th.id !== state.activeThreadId && !!threadBusy(th));
   const nonActiveUnread = [...state.aiThreads.values()].some((th) => th.id !== state.activeThreadId && !!th.unread);
   if (toggleBtn) {
@@ -774,6 +799,134 @@ export function refreshThreadUi() {
   refreshAgentHostBar();
   refreshThreadScopeChips();
   updateAiContextIndicator();
+  refreshAiEmptyGuide();
+}
+
+/// 切到 AI 页签 / 打开右侧 AI 面板后把焦点交给输入框。
+/// 抽屉展开时不抢 —— 那时用户是在管理历史会话,焦点该留在抽屉里。
+/// 面板展开有 320ms 的宽度/可见性过渡,过渡期内 focus 会落空,所以
+/// 下一帧先试一次,过渡收尾再补一次;期间用户若已把焦点放到别处就不抢。
+///
+/// triggerEl: 打开面板的那次点击落在哪个控件上(顶栏 AI 钮 / 左轨 AI 钮 …)。
+/// 鼠标点击先把焦点交给触发器,而触发器在 #ai-panel 之外 —— 它是「打开动作」
+/// 的一部分,不属于「用户主动移到面板外的控件」。不豁免的话 tryFocus 会被
+/// 自己的触发器拦掉,面板打开后输入框永远拿不到焦点。
+export function focusAiInput(triggerEl = null) {
+  if (isAiDrawerOpen()) return;
+  const input = $('#ai-input');
+  if (!input || typeof input.focus !== 'function') return;
+  const tryFocus = () => {
+    if (isAiDrawerOpen()) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    // 用户已经把焦点放到面板外的实际控件(终端、设置框)时不再抢;
+    // body / 空焦点 / 打开面板的触发器说明没有别的真实落点,照常聚焦。
+    const inPanel = active && $('#ai-panel')?.contains?.(active);
+    if (active && active !== input && active !== document.body && active !== triggerEl && !inPanel) return;
+    input.focus();
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tryFocus);
+  else tryFocus();
+  if (typeof setTimeout === 'function') setTimeout(tryFocus, 360);
+}
+
+// 空对话态的场景引导卡:按 scope 分「关联主机」与「纯对话」两套。
+// 只填草稿不自动发送 —— 用户还能改一句再按回车。
+const EMPTY_GUIDES = {
+  host: {
+    sub: '支持 @ 文件、/ 运维指令或直接点选任务',
+    cards: [
+      { icon: 'zap', t: '排查服务报错与日志', d: '聚合 journalctl 与 Nginx error.log', prompt: '排查最近 5 分钟的服务报错：先看 journalctl 里的异常记录，再定位 Nginx error.log 中的报错。' },
+      { icon: 'activity', t: '定位高负载与瓶颈', d: '分析 top / iostat 与连接数', prompt: '主机负载偏高，请对比 top、iostat 与连接数，定位是 CPU、IO 还是网络瓶颈。' },
+      { icon: 'terminal', t: '端口与网络连通性检查', d: '核对 ss -tulpn 与上游可达性', prompt: '检查端口监听与上游连通性：核对 ss -tulpn 的监听状态，并验证上游地址是否可达。' },
+    ],
+  },
+  chat: {
+    sub: '未关联主机，可直接提问或 @ 一台主机',
+    cards: [
+      { icon: 'terminal', t: '解释一段命令', d: '贴出命令或报错，逐段拆解', prompt: '请逐段解释下面这条命令的作用与风险：\n' },
+      { icon: 'zap', t: '生成安全运维脚本', d: '带注释、幂等与回滚说明', prompt: '帮我写一个带注释、可重复执行且有回滚说明的运维脚本：\n' },
+      { icon: 'sparkles', t: '梳理排障思路', d: '从现象到验证步骤', prompt: '我把现象描述一下，请给出一步步的排障思路与验证命令：\n' },
+    ],
+  },
+  // 多机协同：范围 ≥ 2 台时用跨机对比/联调任务替代单机排障卡。
+  multi: {
+    sub: '多机协同 · 结果会按主机对齐汇总',
+    cards: [
+      { icon: 'activity', t: '横向对比负载与磁盘', d: '按主机对齐 CPU / IO / 磁盘占用', prompt: '请横向对比所选主机的负载与磁盘占用：CPU、内存、磁盘使用率和 IO 等指标按主机列成对照表。' },
+      { icon: 'server', t: '跨机检查统一服务状态', d: '同一服务的进程与端口逐台核对', prompt: '逐台检查所选主机上统一服务的运行状态：进程、监听端口与最近的错误日志，最后按主机汇总差异。' },
+      { icon: 'file', t: '比对关键配置文件差异', d: '同一路径的配置逐台 diff', prompt: '请比对所选主机上关键配置文件的差异：先读取同一路径的配置文件，再按主机列出差异项与影响。' },
+    ],
+  },
+};
+
+/// 空对话引导卡的挂载点:只在「当前会话没有任何消息且未在生成」时存在,
+/// 首句发出后 refreshThreadUi 会把它摘掉。
+/// 引导卡的内容跟着 scope 走(纯对话 / 单机 / 多机三套),所以用签名缓存:
+/// 用户在会话里改了主机范围,签名一变就整块重建 —— 否则空态会一直停在
+/// 进会话时的那一套卡片上(改了范围却还是「解释一段命令」)。
+export function refreshAiEmptyGuide() {
+  const thread = activeAiThread();
+  const container = thread?.containerEl;
+  if (!container) return;
+  const existing = container.querySelector?.('.ai-empty-guide');
+  const show = !!thread && (thread.history?.length || 0) === 0 && !threadBusy(thread);
+  if (!show) {
+    existing?.remove?.();
+    return;
+  }
+  const sig = emptyGuideSignature(thread);
+  if (existing) {
+    if (existing.dataset?.scopeSig === sig) return;
+    existing.remove?.();
+  }
+  const el = buildEmptyGuide(thread);
+  el.dataset.scopeSig = sig;
+  container.appendChild(el);
+}
+
+/// 引导卡签名 = 模式(纯对话/单机/多机) + 范围内主机 key(有序)。
+function emptyGuideSignature(thread) {
+  const scope = threadScope(thread, state.hosts);
+  const mode = scope.length >= 2 ? 'multi' : (scope.length ? 'host' : 'chat');
+  return `${mode}:${scope.slice().map(String).sort().join(',')}`;
+}
+
+function buildEmptyGuide(thread) {
+  const scope = threadScope(thread, state.hosts);
+  const hostMode = scope.length > 0;
+  const multiMode = scope.length >= 2;
+  const preset = multiMode ? EMPTY_GUIDES.multi : (hostMode ? EMPTY_GUIDES.host : EMPTY_GUIDES.chat);
+  const summary = scopeSummary(scope, state.hosts);
+  const names = scope.map((k) => hostLabelOf((state.hosts || []).find((h) => hostKeyOf(h) === k)) || k);
+  // 多机抬头：首台、次台 +M（与抽屉行「首台 +N」同一套口径）
+  const head = multiMode
+    ? `多机协同 · 已选 ${scope.length} 台（${names.slice(0, 2).join('、')}${names.length > 2 ? ` +${names.length - 2}` : ''}）`
+    : (hostMode ? `已关联 ${summary.label || thread.hostName || scope[0]}` : '纯对话');
+  const el = document.createElement('div');
+  el.className = 'ai-empty-guide';
+  el.innerHTML = '<div class="ai-empty-head">'
+    + `<span class="ai-empty-ico">${icon(hostMode ? 'sparkles' : 'messageSquare', { size: 15 })}</span>`
+    + `<div><div class="ai-empty-title">${escapeHtml(head)}</div><div class="ai-empty-sub">${escapeHtml(preset.sub)}</div></div>`
+    + '</div>';
+  const prompts = document.createElement('div');
+  prompts.className = 'ai-empty-prompts';
+  for (const card of preset.cards) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ai-empty-card';
+    btn.innerHTML = `<span class="ai-empty-card-ico">${icon(card.icon, { size: 14 })}</span>`
+      + `<div class="ai-empty-card-body"><div class="ai-empty-card-t">${escapeHtml(card.t)}</div>`
+      + `<div class="ai-empty-card-d">${escapeHtml(card.d)}</div></div>`;
+    btn.addEventListener('click', () => {
+      const input = $('#ai-input');
+      if (input) setComposerSegs(card.prompt, input);
+      focusAiInput();
+      updateAiContextIndicator();
+    });
+    prompts.appendChild(btn);
+  }
+  el.appendChild(prompts);
+  return el;
 }
 
 function formatThreadTime(ts) {
@@ -817,6 +970,8 @@ export function openAiDrawer() {
     group: 'floating',
     el: drawer,
     triggers: toggleBtn ? [toggleBtn] : [],
+    // 抽屉里的行菜单 / ⋯ 菜单挂在 body 的 #ctx-menu:点菜单不能把抽屉一起收掉。
+    allowOutside: () => ['#ctx-menu', '#ctx-sub'],
     closeOnResize: false,
     close: ({ focusTrigger } = {}) => {
       drawer.classList.add('hidden');
@@ -861,8 +1016,23 @@ export function renderAiDrawer(kw = '') {
   const query = (kw || '').trim().toLowerCase();
   const allThreads = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   const filtered = query
-    ? allThreads.filter((th) => `${th.title || ''} ${th.hostName || ''}`.toLowerCase().includes(query))
+    ? allThreads.filter((th) => {
+      // 全主机搜索：标题、当前主机名，以及范围内任一主机的名称/地址/标签都参与匹配。
+      const scopeKeys = threadScope(th, state.hosts);
+      const hostText = scopeKeys.map((k) => {
+        const h = (state.hosts || []).find((x) => hostKeyOf(x) === k);
+        if (!h) return k;
+        return [h.name, h.host, h.ip, ...(Array.isArray(h.tags) ? h.tags : [])].filter(Boolean).join(' ');
+      }).join(' ');
+      return `${th.title || ''} ${th.hostName || ''} ${hostText}`.toLowerCase().includes(query);
+    })
     : allThreads;
+
+  // 抽屉头计数:过滤态显示「命中 / 总数」,与列表内容始终对得上。
+  const countEl = $('#ai-drawer-count');
+  if (countEl) {
+    countEl.textContent = query ? `${filtered.length} / ${allThreads.length}` : String(allThreads.length);
+  }
 
   list.innerHTML = '';
   if (!allThreads.length) {
@@ -875,94 +1045,227 @@ export function renderAiDrawer(kw = '') {
   }
 
   const activeId = state.activeThreadId;
-  for (const th of filtered) {
-    const isActive = th.id === activeId;
-    const isBusy = !!threadBusy(th);
-    const isUnread = !!th.unread;
-    const safeTitle = escapeHtml(th.title || '新对话');
-    const msgCount = (th.history && th.history.length) || 0;
-    const timeStr = formatThreadTime(th.updatedAt);
-
-    const card = document.createElement('div');
-    card.className = 'ai-drawer-card' + (isActive ? ' active' : '') + (isBusy ? ' busy' : '') + (isUnread ? ' unread' : '');
-    card.dataset.threadId = th.id;
-    card.tabIndex = 0;
-    card.setAttribute('role', 'button');
-    card.title = `${th.title || '新对话'}\n点击切换到此对话`;
-
-    let badges = [];
-    const sc = threadScope(th, state.hosts);
-    if (sc.length === 0) {
-      badges.push('<span class="ai-drawer-badge chat" title="纯对话：未选主机">纯对话</span>');
-    } else if (sc.length === 1) {
-      const hName = scopeSummary(sc, state.hosts).label || th.hostName || sc[0];
-      const isHostConnected = [...(state.sessions?.values?.() || [])].some((s) => s?.status === 'connected' && hostKeyOf(s.host) === sc[0]);
-      const dotClass = isHostConnected ? 'connected' : 'idle';
-      badges.push(`<span class="ai-drawer-badge host" title="主机范围: ${escapeHtml(hName)}"><span class="dot ${dotClass}"></span><span class="t">${escapeHtml(hName)}</span></span>`);
-    } else {
-      badges.push(`<span class="ai-drawer-badge host" title="会话可操作范围"><span class="dot connected"></span><span class="t">${sc.length} 台可操作</span></span>`);
-    }
-    if (isBusy) {
-      badges.push('<span class="ai-drawer-badge busy">生成中…</span>');
-    } else if (isUnread) {
-      badges.push('<span class="ai-drawer-badge unread">新回复</span>');
-    }
-    const badgeHtml = badges.join('');
-
-    card.innerHTML = `
-      <div class="ai-drawer-card-top">
-        <span class="ai-drawer-card-title">${safeTitle}</span>
-        <span class="ai-drawer-badges">${badgeHtml}</span>
-      </div>
-      <div class="ai-drawer-card-meta">
-        <span class="ai-drawer-card-info">${msgCount} 条对话 · ${timeStr}</span>
-        <div class="ai-drawer-card-actions">
-          <button type="button" class="ai-drawer-btn-rename" data-rename-thread="${escapeHtml(th.id)}" title="重命名" aria-label="重命名对话">${icon('pencil', { size: 13 })}</button>
-          <button type="button" class="ai-drawer-btn-del" data-del-thread="${escapeHtml(th.id)}" title="删除对话" aria-label="删除对话">${icon('trash', { size: 13 })}</button>
-        </div>
-      </div>
-    `;
-
-    card.addEventListener('click', (e) => {
-      if (e.target.closest?.('.ai-drawer-btn-rename, .ai-drawer-btn-del')) return;
-      switchAiThread(th.id);
-      closeAiDrawer();
-      $('#ai-input')?.focus();
-    });
-
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        switchAiThread(th.id);
-        closeAiDrawer();
-        $('#ai-input')?.focus();
-      }
-    });
-
-    const renameBtn = card.querySelector('.ai-drawer-btn-rename');
-    renameBtn?.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const currentTitle = th.title || '新对话';
-      const newName = await askPrompt('请输入新的对话标题', {
-        title: '重命名对话',
-        value: currentTitle,
-        password: false,
-        placeholder: '输入新的对话标题',
-        okText: '确定',
-      });
-      if (newName != null && newName.trim()) {
-        renameAiThread(th.id, newName.trim());
-      }
-    });
-
-    const delBtn = card.querySelector('.ai-drawer-btn-del');
-    delBtn?.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      await requestDeleteAiThread(th.id);
-    });
-
-    list.appendChild(card);
+  // 四段轻分组:已置顶 / 今天 / 最近 7 天 / 更早。分组头是纯文本,不参与行交互。
+  for (const [group, label] of THREAD_GROUPS) {
+    const rows = filtered.filter((th) => threadGroupOf(th) === group);
+    if (!rows.length) continue;
+    const title = document.createElement('div');
+    title.className = 'ai-drawer-group-title';
+    title.textContent = label;
+    list.appendChild(title);
+    for (const th of rows) list.appendChild(buildThreadRow(th, activeId));
   }
+}
+
+const THREAD_GROUPS = [
+  ['pinned', '已置顶'],
+  ['today', '今天'],
+  ['week', '最近 7 天'],
+  ['older', '更早'],
+];
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/// 会话落在哪一段:置顶优先,其后按最近更新时间分今天 / 7 天内 / 更早。
+export function threadGroupOf(th, now = Date.now()) {
+  if (th?.pinned) return 'pinned';
+  const ts = th?.updatedAt || th?.createdAt || 0;
+  if (!ts) return 'older';
+  if (new Date(ts).toDateString() === new Date(now).toDateString()) return 'today';
+  return now - ts < WEEK_MS ? 'week' : 'older';
+}
+
+/// 单行会话(无外框紧凑行)。常态 0 颗按钮;悬浮/聚焦时右侧才露一颗 ⋯。
+function buildThreadRow(th, activeId) {
+  const isActive = th.id === activeId;
+  const isBusy = !!threadBusy(th);
+  const isUnread = !!th.unread;
+  const msgCount = (th.history && th.history.length) || 0;
+
+  const row = document.createElement('div');
+  row.className = 'ai-drawer-row' + (isActive ? ' active' : '') + (isBusy ? ' busy' : '') + (isUnread ? ' unread' : '');
+  row.dataset.threadId = th.id;
+  row.tabIndex = 0;
+  row.setAttribute('role', 'listitem');
+  row.title = `${th.title || '新对话'}\n点击切换到此对话,右键或 ⋯ 打开操作菜单`;
+
+  const body = document.createElement('div');
+  body.className = 'ai-drawer-row-body';
+  const top = document.createElement('div');
+  top.className = 'ai-drawer-row-top';
+  // 行首:置顶钉 + 标题 + 范围标签。整行一次写入,免去逐节点拼装的兼容分支。
+  top.innerHTML = (th.pinned ? `<span class="ai-drawer-pin" title="已置顶">${icon('pin', { size: 11 })}</span>` : '')
+    + `<span class="ai-drawer-row-title">${escapeHtml(th.title || '新对话')}</span>`
+    + scopeTagHtml(th, msgCount);
+
+  const meta = document.createElement('div');
+  meta.className = 'ai-drawer-row-meta';
+  const metaText = document.createElement('span');
+  metaText.className = 'ai-drawer-row-meta-text';
+  metaText.textContent = `${msgCount} 条对话 · ${formatThreadTime(th.updatedAt)}` + (isBusy ? ' · 生成中…' : (isUnread ? ' · 新回复' : ''));
+  meta.appendChild(metaText);
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'ai-drawer-row-more';
+  more.title = '会话操作';
+  more.setAttribute('aria-label', '会话操作');
+  more.innerHTML = icon('dots', { size: 13 });
+  meta.appendChild(more);
+
+  body.appendChild(top);
+  body.appendChild(meta);
+  row.appendChild(body);
+
+  const openMenu = (event) => {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    row.classList.add('menu-open');
+    const r = (event?.currentTarget || row).getBoundingClientRect?.() || { right: 0, bottom: 0 };
+    openThreadRowMenu(th, r.right - 4, r.bottom + 4, more, () => row.classList.remove('menu-open'));
+  };
+  more.addEventListener('click', openMenu);
+  row.addEventListener('contextmenu', openMenu);
+  more.addEventListener('click', (e) => e.stopPropagation());
+
+  const activate = () => {
+    switchAiThread(th.id);
+    closeAiDrawer();
+    $('#ai-input')?.focus();
+  };
+  row.addEventListener('click', (e) => {
+    if (e.target.closest?.('.ai-drawer-row-more')) return;
+    activate();
+  });
+  row.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      activate();
+    }
+  });
+  return row;
+}
+
+/// 行内范围标签:纯对话 / 单主机名 / 「首台 +N」+ 三色状态点。无外框、极轻。
+function scopeTagHtml(th, msgCount) {
+  const sc = threadScope(th, state.hosts);
+  if (!sc.length) return '<span class="ai-drawer-host-tag chat"><span class="t">纯对话</span></span>';
+  const connectedKeys = new Set(
+    [...(state.sessions?.values?.() || [])]
+      .filter((s) => s?.status === 'connected')
+      .map((s) => hostKeyOf(s?.host))
+      .filter(Boolean),
+  );
+  for (const link of state.aiLinks?.values?.() || []) {
+    if (link?.status === 'connected' && (link.hostKey || link.hostId)) connectedKeys.add(link.hostKey || link.hostId);
+  }
+  const isConn = (k) => connectedKeys.has(k);
+  if (sc.length === 1) {
+    const hName = scopeSummary(sc, state.hosts).label || th.hostName || sc[0];
+    return `<span class="ai-drawer-host-tag" title="主机范围: ${escapeHtml(hName)}"><span class="dot ${isConn(sc[0]) ? 'connected' : 'idle'}"></span><span class="t">${escapeHtml(hName)}</span></span>`;
+  }
+  // 多机：首台 +N；状态点按整体连接态三色（全连绿 / 部分黄 / 全断灰）
+  const firstKey = sc[0];
+  const firstHost = (state.hosts || []).find((h) => hostKeyOf(h) === firstKey);
+  const firstName = (firstHost && (hostLabelOf(firstHost) || firstHost.name)) || th.hostName || firstKey;
+  const joined = sc.filter(isConn).length;
+  const dotCls = joined === sc.length ? 'connected' : (joined > 0 ? 'warn' : 'idle');
+  const label = `${escapeHtml(firstName)} +${sc.length - 1}`;
+  const fullNames = sc.map((k) => {
+    const h = (state.hosts || []).find((x) => hostKeyOf(x) === k);
+    return (h && (hostLabelOf(h) || h.name)) || k;
+  }).join('、');
+  return `<span class="ai-drawer-host-tag multi" title="主机范围: ${escapeHtml(fullNames)}"><span class="dot ${dotCls}"></span><span class="t">${label}</span></span>`;
+}
+
+/// 会话行统一菜单(右键与 ⋯ 共用):重命名 / 清空当前对话(仅活动行) / 删除。
+function openThreadRowMenu(th, x, y, trigger, onClosed) {
+  showCtxMenu(x, y, [
+    { label: '重命名', command: 'ai.thread.rename', run: () => renameThreadInline(th.id) },
+    {
+      label: '清空当前对话',
+      command: 'ai.thread.clear',
+      disabled: th.id !== state.activeThreadId,
+      reason: '只能清空当前活动对话',
+      run: () => (th.id === state.activeThreadId ? requestClearAiThread() : null),
+    },
+    '-',
+    { label: '删除对话', command: 'ai.thread.delete', danger: true, run: () => requestDeleteAiThread(th.id) },
+  ], {
+    trigger,
+    label: '会话菜单',
+    // 菜单不管怎么关(选项 / 点外 / Esc)都要把行的 .menu-open 复位:
+    // 只监听 pointerdown 会让 Esc 关掉的菜单留下一颗常驻的 ⋯ 钮。
+    onClose: () => onClosed?.(),
+  });
+}
+
+async function renameThreadInline(id) {
+  const th = state.aiThreads.get(id);
+  if (!th) return;
+  const newName = await askPrompt('请输入新的对话标题', {
+    title: '重命名对话',
+    value: th.title || '新对话',
+    password: false,
+    placeholder: '输入新的对话标题',
+    okText: '确定',
+  });
+  if (newName != null && newName.trim()) renameAiThread(id, newName.trim());
+}
+
+/// 抽屉头 ⋯ 菜单:清空当前对话 / 清理空对话 / 清空非置顶历史(P0 只做前端已有动作)。
+export function openDrawerMoreMenu(trigger) {
+  const btn = trigger || $('#ai-drawer-more');
+  const r = btn?.getBoundingClientRect?.() || { right: 0, bottom: 0 };
+  // 禁用态必须与真正会删的集合一致:活动会话不会被清理,就不能把它算成「可清理」,
+  // 否则按钮可点、点完只弹一句「没有可清理的空对话」。
+  const act = activeAiThread();
+  const victimsOf = (pred) => [...state.aiThreads.values()]
+    .filter((th) => th !== act && !threadBusy(th) && pred(th));
+  const emptyCount = victimsOf((th) => !th.history?.length).length;
+  const unpinnedCount = victimsOf((th) => !th.pinned).length;
+  showCtxMenu(r.right - 4, r.bottom + 4, [
+    { label: '清空当前对话', command: 'ai.thread.clear', run: () => requestClearAiThread() },
+    {
+      label: '清理空对话',
+      command: 'ai.thread.purgeEmpty',
+      disabled: emptyCount === 0,
+      reason: '没有可清理的空对话',
+      run: () => purgeEmptyThreads(),
+    },
+    {
+      label: '清空非置顶历史',
+      command: 'ai.thread.purgeUnpinned',
+      disabled: unpinnedCount === 0,
+      reason: '没有可清理的非置顶对话',
+      run: () => purgeUnpinnedThreads(),
+    },
+  ], { trigger: btn, label: '更多管理操作' });
+}
+
+function purgeEmptyThreads() {
+  const act = activeAiThread();
+  const victims = [...state.aiThreads.values()].filter((th) => th !== act && !th.history?.length && !threadBusy(th));
+  if (!victims.length) return toast('没有可清理的空对话', 'info');
+  let removed = 0;
+  for (const th of victims) {
+    if (state.aiThreads.size <= 1) break;
+    deleteAiThread(th.id);
+    removed += 1;
+  }
+  if (removed) toast(`已清理 ${removed} 个空对话`, 'success');
+}
+
+function purgeUnpinnedThreads() {
+  const act = activeAiThread();
+  const victims = [...state.aiThreads.values()].filter((th) => th !== act && !th.pinned && !threadBusy(th));
+  if (!victims.length) return toast('没有可清理的历史对话', 'info');
+  let removed = 0;
+  for (const th of victims) {
+    if (state.aiThreads.size <= 1) break;
+    deleteAiThread(th.id);
+    removed += 1;
+  }
+  if (removed) toast(`已清理 ${removed} 个非置顶对话`, 'success');
 }
 
 /// 会话与终端命令窗口解耦:终端触发 AI 操作(选区解释/报错诊断)只发往当前活动 AI 会话,
@@ -1071,7 +1374,7 @@ export function refreshThreadScopeChips(thread = activeAiThread()) {
   }
 }
 
-export function setAiBody(bubble, text, { md = false, mentions = [], thread = null } = {}) {
+export function setAiBody(bubble, text, { md = false, mentions = [], thread = null, incremental = false } = {}) {
   const body = aiBodyOf(bubble);
   if (!body) return;
   bubble.__raw = String(text ?? '');
@@ -1080,16 +1383,59 @@ export function setAiBody(bubble, text, { md = false, mentions = [], thread = nu
   }
   // 默认只有助手侧渲染 Markdown;用户输入不当 Markdown 解析,原样展示。\n  // 程序构造的 prompt(诊断/解释)本身含围栏代码块,走 md 分支。
   if (bubble.dataset.role === 'assistant' || md) {
+    // 流式增量:按块切片,已闭合的前置块 DOM 冻结,只重写末尾活跃块。
+    // 不这么做时每帧全量重写 .ai-body,长文会持续抖动、划词被取消、横滚位置被重置。
+    if (incremental) {
+      const blocks = renderMarkdownBlocks(text, { renderCodeBlock: (block) => renderAiCodeBlock(bubble, block) });
+      bubble.__codeBlocks = blocks.codeBlocks;
+      applyStreamBlocks(body, blocks.blocks);
+      return;
+    }
     const rendered = renderMarkdown(text, { renderCodeBlock: (block) => renderAiCodeBlock(bubble, block) });
     bubble.__codeBlocks = rendered.codeBlocks;
+    body.__blocks = null;
+    body.__blockHtml = null;
     body.innerHTML = rendered.html;
   } else {
     bubble.__codeBlocks = [];
+    body.__blocks = null;
     if (Array.isArray(mentions) && mentions.length) {
       renderUserBodyWithMentions(body, text, mentions, thread || activeAiThread());
     } else {
       body.textContent = text;
     }
+  }
+}
+
+/// 增量写入块级切片:块一一对应 .ai-block 节点,已闭合的块只要 HTML 没变
+/// 就原地不动(用户正在划的词、代码块的横向滚动位置都保住)。
+/// 末尾活跃块带 .ai-block-active,配合 120ms 轻渐显(CSS 尊重 reduced-motion)。
+function applyStreamBlocks(body, blocks) {
+  const nodes = body.__blocks || (body.__blocks = []);
+  const htmls = body.__blockHtml || (body.__blockHtml = []);
+  const doc = body.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  for (let i = 0; i < blocks.length; i++) {
+    const { html, closed } = blocks[i];
+    let node = nodes[i];
+    if (!node) {
+      node = doc.createElement('div');
+      node.className = 'ai-block';
+      body.appendChild(node);
+      nodes[i] = node;
+      htmls[i] = null;
+    }
+    if (closed && htmls[i] === html) {
+      node.classList.remove('ai-block-active');
+      continue;
+    }
+    node.innerHTML = html;
+    htmls[i] = html;
+    node.classList.toggle('ai-block-active', !closed);
+  }
+  while (nodes.length > blocks.length) {
+    const extra = nodes.pop();
+    htmls.pop();
+    extra?.remove?.();
   }
 }
 
@@ -1136,7 +1482,8 @@ function renderAiCodeBlock(bubble, block) {
   const actions = executable
     ? `<button type="button" class="ai-code-execute" data-ai-code-action="execute" title="${escapeHtml(title)}"${disabled}>执行</button>` +
       `<details class="ai-code-menu"><summary title="更多命令操作" aria-label="更多命令操作">▾</summary>` +
-      `<div class="ai-code-menu-items"><button type="button" data-ai-code-action="insert" title="${escapeHtml(insertTitle)}"${disabled}>仅填入终端</button></div></details>`
+      `<div class="ai-code-menu-items"><button type="button" data-ai-code-action="insert" title="${escapeHtml(insertTitle)}"${disabled}>仅填入终端</button>` +
+      `<button type="button" data-ai-code-action="snippet" title="把这段命令存进常用命令">存为常用命令</button></div></details>`
     : '';
   return `<div class="ai-code-block" data-code-index="${block.index}">` +
     `<div class="ai-code-toolbar"><span class="ai-code-language">${escapeHtml(block.language || '代码')}</span>` +
@@ -1172,11 +1519,16 @@ export function refreshAiCodeActions(bubble) {
 
 export async function handleAiCodeAction(bubble, index, action) {
   const block = bubble.__codeBlocks?.[index];
-  if (!block || !['copy', 'execute', 'insert'].includes(action)) return;
+  if (!block || !['copy', 'execute', 'insert', 'snippet'].includes(action)) return;
   const text = block.text;
   if (action === 'copy') {
     const ok = await copyText(text);
     toast(ok ? '已复制代码块' : '复制失败：剪贴板不可用', ok ? 'success' : 'error');
+    return;
+  }
+  // 存为常用命令:直通常用命令的创建流程(命名确认 → 落盘 → 提示),不依赖终端。
+  if (action === 'snippet') {
+    await addSnippetFromCmd(text);
     return;
   }
   const status = aiCodeAvailability(bubble, block);
@@ -1260,6 +1612,8 @@ export function bindAiCodeActions() {
 const AI_STICK_THRESHOLD = 24;
 
 let aiPinned = true;
+// 「有新内容」态:未贴底时流式又吐了新内容 → 回底按钮展开成胶囊并亮呼吸点。
+let aiHasNew = false;
 // 平滑滚动进行中,途中位置不在底部属预期,scroll 事件不参与贴底判定;
 // 用户滚轮/按下/按键会清零该窗口,把滚动意图交还给用户。
 let aiSmoothUntil = 0;
@@ -1272,7 +1626,22 @@ function aiSyncScrollButton(box = $('#ai-messages')) {
   const btn = $('#ai-scroll-bottom');
   if (!btn) return;
   // display:none 面板里三个高度都是 0:视为贴底,按钮保持隐藏
-  btn.classList.toggle('show', box.clientHeight > 0 && !aiAtBottom(box));
+  const detached = box.clientHeight > 0 && !aiAtBottom(box);
+  btn.classList.toggle('show', detached);
+  if (detached && aiHasNew) btn.dataset.hasNew = 'true';
+  else delete btn.dataset.hasNew;
+  btn.setAttribute('aria-label', detached && aiHasNew ? '有新内容,回到底部' : '回到底部');
+}
+
+/// 用户在下方有未读生成内容:只在没贴底时点亮胶囊,贴底则无需打扰。
+export function aiMarkNewContent() {
+  if (aiPinned) return;
+  aiHasNew = true;
+  aiSyncScrollButton($('#ai-messages'));
+}
+
+function aiClearNewContent() {
+  aiHasNew = false;
 }
 
 /// 内容写入后的统一收口:贴底才跟随,不打扰上滚阅读的用户。
@@ -1293,6 +1662,8 @@ export function aiStickScroll() {
     // 即时跳转:平滑动画会被下一帧流式写入反复打断,反而卡顿
     box.scrollTop = box.scrollHeight;
   }
+  // 贴底跟随生效 = 没有"没看到的新内容"了
+  if (aiPinned) aiClearNewContent();
   aiSyncScrollButton(box);
 }
 
@@ -1301,6 +1672,7 @@ export function aiForceStickScroll({ smooth = false } = {}) {
   const box = $('#ai-messages');
   if (!box) return;
   aiPinned = true;
+  aiClearNewContent();
   if (box.clientHeight === 0) return; // 隐藏面板:重开时 aiStickScroll 补齐
   if (smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
     aiSmoothUntil = performance.now() + 450;
@@ -1325,6 +1697,7 @@ export function bindAiScroll() {
   box.addEventListener('scroll', () => {
     if (performance.now() < aiSmoothUntil) return;
     aiPinned = aiAtBottom(box);
+    if (aiPinned) aiClearNewContent();
     const th = activeAiThread();
     if (th) {
       th.scroll = { top: box.scrollTop, pinned: aiPinned };
@@ -1390,8 +1763,6 @@ export function renderAiMessage(role, text, opts) {
   col.className = 'ai-col';
   const time = new Date();
   const stamp = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
-  // 时间戳单独放 .ai-meta-text:setAiMeta 只改这个节点的文字,
-  // 不能整体重写 .ai-meta 的 textContent,否则头像节点会被抹掉。
   const meta = document.createElement('div');
   meta.className = 'ai-meta';
   const metaText = document.createElement('span');
@@ -1399,14 +1770,8 @@ export function renderAiMessage(role, text, opts) {
   metaText.textContent = stamp;
   meta.appendChild(avatar);
   meta.appendChild(metaText);
-  el.appendChild(meta);
-  const body = document.createElement('div');
-  body.className = 'ai-body';
-  col.appendChild(body);
-  const row = document.createElement('div');
-  row.className = 'ai-row';
-  row.appendChild(col);
-  el.appendChild(row);
+  // 复制按钮落在元信息行最右侧(与 .ai-thinking 折叠头零碰撞):hover 才显现,
+  // 点一下换 ✓ 1.5s 再回到图标,给"确实复制了"的即时反馈。
   const copy = document.createElement('button');
   copy.type = 'button';
   copy.className = 'ai-copy';
@@ -1416,13 +1781,26 @@ export function renderAiMessage(role, text, opts) {
   copy.addEventListener('click', async (ev) => {
     ev.stopPropagation();
     const ok = await copyText(el.__raw ?? '');
-    toast(ok ? '已复制' : '复制失败：剪贴板不可用', ok ? 'success' : 'error');
+    if (!ok) { toast('复制失败：剪贴板不可用', 'error'); return; }
+    copy.classList.add('copied');
+    copy.innerHTML = icon('check') + '<span>已复制</span>';
+    setTimeout(() => {
+      copy.classList.remove('copied');
+      copy.innerHTML = icon('copy');
+    }, 1500);
   });
-  // 复制按钮锚定气泡本体(.ai-col):悬停时贴气泡右上角,不随气泡外的元信息走
-  col.appendChild(copy);
+  meta.appendChild(copy);
+  el.appendChild(meta);
+  const body = document.createElement('div');
+  body.className = 'ai-body';
+  col.appendChild(body);
+  const row = document.createElement('div');
+  row.className = 'ai-row';
+  row.appendChild(col);
+  el.appendChild(row);
   // 失败重发按钮:仅 data-response-state="failed" 时随 hover 显现(CSS 控制),
-  // 点一下把这条失败回合从历史截断并重发原用户消息。同样锚定 .ai-col,
-  // 免疫 setAiBody 对正文的整体重写。
+  // 点一下把这条失败回合从历史截断并重发原用户消息。锚定 .ai-col,免疫
+  // setAiBody 对正文的整体重写。
   const retry = document.createElement('button');
   retry.type = 'button';
   retry.className = 'ai-retry';
@@ -1608,22 +1986,54 @@ export function markBubbleStreaming(bubble) {
   bubble.classList.add('streaming');
 }
 
+/// 把还在 rAF 队列里的思考帧**同步**刷到 DOM。
+/// 同帧内 `ai:thinking → ai:delta` / `ai:thinking → ai:done` 是真实会发生的:
+/// 思考帧刚排进帧回调、正文/收尾紧接着到达,收尾那边一 cancelAnimationFrame
+/// 就会把整段思考吞掉(或反过来在正文流式期补建出「思考中」节点)。
+/// 所以凡是「思考要结束」的路径都先过这里,再 seal/finalize。
+export function flushThinking(holder) {
+  if (!holder) return false;
+  if (holder.thinkRaf) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(holder.thinkRaf);
+    holder.thinkRaf = 0;
+  }
+  if (!holder.bubble) return false;
+  const text = holder.thinking || '';
+  if (!text) return false;
+  aiShowThinking(holder.bubble, text, { startedAt: holder.thinkStartedAt });
+  return true;
+}
+
 /// 思考内容展示:首帧时在 .ai-body 之前插入折叠块,之后只追加文本。
-/// 默认收起只留"思考中…/已深度思考"一行;点头部展开可读。结构独立于
-/// .ai-body,正文 delta 的 setAiBody 全量重写 .ai-body 不会碰它。
-/// 收尾时由 aiFinishHolder 统一撤块:历史气泡不留中间态。
-export function aiShowThinking(bubble, text) {
+/// 默认收起只留一行摘要;点头部展开可读。结构独立于 .ai-body,正文 delta 的
+/// setAiBody 重写 .ai-body 不会碰它。
+/// 关键契约:流式**结束后不销毁**。收尾只把它收敛成默认折叠的胶囊
+/// (`已深度思考 · 4.2s`),点开仍能复盘思考过程。
+/// opts.startedAt:首个思考帧的到达时刻。耗时从它算起,而不是从这次渲染算起
+/// (合帧/同帧收尾会让渲染晚于真实开始,时长会被低估成 0)。
+export function aiShowThinking(bubble, text, opts = {}) {
   let box = bubble.querySelector('.ai-thinking');
   if (!box) {
     const body = aiBodyOf(bubble);
     if (!body) return;
     box = document.createElement('div');
     box.className = 'ai-thinking streaming';
+    // 耗时从首个思考帧算到首个正文字符(或回合收尾),胶囊标签要用。
+    box.__startedAt = opts.startedAt || Date.now();
     const head = document.createElement('button');
     head.type = 'button';
     head.className = 'ai-thinking-head';
     head.setAttribute('aria-expanded', 'false');
-    head.textContent = '思考中';
+    const label = document.createElement('span');
+    label.className = 'ai-thinking-label';
+    label.textContent = '思考中';
+    // 单行摘要:流式期间透出最新一句思考,结束后清空(只留时长胶囊)。
+    const summary = document.createElement('span');
+    summary.className = 'ai-thinking-summary';
+    const chev = document.createElement('span');
+    chev.className = 'ai-chev';
+    chev.innerHTML = icon('chevronRight', { size: 12 });
+    head.append(label, summary, chev);
     head.addEventListener('click', () => {
       const open = box.classList.toggle('open');
       head.setAttribute('aria-expanded', String(open));
@@ -1639,15 +2049,29 @@ export function aiShowThinking(bubble, text) {
   // 正文再补思考,那种交错流里光标必须留着。
   bubble.classList.toggle('thinking-only', !aiBodyOf(bubble)?.textContent);
   box.querySelector('.ai-thinking-text').textContent = text;
+  const summary = box.querySelector('.ai-thinking-summary');
+  if (summary) {
+    const line = lastThinkingLine(text);
+    summary.textContent = line;
+    if (line) summary.title = line;
+  }
 }
 
-function removeThinking(bubble) {
-  if (!bubble) return;
-  const box = bubble.querySelector('.ai-thinking');
-  if (box) box.remove();
+/// 思考文本的最新一行(单行摘要用):去掉空行、截到 120 字。
+function lastThinkingLine(text) {
+  const lines = String(text || '').split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+  const last = lines[lines.length - 1] || '';
+  return last.length > 120 ? last.slice(0, 120) + '…' : last;
 }
 
-/// 正文首 delta 到达:思考阶段结束,头部文案从"思考中"换成完成态,
+/// 思考胶囊的完成态标签:`已深度思考 · 4.2s`(不足 0.1s 的项目不吹牛)。
+function thinkingLabel(box) {
+  const ms = box?.__startedAt ? Date.now() - box.__startedAt : 0;
+  if (ms >= 100) return `已深度思考 · ${(ms / 1000).toFixed(1)}s`;
+  return '已深度思考';
+}
+
+/// 正文首 delta 到达:思考阶段结束,头部从"思考中"换成完成态,
 /// 并撤掉流式动效。保持收起,展开阅读由用户点击决定。
 export function aiSealThinking(bubble) {
   const box = bubble && bubble.querySelector('.ai-thinking');
@@ -1655,8 +2079,24 @@ export function aiSealThinking(bubble) {
   box.classList.remove('streaming');
   // 正文开始:撤掉纯思考标记,恢复正文光标 —— 此时它后面终于是有内容的字
   bubble.classList.remove('thinking-only');
-  const head = box.querySelector('.ai-thinking-head');
-  if (head) head.textContent = '已深度思考';
+  const label = box.querySelector('.ai-thinking-label');
+  if (label) label.textContent = thinkingLabel(box);
+  // 正文开始后摘要让位:折叠头只剩"已深度思考 · Ns",宽度交还给标题
+  const summary = box.querySelector('.ai-thinking-summary');
+  if (summary) { summary.textContent = ''; summary.removeAttribute?.('title'); }
+}
+
+/// 回合收尾:思考块收敛成默认折叠的胶囊并**保留**在气泡里。
+/// 旧实现在这里 removeThinking,历史里就再也看不到思考过程了。
+export function finalizeThinking(bubble) {
+  const box = bubble?.querySelector?.('.ai-thinking');
+  if (!box) return;
+  box.classList.remove('streaming');
+  bubble.classList.remove('thinking-only');
+  const label = box.querySelector('.ai-thinking-label');
+  if (label) label.textContent = thinkingLabel(box);
+  const summary = box.querySelector('.ai-thinking-summary');
+  if (summary) { summary.textContent = ''; summary.removeAttribute?.('title'); }
 }
 
 export function clearBubbleState(bubble) {
@@ -1842,6 +2282,9 @@ export function aiFinishHolder(done) {
   refreshThreadUi();
 
   if (h.bubble) {
+    // 同帧竞态：thinking 帧还排在 rAF 队列里就收尾（thinking → done 同帧）时，
+    // 先同步刷出思考块；这里若直接 cancelAnimationFrame，整段思考就丢了。
+    flushThinking(h);
     // 顺序要紧:先撤等待态(会把"正在思考…"占位清空),再把最终累积文本落盘。
     // 取消未落地的合帧写入时**必须补写一次 h.acc** —— 最后一个 delta 可能已经
     // 累加进 h.acc 但还没被 rAF 画上去,直接 cancel 会把结尾整段吞掉。
@@ -1851,9 +2294,8 @@ export function aiFinishHolder(done) {
       : h.cancelled || done?.finishReason === 'aborted' ? 'aborted'
         : done?.finishReason === 'stop' ? 'completed' : 'incomplete';
     if (h.raf) { cancelAnimationFrame(h.raf); h.raf = 0; }
-    // 思考块只在流式期间存在;收尾撤掉 —— 历史气泡与重渲染都不留中间态,
-    // 思考内容也不进历史(前端只保存正文 h.acc)。
-    removeThinking(h.bubble);
+    // 思考块留成默认折叠的胶囊(已深度思考 · Ns),点开可复盘;不再销毁。
+    finalizeThinking(h.bubble);
     if (!h.failed && h.acc) setAiBody(h.bubble, h.acc);
     refreshAiCodeActions(h.bubble);
     if (!h.acc && !h.failed && done?.toolCalls?.length) {
@@ -2138,6 +2580,223 @@ function retryFailedMessage(bubble) {
     title: userBubble.dataset.aiTitle || undefined,
     mentions: Array.isArray(userBubble.__mentions) ? userBubble.__mentions : undefined,
   });
+}
+
+/* ---------------- 气泡右键菜单 / 引用 / 重新生成 / 原地编辑重发 (D1-5) ----------------
+   复用全局 #ctx-menu(单一菜单实现,菜单文案与 ↑↓/Esc 焦点行为不再各写一套)。
+   右键入口在 entry.js 的全局 contextmenu 监听里,这里只负责菜单内容与动作。 */
+
+/// 气泡内当前划选的文字。selection 不在这个气泡里就返回空串 ——
+/// 用户在别处选着东西时右键助手气泡,不该把那截内容当成"引用"。
+function bubbleSelectionText(bubble) {
+  try {
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (!sel || sel.isCollapsed) return '';
+    const text = String(sel.toString?.() || '').trim();
+    if (!text) return '';
+    const anchor = sel.anchorNode;
+    if (anchor && typeof bubble.contains === 'function' && !bubble.contains(anchor)) return '';
+    return text;
+  } catch {
+    return '';
+  }
+}
+
+async function copyBubbleText(bubble) {
+  const ok = await copyText(bubble?.__raw ?? '');
+  toast(ok ? '已复制' : '复制失败：剪贴板不可用', ok ? 'success' : 'error');
+}
+
+/// 引用到输入框:优先用划选片段,没有划选就整条正文;引用块用 `> ` 前缀,
+/// 保留用户已有的草稿(引用在上、草稿在下),光标仍留在输入框。
+function quoteBubbleToComposer(bubble, selection = '') {
+  const text = (selection || aiBodyOf(bubble)?.textContent || '').trim();
+  if (!text) return;
+  const input = $('#ai-input');
+  if (!input) return;
+  const clipped = text.length > 4000 ? text.slice(0, 4000) + '…' : text;
+  const quoted = clipped.split('\n').map((line) => `> ${line}`).join('\n');
+  const draft = getComposerText(input) || '';
+  setComposerSegs(draft ? `${quoted}\n\n${draft}` : `${quoted}\n\n`, input);
+  focusAiInput();
+  updateAiContextIndicator();
+}
+
+/// 重新生成只对「最后一条回复」有意义:末尾没有用户消息就没什么可重跑。
+function isLastAssistantBubble(bubble, thread) {
+  if (!thread?.containerEl) return false;
+  const bubbles = [...(thread.containerEl.querySelectorAll?.('.ai-msg') || [])];
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    if (bubbles[i].dataset?.role === 'assistant') return bubbles[i] === bubble;
+  }
+  return false;
+}
+
+/// 把气泡(含)之后的所有节点从会话视图里摘掉,并同步截断历史。
+function truncateThreadAt(thread, bubble) {
+  let node = bubble;
+  while (node) {
+    const next = node.nextElementSibling;
+    node.remove?.();
+    node = next;
+  }
+}
+
+/// 重新生成最后一条回复:把这一轮(用户气泡 + 作用域条 + 执行过程 + 助手回复)
+/// 整个从视图里摘掉,再用原用户消息重发。
+/// 重发参数取自用户气泡:mentions 挂在气泡上(__mentions)、模式/标题/Markdown
+/// 存在 dataset 里 —— 历史条目只存 role/content,拿它重发会丢 @主机 与诊断语义。
+export function regenerateLastAnswer() {
+  const thread = activeAiThread();
+  if (!thread) return false;
+  if (threadBusy(thread)) { toast('AI 正在处理中，请稍候或先停止', 'error'); return false; }
+  const idx = thread.history.findLastIndex((m) => m.role === 'user');
+  if (idx < 0) return false;
+  const userMsg = thread.history[idx];
+  const userBubble = lastUserBubbleOf(thread);
+  const anchor = turnStartNode(userBubble) || lastAssistantBubbleOf(thread);
+  // 历史截到这条用户消息之前(它会由 aiSend 重新写入);对应气泡一起摘掉。
+  thread.history = thread.history.slice(0, idx);
+  if (anchor) truncateThreadAt(thread, anchor);
+  const text = String(userBubble?.__raw ?? userMsg.content ?? '');
+  if (!text) return false;
+  const mentions = Array.isArray(userBubble?.__mentions) && userBubble.__mentions.length
+    ? userBubble.__mentions
+    : (Array.isArray(userMsg.mentions) ? userMsg.mentions : undefined);
+  aiSend(text, userBubble?.dataset?.aiMode || '', {
+    md: userBubble?.dataset?.aiMd === '1' || /```/.test(text),
+    title: userBubble?.dataset?.aiTitle || undefined,
+    mentions,
+  });
+  return true;
+}
+
+function historyIndexOfUserBubble(thread, bubble) {
+  const raw = bubble?.__raw ?? '';
+  for (let i = thread.history.length - 1; i >= 0; i--) {
+    const m = thread.history[i];
+    if (m.role === 'user' && String(m.content || '') === raw) return i;
+  }
+  return -1;
+}
+
+/// 原地编辑用户气泡:展开多行 textarea,保留原有 chip(mentions 随气泡一起留着),
+/// 保存后截断这一轮之后的所有轮次并重发。
+export function startEditUserBubble(bubble) {
+  const thread = activeAiThread();
+  if (!bubble || !thread) return;
+  if (threadBusy(thread)) return toast('AI 正在处理中，请稍候或先停止', 'error');
+  const col = bubble.querySelector?.('.ai-col');
+  if (!col || bubble.querySelector('.ai-edit-box')) return;
+
+  bubble.classList.add('editing');
+  const box = document.createElement('div');
+  box.className = 'ai-edit-box';
+  const ta = document.createElement('textarea');
+  ta.className = 'ai-edit-input';
+  ta.rows = 2;
+  ta.value = bubble.__raw ?? '';
+  ta.setAttribute('aria-label', '编辑这条消息');
+  const foot = document.createElement('div');
+  foot.className = 'ai-edit-foot';
+  const hint = document.createElement('span');
+  hint.textContent = '保存后将从这条消息重新开始，后续轮次会被截断';
+  const acts = document.createElement('div');
+  acts.className = 'ai-edit-acts';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'btn small';
+  cancel.textContent = '取消';
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.className = 'btn small primary';
+  save.textContent = '保存并重发';
+  acts.append(cancel, save);
+  foot.append(hint, acts);
+  box.append(ta, foot);
+  col.appendChild(box);
+  const close = () => { box.remove(); bubble.classList.remove('editing'); };
+  cancel.addEventListener('click', close);
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save.click(); }
+  });
+  save.addEventListener('click', () => {
+    const next = ta.value.trim();
+    if (!next) return toast('内容不能为空', 'error');
+    const idx = historyIndexOfUserBubble(thread, bubble);
+    if (idx < 0) { close(); return toast('这轮对话已不在当前历史里', 'error'); }
+    const mentions = Array.isArray(bubble.__mentions) ? bubble.__mentions : [];
+    close();
+    thread.history = thread.history.slice(0, idx);
+    // 从这一轮的起点截断:前面的作用域声明条也属于这一轮,留着会和重发的
+    // 新作用域条叠成两条。
+    truncateThreadAt(thread, turnStartNode(bubble) || bubble);
+    aiSend(next, bubble.dataset?.aiMode || '', {
+      md: bubble.dataset?.aiMd === '1',
+      title: bubble.dataset?.aiTitle || undefined,
+      mentions,
+    });
+  });
+  ta.focus?.();
+  ta.setSelectionRange?.(ta.value.length, ta.value.length);
+}
+
+function lastAssistantBubbleOf(thread) {
+  const bubbles = [...(thread?.containerEl?.querySelectorAll?.('.ai-msg') || [])];
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    if (bubbles[i].dataset?.role === 'assistant') return bubbles[i];
+  }
+  return null;
+}
+
+function lastUserBubbleOf(thread) {
+  const bubbles = [...(thread?.containerEl?.querySelectorAll?.('.ai-msg') || [])];
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    if (bubbles[i].dataset?.role === 'user') return bubbles[i];
+  }
+  return null;
+}
+
+/// 一轮对话的起点节点:用户气泡本身 + 它前面紧邻的作用域声明条。
+/// 截断/重发都要从这里开始摘 —— 只从助手气泡摘会把这轮的用户气泡与
+/// 执行过程留在原地,随后 aiSend 再渲染一条用户气泡,视觉上就重复了。
+function turnStartNode(bubble) {
+  if (!bubble) return null;
+  let node = bubble;
+  let prev = node.previousElementSibling;
+  while (prev && prev.classList?.contains?.('ai-scope-bar')) {
+    node = prev;
+    prev = node.previousElementSibling;
+  }
+  return node;
+}
+
+/// 气泡右键菜单入口(entry.js 的全局 contextmenu 监听调用)。
+export function openAiBubbleMenu(bubble, x, y) {
+  if (!bubble) return;
+  const thread = activeAiThread();
+  const assistant = bubble.dataset.role === 'assistant';
+  if (assistant) {
+    const hasSelection = !!bubbleSelectionText(bubble);
+    const canRegen = isLastAssistantBubble(bubble, thread) && !threadBusy(thread);
+    showCtxMenu(x, y, [
+      { label: '复制全文', command: 'ai.msg.copy', run: () => copyBubbleText(bubble) },
+      { label: hasSelection ? '引用选中内容' : '引用到输入框', command: 'ai.msg.quote', run: () => quoteBubbleToComposer(bubble, bubbleSelectionText(bubble)) },
+      {
+        label: '重新生成',
+        command: 'ai.msg.regenerate',
+        disabled: !canRegen,
+        reason: threadBusy(thread) ? '生成中，先停止再重新生成' : '只能重新生成最后一条回复',
+        run: () => regenerateLastAnswer(),
+      },
+    ], { label: '消息菜单' });
+    return;
+  }
+  showCtxMenu(x, y, [
+    { label: '复制', command: 'ai.msg.copy', run: () => copyBubbleText(bubble) },
+    { label: '编辑并重发', command: 'ai.msg.edit', run: () => startEditUserBubble(bubble) },
+  ], { label: '消息菜单' });
 }
 
 export async function aiTestConnection() {
@@ -3022,6 +3681,13 @@ export function updateAiContextIndicator() {
 
   trigger.dataset.status = ctx.status;
   trigger.title = `当前会话上下文: ${formatTokenCount(ctx.totalTokens)} / ${formatTokenCount(ctx.contextLimit)} (${ctx.percent}%)`;
+  // 手动压缩入口:流式/工具回合进行中禁用(压缩自己也要发请求)。
+  const compactBtn = $('#ai-ctx-compact');
+  if (compactBtn) {
+    const busy = threadBusy(th);
+    compactBtn.disabled = busy;
+    compactBtn.title = busy ? '生成结束后才能压缩较早对话' : '让模型把较早的轮次摘要成一段，释放上下文空间';
+  }
 
   const labelEl = $('#ai-context-label');
   if (labelEl) {
@@ -3144,6 +3810,23 @@ export function openContextPopover() {
       if (contextPopoverTimer) { clearTimeout(contextPopoverTimer); contextPopoverTimer = null; }
     },
   });
+  // 锚点在输入区工具行(.ai-composer 内部),按它向上排会压住输入框与引用 chip。
+  // 这里直接以「浮层底边 = 输入区顶边 − 8px」重算 top:不依赖 openAnchoredPopover
+  // 的初始落点,极窄/长 chip 场景也不会压到输入框。内容高度在下一帧才稳定,
+  // 所以用 rAF 再校正一次。
+  const repositionAboveComposer = () => {
+    const composer = document.querySelector?.('.ai-composer');
+    const compRect = composer?.getBoundingClientRect?.();
+    const popRect = pop.getBoundingClientRect?.();
+    if (!compRect || !popRect || !pop.style || !popRect.height) return;
+    const maxBottom = compRect.top - 16;
+    if (popRect.bottom > maxBottom) {
+      const nextTop = Math.max(8, Math.round(maxBottom - popRect.height));
+      pop.style.top = `${nextTop}px`;
+    }
+  };
+  repositionAboveComposer();
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(repositionAboveComposer);
 }
 
 export function closeContextPopover() {
@@ -3219,15 +3902,21 @@ export async function refreshAiModels() {
 export { stripTerminalNoise };
 
 /// 返回是否已发出诊断请求;调用方据此切到右侧工具栏的 AI 页签。
-export async function aiDiagnose() {
+export async function aiDiagnose(extraRaw = '') {
   const s = state.sessions.get(state.activeId);
   if (!s) { toast('请先连接主机', 'error'); return false; }
   // 只取最后一次输入的命令 + 它提交之后的控制台输出(terminal.js 在 onData/
   // ssh:data 里跟踪),不再扫整屏 —— 全屏里早前的无关输出会稀释诊断焦点。
   const cmd = stripTerminalNoise(String(s.lastCmd || '')).trim();
   const output = stripTerminalNoise(String(s.lastOutput || '')).trim();
-  if (!cmd && !output) { toast('还没有执行过命令,无诊断依据', 'error'); return false; }
-  const recent = `最后一次输入的命令：\n${cmd || '(未捕获)'}\n\n该命令的控制台输出：\n${output || '(无输出)'}`.slice(-3000);
+  // 断开态诊断卡的原始错误快照(#rp-diag-raw):往往就是这次故障的唯一现场证据。
+  const snapshot = stripTerminalNoise(String(extraRaw || '')).trim();
+  if (!cmd && !output && !snapshot) { toast('还没有执行过命令,无诊断依据', 'error'); return false; }
+  const recent = [
+    cmd || output ? `最后一次输入的命令：\n${cmd || '(未捕获)'}` : '',
+    cmd || output ? `该命令的控制台输出：\n${output || '(无输出)'}` : '',
+    snapshot ? `连接/会话错误快照：\n${snapshot}` : '',
+  ].filter(Boolean).join('\n\n').slice(-3000);
   const firstCmdLine = cmd ? cmd.split('\n').map((l) => l.trim()).find(Boolean) : '';
   const title = firstCmdLine ? `诊断：${firstCmdLine}` : '诊断报错';
   aiSend(

@@ -1,7 +1,7 @@
 // 共享底座:DOM 查询、IPC 封装、全局状态、通用弹窗/toast、标签与窗格访问器
 
 import { isAppModifier as matchAppModifier } from './interaction.js';
-import { closeAllOverlays, handleOverlayEscape } from './overlay-manager.js';
+import { closeAllOverlays, handleOverlayEscape, overlaysContaining } from './overlay-manager.js';
 import { icon } from '../shared/icons.js';
 import { activeThreadOf, installAiThreadState } from '../shared/ai-thread-state.js';
 
@@ -768,6 +768,11 @@ export function closeCtxMenu(restore = true) {
   const trigger = m._trigger;
   m._trigger = null;
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
+  // 关闭钩子:菜单的宿主(如抽屉里那行)要靠它复位 hover/焦点留下的临时样式。
+  // 不管怎么关(选中项、点外、Esc)都要走到这里。
+  const onClose = m._onClose;
+  m._onClose = null;
+  if (onClose) { try { onClose(); } catch { /* 复位失败不影响菜单关闭 */ } }
   if (restore && focused && m._returnFocus?.isConnected) m._returnFocus.focus();
 }
 
@@ -921,11 +926,18 @@ export function showCtxMenu(x, y, items, opts = {}) {
   const modal = topModal();
   // 对话框打开时只允许它里面的菜单:按钮下拉看按钮本身(背景按钮被程序点击也不弹),右键菜单看焦点
   if (modal && !modal.contains(opts.trigger || document.activeElement)) return;
-  closeAllOverlays({ kinds: ['popover'], reason: 'menu' });
-  document.dispatchEvent(new Event('nebula:close-menus'));
+  // 菜单宿主(如会话抽屉)必须留在原处:打开菜单不能顺带把它收掉。
+  const hostIds = overlaysContaining(opts.trigger || document.activeElement);
+  closeAllOverlays({ kinds: ['popover'], exceptIds: hostIds, reason: 'menu' });
+  // 宿主浮层 id 挂在事件对象上(不用 CustomEvent:测试沙箱里没有该构造器)。
+  const closeEvt = new Event('nebula:close-menus');
+  closeEvt.exceptIds = hostIds;
+  document.dispatchEvent(closeEvt);
   closeCtxMenu(false);
   menu._returnFocus = opts.returnFocus || opts.trigger || document.activeElement;
   menu._trigger = opts.trigger || null;
+  // 关闭钩子(可选):宿主用它复位 ⋯ 的常显态 / aria 等。见 closeCtxMenu。
+  menu._onClose = typeof opts.onClose === 'function' ? opts.onClose : null;
   menu.setAttribute('aria-label', opts.label || '上下文菜单');
   if (opts.trigger) opts.trigger.setAttribute('aria-expanded', 'true');
   menu.style.zIndex = modal ? String(Math.max(600, Number(modal.style.zIndex) + 10)) : '600';

@@ -75,7 +75,12 @@ function closesFence(line, mark) {
 
 // 默认渲染始终转义。自定义 renderer 收到未经转义的原文,必须自行安全转义。
 // index 从 0 开始;language 是小写标签;closed 仅表示 Markdown 围栏已闭合。
-export function renderMarkdown(src, { renderCodeBlock } = {}) {
+//
+// 返回块级切片而不是一根整串 HTML:流式渲染靠它冻结已闭合的前置块 ——
+// 块一旦不再可能变化(后面还有别的行,或围栏已闭合),DOM 就原地不动,
+// 用户可以稳定划词与横向滚动;只有末尾那块(仍在增长)需要重写。
+// `closed: false` 表示这块是当前活跃块,后续 delta 会继续往里追加。
+export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
   // 捕获行尾分隔符,避免接口中的命令原文被 CRLF → LF 或 trim 改写。
   const parts = String(src ?? '').split(/(\r\n|\n)/);
   const rawLines = [];
@@ -85,6 +90,8 @@ export function renderMarkdown(src, { renderCodeBlock } = {}) {
   const lines = rawLines.map((line) => line.text);
   const out = [];
   const codeBlocks = [];
+  // closed: 这块之后还有内容/围栏已闭合 → DOM 可冻结;否则是仍在增长的活跃尾块。
+  const push = (html, closed) => out.push({ html, closed: !!closed });
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -105,9 +112,10 @@ export function renderMarkdown(src, { renderCodeBlock } = {}) {
       const block = { index: codeBlocks.length, language: fence.language, text, closed };
       codeBlocks.push(block);
       if (closed) i += 1;
-      out.push(renderCodeBlock
+      push(renderCodeBlock
         ? renderCodeBlock(block)
-        : `<pre><code>${esc(text.replace(/\r\n/g, '\n'))}</code></pre>`);
+        : `<pre><code>${esc(text.replace(/\r\n/g, '\n'))}</code></pre>`,
+      closed || i < lines.length);
       continue;
     }
     if (line.trim() === '') { i += 1; continue; }
@@ -121,12 +129,18 @@ export function renderMarkdown(src, { renderCodeBlock } = {}) {
         rows.push(splitTableRow(lines[i]));
         i += 1;
       }
-      const cell = (c) => `<td>${inline(esc(c))}</td>`;
-      const headHtml = `<tr>${head.map((c) => `<th>${inline(esc(c))}</th>`).join('')}</tr>`;
+      // 状态列不折行（✓ 成功 / ⚠ 跳过）：列头命中「状态/结果」或单元格以
+      // 状态符号开头时打上 md-cell-status，360px 下不会折成「✓ 成/功」。
+      const statusCols = new Set(
+        head.map((c, ci) => (/状态|结果|status/i.test(String(c)) ? ci : -1)).filter((ci) => ci >= 0),
+      );
+      const STATUS_ICON = /^(?:✓|✗|⚠|⏭|×|√)\s*\S/;
+      const cell = (c, ci) => `<td${statusCols.has(ci) || STATUS_ICON.test(String(c).trim()) ? ' class="md-cell-status"' : ''}>${inline(esc(c))}</td>`;
+      const headHtml = `<tr>${head.map((c, ci) => `<th${statusCols.has(ci) ? ' class="md-cell-status"' : ''}>${inline(esc(c))}</th>`).join('')}</tr>`;
       const bodyHtml = rows
-        .map((r) => `<tr>${head.map((_, ci) => cell(r[ci] ?? '')).join('')}</tr>`)
+        .map((r) => `<tr>${head.map((_, ci) => cell(r[ci] ?? '', ci)).join('')}</tr>`)
         .join('');
-      out.push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`);
+      push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`, i < lines.length);
       continue;
     }
     // 就近收集同构块的行:遇到空行/围栏/另一种块首即停。
@@ -143,13 +157,19 @@ export function renderMarkdown(src, { renderCodeBlock } = {}) {
       i += 1;
     }
     const html = renderBlock(buf);
-    if (html) { out.push(html); continue; }
+    if (html) { push(html, i < lines.length); continue; }
     // 混合行(如列表中混着普通行):逐行当段落
-    out.push(buf.map((l) => (isListItem(l)
+    push(buf.map((l) => (isListItem(l)
       ? `<ul><li>${inline(esc(l.replace(/^[-*+]\s+/, '')))}</li></ul>`
-      : `<p>${inline(esc(l))}</p>`)).join(''));
+      : `<p>${inline(esc(l))}</p>`)).join(''), i < lines.length);
   }
-  return { html: out.join(''), codeBlocks };
+  return { blocks: out, codeBlocks };
+}
+
+/// 整段渲染(一次性写入用):块级切片拼回一根 HTML。
+export function renderMarkdown(src, { renderCodeBlock } = {}) {
+  const { blocks, codeBlocks } = renderMarkdownBlocks(src, { renderCodeBlock });
+  return { html: blocks.map((b) => b.html).join(''), codeBlocks };
 }
 
 // 兼容现有调用方,不启用命令操作 UI。

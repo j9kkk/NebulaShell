@@ -92,6 +92,15 @@ export function listOverlays() {
   return stack.map((e) => e.id);
 }
 
+/// 找出「承载着 node 的浮层」:用于打开菜单/子浮层时排除宿主自身,
+/// 避免在会话抽屉里点开行菜单时把抽屉一起收掉。
+export function overlaysContaining(node) {
+  if (!node) return [];
+  return stack
+    .filter((e) => resolveElements(e.el).some((el) => el === node || (typeof el.contains === 'function' && el.contains(node))))
+    .map((e) => e.id);
+}
+
 /// 关闭指定浮层（幂等、防重入，并级联关闭所有挂载在它之下的子浮层）。
 export function closeOverlay(id, opts = {}) {
   if (!id || closingIds.has(id)) return false;
@@ -190,13 +199,21 @@ export function bindOverlayManager() {
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+    // #ctx-menu 是常顶层(按需弹出、自身带键盘处理):它开着时 Esc 归它,
+    // 否则这里的"栈顶"会是承载菜单的浮层(如会话抽屉),一按就把宿主一起关掉。
+    const ctxMenu = document.querySelector('#ctx-menu');
+    if (ctxMenu && !ctxMenu.classList.contains('hidden')) return;
     const modalOpen = !!document.body?.classList?.contains('modal-open');
     if (modalOpen) return; // 模态态由 core.js 捕获层按「先 modal-sub、再 modalEscape、后关闭弹窗」顺序调用
     handleOverlayEscape(event, { modalOpen: false });
   }, true);
 
-  document.addEventListener('nebula:close-menus', () => {
-    closeAllOverlays({ kinds: ['popover', 'drawer-overlay'], reason: 'close-menus' });
+  document.addEventListener('nebula:close-menus', (event) => {
+    closeAllOverlays({
+      kinds: ['popover', 'drawer-overlay'],
+      exceptIds: event?.exceptIds || null,
+      reason: 'close-menus',
+    });
   });
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

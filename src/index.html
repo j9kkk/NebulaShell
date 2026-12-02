@@ -250,25 +250,33 @@
           </button>
         </div>
         <span class="spacer"></span>
-        <div class="rp-head-acts" data-for="ai">
-          <button id="ai-thread-new" class="btn small icon-tb" type="button" title="新建 AI 对话" data-title="新建 AI 对话(%1)" data-accel="ai.newThread"><span class="mi" data-icon="plus"></span></button>
-          <button id="ai-drawer-toggle" class="btn small icon-tb ai-drawer-toggle" type="button" title="全部历史对话" aria-label="全部历史对话" aria-expanded="false"><span class="mi" data-icon="messageSquare"></span><span id="ai-thread-count-badge" class="ai-thread-count-badge"></span><span class="ai-thread-dot" aria-hidden="true"></span></button>
-          <button id="ai-thread-clear" class="btn small icon-tb" type="button" title="清空当前对话"><span class="mi" data-icon="trash"></span></button>
-          <span class="rp-head-sep" aria-hidden="true"></span>
-        </div>
         <button id="rp-close" class="btn small icon-tb rp-close-btn" type="button" title="关闭右侧面板" aria-label="关闭右侧面板"><span class="mi" data-icon="x"></span></button>
       </div>
 
       <div class="rp-pages">
         <!-- 页签 1:AI 助手 -->
         <div id="rp-ai" class="rp-page active" data-page="ai" role="tabpanel" aria-labelledby="rp-tab-ai">
-          <!-- 会话管理抽屉:唯一的对话切换与管理入口（已合并原顶部独立下拉条，释放消息阅读高度） -->
+          <!-- 28px 轻次级会话标题条:左=当前会话(点开历史抽屉),右=新建。
+               顶栏不再挂任何 AI 业务钮,会话相关操作全部收进这一条 -->
+          <div class="ai-thread-subbar">
+            <button id="ai-drawer-toggle" class="ai-subbar-toggle ai-drawer-toggle" type="button" title="全部历史对话" aria-label="全部历史对话" aria-expanded="false" aria-controls="ai-drawer">
+              <span id="ai-thread-title" class="ai-subbar-title">新对话</span>
+              <span class="mi ai-subbar-caret" data-icon="chevronDown" aria-hidden="true"></span>
+              <span id="ai-thread-count-badge" class="ai-thread-count-badge"></span>
+              <span class="ai-thread-dot" aria-hidden="true"></span>
+            </button>
+            <span class="spacer"></span>
+            <button id="ai-thread-new" class="ai-subbar-new" type="button" title="新建 AI 对话" data-title="新建 AI 对话(%1)" data-accel="ai.newThread" aria-label="新建 AI 对话"><span class="mi" data-icon="plus"></span></button>
+          </div>
+          <!-- 会话管理抽屉:唯一的对话切换与管理入口（已合并原顶部独立下拉条，释放消息阅读高度）
+               顶栏只留 2 钮：左侧「← 返回对话」+ 右侧「⋯ 更多管理」，新建走上面的会话标题条 -->
           <div id="ai-drawer" class="ai-drawer hidden" aria-label="会话管理抽屉">
             <div class="ai-drawer-head">
-              <span class="ai-drawer-title">全部对话</span>
+              <button id="ai-drawer-close" class="btn icon-tb ai-drawer-back" type="button" title="返回对话" aria-label="返回对话"><span class="mi" data-icon="arrowLeft"></span></button>
+              <span class="ai-drawer-title">历史会话</span>
+              <span id="ai-drawer-count" class="ai-drawer-count"></span>
               <span class="spacer"></span>
-              <button id="ai-drawer-new" class="btn small" type="button">＋ 新建</button>
-              <button id="ai-drawer-close" class="btn icon small" type="button" title="收起抽屉" aria-label="收起抽屉"><span class="mi" data-icon="x"></span></button>
+              <button id="ai-drawer-more" class="btn icon-tb ai-drawer-more" type="button" title="更多管理操作" aria-label="更多管理操作" aria-haspopup="menu" aria-expanded="false"><span class="mi" data-icon="dots"></span></button>
             </div>
             <div class="ai-drawer-search-row">
               <input id="ai-drawer-search" class="inp" type="text" placeholder="搜索对话标题…" aria-label="搜索对话" autocomplete="off" spellcheck="false" />
@@ -278,8 +286,9 @@
 
           <div class="ai-messages-wrap">
             <div id="ai-messages"></div>
-            <!-- 回到底部:阅读位置离开底部时浮现,显隐由 ai.js 滚动控制器同步 -->
-            <button id="ai-scroll-bottom" class="ai-scroll-bottom" type="button" title="回到底部" aria-label="回到底部">↓</button>
+            <!-- 回到底部:阅读位置离开底部时浮现,显隐由 ai.js 滚动控制器同步。
+                 data-has-new="true" 时展开为「● 有新内容 ↓」胶囊;窄宽回落圆钮。 -->
+            <button id="ai-scroll-bottom" class="ai-scroll-bottom" type="button" title="回到底部" aria-label="回到底部"><span class="ai-scroll-dot" aria-hidden="true"></span><span class="ai-scroll-lbl">有新内容</span><span class="ai-scroll-arrow" aria-hidden="true">↓</span></button>
           </div>
           <!-- 输入区 composer -->
           <div class="ai-input-row">
@@ -299,6 +308,8 @@
                 <button id="ai-scope-trigger" class="ai-scope-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="ai-scope-menu" title="选择本会话允许操作的主机范围" data-empty="true">
                   <span class="ai-scope-icon mi" data-icon="server" aria-hidden="true"></span>
                   <span id="ai-scope-name" class="ai-scope-name">未选主机</span>
+                  <!-- 极窄档（面板 <294px）只留「N 台」，由容器查询切换 -->
+                  <span id="ai-scope-short" class="ai-scope-short" hidden>未选主机</span>
                   <span id="ai-scope-status" class="ai-scope-status" hidden></span>
                   <span class="ai-scope-caret mi" data-icon="chevronDown" aria-hidden="true"></span>
                 </button>
@@ -1734,6 +1745,8 @@
       </div>
     </div>
     <div id="ai-ctx-pop-trimmed" class="ai-ctx-pop-trimmed hidden">已自动裁剪最旧消息以维持窗口可用</div>
+    <!-- 手动压缩入口:空闲态才可点,流式期间禁用(压缩本身要发请求) -->
+    <button id="ai-ctx-compact" class="ai-ctx-compact-btn" type="button"><span class="mi" data-icon="refresh"></span><span>立即压缩较早对话</span></button>
   </div>
   <div id="ctx-menu" class="hidden"></div>
   <!-- 任务中心浮层:点击状态栏 ⇅ 向上弹出(见 file-transfer.js renderTaskCenter)。

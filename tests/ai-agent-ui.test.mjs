@@ -162,9 +162,13 @@ async function setup(extra = {}) {
     this.setExport('closeAnchoredPopover', () => false);
     this.setExport('positionAnchoredElement', () => null);
   }, { context });
+  const hostSearch = await load('../src/shared/ai-host-search.js');
+  await hostSearch.link(() => {});
+  await hostSearch.evaluate();
   const ui = await load('../src/modules/ai-agent-ui.js');
   await ui.link((specifier) => ({
     '../shared/icons.js': icons,
+    '../shared/ai-host-search.js': hostSearch,
     './core.js': core,
     './hosts.js': hosts,
     './ai.js': ai,

@@ -66,6 +66,22 @@ test('buildHostSystemPrompt：主机、模式与不可信边界说明齐全', ()
   assert.match(buildHostSystemPrompt({}), /先调用 host_info/);
 });
 
+test('buildHostSystemPrompt：scopeHosts 的主机标签注入，生产标签换来更保守的约束', () => {
+  const scopeHosts = [
+    { name: 'web-1', group: 'web', address: '10.0.1.11 · root', tags: ['prod', 'nginx'] },
+    { name: 'dev-2', group: 'dev', address: '10.0.2.12 · deploy', tags: ['dev'] },
+  ];
+  const p = buildHostSystemPrompt({ hostName: 'web-1', os: 'Ubuntu 22.04', execMode: 'manual', scopeHosts });
+  assert.match(p, /标签：prod\/nginx/, '主机标签必须进系统提示词');
+  assert.match(p, /生产环境约束/, '检测到生产标签要加生产约束段');
+  assert.match(p, /web-1/, '生产约束要指明是哪台主机');
+  assert.ok(!/dev-2 属于生产/.test(p), '非生产标签的主机不进生产约束');
+  assert.match(p, /可回滚方案/, '生产约束要落到可回滚/先确认');
+  // 没有生产标签时不出现生产约束段(不制造噪音)
+  const plain = buildHostSystemPrompt({ hostName: 'x', scopeHosts: [{ name: 'x', tags: ['stage'] }] });
+  assert.ok(!plain.includes('生产环境约束'));
+});
+
 test('buildHostSystemPrompt：多主机列出目标并要求所有主机工具用 host 参数指名', () => {
   const p = buildHostSystemPrompt({ hostName: 'web-1', os: 'Ubuntu 22.04', execMode: 'manual', linkedHosts: ['web-1', 'db-02', 'cache-03'] });
   for (const s of ['3 台主机', 'web-1', 'db-02', 'cache-03', 'host 参数', '逐台取结果再汇总']) assert.ok(p.includes(s), s);
@@ -395,4 +411,211 @@ test('P6 确认卡临时改派目标主机：在确认卡将主机从 web-prod-0
   assert.equal(execs[1].args.host, 'db-prod-02');
   assert.ok(stepUpdates.some((u) => u.hostName === 'db-prod-02' && u.hostKey === 'h-db-02'));
   assert.equal(summaries[0].execs[0].host, 'db-prod-02');
+});
+
+// ---------------------------------------------------------------
+// P0 多主机：批量确认 / prod 独立确认 / 只读并发 / sudo 缓存隔离
+// ---------------------------------------------------------------
+
+test('批量确认：同一命令在多台非 prod 主机合并一张卡，取消的主机按跳过收束', async () => {
+  const batches = [];
+  const confirms = [];
+  const { ctx, chats, execs } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'uptime', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'uptime', host: 'dev-2' }),
+        call('c', 'exec', { cmd: 'uptime', host: 'dev-3' }),
+      ],
+    }, { content: 'ok' }],
+    scopeHosts: [
+      { name: 'dev-1', tags: ['dev'] },
+      { name: 'dev-2', tags: ['dev'] },
+      { name: 'dev-3', tags: ['dev'] },
+    ],
+    onExec: (req) => (req.confirmed
+      ? { status: 'done', output: 'up', exitCode: 0, decision: 'confirmed' }
+      : { status: 'needs-confirm', tier: 'normal' }),
+    adapter: {
+      requestBatchConfirm: async (p) => { batches.push(p); return { decision: 'run', hosts: ['dev-1', 'dev-3'] }; },
+      requestConfirm: async () => { confirms.push(1); return { decision: 'run' }; },
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(batches.length, 1, '同一命令跨 3 台非 prod 主机合并为一张批量卡');
+  assert.equal(batches[0].cmd, 'uptime');
+  assert.deepEqual([...batches[0].hosts].sort(), ['dev-1', 'dev-2', 'dev-3']);
+  assert.equal(confirms.length, 0, '批量卡确认后不再逐台弹确认卡');
+  assert.deepEqual(execs.filter((e) => e.confirmed).map((e) => e.args.host).sort(), ['dev-1', 'dev-3']);
+  const results = chats[1].messages.filter((m) => m.role === 'tool');
+  assert.equal(results.length, 3);
+  assert.match(results[1].content, /用户拒绝执行该命令/, '批量卡上取消的主机回填为跳过');
+  assertPaired(ctx.thread.history);
+});
+
+test('prod 主机命令不打包：任何一台是 prod 就逐台独立确认', async () => {
+  const batches = [];
+  const confirms = [];
+  const { ctx, execs } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'systemctl status nginx', host: 'web-prod-01' }),
+        call('b', 'exec', { cmd: 'systemctl status nginx', host: 'dev-1' }),
+      ],
+    }, { content: 'ok' }],
+    scopeHosts: [
+      { name: 'web-prod-01', tags: ['prod'] },
+      { name: 'dev-1', tags: ['dev'] },
+    ],
+    onExec: (req) => (req.confirmed
+      ? { status: 'done', output: 'active', exitCode: 0, decision: 'confirmed' }
+      : { status: 'needs-confirm', tier: 'normal' }),
+    adapter: {
+      requestBatchConfirm: async (p) => { batches.push(p); return { decision: 'run', hosts: p.hosts }; },
+      requestConfirm: async (p) => { confirms.push(p.step?.hostName || p.cmd); return { decision: 'run' }; },
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(batches.length, 0, '含 prod 的组严禁打包');
+  assert.equal(confirms.length, 2, 'prod 与普通主机各自独立确认');
+  assert.equal(execs.filter((e) => e.confirmed).length, 2);
+});
+
+test('只读工具并发上限 5，结果按调用顺序回填', async () => {
+  let inflight = 0;
+  let peak = 0;
+  const toolCalls = Array.from({ length: 6 }, (_, i) => call('r' + i, 'read_file', { path: '/f' + i }));
+  const { ctx, chats } = harness({
+    rounds: [{ toolCalls }, { content: 'ok' }],
+    onExec: async (req) => {
+      inflight += 1;
+      peak = Math.max(peak, inflight);
+      await new Promise((r) => setTimeout(r, 5));
+      inflight -= 1;
+      return { status: 'done', output: 'file ' + req.args.path, exitCode: 0 };
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(peak, 5, '只读并发上限 5');
+  const results = chats[1].messages.filter((m) => m.role === 'tool');
+  assert.deepEqual(results.map((r) => (/file \/f(\d)/.exec(r.content) || [])[1]), ['0', '1', '2', '3', '4', '5'],
+    '结果仍按调用顺序回填');
+});
+
+test('sudo 缓存按目标主机会话隔离（B-4）：两台主机各问一次，互不串用', async () => {
+  const cache = new Map();
+  const prompts = [];
+  const { ctx } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'sudo ls', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'sudo id', host: 'dev-2' }),
+      ],
+    }, { content: 'ok' }],
+    sudoCache: cache,
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    sessionIdForHost: (h) => (String(h).includes('dev-1') ? 'sess-1' : (String(h).includes('dev-2') ? 'sess-2' : null)),
+    onExec: (req) => (req.sudoPassword
+      ? { status: 'done', output: 'root', exitCode: 0 }
+      : { status: 'needs-sudo-password', host: req.args.host }),
+    adapter: {
+      requestSudoPassword: async (p) => { prompts.push(p.host); return { password: 'pw', remember: true }; },
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.deepEqual(prompts, ['dev-1', 'dev-2'], '两台主机各自弹一次 sudo，不串用缓存');
+  assert.equal(cache.get('sess-1'), 'pw');
+  assert.equal(cache.get('sess-2'), 'pw');
+});
+
+test('批量确认卡等待期间中止:按「已中止」收束,不写成「已跳过」', async () => {
+  const audits = [];
+  const steps = [];
+  const controller = new AbortController();
+  const { ctx } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'uptime', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'uptime', host: 'dev-2' }),
+      ],
+    }, { content: 'ok' }],
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    signal: controller.signal,
+    onExec: (req) => (req.confirmed
+      ? { status: 'done', output: 'up', exitCode: 0 }
+      : { status: 'needs-confirm', tier: 'normal' }),
+    adapter: {
+      // 用户在中止按钮上点了停止:确认卡应把它当「中止」而不是「跳过」。
+      requestBatchConfirm: async () => { controller.abort(); return { decision: 'abort' }; },
+      audit: (entry) => audits.push(entry),
+      stepStart: (step) => steps.push(step),
+    },
+  });
+  await runAgentTurn(ctx);
+
+  assert.ok(audits.length >= 2);
+  assert.ok(audits.every((a) => a.decision === 'aborted'), '中止不写进审计的 skipped');
+  assert.ok(steps.every((s) => s.status === 'aborted'), '步骤行收成「已中止」而不是「已跳过」');
+});
+
+test('B-4 sudo 缓存跟随确认卡改派后的目标主机,不沿用旧主机的会话', async () => {
+  const cache = new Map();
+  const { ctx, execs } = harness({
+    rounds: [{ toolCalls: [call('a', 'exec', { cmd: 'sudo ls', host: 'dev-1' })] }, { content: 'ok' }],
+    sudoCache: cache,
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    sessionIdForHost: (h) => ({
+      'dev-1': 'sess-1', 'dev-2': 'sess-2',
+    }[String(h || '').replace(/^@/, '').trim()] || null),
+    onExec: (req) => {
+      if (req.sudoPassword) return { status: 'done', output: 'root', exitCode: 0 };
+      if (req.confirmed) return { status: 'needs-sudo-password', host: req.args.host };
+      // 首轮判定:回执带的是旧主机(dev-1)的会话 id
+      return { status: 'needs-confirm', tier: 'normal', sessionId: 'sess-1' };
+    },
+    adapter: {
+      requestConfirm: async () => ({ decision: 'run', host: 'dev-2', hostKey: 'dev-2' }),
+      requestSudoPassword: async () => ({ password: 'pw', remember: true }),
+    },
+  });
+  await runAgentTurn(ctx);
+
+  assert.equal(cache.get('sess-2'), 'pw', '密码记在改派后的主机会话上');
+  assert.equal(cache.get('sess-1'), undefined, '不会串到旧主机的缓存');
+  assert.deepEqual(execs.at(-1).args.host, 'dev-2');
+});
+
+test('B-4 批量卡带预检回执 + 逐台改派:sudo 密码不落旧主机的会话键', async () => {
+  const cache = new Map();
+  const { ctx } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'sudo ls', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'sudo ls', host: 'dev-2' }),
+      ],
+    }, { content: 'ok' }],
+    sudoCache: cache,
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    sessionIdForHost: (h) => ({
+      'dev-1': 'sess-1', 'dev-2': 'sess-2',
+    }[String(h || '').replace(/^@/, '').trim()] || null),
+    onExec: (req) => {
+      if (req.sudoPassword) return { status: 'done', output: 'root', exitCode: 0 };
+      if (req.confirmed) return { status: 'needs-sudo-password', host: req.args.host };
+      // 批量预检:每台回执都带自己旧主机的 sessionId(dev-1 → sess-1)
+      return { status: 'needs-confirm', tier: 'normal', sessionId: String(req.args.host).includes('dev-1') ? 'sess-1' : 'sess-2' };
+    },
+    adapter: {
+      // 批量卡上「逐台确认」:各走各的确认卡,第一台改派到 dev-2。
+      requestBatchConfirm: async () => ({ decision: 'each' }),
+      requestConfirm: async (p) => (p.step.hostName === 'dev-1'
+        ? { decision: 'run', host: 'dev-2', hostKey: 'dev-2' }
+        : { decision: 'skip' }),
+      requestSudoPassword: async () => ({ password: 'pw', remember: true }),
+    },
+  });
+  await runAgentTurn(ctx);
+
+  assert.equal(cache.get('sess-2'), 'pw', '改派后按新主机的会话记密码');
+  assert.equal(cache.get('sess-1'), undefined, '预检回执里的旧 sessionId 不能抢占缓存键');
 });

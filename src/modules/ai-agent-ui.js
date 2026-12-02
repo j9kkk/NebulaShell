@@ -2,8 +2,9 @@
 // 卡片都挂在对应步骤行里（而不是全局模态）：命令和决定始终在一起，也不与
 // 模态层级、「模态打开时终端拒写」的规则互相干扰。
 import { icon } from '../shared/icons.js';
+import { hostMatchesQuery } from '../shared/ai-host-search.js';
 import { $, api } from './core.js';
-import { closeAnchoredPopover, openAnchoredPopover, positionAnchoredElement } from './popover.js';
+import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 
 const TOOL_ICONS = {
   exec: 'terminal', read_terminal: 'terminal', read_file: 'file', tail_file: 'file', search_file: 'zoom',
@@ -543,6 +544,87 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       });
     },
 
+    /// 批量确认卡：一条命令同时在多台「非 prod」主机上执行时合并成一张卡。
+    /// 高危 / 外联 / prod / 差异命令永远不会走到这里（由 ai-agent.js 先筛掉）。
+    requestBatchConfirm(p) {
+      const refsList = (Array.isArray(p?.steps) ? p.steps : [])
+        .map((s) => steps.get(s?.id))
+        .filter(Boolean);
+      if (!refsList.length) return Promise.resolve({ decision: 'each' });
+      return new Promise((resolve) => {
+        const card = el('div', 'ai-batch-confirm');
+        card.tabIndex = -1;
+        card.setAttribute('role', 'group');
+        const head = el('div', 'ai-confirm-head');
+        head.innerHTML = icon('alert', { size: 14 });
+        const hosts = Array.isArray(p.hosts) ? p.hosts.filter(Boolean) : [];
+        const title = el('span', 'ai-confirm-title', `确认后执行 · ${hosts.length} 台主机`);
+        head.append(title);
+
+        const chipWrap = el('div', 'ai-batch-hosts');
+        const picked = new Set(hosts.map((h) => String(h).toLowerCase()));
+        const chips = [];
+        for (const name of hosts) {
+          const label = el('label', 'ai-batch-host-chip');
+          const box = document.createElement('input');
+          box.type = 'checkbox';
+          box.className = 'ai-checkbox';
+          box.checked = true;
+          box.addEventListener('change', () => {
+            const key = String(name).toLowerCase();
+            if (box.checked) picked.add(key);
+            else picked.delete(key);
+            syncLabel();
+          });
+          label.append(box, el('span', 'ai-batch-host-name', `@${String(name).replace(/^@/, '')}`));
+          chips.push(label);
+          chipWrap.append(label);
+        }
+
+        const cmd = el('textarea', 'ai-confirm-cmd');
+        cmd.value = String(p.cmd || '');
+        cmd.rows = 2;
+        cmd.spellcheck = false;
+        // 批量卡代表「同一命令在多台主机上执行」,执行全部时只会跑 p.cmd。
+        // 这里必须只读:可编辑但被忽略等于静默丢弃用户的修改(想改命令就选「逐台确认」)。
+        cmd.readOnly = true;
+        cmd.title = '批量执行同一命令；需要修改命令请选「逐台确认」';
+
+        const actions = el('div', 'ai-confirm-actions');
+        const runAll = btn(null, 'btn primary');
+        const each = btn('逐台确认', 'btn');
+        const skip = btn('全部跳过', 'btn ghost');
+        const syncLabel = () => {
+          const n = picked.size;
+          runAll.innerHTML = icon('play', { size: 12 }) + `<span>执行全部 (${n})</span>`;
+          runAll.disabled = n === 0;
+        };
+        syncLabel();
+
+        const done = (decision, note) => {
+          p.signal?.removeEventListener?.('abort', onAbort);
+          for (const refs of refsList) settleCard(refs, note, ['skip', 'abort'].includes(decision.decision) ? 'muted' : '');
+          resolve(decision);
+        };
+        // 中止不是「跳过」:记成 skipped 会污染执行记录与审计(用户根本没做选择)。
+        // 交给内核按 aborted 收束。
+        const onAbort = () => done({ decision: 'abort' }, '已中止');
+        p.signal?.addEventListener?.('abort', onAbort, { once: true });
+        runAll.addEventListener('click', () => done({ decision: 'run', hosts: hosts.filter((h) => picked.has(String(h).toLowerCase())) }, '批量确认执行'));
+        each.addEventListener('click', () => done({ decision: 'each' }, '逐台确认'));
+        skip.addEventListener('click', () => done({ decision: 'skip' }, '已全部跳过'));
+        card.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            done({ decision: 'skip' }, '已全部跳过');
+          }
+        });
+        actions.append(runAll, each, skip);
+        card.append(head, chipWrap, cmd, actions);
+        attachCard(refsList[0], card, runAll);
+      });
+    },
+
     turnSummary({ execs, status }) {
       const card = el('div', 'ai-turn-card ai-turn-summary');
       card.append(el('div', 'ai-turn-summary-title', `本轮执行记录（${execs.length} 条命令${status === 'aborted' ? '，已中止' : ''}）`));
@@ -734,12 +816,16 @@ export function updateModePicker(info, { onSelectMode, onRevoke } = {}) {
 
   const grants = info?.grants?.length ? `\n本会话已授权 ${info.grants.length} 项（点击查看或撤销）` : '';
   const host = info?.hostSummary ? `\n会话范围：${info.hostSummary}` : '';
+  const lockedNames = Array.isArray(info?.modeLockedBy) ? info.modeLockedBy.filter(Boolean) : [];
+  const lockedLabel = lockedNames.length
+    ? lockedNames.map((n) => `「${n}」`).join('')
+    : '范围内主机';
   // 托管档没有确认卡,触发钮本身就是随时可见的唯一警示:标题里直接写明「不再确认」。
   const modeHint = mode === 'full' ? '（不再确认任何命令）' : '';
   trigger.title = info?.warn
     ? info.warn
     : info?.modeLocked
-      ? `执行模式：${MODE_TITLES[mode]}（范围内主机设置为只允许手动确认）\n点击查看/切换执行模式`
+      ? `执行模式：${MODE_TITLES[mode]}（${lockedLabel} 设置为只允许手动确认）\n点击查看/切换执行模式`
       : `执行模式：${MODE_TITLES[mode]}${modeHint}${host}\n点击切换执行模式${grants}`;
   trigger.disabled = !!info?.disabled;
 
@@ -808,7 +894,11 @@ export function renderModeMenu(info) {
     // 主机策略「仅手动确认」是硬上限:自动与托管两档一起置灰,而不是只锁自动。
     if (m.id !== 'manual' && info.modeLocked) {
       item.disabled = true;
-      body.append(Object.assign(document.createElement('span'), { className: 'mode-item-lock', textContent: '该主机设置为只允许手动确认' }));
+      const lockedNames = Array.isArray(info.modeLockedBy) ? info.modeLockedBy.filter(Boolean) : [];
+      const lockText = lockedNames.length
+        ? `已被${lockedNames.map((n) => `「${n}」`).join('')}锁定为仅手动确认`
+        : '该主机设置为仅手动确认';
+      body.append(Object.assign(document.createElement('span'), { className: 'mode-item-lock', textContent: lockText }));
     }
     item.append(ic, body);
     list.append(item);
@@ -915,14 +1005,25 @@ export function updateTargetBar(view) {
   trigger.title = `${view.ariaLabel || '会话主机范围'}\n点击选择或修改本会话允许操作的主机范围`;
   trigger.setAttribute('aria-label', view.ariaLabel || '会话主机范围');
 
+  const summaryText = view.hostSummary || view.displayName || '未选主机';
+  // 多机摘要在内核里叫「N 台可操作」；触发钮按设计稿显「N 台主机」，
+  // 极窄档（<294px 面板）再降一级只留「N 台」。抽屉/提示文案仍沿用内核原始摘要。
+  const multi = /^(\d+)\s*台可操作$/.exec(summaryText);
+  const fullLabel = multi ? `${multi[1]} 台主机` : summaryText;
   const name = $('#ai-scope-name');
-  if (name) name.textContent = view.hostSummary || view.displayName || '未选主机';
+  if (name) name.textContent = fullLabel;
+  const shortEl = $('#ai-scope-short');
+  if (shortEl) {
+    shortEl.textContent = multi ? `${multi[1]} 台` : fullLabel;
+    shortEl.hidden = false;
+  }
 
-  // 状态点只在「需要提醒」时出现：未连接(红) / 连接中(黄)。
-  // 已连接不点绿点 —— 正常状态不该占位置，把宽度留给主机名（窄面板下点名会被挤到 30px）。
+  // 状态点只在「范围非空」时出现:颜色严格跟随实时连接态
+  // (已连接 → 绿 --ok-color / 连接中 → 黄 / 断连或不可达 → 红 --danger)。
+  // 早先只在 warn/connecting 时出点,正常态反而看不到"到底是连着还是断了"。
   const status = $('#ai-scope-status');
   if (status) {
-    const showDot = !isEmpty && (view.tone === 'warn' || view.tone === 'connecting');
+    const showDot = !isEmpty;
     status.hidden = !showDot;
     if (showDot) {
       status.dataset.tone = view.tone || 'idle';
@@ -934,67 +1035,133 @@ export function updateTargetBar(view) {
   }
 }
 
-/// 构造开关节点。外观只有 4 种：off / on / connecting / half；
-/// error、dropped 一律按 off 渲染 —— 失败信息交给状态点、行文案与悬停原因行，
-/// 不给开关再造红描边/灰蓝混色第二套语义（同一个开关不该有两种「关」）。
-function createSwitch(state, { role = 'switch', extraClass = '', decorative = false } = {}) {
-  const st = ['off', 'on', 'connecting', 'half'].includes(state) ? state : 'off';
-  const sw = el('span', ['ai-pick-sw', st === 'off' ? '' : st, extraClass].filter(Boolean).join(' '));
-  sw.dataset.state = st;
-  if (decorative) {
-    // 主机行本身是 role=switch 的可聚焦控件，里面的轨道只是它的「脸」
-    sw.setAttribute('aria-hidden', 'true');
-  } else {
-    sw.setAttribute('role', role);
-    // role=switch 不接受 mixed，半选只存在于目录行（checkbox 语义）
-    sw.setAttribute('aria-checked', st === 'on' ? 'true' : (st === 'half' ? 'mixed' : 'false'));
-  }
-  sw.append(el('i', 'ai-pick-sw-knob'));
-  return sw;
+// -------------------------------------------------------------
+// 2 层极简主机选择器（帧 08 / 帧 09）
+//   第 1 层：32px 搜索行
+//   第 2 层：28px 快捷行（当前终端 / 已连接 N / 纯对话）
+//   条件条：范围 ≥ 2 台时出现已选胶囊条（点 × 立即取消）
+//   列表：分组 A「已连接」置顶；分组 B「其他主机目录」按目录分组
+// 无底栏、「完成」钮、汇总条与滑动开关：勾选即生效，面板常驻。
+// -------------------------------------------------------------
+
+function hostStatusMeta(h) {
+  // B-2：状态严格按实时连接态映射，不再用 unreachable/status 猜测。
+  if (h.connectState === 'connecting') return { cls: 'ai-pick-dot connecting', text: '连接中…', tone: 'connecting' };
+  if (h.status === 'error' || h.unreachable) return { cls: 'ai-pick-dot err', text: h.errorText || '连接失败', tone: 'error' };
+  if (h.connected) return { cls: 'ai-pick-dot connected', text: h.address || '', tone: 'connected' };
+  return { cls: 'ai-pick-dot off idle', text: h.address || '', tone: 'idle' };
 }
 
-/// 构造单条主机行（分组内或搜索结果扁平列表共用）。
+function tagsOfHost(h) {
+  return Array.isArray(h?.tags) ? h.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : [];
+}
+
+function hostBadges(h) {
+  const wrap = el('span', 'ai-pick-badges');
+  if (tagsOfHost(h).some((t) => /^(prod|prd|production|生产|线上|正式)$/.test(t))) {
+    wrap.append(el('span', 'ai-pick-badge prod', 'prod'));
+  }
+  if (h.aiAccess === 'manual') wrap.append(el('span', 'ai-pick-badge manual', '仅手动'));
+  if (h.aiAccess === 'deny') wrap.append(el('span', 'ai-pick-badge deny', '禁止 AI'));
+  return wrap;
+}
+
+/// 单条主机行：全局自定义复选框 + 实时状态点 + 名称/徽标 + 行内「仅选」。
+/// 单击勾选/取消，双击（或悬停出现的「仅选」）= 只留这一台并收起面板。
 function createHostRow(h, { isSearch = false } = {}) {
   const checked = !!h.checked;
-  const row = el('div', 'ai-pick-host ai-target-host' + (checked ? ' on is-on' : '') + (isSearch ? ' is-search' : ''));
+  const deny = h.aiAccess === 'deny';
+  const row = el('div', 'ai-pick-host-v2' + (checked ? ' is-on' : '') + (deny ? ' deny' : '') + (isSearch ? ' is-search' : ''));
   row.dataset.hostId = h.hostId;
-  row.setAttribute('role', 'switch');
+  row.setAttribute('role', 'checkbox');
   row.setAttribute('aria-checked', checked ? 'true' : 'false');
-  row.tabIndex = 0;
+  row.tabIndex = deny ? -1 : 0;
+  if (deny) row.setAttribute('aria-disabled', 'true');
 
-  const isOff = !!h.unreachable || h.status === 'error';
-  const dot = el('span', 'ai-pick-dot dot ' + (isOff ? 'off idle' : 'connected'));
-  const nameEl = el('span', 'ai-pick-host-name ai-target-host-name', h.name || h.hostId);
-  nameEl.title = h.name || h.hostId;
+  const name = h.name || h.hostId;
+  row.title = deny ? `${name}：已禁止 AI 访问` : `${name}\n单击勾选/取消，双击仅选此台`;
 
-  let metaEl;
-  if (isSearch) {
-    metaEl = el('span', 'ai-pick-crumb ai-target-host-meta', `${h.group || '我的主机'} ›`);
-  } else if (h.connectState === 'connecting') {
-    metaEl = el('span', 'ai-pick-host-meta ai-target-host-meta', '连接中…');
-  } else if (isOff) {
-    metaEl = el('span', 'ai-pick-host-meta ai-target-host-meta bad', h.errorText || '连接超时');
-  } else {
-    metaEl = el('span', 'ai-pick-host-meta ai-target-host-meta', h.address || '');
-  }
+  const chk = document.createElement('input');
+  chk.type = 'checkbox';
+  chk.className = 'ai-pick-chk';
+  chk.checked = checked;
+  chk.disabled = deny;
+  chk.tabIndex = -1;
+  chk.setAttribute('aria-label', `在本会话使用 ${name}`);
 
-  // 开关外观：连接中 → connecting（此时还没进范围，checked 仍为 false）；已勾选 → on；其余（含 error/dropped）→ off
-  const swState = h.connectState === 'connecting' ? 'connecting' : (checked ? 'on' : 'off');
-  const sw = createSwitch(swState, { decorative: true });
-  sw.title = checked ? '取消在本会话使用该主机' : '连接并加入本会话范围';
-  row.append(dot, nameEl, metaEl, sw);
+  const st = hostStatusMeta(h);
+  const dot = el('span', st.cls);
+  const nameEl = el('span', 'ai-pick-host-name', name);
+  // 窄宽截断时靠原生 title 悬浮补全主机名
+  nameEl.title = name;
+  const meta = el('span', 'ai-pick-host-meta' + (st.tone === 'error' ? ' bad' : '') + (st.tone === 'connecting' ? ' connecting' : ''));
+  meta.textContent = isSearch && h.group ? `${h.group} ›` : st.text;
 
-  row.addEventListener('click', (e) => {
+  const only = btn('仅选', 'ai-pick-only');
+  only.hidden = deny;
+  only.title = `只在本会话使用 ${name}`;
+  only.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (targetHandlers.onSelectOnlyHost) targetHandlers.onSelectOnlyHost(h.hostId);
+    else targetHandlers.onToggleHost?.(h.hostId);
+  });
+
+  chk.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (deny) return;
     targetHandlers.onToggleHost?.(h.hostId);
   });
-  // 键盘交给菜单级 onTargetMenuKeydown 统一处理（它会把焦点行 click 一次）。
-  // 这里再加一个 keydown→onToggleHost 会和它重复触发，实测「按空格来回切换一次=没反应」。
+
+  row.append(chk, dot, nameEl, hostBadges(h), meta, only);
+  row.addEventListener('click', (e) => {
+    if (e.target?.closest?.('.ai-pick-only, .ai-pick-chk')) return;
+    if (deny) return;
+    targetHandlers.onToggleHost?.(h.hostId);
+  });
+  row.addEventListener('dblclick', (e) => {
+    e.preventDefault?.();
+    if (deny) return;
+    if (targetHandlers.onSelectOnlyHost) targetHandlers.onSelectOnlyHost(h.hostId);
+  });
   return row;
 }
 
-/// 主机范围选择器浮层（P5：按目录分组 + 三态方框 + 常驻已选汇总 + 扁平搜索，A6 / D1–D4）。
-/// 菜单内勾选/取消/清空/展开目录原地重绘，不自动收起。
+/// 目录行：点行 = 展开/收起，点右侧三态复选框 = 整目录全选/全不选。
+function createDirRow(g) {
+  const dir = el('div', 'ai-pick-dir' + (g.expanded ? ' is-expanded' : ''));
+  dir.dataset.folder = g.name;
+  const chev = el('span', 'ai-pick-chev');
+  chev.innerHTML = g.expanded
+    ? '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'
+    : '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
+  const dirName = el('span', 'ai-pick-dir-name', g.name);
+  dirName.title = g.name;
+  const dirCount = el('span', 'ai-pick-dir-count', `${g.selectedCount}/${g.hostCount ?? g.totalCount}`);
+  const chk = document.createElement('input');
+  chk.type = 'checkbox';
+  chk.className = 'ai-pick-chk ai-pick-dir-chk';
+  chk.checked = g.state === 'all';
+  chk.indeterminate = g.state === 'part';
+  chk.dataset.state = g.state;
+  chk.setAttribute('aria-label', `全选目录 ${g.name}`);
+  // 目录里全是「禁止 AI」主机:全选无从谈起,复选框置灰而不是点了没反应。
+  chk.disabled = !(g.keys && g.keys.length);
+  chk.title = chk.disabled
+    ? `目录「${g.name}」内的主机都禁止 AI 访问`
+    : (g.state === 'all' ? `取消全选「${g.name}」` : `全选「${g.name}」`);
+  chk.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (chk.disabled) return;
+    if (targetHandlers.onToggleGroup) targetHandlers.onToggleGroup(g.name, g.keys);
+    else for (const k of g.keys) targetHandlers.onToggleHost?.(k);
+  });
+  dir.addEventListener('click', () => targetHandlers.onToggleFolderExpand?.(g.name));
+  dir.append(chev, dirName, dirCount, chk);
+  return dir;
+}
+
+/// 主机范围选择器浮层（2 层极简）：搜索 → 快捷行 → 已选胶囊 → 分组列表。
+/// 菜单内勾选/取消/切单机原地生效，不自动收起（「当前终端 / 纯对话 / 仅选 / 双击」才收）。
 export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) {
   const list = $('#ai-scope-menu-list');
   if (!list) return;
@@ -1004,47 +1171,31 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   list.replaceChildren();
 
   const rawHosts = data.hosts || [];
-  const totalHosts = typeof data.totalCount === 'number' ? data.totalCount : rawHosts.length;
-  const scopeCount = typeof data.scopeCount === 'number'
-    ? data.scopeCount
-    : (Array.isArray(data.scope) ? data.scope.length : rawHosts.filter((h) => h.checked).length);
   const query = String(data.query || '');
   const hasQuery = query.trim().length > 0;
+  const q = query.trim().toLowerCase();
+  // 「禁止 AI」主机不可选(SPEC §6.2 #5):目录全选 / 搜索结果 / 已连接 都跳过它,
+  // 行本身仍显示(带「禁止 AI」徽标、复选框禁用),用户能看到它为什么用不了。
+  const selectable = (h) => h && h.aiAccess !== 'deny';
+  const scopeCount = typeof data.scopeCount === 'number'
+    ? data.scopeCount
+    : rawHosts.filter((h) => h.checked).length;
+  const connectedHosts = rawHosts.filter((h) => h.connected);
+  const connSelectableCount = connectedHosts.filter(selectable).length;
+  const selected = rawHosts.filter((h) => h.checked);
 
-  // 若调用方未预构建 groups（如旧单测直接传 hosts 数组），在渲染层自动按 group 聚合
-  let groups = data.groups;
-  if (!Array.isArray(groups)) {
-    const map = new Map();
-    for (const h of rawHosts) {
-      const gName = h.group || '我的主机';
-      if (!map.has(gName)) map.set(gName, []);
-      map.get(gName).push(h);
-    }
-    groups = [...map.entries()].map(([name, gHosts]) => {
-      const sel = gHosts.filter((h) => h.checked).length;
-      const st = sel === 0 ? 'none' : (sel === gHosts.length ? 'all' : 'part');
-      return {
-        name,
-        keys: gHosts.map((h) => h.hostId),
-        hosts: gHosts,
-        totalCount: gHosts.length,
-        selectedCount: sel,
-        state: st,
-        expanded: sel > 0 || map.size === 1,
-      };
-    });
-  }
-  const groupCount = typeof data.groupCount === 'number' ? data.groupCount : groups.length;
+  const matches = (h) => hostMatchesQuery(h, q);
+  const filtered = hasQuery ? rawHosts.filter(matches) : rawHosts;
 
-  // 1. 第一行：搜索框（36px）
+  // 1. 32px 搜索行
   const searchRow = el('div', 'ai-pick-search ai-target-hosts-search' + (hasQuery ? ' on' : ''));
   const searchIcon = el('span', 'ai-pick-search-ic');
   searchIcon.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
   const search = document.createElement('input');
   search.className = 'inp ai-pick-search-inp';
   search.type = 'text';
-  search.placeholder = '搜索主机或目录…';
-  search.setAttribute('aria-label', '搜索主机或目录');
+  search.placeholder = '搜索主机 / IP / 目录 / 标签…';
+  search.setAttribute('aria-label', '搜索主机、IP、目录或标签');
   search.autocomplete = 'off';
   search.value = query;
   let searchTimer = null;
@@ -1076,51 +1227,75 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   }
   list.append(searchRow);
 
-  // 2. 第二行：常驻已选汇总条（34px）
-  const sumRow = el('div', 'ai-pick-sum ai-target-hosts-head' + (scopeCount === 0 ? ' zero' : ''));
-  if (scopeCount > 0) {
-    const b = el('b', 'ai-target-hosts-count', `已选 ${scopeCount} 台`);
-    const names = Array.isArray(data.selectedNames) && data.selectedNames.length
-      ? data.selectedNames
-      : rawHosts.filter((h) => h.checked).map((h) => h.name || h.hostId);
-    const preview = names.slice(0, 2).join('、') + (names.length > 2 ? ` +${names.length - 2}` : '');
-    const namesEl = el('span', 'ai-pick-sum-names', preview);
-    namesEl.title = names.join('、');
-    const clearBtn = btn('清空', 'ai-pick-clear ai-target-hosts-clear');
-    clearBtn.dataset.scopeAction = 'clear';
-    clearBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      targetHandlers.onClearHosts?.();
-    });
-    sumRow.append(b, namesEl, clearBtn);
-  } else {
-    sumRow.append(el('b', 'ai-target-hosts-count', '未选主机 · 纯对话'));
-  }
-  list.append(sumRow);
+  // 2. 28px 快捷行：当前终端 / 已连接 N / 纯对话
+  const quick = el('div', 'ai-pick-quick');
+  const curBtn = btn('当前终端', 'ai-pick-quick-btn');
+  curBtn.dataset.scopeAction = 'current-terminal';
+  curBtn.title = '只保留当前终端这台主机并收起';
+  curBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (targetHandlers.onSelectCurrentTerminal) targetHandlers.onSelectCurrentTerminal();
+  });
+  const connBtn = btn(`已连接 (${connSelectableCount})`, 'ai-pick-quick-btn');
+  connBtn.dataset.scopeAction = 'select-connected';
+  connBtn.disabled = connSelectableCount === 0;
+  connBtn.title = connSelectableCount ? '把已连接的主机全部加入本会话范围' : '当前没有可加入的已连接主机';
+  connBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (targetHandlers.onSelectConnected) targetHandlers.onSelectConnected();
+  });
+  const chatBtn = btn('纯对话', 'ai-pick-quick-btn ai-pick-quick-right');
+  chatBtn.dataset.scopeAction = 'clear';
+  chatBtn.title = '清空范围，只做纯对话';
+  chatBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    targetHandlers.onClearHosts?.();
+  });
+  quick.append(curBtn, connBtn, el('span', 'ai-pick-quick-spacer'), chatBtn);
+  list.append(quick);
 
-  // 3. 搜索态 vs 目录分组态
+  // 3. 条件已选胶囊条（范围 ≥ 2 台才出现；最多 2 行，点 × 立即取消）
+  if (!hasQuery && scopeCount >= 2 && selected.length) {
+    const bar = el('div', 'ai-pick-selected-bar');
+    for (const h of selected) {
+      const chip = el('span', 'ai-pick-chip');
+      chip.append(el('span', 'ai-pick-chip-t', h.name || h.hostId));
+      const x = btn('', 'ai-pick-chip-x');
+      x.title = `从本会话移除 ${h.name || h.hostId}`;
+      x.setAttribute('aria-label', `从本会话移除 ${h.name || h.hostId}`);
+      x.innerHTML = icon('x', { size: 10 });
+      x.addEventListener('click', (e) => {
+        e.stopPropagation();
+        targetHandlers.onToggleHost?.(h.hostId);
+      });
+      chip.append(x);
+      bar.append(chip);
+    }
+    list.append(bar);
+  }
+
+  // 4. 列表区
   const listEl = el('div', 'ai-pick-list ai-target-hosts-list');
 
   if (hasQuery) {
-    // D2 / D4：搜索态扁平结果头部
     const resHead = el('div', 'ai-pick-res-head');
-    resHead.append(el('span', 'n', `${rawHosts.length} 条结果`));
-    if (rawHosts.length > 0) {
-      const actLabel = rawHosts.length > 10 ? '选择前 10 条' : '全选结果';
+    resHead.append(el('span', 'n', `${filtered.length} 条结果`));
+    const selectableFiltered = filtered.filter(selectable);
+    if (selectableFiltered.length > 0) {
+      const actLabel = filtered.length > 10 ? '选择前 10 条' : '全选结果';
       const selectResBtn = btn(actLabel, 'act ai-pick-select-results ai-target-hosts-select-all');
       selectResBtn.dataset.scopeAction = 'select-results';
       selectResBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const keys = rawHosts.map((h) => h.hostId).filter(Boolean);
+        const keys = selectableFiltered.map((h) => h.hostId).filter(Boolean);
         if (targetHandlers.onSelectSearchResults) targetHandlers.onSelectSearchResults(keys);
         else targetHandlers.onToggleAll?.(true);
       });
       resHead.append(selectResBtn);
     }
-    list.append(resHead);
+    listEl.append(resHead);
 
-    if (rawHosts.length === 0) {
-      // D4：搜索无结果
+    if (filtered.length === 0) {
       const emptyBox = el('div', 'ai-pick-empty ai-target-hosts-empty');
       emptyBox.append(el('div', 't', `没有匹配 "${query.trim()}" 的主机或目录`));
       const resetBtn = btn('清空搜索', 's ai-pick-empty-reset');
@@ -1132,96 +1307,123 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
       emptyBox.append(resetBtn);
       listEl.append(emptyBox);
     } else {
-      for (const h of rawHosts) {
-        listEl.append(createHostRow(h, { isSearch: true }));
-      }
+      for (const h of filtered) listEl.append(createHostRow(h, { isSearch: true }));
     }
+  } else if (!rawHosts.length) {
+    listEl.append(el('div', 'ai-pick-empty ai-target-hosts-empty', '还没有配置主机'));
   } else {
-    // D1 / D3：按目录分组 + 三态方框
-    if (groups.length === 0) {
-      listEl.append(el('div', 'ai-pick-empty ai-target-hosts-empty', '还没有配置主机'));
+    // 分组 A：已连接主机置顶（真实连接态，零重复）
+    if (connectedHosts.length) {
+      listEl.append(el('div', 'ai-pick-group-title', '已连接'));
+      for (const h of connectedHosts) listEl.append(createHostRow(h));
     } else {
-      for (const g of groups) {
-        const dirRow = el('div', 'ai-pick-dir' + (g.expanded ? ' is-expanded' : ''));
-        dirRow.dataset.folder = g.name;
-        const chev = el('span', 'ai-pick-chev');
-        chev.innerHTML = g.expanded
-          ? '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'
-          : '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
-        const dirName = el('span', 'ai-pick-dir-name', g.name);
-        dirName.title = g.name;
-        const dirCount = el('span', 'ai-pick-dir-count', `${g.selectedCount}/${g.totalCount}`);
-        const dirBox = createSwitch(g.state === 'all' ? 'on' : (g.state === 'part' ? 'half' : 'off'), {
-          role: 'checkbox',
-          extraClass: 'ai-pick-dir-sw',
-        });
-        dirBox.title = g.state === 'all' ? `取消全选「${g.name}」` : `全选「${g.name}」`;
+      listEl.append(el('div', 'ai-pick-group-title', '已连接'));
+      listEl.append(el('div', 'ai-pick-group-empty', '当前没有已连接的主机，勾选目录里的主机会自动建连。'));
+    }
 
-        // B.1 #2/#3/#4：点右侧三态方框 = 整目录全选/全不选
-        dirBox.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (targetHandlers.onToggleGroup) {
-            targetHandlers.onToggleGroup(g.name, g.keys);
-          } else {
-            for (const k of g.keys) targetHandlers.onToggleHost?.(k);
-          }
-        });
-
-        // B.1 #1/#6：点目录行（非方框）= 展开/收起，不改选择
-        dirRow.addEventListener('click', () => {
-          targetHandlers.onToggleFolderExpand?.(g.name);
-        });
-
-        dirRow.append(chev, dirName, dirCount, dirBox);
-        listEl.append(dirRow);
-
-        if (g.expanded) {
-          for (const h of g.hosts) {
-            listEl.append(createHostRow(h, { isSearch: false }));
-          }
+    // 分组 B：其余主机按目录分组（不出现在上面的已连接组里，零重复）
+    const connectedIds = new Set(connectedHosts.map((h) => h.hostId));
+    let groups = Array.isArray(data.groups) ? data.groups : [];
+    if (!groups.length) {
+      const map = new Map();
+      for (const h of rawHosts.filter((x) => !connectedIds.has(x.hostId))) {
+        const gName = h.group || '我的主机';
+        if (!map.has(gName)) map.set(gName, []);
+        map.get(gName).push(h);
+      }
+      groups = [...map.entries()].map(([name, gHosts]) => {
+        const pickable = gHosts.filter(selectable);
+        const keys = pickable.map((h) => h.hostId);
+        const sel = pickable.filter((h) => h.checked).length;
+        return {
+          name,
+          keys,
+          hosts: gHosts,
+          totalCount: keys.length,
+          // 显示用的总台数含「禁止 AI」的主机：0/1 比 0/0 更能说明这目录里有一台但用不了。
+          hostCount: gHosts.length,
+          selectedCount: sel,
+          state: sel === 0 ? 'none' : (sel === keys.length ? 'all' : 'part'),
+          expanded: sel > 0,
+        };
+      });
+    }
+    const restGroups = groups
+      .map((g) => ({ ...g, hosts: (g.hosts || []).filter((h) => !connectedIds.has(h.hostId)) }))
+      .filter((g) => g.hosts.length);
+    if (restGroups.length) {
+      listEl.append(el('div', 'ai-pick-group-title', '其他主机目录'));
+      for (const g of restGroups) {
+        // 已连接主机被提到上面后，目录行只统计剩余主机中「可选」的选中数：
+        // 禁止 AI 的主机不参与全选，目录里一个可选的都没有时复选框直接禁用。
+        const pickable = g.hosts.filter(selectable);
+        const sel = pickable.filter((h) => h.checked).length;
+        const row = {
+          ...g,
+          keys: pickable.map((h) => h.hostId),
+          totalCount: pickable.length,
+          hostCount: g.hosts.length,
+          selectedCount: sel,
+          state: pickable.length === 0 ? 'none' : (sel === 0 ? 'none' : (sel === pickable.length ? 'all' : 'part')),
+        };
+        listEl.append(createDirRow(row));
+        if (row.expanded !== false) {
+          for (const h of g.hosts) listEl.append(createHostRow(h));
         }
       }
+    }
 
-      // D3：未选任何主机时在目录列表下方显示说明框
-      if (scopeCount === 0) {
-        listEl.append(
-          el(
-            'div',
-            'ai-pick-tip',
-            '未选主机时 AI 只回答问题，不会连接任何机器。要它排查就勾上至少一台 —— 勾选即授予本会话的操作权限。',
-          ),
-        );
-      }
+    if (scopeCount === 0) {
+      listEl.append(
+        el(
+          'div',
+          'ai-pick-tip',
+          '未选主机时 AI 只回答问题，不会连接任何机器。要它排查就勾上至少一台 —— 勾选即授予本会话的操作权限。',
+        ),
+      );
     }
   }
   list.append(listEl);
 
-  // 4. 底栏（40px）：左侧统计 + 右侧「完成」按钮
-  const foot = el('div', 'ai-pick-foot');
-  const footCntText = hasQuery && rawHosts.length > 0
-    ? `搜 "${query.trim()}" · 命中 ${rawHosts.length} 台`
-    : `${groupCount} 个目录 · ${totalHosts} 台`;
-  foot.append(el('span', 'cnt', footCntText));
-  const doneBtn = btn('完成', 'ai-pick-done' + (scopeCount === 0 ? ' off' : ''));
-  doneBtn.dataset.scopeAction = 'done';
-  doneBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (targetHandlers.onDone) targetHandlers.onDone();
-    else closeTargetMenu({ focusTrigger: true });
-  });
-  foot.append(doneBtn);
-  list.append(foot);
-
   const menu = $('#ai-scope-menu');
-  const trigger = $('#ai-scope-trigger');
-  if (menu && trigger && !menu.classList.contains('hidden') && typeof trigger.getBoundingClientRect === 'function') {
-    positionAnchoredElement(menu, trigger, { placement: 'top', align: 'start', gap: 4, width: 344, height: 340, reparent: false });
-  }
+  positionScopeMenu();
 
   if (focusHostId) {
-    const row = list.querySelector(`.ai-target-host[data-host-id="${CSS.escape(focusHostId)}"]`);
+    const row = list.querySelector(`.ai-pick-host-v2[data-host-id="${CSS.escape(focusHostId)}"]`);
     row?.focus?.();
   }
+}
+
+/// #ai-scope-menu 的锚点:输入区一体外框 `.ai-composer`。
+/// 早先锚在左下角的 `#ai-scope-trigger` 上,浮层会横切输入框(底边压住 #ai-input,
+/// 左缘内缩还露出半个占位符首字)。贴在 composer 上方、左右与输入区边界对齐,
+/// 宽度也跟 composer 走 —— 260px 极窄面板下浮层不会比输入框更宽。
+function composerAnchorEl() {
+  const el = $('#rp-ai .ai-composer') || $('#ai-scope-trigger')?.closest?.('.ai-composer');
+  return el || $('#ai-scope-trigger');
+}
+
+const SCOPE_MENU_MAX_W = 320;
+const SCOPE_MENU_GAP = 8;
+
+export function positionScopeMenu() {
+  const menu = $('#ai-scope-menu');
+  const anchor = composerAnchorEl();
+  if (!menu || !anchor || typeof menu.getBoundingClientRect !== 'function') return null;
+  const rect = anchor.getBoundingClientRect?.();
+  if (!rect) return null;
+  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+  const margin = 8;
+  const width = Math.max(216, Math.min(SCOPE_MENU_MAX_W, Math.round(rect.width)));
+  menu.style.width = `${width}px`;
+  const height = menu.offsetHeight || 360;
+  let top = rect.top - SCOPE_MENU_GAP - height;
+  if (top < margin) top = Math.min(rect.bottom + SCOPE_MENU_GAP, Math.max(margin, vh - margin - height));
+  const left = Math.max(margin, Math.min(rect.left, Math.max(margin, vw - margin - width)));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  return { left, top, width, height };
 }
 
 export function openTargetMenu(menuData, handlers) {
@@ -1237,10 +1439,15 @@ export function openTargetMenu(menuData, handlers) {
     placement: 'top',
     align: 'start',
     gap: 4,
-    width: 344,
-    height: 340,
+    width: 320,
+    height: 360,
     reparent: false,
+    // 锚点是 composer 而不是触发钮:由 positionScopeMenu 接管定位,
+    // resize 时重新贴一次而不是收掉面板。
+    closeOnResize: false,
+    onResize: () => positionScopeMenu(),
   });
+  positionScopeMenu();
 
   const searchInp = menu.querySelector('.ai-pick-search-inp');
   if (searchInp) searchInp.focus?.();
@@ -1275,5 +1482,8 @@ export function clickFromMenu(event, ids) {
 
 export function onTargetMenuKeydown(e) {
   const menu = $('#ai-scope-menu');
-  menuKeydown(e, menu, '.ai-target-host', { onClose: closeTargetMenu });
+  // 主机行在 2 层极简版里叫 .ai-pick-host-v2（旧的 .ai-target-host 已不存在）。
+  // 只把可勾选的主机行作为方向键的落点：跳过 .deny（tabIndex=-1、按不动），
+  // 也不含目录行（目录行本身不可聚焦，混进来会让方向键卡在第一行）。
+  menuKeydown(e, menu, '.ai-pick-host-v2:not(.deny)', { onClose: closeTargetMenu });
 }
