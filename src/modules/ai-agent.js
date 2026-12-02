@@ -248,9 +248,18 @@ export async function runAgentTurn(ctx) {
     let password = null;
     // B-4：sudo 密码缓存按「目标主机会话」隔离。多机并发/串行时用 ctx.sessionId
     // 会把 A 机的密码串到 B 机、或在 A 机失败时误删 B 机的缓存。
-    // 顺序：本次执行回执的 sessionId → 按 args.host 解析出的会话 → args.host 本身
-    // （确认卡改派主机后 args.host 才是新目标）→ 最后才是全局 ctx.sessionId。
-    const sudoKey = () => (res?.sessionId || initialRes?.sessionId || ctx.sessionIdForHost?.(args?.host) || args?.host || ctx.sessionId);
+    // 顺序：本次执行回执的 sessionId → 按 args.host 解析出的会话 → 未被改派时预检回执
+    // 的 sessionId → args.host 本身（确认卡改派主机后 args.host 才是新目标）→ 全局 ctx.sessionId。
+    // 改派后 initialRes 里带的是旧主机的 sessionId，必须让位给 sessionIdForHost，
+    // 否则密码会写进旧主机的缓存键。
+    let reassigned = false;
+    const sudoKey = () => (
+      res?.sessionId
+      || ctx.sessionIdForHost?.(args?.host)
+      || (!reassigned && initialRes?.sessionId)
+      || args?.host
+      || ctx.sessionId
+    );
     let res = initialRes || await exec(step, { tool: AI_EXEC_TOOL, args });
     for (let round = 0; round < 8 && !aborted(); round++) {
       if (res.status === 'needs-confirm') {
@@ -274,6 +283,8 @@ export async function runAgentTurn(ctx) {
         if (d.host || d.hostKey) {
           const nextHost = String(d.host || d.hostKey).trim();
           if (nextHost) {
+            // 记录改派：initialRes / 预检回执里的 sessionId 属于改派前的主机，不能再用作缓存键。
+            if (String(nextHost) !== String(args.host || '')) reassigned = true;
             args = { ...args, host: nextHost };
             step.args = { ...args, cmd };
             step.hostName = d.host || nextHost;

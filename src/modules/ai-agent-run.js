@@ -11,6 +11,7 @@ import {
   updateModePicker, updateTargetBar,
 } from './ai-agent-ui.js';
 import { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI } from '../shared/ai-tools-schema.js';
+import { hostMatchesQuery } from '../shared/ai-host-search.js';
 import {
   getComposerChips, refreshComposerChipsScope, removeOutChips,
 } from './ai-composer.js';
@@ -28,6 +29,22 @@ import {
 const sudoCache = new Map();
 
 const connected = (s) => !!s && s.status === 'connected';
+
+/// 已连接主机 key：终端会话（state.sessions 里在线的那批）+ 无头链接池里
+/// status === 'connected' 的链接。菜单绿点、「已连接 (N)」按钮与它点下去
+/// 实际加入的范围必须同源 —— 曾出现按钮按「会话 + 无头链接」计数，点击却只取会话，
+/// 显示「已连接 (3)」却把 2 台无头主机踢出范围。
+function connectedHostKeys(thread) {
+  const keys = new Set();
+  for (const s of state.sessions?.values?.() || []) {
+    const k = hostKeyOf(s?.host);
+    if (k && connected(s)) keys.add(k);
+  }
+  for (const l of (thread ? linksForThread(thread) : [])) {
+    if (l?.status === 'connected' && (l.hostKey || l.hostId)) keys.add(l.hostKey || l.hostId);
+  }
+  return keys;
+}
 
 function currentToolSupportKey() {
   return toolSupportKey(state.settings?.ai);
@@ -378,19 +395,14 @@ export function getTargetMenuData() {
   });
 
   const scopeSet = new Set(view.scope);
-  const connectedKeys = new Set();
+  const connectedKeys = connectedHostKeys(thread);
   const errorKeys = new Map();
   for (const s of state.sessions?.values?.() || []) {
     const k = hostKeyOf(s?.host);
     if (!k) continue;
-    if (connected(s)) connectedKeys.add(k);
-    else if (s?.status === 'error' || s?.status === 'timeout' || s?.lastError) {
+    if (!connected(s) && (s?.status === 'error' || s?.status === 'timeout' || s?.lastError)) {
       errorKeys.set(k, s.lastError || '连接超时');
     }
-  }
-  // 无头链接（AI 自己建的会话）也算已连接：否则刚从选择器勾上的主机会一直显示灰点。
-  for (const l of (thread ? linksForThread(thread) : [])) {
-    if (l?.status === 'connected' && (l.hostKey || l.hostId)) connectedKeys.add(l.hostKey || l.hostId);
   }
 
   let notice = '';
@@ -443,9 +455,7 @@ export function getTargetMenuData() {
     };
   });
 
-  const filteredHosts = q
-    ? allHostItems.filter((h) => `${h.name || ''} ${h.address || ''} ${h.group || ''}`.toLowerCase().includes(q))
-    : allHostItems;
+  const filteredHosts = q ? allHostItems.filter((h) => hostMatchesQuery(h, q)) : allHostItems;
 
   // 已选主机名称预览（用于顶部常驻汇总条：web-prod-01、db-prod-02 +1）
   const byKey = new Map(allHostItems.map((h) => [h.hostId, h.name]));
@@ -594,6 +604,13 @@ export function targetMenuHandlers() {
       const cur = threadScope(t, state.hosts);
       const host = (state.hosts || []).find((h) => hostKeyOf(h) === hostKey);
       if (host && host.connectState === 'connecting') return; // 正在连，忽略重复点
+      // 禁止 AI 的主机：行内复选框已是禁用态，这里再兜一道 —— 键盘 / 程序化调用
+      // 也不能把它建连写进范围（applyScopeSelection 的兜底在 linkHost 之前拦不到）。
+      // 例外：它已经在范围里（主机后来被标记为禁止 AI），允许这次「关」把引用摘掉。
+      if (hostDeniedForAi(hostKey) && !cur.includes(hostKey)) {
+        toast(`${host ? hostLabelOf(host) : hostKey} 已禁止 AI 访问，未加入范围`, 'warn');
+        return;
+      }
 
       if (cur.includes(hostKey)) {
         await unlinkHost(t, hostKey);
@@ -687,12 +704,8 @@ export function targetMenuHandlers() {
     onSelectConnected: async () => {
       const t = thread();
       if (!t) return;
-      const keys = [...new Set(
-        [...(state.sessions?.values?.() || [])]
-          .filter((s) => connected(s))
-          .map((s) => hostKeyOf(s?.host))
-          .filter((k) => k && !hostDeniedForAi(k)),
-      )];
+      // 与菜单「已连接 (N)」同源（会话 + 无头链接），再滤掉禁止 AI 的主机。
+      const keys = [...connectedHostKeys(t)].filter((k) => !hostDeniedForAi(k));
       if (!keys.length) return;
       await applyScopeSelection(t, keys);
       syncAfterScopeChange(t);
@@ -703,6 +716,12 @@ export function targetMenuHandlers() {
       const active = state.sessions?.get?.(state.activeId);
       const key = active ? hostKeyOf(active.host) : '';
       if (!key) return;
+      // 当前终端被禁止 AI：保持原范围不动并说明原因，不能静默清空用户已选的主机。
+      if (hostDeniedForAi(key)) {
+        const host = hostForKey(key);
+        toast(`${host ? hostLabelOf(host) : key} 已禁止 AI 访问，未加入范围`, 'warn');
+        return;
+      }
       await applyScopeSelection(t, [key]);
       syncAfterScopeChange(t);
       closeTargetMenu({ focusTrigger: true });

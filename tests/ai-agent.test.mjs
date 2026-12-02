@@ -584,3 +584,38 @@ test('B-4 sudo 缓存跟随确认卡改派后的目标主机,不沿用旧主机�
   assert.equal(cache.get('sess-1'), undefined, '不会串到旧主机的缓存');
   assert.deepEqual(execs.at(-1).args.host, 'dev-2');
 });
+
+test('B-4 批量卡带预检回执 + 逐台改派:sudo 密码不落旧主机的会话键', async () => {
+  const cache = new Map();
+  const { ctx } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'sudo ls', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'sudo ls', host: 'dev-2' }),
+      ],
+    }, { content: 'ok' }],
+    sudoCache: cache,
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    sessionIdForHost: (h) => ({
+      'dev-1': 'sess-1', 'dev-2': 'sess-2',
+    }[String(h || '').replace(/^@/, '').trim()] || null),
+    onExec: (req) => {
+      if (req.sudoPassword) return { status: 'done', output: 'root', exitCode: 0 };
+      if (req.confirmed) return { status: 'needs-sudo-password', host: req.args.host };
+      // 批量预检:每台回执都带自己旧主机的 sessionId(dev-1 → sess-1)
+      return { status: 'needs-confirm', tier: 'normal', sessionId: String(req.args.host).includes('dev-1') ? 'sess-1' : 'sess-2' };
+    },
+    adapter: {
+      // 批量卡上「逐台确认」:各走各的确认卡,第一台改派到 dev-2。
+      requestBatchConfirm: async () => ({ decision: 'each' }),
+      requestConfirm: async (p) => (p.step.hostName === 'dev-1'
+        ? { decision: 'run', host: 'dev-2', hostKey: 'dev-2' }
+        : { decision: 'skip' }),
+      requestSudoPassword: async () => ({ password: 'pw', remember: true }),
+    },
+  });
+  await runAgentTurn(ctx);
+
+  assert.equal(cache.get('sess-2'), 'pw', '改派后按新主机的会话记密码');
+  assert.equal(cache.get('sess-1'), undefined, '预检回执里的旧 sessionId 不能抢占缓存键');
+});

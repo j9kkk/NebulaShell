@@ -2,6 +2,7 @@
 // 卡片都挂在对应步骤行里（而不是全局模态）：命令和决定始终在一起，也不与
 // 模态层级、「模态打开时终端拒写」的规则互相干扰。
 import { icon } from '../shared/icons.js';
+import { hostMatchesQuery } from '../shared/ai-host-search.js';
 import { $, api } from './core.js';
 import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 
@@ -1183,7 +1184,7 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   const connSelectableCount = connectedHosts.filter(selectable).length;
   const selected = rawHosts.filter((h) => h.checked);
 
-  const matches = (h) => `${h.name || ''} ${h.address || ''} ${h.group || ''} ${(h.tags || []).join(' ')}`.toLowerCase().includes(q);
+  const matches = (h) => hostMatchesQuery(h, q);
   const filtered = hasQuery ? rawHosts.filter(matches) : rawHosts;
 
   // 1. 32px 搜索行

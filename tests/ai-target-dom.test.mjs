@@ -221,9 +221,14 @@ test('renderTargetMenu（2 层极简）：搜索/快捷行/已选胶囊/已连�
     this.setExport('positionAnchoredElement', () => null);
   }, { context });
 
+  const hostSearch = await load('../src/shared/ai-host-search.js');
+  await hostSearch.link(() => {});
+  await hostSearch.evaluate();
+
   const uiMod = await load('../src/modules/ai-agent-ui.js');
   await uiMod.link((specifier) => {
     if (specifier === '../shared/icons.js') return icons;
+    if (specifier === '../shared/ai-host-search.js') return hostSearch;
     if (specifier === './core.js') return core;
     if (specifier === './popover.js') return popover;
     throw new Error('Unknown import: ' + specifier);

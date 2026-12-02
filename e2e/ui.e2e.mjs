@@ -3790,8 +3790,8 @@ async function main() {
     const tr = tabbar ? tabbar.getBoundingClientRect() : { height: 0 };
     return {
       open: !panel.classList.contains('hidden'),
-      headerBtnCount: header.length ? header.querySelectorAll('button').length : 0,
-      headerActionCount: header.length
+      headerBtnCount: header ? header.querySelectorAll('button').length : 0,
+      headerActionCount: header
         ? [...header.querySelectorAll('button')].filter((b) => !b.closest('.rp-tabs')).length
         : 0,
       hasHeadActs: !!panel.querySelector('.ai-header .rp-head-acts'),

@@ -17,11 +17,13 @@ export const rightTabShown = (tab) => rightPanelOpen() && rightPanelTab() === ta
 export const isRightPanelOverlay = () => document.body?.classList?.contains('rp-overlay') ?? false;
 
 /// 页签变为可见时刷新它的内容。
-function onShown(tab) {
+/// triggerEl: 打开/切换面板的那次点击落在哪个控件上(顶栏 AI 钮、左轨 AI 钮、命令面板…)。
+/// 焦点要交给输入框,但不能把「打开动作的触发器持焦」误判成用户跑到了面板外。
+function onShown(tab, triggerEl = null) {
   if (tab === 'ai') {
     aiStickScroll();
     // 打开即聚焦输入框:少一次点击就能开始打字(抽屉展开态不抢焦点)。
-    focusAiInput();
+    focusAiInput(triggerEl);
   } else if (tab === 'monitor') renderMonitorDrawer();
 }
 
@@ -75,6 +77,8 @@ function syncOverlayMode() {
 export function setRightPanel(open, tab = null) {
   const wasOpen = rightPanelOpen();
   const before = rightPanelTab();
+  // 记下这次打开动作的触发器(鼠标点击已把焦点交给它),给 focusAiInput 做豁免。
+  const triggerEl = typeof document !== 'undefined' ? document.activeElement : null;
   const target = RIGHT_TABS.includes(tab) ? tab : before;
   if (open) selectTab(target);
   if (!open && wasOpen && panel().contains(document.activeElement)) focusTerminal();
@@ -85,7 +89,7 @@ export function setRightPanel(open, tab = null) {
   $('#ai-resizer')?.classList.toggle('hidden', !open);
   document.body?.classList?.toggle('rp-monitor-open', open && target === 'monitor');
   syncOverlayRegistration();
-  if (open && (!wasOpen || target !== before)) onShown(target);
+  if (open && (!wasOpen || target !== before)) onShown(target, triggerEl);
   // 窄宽覆盖模式下不占用文档流,打开/关闭不触发终端重排
   if (open !== wasOpen && !isRightPanelOverlay()) { fitAllVisible(); scheduleResizeSync(); }
   refreshCommandStates();

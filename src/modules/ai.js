@@ -806,7 +806,12 @@ export function refreshThreadUi() {
 /// 抽屉展开时不抢 —— 那时用户是在管理历史会话,焦点该留在抽屉里。
 /// 面板展开有 320ms 的宽度/可见性过渡,过渡期内 focus 会落空,所以
 /// 下一帧先试一次,过渡收尾再补一次;期间用户若已把焦点放到别处就不抢。
-export function focusAiInput() {
+///
+/// triggerEl: 打开面板的那次点击落在哪个控件上(顶栏 AI 钮 / 左轨 AI 钮 …)。
+/// 鼠标点击先把焦点交给触发器,而触发器在 #ai-panel 之外 —— 它是「打开动作」
+/// 的一部分,不属于「用户主动移到面板外的控件」。不豁免的话 tryFocus 会被
+/// 自己的触发器拦掉,面板打开后输入框永远拿不到焦点。
+export function focusAiInput(triggerEl = null) {
   if (isAiDrawerOpen()) return;
   const input = $('#ai-input');
   if (!input || typeof input.focus !== 'function') return;
@@ -814,9 +819,9 @@ export function focusAiInput() {
     if (isAiDrawerOpen()) return;
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     // 用户已经把焦点放到面板外的实际控件(终端、设置框)时不再抢;
-    // body / 空焦点说明没有真实落点,照常聚焦。
+    // body / 空焦点 / 打开面板的触发器说明没有别的真实落点,照常聚焦。
     const inPanel = active && $('#ai-panel')?.contains?.(active);
-    if (active && active !== input && active !== document.body && !inPanel) return;
+    if (active && active !== input && active !== document.body && active !== triggerEl && !inPanel) return;
     input.focus();
   };
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tryFocus);
