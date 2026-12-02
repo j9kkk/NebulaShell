@@ -3,7 +3,7 @@
 import { $, state } from './core.js';
 import { closeAllOverlays, closeOverlay, openOverlay } from './overlay-manager.js';
 import { refreshCommandStates } from './commands.js';
-import { aiStickScroll } from './ai.js';
+import { aiStickScroll, focusAiInput } from './ai.js';
 import { renderMonitorDrawer } from './monitor.js';
 import { fitAllVisible, scheduleResizeSync } from './terminal.js';
 
@@ -18,8 +18,11 @@ export const isRightPanelOverlay = () => document.body?.classList?.contains('rp-
 
 /// 页签变为可见时刷新它的内容。
 function onShown(tab) {
-  if (tab === 'ai') aiStickScroll();
-  else if (tab === 'monitor') renderMonitorDrawer();
+  if (tab === 'ai') {
+    aiStickScroll();
+    // 打开即聚焦输入框:少一次点击就能开始打字(抽屉展开态不抢焦点)。
+    focusAiInput();
+  } else if (tab === 'monitor') renderMonitorDrawer();
 }
 
 function selectTab(tab) {

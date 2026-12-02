@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { renderMarkdownBlocks } from '../src/shared/markdown.js';
 
 class Element {
   constructor() {
@@ -206,7 +207,7 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     el.ownerDocument = doc;
     return el;
   };
-  const calls = [], toasts = [], timers = new Map(), cancelledFrames = [];
+  const calls = [], toasts = [], timers = new Map(), cancelledFrames = [], menus = [];
   const copies = [], confirmations = [], submissions = [];
   let timerId = 0;
   const state = {
@@ -222,9 +223,13 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     clearTimeout: (id) => timers.delete(id),
     cancelAnimationFrame: (id) => cancelledFrames.push(id),
   });
-  const core = new vm.SyntheticModule(['$', 'state', 'api', 'toast', 'openModal', 'closeModal', 'copyText', 'askConfirm', 'askPrompt'], function () {
+  const core = new vm.SyntheticModule(['$', 'state', 'api', 'toast', 'openModal', 'closeModal', 'copyText', 'askConfirm', 'askPrompt', 'showCtxMenu'], function () {
     this.setExport('$', $); this.setExport('state', state);
     this.setExport('toast', (message, type) => toasts.push({ message, type }));
+    // 菜单桩:只记录条目,菜单渲染与键盘行为由 tests/menu-conventions.test.mjs 覆盖。
+    this.setExport('showCtxMenu', (x, y, items, opts = {}) => {
+      menus.push({ x, y, items, label: opts.label || '', trigger: opts.trigger || null });
+    });
     this.setExport('copyText', async (text) => { copies.push(text); return true; });
     this.setExport('askConfirm', async (message, opts) => { confirmations.push({ message, opts }); return confirm(message, opts, state); });
     this.setExport('askPrompt', async (title, defaultValue = '') => defaultValue);
@@ -301,6 +306,14 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     this.setExport('runAgentSend', async () => {});
     this.setExport('syncComposerScopeCheck', () => 0);
   }, { context });
+  // 常用命令模块只在「代码块 → 存为常用命令」时被调用:桩成记录器,
+  // 真实落盘/去重逻辑由 tests/ai-command-blocks.test.mjs 与 monitor 自身覆盖。
+  const snippetsSaved = [];
+  const monitor = new vm.SyntheticModule(['addSnippetFromCmd', 'snippetNameFor', 'isSnippetCmd'], function () {
+    this.setExport('addSnippetFromCmd', async (cmd) => { snippetsSaved.push(String(cmd)); return true; });
+    this.setExport('snippetNameFor', (cmd) => String(cmd).trim().slice(0, 16));
+    this.setExport('isSnippetCmd', () => false);
+  }, { context });
   const aiLinks = new vm.SyntheticModule(['clearThreadLinks', 'linksForThread'], function () {
     // 桩:与真实模块同语义地读 state.aiLinks(测试直接往 state.aiLinks 里塞条目)。
     this.setExport('clearThreadLinks', (thread) => {
@@ -326,11 +339,11 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   await composerMod.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await composerMod.evaluate();
   const module = await load('../src/modules/ai.js');
-  await module.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, './popover.js': popoverMod, './hosts.js': hosts, './terminal.js': terminal, './interaction.js': interaction, './ai-composer.js': composerMod, './ai-agent-run.js': agentRun, './ai-links.js': aiLinks, '../shared/icons.js': icons, '../shared/markdown.js': markdown, '../shared/ai-command-blocks.js': classification, '../shared/ai-presets.js': presets, '../shared/term-text.js': termText, '../shared/ai-target-state.js': targetState, '../shared/ai-context-reasoning.js': contextReasoning, '../shared/ai-compact.js': compact }[specifier]));
+  await module.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, './popover.js': popoverMod, './hosts.js': hosts, './terminal.js': terminal, './interaction.js': interaction, './ai-composer.js': composerMod, './ai-agent-run.js': agentRun, './ai-links.js': aiLinks, './monitor.js': monitor, '../shared/icons.js': icons, '../shared/markdown.js': markdown, '../shared/ai-command-blocks.js': classification, '../shared/ai-presets.js': presets, '../shared/term-text.js': termText, '../shared/ai-target-state.js': targetState, '../shared/ai-context-reasoning.js': contextReasoning, '../shared/ai-compact.js': compact }[specifier]));
   await module.evaluate();
   const ai = module.namespace;
   ai.syncSelectedModelsFromSettings();
-  return { ai, state, $, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions };
+  return { ai, state, $, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved };
 }
 
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
@@ -1685,23 +1698,27 @@ test('ai drawer: open, close, toggle, keyword search, count badge and rename', a
   assert.equal(countBadge.textContent, '3');
   assert.equal(countBadge.classList.contains('visible'), true);
 
-  // 5. Render drawer with filter
+  // 5. Render drawer with filter(行式列表:分组头 + .ai-drawer-row 混排)
   ai.openAiDrawer();
-  assert.equal(list.children.length, 3);
+  const rows = () => list.children.filter((c) => (c.className || '').includes('ai-drawer-row'));
+  const groupTitles = () => list.children.filter((c) => (c.className || '').includes('ai-drawer-group-title'));
+  assert.equal(rows().length, 3);
+  assert.ok(groupTitles().length >= 1, '列表按时间分组渲染分组头');
+  assert.ok(groupTitles().every((g) => ['已置顶', '今天', '最近 7 天', '更早'].includes(g.textContent)));
 
   // Filter keyword 'nginx'
   ai.renderAiDrawer('nginx');
-  assert.equal(list.children.length, 1);
-  assert.equal(list.children[0].dataset.threadId, th2.id);
+  assert.equal(rows().length, 1);
+  assert.equal(rows()[0].dataset.threadId, th2.id);
 
   // Filter keyword 'docker'
   ai.renderAiDrawer('docker');
-  assert.equal(list.children.length, 1);
-  assert.equal(list.children[0].dataset.threadId, th3.id);
+  assert.equal(rows().length, 1);
+  assert.equal(rows()[0].dataset.threadId, th3.id);
 
   // Clear filter
   ai.renderAiDrawer('');
-  assert.equal(list.children.length, 3);
+  assert.equal(rows().length, 3);
 
   // 6. Rename thread
   await ai.renameAiThread(th2.id, 'Nginx Reverse Proxy');
@@ -1879,7 +1896,7 @@ test('empty scope sends as plain chat without tools (F6)', async () => {
   await p;
 });
 
-test('ai drawer badges: empty scope shows 纯对话; 1 host shows host name; multi scope shows N 台可操作 (F16)', async () => {
+test('ai drawer rows: empty scope shows 纯对话; 1 host shows host name; multi scope shows N 台可操作 (F16)', async () => {
   const { ai, $, state } = await setup();
   state.hosts = [
     { id: 'h1', name: 'web-prod-01', host: '10.0.1.11' },
@@ -1893,29 +1910,40 @@ test('ai drawer badges: empty scope shows 纯对话; 1 host shows host name; mul
   // 2. scope 为 1 台 -> 显示该主机名
   const thSingle = ai.createAiThread({ title: '单主机排查', scope: ['h1'] });
 
-  // 3. scope 为多台 + 生成中 -> 「3 台可操作」与 busy 并列
+  // 3. scope 为多台 + 生成中 -> 「3 台可操作」与生成中并列
   const thMulti = ai.createAiThread({ title: '跨主机排查', scope: ['h1', 'h2', 'h3'] });
   thMulti.req = { id: 'req-busy' };
 
   ai.openAiDrawer();
   const list = $('#ai-drawer-list');
+  const rowOf = (id) => list.children.find((c) => (c.className || '').includes('ai-drawer-row') && c.dataset?.threadId === id);
+  const rowHtml = (row) => {
+    const collect = (node) => {
+      if (!node) return '';
+      const own = `${node.innerHTML || ''}${node.textContent || ''}`;
+      return own + (node.children || []).map(collect).join('');
+    };
+    const bodyEl = row.children.find((c) => (c.className || '').includes('ai-drawer-row-body'));
+    return collect(bodyEl);
+  };
 
-  const cardChat = list.children.find((c) => c.dataset?.threadId === thChat.id);
-  assert.ok(cardChat);
-  assert.match(cardChat.innerHTML, /ai-drawer-badge chat/, '空 scope 对话显示纯对话徽标');
-  assert.match(cardChat.innerHTML, /纯对话/);
+  const rowChat = rowOf(thChat.id);
+  assert.ok(rowChat, '空 scope 对话渲染为无外框行 .ai-drawer-row');
+  assert.match(rowHtml(rowChat), /ai-drawer-host-tag chat/, '空 scope 对话显示纯对话标签');
+  assert.match(rowHtml(rowChat), /纯对话/);
+  assert.equal(rowChat.classList.contains('active'), false);
 
-  const cardSingle = list.children.find((c) => c.dataset?.threadId === thSingle.id);
-  assert.ok(cardSingle);
-  assert.match(cardSingle.innerHTML, /ai-drawer-badge host/, '单主机 scope 显示主机名徽标');
-  assert.match(cardSingle.innerHTML, /web-prod-01/);
+  const rowSingle = rowOf(thSingle.id);
+  assert.ok(rowSingle);
+  assert.match(rowHtml(rowSingle), /ai-drawer-host-tag/, '单主机 scope 显示主机名标签');
+  assert.match(rowHtml(rowSingle), /web-prod-01/);
+  assert.ok(rowSingle.querySelector('.ai-drawer-row-more'), '每行右侧保留唯一的 ⋯ 操作钮');
 
-  const cardMulti = list.children.find((c) => c.dataset?.threadId === thMulti.id);
-  assert.ok(cardMulti);
-  assert.match(cardMulti.innerHTML, /ai-drawer-badge host/, '多主机 scope 显示数量徽标');
-  assert.match(cardMulti.innerHTML, /ai-drawer-badge busy/, 'busy 对话显示生成中徽标');
-  assert.match(cardMulti.innerHTML, /3 台可操作/);
-  assert.match(cardMulti.innerHTML, /生成中/);
+  const rowMulti = rowOf(thMulti.id);
+  assert.ok(rowMulti);
+  assert.match(rowHtml(rowMulti), /ai-drawer-host-tag/, '多主机 scope 显示数量标签');
+  assert.match(rowHtml(rowMulti), /3 台可操作/);
+  assert.match(rowHtml(rowMulti), /生成中/, 'busy 对话在行内标出生成中');
 });
 
 test('工具回合收口:中间步骤与本轮命令清单收进默认收起的折叠块,最终结论留在信息流', async () => {
@@ -2019,4 +2047,268 @@ test('cacheHitRateOf handles the three protocol shapes and hides when unsupporte
   assert.equal(ai.cacheHitRateOf({ promptTokens: 100, cacheReadTokens: 900 }, 'openai'), 1);
   // 分母为 0 时不可计算
   assert.equal(ai.cacheHitRateOf({ promptTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
+});
+
+/* ================= P0 · AI 对话流式交互重构(D1-1 ~ D1-6)单测 =================
+   这组用例守住的是「交互契约」,不是像素:焦点落点、空态卡的数量与卸载时机、
+   块级增量冻结、思考胶囊保留、回底胶囊的新内容态、气泡菜单命令集、
+   抽屉分组/计数/更多菜单、手动压缩入口禁用态,以及诊断快照随请求外发。 */
+
+/// 构造带真实父子关系的助手气泡(makeBubble 的 parts 桩没有 parentElement,
+/// 思考块要 insertBefore 到 .ai-body 之前,必须用真 DOM 结构)。
+function liveBubble(hostEl, role = 'assistant') {
+  const doc = hostEl.ownerDocument || hostEl;
+  const bubble = doc.createElement('div');
+  bubble.className = `ai-msg ${role}`;
+  bubble.dataset.role = role;
+  bubble.dataset.responseState = 'streaming';
+  const col = doc.createElement('div');
+  col.className = 'ai-col';
+  const body = doc.createElement('div');
+  body.className = 'ai-body';
+  col.appendChild(body);
+  const row = doc.createElement('div');
+  row.className = 'ai-row';
+  row.appendChild(col);
+  bubble.appendChild(row);
+  return bubble;
+}
+
+test('D1-1 打开即聚焦:切到 AI 页/打开面板时聚焦 #ai-input,抽屉展开时不抢焦点', async () => {
+  const { ai, $ } = await setup();
+  const input = $('#ai-input');
+  const drawer = $('#ai-drawer');
+  drawer.classList.add('hidden');
+  input.ownerDocument.activeElement = null;
+  ai.focusAiInput();
+  assert.equal(input.ownerDocument.activeElement, input, '空闲态聚焦输入框');
+
+  drawer.classList.remove('hidden');
+  input.ownerDocument.activeElement = null;
+  ai.focusAiInput();
+  assert.equal(input.ownerDocument.activeElement, null, '抽屉展开时不抢焦点');
+  drawer.classList.add('hidden');
+});
+
+test('D1-1 空态 3 卡:关联主机态与纯对话态各 3 颗可点卡,首句发出即卸载', async () => {
+  const { ai, $, state } = await setup();
+  $('#ai-drawer').classList.add('hidden');
+  state.hosts = [{ id: 'h1', name: 'web-prod-01', host: '10.0.1.11' }];
+  const th = ai.createAiThread({ title: '空态', scope: ['h1'] });
+  ai.switchAiThread(th.id);
+  ai.refreshAiEmptyGuide();
+
+  const guide = th.containerEl.children.find((c) => c.className === 'ai-empty-guide');
+  assert.ok(guide, '空对话渲染 .ai-empty-guide');
+  const prompts = guide.children.find((c) => c.className === 'ai-empty-prompts');
+  assert.equal(prompts.children.length, 3, '空态恰好 3 张引导卡');
+  assert.ok(prompts.children.every((c) => c.className === 'ai-empty-card' && c.tagName !== 'DIV'), '三张卡都是 button');
+  // 关联主机态:标题点名主机,文案指向运维任务
+  assert.match(guide.innerHTML, /已关联 web-prod-01/);
+
+  // 点卡只填草稿,不自动发请求
+  prompts.children[0].listeners.get('click')();
+  const input = $('#ai-input');
+  assert.match(input.children[0].textContent, /排查最近 5 分钟的服务报错/, '点击引导卡填充对应提问');
+  assert.equal(input.ownerDocument.activeElement, input, '填充后焦点回到输入框');
+
+  // 首句发出(历史非空)→ 引导卡卸载
+  th.history.push({ role: 'user', content: 'q' });
+  ai.refreshAiEmptyGuide();
+  assert.ok(!th.containerEl.children.some((c) => c.className === 'ai-empty-guide'), '首句发出后卸载引导卡');
+
+  // 纯对话态换一套文案
+  const chat = ai.createAiThread({ title: '纯对话', scope: [] });
+  ai.switchAiThread(chat.id);
+  ai.refreshAiEmptyGuide();
+  const chatGuide = chat.containerEl.children.find((c) => c.className === 'ai-empty-guide');
+  assert.ok(chatGuide);
+  assert.match(chatGuide.innerHTML, /纯对话/);
+  const chatPrompts = chatGuide.children.find((c) => c.className === 'ai-empty-prompts');
+  assert.equal(chatPrompts.children.length, 3);
+  assert.match(chatPrompts.children[0].innerHTML, /解释一段命令/, '纯对话态换一套引导卡');
+});
+
+test('D1-2 块级增量:已闭合块 DOM 冻结,只有末尾活跃块带 .ai-block-active', async () => {
+  const { ai, $ } = await setup();
+  const bubble = liveBubble($('#ai-messages'), 'assistant');
+  ai.setAiBody(bubble, '第一段\n\n第二段', { incremental: true });
+  const body = bubble.querySelector('.ai-body');
+  assert.equal(body.__blocks.length, 2);
+  assert.ok(!body.__blocks[0].classList.contains('ai-block-active'), '已闭合块不带活跃标记');
+  assert.ok(body.__blocks[1].classList.contains('ai-block-active'), '末尾活跃块带渲染动效钩子');
+
+  const frozenHtml = body.__blocks[0].innerHTML;
+  ai.setAiBody(bubble, '第一段\n\n第二段还在增长', { incremental: true });
+  assert.equal(body.__blocks[0].innerHTML, frozenHtml, '已闭合块不重排(划词/横滚稳定)');
+  assert.match(body.__blocks[1].innerHTML, /第二段还在增长/);
+});
+
+test('D1-2 renderMarkdownBlocks:块切片的 closed 标记只对末尾未完结块为 false', () => {
+  const blocks = renderMarkdownBlocks('a\n\nb\n\nc').blocks;
+  assert.deepEqual(blocks.map((b) => b.closed), [true, true, false]);
+  // 未闭合围栏 = 活跃块;闭合围栏即使位于末尾也算闭合
+  assert.equal(renderMarkdownBlocks('```\nls\n').blocks.at(-1).closed, false);
+  assert.equal(renderMarkdownBlocks('```\nls\n```').blocks.at(-1).closed, true);
+});
+
+test('D1-3 思考胶囊:流中单行摘要,收尾保留折叠胶囊并带耗时', async () => {
+  const { ai, $ } = await setup();
+  const bubble = liveBubble($('#ai-messages'), 'assistant');
+  ai.aiShowThinking(bubble, '先看 nginx 配置\n再核对 keepalive 超时');
+  const box = bubble.querySelector('.ai-thinking');
+  assert.ok(box.classList.contains('streaming'));
+  const summary = box.querySelector('.ai-thinking-summary');
+  assert.equal(summary.textContent, '再核对 keepalive 超时', '流中摘要透出最新一行');
+  assert.ok(summary.title, '完整摘要进 title,窄宽时也能看全');
+
+  ai.aiSealThinking(bubble);
+  assert.ok(!box.classList.contains('streaming'));
+  assert.match(box.querySelector('.ai-thinking-label').textContent, /^已深度思考/);
+  assert.equal(box.querySelector('.ai-thinking-summary').textContent, '', '正文开始后摘要让位');
+
+  ai.finalizeThinking(bubble);
+  assert.equal(bubble.querySelector('.ai-thinking'), box, '收尾不销毁思考块(可回看)');
+  assert.match(box.querySelector('.ai-thinking-label').textContent, /^已深度思考( · \d+\.\ds)?$/);
+});
+
+test('D1-3 请求收尾不销毁思考块(aiFinishHolder 走 finalizeThinking)', async () => {
+  const { ai, state, $ } = await setup();
+  const th = ai.createAiThread({ title: '思考保留' });
+  state.activeThreadId = th.id;
+  const bubble = liveBubble($('#ai-messages'), 'assistant');
+  th.containerEl.appendChild(bubble);
+  const p = ai.aiRequest([{ role: 'user', content: 'hi' }], bubble, undefined, { thread: th });
+  ai.aiShowThinking(bubble, '想想');
+  ai.aiFinishHolder({ requestId: th.req.id, finishReason: 'stop' });
+  await p;
+  assert.ok(bubble.querySelector('.ai-thinking'), '回合结束后思考胶囊仍在气泡里');
+});
+
+test('D1-4 回底胶囊:未贴底有新内容时展开 data-has-new,回底后清除', async () => {
+  const { ai, $ } = await setup();
+  ai.bindAiScroll();
+  const box = $('#ai-messages');
+  const btn = $('#ai-scroll-bottom');
+  box.scrollHeight = 1000;
+  box.clientHeight = 400;
+  box.scrollTop = 0;
+  box.listeners.get('scroll')();
+
+  ai.aiMarkNewContent();
+  assert.equal(btn.dataset.hasNew, 'true', '未贴底 + 有新内容 → 胶囊态');
+  assert.ok(btn.classList.contains('show'));
+  assert.match(btn.getAttribute('aria-label'), /有新内容/);
+
+  ai.aiForceStickScroll();
+  assert.equal(btn.dataset.hasNew, undefined, '回底清除新内容态');
+  assert.ok(!btn.classList.contains('show'));
+});
+
+test('D1-5 复制钮落在助手元信息行;气泡右键菜单命令集区分角色', async () => {
+  const { ai, menus } = await setup();
+  const th = ai.createAiThread({ title: '菜单' });
+  ai.switchAiThread(th.id);
+  const assistant = ai.renderAiMessage('assistant', '结论：容器网络不通');
+  const meta = assistant.children.find((c) => c.className === 'ai-meta');
+  assert.ok(meta.children.some((c) => c.className === 'ai-copy'), '复制钮在 .ai-meta 行内(与思考头零碰撞)');
+
+  ai.openAiBubbleMenu(assistant, 20, 30);
+  const assistantMenu = menus.at(-1);
+  assert.equal(assistantMenu.label, '消息菜单');
+  assert.equal(assistantMenu.items.filter((i) => i !== '-').map((i) => i.label).join('|'), '复制全文|引用到输入框|重新生成');
+
+  const user = ai.renderAiMessage('user', '帮我看看 nginx');
+  ai.openAiBubbleMenu(user, 20, 30);
+  assert.equal(menus.at(-1).items.map((i) => i.label).join('|'), '复制|编辑并重发');
+});
+
+test('D1-5 编辑并重发:展开多行 textarea,保存后截断这一轮之后的历史', async () => {
+  const { ai, state } = await setup();
+  const th = ai.createAiThread({ title: '编辑' });
+  state.activeThreadId = th.id;
+  const user = ai.renderAiMessage('user', '旧问题');
+  th.history.push({ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' });
+
+  ai.startEditUserBubble(user);
+  const box = user.querySelector('.ai-edit-box');
+  assert.ok(box, '展开 .ai-edit-box');
+  assert.ok(user.classList.contains('editing'), '编辑态隐藏原正文');
+  const input = box.querySelector('.ai-edit-input');
+  assert.equal(input.value, '旧问题', '预填原文');
+  assert.equal(input.rows, 2, '多行输入');
+
+  input.value = '改过的问题';
+  box.querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+  assert.equal(th.history.map((m) => m.role).join(','), 'user', '保存时截断后续轮次');
+  assert.equal(th.history[0].content, '改过的问题', '用新文本重发');
+});
+
+test('D1-5 代码块菜单「存为常用命令」直通 snippets 创建流程', async () => {
+  const { ai, snippetsSaved } = await setup();
+  const th = ai.createAiThread({ title: '命令' });
+  ai.switchAiThread(th.id);
+  const bubble = ai.renderAiMessage('assistant', '先看配置:\n\n```\nsystemctl reload nginx\n```');
+  await ai.handleAiCodeAction(bubble, 0, 'snippet');
+  assert.equal(snippetsSaved.join('|'), 'systemctl reload nginx', '命令原文进常用命令');
+});
+
+test('D1-6 抽屉:四段分组、轻计数、行式列表与 ⋯ 更多菜单(P0 动作集)', async () => {
+  const { ai, $, menus } = await setup();
+  const now = Date.now();
+  const thToday = ai.createAiThread({ title: '今天的事' });
+  thToday.updatedAt = now;
+  const thOld = ai.createAiThread({ title: '上个月' });
+  thOld.updatedAt = now - 40 * 24 * 3600 * 1000;
+  const thPinned = ai.createAiThread({ title: '置顶会话' });
+  thPinned.pinned = true;
+  thPinned.updatedAt = now - 40 * 24 * 3600 * 1000;
+
+  assert.equal(ai.threadGroupOf(thToday, now), 'today');
+  assert.equal(ai.threadGroupOf(thOld, now), 'older');
+  assert.equal(ai.threadGroupOf(thPinned, now), 'pinned');
+
+  ai.renderAiDrawer('');
+  assert.equal($('#ai-drawer-count').textContent, '3', '抽屉头轻计数 = 会话总数');
+
+  ai.renderAiDrawer('今天');
+  assert.equal($('#ai-drawer-count').textContent, '1 / 3', '过滤态显示命中/总数');
+  ai.renderAiDrawer('');
+
+  ai.openDrawerMoreMenu($('#ai-drawer-more'));
+  const more = menus.at(-1);
+  assert.equal(more.label, '更多管理操作');
+  assert.equal(more.items.map((i) => i.label).join('|'), '清空当前对话|清理空对话|清空非置顶历史');
+});
+
+test('D1-6 上下文浮层手动压缩按钮:流式运行中禁用,空闲恢复', async () => {
+  const { ai, $, state } = await setup();
+  const th = ai.createAiThread({ title: '压缩' });
+  state.activeThreadId = th.id;
+  const btn = $('#ai-ctx-compact');
+
+  ai.updateAiContextIndicator();
+  assert.equal(btn.disabled, false, '空闲态可点');
+
+  th.req = { id: 'busy' };
+  ai.updateAiContextIndicator();
+  assert.equal(btn.disabled, true, '流式运行中禁用');
+  assert.match(btn.title, /生成结束/);
+  th.req = null;
+});
+
+test('#rp-diag-ai:诊断请求携带 #rp-diag-raw 原始错误快照', async () => {
+  const { ai, $, state, calls } = await setup();
+  state.activeId = 's1';
+  state.sessions.set('s1', {
+    sessionId: 's1', status: 'connected', lastCmd: '', lastOutput: '',
+    host: { id: 'h1', name: 'web-prod-01' },
+  });
+  const p = ai.aiDiagnose('ssh: connect to host 10.0.1.11 port 22: Connection refused');
+  const chat = calls.filter((c) => c.channel === 'ai:chat').at(-1);
+  const prompt = chat.payload.messages.at(-1).content;
+  assert.match(prompt, /连接\/会话错误快照/);
+  assert.match(prompt, /Connection refused/);
+  ai.aiFinishHolder({ requestId: state.aiThreads.get(state.activeThreadId).req.id, finishReason: 'stop' });
+  await p;
 });

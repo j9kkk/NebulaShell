@@ -745,6 +745,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       name,
       group: h.group || '我的主机',
       address: hostAddr ? `${hostAddr} · ${user}` : user,
+      // 主机标签带进系统提示词(生产标签会换来更保守的操作约束)
+      tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
       unreachable: !!errReason || !s,
       errorText: errReason || (!s ? '未连接' : ''),
       session: s,

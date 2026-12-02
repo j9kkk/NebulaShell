@@ -66,6 +66,22 @@ test('buildHostSystemPrompt：主机、模式与不可信边界说明齐全', ()
   assert.match(buildHostSystemPrompt({}), /先调用 host_info/);
 });
 
+test('buildHostSystemPrompt：scopeHosts 的主机标签注入，生产标签换来更保守的约束', () => {
+  const scopeHosts = [
+    { name: 'web-1', group: 'web', address: '10.0.1.11 · root', tags: ['prod', 'nginx'] },
+    { name: 'dev-2', group: 'dev', address: '10.0.2.12 · deploy', tags: ['dev'] },
+  ];
+  const p = buildHostSystemPrompt({ hostName: 'web-1', os: 'Ubuntu 22.04', execMode: 'manual', scopeHosts });
+  assert.match(p, /标签：prod\/nginx/, '主机标签必须进系统提示词');
+  assert.match(p, /生产环境约束/, '检测到生产标签要加生产约束段');
+  assert.match(p, /web-1/, '生产约束要指明是哪台主机');
+  assert.ok(!/dev-2 属于生产/.test(p), '非生产标签的主机不进生产约束');
+  assert.match(p, /可回滚方案/, '生产约束要落到可回滚/先确认');
+  // 没有生产标签时不出现生产约束段(不制造噪音)
+  const plain = buildHostSystemPrompt({ hostName: 'x', scopeHosts: [{ name: 'x', tags: ['stage'] }] });
+  assert.ok(!plain.includes('生产环境约束'));
+});
+
 test('buildHostSystemPrompt：多主机列出目标并要求所有主机工具用 host 参数指名', () => {
   const p = buildHostSystemPrompt({ hostName: 'web-1', os: 'Ubuntu 22.04', execMode: 'manual', linkedHosts: ['web-1', 'db-02', 'cache-03'] });
   for (const s of ['3 台主机', 'web-1', 'db-02', 'cache-03', 'host 参数', '逐台取结果再汇总']) assert.ok(p.includes(s), s);

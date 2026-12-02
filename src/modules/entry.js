@@ -11,7 +11,7 @@ import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } fro
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
-import { addManualAiModel, aiDiagnose, aiFinishHolder, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, isAiDrawerOpen, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openContextPopover, openModelMenu, pickerSelectAll, reasoningLevelLabel, refreshAiModels, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, setAiBody, setAiBusy, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, isAiDrawerOpen, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, refreshAiModels, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, setAiBody, setAiBusy, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
 import {
   clickFromMenu, closeModeMenu, closeTargetMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown,
   revokeGrant, routeToolOutput, selectMode, showModeHelp, toggleModeMenu, toggleTargetMenu,
@@ -108,12 +108,58 @@ function sessionMoreItems() {
   ];
 }
 
+/// 工具准备态(D1-3):模型正在拼工具参数时先给一行「正在准备读取文件…」,
+/// 让人看得出它在干活;工具真正产出(ai:tool-output)或回合结束时撤掉。
+/// 元素走 appendToThreadView,带本轮 __turn 标记,回合收口时会随步骤一起进折叠块。
+const TOOL_PREP_LABELS = {
+  exec: '执行命令',
+  read_file: '读取文件',
+  tail_file: '读取日志尾部',
+  search_file: '搜索文件内容',
+  list_dir: '列出目录',
+  file_size: '查看文件大小',
+  host_info: '读取主机信息',
+  read_journal: '读取系统日志',
+  edit_file: '准备修改文件',
+};
+const toolPrepEls = new Map();
+
+function showToolPrep(requestId, name) {
+  if (!requestId) return;
+  const match = findRequestHolder(requestId);
+  if (!match) return;
+  const label = TOOL_PREP_LABELS[name] || '调用工具';
+  let el = toolPrepEls.get(requestId);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'ai-tool-prep';
+    el.innerHTML = '<span class="ai-spinner" aria-hidden="true"></span><span class="ai-tool-prep-text"></span>';
+    toolPrepEls.set(requestId, el);
+    appendToThreadView(match.thread || activeAiThread(), el);
+  }
+  const text = el.querySelector('.ai-tool-prep-text');
+  if (text) text.textContent = `正在准备${label}…`;
+}
+
+function clearToolPrep(requestId) {
+  const el = requestId ? toolPrepEls.get(requestId) : null;
+  if (!el) return;
+  toolPrepEls.delete(requestId);
+  el.remove();
+}
+
 export function bindContextMenu() {
   // 全局屏蔽原生菜单:oncontextmenu 返回 false 即阻止默认行为。
   // 文件列表行有自己的菜单(见 sftp.js openFileCtxMenu),那里 stopPropagation
   // 后不会再走到这支;这里只负责终端区与"点空白处收起"。
   window.addEventListener('contextmenu', (e) => {
     e.preventDefault();
+    // AI 气泡右键:复制 / 引用 / 重新生成 / 编辑重发(复用 #ctx-menu)
+    const bubble = e.target.closest?.('.ai-msg');
+    if (bubble && $('#ai-messages')?.contains(bubble)) {
+      openAiBubbleMenu(bubble, e.clientX, e.clientY);
+      return false;
+    }
     const session = termFromEvent(e);
     if (session) openTermCtxMenu(e, session);
     else closeCtxMenu();
@@ -454,7 +500,7 @@ function setupWorkspaceCommands() {
     reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; return '会话未连接'; },
     checked: (ctx) => !!session(ctx)?.logActive, run: (ctx) => toggleSessionLog(session(ctx).sessionId) });
   registerCommand('session.log.folder', { label: '打开日志文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi'], run: () => openLogFolder() });
-  registerCommand('session.diagnose', { label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose()) setRightPanel(true, 'ai'); } });
+  registerCommand('session.diagnose', { label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
   // 广播:只有"开始(选会话)/停止"两个动作 —— 退出广播看横幅,成员中途不可改
   // (2026-11 明确:要改范围就停止再重选)。逐格加入/退出已从菜单移除,
   // 相应的 broadcastMember 分支与 toggleBroadcastMember 一并下线。
@@ -839,12 +885,13 @@ export function bindEvents() {
     e.stopPropagation();
     toggleAiDrawer();
   });
-  $('#ai-drawer-new')?.addEventListener('click', () => {
-    closeAiDrawer();
-    newAiThread({ focus: true });
-  });
   $('#ai-drawer-close')?.addEventListener('click', () => {
     closeAiDrawer({ focusToggle: true });
+  });
+  // 抽屉头唯一的低频菜单钮:清空当前对话 / 清理空对话 / 清空非置顶历史
+  $('#ai-drawer-more')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openDrawerMoreMenu(e.currentTarget);
   });
   $('#ai-drawer-search')?.addEventListener('input', (e) => {
     renderAiDrawer(e.target.value);
@@ -858,11 +905,6 @@ export function bindEvents() {
       closeAiDrawer({ focusToggle: true });
     }
   });
-  $('#ai-thread-clear').addEventListener('click', async () => {
-    closeAiDrawer();
-    await requestClearAiThread();
-    $('#ai-input')?.focus();
-  });
 
   // 上下文窗口指示器交互
   const ctxTrigger = $('#ai-context-trigger');
@@ -875,6 +917,14 @@ export function bindEvents() {
   });
   ctxPopover?.addEventListener('mouseenter', () => openContextPopover());
   ctxPopover?.addEventListener('mouseleave', () => delayCloseContextPopover(200));
+  // 浮层底部的「立即压缩较早对话」:空闲态才可点(按钮 disabled 由 updateAiContextIndicator 同步)
+  $('#ai-ctx-compact')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const th = activeAiThread();
+    if (!th || threadBusy(th)) return;
+    const ok = await compactThread(th);
+    if (!ok) toast('当前对话还没有可压缩的较早轮次', 'info');
+  });
 
   // 发送/停止同钮:空闲时发送,流式期间点击中止当前生成。
   $('#ai-send').addEventListener('click', () => (state.aiReq || threadBusy(activeAiThread()) ? stopAiGeneration() : aiSend()));
@@ -1072,7 +1122,9 @@ export function bindEvents() {
   });
   $('#rp-diag-ai')?.addEventListener('click', () => {
     const sessionId = sessionIdForHost();
-    if (sessionId) executeCommand('session.diagnose', { sessionId });
+    // 断开态诊断卡里的原始错误快照一并带上:AI 才有真实报错可看
+    const raw = ($('#rp-diag-raw')?.textContent || '').trim();
+    if (sessionId) executeCommand('session.diagnose', { sessionId, raw });
   });
   $('#rp-diag-copy')?.addEventListener('click', async () => {
     const target = $('#rp-diag-target')?.textContent || '';
@@ -1166,14 +1218,24 @@ export function bindEvents() {
     aiTouchRequest(requestId);
     h.thinking = (h.thinking || '') + text;
     if (!h.bubble) return;
-    markBubbleStreaming(h.bubble);
-    aiShowThinking(h.bubble, h.thinking);
-    // 思考块插入让气泡长高:delta 路径的 rAF 写入有贴底收口,
-    // 纯思考阶段(推理型模型可长达数十秒)没有,视图会停在此前位置。
-    // 只在活动线程跟随,后台线程气泡增长不打扰当前阅读。
-    if (match.thread?.id == null || match.thread?.id === state.activeThreadId) {
-      aiStickScroll();
-    }
+    // 思考帧按 rAF 合帧:逐 token 直接写 DOM 会让折叠头/摘要每帧重排,
+    // 长推理(数十秒、上千帧)会明显掉帧。合帧后视觉上仍是连续增长。
+    if (h.thinkRaf) return;
+    h.thinkRaf = requestAnimationFrame(() => {
+      h.thinkRaf = 0;
+      if (h.cancelled || !h.bubble) return;
+      const stateNow = h.bubble.dataset.responseState;
+      // 回合已收尾(completed/aborted/failed):迟到的思考帧不能再把气泡拉回流式态
+      if (stateNow !== 'streaming' && stateNow !== 'pending') return;
+      markBubbleStreaming(h.bubble);
+      aiShowThinking(h.bubble, h.thinking || '');
+      // 思考块插入让气泡长高:纯思考阶段(推理型模型可长达数十秒)也要跟住贴底。
+      // 只在活动线程跟随,后台线程气泡增长不打扰当前阅读。
+      if (match.thread?.id == null || match.thread?.id === state.activeThreadId) {
+        aiMarkNewContent();
+        aiStickScroll();
+      }
+    });
   });
   window.nebula.on('ai:delta', ({ requestId, text }) => {
     const match = findRequestHolder(requestId);
@@ -1199,20 +1261,30 @@ export function bindEvents() {
         if (h.cancelled || !h.bubble) return;
         // 必须经 setAiBody 写进 .ai-body:直接改 textContent 会把
         // 复制按钮和内容容器一起抹掉,气泡从此渲染成空壳。
-        setAiBody(h.bubble, h.bubble.dataset.text || h.acc);
+        // incremental: 块级增量 —— 已闭合的前置块 DOM 冻结(划词/横滚不被打断)。
+        setAiBody(h.bubble, h.bubble.dataset.text || h.acc, { incremental: true });
         if (state.activeThreadId === thread?.id || (!thread && !state.activeThreadId)) {
-          aiStickScroll(); // 贴底才跟随;用户上滚阅读时不打扰
+          aiMarkNewContent(); // 未贴底且下方还在生成:回底胶囊亮「有新内容」
+          aiStickScroll();    // 贴底才跟随;用户上滚阅读时不打扰
         }
       });
     }
   });
   window.nebula.on('ai:done', (done) => {
     const match = findRequestHolder(done.requestId);
+    clearToolPrep(done.requestId);
     if (match) aiFinishHolder(done);
   });
   // 工具回合:命令输出流进对应步骤行;模型拼工具参数期间也算活跃(防空闲误判)。
-  window.nebula.on('ai:tool-output', routeToolOutput);
-  window.nebula.on('ai:tool-delta', ({ requestId }) => aiTouchRequest(requestId));
+  window.nebula.on('ai:tool-output', (payload) => {
+    // 工具真开始产出了:准备态提示让位给步骤行
+    clearToolPrep(payload?.requestId);
+    routeToolOutput(payload);
+  });
+  window.nebula.on('ai:tool-delta', ({ requestId, name }) => {
+    aiTouchRequest(requestId);
+    showToolPrep(requestId, name);
+  });
   // 会话主机范围与终端标签切换彻底解耦(不再监听 nb:active-session 改写主机绑定);
   // 仅在底层会话连接状态变化时刷新范围内主机的可达点。
   window.addEventListener('nb:session-status', (e) => {

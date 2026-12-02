@@ -25,13 +25,24 @@ const EXEC_MODE_LINES = {
 
 export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMode, linkedHosts, scopeHosts, mentions } = {}) {
   const modeLine = EXEC_MODE_LINES[execMode] || EXEC_MODE_LINES.manual;
+  const tagsOf = (h) => (Array.isArray(h.tags) ? h.tags.map((t) => String(t).trim()).filter(Boolean) : []);
   const scopeMetaLine = Array.isArray(scopeHosts) && scopeHosts.length
     ? '本会话主机范围详情：' + scopeHosts.map((h) => (
       `${h.name || h.hostId}`
       + (h.group ? `（目录：${h.group}）` : '')
       + (h.address ? ` [${h.address}]` : '')
+      + (tagsOf(h).length ? `（标签：${tagsOf(h).join('/')}）` : '')
       + (h.unreachable ? `（不可达：${h.errorText || '连接超时'}）` : '')
-    )).join('；') + '。可根据用户的自然语言描述（如地区、目录、环境、角色）匹配范围内的目标主机；若指令未指明目标且无法从范围唯一判定，必须先向用户反问确认，不得盲猜。严禁连接或操作上述允许范围之外的任何主机。'
+    )).join('；') + '。可根据用户的自然语言描述（如地区、目录、环境、角色、标签）匹配范围内的目标主机；若指令未指明目标且无法从范围唯一判定，必须先向用户反问确认，不得盲猜。严禁连接或操作上述允许范围之外的任何主机。'
+    : '';
+  // 生产标签(prod / production / 生产 / 线上)必须换来更保守的操作约束:
+  // 标签是用户在主机库里手工标的运维事实,不能只当装饰。
+  const isProdTag = (t) => /^(prod|prd|production|生产|线上|正式)$/i.test(String(t).trim());
+  const prodHosts = (Array.isArray(scopeHosts) ? scopeHosts : []).filter((h) => tagsOf(h).some(isProdTag));
+  const prodLine = prodHosts.length
+    ? `生产环境约束：${prodHosts.map((h) => h.name || h.hostId).join('、')} 属于生产（标签含生产类标记）。` +
+      '对这些主机的任何写操作必须先做只读确认（现状快照、目标路径、影响面），给出可回滚方案并取得用户明确同意后才执行；' +
+      '禁止执行不可逆或影响在线的操作（重启关键服务、清空数据、改防火墙/SSH 配置、批量删除），除非用户逐条确认并接受风险。'
     : '';
   const mentionLabels = Array.isArray(mentions)
     ? mentions.map((m) => {
@@ -44,7 +55,7 @@ export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMod
   const mentionLine = mentionLabels.length
     ? `用户在当前消息中通过 @ 明确点名了以下范围内主机：${mentionLabels.join('、')}（优先作为操作对象参考；若任务属于跨主机对比或联调，仍可按语义操作本会话允许范围内的其他主机）。`
     : '';
-  const extraLines = [scopeMetaLine, mentionLine].filter(Boolean);
+  const extraLines = [scopeMetaLine, prodLine, mentionLine].filter(Boolean);
   // 多主机:目标是一组主机,exec 必须用 host 参数指名;给定该参数即为多主机轮次。
   if (Array.isArray(linkedHosts) && linkedHosts.length) {
     return [

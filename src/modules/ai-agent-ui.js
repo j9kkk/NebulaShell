@@ -918,11 +918,12 @@ export function updateTargetBar(view) {
   const name = $('#ai-scope-name');
   if (name) name.textContent = view.hostSummary || view.displayName || '未选主机';
 
-  // 状态点只在「需要提醒」时出现：未连接(红) / 连接中(黄)。
-  // 已连接不点绿点 —— 正常状态不该占位置，把宽度留给主机名（窄面板下点名会被挤到 30px）。
+  // 状态点只在「范围非空」时出现:颜色严格跟随实时连接态
+  // (已连接 → 绿 --ok-color / 连接中 → 黄 / 断连或不可达 → 红 --danger)。
+  // 早先只在 warn/connecting 时出点,正常态反而看不到"到底是连着还是断了"。
   const status = $('#ai-scope-status');
   if (status) {
-    const showDot = !isEmpty && (view.tone === 'warn' || view.tone === 'connecting');
+    const showDot = !isEmpty;
     status.hidden = !showDot;
     if (showDot) {
       status.dataset.tone = view.tone || 'idle';
