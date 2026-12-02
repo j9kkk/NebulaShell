@@ -48,6 +48,13 @@ export const state = {
   activeThreadId: null,
   metrics: new Map(), // sessionId -> 最近一次 ssh:metrics
   metricHistory: new Map(), // sessionId -> { cpu: [], mem: [], rx: [], tx: [] } 迷你趋势历史队列
+  // 监控面板的纯内存 UI 状态:与 state.activeId(主终端焦点)无关。
+  // L1 总览看哪台、L2 看哪台,都不改变主区活动终端,只有显式「切到终端」才切。
+  monitorView: 'auto',        // 'auto' | 'l1' | 'l2';auto 按主机数自适应路由
+  monitorHostKey: null,       // L2 当前查看的主机(见 monitor.js hostKeyOf)
+  monitorSort: 'current-first', // 'current-first' | 'error-first'
+  monitorQuery: '',           // L1 搜索词(主机 >=5 台时才有搜索框)
+  monitorManualExpanded: false, // 「已手动断开 (N)」折叠组是否展开
   // 标签页(E1)与窗格(E3):每个标签页持有独立的布局树与窗格集合,
   // 切换标签只渲染该标签的窗格;其余标签的终端对象保留在内存中(不销毁),
   // 切回时重新挂载并 refresh。state.layout/panes/zoomPaneId/activePaneId

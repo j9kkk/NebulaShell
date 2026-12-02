@@ -4,7 +4,7 @@ import { bindOverlayManager, closeAllOverlays } from './overlay-manager.js';
 import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
-import { activateSession, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
+import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, setHostProtocol, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
@@ -24,7 +24,7 @@ import {
   resetExpandedFoldersForMenu, restoreOutChipsToScope, syncComposerScopeCheck, targetMenuHandlers,
 } from './ai-agent-run.js';
 import { clearThreadLinks, handleLinkSessionStatus, markLinkSessionClosed, setLinksChangeHandler } from './ai-links.js';
-import { addSnippet, openSnippetsModal, renderMonitorBar, renderMonitorDrawer, renderSnippets } from './monitor.js';
+import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
 import {
   filePaneBookmarks, filePaneFromEl, focusedFilePane, paneSnapshot, routeProgress,
   selectAllEntries, syncFilePanesForSession, uploadLocalPaths,
@@ -428,10 +428,13 @@ function setupWorkspaceCommands() {
   // 否则按钮永远是禁用态(状态栏明明写着已连接,断开却点不动)。
   const rdpLive = () => ['connected', 'connecting', 'cert'].includes(activeRdpPane()?.phase);
   const rdpRetryable = () => ['down', 'idle'].includes(activeRdpPane()?.phase);
+  // 显式目标(监控面板传入 sessionId / 窗格工具条传入 paneId)优先于「活动窗格」:
+  // 活动窗格是 RDP 时,重连 SSH 主机的请求不能被 RDP 分支劫持。
+  const rdpTarget = (ctx) => (targetOf(ctx).explicit ? null : activeRdpPane());
   registerCommand('session.reconnect', { label: '重新连接', category: 'session', keywords: ['reconnect', 'cl', 'chonglian'],
-    enabled: (ctx) => (activeRdpPane() ? rdpRetryable() : !!session(ctx) && !live(session(ctx))),
-    reason: (ctx) => (activeRdpPane() ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
-    run: (ctx) => (activeRdpPane() ? reconnectRdpPane(activeRdpPane()) : reconnectSession(session(ctx).sessionId)) });
+    enabled: (ctx) => (rdpTarget(ctx) ? rdpRetryable() : !!session(ctx) && !live(session(ctx))),
+    reason: (ctx) => (rdpTarget(ctx) ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
+    run: (ctx) => { const rdp = rdpTarget(ctx); return rdp ? reconnectRdpPane(rdp) : reconnectSession(session(ctx).sessionId); } });
   registerCommand('session.disconnect', { label: '断开连接', category: 'session', keywords: ['disconnect', 'dk', 'duankai'],
     enabled: (ctx) => (activeRdpPane() ? rdpLive() : live(session(ctx)) || !!session(ctx)?.reconnectScheduled),
     reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
@@ -509,6 +512,17 @@ function setupWorkspaceCommands() {
 registerCommand('panel.ai', { label: 'AI 助手', category: 'panel', internal: true, keywords: ['ai'], checked: () => rightTabShown('ai'), run: () => toggleRightTab('ai') });
 registerCommand('panel.history', { label: '命令历史', category: 'panel', kind: 'dialog', internal: true, keywords: ['history'], run: openHistoryModal });
 registerCommand('panel.snippets', { label: '常用命令', category: 'panel', kind: 'dialog', internal: true, keywords: ['snippets'], run: openSnippetsModal });
+
+// 后台主机的指标推送频率与活动会话相同(3s 一档),面板里一次重绘要重建整张
+// 卡片网格:合并到 120ms 内只画一次;面板没打开时完全不画。
+let monitorRefreshTimer = 0;
+function scheduleMonitorRefresh() {
+  if (!rightTabShown('monitor') || monitorRefreshTimer) return;
+  monitorRefreshTimer = setTimeout(() => {
+    monitorRefreshTimer = 0;
+    renderMonitorDrawer();
+  }, 120);
+}
 
 export function bindEvents() {
   $('#btn-cloud-add-account').addEventListener('click', () => editCloudAccount(null));
@@ -1010,14 +1024,21 @@ export function bindEvents() {
     if (label) { s.label = label; updateTab(s); }
     if (st !== 'connected') {
       state.metrics.delete(sessionId);
+      // 指标删掉后要重绘:活动会话刷状态栏监控条,后台会话刷监控抽屉
       if (state.activeId === sessionId) renderMonitorBar();
+      else renderMonitorDrawer();
     }
     // 文件分屏联动:标签内连接态变化 → 全断灰显 / 恢复连接自动刷新
     syncFilePanesForSession(sessionId);
   });
   window.nebula.on('ssh:metrics', (m) => {
+    if (!m || !m.sessionId) return;
+    // 后台主机的采样也要收:监控面板按主机聚合展示所有会话,不再只认活动会话。
     state.metrics.set(m.sessionId, m);
+    recordSessionMetrics(m.sessionId, m);
+    // 状态栏遥测胶囊仍只反映活动会话(契约不变)
     if (m.sessionId === state.activeId) renderMonitorBar();
+    else scheduleMonitorRefresh();
   });
   // 会话日志状态:后端是唯一事实源,这里只做镜像。started/stopped 由发起方
   // (toggleSessionLog / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。
@@ -1043,8 +1064,16 @@ export function bindEvents() {
   // 会话底条的遥测胶囊(整颗是一个按钮)打开/切换右侧「监控」抽屉
   $('#monitor-bar')?.addEventListener('click', () => toggleRightTab('monitor'));
   // E3:断开态双层诊断卡按钮(立即重连 / 用 AI 诊断 / 复制技术诊断详情)
-  $('#rp-diag-reconnect')?.addEventListener('click', () => executeCommand('session.reconnect'));
-  $('#rp-diag-ai')?.addEventListener('click', () => executeCommand('session.diagnose'));
+  // 目标取监控面板当前查看的主机代表会话,而不是写死 state.activeId ——
+  // 面板焦点与主终端解耦后,断开的可能不是主终端那一台。
+  $('#rp-diag-reconnect')?.addEventListener('click', () => {
+    const sessionId = sessionIdForHost();
+    if (sessionId) executeCommand('session.reconnect', { sessionId });
+  });
+  $('#rp-diag-ai')?.addEventListener('click', () => {
+    const sessionId = sessionIdForHost();
+    if (sessionId) executeCommand('session.diagnose', { sessionId });
+  });
   $('#rp-diag-copy')?.addEventListener('click', async () => {
     const target = $('#rp-diag-target')?.textContent || '';
     const status = $('#rp-diag-status')?.textContent || '';
@@ -1056,6 +1085,58 @@ export function bindEvents() {
   });
   // 会话状态变更时同步右侧监控抽屉(含断开态诊断卡)
   document.addEventListener('nebula:session-status', () => renderMonitorDrawer());
+
+  /* E3 多主机监控面板交互。卡片内容随指标刷新整体重建,故全部走事件委托:
+     一次绑定,重绘后仍然有效。核心约束是「监控焦点与主终端解耦」——
+     点卡进 L2、L2 内切主机都只改 state.monitorView / monitorHostKey,
+     只有显式「切到终端」才激活对应会话的主终端。 */
+  const monPage = $('#rp-monitor');
+  monPage?.addEventListener('click', (event) => {
+    const sortBtn = event.target?.closest?.('[data-mon-sort]');
+    if (sortBtn) { setMonitorSort(sortBtn.dataset.monSort); return; }
+    const action = event.target?.closest?.('[data-mon]');
+    if (!action || !monPage.contains(action)) return;
+    const hostKey = action.dataset.host || '';
+    switch (action.dataset.mon) {
+      case 'open-l2':
+        openMonitorHost(hostKey);
+        break;
+      case 'pick-host':
+        // 面板内切主机:只移动监控焦点,不动主终端
+        openMonitorHost(hostKey);
+        break;
+      case 'jump-term': {
+        const sessionId = sessionIdForHost(hostKey);
+        if (sessionId) activateSessionById(sessionId);
+        break;
+      }
+      case 'reconnect': {
+        const sessionId = sessionIdForHost(hostKey);
+        if (sessionId) executeCommand('session.reconnect', { sessionId });
+        break;
+      }
+      case 'toggle-manual':
+        toggleMonitorManualGroup();
+        break;
+      default:
+        break;
+    }
+  });
+  // L2 顶栏:返回总览 / 主机快切菜单 / 切到终端
+  $('#rp-mon-back')?.addEventListener('click', () => openMonitorOverview());
+  $('#rp-mon-switcher')?.addEventListener('click', () => toggleMonitorSwitcher());
+  $('#rp-mon-jump-term')?.addEventListener('click', () => {
+    const sessionId = currentMonitorHost()?.primarySession?.sessionId;
+    if (sessionId) activateSessionById(sessionId);
+  });
+  // L1 搜索(主机 >=5 台时才有搜索框)
+  $('#rp-mon-search')?.addEventListener('input', (event) => setMonitorQuery(event.target.value));
+  $('#rp-mon-search-clear')?.addEventListener('click', () => {
+    setMonitorQuery('');
+    $('#rp-mon-search')?.focus();
+  });
+  // 快切菜单的点外关闭与 Esc 统一交给全局 overlay-manager(单一弹层栈);
+  // 窄屏 body.rp-overlay 下 Esc 先收菜单、再收监控抽屉。
   // 会话日志按钮/录制徽标悬停:录制中时查一次后端,刷新已记录的大小(悬停提示)
   const refreshLogHover = () => {
     const s = state.sessions.get(state.activeId);
