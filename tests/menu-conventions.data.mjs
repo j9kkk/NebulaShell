@@ -54,7 +54,7 @@ export const CONVENTIONS = {
 export const DYNAMIC = {
   'pane.zoom': ['放大或还原窗格', '放大窗格', '还原窗格'],
   'workspace.close': ['关闭窗格或标签', '关闭窗格', '关闭标签'],
-  'tools.broadcast': ['广播输入', '停止广播', '加入广播', '退出广播'],
+  'tools.broadcast': ['广播输入', '停止广播'],
 };
 
 // 曝光层级:组件内微操作(localOnly)只在命令面板/快捷键/所属面板出现,

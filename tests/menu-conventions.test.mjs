@@ -104,6 +104,8 @@ async function loadModules(platform = 'darwin') {
     document,
     window,
     context,
+    load,
+    linker,
     core: cache.get('core.js').namespace,
     commands: cache.get('commands.js').namespace,
     keymap: cache.get('keymap.js').namespace,
@@ -161,6 +163,26 @@ async function loadRegistry(platform = 'darwin') {
 }
 
 const ids = (obj) => Object.keys(obj).sort();
+
+/// 加载真实 menubar.js:与注册表共用同一个 vm context 与同一份 commands 单例,
+/// rootMenuItems() 跑的是生产映射代码(不是测试里另写一份声明树)。
+/// triggerBtn() = core.$('#menubar .menubar-trigger'),这里给一个 DOM 桩让它算「已构建」。
+async function loadMenubar(platform = 'windows') {
+  const env = await loadRegistry(platform);
+  const trigger = new Element('button');
+  trigger.disabled = false;
+  trigger.setAttribute('aria-expanded', 'false');
+  env.document.querySelector = (sel) => (sel === '#menubar .menubar-trigger' ? trigger : null);
+  const mod = await env.load('menubar.js');
+  if (mod.status === 'unlinked') {
+    await mod.link(env.linker);
+    await mod.evaluate();
+  }
+  return { ...env, menubar: mod.namespace, trigger };
+}
+
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
 
 // 键位 spec → 合成事件(用真实 event.code,匹配逻辑优先物理键位)
 function eventOf(spec) {
@@ -422,9 +444,71 @@ test('G-2 曝光分层:命令面板 100% 可达,localOnly 严禁进主菜单', a
   assert.equal(menuSpec.menuCommandList(menuSpec.specFor('mac')).length, 38);
 });
 
+test('G-1 menubar.js 真实渲染树:rootMenuItems() 展平 41 条唯一命令,与 specFor(\'pc\') 结构 1:1', async () => {
+  const env = await loadMenubar();
+  const { menubar, menuSpec, commands, keymap } = env;
+  const root = menubar.rootMenuItems();
+  // 展平渲染树(根层项 + 所有子菜单项,分隔线丢弃)
+  const flatten = (items) => items.flatMap((node) => (node === '-' ? []
+    : node.submenu ? flatten(node.submenu) : [node.command]));
+  const rendered = flatten(root);
+  const declared = menuSpec.menuCommandList(menuSpec.specFor('pc'));
+  assert.equal(rendered.length, 41, `rootMenuItems() 实际渲染 ${rendered.length} 条命令,应为 41`);
+  assert.deepEqual(plain(rendered), plain(declared), '渲染顺序/内容必须与 PC 声明树逐项一致');
+  assert.equal(new Set(rendered).size, 41, 'rootMenuItems() 出现重复命令(G-1)');
+  assert.equal(rendered.filter((id, i) => rendered.indexOf(id) !== i).length, 0, 'rootMenuItems() 全树重复数必须为 0');
+  // 退出只在末尾出现一次:menubar.js 不许再手写拼接 app.quit
+  assert.equal(rendered.filter((id) => id === 'app.quit').length, 1, 'app.quit 必须只出现一次且位于根层末区');
+  assert.equal(rendered.at(-1), 'app.quit', '退出必须是根层最后一项');
+  // 结构 1:1:子菜单标题、嵌套层级、前后分隔线全部一致
+  const shapeOfRendered = (items) => items.map((node) => (node === '-' ? '-'
+    : node.submenu ? { submenu: node.label, items: shapeOfRendered(node.submenu) }
+      : { command: node.command }));
+  const shapeOfSpec = (nodes) => nodes.map((node) => (node === menuSpec.SEP ? '-'
+    : node.submenu ? { submenu: node.submenu, items: shapeOfSpec(node.items) }
+      : { command: node.cmd }));
+  assert.deepEqual(plain(shapeOfRendered(root)), plain(shapeOfSpec(menuSpec.specFor('pc'))),
+    'menubar 渲染树与 specFor(\'pc\') 必须 1:1(节点类型/顺序/子菜单标题)');
+  // 每一项的名称/键位/禁用态都来自注册表 —— 菜单不存第二份文案
+  const listed = new Map(commands.listCommands().map((c) => [c.id, c]));
+  const walk = (items) => {
+    for (const node of items) {
+      if (node === '-') continue;
+      if (node.submenu) { walk(node.submenu); continue; }
+      const info = commands.commandState(node.command);
+      assert.equal(node.label, commands.menuLabelOf(node.command), `${node.command} 的菜单文案必须取自注册表`);
+      assert.equal(node.disabled, !info.enabled, `${node.command} 的禁用态必须取自注册表`);
+      const expectedKey = listed.get(node.command).shortcut ? keymap.accelOf(listed.get(node.command).shortcut) : '';
+      assert.equal(node.key, expectedKey, `${node.command} 的键位槽必须取自注册表`);
+    }
+  };
+  walk(root);
+});
+
+test('G-2 menubarSnapshot() 完整反映渲染树(根层 + 全部子菜单),不遗漏任何节点', async () => {
+  const { menubar } = await loadMenubar();
+  const root = menubar.rootMenuItems();
+  const snapshot = menubar.menubarSnapshot();
+  assert.equal(snapshot.built, true, 'trigger 存在时 menubarSnapshot 必须报告已构建');
+  assert.equal(snapshot.mode, 'logo-dropdown');
+  const snapshotNodes = (items) => items.map((node) => (node === '-' ? '-'
+    : node.submenu ? { label: node.label, items: snapshotNodes(node.submenu) }
+      : { command: node.command, label: node.label, key: node.key, checked: node.checked, disabled: node.disabled }));
+  assert.deepEqual(plain(snapshot.tree), plain(snapshotNodes(root)),
+    'menubarSnapshot().tree 必须与 rootMenuItems() 的完整树逐节点一致');
+  const flatten = (items) => items.flatMap((node) => (node === '-' ? []
+    : node.items ? flatten(node.items) : [node.command]));
+  const commandsInTree = flatten(snapshot.tree);
+  assert.equal(commandsInTree.length, 41, 'menubarSnapshot 必须包含全部 41 条命令(含子菜单)');
+  assert.equal(new Set(commandsInTree).size, 41, 'menubarSnapshot 里出现重复命令');
+  assert.deepEqual(plain(snapshot.titles.map((t) => t.text)),
+    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'], '根层只暴露 4 个领域子菜单标题');
+});
+
 test('G-4 零幽灵代理 DOM 与零 internal 别名:src/ 与 index.html 不再出现兼容残留', async () => {
   const readdir = (await import('node:fs/promises')).readdir;
   const dir = new URL('../src/modules/', import.meta.url);
+  const sharedDir = new URL('../src/shared/', import.meta.url);
   const [html, css] = await Promise.all([
     readFile(new URL('../src/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../src/style.css', import.meta.url), 'utf8'),
@@ -433,7 +517,11 @@ test('G-4 零幽灵代理 DOM 与零 internal 别名:src/ 与 index.html 不再�
   for (const name of await readdir(dir)) {
     if (name.endsWith('.js')) sources[`src/modules/${name}`] = await readFile(new URL(name, dir), 'utf8');
   }
-  const FORBIDDEN = ['.session-cmd-proxies', '#btn-log-toggle', '#btn-clear', '#btn-readonly',
+  // 共享层(src/shared)也算 src/:命令声明树、图标与格式工具里同样不许留兼容残留
+  for (const name of await readdir(sharedDir)) {
+    if (name.endsWith('.js')) sources[`src/shared/${name}`] = await readFile(new URL(name, sharedDir), 'utf8');
+  }
+  const FORBIDDEN = ['.session-cmd-proxies', 'btn-log-toggle', 'btn-clear', 'btn-readonly',
     'btn-file-tasks-status', 'btn-sidebar-toggle', 'btn-ai-toggle', 'panel.tools'];
   for (const [name, text] of Object.entries(sources)) {
     for (const needle of FORBIDDEN) {
@@ -525,6 +613,21 @@ test('HTML 里的菜单项与分组标题:文案无三个点,分组标题不带�
     assert.equal(m[1].includes('…'), false, `分组标题「${m[1]}」不带省略号(E6)`);
   }
   assert.match(html, /id="ai-model-manage"[^>]*>管理模型…</, '「管理模型」点开进设置改配置,必须带「…」(E2-c)');
+});
+
+test('G-6 index.html 无 <button> 嵌套 <button>:一个按钮里不装另一个按钮', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  let depth = 0;
+  for (const m of html.matchAll(/<button\b|<\/button>/g)) {
+    if (m[0] === '</button>') {
+      depth--;
+      assert.ok(depth >= 0, 'index.html 出现多余的 </button>');
+      continue;
+    }
+    depth++;
+    assert.equal(depth, 1, 'index.html 出现 <button> 嵌套 <button>:点击语义与焦点会打架');
+  }
+  assert.equal(depth, 0, 'index.html 有未闭合的 <button>');
 });
 
 test('HTML 与 JS 中所有 data-command 均命中已注册命令(防死按钮回归)', async () => {

@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { installEntryBindings } from './helpers/entry-wiring.mjs';
 
 class DomEvent {
   constructor(type, init = {}) {
@@ -230,8 +231,12 @@ async function setup({ platform = 'darwin', width = 800, height = 600 } = {}) {
   const window = new EventTargetAdapter();
   Object.assign(window, { innerWidth: width, innerHeight: height, nebula: { platform } });
   const timers = new Map(); let timerId = 0;
+  // 可控时钟:core.js 的「按一下收起后 300ms 内不再弹开」是墙钟语义,
+  // 用真实 performance.now() 判断会让单测在高负载下随机变红(点击比 300ms 慢就重开)。
+  let clockNow = 0;
+  const clock = { now: () => clockNow, advance: (ms) => (clockNow += ms) };
   const context = vm.createContext({
-    console, document, window, navigator: { userAgent: '' }, Event: DomEvent, performance,
+    console, document, window, navigator: { userAgent: '' }, Event: DomEvent, performance: clock,
     MutationObserver: class {
       constructor(callback) { this.callback = callback; }
       observe() { document.observers.push(this.callback); }
@@ -281,7 +286,7 @@ async function setup({ platform = 'darwin', width = 800, height = 600 } = {}) {
   core.bindModalInteractions(); trigger.focus();
   return {
     core, interaction, commands, menubar, document, window, add, timers, app, trigger, ctx,
-    confirm, cancelConfirm, okConfirm, prompt, input, cancelPrompt, okPrompt, root,
+    confirm, cancelConfirm, okConfirm, prompt, input, cancelPrompt, okPrompt, root, context, clock,
   };
 }
 
@@ -962,7 +967,7 @@ test('E4 logo menu: clicking open trigger closes it; submenu item restores focus
   assert.equal(h.isOpen(), false, 'pressing the open trigger closes it');
   press(h.trigger());
   assert.equal(h.isOpen(), false, 'a click right after the closing press does not reopen');
-  await new Promise((resolve) => setTimeout(resolve, 320));
+  h.clock.advance(320); // 越过 300ms 的「刚点掉」窗口,再点必须能重新打开
   h.trigger().click();
   h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
   h.subEl().querySelectorAll('.ctx-item').find((b) => b.dataset.command === 'panel.ai').click();
@@ -1032,6 +1037,127 @@ test('dropdown: Esc then ↓ reopens at once; Esc after focus fell to body retur
   button.click();
   assert.equal(ctx.classList.contains('hidden'), true, 'a button behind the dialog cannot open its menu even when clicked programmatically');
   core.closeModal(confirm);
+});
+
+// ---- 终端右键(G-5):复制/粘贴走命令注册表 ----
+// 用真实 entry.js 的 setupWorkspaceCommands() 注册 44 条命令,再把真实的
+// openTermCtxMenu() 取出来执行 —— 右键菜单项、禁用态与原因都是生产代码给的。
+async function termMenuSetup() {
+  const h = await setup({ platform: 'windows', width: 1000, height: 700 });
+  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
+  const wiring = installEntryBindings(h.context, entrySource, {
+    registerCommand: h.commands.registerCommand,
+    state: h.core.state,
+    activeTab: () => null,
+    focusedPaneId: () => null,
+    leafCount: () => 0,
+    paneOwner: (paneId, tabId) => {
+      const tab = h.core.state.tabs.get(tabId);
+      return tab && tab.panes.has(paneId) ? tab : null;
+    },
+    uiPrefs: () => ({ hostDensity: 'comfortable', favoriteHostIds: [], collapsedGroups: [] }),
+    $: (sel) => h.document.querySelector(sel),
+    document: h.document,
+    refreshCommandStates: h.commands.refreshCommandStates,
+    bindCommandButtons: h.commands.bindCommandButtons,
+    commandMenuItem: h.commands.commandMenuItem,
+    showCtxMenu: h.core.showCtxMenu,
+  });
+  vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, h.context);
+  const openSource = entrySource.match(/^export function openTermCtxMenu\([\s\S]*?^}/m)[0].replace(/^export /, '');
+  const openTermCtxMenu = vm.runInContext(`${openSource}\nopenTermCtxMenu`, h.context);
+  const makeSession = ({ selection = 'echo hello', status = 'connected', readOnly = false } = {}) => {
+    const id = 's-' + Math.random().toString(36).slice(2);
+    const paneId = 'p-' + id;
+    const tabId = 't-' + id;
+    const term = {
+      selection,
+      getSelection() { return this.selection; },
+      selectAll() {},
+      paste() {},
+    };
+    const session = { sessionId: id, paneId, tabId, status, readOnly, term };
+    h.core.state.sessions.set(id, session);
+    h.core.state.tabs.set(tabId, { id: tabId, panes: new Map([[paneId, { id: paneId, kind: 'term', sessionId: id }]]) });
+    return session;
+  };
+  const menuItems = () => h.ctx.querySelectorAll('button');
+  const itemOf = (command) => menuItems().find((b) => b.dataset.command === command);
+  const reasonText = () => {
+    const footer = h.ctx.querySelector('.menu-reason');
+    return footer && !footer.classList.contains('hidden') ? footer.textContent : '';
+  };
+  return { ...h, openTermCtxMenu, makeSession, menuItems, itemOf, reasonText };
+}
+
+test('G-5 终端右键:复制用打开瞬间的选区快照,空选区置 aria-disabled 并显示原因', async () => {
+  const h = await termMenuSetup();
+  const copied = [];
+  h.context.copyText = (text) => { copied.push(text); return Promise.resolve(true); };
+  h.context.toast = () => {};
+  const session = h.makeSession({ selection: 'echo hello' });
+  h.openTermCtxMenu({ clientX: 20, clientY: 30 }, session);
+  const copy = h.itemOf('term.copy');
+  assert.ok(copy, '终端右键必须包含 term.copy(来自注册表)');
+  assert.equal(copy.getAttribute('aria-disabled'), null, '有选区时复制可用');
+  assert.ok(h.itemOf('term.paste'), '终端右键必须包含 term.paste(来自注册表)');
+  assert.ok(h.itemOf('term.selectAll'), '终端右键必须包含 term.selectAll(来自注册表)');
+  // 右键之后选区被焦点变化清掉:点击时仍复制「打开菜单瞬间」的快照
+  session.term.selection = '';
+  copy.click();
+  await flush();
+  assert.deepEqual(copied, ['echo hello'], '复制必须使用 ctx.selectionText 快照,而不是点击时的 getSelection');
+  // 空选区:复制禁用 + 原因条
+  const empty = h.makeSession({ selection: '' });
+  h.openTermCtxMenu({ clientX: 20, clientY: 30 }, empty);
+  const blocked = h.itemOf('term.copy');
+  assert.equal(blocked.getAttribute('aria-disabled'), 'true', '空选区时复制必须 aria-disabled');
+  assert.equal(blocked.getAttribute('aria-description'), '没有选中的内容');
+  blocked.focus();
+  assert.equal(h.reasonText(), '没有选中的内容', '菜单底部 .menu-reason 必须显示禁用原因');
+});
+
+test('G-5 终端右键:只读/断连会话的粘贴禁用并给出对应原因', async () => {
+  const h = await termMenuSetup();
+  const cases = [
+    { status: 'connected', readOnly: true, reason: '只读会话不能粘贴' },
+    { status: 'disconnected', readOnly: false, reason: '会话未连接' },
+  ];
+  for (const { status, readOnly, reason } of cases) {
+    const session = h.makeSession({ status, readOnly });
+    h.openTermCtxMenu({ clientX: 20, clientY: 30 }, session);
+    const paste = h.itemOf('term.paste');
+    assert.equal(paste.getAttribute('aria-disabled'), 'true', `${reason} 时粘贴必须禁用`);
+    assert.equal(paste.getAttribute('aria-description'), reason);
+    paste.focus();
+    assert.equal(h.reasonText(), reason, `.menu-reason 必须显示「${reason}」`);
+  }
+});
+
+// ---- 二级菜单几何护栏(G-6)----
+test('G-6 openCtxSubmenu:子菜单不侵入标题栏,也不越过视口下沿', async () => {
+  const { core, document, window, add, ctx } = await setup({ width: 800, height: 600 });
+  const bar = add(document.body, 'header', 'titlebar');
+  bar.rect = { left: 0, top: 0, right: 800, bottom: 42, width: 800, height: 42 };
+  const parentOf = () => ctx.querySelectorAll('button')[0];
+  // 场景 1:父项贴着顶栏(自然位置会算到标题栏里面)→ 下界必须抬到 tbBottom + 2
+  core.showCtxMenu(24, 20, [{ label: 'Parent', submenu: [{ label: 'Child', run() {} }] }]);
+  parentOf().dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.ok(sub, '二级菜单必须创建 #ctx-sub');
+  const top1 = parseFloat(sub.style.top);
+  assert.ok(top1 >= bar.rect.bottom + 2, `子菜单 top=${top1} 侵入了标题栏(bottom=${bar.rect.bottom})`);
+  assert.ok(top1 + sub.getBoundingClientRect().height <= window.innerHeight,
+    `子菜单 bottom=${top1 + sub.getBoundingClientRect().height} 越过视口下沿 ${window.innerHeight}`);
+  // 场景 2:父项贴近视口底部 → 子菜单必须整体收在视口内
+  core.showCtxMenu(24, 20, [{ label: 'Parent', submenu: [{ label: 'Child', run() {} }] }]);
+  const parent = parentOf();
+  parent.rect = { left: 0, top: 580, right: 200, bottom: 610, width: 200, height: 30 };
+  parent.dispatchEvent(new DomEvent('mouseenter'));
+  const top2 = parseFloat(sub.style.top);
+  assert.ok(top2 >= bar.rect.bottom + 2, `子菜单 top=${top2} 侵入了标题栏`);
+  assert.ok(top2 + sub.getBoundingClientRect().height <= window.innerHeight,
+    `子菜单 bottom=${top2 + sub.getBoundingClientRect().height} 越过视口下沿 ${window.innerHeight}`);
 });
 
 test('ephemeral modal with dataset.removeOnClose removes itself from DOM on Esc or backdrop close', async () => {

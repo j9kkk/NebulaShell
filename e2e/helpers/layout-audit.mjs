@@ -180,7 +180,9 @@ export async function auditFilePaneToolbar(widths = [300, 326, 360, 400, 480]) {
       const cs = getComputedStyle(pane);
       const inner = box.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
       const narrow = inner <= 400;
-      if (has('fp-more') !== narrow) issues.push({ width, kind: narrow ? 'more-missing' : 'more-shown-wide' });
+      // .fp-more 在宽屏常显(菜单里只剩「反选」,与可见工具栏零交集),窄屏折叠低频按钮;
+      // 两种宽度都必须有这颗按钮,只有窄屏才要求 .fp-mkdir/.fp-selectall 收进菜单。
+      if (!has('fp-more')) issues.push({ width, kind: 'more-missing' });
       if (narrow && (has('fp-mkdir') || has('fp-selectall'))) issues.push({ width, kind: 'low-frequency-not-folded' });
       if (!has('pane-close-btn') || !has('pane-zoom-btn')) issues.push({ width, kind: 'pane-buttons-missing' });
       const last = buttons[buttons.length - 1];

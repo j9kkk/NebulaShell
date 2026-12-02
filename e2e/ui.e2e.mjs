@@ -1709,9 +1709,10 @@ async function main() {
     await waitEval(`return window.__nbTest.workspaceState().activeId`, target.id);
     const logStatus = `window.nebula.invoke('log:status', { sessionId: '${target.id}' })`;
     const logActiveExpr = `(async () => { const r = await ${logStatus}; return String(!!(r.data && r.data.active)); })()`;
-    // 从"未录制"开始(重跑残留清理),再经状态栏按钮开始记录
+    // 从"未录制"开始(重跑残留清理),再经正式命令开始记录
+    // (#log-badge 只在录制/暂停态可见,未录制时不能点它)
     await evalJs(`return (async () => { await window.nebula.invoke('log:stop', { sessionId: '${target.id}' }); return 1; })()`);
-    await evalJs(`document.querySelector('#log-badge').click(); return 1`);
+    await evalJs(`window.__nbTest.runCommand('session.log'); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'true', 10000);
     const started = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
     check('T86a 开始记录:后端激活,文件落在测试隔离目录',
@@ -1752,7 +1753,7 @@ async function main() {
     // 网络中断:重新开始 → dropClients → 数据泵写断开标记(与前端无关)→
     // 同一文件续录。自动重连依赖前端定时器(遮挡环境会冻结),就地回车重连兜底,
     // 自动重连本身由前端单测覆盖。
-    await evalJs(`document.querySelector('#log-badge').click(); return 1`);
+    await evalJs(`window.__nbTest.runCommand('session.log'); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'true', 10000);
     const started2 = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
     check('T86e 再次开始:新建文件(绝不覆盖)', started2.active === true && started2.file !== logPath, JSON.stringify(started2));
@@ -1807,7 +1808,7 @@ async function main() {
         /^\[\d\d:\d\d:\d\d\] root@mock:~# whoami$/m.test(c1) && /^\[\d\d:\d\d:\d\d\] root$/m.test(c1),
         JSON.stringify({ whoami: /^\[\d\d:\d\d:\d\d\] root@mock:~# whoami$/m.test(c1) }));
       // 各类终端行为样本:file1 已在 T86 收尾时停止,先开一份新日志
-      await evalJs(`document.querySelector('#log-badge').click(); return 1`);
+      await evalJs(`window.__nbTest.runCommand('session.log'); return 1`);
       await waitEval(`return ${logActiveExpr}`, 'true', 10000);
       const started3 = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
       const fmtPath = started3.file;
@@ -3929,7 +3930,7 @@ async function main() {
 
   // 常用命令行内交互:▶ 执行(常显,唯一执行入口) / ✏ 行内编辑 / 历史 ★ 一键收藏
   const tag43 = 'nb43' + Date.now().toString(36);
-  await runCmd('panel.snippets');
+  await runCmd('tools.snippets');
   // 底部添加表单回归 + 新行结构(名称+命令+▶+✏+🗑)
   await evalJs(`const n = document.querySelector('#snippet-name'), c = document.querySelector('#snippet-cmd');
     n.value = 'T43执行'; c.value = 'echo ${tag43}-exec'; document.querySelector('#btn-snippet-add').click(); return 1`);
@@ -3975,7 +3976,7 @@ async function main() {
   await waitEval(`window.__nbTest.promptOpen()`, 'true', 8000);
   await evalJs(`window.__nbTest.promptClickOk(); return 1`);
   await waitEval(`return [...document.querySelectorAll('#toasts .toast .toast-body')].some((el) => el.textContent.includes('已加入常用命令'))`, 'true', 8000);
-  await runCmd('panel.snippets');
+  await runCmd('tools.snippets');
   await waitEval(`return [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].some((el) => el.textContent === '${favCmd}')`, 'true', 8000);
   const favName = await evalJs(`return [...document.querySelectorAll('#snippet-list .snippet-row')].find((r) => r.querySelector('.s-cmd').textContent === '${favCmd}')?.querySelector('.s-name').textContent`);
   check('T43d 确认后保存:新条目名与预填一致', favName === expectedFavName, `name=${favName} expected=${expectedFavName}`);
@@ -3986,7 +3987,7 @@ async function main() {
   await evalJs(`document.querySelector('#hist-list .hist-row .h-fav').click(); return 1`);
   await waitEval(`return [...document.querySelectorAll('#toasts .toast .toast-body')].some((el) => el.textContent.includes('该命令已在常用命令中'))`, 'true', 8000);
   const dupPromptOpen = await evalJs(`return window.__nbTest.promptOpen()`);
-  await runCmd('panel.snippets');
+  await runCmd('tools.snippets');
   const dupCount = await evalJs(`return [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].filter((el) => el.textContent === '${favCmd}').length`);
   check('T43e 重复收藏:★ 点亮、提示已收藏、不弹框、不重复添加', dupCount === 1 && dupPromptOpen === false, `count=${dupCount} promptOpen=${dupPromptOpen}`);
   // 过滤:名称/命令模糊匹配(不区分大小写);✕ 清空过滤词并还原完整列表

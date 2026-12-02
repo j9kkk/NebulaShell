@@ -107,12 +107,23 @@ test('R2 常驻 Chrome 零重复：顶栏不再有侧栏/AI 开关，左轨只�
   for (const dead of ['btn-sidebar-toggle', 'btn-ai-toggle']) {
     assert.equal(titlebar.includes(dead), false, `顶栏仍残留 #${dead}`);
   }
-  // 常驻 Chrome 里同一 data-command 最多出现一次
-  for (const region of [titlebar, rail, html.slice(html.indexOf('<div id="statusbar"'), html.indexOf('</main>'))]) {
-    const cmds = [...region.matchAll(/data-command="([^"]+)"/g)].map((m) => m[1]);
-    const dupes = cmds.filter((id, i) => cmds.indexOf(id) !== i);
-    assert.deepEqual(dupes, [], `常驻区域里出现重复入口:${dupes.join(', ')}`);
+  // 常驻 Chrome 里同一 data-command 最多出现一次 —— 三个区域合并成一个集合去重:
+  // 同一命令在顶栏与左轨各来一颗也必须被这条门禁抓住(G-3 跨区去重)。
+  const zones = [
+    ['#titlebar', titlebar],
+    ['.side-rail', rail],
+    ['#statusbar', html.slice(html.indexOf('<div id="statusbar"'), html.indexOf('</main>'))],
+  ];
+  const appearances = new Map();
+  for (const [zone, text] of zones) {
+    for (const m of text.matchAll(/data-command="([^"]+)"/g)) {
+      if (!appearances.has(m[1])) appearances.set(m[1], []);
+      appearances.get(m[1]).push(zone);
+    }
   }
+  const dupes = [...appearances.entries()].filter(([, where]) => where.length > 1)
+    .map(([id, where]) => `${id} @ ${where.join(' + ')}`);
+  assert.deepEqual(dupes, [], `常驻 Chrome 跨区出现重复入口:${dupes.join('; ')}`);
   // 收起态下左轨按钮的 aria-expanded 只出现在侧栏开关和会话胶囊上
   const expandedIds = buttons.filter((b) => b.expanded !== null).map((b) => b.id).sort();
   assert.deepEqual(expandedIds, ['rail-hosts', 'rail-session-status'],

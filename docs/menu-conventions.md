@@ -148,7 +148,7 @@ export function menuLabelOf(id, ctx) {
 | --- | --- |
 | `pane.zoom` | canonical `放大或还原窗格`;显式目标 `放大窗格` / `还原窗格` |
 | `workspace.close` | canonical `关闭窗格或标签`;多窗格 `关闭窗格`;单窗格 `关闭标签` |
-| `tools.broadcast` | canonical `广播输入`;广播中 `停止广播`;显式目标 `加入广播` / `退出广播` |
+| `tools.broadcast` | canonical `广播输入`;广播中 `停止广播`(只有开始/停止两态) |
 | `sftp` 批量项 | `<动词>(N 项)`(`下载(3 项)…`、`复制到(3 项)…`、`删除(3 项)`) |
 | 书签列表 | `全部书签(N)…`(N 为书签条数,单位省略) |
 
@@ -318,7 +318,7 @@ export function menuLabelOf(id, ctx) {
 | 30 | `session.log` | 记录会话日志 | **会话日志** | 记录会话日志 → 会话日志 | 否 | toggle | session |
 | 31 | `session.log.folder` | 打开日志文件夹 | 打开日志文件夹 | — | 否 | action | session |
 | 32 | `session.diagnose` | AI 诊断报错 | **用 AI 诊断报错** | AI 诊断报错 → 用 AI 诊断报错 | 否 | action | session |
-| 33 | `tools.broadcast` | 广播输入… / 停止广播 / 加入广播 / 退出广播 | **广播输入** | 广播输入… → 广播输入…(… 改由渲染层加);其余三态 — | 是(仅选择菜单态) | action(显式 `asks`) | session |
+| 33 | `tools.broadcast` | 广播输入… / 停止广播 | **广播输入** | 广播输入… → 广播输入…(… 改由渲染层加);停止广播 — | 是(仅选择菜单态) | action(显式 `asks`) | session |
 | 34 | `tools.batch` | 批量执行 | 批量执行 | 侧栏 批量执行 → 批量执行… | 是 | dialog | session → **host** |
 | 35 | `tools.forwards` | 端口转发 | 端口转发 | 侧栏 端口转发规则 → **端口转发…** | 是 | dialog | session |
 | 36 | `host.new` | 新建主机 | 新建主机 | — | 是 | dialog | host |
