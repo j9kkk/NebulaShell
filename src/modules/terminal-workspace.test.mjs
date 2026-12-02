@@ -161,7 +161,7 @@ async function fixture() {
   });
   const adapters = {
     './hosts.js': { escapeHtml: String, groupOf: (h) => h.group || '我的主机', refreshPickers() {} },
-    './monitor.js': { closeSnippetMenu() {}, renderMonitorBar() {} },
+    './monitor.js': { closeSnippetMenu() {}, dropSessionMetrics() {}, renderMonitorBar() {}, renderMonitorDrawer() {} },
     './sftp.js': {
       activeConnectedSession: () => { const s = state.sessions.get(state.activeId); return s?.status === 'connected' ? s : null; },
       filePaneFromEl: () => null, findFilePane: () => null, paneSession: () => null, refreshFilePanesFor() {},

@@ -334,173 +334,220 @@
         <!-- 页签 2:实时主机监控与双层故障诊断卡(E3) -->
         <div id="rp-monitor" class="rp-page" data-page="monitor" role="tabpanel" aria-labelledby="rp-tab-monitor">
           <div class="rp-mon-body">
-            <!-- 当前会话概览头卡 -->
-            <div id="rp-mon-hero" class="rp-mon-hero">
-              <div class="rp-mon-hero-top">
-                <span id="rp-mon-status-dot" class="dot idle" aria-hidden="true"></span>
-                <span id="rp-mon-host" class="rp-mon-host">尚未建立连接</span>
-                <span id="rp-mon-state-pill" class="rp-mon-pill">未连接</span>
-              </div>
-              <div id="rp-mon-hero-sub" class="rp-mon-hero-sub hidden">
-                <span class="rp-mon-sub-lbl">往返延迟</span>
-                <span id="rp-mon-lat" class="rp-mon-lat">–</span>
-                <span class="spacer"></span>
-                <span id="rp-mon-addr" class="rp-mon-addr"></span>
-              </div>
-            </div>
-
-            <!-- 空态:未打开会话 / 连接中 -->
-            <div id="rp-mon-empty" class="rp-mon-empty">
-              <span class="rp-mon-empty-ico mi" data-icon="activity" aria-hidden="true"></span>
-              <div id="rp-mon-empty-title" class="rp-mon-empty-title">暂无实时监控数据</div>
-              <div id="rp-mon-empty-desc" class="rp-mon-empty-desc">从左侧主机列表连接任意 SSH 会话后，将自动展示 CPU、内存、磁盘、网络趋势与连接诊断。</div>
-            </div>
-
-            <!-- 双层连接诊断卡(断开 / 错误时自动呈现) -->
-            <section id="rp-diag-card" class="diag-card hidden" aria-label="连接诊断">
-              <div class="diag-top">
-                <div class="diag-head">
-                  <span class="diag-ico mi" data-icon="alert" aria-hidden="true"></span>
-                  <div class="diag-copy">
-                    <div id="rp-diag-summary" class="diag-summary">连接已断开</div>
-                    <div id="rp-diag-sub" class="diag-sub">检查网络连通性、端口或凭据，或交由 AI 排查。</div>
-                  </div>
-                </div>
-                <div class="diag-actions">
-                  <button id="rp-diag-reconnect" class="btn primary small" type="button"><span class="mi" data-icon="rotate"></span>立即重连</button>
-                  <button id="rp-diag-ai" class="btn small" type="button"><span class="mi" data-icon="sparkles"></span>用 AI 诊断</button>
+            <!-- L1 多机总览:聚合主机 >= 2 台时才出现(1 台直落 L2) -->
+            <div id="rp-mon-l1" class="rp-mon-l1 hidden">
+              <div class="rp-mon-l1-bar">
+                <div id="rp-mon-summary" class="rp-mon-summary"></div>
+                <div class="rp-mon-sort-group" role="group" aria-label="排序方式">
+                  <button id="rp-mon-sort-current" class="rp-mon-sort-btn" type="button" data-mon-sort="current-first" aria-pressed="true" title="当前终端所在主机排最前">当前置顶</button>
+                  <button id="rp-mon-sort-error" class="rp-mon-sort-btn" type="button" data-mon-sort="error-first" aria-pressed="false" title="负载最高、最需要注意的主机排最前">异常优先</button>
                 </div>
               </div>
-              <details id="rp-diag-details" class="diag-details">
-                <summary class="diag-summary-toggle">
-                  <span>技术诊断详情</span>
-                  <span class="diag-chev mi" data-icon="chevronDown" aria-hidden="true"></span>
-                </summary>
-                <div class="diag-detail-body">
-                  <div class="diag-kv"><span>目标主机</span><code id="rp-diag-target">–</code></div>
-                  <div class="diag-kv"><span>会话状态</span><code id="rp-diag-status">–</code></div>
-                  <div class="diag-raw-wrap">
-                    <div class="diag-raw-head">
-                      <span>原始错误信息</span>
-                      <button id="rp-diag-copy" class="btn small diag-copy-btn" type="button"><span class="mi" data-icon="copy"></span>复制诊断</button>
+              <!-- 仅主机 >=5 台时出现(见 monitor.js) -->
+              <div id="rp-mon-search-wrap" class="rp-mon-search-wrap hidden">
+                <span class="rp-mon-search-ico mi" data-icon="search" aria-hidden="true"></span>
+                <input id="rp-mon-search" class="rp-mon-search" type="text" placeholder="搜索主机名或地址…"
+                  aria-label="搜索监控主机" autocomplete="off" spellcheck="false" />
+                <button id="rp-mon-search-clear" class="rp-mon-search-clear hidden" type="button" aria-label="清除搜索">
+                  <span class="mi" data-icon="x" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div id="rp-mon-grid" class="rp-mon-grid"></div>
+            </div>
+
+            <!-- L2 单机详情 / 双层故障诊断 -->
+            <div id="rp-mon-l2" class="rp-mon-l2">
+              <!-- 顶栏:仅在 >=2 台主机时出现;1 台主机直落时隐藏(无"全部主机"可回) -->
+              <div id="rp-mon-l2-bar" class="rp-mon-l2-bar hidden">
+                <button id="rp-mon-back" class="rp-mon-back" type="button" title="返回全部主机总览">
+                  <span class="mi" data-icon="arrowLeft" aria-hidden="true"></span>
+                  <span id="rp-mon-back-lbl" class="rp-mon-back-lbl">全部主机</span>
+                </button>
+                <div class="rp-mon-switcher-wrap">
+                  <button id="rp-mon-switcher" class="rp-mon-switcher" type="button" aria-haspopup="listbox"
+                    aria-expanded="false" aria-controls="rp-mon-menu" title="在本面板切换查看的主机（不切主终端）">
+                    <span id="rp-mon-switcher-dot" class="dot idle" aria-hidden="true"></span>
+                    <span id="rp-mon-switcher-name" class="rp-mon-switcher-name">—</span>
+                    <span class="mi" data-icon="chevronDown" aria-hidden="true"></span>
+                  </button>
+                  <div id="rp-mon-menu" class="rp-mon-menu hidden" role="listbox" aria-label="选择要查看的主机"></div>
+                </div>
+                <button id="rp-mon-jump-term" class="rp-mon-jump-term" type="button" data-mon="jump-term" data-host="" title="切换主终端到此主机">
+                  <span class="mi" data-icon="terminal" aria-hidden="true"></span>
+                  <span id="rp-mon-jump-lbl" class="rp-mon-jump-lbl">切到终端</span>
+                </button>
+              </div>
+
+              <!-- 当前会话概览头卡 -->
+              <div id="rp-mon-hero" class="rp-mon-hero">
+                <div class="rp-mon-hero-top">
+                  <span id="rp-mon-status-dot" class="dot idle" aria-hidden="true"></span>
+                  <span id="rp-mon-host" class="rp-mon-host">尚未建立连接</span>
+                  <span id="rp-mon-hero-cur" class="mon-badge-cur hidden">当前</span>
+                  <span id="rp-mon-hero-sess" class="mon-sess-chip hidden"></span>
+                  <span id="rp-mon-state-pill" class="rp-mon-pill">未连接</span>
+                </div>
+                <div id="rp-mon-hero-sub" class="rp-mon-hero-sub hidden">
+                  <span class="rp-mon-sub-lbl">往返延迟</span>
+                  <span id="rp-mon-lat" class="rp-mon-lat">–</span>
+                  <span class="spacer"></span>
+                  <span id="rp-mon-addr" class="rp-mon-addr"></span>
+                </div>
+              </div>
+
+              <!-- 空态:未打开会话 / 连接中 -->
+              <div id="rp-mon-empty" class="rp-mon-empty">
+                <span class="rp-mon-empty-ico mi" data-icon="activity" aria-hidden="true"></span>
+                <div id="rp-mon-empty-title" class="rp-mon-empty-title">暂无实时监控数据</div>
+                <div id="rp-mon-empty-desc" class="rp-mon-empty-desc">从左侧主机列表连接任意 SSH 会话后，将自动展示 CPU、内存、磁盘、网络趋势与连接诊断。</div>
+              </div>
+
+              <!-- 双层连接诊断卡(断开 / 错误时自动呈现) -->
+              <section id="rp-diag-card" class="diag-card hidden" aria-label="连接诊断">
+                <div class="diag-top">
+                  <div class="diag-head">
+                    <span class="diag-ico mi" data-icon="alert" aria-hidden="true"></span>
+                    <div class="diag-copy">
+                      <div id="rp-diag-summary" class="diag-summary">连接已断开</div>
+                      <div id="rp-diag-sub" class="diag-sub">检查网络连通性、端口或凭据，或交由 AI 排查。</div>
                     </div>
-                    <pre id="rp-diag-raw" class="diag-raw">无额外错误输出</pre>
+                  </div>
+                  <div class="diag-actions">
+                    <button id="rp-diag-reconnect" class="btn primary small" type="button"><span class="mi" data-icon="rotate"></span>立即重连</button>
+                    <button id="rp-diag-ai" class="btn small" type="button"><span class="mi" data-icon="sparkles"></span>用 AI 诊断</button>
                   </div>
                 </div>
-              </details>
-            </section>
-
-            <!-- 非 Linux/macOS 主机提示 -->
-            <div id="rp-mon-unsupported" class="rp-mon-note hidden">
-              <span class="mi" data-icon="info" aria-hidden="true"></span>
-              <span>该主机暂不支持系统资源采样（仅支持 Linux / macOS），上方往返延迟仍实时监测。</span>
-            </div>
-
-            <!-- 四张实时指标卡:CPU / 内存 / 磁盘 / 网络 I/O -->
-            <div id="rp-mon-cards" class="rp-mon-cards hidden">
-              <!-- CPU 卡片 -->
-              <section class="rp-mon-card">
-                <div class="rp-mon-card-head">
-                  <span class="rp-mon-card-title">CPU 使用率</span>
-                  <span id="rp-mon-cpu-val" class="rp-mon-card-val">–</span>
-                </div>
-                <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="rp-cpu-grad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34" />
-                      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
-                    </linearGradient>
-                  </defs>
-                  <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
-                  <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
-                  <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
-                  <path id="rp-mon-cpu-area" fill="url(#rp-cpu-grad)" d="" />
-                  <path id="rp-mon-cpu-line" class="rp-mon-line rp-mon-line-cpu" d="" />
-                  <circle id="rp-mon-cpu-pt" class="rp-mon-pt rp-mon-pt-cpu" cx="-10" cy="-10" r="3" />
-                </svg>
-                <div class="rp-mon-card-foot">
-                  <span>峰值 <strong id="rp-mon-cpu-max">–</strong></span>
-                  <span>均值 <strong id="rp-mon-cpu-avg">–</strong></span>
-                </div>
+                <details id="rp-diag-details" class="diag-details">
+                  <summary class="diag-summary-toggle">
+                    <span>技术诊断详情</span>
+                    <span class="diag-chev mi" data-icon="chevronDown" aria-hidden="true"></span>
+                  </summary>
+                  <div class="diag-detail-body">
+                    <div class="diag-kv"><span>目标主机</span><code id="rp-diag-target">–</code></div>
+                    <div class="diag-kv"><span>会话状态</span><code id="rp-diag-status">–</code></div>
+                    <div class="diag-raw-wrap">
+                      <div class="diag-raw-head">
+                        <span>原始错误信息</span>
+                        <button id="rp-diag-copy" class="btn small diag-copy-btn" type="button"><span class="mi" data-icon="copy"></span>复制诊断</button>
+                      </div>
+                      <pre id="rp-diag-raw" class="diag-raw">无额外错误输出</pre>
+                    </div>
+                  </div>
+                </details>
               </section>
 
-              <!-- 内存卡片 -->
-              <section class="rp-mon-card">
-                <div class="rp-mon-card-head">
-                  <span class="rp-mon-card-title">内存占用</span>
-                  <span class="rp-mon-card-val-wrap">
-                    <span id="rp-mon-mem-val" class="rp-mon-card-val">–</span>
-                    <span id="rp-mon-mem-det" class="rp-mon-card-det"></span>
-                  </span>
-                </div>
-                <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="rp-mem-grad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="var(--mem-color)" stop-opacity="0.32" />
-                      <stop offset="100%" stop-color="var(--mem-color)" stop-opacity="0.02" />
-                    </linearGradient>
-                  </defs>
-                  <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
-                  <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
-                  <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
-                  <path id="rp-mon-mem-area" fill="url(#rp-mem-grad)" d="" />
-                  <path id="rp-mon-mem-line" class="rp-mon-line rp-mon-line-mem" d="" />
-                  <circle id="rp-mon-mem-pt" class="rp-mon-pt rp-mon-pt-mem" cx="-10" cy="-10" r="3" />
-                </svg>
-                <div class="rp-mon-card-foot">
-                  <span>峰值 <strong id="rp-mon-mem-max">–</strong></span>
-                  <span>可用 <strong id="rp-mon-mem-avail">–</strong></span>
-                </div>
-              </section>
+              <!-- 非 Linux/macOS 主机提示 -->
+              <div id="rp-mon-unsupported" class="rp-mon-note hidden">
+                <span class="mi" data-icon="info" aria-hidden="true"></span>
+                <span>该主机暂不支持系统资源采样（仅支持 Linux / macOS），上方往返延迟仍实时监测。</span>
+              </div>
 
-              <!-- 磁盘卡片 -->
-              <section class="rp-mon-card rp-mon-card-compact">
-                <div class="rp-mon-card-head">
-                  <span class="rp-mon-card-title">根分区磁盘</span>
-                  <span class="rp-mon-card-val-wrap">
-                    <span id="rp-mon-disk-val" class="rp-mon-card-val">–</span>
-                    <span id="rp-mon-disk-det" class="rp-mon-card-det"></span>
-                  </span>
-                </div>
-                <div class="rp-mon-bar-track" aria-hidden="true">
-                  <div id="rp-mon-disk-fill" class="rp-mon-bar-fill"></div>
-                </div>
-                <div class="rp-mon-card-foot">
-                  <span>可用 <strong id="rp-mon-disk-avail">–</strong></span>
-                  <span>挂载 <strong>/</strong></span>
-                </div>
-              </section>
+              <!-- 四张实时指标卡:CPU / 内存 / 磁盘 / 网络 I/O -->
+              <div id="rp-mon-cards" class="rp-mon-cards hidden">
+                <!-- CPU 卡片 -->
+                <section class="rp-mon-card">
+                  <div class="rp-mon-card-head">
+                    <span class="rp-mon-card-title">CPU 使用率</span>
+                    <span id="rp-mon-cpu-val" class="rp-mon-card-val">–</span>
+                  </div>
+                  <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="rp-cpu-grad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34" />
+                        <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
+                      </linearGradient>
+                    </defs>
+                    <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
+                    <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
+                    <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
+                    <path id="rp-mon-cpu-area" fill="url(#rp-cpu-grad)" d="" />
+                    <path id="rp-mon-cpu-line" class="rp-mon-line rp-mon-line-cpu" d="" />
+                    <circle id="rp-mon-cpu-pt" class="rp-mon-pt rp-mon-pt-cpu" cx="-10" cy="-10" r="3" />
+                  </svg>
+                  <div class="rp-mon-card-foot">
+                    <span>峰值 <strong id="rp-mon-cpu-max">–</strong></span>
+                    <span>均值 <strong id="rp-mon-cpu-avg">–</strong></span>
+                  </div>
+                </section>
 
-              <!-- 网络流量卡片 -->
-              <section class="rp-mon-card">
-                <div class="rp-mon-card-head">
-                  <span class="rp-mon-card-title">网络吞吐</span>
-                  <span class="rp-mon-net-now">
-                    <span class="rp-net-rx">↓ <strong id="rp-mon-net-rx">–</strong></span>
-                    <span class="rp-net-tx">↑ <strong id="rp-mon-net-tx">–</strong></span>
-                  </span>
-                </div>
-                <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="rp-net-grad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="var(--net-rx-color)" stop-opacity="0.30" />
-                      <stop offset="100%" stop-color="var(--net-rx-color)" stop-opacity="0.02" />
-                    </linearGradient>
-                  </defs>
-                  <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
-                  <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
-                  <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
-                  <path id="rp-mon-net-rx-area" fill="url(#rp-net-grad)" d="" />
-                  <path id="rp-mon-net-rx-line" class="rp-mon-line rp-mon-line-rx" d="" />
-                  <circle id="rp-mon-net-rx-pt" class="rp-mon-pt rp-mon-pt-rx" cx="-10" cy="-10" r="2.8" />
-                  <path id="rp-mon-net-tx-line" class="rp-mon-line rp-mon-line-tx" d="" />
-                  <circle id="rp-mon-net-tx-pt" class="rp-mon-pt rp-mon-pt-tx" cx="-10" cy="-10" r="2.5" />
-                </svg>
-                <div class="rp-mon-card-foot">
-                  <span>峰值 <span class="rp-net-rx">↓</span> <strong id="rp-mon-net-max-rx">–</strong> · <span class="rp-net-tx">↑</span> <strong id="rp-mon-net-max-tx">–</strong></span>
-                  <span id="rp-mon-net-scale">标尺 –</span>
-                </div>
-              </section>
+                <!-- 内存卡片 -->
+                <section class="rp-mon-card">
+                  <div class="rp-mon-card-head">
+                    <span class="rp-mon-card-title">内存占用</span>
+                    <span class="rp-mon-card-val-wrap">
+                      <span id="rp-mon-mem-val" class="rp-mon-card-val">–</span>
+                      <span id="rp-mon-mem-det" class="rp-mon-card-det"></span>
+                    </span>
+                  </div>
+                  <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="rp-mem-grad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="var(--mem-color)" stop-opacity="0.32" />
+                        <stop offset="100%" stop-color="var(--mem-color)" stop-opacity="0.02" />
+                      </linearGradient>
+                    </defs>
+                    <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
+                    <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
+                    <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
+                    <path id="rp-mon-mem-area" fill="url(#rp-mem-grad)" d="" />
+                    <path id="rp-mon-mem-line" class="rp-mon-line rp-mon-line-mem" d="" />
+                    <circle id="rp-mon-mem-pt" class="rp-mon-pt rp-mon-pt-mem" cx="-10" cy="-10" r="3" />
+                  </svg>
+                  <div class="rp-mon-card-foot">
+                    <span>峰值 <strong id="rp-mon-mem-max">–</strong></span>
+                    <span>可用 <strong id="rp-mon-mem-avail">–</strong></span>
+                  </div>
+                </section>
+
+                <!-- 磁盘卡片 -->
+                <section class="rp-mon-card rp-mon-card-compact">
+                  <div class="rp-mon-card-head">
+                    <span class="rp-mon-card-title">根分区磁盘</span>
+                    <span class="rp-mon-card-val-wrap">
+                      <span id="rp-mon-disk-val" class="rp-mon-card-val">–</span>
+                      <span id="rp-mon-disk-det" class="rp-mon-card-det"></span>
+                    </span>
+                  </div>
+                  <div class="rp-mon-bar-track" aria-hidden="true">
+                    <div id="rp-mon-disk-fill" class="rp-mon-bar-fill"></div>
+                  </div>
+                  <div class="rp-mon-card-foot">
+                    <span>可用 <strong id="rp-mon-disk-avail">–</strong></span>
+                    <span>挂载 <strong>/</strong></span>
+                  </div>
+                </section>
+
+                <!-- 网络流量卡片 -->
+                <section class="rp-mon-card">
+                  <div class="rp-mon-card-head">
+                    <span class="rp-mon-card-title">网络吞吐</span>
+                    <span class="rp-mon-net-now">
+                      <span class="rp-net-rx">↓ <strong id="rp-mon-net-rx">–</strong></span>
+                      <span class="rp-net-tx">↑ <strong id="rp-mon-net-tx">–</strong></span>
+                    </span>
+                  </div>
+                  <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="rp-net-grad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="var(--net-rx-color)" stop-opacity="0.30" />
+                        <stop offset="100%" stop-color="var(--net-rx-color)" stop-opacity="0.02" />
+                      </linearGradient>
+                    </defs>
+                    <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
+                    <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
+                    <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
+                    <path id="rp-mon-net-rx-area" fill="url(#rp-net-grad)" d="" />
+                    <path id="rp-mon-net-rx-line" class="rp-mon-line rp-mon-line-rx" d="" />
+                    <circle id="rp-mon-net-rx-pt" class="rp-mon-pt rp-mon-pt-rx" cx="-10" cy="-10" r="2.8" />
+                    <path id="rp-mon-net-tx-line" class="rp-mon-line rp-mon-line-tx" d="" />
+                    <circle id="rp-mon-net-tx-pt" class="rp-mon-pt rp-mon-pt-tx" cx="-10" cy="-10" r="2.5" />
+                  </svg>
+                  <div class="rp-mon-card-foot">
+                    <span>峰值 <span class="rp-net-rx">↓</span> <strong id="rp-mon-net-max-rx">–</strong> · <span class="rp-net-tx">↑</span> <strong id="rp-mon-net-max-tx">–</strong></span>
+                    <span id="rp-mon-net-scale">标尺 –</span>
+                  </div>
+                </section>
+              </div>
             </div>
           </div>
         </div>

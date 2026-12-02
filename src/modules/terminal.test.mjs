@@ -90,6 +90,8 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     parseFpError, stripFpMark,
     toast: (...args) => notices.push(args),
     renderMonitorBar() {},
+    renderMonitorDrawer() {},
+    dropSessionMetrics() {},
     refreshCommandStates() {},
     revealLocalPath: async (path) => { reveals.push(path); return true; },
     setTimeout: (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; },

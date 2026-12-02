@@ -1486,9 +1486,258 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 #snippet-list { padding-top: 10px; }
 
 /* ── E3 右侧监控与故障诊断抽屉 ────────────────────────────────────────── */
+/* 抽屉体是容器查询的承接者(container-name: monpanel):L1 网格的 1/2/3 列
+   断点按抽屉自身宽度计算,与窗口宽度无关 —— 拖宽抽屉就换列数。 */
 .rp-mon-body {
-  flex: 1; min-height: 0; overflow-y: auto;
-  padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  padding: 0; display: flex; flex-direction: column;
+  container-type: inline-size;
+  container-name: monpanel;
+}
+
+/* ── L1 多机总览(>=2 台主机)与 L2 单机详情(1 台或点卡进入) ── */
+.rp-mon-l1 { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px; min-width: 0; }
+.rp-mon-l2 { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px; min-width: 0; }
+/* 极简顶条:左侧在线/异常计数,右侧排序段(两者都不换行) */
+.rp-mon-l1-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 24px; min-width: 0; }
+.rp-mon-summary {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+  font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rp-mon-summary-ok { color: var(--text); font-weight: 600; }
+.rp-mon-summary-err { color: var(--danger); font-weight: 600; }
+.rp-mon-sort-group {
+  display: inline-flex; align-items: center; gap: 2px; flex: none;
+  padding: 2px; border-radius: var(--radius-sm);
+  background: var(--field); border: 1px solid var(--border-subtle);
+}
+.rp-mon-sort-btn {
+  height: 20px; padding: 0 7px; border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); font-size: var(--fs-2xs); font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-sort-btn:hover { color: var(--text); }
+.rp-mon-sort-btn[aria-pressed="true"] { background: var(--active-bg); color: var(--accent); }
+
+/* 搜索过滤:只在主机 >=5 台时出现(否则空占一行高度) */
+.rp-mon-search-wrap { position: relative; display: flex; align-items: center; }
+.rp-mon-search-ico { position: absolute; left: 9px; color: var(--muted); pointer-events: none; display: inline-flex; }
+.rp-mon-search-ico svg { width: 12px; height: 12px; }
+.rp-mon-search {
+  width: 100%; height: 26px; padding: 0 26px 0 28px;
+  background: var(--field); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--text); font-family: inherit; font-size: var(--fs-sm);
+}
+.rp-mon-search::placeholder { color: var(--muted); opacity: 0.85; }
+.rp-mon-search-clear {
+  position: absolute; right: 4px; width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.rp-mon-search-clear:hover { color: var(--text); background: var(--surface-hover); }
+.rp-mon-search-clear svg { width: 11px; height: 11px; }
+
+/* 多列网格:<520px 1 列 / 520~779px 2 列 / >=780px 3 列。
+   align-items:start 保证 68px 的非支持 OS 卡不被同行 120px 在线卡拉高留白。 */
+.rp-mon-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: start; min-width: 0; }
+@container monpanel (min-width: 520px) {
+  .rp-mon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mon-host-card[data-kind="error"] { grid-column: 1 / -1; }
+  .mon-manual-subgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container monpanel (min-width: 780px) {
+  .rp-mon-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mon-manual-subgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+/* 260px 最窄档:顶条只留计数,把宽度让给排序段 */
+@container monpanel (max-width: 300px) {
+  .rp-mon-summary-manual { display: none; }
+  .rp-mon-summary { font-size: var(--fs-2xs); }
+}
+
+/* ── L1 主机卡:整卡热区 .mon-host-hit 与行内按钮是兄弟节点,绝不嵌套 button ── */
+.mon-host-card {
+  position: relative; min-width: 0;
+  background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+}
+.mon-host-card:hover { border-color: var(--border-hover); }
+.mon-host-card[data-current="true"] { border-color: color-mix(in srgb, var(--accent) 34%, var(--border-subtle)); }
+.mon-host-card[data-current="true"]:hover { border-color: color-mix(in srgb, var(--accent) 56%, transparent); }
+.mon-host-card[data-kind="error"] {
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg2));
+  border-color: color-mix(in srgb, var(--danger) 24%, var(--border-subtle));
+}
+.mon-host-card[data-kind="error"]:hover { border-color: color-mix(in srgb, var(--danger) 48%, transparent); }
+.mon-host-card[data-kind="manual"] { opacity: 0.88; }
+.mon-host-card[data-kind="manual"]:hover { opacity: 1; }
+.mon-host-hit {
+  position: absolute; inset: 0; width: 100%; height: 100%; padding: 0;
+  border: 0; background: transparent; border-radius: inherit; cursor: pointer;
+  z-index: var(--z-base);
+}
+/* 内容层不吃指针事件,点击穿透到整卡热区;行内按钮各自开着 auto 并压在更上层 */
+.mon-host-body { position: relative; z-index: var(--z-raised); pointer-events: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mon-r1 { display: flex; align-items: center; gap: 6px; height: 22px; min-width: 0; }
+.mon-host-name {
+  flex: 1 1 auto; min-width: 0; font-size: var(--fs-md); font-weight: 600; line-height: 1.25;
+  color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mon-badge-cur {
+  flex: none; font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  padding: 3px 5px; border-radius: var(--radius-xs);
+  background: var(--active-bg); color: var(--accent);
+}
+.mon-badge-off {
+  flex: none; font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  padding: 3px 6px; border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger);
+}
+.mon-badge-off.manual { background: var(--surface-inset); color: var(--muted); }
+.mon-host-lat { flex: none; font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; color: var(--muted); }
+.mon-host-lat.lat-ok { color: var(--ok-color); }
+.mon-host-lat.lat-mid { color: var(--warn-text); }
+.mon-host-lat.lat-bad { color: var(--danger); }
+.mon-sess-chip { flex: none; color: var(--accent); font-size: var(--fs-2xs); font-weight: 600; font-family: var(--font-mono); }
+/* 行内单图标钮「切到终端」(兄弟节点,压在最上层) */
+.mon-act-icon {
+  position: relative; z-index: var(--z-indicator); pointer-events: auto; flex: none;
+  width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);
+  background: var(--panel); color: var(--muted); cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo);
+}
+.mon-act-icon svg { width: 12px; height: 12px; }
+.mon-act-icon:hover { border-color: var(--accent); color: var(--text); background: var(--hover-bg); }
+.mon-act-icon[data-active-term="true"] { color: var(--accent); border-color: transparent; background: var(--active-bg); cursor: default; }
+.mon-act-icon[data-active-term="true"]:hover { border-color: color-mix(in srgb, var(--accent) 32%, transparent); color: var(--accent); background: var(--active-bg); }
+/* 行内「重连」小按钮:与 R1 同高,不参与卡片热区 */
+.mon-act-reconn {
+  position: relative; z-index: var(--z-indicator); pointer-events: auto; flex: none;
+  height: 22px; padding: 0 8px; display: inline-flex; align-items: center; gap: 4px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--bg2); color: var(--text); font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo);
+}
+.mon-act-reconn svg { width: 11px; height: 11px; }
+.mon-act-reconn:hover { border-color: var(--accent); background: var(--hover-bg); }
+
+/* Row2:CPU 标签 + 等宽加粗数值 + 右侧迷你走势线(值列定宽 46px,曲线起点对齐) */
+.mon-r2 { display: flex; align-items: center; gap: 8px; height: 22px; min-width: 0; }
+.mon-cpu-pair { display: inline-flex; align-items: baseline; gap: 5px; flex: none; }
+.mon-k { font-size: var(--fs-xs); font-weight: 500; color: var(--muted); }
+.mon-cpu-v {
+  display: inline-block; min-width: 46px; text-align: right;
+  font-family: var(--font-mono); font-size: var(--fs-md); font-weight: 700;
+  font-variant-numeric: tabular-nums; color: var(--text); line-height: 1;
+}
+.mon-mini-spark { flex: 1 1 auto; min-width: 48px; height: 22px; display: block; }
+
+/* Row3:内存 / 磁盘双列等宽,各带 3px 细条 */
+.mon-r3 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; height: 21px; min-width: 0; }
+.mon-mini-bar-col { display: flex; flex-direction: column; justify-content: space-between; min-width: 0; height: 21px; }
+.mon-mini-bar-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; line-height: 1.2; min-width: 0; }
+.mon-mini-lbl { font-size: var(--fs-2xs); color: var(--muted); white-space: nowrap; }
+.mon-mini-pct { font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+.mon-thin-track { height: 3px; width: 100%; border-radius: var(--radius-pill); background: var(--progress-track); overflow: hidden; }
+.mon-thin-fill { height: 100%; border-radius: var(--radius-pill); background: var(--accent); }
+.mon-thin-fill.mem { background: var(--mem-color); }
+.mon-thin-fill.warn { background: var(--warn); }
+.mon-thin-fill.hot { background: var(--danger); }
+
+/* Row4:等宽网速 + host:port / N 会话 */
+.mon-r4 {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; height: 15px;
+  font-family: var(--font-mono); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums;
+  color: var(--muted); min-width: 0;
+}
+.mon-net-pair { display: block; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-rx { color: var(--net-rx-color); }
+.mon-tx { color: var(--net-tx-color); }
+.mon-addr-meta { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+
+/* 非支持 OS 卡(~68px):单行提示,不画空进度条/空 SVG */
+.mon-unsup-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 18px; font-size: var(--fs-xs); color: var(--muted); min-width: 0; }
+.mon-unsup-txt { flex: 1 1 auto; display: flex; align-items: center; gap: 5px; min-width: 0; }
+.mon-unsup-txt svg { flex: none; width: 12px; height: 12px; color: var(--accent); }
+.mon-unsup-txt > span:last-child { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-unsup-line .mon-addr-meta { flex: none; max-width: none; }
+
+/* 断开卡(~80px):R1(名称 + 断连徽标 + 重连) + R2 单行原因/地址 */
+.mon-host-card[data-kind="error"], .mon-host-card[data-kind="manual"] { padding: 12px; }
+.mon-host-card[data-kind="error"] .mon-host-body, .mon-host-card[data-kind="manual"] .mon-host-body { gap: 8px; }
+.mon-err-line { height: 24px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--muted); min-width: 0; }
+.mon-err-msg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-err-host { flex: none; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted); }
+
+/* 「已手动断开 (N)」折叠组:跨整行,展开后按列数铺开 */
+.mon-manual-group { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
+.mon-manual-toggle {
+  width: 100%; height: 32px; padding: 0 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--surface-inset-dim); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--muted); font-size: var(--fs-xs); font-weight: 500; cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.mon-manual-toggle svg { width: 13px; height: 13px; }
+.mon-manual-toggle:hover { background: var(--surface-hover); border-color: var(--border-hover); color: var(--text); }
+.mon-manual-toggle-left { display: inline-flex; align-items: center; gap: 6px; }
+.mon-manual-toggle .chev { display: inline-flex; transition: transform var(--dur-2) var(--ease-out-expo); }
+.mon-manual-toggle[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.mon-manual-subgrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+
+/* ── L2 顶栏:返回总览 + 主机下拉快切器 + 切到终端 ── */
+.rp-mon-l2-bar { display: flex; align-items: center; gap: 6px; min-width: 0; position: relative; }
+.rp-mon-back {
+  flex: none; height: 26px; padding: 0 8px; gap: 4px;
+  display: inline-flex; align-items: center; font-size: var(--fs-xs);
+  border-radius: var(--radius-sm); background: var(--bg2); border: 1px solid var(--border-subtle);
+  color: var(--text); cursor: pointer; white-space: nowrap;
+}
+.rp-mon-back svg { width: 12px; height: 12px; }
+.rp-mon-back:hover { border-color: var(--border-hover); background: var(--surface-hover); }
+.rp-mon-switcher-wrap { position: relative; flex: 1 1 auto; min-width: 0; }
+.rp-mon-switcher {
+  width: 100%; height: 26px; padding: 0 8px; display: flex; align-items: center; gap: 6px; min-width: 0;
+  background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--text); font-size: var(--fs-xs); font-weight: 600; cursor: pointer;
+}
+.rp-mon-switcher svg { width: 12px; height: 12px; flex: none; color: var(--muted); }
+.rp-mon-switcher:hover { border-color: var(--border-hover); }
+.rp-mon-switcher[aria-expanded="true"] { border-color: var(--accent); }
+.rp-mon-switcher-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.rp-mon-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 210px;
+  z-index: var(--z-popover);
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-pop); padding: 4px;
+  display: flex; flex-direction: column; gap: 2px; max-height: 240px; overflow-y: auto;
+}
+.rp-mon-menu-item {
+  width: 100%; min-height: 28px; padding: 4px 8px; display: flex; align-items: center; gap: 7px; min-width: 0;
+  border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--text);
+  font-size: var(--fs-xs); cursor: pointer; text-align: left;
+}
+.rp-mon-menu-item:hover { background: var(--row-hover); }
+.rp-mon-menu-item[aria-selected="true"] { background: var(--row-active); font-weight: 600; }
+.rp-mon-menu-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-mon-menu-meta { flex: none; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted); }
+.rp-mon-jump-term {
+  flex: none; height: 26px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px;
+  background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--text); font-size: var(--fs-xs); font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.rp-mon-jump-term svg { width: 12px; height: 12px; }
+.rp-mon-jump-term:hover { border-color: var(--accent); color: var(--accent); }
+.rp-mon-jump-term[data-is-current="true"] { background: var(--active-bg); border-color: color-mix(in srgb, var(--accent) 42%, transparent); color: var(--accent); }
+/* 260~290px 最窄档:返回与切终端只留图标 */
+@container monpanel (max-width: 290px) {
+  .rp-mon-back-lbl { display: none; }
+  .rp-mon-jump-lbl { display: none; }
 }
 .rp-mon-hero {
   background: var(--bg2);

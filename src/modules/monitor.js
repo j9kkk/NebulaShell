@@ -316,118 +316,472 @@ function plotDrawerSeries(vals, maxVal, lineEl, areaEl, ptEl) {
   }
 }
 
-/// 刷新右侧「监控」抽屉(E3):主机状态头卡、双层故障诊断卡、CPU/内存/磁盘/网络趋势图。
-/// 所有 DOM 访问均空值安全,兼容单元测试轻量 mock 环境。
+/* ---------------- 多主机监控:L1 总览 / L2 单机详情 ---------------- */
+
+/// 同一主机的多个标签页合并成一张卡:已保存主机用 host.id,快速连接(不入库)
+/// 用 user@host:port —— 快速连接每次都是新凭据/新生命周期,不能和主机库里的
+/// 同地址条目合并。
+export function hostKeyOf(session) {
+  const host = session?.host || {};
+  const port = host.port || 22;
+  if (host.quick || String(host.id || '').startsWith('quick-')) {
+    return `quick:${host.username || ''}@${host.host || ''}:${port}`;
+  }
+  if (host.id) return String(host.id);
+  return `quick:${host.username || ''}@${host.host || ''}:${port}`;
+}
+
+// 同机多会话时谁代表这张卡:connected > connecting > error/disconnected,
+// 同级优先当前活动会话 —— 否则正在用的那台可能被同机的旧会话盖掉。
+const STATUS_RANK = { connected: 3, connecting: 2, disconnected: 1, error: 1, exited: 1 };
+
+const rankOf = (session) => STATUS_RANK[session?.status] || 0;
+const isLiveHost = (h) => h.status === 'connected' || h.status === 'connecting';
+
+function pickPrimarySession(sessions) {
+  return sessions.reduce(( best, s ) => {
+    const d = rankOf(s) - rankOf(best);
+    if (d > 0) return s;
+    if (d < 0) return best;
+    const activeOf = (x) => (x.sessionId === state.activeId ? 1 : 0);
+    return activeOf(s) > activeOf(best) ? s : best;
+  }, sessions[0]);
+}
+
+/// 把 state.sessions 收敛成「主机」维度:一台主机一张卡,卡上字段取自代表会话
+/// (primarySession),指标取该主机任意一个仍在采样的会话。
+export function aggregateMonitoredHosts() {
+  const groups = new Map();
+  for (const session of state.sessions.values()) {
+    if (!session) continue;
+    const key = hostKeyOf(session);
+    const host = session.host || {};
+    const port = host.port || 22;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        hostKey: key,
+        name: host.name || session.label || `${host.host || ''}:${port}`,
+        host: host.host || '',
+        port,
+        addr: `${host.username ? `${host.username}@` : ''}${host.host || ''}:${port}`,
+        shortAddr: `${host.host || ''}:${port}`,
+        sessions: [],
+        isCurrent: false,
+      };
+      groups.set(key, group);
+    }
+    group.sessions.push(session);
+    if (session.sessionId === state.activeId) group.isCurrent = true;
+  }
+
+  const hosts = [];
+  for (const group of groups.values()) {
+    const primary = pickPrimarySession(group.sessions);
+    const metricsSession = state.metrics.get(primary.sessionId)
+      ? primary
+      : group.sessions.find((s) => state.metrics.has(s.sessionId)) || primary;
+    const m = state.metrics.get(metricsSession.sessionId) || null;
+    hosts.push({
+      ...group,
+      primarySession: primary,
+      sessionId: primary.sessionId,
+      sessionCount: group.sessions.length,
+      status: primary.status || 'disconnected',
+      manualDisconnect: !!primary.manualDisconnect,
+      metrics: m,
+      // 采样不支持的分辨率只看 metrics.supported:旧主机可能一条指标都没有
+      supported: !m || m.supported !== false,
+      hist: state.metricHistory.get(metricsSession.sessionId) || { cpu: [], mem: [], rx: [], tx: [] },
+      diagSummary: primary._diagSummary || primary.lastError || '',
+      diagRaw: primary._diagRaw || primary.lastError || '',
+    });
+  }
+  return hosts;
+}
+
+const MAX_HIST = 32;
+// 同一条 ssh:metrics 可能既被 entry.js 的监听器入队、又被 renderMonitorBar 刷一次:
+// 按对象身份去重,避免同一个采样在曲线上画成两个点。
+const lastRecordedMetric = new Map();
+
+/// 把一次采样并入该会话的趋势队列(所有会话都要记,不只活动会话)。
+export function recordSessionMetrics(sessionId, m) {
+  if (!sessionId || !m) return null;
+  const prev = state.metricHistory.get(sessionId);
+  // 兼容旧格式(普通数组只存 CPU)
+  const hist = Array.isArray(prev)
+    ? { cpu: prev.slice(-MAX_HIST), mem: [], rx: [], tx: [] }
+    : {
+      cpu: [...(prev?.cpu || [])], mem: [...(prev?.mem || [])], rx: [...(prev?.rx || [])], tx: [...(prev?.tx || [])],
+    };
+  if (lastRecordedMetric.get(sessionId) !== m) {
+    lastRecordedMetric.set(sessionId, m);
+    const push = (key, value) => {
+      hist[key].push(value == null ? 0 : value);
+      if (hist[key].length > MAX_HIST) hist[key].splice(0, hist[key].length - MAX_HIST);
+    };
+    push('cpu', m.cpuPct);
+    push('mem', m.memPct);
+    push('rx', m.rxBps);
+    push('tx', m.txBps);
+  } else {
+    for (const key of ['cpu', 'mem', 'rx', 'tx']) {
+      if (hist[key].length > MAX_HIST) hist[key] = hist[key].slice(-MAX_HIST);
+    }
+  }
+  state.metricHistory.set(sessionId, hist);
+  return hist;
+}
+
+/// 会话销毁时清掉曲线与去重条目,避免长时间开关会话留下空壳。
+export function dropSessionMetrics(sessionId) {
+  state.metricHistory.delete(sessionId);
+  lastRecordedMetric.delete(sessionId);
+}
+
+/// 刷新右侧「监控」抽屉(E3):按聚合主机数自适应路由。
+/// 0 台 → 空态;1 台 → 直落 L2(无返回栏);>=2 台 → 默认 L1,用户点卡后 L2。
+/// 所有 DOM 访问均空值安全,兼容单元测试的轻量 DOM mock。
 export function renderMonitorDrawer() {
   const page = $('#rp-monitor');
   if (!page) return;
-  const active = state.activeId ? state.sessions.get(state.activeId) : null;
+  const hosts = aggregateMonitoredHosts();
+  renderMonitorDot(hosts);
+  const view = resolveMonitorView(hosts);
+  if (view.mode === 'empty') { renderMonitorEmpty(); return; }
+  if (view.mode === 'l1') { renderL1(hosts); return; }
+  renderL2(hosts, view.host);
+}
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+function latClass(ms) {
+  if (ms == null) return '';
+  if (ms < 75) return 'lat-ok';
+  if (ms < 200) return 'lat-mid';
+  return 'lat-bad';
+}
+
+/// L1 卡片内的迷你 CPU 走势线(120×22,只有一条折线 + 极淡面积,不画空网格)。
+function miniSparkSvg(hist) {
+  const CPU_MAX = 100;
+  const W = 120;
+  const H = 22;
+  const padX = 2;
+  const padY = 3;
+  const raw = (hist || []).slice(-16);
+  const vals = raw.length ? raw : [];
+  let path = '';
+  let area = '';
+  let last = null;
+  if (vals.length) {
+    const pts = vals.length === 1 ? [vals[0], vals[0]] : vals;
+    const coords = pts.map((v, i) => {
+      const x = padX + (i / (pts.length - 1)) * (W - padX * 2);
+      const clamped = Math.min(CPU_MAX, Math.max(0, v));
+      const y = H - padY - (clamped / CPU_MAX) * (H - padY * 2);
+      return [Number(x.toFixed(1)), Number(y.toFixed(1))];
+    });
+    const { dLine } = buildSplinePath(coords, W, H);
+    path = dLine;
+    area = `${dLine} L ${coords[coords.length - 1][0]} ${H} L ${coords[0][0]} ${H} Z`;
+    last = coords[coords.length - 1];
+  }
+  return `<svg class="mon-mini-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">`
+    + (area ? `<path fill="var(--accent)" fill-opacity="0.14" d="${area}" />` : '')
+    + (path ? `<path fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="${path}" />` : '')
+    + (last ? `<circle cx="${last[0]}" cy="${last[1]}" r="2" fill="var(--accent)" />` : '')
+    + '</svg>';
+}
+
+/// 卡片归类:在线 / 非支持 OS(降维 68px)/ 连接中 / 异常断开 / 手动断开。
+function hostKind(h) {
+  if (h.status === 'connected') return h.supported ? 'online' : 'unsupported';
+  if (h.status === 'connecting') return 'connecting';
+  return h.manualDisconnect ? 'manual' : 'error';
+}
+
+function hostRightMeta(h) {
+  if (h.sessionCount > 1) return `<span class="mon-sess-chip">${h.sessionCount} 会话</span>`;
+  return `<span class="mon-addr-meta" title="${esc(h.addr)}">${esc(h.shortAddr)}</span>`;
+}
+
+/// 「切到终端」图标钮:与整卡热区 .mon-host-hit 是兄弟节点(禁止 button 嵌套 button)。
+function jumpTermButton(h, { compact = false } = {}) {
+  const label = h.isCurrent ? '当前终端会话' : '切到终端';
+  return `<button type="button" class="mon-act-icon" data-mon="jump-term" data-host="${esc(h.hostKey)}"`
+    + ` data-active-term="${h.isCurrent}" title="${label}" aria-label="切到 ${esc(h.name)} 终端">`
+    + `${icon('terminal', { size: compact ? 12 : 12 })}</button>`;
+}
+
+function renderOnlineCard(h) {
+  const m = h.metrics || {};
+  const ms = m.latencyMs;
+  const memPct = m.memPct == null ? 0 : Math.min(100, Math.max(0, m.memPct));
+  const diskPct = m.diskPct == null ? 0 : Math.min(100, Math.max(0, m.diskPct));
+  const diskCls = m.diskPct == null ? '' : m.diskPct >= 90 ? 'hot' : m.diskPct >= 70 ? 'warn' : '';
+  return `
+    <div class="mon-host-card" data-kind="online" data-current="${h.isCurrent}" data-host="${esc(h.hostKey)}">
+      <button type="button" class="mon-host-hit" data-mon="open-l2" data-host="${esc(h.hostKey)}" aria-label="查看 ${esc(h.name)} 实时指标"></button>
+      <div class="mon-host-body">
+        <div class="mon-r1">
+          <span class="dot connected" aria-hidden="true"></span>
+          <span class="mon-host-name" title="${esc(h.addr)}">${esc(h.name)}</span>
+          ${h.isCurrent ? '<span class="mon-badge-cur">当前</span>' : ''}
+          <span class="mon-host-lat ${latClass(ms)}">${esc(fmtLat(ms))}</span>
+          ${jumpTermButton(h)}
+        </div>
+        <div class="mon-r2">
+          <span class="mon-cpu-pair"><span class="mon-k">CPU</span><span class="mon-cpu-v">${esc(fmtDrawerPct(m.cpuPct))}</span></span>
+          ${miniSparkSvg(h.hist?.cpu)}
+        </div>
+        <div class="mon-r3">
+          <div class="mon-mini-bar-col">
+            <div class="mon-mini-bar-top"><span class="mon-mini-lbl">内存</span><span class="mon-mini-pct">${esc(fmtDrawerPct(m.memPct))}</span></div>
+            <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill mem" style="width:${memPct}%"></div></div>
+          </div>
+          <div class="mon-mini-bar-col">
+            <div class="mon-mini-bar-top"><span class="mon-mini-lbl">磁盘</span><span class="mon-mini-pct">${esc(fmtDrawerPct(m.diskPct))}</span></div>
+            <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill ${diskCls}" style="width:${diskPct}%"></div></div>
+          </div>
+        </div>
+        <div class="mon-r4">
+          <span class="mon-net-pair"><span class="mon-rx">↓</span>${esc(fmtBytes(m.rxBps))} · <span class="mon-tx">↑</span>${esc(fmtBytes(m.txBps))}</span>
+          ${hostRightMeta(h)}
+        </div>
+      </div>
+    </div>`;
+}
+
+/// 非支持 OS / 连接中:~68px 单行提示卡,不画空进度条与空走势线。
+function renderCompactCard(h) {
+  const connecting = h.status === 'connecting';
+  const ms = h.metrics?.latencyMs;
+  const statusText = connecting ? '连接中…' : esc(fmtLat(ms));
+  return `
+    <div class="mon-host-card" data-kind="${connecting ? 'connecting' : 'unsupported'}" data-current="${h.isCurrent}" data-host="${esc(h.hostKey)}">
+      <button type="button" class="mon-host-hit" data-mon="open-l2" data-host="${esc(h.hostKey)}" aria-label="查看 ${esc(h.name)} 连接状态"></button>
+      <div class="mon-host-body">
+        <div class="mon-r1">
+          <span class="dot ${connecting ? 'connecting' : 'connected'}" aria-hidden="true"></span>
+          <span class="mon-host-name" title="${esc(h.addr)}">${esc(h.name)}</span>
+          ${h.isCurrent ? '<span class="mon-badge-cur">当前</span>' : ''}
+          <span class="mon-host-lat ${connecting ? '' : latClass(ms)}"${connecting ? ' style="color:var(--warn-text)"' : ''}>${statusText}</span>
+          ${jumpTermButton(h)}
+        </div>
+        <div class="mon-unsup-line">
+          <span class="mon-unsup-txt">${connecting ? '' : icon('info', { size: 12 })}<span>${connecting ? '正在建立 SSH 连接，握手完成后自动开始采样…' : '仅实时监测延迟 · 不支持系统采样'}</span></span>
+          ${hostRightMeta(h)}
+        </div>
+      </div>
+    </div>`;
+}
+
+/// 异常断开(!manualDisconnect)/ 手动断开:~80px,红底 + 单行原因 + 行内重连。
+function renderBrokenCard(h, kind) {
+  const manual = kind === 'manual';
+  const summary = h.diagSummary || (manual ? '你已主动断开连接' : '连接已断开');
+  return `
+    <div class="mon-host-card" data-kind="${kind}" data-current="${h.isCurrent}" data-host="${esc(h.hostKey)}">
+      <button type="button" class="mon-host-hit" data-mon="open-l2" data-host="${esc(h.hostKey)}" aria-label="查看 ${esc(h.name)} ${manual ? '连接状态' : '故障诊断'}"></button>
+      <div class="mon-host-body">
+        <div class="mon-r1">
+          <span class="dot ${manual ? 'disconnected' : 'error'}" aria-hidden="true"></span>
+          <span class="mon-host-name" title="${esc(h.addr)}">${esc(h.name)}</span>
+          <span class="mon-badge-off${manual ? ' manual' : ''}">${manual ? '手动断开' : '已断开'}</span>
+          <button type="button" class="mon-act-reconn" data-mon="reconnect" data-host="${esc(h.hostKey)}" title="立即重连 ${esc(h.name)}">${icon('rotate', { size: 11 })}<span>重连</span></button>
+        </div>
+        <div class="mon-err-line">
+          <span class="mon-err-msg" title="${esc(summary)}">${esc(summary)}</span>
+          <span class="mon-err-host">${h.sessionCount > 1 ? `${h.sessionCount} 会话` : esc(h.shortAddr)}</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderHostCard(h) {
+  const kind = hostKind(h);
+  if (kind === 'error' || kind === 'manual') return renderBrokenCard(h, kind);
+  if (kind === 'online') return renderOnlineCard(h);
+  return renderCompactCard(h);
+}
+
+function monitorCounts(hosts) {
+  return {
+    online: hosts.filter((h) => h.status === 'connected'),
+    errors: hosts.filter((h) => !isLiveHost(h) && !h.manualDisconnect),
+    manual: hosts.filter((h) => !isLiveHost(h) && h.manualDisconnect),
+    live: hosts.filter(isLiveHost),
+  };
+}
+
+/// 「当前置顶」= 主终端所在主机排第一,其余支持采样的在前;
+/// 「异常优先」= CPU 最高的排第一(最可能需要处理的那台先露面)。
+/// 异常断开的主机在两种排序下都置顶(告警优先于偏好)。
+function orderLiveHosts(live) {
+  const score = (h) => (state.monitorSort === 'error-first'
+    ? (h.metrics?.cpuPct == null ? -1 : h.metrics.cpuPct)
+    : Number(h.isCurrent) * 1000 + Number(h.supported));
+  return live.slice().sort((a, b) => score(b) - score(a));
+}
+
+function setSummary(hosts) {
+  const el = $('#rp-mon-summary');
+  if (!el) return;
+  const { online, errors, manual } = monitorCounts(hosts);
+  const parts = [`<span class="rp-mon-summary-ok">${online.length} 在线</span>`];
+  if (errors.length) parts.push(`<span class="rp-mon-summary-err">· ${errors.length} 异常</span>`);
+  if (manual.length) parts.push(`<span class="rp-mon-summary-manual">· ${manual.length} 断开</span>`);
+  el.innerHTML = parts.join(' ');
+}
+
+function syncSortButtons() {
+  for (const btn of [$('#rp-mon-sort-current'), $('#rp-mon-sort-error')]) {
+    if (btn) btn.setAttribute('aria-pressed', String(btn.dataset.monSort === state.monitorSort));
+  }
+}
+
+function syncSearch(hosts) {
+  const wrap = $('#rp-mon-search-wrap');
+  const input = $('#rp-mon-search');
+  const clear = $('#rp-mon-search-clear');
+  const show = hosts.length >= 5;
+  wrap?.classList?.toggle('hidden', !show);
+  input?.classList?.toggle('hidden', !show);
+  clear?.classList?.toggle('hidden', !show || !state.monitorQuery);
+  if (input && input.value !== state.monitorQuery) input.value = state.monitorQuery;
+}
+
+function renderL1(hosts) {
+  $('#rp-mon-l1')?.classList?.remove('hidden');
+  $('#rp-mon-l2')?.classList?.add('hidden');
+  setSummary(hosts);
+  syncSortButtons();
+  syncSearch(hosts);
+
+  const grid = $('#rp-mon-grid');
+  if (!grid) return;
+  const { online, errors, manual, live } = monitorCounts(hosts);
+  const q = String(state.monitorQuery || '').trim().toLowerCase();
+  const match = (h) => !q || `${h.name} ${h.addr}`.toLowerCase().includes(q);
+
+  const cards = [...errors, ...orderLiveHosts(live)].filter(match).map(renderHostCard);
+  const manualHosts = manual.filter(match);
+  // 主动断开的主机不该把总览挤满:有在线主机且 >=2 台时折进底部一行
+  const foldManual = !q && online.length > 0 && manualHosts.length >= 2;
+  if (foldManual) {
+    const expanded = !!state.monitorManualExpanded;
+    cards.push(`
+      <div class="mon-manual-group">
+        <button type="button" class="mon-manual-toggle" data-mon="toggle-manual" aria-expanded="${expanded}">
+          <span class="mon-manual-toggle-left"><span class="dot idle" aria-hidden="true"></span><span>已手动断开 (${manualHosts.length})</span></span>
+          <span class="chev">${icon('chevronDown', { size: 13 })}</span>
+        </button>
+        ${expanded ? `<div class="mon-manual-subgrid">${manualHosts.map(renderHostCard).join('')}</div>` : ''}
+      </div>`);
+  } else {
+    cards.push(...manualHosts.map(renderHostCard));
+  }
+
+  if (!cards.length) {
+    grid.innerHTML = `<div class="rp-mon-empty">
+      <div class="rp-mon-empty-title">没有匹配的主机</div>
+      <div class="rp-mon-empty-desc">清空搜索关键词可查看全部 ${hosts.length} 台主机。</div>
+    </div>`;
+    return;
+  }
+  grid.innerHTML = cards.join('');
+}
+
+function renderMonitorEmpty() {
+  $('#rp-mon-l1')?.classList?.add('hidden');
+  $('#rp-mon-l2')?.classList?.remove('hidden');
+  $('#rp-mon-l2-bar')?.classList?.add('hidden');
+  $('#rp-mon-hero')?.classList?.add('hidden');
+  $('#rp-diag-card')?.classList?.add('hidden');
+  $('#rp-mon-unsupported')?.classList?.add('hidden');
+  $('#rp-mon-cards')?.classList?.add('hidden');
+  $('#rp-mon-empty')?.classList?.remove('hidden');
   const dot = $('#rp-mon-status-dot');
+  if (dot) dot.className = 'dot idle';
   const hostEl = $('#rp-mon-host');
+  if (hostEl) hostEl.textContent = '尚未建立连接';
   const pill = $('#rp-mon-state-pill');
-  const heroSub = $('#rp-mon-hero-sub');
-  const latEl = $('#rp-mon-lat');
-  const addrEl = $('#rp-mon-addr');
-  const emptyEl = $('#rp-mon-empty');
-  const diagCard = $('#rp-diag-card');
-  const unsupEl = $('#rp-mon-unsupported');
-  const cardsEl = $('#rp-mon-cards');
-  const tabDot = $('#rp-mon-dot');
+  if (pill) { pill.textContent = '未连接'; pill.dataset.state = 'idle'; }
+  $('#rp-mon-hero-cur')?.classList?.add('hidden');
+  $('#rp-mon-hero-sess')?.classList?.add('hidden');
+  const title = $('#rp-mon-empty-title');
+  const desc = $('#rp-mon-empty-desc');
+  if (title) title.textContent = '暂无实时监控数据';
+  if (desc) desc.textContent = '从左侧主机列表连接任意 SSH 会话后，将自动展示 CPU、内存、磁盘、网络趋势与连接诊断。';
+}
 
+/// 页签红点是「全局告警」:任意主机非手动断开都在这里亮红,不只是当前看的这台。
+function renderMonitorDot(hosts) {
+  const dot = $('#rp-mon-dot');
+  if (!dot) return;
+  if (!hosts.length) {
+    dot.classList.add('hidden');
+    dot.dataset.state = 'idle';
+    return;
+  }
+  dot.classList.remove('hidden');
+  if (hosts.some((h) => !isLiveHost(h) && !h.manualDisconnect)) { dot.dataset.state = 'disconnected'; return; }
+  if (hosts.some((h) => h.status === 'connected')) { dot.dataset.state = 'connected'; return; }
+  dot.dataset.state = hosts.some((h) => h.status === 'connecting') ? 'connecting' : 'disconnected';
+}
+
+function resolveMonitorView(hosts) {
+  if (!hosts.length) return { mode: 'empty' };
+  // 只有 1 台主机时没有"总览"可看:直落 L2,并隐藏返回栏(见 renderL2)
+  if (hosts.length === 1) {
+    state.monitorView = 'auto';
+    state.monitorHostKey = hosts[0].hostKey;
+    return { mode: 'l2', host: hosts[0] };
+  }
+  if (state.monitorView !== 'l2') return { mode: 'l1' };
+  const host = hosts.find((h) => h.hostKey === state.monitorHostKey)
+    || hosts.find((h) => h.isCurrent)
+    || hosts[0];
+  state.monitorHostKey = host.hostKey;
+  return { mode: 'l2', host };
+}
+
+function renderDiagCard(host) {
+  const card = $('#rp-diag-card');
+  if (!card) return;
+  card.classList.remove('hidden');
+  const summary = host.diagSummary || (host.manualDisconnect ? '已手动断开连接' : '连接已断开');
+  const raw = host.manualDisconnect ? '' : String(host.diagRaw || '');
   const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
+  setText('#rp-diag-summary', summary);
+  setText('#rp-diag-sub', host.manualDisconnect
+    ? '你已主动断开当前会话，随时可以一键重连。'
+    : '检查网络连通性、端口或凭据，或交由 AI 排查。');
+  setText('#rp-diag-target', host.addr || host.name);
+  setText('#rp-diag-status', host.status);
+  setText('#rp-diag-raw', raw || '无额外底层错误输出（正常关闭或手动断开）');
+}
 
-  if (!active) {
-    if (dot) dot.className = 'dot idle';
-    if (hostEl) hostEl.textContent = '尚未建立连接';
-    if (pill) { pill.textContent = '未连接'; pill.dataset.state = 'idle'; }
-    heroSub?.classList?.add('hidden');
-    setText('#rp-mon-empty-title', '暂无实时监控数据');
-    setText('#rp-mon-empty-desc', '从左侧主机列表连接任意 SSH 会话后，将自动展示 CPU、内存、磁盘、网络趋势与连接诊断。');
-    emptyEl?.classList?.remove('hidden');
-    diagCard?.classList?.add('hidden');
-    unsupEl?.classList?.add('hidden');
-    cardsEl?.classList?.add('hidden');
-    if (tabDot) { tabDot.classList.add('hidden'); tabDot.dataset.state = 'idle'; }
-    return;
-  }
-
-  emptyEl?.classList?.add('hidden');
-  const h = active.host || {};
-  const addr = h.host ? `${h.username ? `${h.username}@` : ''}${h.host}:${h.port || 22}` : '';
-  const hostTitle = h.name || active.label || addr || '当前会话';
-  const status = active.status || 'disconnected';
-  const connected = status === 'connected';
-  const connecting = status === 'connecting';
-
-  if (dot) dot.className = `dot ${status}`;
-  if (hostEl) { hostEl.textContent = hostTitle; hostEl.title = addr || hostTitle; }
-  if (pill) {
-    pill.textContent = connected ? '已连接' : connecting ? '连接中' : '已断开';
-    pill.dataset.state = connected ? 'connected' : connecting ? 'connecting' : 'disconnected';
-  }
-  if (addrEl) { addrEl.textContent = addr; addrEl.title = addr; }
-  if (tabDot) {
-    tabDot.classList.remove('hidden');
-    tabDot.dataset.state = connected ? 'connected' : connecting ? 'connecting' : 'disconnected';
-  }
-
-  // 非连接态:connecting 显示连接过渡态,disconnected / error 显示双层故障诊断卡
-  if (!connected) {
-    heroSub?.classList?.add('hidden');
-    unsupEl?.classList?.add('hidden');
-    cardsEl?.classList?.add('hidden');
-    if (connecting) {
-      diagCard?.classList?.add('hidden');
-      setText('#rp-mon-empty-title', '正在建立 SSH 连接…');
-      setText('#rp-mon-empty-desc', '握手完成后将自动开始采集 CPU、内存、磁盘与网络指标。');
-      emptyEl?.classList?.remove('hidden');
-      return;
-    }
-    diagCard?.classList?.remove('hidden');
-    const summary = active._diagSummary || (active.manualDisconnect ? '已手动断开连接' : '连接已断开');
-    const raw = active._diagRaw || (active.manualDisconnect ? '' : String(active.lastError || ''));
-    setText('#rp-diag-summary', summary);
-    setText('#rp-diag-sub', active.manualDisconnect
-      ? '你已主动断开当前会话，随时可以一键重连。'
-      : '检查网络连通性、端口或凭据，或交由 AI 排查。');
-    setText('#rp-diag-target', addr || hostTitle);
-    setText('#rp-diag-status', status);
-    setText('#rp-diag-raw', raw || '无额外底层错误输出（正常关闭或手动断开）');
-    return;
-  }
-
-  // 已连接态:隐藏诊断卡,展示延迟 + 四张实时趋势卡
-  diagCard?.classList?.add('hidden');
-  heroSub?.classList?.remove('hidden');
-  const m = state.metrics.get(state.activeId);
-  if (latEl) {
-    const ms = m?.latencyMs;
-    latEl.textContent = fmtLat(ms);
-    latEl.classList.toggle('lat-ok', ms != null && ms < 75);
-    latEl.classList.toggle('lat-mid', ms != null && ms >= 75 && ms < 200);
-    latEl.classList.toggle('lat-bad', ms != null && ms >= 200);
-  }
-  if (m && m.supported === false) {
-    unsupEl?.classList?.remove('hidden');
-    cardsEl?.classList?.add('hidden');
-    return;
-  }
-  unsupEl?.classList?.add('hidden');
-  cardsEl?.classList?.remove('hidden');
-
-  const rawHist = state.metricHistory.get(state.activeId);
-  const cpuHist = (Array.isArray(rawHist) ? rawHist : (rawHist?.cpu || [])).slice(-24);
-  const memHist = (Array.isArray(rawHist) ? [] : (rawHist?.mem || [])).slice(-24);
-  const rxHist = (Array.isArray(rawHist) ? [] : (rawHist?.rx || [])).slice(-24);
-  const txHist = (Array.isArray(rawHist) ? [] : (rawHist?.tx || [])).slice(-24);
+function renderTrendCharts(host) {
+  const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
+  const m = host.metrics;
+  const rawHist = host.hist || {};
+  const cpuHist = (Array.isArray(rawHist) ? rawHist : (rawHist.cpu || [])).slice(-24);
+  const memHist = (Array.isArray(rawHist) ? [] : (rawHist.mem || [])).slice(-24);
+  const rxHist = (Array.isArray(rawHist) ? [] : (rawHist.rx || [])).slice(-24);
+  const txHist = (Array.isArray(rawHist) ? [] : (rawHist.tx || [])).slice(-24);
 
   // CPU 卡
   setText('#rp-mon-cpu-val', m ? fmtDrawerPct(m.cpuPct) : '–');
   if (cpuHist.length && m?.cpuPct != null) {
-    const maxCpu = Math.max(...cpuHist);
-    const avgCpu = cpuHist.reduce((a, b) => a + b, 0) / cpuHist.length;
-    setText('#rp-mon-cpu-max', fmtDrawerPct(maxCpu));
-    setText('#rp-mon-cpu-avg', fmtDrawerPct(avgCpu));
+    setText('#rp-mon-cpu-max', fmtDrawerPct(Math.max(...cpuHist)));
+    setText('#rp-mon-cpu-avg', fmtDrawerPct(cpuHist.reduce((a, b) => a + b, 0) / cpuHist.length));
     plotDrawerSeries(cpuHist, 100, $('#rp-mon-cpu-line'), $('#rp-mon-cpu-area'), $('#rp-mon-cpu-pt'));
   } else {
     setText('#rp-mon-cpu-max', '–');
@@ -492,6 +846,184 @@ export function renderMonitorDrawer() {
   }
 }
 
+// L2 顶栏的主机快切菜单是否展开(纯 UI 态,不进 state)
+let switcherOpen = false;
+
+export function setMonitorSwitcherOpen(open) {
+  const next = !!open;
+  if (switcherOpen === next) return;
+  switcherOpen = next;
+  renderMonitorDrawer();
+  if (switcherOpen) $('#rp-mon-menu')?.querySelector?.('.rp-mon-menu-item[aria-selected="true"]')?.focus?.();
+}
+
+export function toggleMonitorSwitcher() { setMonitorSwitcherOpen(!switcherOpen); }
+
+export const monitorSwitcherOpen = () => switcherOpen;
+
+function closeSwitcher() { switcherOpen = false; }
+
+function renderSwitcher(hosts, host) {
+  const btn = $('#rp-mon-switcher');
+  if (btn) btn.setAttribute('aria-expanded', String(switcherOpen));
+  const dot = $('#rp-mon-switcher-dot');
+  if (dot) dot.className = `dot ${host.status === 'error' ? 'error' : host.status}`;
+  const name = $('#rp-mon-switcher-name');
+  if (name) { name.textContent = host.name; name.title = host.addr; }
+  const menu = $('#rp-mon-menu');
+  if (!menu) return;
+  menu.classList.toggle('hidden', !switcherOpen);
+  if (!switcherOpen) { menu.innerHTML = ''; return; }
+  menu.innerHTML = hosts.map((h) => {
+    const meta = h.status === 'connected' ? fmtLat(h.metrics?.latencyMs) : h.manualDisconnect ? '手动断开' : '已断开';
+    return `<button type="button" class="rp-mon-menu-item" role="option" aria-selected="${h.hostKey === host.hostKey}"`
+      + ` data-mon="pick-host" data-host="${esc(h.hostKey)}">`
+      + `<span class="dot ${h.status === 'error' ? 'error' : h.status}" aria-hidden="true"></span>`
+      + `<span class="rp-mon-menu-name">${esc(h.name)}</span>`
+      + `${h.isCurrent ? '<span class="mon-badge-cur">当前</span>' : ''}`
+      + `<span class="rp-mon-menu-meta">${esc(meta)}</span></button>`;
+  }).join('');
+}
+
+function renderL2(hosts, host) {
+  const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
+  $('#rp-mon-l1')?.classList?.add('hidden');
+  $('#rp-mon-l2')?.classList?.remove('hidden');
+  $('#rp-mon-empty')?.classList?.add('hidden');
+  $('#rp-mon-hero')?.classList?.remove('hidden');
+
+  // 顶栏只在 >=2 台主机时出现:1 台直落 L2 时"全部主机"没有落点
+  const hasBar = hosts.length >= 2;
+  $('#rp-mon-l2-bar')?.classList?.toggle('hidden', !hasBar);
+  if (!hasBar) { closeSwitcher(); } else {
+    setText('#rp-mon-back-lbl', `全部主机 (${hosts.length})`);
+    renderSwitcher(hosts, host);
+    const jump = $('#rp-mon-jump-term');
+    if (jump) {
+      jump.dataset.host = host.hostKey;
+      jump.dataset.isCurrent = String(host.isCurrent);
+      jump.title = host.isCurrent ? '主终端已在此主机' : '切换主终端到此主机';
+    }
+    setText('#rp-mon-jump-lbl', host.isCurrent ? '当前终端' : '切到终端');
+  }
+
+  const connected = host.status === 'connected';
+  const connecting = host.status === 'connecting';
+  const dot = $('#rp-mon-status-dot');
+  if (dot) dot.className = `dot ${host.status}`;
+  const hostEl = $('#rp-mon-host');
+  if (hostEl) { hostEl.textContent = host.name; hostEl.title = host.addr; }
+  const pill = $('#rp-mon-state-pill');
+  if (pill) {
+    pill.textContent = connected ? '已连接' : connecting ? '连接中' : '已断开';
+    pill.dataset.state = connected ? 'connected' : connecting ? 'connecting' : 'disconnected';
+  }
+  $('#rp-mon-hero-cur')?.classList?.toggle('hidden', !host.isCurrent);
+  const sessEl = $('#rp-mon-hero-sess');
+  if (sessEl) {
+    sessEl.classList.toggle('hidden', host.sessionCount < 2);
+    sessEl.textContent = `${host.sessionCount} 会话`;
+  }
+
+  const m = host.metrics;
+  const latEl = $('#rp-mon-lat');
+  const sub = $('#rp-mon-hero-sub');
+  if (connected) {
+    sub?.classList?.remove('hidden');
+    if (latEl) {
+      const ms = m?.latencyMs;
+      latEl.textContent = fmtLat(ms);
+      latEl.classList.toggle('lat-ok', ms != null && ms < 75);
+      latEl.classList.toggle('lat-mid', ms != null && ms >= 75 && ms < 200);
+      latEl.classList.toggle('lat-bad', ms != null && ms >= 200);
+    }
+    setText('#rp-mon-addr', host.addr);
+    const addrEl = $('#rp-mon-addr');
+    if (addrEl) addrEl.title = host.addr;
+  } else {
+    sub?.classList?.add('hidden');
+  }
+
+  const cardsEl = $('#rp-mon-cards');
+  const unsupEl = $('#rp-mon-unsupported');
+  const diagCard = $('#rp-diag-card');
+  if (!connected) {
+    cardsEl?.classList?.add('hidden');
+    unsupEl?.classList?.add('hidden');
+    if (connecting) {
+      diagCard?.classList?.add('hidden');
+      $('#rp-mon-empty')?.classList?.remove('hidden');
+      setText('#rp-mon-empty-title', '正在建立 SSH 连接…');
+      setText('#rp-mon-empty-desc', '握手完成后将自动开始采集 CPU、内存、磁盘与网络指标。');
+      return;
+    }
+    renderDiagCard(host);
+    return;
+  }
+
+  diagCard?.classList?.add('hidden');
+  if (m && m.supported === false) {
+    unsupEl?.classList?.remove('hidden');
+    cardsEl?.classList?.add('hidden');
+    return;
+  }
+  unsupEl?.classList?.add('hidden');
+  cardsEl?.classList?.remove('hidden');
+  renderTrendCharts(host);
+}
+
+/* ---------------- 监控面板交互(L1 卡片 / L2 顶栏) ---------------- */
+
+/// 点 L1 卡片:只把监控焦点移到该主机的 L2,主终端不动。
+export function openMonitorHost(hostKey) {
+  if (!hostKey) return;
+  state.monitorHostKey = hostKey;
+  state.monitorView = 'l2';
+  closeSwitcher();
+  renderMonitorDrawer();
+}
+
+/// 返回 L1 多机总览。
+export function openMonitorOverview() {
+  state.monitorView = 'l1';
+  closeSwitcher();
+  renderMonitorDrawer();
+}
+
+export function setMonitorSort(mode) {
+  if (mode !== 'current-first' && mode !== 'error-first') return;
+  state.monitorSort = mode;
+  renderMonitorDrawer();
+}
+
+export function setMonitorQuery(query) {
+  state.monitorQuery = String(query ?? '');
+  renderMonitorDrawer();
+}
+
+export function toggleMonitorManualGroup() {
+  state.monitorManualExpanded = !state.monitorManualExpanded;
+  renderMonitorDrawer();
+}
+
+/// 某台主机用哪个会话执行「切到终端 / 重连 / AI 诊断」:代表会话优先,
+/// 已连接的那条优先(representative 已经是这个语义)。hostKey 省略时取
+/// 当前监控焦点,焦点失效则退回当前活动主机。
+export function sessionIdForHost(hostKey) {
+  const key = hostKey || state.monitorHostKey;
+  const hosts = aggregateMonitoredHosts();
+  const host = hosts.find((h) => h.hostKey === key)
+    || hosts.find((h) => h.isCurrent)
+    || hosts[0];
+  return host ? host.primarySession.sessionId : null;
+}
+
+/// L2 当前查看的主机(供 entry.js 的重连/诊断按目标会话执行)。
+export function currentMonitorHost() {
+  const hosts = aggregateMonitoredHosts();
+  return hosts.find((h) => h.hostKey === state.monitorHostKey) || hosts.find((h) => h.isCurrent) || hosts[0] || null;
+}
+
 export function renderMonitorBar() {
   const bar = $('#monitor-bar');
   // 监控固定显示在状态栏,不再有开关(旧 #btn-monitor 已移除)。
@@ -547,13 +1079,10 @@ export function renderMonitorBar() {
   }
   bar.classList.remove('mon-unsupported');
 
-  const rawHist = state.metricHistory.get(state.activeId);
-  const cpuHist = [...(Array.isArray(rawHist) ? rawHist : (rawHist?.cpu || [])), m.cpuPct == null ? 0 : m.cpuPct].slice(-32);
-  const memHist = [...(Array.isArray(rawHist) ? [] : (rawHist?.mem || [])), m.memPct == null ? 0 : m.memPct].slice(-32);
-  const rxHist = [...(Array.isArray(rawHist) ? [] : (rawHist?.rx || [])), m.rxBps == null ? 0 : m.rxBps].slice(-32);
-  const txHist = [...(Array.isArray(rawHist) ? [] : (rawHist?.tx || [])), m.txBps == null ? 0 : m.txBps].slice(-32);
-  const histObj = { cpu: cpuHist, mem: memHist, rx: rxHist, tx: txHist };
-  state.metricHistory.set(state.activeId, histObj);
+  // 历史队列统一由 recordSessionMetrics 写入(它与 entry.js 的 ssh:metrics
+  // 监听器共用去重表,同一个采样不会画成两个点)。
+  const histObj = recordSessionMetrics(state.activeId, m) || { cpu: [], mem: [], rx: [], tx: [] };
+  const cpuHist = histObj.cpu;
 
   // 标签与数值分开槽位:数值统一走定宽格式化(≤1 位小数、去尾 .0),
   // 任何取值都只在自己槽内变化,不推动邻居。

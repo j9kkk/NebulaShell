@@ -29,7 +29,7 @@ class Element {
   getBoundingClientRect() { return { left: 100, top: 200, width: 80, height: 24, right: 180, bottom: 224 }; }
 }
 
-async function createMonitorModule() {
+async function createMonitorModule({ nullDom = false } = {}) {
   const domMap = new Map();
   const getEl = (sel) => {
     const id = sel.startsWith('#') ? sel.slice(1) : sel;
@@ -49,10 +49,16 @@ async function createMonitorModule() {
     // renderMonitorBar 需要知道活动会话是否仍连着:断开时这一块要收起
     // (指标已被删,只剩一排"–",却会把断开原因挤出状态栏)。
     sessions: new Map([['sess-1', { sessionId: 'sess-1', status: 'connected' }]]),
+    // 监控面板的纯内存 UI 态(见 core.js):与 activeId 无关。
+    monitorView: 'auto',
+    monitorHostKey: null,
+    monitorSort: 'current-first',
+    monitorQuery: '',
+    monitorManualExpanded: false,
   };
 
   const core = {
-    $: (sel) => getEl(sel),
+    $: (sel) => (nullDom ? null : getEl(sel)),
     api: async () => {},
     askPrompt: async () => null,
     closeModal: () => {},
@@ -282,7 +288,10 @@ test('renderMonitorBar 在不支持的主机上显示 Linux / macOS 提示且保
 
 test('renderMonitorDrawer 在无活动会话时显示空态并隐藏指标卡与诊断卡', async () => {
   const { mod, state, getEl } = await createMonitorModule();
+  // 空态语义在 E3 改为「没有任何会话」:监控面板按主机聚合,不再以 activeId
+  // 是否存在作为判据(后台主机即使没有活动会话也要照常展示,见下一个用例)。
   state.activeId = null;
+  state.sessions.clear();
   mod.renderMonitorDrawer();
   assert.equal(getEl('rp-mon-host').textContent, '尚未建立连接');
   assert.equal(getEl('rp-mon-state-pill').dataset.state, 'idle');
@@ -358,4 +367,274 @@ test('renderMonitorDrawer 在断开态呈现双层诊断卡并同步页签红点
   assert.equal(getEl('rp-diag-target').textContent, 'root@10.0.4.12:2222');
   assert.equal(getEl('rp-diag-status').textContent, 'disconnected');
   assert.equal(getEl('rp-diag-raw').textContent, 'SSH handshake failed: ECONNREFUSED');
+});
+
+/* ---------------- E3 多主机监控:聚合 / 路由 / 排序 / 解耦 ---------------- */
+
+const hostOf = (id, name, ip, port = 22) => ({
+  id, name, host: ip, port, username: 'root',
+});
+
+test('hostKeyOf 已保存主机用 host.id,快速连接用 user@host:port', async () => {
+  const { mod } = await createMonitorModule();
+  assert.equal(mod.hostKeyOf({ host: hostOf('h-1', 'web', '10.0.0.1') }), 'h-1');
+  assert.equal(mod.hostKeyOf({ host: { host: '10.0.0.1', port: 22, username: 'root' } }), 'quick:root@10.0.0.1:22');
+  // 缺端口按默认 22
+  assert.equal(mod.hostKeyOf({ host: { host: '10.0.0.1', username: 'root' } }), 'quick:root@10.0.0.1:22');
+  // 快速连接即使带了 id 也不与主机库中的同地址条目合并
+  assert.equal(
+    mod.hostKeyOf({ host: { quick: true, id: 'quick-7f2', host: '10.0.0.9', port: 2222, username: 'dev' } }),
+    'quick:dev@10.0.0.9:2222',
+  );
+  assert.equal(mod.hostKeyOf({}), 'quick:@:22');
+});
+
+test('aggregateMonitoredHosts 同机多会话合并为一张卡,状态按 connected > connecting > 断开选代表会话', async () => {
+  const { mod, state } = await createMonitorModule();
+  state.sessions.clear();
+  state.activeId = 'l-ok';
+  // 同一台 web-01 开了 3 个标签:一条断开、一条连接中、一条已连接
+  state.sessions.set('l-bad', { sessionId: 'l-bad', status: 'disconnected', host: hostOf('h-web', 'web-01', '10.0.1.11') });
+  state.sessions.set('l-cnn', { sessionId: 'l-cnn', status: 'connecting', host: hostOf('h-web', 'web-01', '10.0.1.11') });
+  state.sessions.set('l-ok', { sessionId: 'l-ok', status: 'connected', host: hostOf('h-web', 'web-01', '10.0.1.11') });
+  // 另一台只有连接中与异常:连接中优先
+  state.sessions.set('d-bad', { sessionId: 'd-bad', status: 'error', host: hostOf('h-db', 'db-01', '10.0.1.21') });
+  state.sessions.set('d-cnn', { sessionId: 'd-cnn', status: 'connecting', host: hostOf('h-db', 'db-01', '10.0.1.21') });
+  // 快速连接(不入库)
+  state.sessions.set('q-1', {
+    sessionId: 'q-1',
+    status: 'connected',
+    host: { quick: true, host: '10.0.9.9', port: 2222, username: 'dev' },
+  });
+  state.metrics.set('l-ok', { supported: true, cpuPct: 12, memPct: 30, diskPct: 40, latencyMs: 20 });
+
+  const hosts = mod.aggregateMonitoredHosts();
+  assert.equal(hosts.length, 3, '3 台主机(同机多标签合并)');
+
+  const web = hosts.find((h) => h.hostKey === 'h-web');
+  assert.equal(web.sessionCount, 3);
+  assert.equal(web.sessionId, 'l-ok', '代表会话取 connected 的那条');
+  assert.equal(web.status, 'connected');
+  assert.equal(web.addr, 'root@10.0.1.11:22');
+  assert.equal(web.shortAddr, '10.0.1.11:22');
+  assert.equal(web.metrics.cpuPct, 12);
+  assert.equal(web.isCurrent, true);
+
+  const db = hosts.find((h) => h.hostKey === 'h-db');
+  assert.equal(db.sessionId, 'd-cnn', '无 connected 时按 connecting 优先于 error');
+  assert.equal(db.status, 'connecting');
+
+  const quick = hosts.find((h) => h.hostKey === 'quick:dev@10.0.9.9:2222');
+  assert.ok(quick, '快速连接按 user@host:port 独立成卡');
+  assert.equal(quick.sessionCount, 1);
+});
+
+test('renderMonitorDrawer 按主机数路由:0 台空态 / 1 台直落 L2 无返回栏 / >=2 台进 L1', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  state.sessions.clear();
+  state.activeId = null;
+
+  // 0 台
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-empty').classList.contains('hidden'), false);
+  assert.equal(getEl('rp-mon-dot').classList.contains('hidden'), true, '没有主机时不显示页签红点');
+
+  // 1 台主机(2 个会话)
+  state.sessions.set('a1', { sessionId: 'a1', status: 'connected', host: hostOf('h-a', 'web-01', '10.0.1.11') });
+  state.sessions.set('a2', { sessionId: 'a2', status: 'connected', host: hostOf('h-a', 'web-01', '10.0.1.11') });
+  state.activeId = 'a1';
+  state.metrics.set('a1', { supported: true, cpuPct: 10, memPct: 20, diskPct: 30, latencyMs: 18 });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-l2').classList.contains('hidden'), false);
+  assert.equal(getEl('rp-mon-l1').classList.contains('hidden'), true);
+  assert.equal(getEl('rp-mon-l2-bar').classList.contains('hidden'), true, '只要 1 台主机就不需要返回栏');
+  assert.equal(getEl('rp-mon-host').textContent, 'web-01');
+  assert.equal(getEl('rp-mon-hero-sess').classList.contains('hidden'), false, '同机多会话要在头卡标出会话数');
+  assert.equal(getEl('rp-mon-hero-sess').textContent, '2 会话');
+  assert.equal(getEl('rp-mon-dot').dataset.state, 'connected');
+
+  // 2 台
+  state.sessions.set('b1', { sessionId: 'b1', status: 'connected', host: hostOf('h-b', 'db-01', '10.0.1.21') });
+  state.metrics.set('b1', { supported: true, cpuPct: 44, memPct: 50, diskPct: 60, latencyMs: 30 });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-l1').classList.contains('hidden'), false);
+  assert.equal(getEl('rp-mon-l2').classList.contains('hidden'), true);
+  const grid = getEl('rp-mon-grid').innerHTML;
+  assert.ok(grid.includes('data-host="h-a"') && grid.includes('data-host="h-b"'), '两台主机的卡片都在网格里');
+  assert.ok(getEl('rp-mon-summary').innerHTML.includes('2 在线'));
+});
+
+test('L1 异常断开置顶,主动断开在「在线 > 0 且手动 >= 2」时折叠进底部一行', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  state.sessions.clear();
+  state.activeId = 'a1';
+
+  const seedThreeHosts = () => {
+    state.sessions.set('a1', { sessionId: 'a1', status: 'connected', host: hostOf('h-a', 'web-01', '10.0.1.11') });
+    state.sessions.set('b1', { sessionId: 'b1', status: 'connected', host: hostOf('h-b', 'db-01', '10.0.1.21') });
+    state.sessions.set('e1', {
+      sessionId: 'e1',
+      status: 'error',
+      host: hostOf('h-e', 'cache-02', '10.0.1.31'),
+      _diagSummary: '连接被拒绝',
+    });
+    state.metrics.set('a1', { supported: true, cpuPct: 10, memPct: 20, diskPct: 30, latencyMs: 18 });
+    state.metrics.set('b1', { supported: true, cpuPct: 44, memPct: 50, diskPct: 60, latencyMs: 30 });
+  };
+  seedThreeHosts();
+
+  mod.renderMonitorDrawer();
+  let html = getEl('rp-mon-grid').innerHTML;
+  assert.ok(html.indexOf('data-kind="error"') < html.indexOf('data-kind="online"'), '异常断开的卡片排在在线卡之前');
+  assert.ok(html.includes('连接被拒绝'), '异常卡直接显示断开原因');
+  assert.ok(html.includes('已断开'));
+
+  // 只有 1 台主动断开:不折叠,直接排在在线主机之后
+  state.sessions.set('m1', { sessionId: 'm1', status: 'disconnected', manualDisconnect: true, host: hostOf('h-m', 'old-01', '10.0.1.41') });
+  mod.renderMonitorDrawer();
+  html = getEl('rp-mon-grid').innerHTML;
+  assert.equal(html.includes('已手动断开 (1)'), false, '单台手动断开不值得折叠');
+  assert.ok(html.includes('data-kind="manual"'));
+  assert.ok(html.indexOf('data-kind="online"') < html.indexOf('data-kind="manual"'), '手动断开排在在线主机之后');
+
+  // 2 台主动断开 + 有在线主机:折叠为「已手动断开 (2)」,展开后铺开
+  state.sessions.set('m2', { sessionId: 'm2', status: 'disconnected', manualDisconnect: true, host: hostOf('h-m2', 'old-02', '10.0.1.42') });
+  mod.renderMonitorDrawer();
+  html = getEl('rp-mon-grid').innerHTML;
+  assert.ok(html.includes('已手动断开 (2)'));
+  assert.equal(html.includes('data-kind="manual"'), false, '折叠时不再逐张渲染');
+  assert.ok(html.includes('aria-expanded="false"'));
+
+  mod.toggleMonitorManualGroup();
+  html = getEl('rp-mon-grid').innerHTML;
+  assert.equal(state.monitorManualExpanded, true);
+  assert.ok(html.includes('data-kind="manual"'), '展开后逐张渲染手动断开的主机');
+  assert.ok(html.includes('aria-expanded="true"'));
+});
+
+test('L1 搜索框仅在 >=5 台主机时出现,排序切换只改偏好不改主终端', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  state.sessions.clear();
+  state.activeId = 's1';
+  for (let i = 1; i <= 4; i++) {
+    state.sessions.set(`s${i}`, {
+      sessionId: `s${i}`,
+      status: 'connected',
+      host: hostOf(`h-${i}`, `host-0${i}`, `10.0.2.${i}`),
+    });
+    state.metrics.set(`s${i}`, { supported: true, cpuPct: 10 * i, memPct: 20, diskPct: 30, latencyMs: 20 });
+  }
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-search-wrap').classList.contains('hidden'), true, '4 台主机不占搜索行');
+
+  state.sessions.set('s5', {
+    sessionId: 's5', status: 'connected', host: hostOf('h-5', 'host-05', '10.0.2.5'),
+  });
+  state.metrics.set('s5', { supported: true, cpuPct: 55, memPct: 20, diskPct: 30, latencyMs: 20 });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-search-wrap').classList.contains('hidden'), false, '>=5 台才给搜索框');
+
+  // 搜索过滤
+  mod.setMonitorQuery('host-05');
+  let html = getEl('rp-mon-grid').innerHTML;
+  assert.ok(html.includes('data-host="h-5"'));
+  assert.equal(html.includes('data-host="h-1"'), false);
+  mod.setMonitorQuery('');
+
+  // 异常优先:CPU 最高的排第一(不要求切主终端)
+  // 排序按钮的 data-mon-sort 由 index.html 静态标记提供,mock 里补上同一份映射
+  getEl('rp-mon-sort-current').dataset.monSort = 'current-first';
+  getEl('rp-mon-sort-error').dataset.monSort = 'error-first';
+  mod.setMonitorSort('error-first');
+  assert.equal(state.monitorSort, 'error-first');
+  assert.equal(state.activeId, 's1', '排序不碰主终端');
+  html = getEl('rp-mon-grid').innerHTML;
+  assert.ok(html.indexOf('data-host="h-5"') < html.indexOf('data-host="h-1"'));
+  assert.equal(getEl('rp-mon-sort-error').getAttribute('aria-pressed'), 'true');
+  assert.equal(getEl('rp-mon-sort-current').getAttribute('aria-pressed'), 'false');
+});
+
+test('监控焦点与主终端解耦:无活动会话时仍按主机聚合,点卡进 L2 不改 activeId', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  state.sessions.clear();
+  state.activeId = null;
+  state.sessions.set('a1', { sessionId: 'a1', status: 'connected', host: hostOf('h-a', 'web-01', '10.0.1.11') });
+  state.sessions.set('b1', { sessionId: 'b1', status: 'connected', host: hostOf('h-b', 'db-01', '10.0.1.21') });
+  state.metrics.set('a1', { supported: true, cpuPct: 10, memPct: 20, diskPct: 30, latencyMs: 18 });
+  state.metrics.set('b1', { supported: true, cpuPct: 60, memPct: 50, diskPct: 70, latencyMs: 30 });
+
+  // 没有活动终端会话,也要能看到后台主机
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-l1').classList.contains('hidden'), false, '后台主机照常进 L1');
+  assert.equal(getEl('rp-mon-dot').dataset.state, 'connected');
+
+  mod.openMonitorHost('h-b');
+  assert.equal(state.monitorView, 'l2');
+  assert.equal(state.monitorHostKey, 'h-b');
+  assert.equal(state.activeId, null, '面板内切主机绝不能碰主终端');
+  assert.equal(getEl('rp-mon-host').textContent, 'db-01');
+  assert.equal(getEl('rp-mon-l2-bar').classList.contains('hidden'), false, '2 台主机进 L2 要保留返回栏');
+
+  // L2 顶栏返回总览
+  mod.openMonitorOverview();
+  assert.equal(state.monitorView, 'l1');
+  assert.equal(getEl('rp-mon-l1').classList.contains('hidden'), false);
+
+  // 目标会话解析:按 hostKey 取代表会话,未知 hostKey 退回当前活动主机
+  assert.equal(mod.sessionIdForHost('h-b'), 'b1');
+  assert.equal(mod.sessionIdForHost('nope'), 'a1', '焦点未知时退回第一台主机而不是抛错');
+  assert.equal(mod.currentMonitorHost().hostKey, 'h-b', 'L2 顶栏「切到终端」用当前查看的主机');
+
+  // 空安全:DOM 全部缺失时不抛错
+  const empty = await createMonitorModule({ nullDom: true });
+  empty.state.sessions.clear();
+  assert.doesNotThrow(() => empty.mod.renderMonitorDrawer());
+  assert.doesNotThrow(() => empty.mod.openMonitorHost('h-a'));
+  assert.doesNotThrow(() => empty.mod.setMonitorSort('error-first'));
+  assert.doesNotThrow(() => empty.mod.setMonitorQuery('x'));
+  assert.doesNotThrow(() => empty.mod.toggleMonitorManualGroup());
+});
+
+test('页签监控红点按全局告警语义:任一台非手动断开即红,手动断开不算', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  state.sessions.clear();
+  // 只有连接中的主机:页签点显示为 connecting(有已连接主机时优先显示 connected)
+  state.sessions.set('c1', { sessionId: 'c1', status: 'connecting', host: hostOf('h-c', 'nn-01', '10.0.1.31') });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-dot').dataset.state, 'connecting');
+
+  state.sessions.set('a1', { sessionId: 'a1', status: 'connected', host: hostOf('h-a', 'web-01', '10.0.1.11') });
+  state.sessions.set('b1', {
+    sessionId: 'b1', status: 'error', host: hostOf('h-b', 'db-01', '10.0.1.21'), _diagSummary: '握手超时',
+  });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-dot').dataset.state, 'disconnected', '其他主机异常,当前页签也要亮红');
+
+  // 同一台主机改成手动断开:告警消失(回到在线语义)
+  state.sessions.get('b1').manualDisconnect = true;
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-dot').dataset.state, 'connected');
+});
+
+test('recordSessionMetrics 为每个会话独立记账,同一采样对象不重复入队', async () => {
+  const { mod, state } = await createMonitorModule();
+  const sample = { cpuPct: 10, memPct: 20, rxBps: 30, txBps: 40 };
+  mod.recordSessionMetrics('bg-1', sample);
+  mod.recordSessionMetrics('bg-1', sample); // 同一条 ssh:metrics 被两处消费
+  let hist = state.metricHistory.get('bg-1');
+  assert.deepEqual([...hist.cpu], [10]);
+  assert.deepEqual([...hist.mem], [20]);
+  assert.deepEqual([...hist.rx], [30]);
+  assert.deepEqual([...hist.tx], [40]);
+
+  mod.recordSessionMetrics('bg-1', { cpuPct: 55, memPct: 60, rxBps: 70, txBps: 80 });
+  hist = state.metricHistory.get('bg-1');
+  assert.deepEqual([...hist.cpu], [10, 55]);
+
+  mod.recordSessionMetrics('bg-2', { cpuPct: 5 });
+  assert.deepEqual([...state.metricHistory.get('bg-2').cpu], [5], '后台会话各自独立记账');
+  assert.deepEqual([...state.metricHistory.get('bg-1').cpu], [10, 55], '别的会话不受影响');
+
+  mod.dropSessionMetrics('bg-1');
+  assert.equal(state.metricHistory.has('bg-1'), false);
 });

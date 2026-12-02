@@ -8,7 +8,7 @@ import { renderSplitTree, replaceLayoutContent } from './split-layout-renderer.j
 import { planWorkspace, renderWorkspaceTree, syncWorkspaceChrome, tabMinimum, workspaceSignature } from './terminal-workspace.js';
 import { escapeHtml, groupOf } from './hosts.js';
 import { rankItems } from '../shared/palette-match.js';
-import { renderMonitorBar } from './monitor.js';
+import { dropSessionMetrics, renderMonitorBar, renderMonitorDrawer } from './monitor.js';
 import { buildFilePane, initFilePane, createFilePaneState, syncFilePanesForSession } from './sftp.js';
 import { RDP_COMBOS, activeRdpPane, buildRdpPane, connectRdpPane, createRdpPaneState, disposeRdpPane, rdpPanesIn, reconnectRdpPane, renderRdpOverlay, sendRdpCombo, setRdpReadOnly, updateRdpStatusbar } from './rdp.js';
 import { confirmTransferInterrupt, revealLocalPath } from './file-transfer.js';
@@ -2215,6 +2215,14 @@ export function activateSession(sessionId, { focus = true } = {}) {
   syncWebglForVisibility();
 }
 
+/// 按会话 id 激活它所在的标签与窗格。监控面板的「切到终端」和「重连指定会话」
+/// 都按 sessionId 找目标(面板焦点与 state.activeId 解耦,不能依赖活动会话)。
+export function activateSessionById(sessionId, { focus = true } = {}) {
+  if (!sessionId || !state.sessions.has(sessionId)) return false;
+  activateSession(sessionId, { focus });
+  return true;
+}
+
 /// 关闭会话。有传输任务借用该连接时,先经确认底座;closeTab 已做过
 /// 汇总确认,传 checkTransfers:false 直接进入关闭流程。
 export function closeSession(sessionId, opts = {}) {
@@ -2252,7 +2260,10 @@ function closeSessionNow(sessionId) {
   if (!state.broadcast || !state.broadcast.size) setBroadcast(null);
   if (tab && tab.zoomPaneId === s.paneId) tab.zoomPaneId = null;
   state.metrics.delete(sessionId);
+  dropSessionMetrics(sessionId);
   state.sessions.delete(sessionId);
+  // 少了一台主机:总览/L2 与页签告警点都要立刻重算(面板关着也无妨,改动很轻)
+  renderMonitorDrawer();
   if (tab?.closing) return;
   if (tab && tab.layout) reflowIfSplitting(undefined, tab);
   if (tab && tab.sessionId === sessionId) {
