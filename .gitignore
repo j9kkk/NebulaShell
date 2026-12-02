@@ -5,8 +5,9 @@
 # Tauri CLI 生成的 schema/代码(桌面端无需入库;mobile 项目才需要保留)
 /src-tauri/gen/
 
-# 依赖
+# 依赖(目录与被共享的 node_modules 符号链接都不入库)
 node_modules/
+node_modules
 
 # 系统文件
 .DS_Store
