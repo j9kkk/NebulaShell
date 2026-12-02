@@ -19,7 +19,7 @@ const moduleSource = (await readFile(new URL('./terminal.js', import.meta.url), 
 const source = moduleSource.replace(/\bexport /g, '');
 
 function harness({ renderStatusbar = false, terminal = null, clock = null, stubLog = true } = {}) {
-  const calls = [], timers = new Map(), notices = [], closedTabs = [], confirmations = [], elements = new Map(), reveals = [];
+  const calls = [], timers = new Map(), notices = [], closedTabs = [], confirmations = [], elements = new Map(), reveals = [], drawerRenders = [];
   let timerSeq = 0, modal = false, password = 'quick-secret', confirm = false, implementation = async () => ({});
   const element = (selector) => {
     if (!elements.has(selector)) {
@@ -90,7 +90,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     parseFpError, stripFpMark,
     toast: (...args) => notices.push(args),
     renderMonitorBar() {},
-    renderMonitorDrawer() {},
+    renderMonitorDrawer() { drawerRenders.push(state.activeId); },
     dropSessionMetrics() {},
     refreshCommandStates() {},
     revealLocalPath: async (path) => { reveals.push(path); return true; },
@@ -129,7 +129,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     globalThis.subject = {writeSessionInput, disconnectSession, reconnectSession, runSessionConnection, makePaneEl: realMakePaneEl,
       scheduleReconnect, handleSessionStatus, writableBroadcastSessions, quickConnect, splitActive,
       isRetryableNetworkError, closeActivePane, syncPaneButtons, visibleSessions, fitActive, updateStatusbar,
-      syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost,
+      syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
       getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
       activateSession, activatePane, setActiveTabId, closeSession, createInputSession,
       consumeCommandKeys, setAltScreen, toggleSessionLog, stopSessionLog, openLogFolder};
@@ -149,6 +149,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     return s;
   }
   return { ...context.subject, state, tab, calls, timers, notices, closedTabs, confirmations, elements, reveals, addSession,
+    drawerRenders,
     __buildFilePaneCalls: context.__buildFilePaneCalls,
     setModal: (value) => modal = value, setPassword: (value) => password = value,
     setConfirm: (value) => confirm = value,
@@ -360,6 +361,64 @@ test('disconnect reason summary keeps the status bar to one readable line', () =
     ['', ''],
   ];
   for (const [why, want] of cases) assert.equal(h.disconnectReasonSummary(why), want, why);
+});
+
+test('syncSessionDiag 为后台会话维护脱敏摘要:error/connecting/connected/手动断开', () => {
+  const h = harness(), s = h.addSession();
+  // 后台会话掉线 + 指纹变更标记:摘要归类为「主机指纹已变更」,原文不得透出机读标记
+  s.status = 'error';
+  const fp = 'Host key verification failed [NB-FP example.invalid:22|SHA256:old|SHA256:new]';
+  let diag = h.syncSessionDiag(s, fp);
+  assert.equal(diag.summary, '主机指纹已变更');
+  assert.equal(s._diagSummary, '主机指纹已变更');
+  assert.equal(s._diagRaw.includes('NB-FP'), false, '原文必须剥离机读标记');
+  assert.equal(diag.raw.includes('NB-FP'), false);
+  // 普通可识别错误走分类摘要
+  s.status = 'disconnected';
+  diag = h.syncSessionDiag(s, 'connect: Connection refused');
+  assert.equal(s._diagSummary, '连接被拒绝');
+  // 连上/连接中清空旧摘要(后台重连成功不能留着上一次失败的原因)
+  s.status = 'connected';
+  h.syncSessionDiag(s, 'connect: Connection refused');
+  assert.equal(s._diagSummary, '');
+  assert.equal(s._diagRaw, '');
+  s.status = 'connecting';
+  s._diagSummary = 'stale'; s._diagRaw = 'stale';
+  h.syncSessionDiag(s);
+  assert.equal(s._diagSummary, '');
+  assert.equal(s._diagRaw, '');
+  // 手动断开:隐去残留原因,给中性摘要
+  s.status = 'disconnected'; s.manualDisconnect = true; s.lastError = 'socket reset';
+  h.syncSessionDiag(s);
+  assert.equal(s._diagSummary, '已手动断开连接');
+  assert.equal(s._diagRaw, '');
+});
+
+test('后台会话断开/取消/失败路径都重绘监控抽屉(活动会话只走状态栏)', async () => {
+  const h = harness(), active = h.addSession(), bg = h.addSession();
+  h.state.activeId = active.sessionId;
+  bg.status = 'connected';
+  // 手动断开后台会话
+  await h.disconnectSession(bg.sessionId);
+  assert.equal(bg.status, 'disconnected');
+  assert.equal(bg._diagSummary, '已手动断开连接');
+  assert.ok(h.drawerRenders.length > 0, '后台断开必须刷新监控抽屉');
+
+  // 后台会话重连进入 connecting / 失败:每次都要刷新抽屉
+  const before = h.drawerRenders.length;
+  h.setAPI(async () => { throw new Error('connect: Connection refused'); });
+  bg.manualDisconnect = false;
+  await h.reconnectSession(bg.sessionId);
+  assert.equal(bg.status, 'error');
+  assert.equal(bg._diagSummary, '连接被拒绝');
+  assert.ok(h.drawerRenders.length > before + 1, 'connecting 与 error 两条分支各刷一次');
+
+  // 后台 ssh:status 走 handleSessionStatus 也要刷新抽屉并同步摘要
+  const mark = h.drawerRenders.length;
+  h.handleSessionStatus({ sessionId: bg.sessionId, state: 'disconnected', error: 'socket reset [NB-FP h:22|a|b]' });
+  assert.equal(bg._diagSummary, '主机指纹已变更');
+  assert.equal(String(bg._diagRaw).includes('NB-FP'), false);
+  assert.equal(h.drawerRenders.length, mark + 1);
 });
 
 test('private host detection drives the local-network permission hint', () => {

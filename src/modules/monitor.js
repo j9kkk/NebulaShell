@@ -651,6 +651,11 @@ function syncSearch(hosts) {
   const input = $('#rp-mon-search');
   const clear = $('#rp-mon-search-clear');
   const show = hosts.length >= 5;
+  // 搜索框只在 >=5 台主机时可见;隐藏时必须清词,否则列表被不可见的过滤条件锁死
+  if (!show && state.monitorQuery) {
+    state.monitorQuery = '';
+    if (input) input.value = '';
+  }
   wrap?.classList?.toggle('hidden', !show);
   input?.classList?.toggle('hidden', !show);
   clear?.classList?.toggle('hidden', !show || !state.monitorQuery);

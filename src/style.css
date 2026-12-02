@@ -1542,6 +1542,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 /* 多列网格:<520px 1 列 / 520~779px 2 列 / >=780px 3 列。
    align-items:start 保证 68px 的非支持 OS 卡不被同行 120px 在线卡拉高留白。 */
 .rp-mon-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: start; min-width: 0; }
+/* 手动断开折叠组的内层子网格:基础 1 列写在 @container 之前,
+   否则同权重的后置声明会覆盖宽抽屉的 2/3 列断点。 */
+.mon-manual-subgrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
 @container monpanel (min-width: 520px) {
   .rp-mon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mon-host-card[data-kind="error"] { grid-column: 1 / -1; }
@@ -1688,7 +1691,6 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .mon-manual-toggle-left { display: inline-flex; align-items: center; gap: 6px; }
 .mon-manual-toggle .chev { display: inline-flex; transition: transform var(--dur-2) var(--ease-out-expo); }
 .mon-manual-toggle[aria-expanded="true"] .chev { transform: rotate(180deg); }
-.mon-manual-subgrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
 
 /* ── L2 顶栏:返回总览 + 主机下拉快切器 + 切到终端 ── */
 .rp-mon-l2-bar { display: flex; align-items: center; gap: 6px; min-width: 0; position: relative; }

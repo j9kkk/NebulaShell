@@ -2332,6 +2332,26 @@ export function isPrivateHost(host) {
   return /\.local$/i.test(h) || (h !== '' && !h.includes('.') && !h.includes(':'));
 }
 
+/// 会话级诊断摘要同步:**与是否为活动会话无关**。监控面板按主机聚合展示所有会话,
+/// 后台会话掉线/失败/取消时也必须留下脱敏后的摘要与原文,否则卡片会退回未处理的
+/// lastError(指纹变更场景会把 `[NB-FP ...]` 机读标记直接透出),或停留在旧状态。
+/// 连上/连接中则清空旧摘要。返回本次摘要与去标记原文,供状态栏文案复用。
+export function syncSessionDiag(session, error = session?.lastError) {
+  if (!session) return { summary: '', raw: '' };
+  if (session.status === 'connected' || session.status === 'connecting') {
+    session._diagSummary = '';
+    session._diagRaw = '';
+    return { summary: '', raw: '' };
+  }
+  // 手动断开没有"原因"可言,lastError 可能还是上一次失败的残留,一并隐去。
+  // 摘要要拿未剥离的原文:指纹标记只在 strip 前认得出来。
+  const summary = session.manualDisconnect ? '' : disconnectReasonSummary(error);
+  const raw = session.manualDisconnect ? '' : stripFpMark(error);
+  session._diagSummary = summary || (session.manualDisconnect ? '已手动断开连接' : '连接已断开');
+  session._diagRaw = raw || '';
+  return { summary, raw: raw || '' };
+}
+
 export function updateStatusbar(session, error = session?.lastError) {
   notifyTerminalStateChange();
   const bar = $('#statusbar');
@@ -2377,6 +2397,8 @@ export function updateStatusbar(session, error = session?.lastError) {
     return;
   }
   bar?.classList?.remove?.('session-idle');
+  // 诊断摘要与活动状态无关,统一在这里维护(后台会话由调用方直接 syncSessionDiag)。
+  const diag = syncSessionDiag(session, error);
   const label = `${session.host.username}@${session.host.host}:${session.host.port}`;
   const connected = session.status === 'connected';
   const connecting = session.status === 'connecting';
@@ -2405,8 +2427,6 @@ export function updateStatusbar(session, error = session?.lastError) {
     if (logBadgeText) logBadgeText.textContent = logPaused ? '日志暂停' : '记录中';
   }
   if (connected) {
-    session._diagSummary = '';
-    session._diagRaw = '';
     if (dot) dot.className = 'dot connected';
     if (text) {
       text.textContent = `已连接 ${label}` + (state.broadcast && state.broadcast.has(session.sessionId) ? ' · 广播中' : '');
@@ -2415,8 +2435,6 @@ export function updateStatusbar(session, error = session?.lastError) {
     setBtn(btnRe, false, '已连接');
     setBtn(btnDis, true, '断开连接');
   } else if (connecting) {
-    session._diagSummary = '';
-    session._diagRaw = '';
     if (dot) dot.className = 'dot connecting';
     if (text) {
       text.textContent = `正在连接 ${label}…`;
@@ -2428,13 +2446,9 @@ export function updateStatusbar(session, error = session?.lastError) {
     if (dot) dot.className = 'dot ' + session.status;
     const seconds = Math.max(0, Math.ceil(((session.reconnectDueAt || 0) - Date.now()) / 1000));
     const retry = session.reconnectScheduled ? ` · 自动重连 ${session.reconnectAttempt}/3（${seconds} 秒后）` : '';
-    // Strip only at the display boundary; lastError retains fingerprint metadata for trust/retry logic.
-    const displayError = stripFpMark(error);
-    // 手动断开没有"原因"可言,lastError 可能还是上一次失败的残留,一并隐去。
-    // 摘要要拿未剥离的原文:指纹标记只在 strip 前认得出来。
-    const summary = session.manualDisconnect ? '' : disconnectReasonSummary(error);
-    session._diagSummary = summary || (session.manualDisconnect ? '已手动断开连接' : '连接已断开');
-    session._diagRaw = session.manualDisconnect ? '' : (displayError || '');
+    // 摘要已在函数开头由 syncSessionDiag 统一维护,这里只取来渲染。
+    const summary = diag.summary;
+    const displayError = diag.raw;
     if (text) {
       text.textContent = `已断开 ${label}` + (summary ? ` · ${summary}` : '') + retry;
       // 完整原因留在这里:状态栏只有一行,英文原文动辄 480px,只能靠悬停读全。
@@ -2559,11 +2573,16 @@ export async function disconnectSession(sessionId) {
     // 后端断连不发 ssh:status(事件只覆盖网络侧断开),这里直接同步文件分屏状态。
     syncFilePanesForSession(sessionId);
     updateTab(s);
+    // 后台会话同样要落脱敏诊断摘要并重绘监控面板:面板按主机聚合所有会话,
+    // 不是活动会话时状态栏不动,但卡片/诊断卡必须立刻反映断开。
+    syncSessionDiag(s);
     if (state.activeId === sessionId) {
       updateStatusbar(s);
       // 断开后监控条要收起,把宽度让给断开原因与重连引导(见 renderMonitorBar)。
       // 后端不发 ssh:status,这条路径不刷就会留下整块空仪表。
       renderMonitorBar();
+    } else {
+      renderMonitorDrawer();
     }
     refreshBroadcast();
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -2919,10 +2938,14 @@ async function runSessionConnection(s, automatic = false) {
   s.manualDisconnect = false;
   s.status = 'connecting';
   updateTab(s);
+  // 后台会话进入 connecting 也要同步摘要(清空旧错误)并重绘面板
+  syncSessionDiag(s);
   if (state.activeId === s.sessionId) {
     updateStatusbar(s);
     // 连接中监控条没有数据,先收起;连上之后由 handleSessionStatus 重新放出
     renderMonitorBar();
+  } else {
+    renderMonitorDrawer();
   }
   refreshBroadcast();
   try {
@@ -2934,9 +2957,12 @@ async function runSessionConnection(s, automatic = false) {
     if (result?.cancelled) {
       s.status = 'disconnected';
       updateTab(s);
+      syncSessionDiag(s);
       if (state.activeId === s.sessionId) {
         updateStatusbar(s);
         renderMonitorBar();
+      } else {
+        renderMonitorDrawer();
       }
       refreshBroadcast();
       return false;
@@ -2958,9 +2984,12 @@ async function runSessionConnection(s, automatic = false) {
     s.status = 'error';
     s.lastError = why;
     updateTab(s);
+    syncSessionDiag(s, why);
     if (state.activeId === s.sessionId) {
       updateStatusbar(s, why);
       renderMonitorBar();
+    } else {
+      renderMonitorDrawer();
     }
     refreshBroadcast();
     const fp = parseFpError(why);
@@ -3027,9 +3056,13 @@ export function handleSessionStatus({ sessionId, state: status, error, reason, c
     if (why && code == null) scheduleReconnect(sessionId, why);
   }
   updateTab(s);
+  // 诊断摘要与活动状态无关:后台会话掉线/失败也要留下脱敏摘要与原文
+  syncSessionDiag(s, error);
   if (state.activeId === sessionId) updateStatusbar(s, error);
   refreshBroadcast();
   renderMonitorBar();
+  // 状态栏只反映活动会话;后台会话的状态变化靠重绘监控抽屉体现
+  if (state.activeId !== sessionId) renderMonitorDrawer();
   if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent('nb:session-status', { detail: { sessionId, status } }));
   }

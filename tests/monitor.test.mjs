@@ -554,6 +554,36 @@ test('L1 搜索框仅在 >=5 台主机时出现,排序切换只改偏好不改�
   assert.equal(getEl('rp-mon-sort-current').getAttribute('aria-pressed'), 'false');
 });
 
+test('主机数降到 <5 隐藏搜索框时清空过滤词,列表不会被不可见条件锁死', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  state.sessions.clear();
+  state.activeId = 's1';
+  for (let i = 1; i <= 5; i++) {
+    state.sessions.set(`s${i}`, {
+      sessionId: `s${i}`,
+      status: 'connected',
+      host: hostOf(`h-${i}`, `host-0${i}`, `10.0.3.${i}`),
+    });
+    state.metrics.set(`s${i}`, { supported: true, cpuPct: 10 * i, memPct: 20, diskPct: 30, latencyMs: 20 });
+  }
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-search-wrap').classList.contains('hidden'), false);
+  // 输一个只匹配最后一台的关键词
+  mod.setMonitorQuery('host-05');
+  assert.equal(state.monitorQuery, 'host-05');
+  assert.equal(getEl('rp-mon-grid').innerHTML.includes('data-host="h-1"'), false);
+
+  // 关掉一台 -> 4 台:搜索框隐藏,过滤词必须一并清空,列表恢复全部主机
+  state.sessions.delete('s5');
+  state.metrics.delete('s5');
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-search-wrap').classList.contains('hidden'), true, '4 台不显示搜索框');
+  assert.equal(state.monitorQuery, '', '隐藏搜索框时清空过滤词');
+  assert.equal(getEl('rp-mon-search').value, '', '输入框同步清空');
+  const html = getEl('rp-mon-grid').innerHTML;
+  for (let i = 1; i <= 4; i++) assert.ok(html.includes(`data-host="h-${i}"`), `恢复展示 h-${i}`);
+});
+
 test('监控焦点与主终端解耦:无活动会话时仍按主机聚合,点卡进 L2 不改 activeId', async () => {
   const { mod, state, getEl } = await createMonitorModule();
   state.sessions.clear();

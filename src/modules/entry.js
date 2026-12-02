@@ -428,10 +428,13 @@ function setupWorkspaceCommands() {
   // 否则按钮永远是禁用态(状态栏明明写着已连接,断开却点不动)。
   const rdpLive = () => ['connected', 'connecting', 'cert'].includes(activeRdpPane()?.phase);
   const rdpRetryable = () => ['down', 'idle'].includes(activeRdpPane()?.phase);
+  // 显式目标(监控面板传入 sessionId / 窗格工具条传入 paneId)优先于「活动窗格」:
+  // 活动窗格是 RDP 时,重连 SSH 主机的请求不能被 RDP 分支劫持。
+  const rdpTarget = (ctx) => (targetOf(ctx).explicit ? null : activeRdpPane());
   registerCommand('session.reconnect', { label: '重新连接', category: 'session', keywords: ['reconnect', 'cl', 'chonglian'],
-    enabled: (ctx) => (activeRdpPane() ? rdpRetryable() : !!session(ctx) && !live(session(ctx))),
-    reason: (ctx) => (activeRdpPane() ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
-    run: (ctx) => (activeRdpPane() ? reconnectRdpPane(activeRdpPane()) : reconnectSession(session(ctx).sessionId)) });
+    enabled: (ctx) => (rdpTarget(ctx) ? rdpRetryable() : !!session(ctx) && !live(session(ctx))),
+    reason: (ctx) => (rdpTarget(ctx) ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
+    run: (ctx) => { const rdp = rdpTarget(ctx); return rdp ? reconnectRdpPane(rdp) : reconnectSession(session(ctx).sessionId); } });
   registerCommand('session.disconnect', { label: '断开连接', category: 'session', keywords: ['disconnect', 'dk', 'duankai'],
     enabled: (ctx) => (activeRdpPane() ? rdpLive() : live(session(ctx)) || !!session(ctx)?.reconnectScheduled),
     reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
@@ -1021,7 +1024,9 @@ export function bindEvents() {
     if (label) { s.label = label; updateTab(s); }
     if (st !== 'connected') {
       state.metrics.delete(sessionId);
+      // 指标删掉后要重绘:活动会话刷状态栏监控条,后台会话刷监控抽屉
       if (state.activeId === sessionId) renderMonitorBar();
+      else renderMonitorDrawer();
     }
     // 文件分屏联动:标签内连接态变化 → 全断灰显 / 恢复连接自动刷新
     syncFilePanesForSession(sessionId);
