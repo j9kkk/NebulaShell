@@ -47,7 +47,7 @@ function syncOverlayRegistration() {
       kind: 'drawer-overlay',
       group: 'drawer-overlay',
       el: panel(),
-      triggers: () => ['#btn-ai-toggle', '#rail-ai', '#monitor-bar'],
+      triggers: () => ['#rail-ai', '#monitor-bar'],
       allowOutside: () => ['#ctx-menu', '#ctx-sub', '.modal', '#ai-model-menu', '#ai-mode-menu', '#ai-mode-help-pop', '#ai-scope-menu', '#ai-context-popover'],
       closeOnResize: false,
       close: () => {

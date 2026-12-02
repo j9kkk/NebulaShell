@@ -65,7 +65,7 @@ class DocumentStub {
 // ---------------------------------------------------------------- 规范表
 
 // 规范表的可执行副本与渲染验收脚本共用(tests/menu-conventions.data.mjs)。
-import { CONVENTIONS, DYNAMIC, INTERNAL, ACCEL } from './menu-conventions.data.mjs';
+import { CONVENTIONS, DYNAMIC, LOCAL_ONLY, ACCEL } from './menu-conventions.data.mjs';
 
 // ---------------------------------------------------------------- 装载真实模块
 
@@ -153,10 +153,10 @@ async function loadRegistry(platform = 'darwin') {
   ]);
   for (const name of locals) if (!(name in context) && !(name in adapters)) context[name] = stub;
 
-  // 3 条 internal 别名注册在 setupWorkspaceCommands 之外(模块顶层),一并执行
-  const aliases = entrySource.match(/^registerCommand\('panel\.[^\n]*$/gm) || [];
-  assert.equal(aliases.length, 3, 'entry.js 顶层的 internal 别名应有 3 条');
-  vm.runInContext(`${wiring}\n${aliases.join('\n')}\nsetupWorkspaceCommands();`, context);
+  // 注册表里每一条命令都是正式命令 —— 没有 internal 兼容别名层
+  assert.equal(entrySource.match(/^registerCommand\('panel\.[^\n]*$/gm), null,
+    'entry.js 顶层不允许再注册 internal 兼容别名');
+  vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, context);
   return env;
 }
 
@@ -189,7 +189,7 @@ test('canonical 文案与规范 §6.1 改名表逐字一致,且全部命令已�
   const { commands } = await loadRegistry();
   const listed = commands.listCommands();
   const actual = [...listed].map((c) => c.id).sort();
-  assert.deepEqual(actual, ids(CONVENTIONS).filter((id) => !INTERNAL.includes(id)),
+  assert.deepEqual(actual, ids(CONVENTIONS),
     '注册命令集合与规范表不一致(新增/删除命令必须同步规范)');
   for (const [id, [label]] of Object.entries(CONVENTIONS)) {
     assert.equal(commands.commandState(id).label, label, `${id} 的 canonical 文案偏离 §6.1`);
@@ -251,7 +251,7 @@ test('kind 与实际行为一致:dialog 全部带「…」,唯一随状态变的
   const { commands } = await loadRegistry();
   const listed = commands.listCommands();
   const dialogs = [...listed].filter((c) => c.kind === 'dialog').map((c) => c.id).sort();
-  const expected = ids(CONVENTIONS).filter((id) => CONVENTIONS[id][1] && !INTERNAL.includes(id) && id !== 'tools.broadcast');
+  const expected = ids(CONVENTIONS).filter((id) => CONVENTIONS[id][1] && id !== 'tools.broadcast');
   assert.deepEqual(dialogs, expected, 'kind: dialog 的集合与规范 E7「带 … 」集合不一致');
   // asks 随上下文变化的只有 tools.broadcast(广播中变「停止广播」且不带 …)
   for (const command of listed) {
@@ -330,31 +330,125 @@ test('原生菜单加速键:菜单里显示的每个键位都能转成 Tauri acc
 
 test('菜单栏不存第二份文案:cmd 项无 text/accelerator:false,标签取自注册表(I2/S7)', async () => {
   const { menuSpec, commands } = await loadRegistry();
-  for (const platform of ['mac', 'pc']) {
-    for (const menu of menuSpec.specFor(platform)) {
-      for (const item of menu.items) {
-        if (item === menuSpec.SEP) continue;
-        if (item.predefined) {
-          assert.equal(typeof item.text, 'string', `${platform} 系统预定义项需要显示文本`);
-          continue;
-        }
-        assert.equal('text' in item, false, `${platform} ${menu.submenu} 的 ${item.cmd} 带了第二份文案 text`);
-        assert.notEqual(item.accelerator, false, `${platform} ${menu.submenu} 的 ${item.cmd} 用 accelerator:false 隐藏已绑定的键位`);
-        assert.ok(commands.commandState(item.cmd), `${platform} ${menu.submenu} 引用了未注册的命令 ${item.cmd}`);
-        assert.ok(commands.menuLabelOf(item.cmd), `${item.cmd} 渲染成空文案`);
+  const walk = (items, where) => {
+    for (const item of items) {
+      if (item === menuSpec.SEP) continue;
+      if (item.predefined) {
+        assert.equal(typeof item.text, 'string', `${where} 系统预定义项需要显示文本`);
+        continue;
       }
-      // 同一菜单内不得重复出现同一命令(G6 只允许视图/帮助各一次 palette.open)
-      const cmds = menu.items.filter((it) => it !== menuSpec.SEP && it.cmd).map((it) => it.cmd);
-      const dupes = cmds.filter((id, i) => cmds.indexOf(id) !== i);
-      assert.deepEqual(dupes, [], `${platform} ${menu.submenu} 内重复出现:${dupes.join(', ')}`);
+      if (item.submenu) { walk(item.items, `${where} › ${item.submenu}`); continue; }
+      assert.equal('text' in item, false, `${where} 的 ${item.cmd} 带了第二份文案 text`);
+      assert.notEqual(item.accelerator, false, `${where} 的 ${item.cmd} 用 accelerator:false 隐藏已绑定的键位`);
+      assert.ok(commands.commandState(item.cmd), `${where} 引用了未注册的命令 ${item.cmd}`);
+      assert.ok(commands.menuLabelOf(item.cmd), `${item.cmd} 渲染成空文案`);
+    }
+  };
+  for (const platform of ['mac', 'pc']) walk(menuSpec.specFor(platform), platform);
+  // 平台声明树本身不带 only 残留(过滤后仍是干净的声明树)
+  for (const platform of ['mac', 'pc']) {
+    for (const node of menuSpec.specFor(platform)) {
+      assert.equal(node.only, undefined, `${platform} 的声明树里残留了 only 限定`);
     }
   }
-  // palette.open 允许两处,文案与键位必须一致(平台惯例)
+});
+
+test('PC 收拢树结构:根层 3 高频直达 + 4 领域子菜单 + 设置/关于 + 唯一退出', async () => {
+  const { menuSpec } = await loadRegistry();
+  const pc = menuSpec.specFor('pc');
+  const rootCmds = pc.filter((node) => node !== menuSpec.SEP && node.cmd).map((node) => node.cmd);
+  assert.deepEqual(rootCmds, ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.quit'],
+    '根层只留 3 条高频直达、设置/关于与唯一退出');
+  assert.deepEqual(pc.filter((node) => node.submenu).map((node) => node.submenu),
+    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'], '4 个领域子菜单');
+  const sub = (name) => pc.find((node) => node.submenu === name).items.filter((it) => it !== menuSpec.SEP).map((it) => it.cmd);
+  assert.deepEqual(sub('工作区与分屏'), ['pane.split', 'tab.file.add', 'tab.rename', 'tabs.list', 'workspace.tile', 'pane.reflow', 'pane.zoom', 'files.revealLastDownload', 'workspace.close']);
+  assert.deepEqual(sub('终端与会话'), ['session.search', 'term.copy', 'term.paste', 'term.selectAll', 'session.clear', 'session.reconnect', 'session.disconnect', 'session.readonly', 'session.log', 'session.log.folder', 'tools.broadcast', 'session.diagnose']);
+  assert.deepEqual(sub('主机与工具'), ['hosts.library', 'cloud.import', 'hosts.import', 'hosts.export', 'settings.fingerprints', 'tools.snippets', 'session.history', 'tools.batch', 'tools.forwards', 'view.hostDensity']);
+  assert.deepEqual(sub('视图与面板'), ['panel.sidebar', 'panel.ai', 'panel.monitor', 'window.fullscreen']);
+  // 整棵树严格零重复、共 41 条唯一命令(G-1)
+  const all = menuSpec.menuCommandList(pc);
+  assert.equal(all.length, 41, `PC 收拢树应有 41 条命令,实际 ${all.length}`);
+  assert.equal(new Set(all).size, 41);
+  assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'PC 树里出现重复命令');
+});
+
+test('macOS 8 栏结构:HIG 顺序、38 条唯一命令、命令面板只在「帮助」出现一次', async () => {
+  const { menuSpec } = await loadRegistry();
   const mac = menuSpec.specFor('mac');
-  const open = mac.flatMap((m) => m.items.filter((it) => it !== menuSpec.SEP && it.cmd === 'palette.open'));
-  assert.equal(open.length, 2, 'macOS 的 palette.open 应在视图与帮助各一次');
-  assert.equal(open[0].alias, undefined);
-  assert.equal(open[1].alias, 'help');
+  assert.deepEqual(mac.map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '主机', '会话', '窗口', '帮助']);
+  const all = menuSpec.menuCommandList(mac);
+  assert.equal(all.length, 38, `macOS 菜单栏应有 38 条命令,实际 ${all.length}`);
+  assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'macOS 菜单栏出现重复命令');
+  // 命令面板是「帮助」栏的唯一入口(不再在「视图」重复一次)
+  const holders = mac.filter((m) => m.items.some((it) => it !== menuSpec.SEP && it.cmd === 'palette.open')).map((m) => m.submenu);
+  assert.deepEqual(holders, ['帮助']);
+  // 「编辑」栏只剩系统预定义项 + 查找/清屏:命令历史回到「主机」栏
+  const edit = mac.find((m) => m.submenu === '编辑').items.filter((it) => it.cmd).map((it) => it.cmd);
+  assert.deepEqual(edit, ['session.search', 'session.clear']);
+  // 平台互斥:PC 独有 / macOS 独有
+  const pc = new Set(menuSpec.menuCommandList(menuSpec.specFor('pc')));
+  for (const id of ['term.copy', 'term.paste', 'term.selectAll', 'window.fullscreen']) {
+    assert.equal(pc.has(id), true, `${id} 属于 Windows/Linux 菜单`);
+    assert.equal(all.includes(id), false, `${id} 不应出现在 macOS 菜单(系统预定义项已覆盖)`);
+  }
+  assert.equal(pc.has('window.close'), false, 'window.close 只在 macOS 菜单');
+  assert.equal(all.includes('window.close'), true);
+});
+
+test('G-2 曝光分层:命令面板 100% 可达,localOnly 严禁进主菜单', async () => {
+  const { commands, menuSpec } = await loadRegistry();
+  const listed = commands.listCommands();
+  // 命令面板是全局可达面:每一条注册命令都在列表里
+  assert.deepEqual([...listed].map((c) => c.id).sort(), ids(CONVENTIONS), '命令面板必须覆盖全部注册命令');
+  const localOnly = [...listed].filter((c) => c.exposure === 'localOnly').map((c) => c.id).sort();
+  assert.deepEqual(localOnly, [...LOCAL_ONLY].sort(), 'localOnly 命令集合与规范表不一致');
+  // localOnly 严禁出现在任何平台的主菜单树里
+  const inPc = new Set(menuSpec.menuCommandList(menuSpec.specFor('pc')));
+  const inMac = new Set(menuSpec.menuCommandList(menuSpec.specFor('mac')));
+  for (const id of LOCAL_ONLY) {
+    assert.equal(inPc.has(id), false, `${id} 是 localOnly,不得进入 PC 主菜单`);
+    assert.equal(inMac.has(id), false, `${id} 是 localOnly,不得进入 macOS 菜单栏`);
+    // 但快捷键照常绑定(面板内/命令面板里可用)
+    assert.ok(commands.commandState(id), `${id} 必须仍然注册`);
+  }
+  // 反向:菜单树里的每一条命令都必须注册且是 global 曝光
+  for (const id of [...inPc, ...inMac]) {
+    assert.ok(commands.commandState(id), `菜单引用了未注册命令 ${id}`);
+    assert.equal(commands.exposureOf(id), 'global', `${id} 出现在主菜单却不是 global 曝光`);
+  }
+  // 全树零重复(G-1 数据面):PC 41 / macOS 38
+  assert.equal(menuSpec.menuCommandList(menuSpec.specFor('pc')).length, 41);
+  assert.equal(menuSpec.menuCommandList(menuSpec.specFor('mac')).length, 38);
+});
+
+test('G-4 零幽灵代理 DOM 与零 internal 别名:src/ 与 index.html 不再出现兼容残留', async () => {
+  const readdir = (await import('node:fs/promises')).readdir;
+  const dir = new URL('../src/modules/', import.meta.url);
+  const [html, css] = await Promise.all([
+    readFile(new URL('../src/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../src/style.css', import.meta.url), 'utf8'),
+  ]);
+  const sources = { 'src/index.html': html, 'src/style.css': css };
+  for (const name of await readdir(dir)) {
+    if (name.endsWith('.js')) sources[`src/modules/${name}`] = await readFile(new URL(name, dir), 'utf8');
+  }
+  const FORBIDDEN = ['.session-cmd-proxies', '#btn-log-toggle', '#btn-clear', '#btn-readonly',
+    'btn-file-tasks-status', 'btn-sidebar-toggle', 'btn-ai-toggle', 'panel.tools'];
+  for (const [name, text] of Object.entries(sources)) {
+    for (const needle of FORBIDDEN) {
+      // 尾部必须是分隔符/#btn-clear-key 这类同前缀的合法 id 不算命中
+      const hit = new RegExp(`${needle.replace(/[.#]/g, '\\$&')}(?![\\w-])`).test(text);
+      assert.equal(hit, false, `${name} 里仍残留已下线的 ${needle}`);
+    }
+    assert.equal(/internal:\s*true/.test(text), false, `${name} 里仍有 internal:true 兼容别名`);
+  }
+  // 注册表里也不存在 3 条历史别名
+  const { commands } = await loadRegistry();
+  for (const id of ['panel.history', 'panel.snippets', 'panel.tools']) {
+    assert.equal(commands.commandState(id), null, `${id} 是已下线命令,不得再注册`);
+  }
+  assert.ok(commands.commandState('panel.ai'), 'panel.ai 必须是正式命令');
 });
 
 test('index.html 的 data-title / aria-label 等于注册表文案(I6/P2-2)', async () => {

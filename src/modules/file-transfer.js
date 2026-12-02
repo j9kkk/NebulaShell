@@ -476,15 +476,14 @@ function syncTicker() {
 
 let taskAnchorEl = null;
 
-/// 浮层挂 body + fixed 定位:优先以触发它的入口钮(#rail-transfers / #btn-file-tasks-status)为锚,
-/// 空间不足时 popupPosition 自动翻到上方。
+/// 浮层挂 body + fixed 定位:以触发它的入口钮(#rail-transfers,左轨底部唯一入口)
+/// 为锚,空间不足时 popupPosition 自动翻到上方。
 function positionTaskPopover() {
   const pop = $('#file-task-popover');
-  const sbBtn = $('#btn-file-tasks-status');
   const railBtn = $('#rail-transfers');
   const anchorEl = (taskAnchorEl && !taskAnchorEl.classList.contains('hidden') && taskAnchorEl.offsetParent)
     ? taskAnchorEl
-    : (sbBtn && !sbBtn.classList.contains('hidden') ? sbBtn : railBtn);
+    : railBtn;
   if (!pop || !anchorEl || pop.classList.contains('hidden')) return;
   const anchor = anchorEl.getBoundingClientRect();
   const size = { width: pop.offsetWidth, height: pop.offsetHeight };
@@ -714,22 +713,11 @@ function renderTaskCenter() {
     clearTimeout(renderTimer);
     renderTimer = null;
   }
-  const badge = $('#file-task-badge');
-  const sbBtn = $('#btn-file-tasks-status');
   const active = activeCount();
   const failed = tasks.filter((t) => ['failed', 'partial', 'interrupted'].includes(t.stage)).length;
   const total = active + failed;
   const tipText = failed ? `传输任务：${active} 进行中，${failed} 需要注意` : `传输任务：${active} 进行中`;
-  if (sbBtn) {
-    sbBtn.classList.toggle('hidden', !tasks.length);
-    sbBtn.classList.toggle('attention', !!failed);
-    sbBtn.title = tipText;
-  }
-  if (badge) {
-    badge.textContent = String(total);
-    badge.classList.toggle('hidden', !total);
-  }
-  // E1 左轨底部传输入口同步
+  // 左轨底部传输入口是唯一入口(状态栏那颗按钮已下线),徽标与提示只维护这一处
   const railBtn = $('#rail-transfers');
   const railTip = $('#rail-transfers-tip');
   const railBadge = $('#rail-transfer-badge');
@@ -795,14 +783,14 @@ export function toggleTaskPopover(force) {
       kind: 'popover',
       group: 'floating',
       el: pop,
-      triggers: () => [$('#btn-file-tasks-status'), $('#rail-transfers')].filter(Boolean),
+      triggers: () => [$('#rail-transfers')].filter(Boolean),
       closeOnResize: false,
       onResize: positionTaskPopover,
       close: ({ focusTrigger } = {}) => {
         if (!taskPopoverOpen) return;
         taskPopoverOpen = false;
         renderTaskCenter();
-        if (focusTrigger) (taskAnchorEl || $('#rail-transfers') || $('#btn-file-tasks-status'))?.focus?.();
+        if (focusTrigger) (taskAnchorEl || $('#rail-transfers'))?.focus?.();
       },
     });
   } else {
@@ -980,8 +968,6 @@ export function bindTransferUi() {
   const pop = $('#file-task-popover');
   // fixed 定位的浮层必须挂在 body:留在 #statusbar 里会被它的 overflow-y:hidden 裁掉
   if (pop && pop.parentElement !== document.body) document.body.appendChild(pop);
-  const sbBtn = $('#btn-file-tasks-status');
-  if (sbBtn) sbBtn.addEventListener('click', () => { taskAnchorEl = sbBtn; toggleTaskPopover(); });
   const railBtn = $('#rail-transfers');
   if (railBtn) railBtn.addEventListener('click', () => { taskAnchorEl = railBtn; toggleTaskPopover(); });
   const clearAll = $('#btn-file-tasks-clear-all');

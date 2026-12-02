@@ -728,10 +728,10 @@ test('task popover re-parents to body, positions on open, toggles with tasks', a
   h.module.bindTransferUi();
   const pop = h.$('#file-task-popover');
   assert.equal(pop.parentElement, h.document.body, '浮层必须移出状态栏挂到 body');
-  assert.ok(h.$('#btn-file-tasks-status').classes.has('hidden'), '无任务时入口按钮隐藏');
+  assert.ok(h.$('#rail-transfers').classes.has('hidden'), '无任务时传输入口隐藏');
   h.module.registerUploadTask({ paneId: 'p1', sessionId: 'host-a', dstDir: '/', names: ['f.txt'] });
-  assert.ok(!h.$('#btn-file-tasks-status').classes.has('hidden'), '有任务时入口按钮显示');
-  assert.equal(h.$('#file-task-badge').textContent, '1');
+  assert.ok(!h.$('#rail-transfers').classes.has('hidden'), '有任务时传输入口显示');
+  assert.equal(h.$('#rail-transfer-badge').textContent, '1');
   h.module.toggleTaskPopover(true);
   assert.ok(!pop.classes.has('hidden'), '有任务时浮层可打开');
   assert.equal(pop.style.left, '100px', '打开时按锚点定位');
@@ -742,9 +742,9 @@ test('task popover re-parents to body, positions on open, toggles with tasks', a
   h.module.toggleTaskPopover(true);
   assert.ok(!pop.classes.has('hidden'));
   const t2 = h.module.registerUploadTask({ paneId: 'p1', sessionId: 'host-a', dstDir: '/', names: ['g.txt'] });
-  assert.equal(h.$('#file-task-badge').textContent, '2');
+  assert.equal(h.$('#rail-transfer-badge').textContent, '2');
   t2.finish('done');
-  assert.equal(h.$('#file-task-badge').textContent, '1');
+  assert.equal(h.$('#rail-transfer-badge').textContent, '1');
 });
 
 // 任务中心两行布局:行 = [head(dot,label,actions), bar, info]
@@ -786,7 +786,7 @@ test('task center: single download shows bytes/speed/remaining, then size/durati
   ]);
   assert.deepEqual({ ...h.module.lastDownloadLocation() }, { path: '/Users/me/Downloads/big.tar', isDir: false });
   await r.actions.children[2].click();
-  assert.equal(h.$('#btn-file-tasks-status').classes.has('hidden'), true, '清除最后一条后入口隐藏');
+  assert.equal(h.$('#rail-transfers').classes.has('hidden'), true, '清除最后一条后传输入口隐藏');
   assert.deepEqual({ ...h.module.lastDownloadLocation() }, { path: '/Users/me/Downloads/big.tar', isDir: false }, '清除记录不影响最近下载位置');
 });
 

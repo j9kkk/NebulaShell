@@ -31,9 +31,9 @@ import {
 } from './sftp.js';
 import { bindTransferUi, confirmTransferInterrupt, lastDownloadLocation, revealLastDownload } from './file-transfer.js';
 import { bindSettings, dismissSettings, openSettings, settingsOpen, settingsSection } from './settings.js';
-import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightPanel, toggleRightTab } from './right-panel.js';
+import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightTab } from './right-panel.js';
 import { bindBatchUi, bindHistoryPage, openBatchModal, openForwardModal, openHistoryModal, saveForwardRule } from './tools.js';
-import { accelOf, accelSpec, appShortcutOf, digitOf, invalidateKeymapCache, matchAction } from './keymap.js';
+import { accelSpec, appShortcutOf, digitOf, invalidateKeymapCache, matchAction } from './keymap.js';
 import { bindPalette, isPaletteOpen, openPalette, paletteInput, paletteSnapshot } from './palette.js';
 import { buildNativeMenu, nativeMenuSnapshot } from './native-menu.js';
 import { bindWindowControls, toggleFullscreen } from './window-controls.js';
@@ -52,19 +52,18 @@ export function termFromEvent(e) {
 /// 布局类(分屏/文件分屏/放大/关闭)、连接类(断开·重连)、广播、端口转发都在
 /// 标签菜单里 —— 它们的对象是"标签/连接",不是这一格的内容;而且状态栏按钮只
 /// 作用活动格,右键菜单才是唯一能对非活动格下手的地方,所以只保留这类动作。
+/// 复制/粘贴同样走命令注册表:禁用态(只读/未连接/无选区)与原因条只写一处。
 export function openTermCtxMenu(e, session) {
   const term = session.term;
   // 选区文本在"菜单打开时"快照:若等点击菜单项时再读 getSelection,
   // 选区可能已被右键/焦点变化清掉,复制到的就是空串或别的内容
   // (用户视角的"复制无效/复制错内容")。
   const selText = (() => { try { return term.getSelection() || ''; } catch { return ''; } })();
-  const ctx = { sessionId: session.sessionId, paneId: session.paneId, tabId: session.tabId };
+  const ctx = { sessionId: session.sessionId, paneId: session.paneId, tabId: session.tabId, selectionText: selText };
   const item = (id, overrides) => commandMenuItem(id, ctx, overrides);
   showCtxMenu(e.clientX, e.clientY, [
-    { label: '复制', key: accelOf('term.copy'), disabled: !selText, reason: '没有选中的内容', run: () => {
-      copyText(selText).then((ok) => toast(ok ? `已复制 ${selText.length} 个字符` : '复制失败：剪贴板不可用', ok ? 'success' : 'error'));
-    } },
-    { label: '粘贴', key: accelOf('term.paste'), run: () => { navigator.clipboard.readText().then((t) => { if (t && !session.readOnly) term.paste(t); }).catch(() => {}); } },
+    item('term.copy'),
+    item('term.paste'),
     item('term.selectAll'),
     '-',
     item('session.search'),
@@ -226,10 +225,10 @@ function toggleSidebar() {
   refreshCommandStates();
 }
 
-/// 标题栏开关的按下态(.active / aria-pressed)由命令注册表的 checked 驱动,
-/// 这里只维护它与侧栏的展开关系。
+/// 左轨「主机」按钮的按下态(.active / aria-expanded)由命令注册表的 checked
+/// 驱动,这里只维护它与侧栏的展开关系。
 function syncSidebarToggle(collapsed) {
-  $('#btn-sidebar-toggle').setAttribute('aria-expanded', String(!collapsed));
+  $('#rail-hosts')?.setAttribute('aria-expanded', String(!collapsed));
 }
 
 function closeCurrent() {
@@ -340,12 +339,17 @@ function setupWorkspaceCommands() {
   // 全屏:Windows/Linux 的 F11 与菜单栏「视图 › 全屏」;macOS 菜单栏用系统的「进入全屏」
   registerCommand('window.fullscreen', { label: '全屏', category: 'app', keywords: ['fullscreen', 'full screen', 'quanping'], run: () => toggleFullscreen() });
   // 编辑:Windows/Linux 菜单栏的复制 / 粘贴(macOS 菜单栏用系统预定义的拷贝/粘贴),
-  // 作用于活动终端,与终端右键菜单同一套行为
+  // 作用于活动终端,与终端右键菜单同一套行为。
+  // 右键菜单在打开瞬间把选区快照进 ctx.selectionText:菜单项点击时再读
+  // getSelection 会拿到空串(右键/焦点变化已经清掉选区)。
   const selectionOf = (s) => { try { return s?.term?.getSelection() || ''; } catch { return ''; } };
+  const snapText = (ctx) => (typeof ctx?.selectionText === 'string' ? ctx.selectionText : null);
   registerCommand('term.copy', { label: '复制', category: 'session', keywords: ['copy', 'fz', 'fuzhi'],
-    enabled: (ctx) => !!selectionOf(session(ctx)), reason: '终端里没有选中的内容',
+    enabled: (ctx) => { const snap = snapText(ctx); return snap === null ? !!selectionOf(session(ctx)) : snap.length > 0; },
+    reason: '没有选中的内容',
     run: (ctx) => {
-      const text = selectionOf(session(ctx));
+      const snap = snapText(ctx);
+      const text = snap === null ? selectionOf(session(ctx)) : snap;
       return copyText(text).then((ok) => toast(ok ? `已复制 ${text.length} 个字符` : '复制失败：剪贴板不可用', ok ? 'success' : 'error'));
     } });
   registerCommand('term.paste', { label: '粘贴', category: 'session', keywords: ['paste', 'zt', 'zhantie'],
@@ -413,15 +417,17 @@ function setupWorkspaceCommands() {
 
   // 面板
   registerCommand('panel.sidebar', { label: '主机侧栏', category: 'panel', keywords: ['sidebar', 'hosts', 'zjcl', 'cebianlan'], checked: () => !$('#sidebar').classList.contains('collapsed'), run: toggleSidebar });
-  // AI 助手面板:panel.tools 开关面板;panel.monitor 直达右侧监控/故障诊断页签
-  registerCommand('panel.tools', { label: 'AI 助手', category: 'panel', keywords: ['ai', 'assistant', 'chat', 'tools', 'right panel', 'toolbar', 'ycgjl', 'gongjulan', 'youce', 'zhushou'], checked: () => rightPanelOpen(), run: toggleRightPanel });
+  // AI 助手:左轨 #rail-ai / 主菜单「视图与面板」/ ⌘⌥B 三处共用这一条正式命令
+  registerCommand('panel.ai', { label: 'AI 助手', category: 'panel', keywords: ['ai', 'assistant', 'chat', 'tools', 'right panel', 'gongjulan', 'youce', 'zhushou', 'ycgjl'], checked: () => rightTabShown('ai'), run: () => toggleRightTab('ai') });
   registerCommand('panel.monitor', { label: '主机监控', category: 'panel', keywords: ['monitor', 'metrics', 'cpu', 'memory', 'disk', 'network', 'diagnose', 'jk', 'jiankong', 'zjjk', 'xinneng'], checked: () => rightTabShown('monitor'), run: () => toggleRightTab('monitor') });
-  registerCommand('ai.newThread', { label: '新建 AI 对话', category: 'panel', keywords: ['new chat', 'ai', 'xjdh', 'xinjianduihua'], run: () => { setRightPanel(true, 'ai'); newAiThread({ focus: true }); } });
-  registerCommand('ai.cycleEffort', { label: '切换思考强度', category: 'panel', keywords: ['reasoning', 'thinking', 'effort', 'qiehuan', 'sikaoqiangdu'], run: () => cycleAiReasoningEffort() });
+  // AI 面板内的微操作:命令面板与快捷键照常可达,不进全局主菜单
+  registerCommand('ai.newThread', { label: '新建 AI 对话', category: 'panel', exposure: 'localOnly', keywords: ['new chat', 'ai', 'xjdh', 'xinjianduihua'], run: () => { setRightPanel(true, 'ai'); newAiThread({ focus: true }); } });
+  registerCommand('ai.cycleEffort', { label: '切换思考强度', category: 'panel', exposure: 'localOnly', keywords: ['reasoning', 'thinking', 'effort', 'qiehuan', 'sikaoqiangdu'], run: () => cycleAiReasoningEffort() });
 
   // 会话
-  registerCommand('session.history', { label: '命令历史', category: 'session', kind: 'dialog', keywords: ['history', 'command history', 'mlls', 'lishi'], run: openHistoryModal });
-  registerCommand('tools.snippets', { label: '常用命令', category: 'session', kind: 'dialog', keywords: ['snippets', '片段', 'cyml', 'changyong', 'cypd', 'pianduan'], run: openSnippetsModal });
+  // 这两个管理弹窗互斥:带 modalSwitch,顶层是兄弟弹窗时仍可唤起对方(见 commands.js)
+  registerCommand('session.history', { label: '命令历史', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['history', 'command history', 'mlls', 'lishi'], run: openHistoryModal });
+  registerCommand('tools.snippets', { label: '常用命令', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['snippets', '片段', 'cyml', 'changyong', 'cypd', 'pianduan'], run: openSnippetsModal });
   registerCommand('session.search', { label: '在终端中查找', category: 'session', kind: 'dialog', keywords: ['find', 'search', 'cz', 'chazhao', 'sousuo'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => { focusTarget(ctx); return openTermSearch(); } });
   registerCommand('session.clear', { label: '清屏', category: 'session', keywords: ['clear', 'cls', 'qp', 'qingping'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => clearActiveTerm(session(ctx).sessionId) });
   // 桌面窗格没有 SSH 会话对象:这三条命令对 RDP 走自己的分支,
@@ -490,8 +496,8 @@ function setupWorkspaceCommands() {
   });
 
   const buttons = {
-    'btn-newtab': 'tab.new', 'btn-ai-toggle': 'panel.tools', 'btn-sidebar-toggle': 'panel.sidebar',
-    'btn-readonly': 'session.readonly', 'btn-log-toggle': 'session.log', 'btn-clear': 'session.clear', 'btn-reconnect': 'session.reconnect', 'btn-disconnect': 'session.disconnect',
+    'btn-newtab': 'tab.new',
+    'btn-reconnect': 'session.reconnect', 'btn-disconnect': 'session.disconnect',
     'btn-add-host': 'host.new', 'btn-welcome-add': 'host.new', 'btn-welcome-import': 'hosts.import', 'btn-welcome-cloud': 'cloud.import',
   };
   // 元素可能不存在(按钮随设计演进被移除到菜单里):这里必须判空,
@@ -505,13 +511,6 @@ function setupWorkspaceCommands() {
   document.addEventListener('nebula:state-change', refreshCommandStates);
   document.addEventListener('nebula:modal-scope', refreshCommandStates);
 }
-
-// 兼容别名:老键位/旧脚本仍在用的入口名,指向迁移后的新命令。标记 internal
-// —— 不进命令面板,也不要求出现在一级菜单里(否则"所有注册命令可达"的校验
-// 会要求这些别名各自再上一遍菜单)。
-registerCommand('panel.ai', { label: 'AI 助手', category: 'panel', internal: true, keywords: ['ai'], checked: () => rightTabShown('ai'), run: () => toggleRightTab('ai') });
-registerCommand('panel.history', { label: '命令历史', category: 'panel', kind: 'dialog', internal: true, keywords: ['history'], run: openHistoryModal });
-registerCommand('panel.snippets', { label: '常用命令', category: 'panel', kind: 'dialog', internal: true, keywords: ['snippets'], run: openSnippetsModal });
 
 // 后台主机的指标推送频率与活动会话相同(3s 一档),面板里一次重绘要重建整张
 // 卡片网格:合并到 120ms 内只画一次;面板没打开时完全不画。
@@ -1148,7 +1147,6 @@ export function bindEvents() {
       }
     }).catch(() => {});
   };
-  $('#btn-log-toggle')?.addEventListener('mouseenter', refreshLogHover);
   $('#log-badge')?.addEventListener('mouseenter', refreshLogHover);
   // 进度按归属路由:任务中心(taskId)+ 会话/目录匹配的视图状态栏,
   // 不再把 A 主机的进度覆盖到 B 的面板上。
@@ -1782,7 +1780,7 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
     sidebar: () => ({
       open: !$('#sidebar').classList.contains('collapsed'),
       resizerOpen: !$('#sidebar-resizer').classList.contains('hidden'),
-      btnActive: $('#btn-sidebar-toggle').classList.contains('active'),
+      btnActive: $('#rail-hosts').classList.contains('active'),
       mainW: Math.round($('#main').getBoundingClientRect().width),
     }),
     /// 文件分屏探针:index 选择可见文件分屏(0 = 第一个),返回该屏内容状态。
@@ -1840,10 +1838,10 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
     }),
     /// 任务中心探针(DOM 渲染结果,不暴露内部存储)
     fileTasks: () => ({
-      badge: $('#file-task-badge')?.textContent ?? null,
-      badgeVisible: !$('#file-task-badge')?.classList.contains('hidden'),
+      badge: $('#rail-transfer-badge')?.textContent ?? null,
+      badgeVisible: !$('#rail-transfer-badge')?.classList.contains('hidden'),
       popoverOpen: !$('#file-task-popover')?.classList.contains('hidden'),
-      statusBarBtn: !$('#btn-file-tasks-status')?.classList.contains('hidden'),
+      statusBarBtn: !$('#rail-transfers')?.classList.contains('hidden'),
       tasks: [...document.querySelectorAll('#file-task-list .fp-task')].map((row) => ({
         label: row.querySelector('.fp-task-label')?.textContent ?? '',
         // 状态文字在行首图标的 title;sub = 信息行(进度/速度/剩余,完成后大小/用时/位置)
@@ -1978,7 +1976,7 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
       const secondary = { tabbar: box($('#tabbar')), sidebar: box($('#sidebar')), aiHeader: box($('.ai-header')), statusbar: box($('#statusbar')) };
       return {
         bar: self,
-        sidebarToggle: box($('#btn-sidebar-toggle')), toolsToggle: box($('#btn-ai-toggle')),
+        railHosts: box($('#rail-hosts')), railAi: box($('#rail-ai')),
         brand: box(bar.querySelector('.tb-brand')), traffic: box(bar.querySelector('.tb-traffic')),
         menubar: box($('#menubar')), winControls: box($('#win-controls')),
         dragRegions: [...document.querySelectorAll('[data-tauri-drag-region]')].map((el) => ({
@@ -2057,7 +2055,7 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
         const bar = document.querySelector('#monitor-bar');
         const br = bar.getBoundingClientRect();
         const sb = document.querySelector('#statusbar');
-        const btns = ['#btn-log-toggle', '#btn-clear', '#btn-readonly', '#btn-disconnect', '#btn-reconnect']
+        const btns = ['#btn-session-more', '#btn-disconnect', '#btn-reconnect']
           .map((id) => document.querySelector(id))
           .filter((e) => e && !e.classList.contains('hidden'))
           .map((e) => Math.round(e.getBoundingClientRect().right * 10) / 10);

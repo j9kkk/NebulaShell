@@ -626,7 +626,7 @@ export function newPaneId() { return 'pane-' + (++state.paneSeq); }
 // 管什么"的按钮。按作用域拆开后每个动作都只留一个常驻入口:
 //   文件分屏 · 重排 · 平铺 · 放大 → 标签行右侧 ▾(entry.js splitMenuItems)
 //   端口转发                     → 侧栏「⠇」/ 终端右键菜单
-//   会话日志 · 重连 · 广播        → 状态栏(会话控制面,#btn-log-toggle 等)
+//   会话日志 · 重连 · 广播        → 状态栏「⋯」更多菜单 + 命令注册表
 //   关闭窗格 · 放大窗格           → 本工具条(多窗格时)+ 终端右键菜单
 const PANE_TOOLS = [];
 
@@ -2360,9 +2360,6 @@ export function updateStatusbar(session, error = session?.lastError) {
   const btnRe = $('#btn-reconnect');
   const btnDis = $('#btn-disconnect');
   const btnMore = $('#btn-session-more');
-  const btnRo = $('#btn-readonly');
-  const btnClear = $('#btn-clear');
-  const btnLog = $('#btn-log-toggle');
   const logBadge = $('#log-badge');
   const logBadgeText = $('#log-badge-text');
   const roBadge = $('#ro-badge');
@@ -2388,8 +2385,7 @@ export function updateStatusbar(session, error = session?.lastError) {
     bar?.classList?.add?.('session-idle');
     if (dot) dot.className = 'dot idle';
     if (text) { text.textContent = '就绪 — 尚未建立连接'; text.title = ''; }
-    for (const b of [btnRe, btnDis, btnMore, btnRo, btnClear, btnLog]) setBtn(b, false, '未建立连接');
-    btnLog?.classList?.remove?.('recording', 'paused');
+    for (const b of [btnRe, btnDis, btnMore]) setBtn(b, false, '未建立连接');
     logBadge?.classList?.add?.('hidden');
     logBadge?.classList?.remove?.('paused');
     roBadge?.classList?.add?.('hidden');
@@ -2412,14 +2408,8 @@ export function updateStatusbar(session, error = session?.lastError) {
     : connected ? '开始记录会话日志' : '连接后才能记录会话日志';
   roBadge?.classList?.toggle?.('hidden', !session.readOnly);
   setBtn(btnMore, true, '更多会话操作（日志 / 清屏 / 只读 / 广播 / 诊断）');
-  setBtn(btnRo, connected, connected ? (session.readOnly ? '关闭只读模式' : '只读模式,防止误触') : '连接后才可切换只读');
-  setBtn(btnClear, connected, connected ? '清屏并清空回滚' : '连接后才可清屏');
-  // 日志按钮:已连接可开始;录制中断开=已暂停(红点常亮),仍可点击停止
-  setBtn(btnLog, (connected || session.logActive) && !session.logBusy, logTitle);
-  // 录制中用红色呼吸点表达(此前靠文字"⏺ 记录中"切换,图标化后移到颜色与 title 上);
-  // 已暂停(录制中但未连接)红色常亮,不呼吸。
-  btnLog?.classList?.toggle?.('recording', logOn);
-  btnLog?.classList?.toggle?.('paused', logPaused);
+  // 日志/清屏/只读三个动作的唯一入口是「⋯」更多菜单与命令注册表(含右键菜单);
+  // 状态栏不再有隐藏代理按钮,这里也不再同步它们的 disabled / 录制配色。
   if (logBadge) {
     logBadge.classList?.toggle?.('hidden', !session.logActive);
     logBadge.classList?.toggle?.('paused', logPaused);
@@ -3362,8 +3352,7 @@ export async function toggleSessionLog(sessionId = state.activeId) {
   // 开始仍要求已连接;停止不要求 —— 断开期间按钮是唯一的停止入口。
   if (!s.logActive && s.status !== 'connected') return toast('请先连接主机', 'error');
   s.logBusy = true;
-  const btnLog = $('#btn-log-toggle');
-  if (btnLog) btnLog.disabled = true;
+  refreshCommandStates();
   try {
     if (s.logActive) {
       const r = await api('log:stop', { sessionId: s.sessionId, reason: 'manual' });

@@ -24,7 +24,6 @@ export const CONVENTIONS = {
   'workspace.tile': ['标签平铺', false],
   'workspace.close': ['关闭窗格或标签', false],
   'panel.sidebar': ['主机侧栏', false],
-  'panel.tools': ['AI 助手', false],
   'panel.monitor': ['主机监控', false],
   'ai.newThread': ['新建 AI 对话', false],
   'ai.cycleEffort': ['切换思考强度', false],
@@ -49,8 +48,6 @@ export const CONVENTIONS = {
   'hosts.library': ['主机库', true],
   'view.hostDensity': ['紧凑列表', false],
   'panel.ai': ['AI 助手', false],
-  'panel.history': ['命令历史', true],
-  'panel.snippets': ['常用命令', true],
 };
 
 // 动态文案白名单(N5):canonical + 允许的变体
@@ -60,8 +57,9 @@ export const DYNAMIC = {
   'tools.broadcast': ['广播输入', '停止广播', '加入广播', '退出广播'],
 };
 
-// 历史入口的兼容别名:注册了但不进命令面板,也不在菜单栏
-export const INTERNAL = ['panel.ai', 'panel.history', 'panel.snippets'];
+// 曝光层级:组件内微操作(localOnly)只在命令面板/快捷键/所属面板出现,
+// 严禁进全局主菜单。这是 G-2 的数据源。
+export const LOCAL_ONLY = ['ai.newThread', 'ai.cycleEffort'];
 
 // 主键位的显示形式 [macOS, Windows, Linux](§7.1)
 export const ACCEL = {
@@ -80,7 +78,7 @@ export const ACCEL = {
   'settings.open': ['⌘,', 'Ctrl+,', 'Ctrl+,'],
   'session.clear': ['⌘K', '', ''],
   'panel.sidebar': ['⌘B', 'Ctrl+Shift+B', 'Ctrl+Shift+B'],
-  'panel.tools': ['⌘⌥B', 'Ctrl+Shift+Alt+B', 'Ctrl+Shift+Alt+B'],
+  'panel.ai': ['⌘⌥B', 'Ctrl+Shift+Alt+B', 'Ctrl+Shift+Alt+B'],
   'ai.newThread': ['⌘N', 'Ctrl+Shift+N', 'Ctrl+Shift+N'],
   'ai.cycleEffort': ['⌘⌥E', 'Ctrl+Shift+Alt+E', 'Ctrl+Shift+Alt+E'],
   'session.history': ['⌘⇧H', 'Ctrl+Shift+H', 'Ctrl+Shift+H'],
@@ -121,7 +119,7 @@ export const MAC_ACCELERATOR = {
   'workspace.tile': 'Alt+CmdOrCtrl+T',
   'workspace.close': 'CmdOrCtrl+W',
   'panel.sidebar': 'CmdOrCtrl+B',
-  'panel.tools': 'Alt+CmdOrCtrl+B',
+  'panel.ai': 'Alt+CmdOrCtrl+B',
   'ai.newThread': 'CmdOrCtrl+N',
   'ai.cycleEffort': 'Alt+CmdOrCtrl+E',
   'session.history': 'CmdOrCtrl+Shift+H',

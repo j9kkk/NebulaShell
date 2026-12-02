@@ -11,11 +11,11 @@
      自绘 #win-controls)。见 style.css 对应分支。 -->
 <body class="platform-darwin platform-nonmacos">
   <!-- 顶层标题栏:整宽、层级最高,只放窗口级元素 —— 红绿灯占位(macOS)、logo、
-       主机侧栏开关、一级菜单(Windows/Linux)、拖拽区、右侧工具栏开关、窗口按钮
-       (Windows/Linux)。标签行、主机侧栏、右侧工具栏都在它下面,互不重合。
+       一级菜单(Windows/Linux)、拖拽区、窗口按钮(Windows/Linux)。标签行、
+       主机侧栏、右侧工具栏都在它下面,互不重合。侧栏开关与 AI 助手的唯一入口
+       是左侧常驻图标轨(.side-rail),顶栏不再重复放开关。
        窗口拖拽只在本节点子树:裸 data-tauri-drag-region 只在点在元素自身时生效,
-       logo 用 deep 整块可拖;双击空白处最大化/还原。macOS 的顺序(红绿灯 → 侧栏
-       开关 → logo)由 CSS order 调整,HTML 只写一份。 -->
+       logo 用 deep 整块可拖;双击空白处最大化/还原。 -->
   <header id="titlebar" data-tauri-drag-region>
     <div class="tb-traffic" data-tauri-drag-region aria-hidden="true"></div>
     <div class="tb-brand">
@@ -24,9 +24,7 @@
       <!-- Windows/Linux(E4): 菜单收拢进 Logo 点击下拉,释放顶栏视觉与拖拽空间 -->
       <nav id="menubar" class="tb-pc" role="menubar" aria-label="主菜单"></nav>
     </div>
-    <button id="btn-sidebar-toggle" class="tb-btn" type="button" aria-label="主机侧栏" data-title="主机侧栏(%1)" data-accel="panel.sidebar"><span class="mi" data-icon="panelLeft"></span></button>
     <div class="tb-drag" data-tauri-drag-region></div>
-    <button id="btn-ai-toggle" class="tb-btn" type="button" aria-label="AI 助手" data-title="AI 助手(%1)" data-accel="panel.tools"><span class="mi" data-icon="panelRight"></span></button>
     <span class="tb-sep tb-pc" aria-hidden="true"></span>
     <!-- 窗口控制(Windows/Linux):图标由 window-controls.js 按最大化状态写入;
          macOS 用原生红绿灯,CSS 隐藏本组 -->
@@ -38,24 +36,25 @@
   </header>
   <div id="app">
     <!-- 侧边栏：主机列表。展开态=常驻侧栏，收起态=左侧 44px 图标窄条。
-         两态共用 .side-panel 同一份 DOM；窄条上的「主机」图标是侧栏开关（与标题栏
-         开关、⌘B、把手双击同一条路径），不再另浮停靠卡。 -->
+         两态共用 .side-panel 同一份 DOM；窄条上的「主机」图标是侧栏开关（与 ⌘B、
+         把手双击同一条路径，绑 panel.sidebar），不再另浮停靠卡。 -->
     <aside id="sidebar">
-      <!-- E1 常驻 44px 全局图标轨：展开与收起态均常驻左缘。
-           顶部模块入口（主机 / 常用命令 / 批量执行 / 命令历史 / 端口转发 → 活动会话），
-           底部固定工具区（传输任务 / AI 助手 / 设置）。滑块指示器由 .side-rail::before 驱动。 -->
+      <!-- E1 常驻 44px 全局图标轨:展开与收起态均常驻左缘。
+           顶部模块入口(主机 → 常用命令 → 命令历史 → 批量执行 → 端口转发 → 活动会话),
+           底部固定工具区(传输任务 / AI 助手 / 设置)。滑块指示器由 .side-rail::before 驱动。
+           「主机」与「AI 助手」直绑正式命令 panel.sidebar / panel.ai —— 顶栏不再有同名开关。 -->
       <div class="side-rail" role="toolbar" aria-label="主导航">
         <span id="rail-hosts-tip" class="rail-tip rail-tip-host" data-tip="主机列表" role="presentation">
-          <button id="rail-hosts" class="btn icon rail-host-btn rail-on" type="button" aria-label="主机列表" aria-controls="sidebar" aria-expanded="true"><span class="mi" data-icon="server"></span></button>
+          <button id="rail-hosts" class="btn icon rail-host-btn rail-on" type="button" data-command="panel.sidebar" aria-label="主机列表" aria-controls="sidebar" aria-expanded="true"><span class="mi" data-icon="server"></span></button>
         </span>
         <span class="rail-tip" data-tip="常用命令" role="presentation">
           <button id="rail-commands" class="btn icon" type="button" data-command="tools.snippets" aria-label="常用命令"><span class="mi" data-icon="zap"></span></button>
         </span>
-        <span class="rail-tip" data-tip="批量执行" role="presentation">
-          <button id="rail-batch" class="btn icon" type="button" data-command="tools.batch" aria-label="批量执行"><span class="mi" data-icon="listChecks"></span></button>
-        </span>
         <span class="rail-tip" data-tip="命令历史" role="presentation">
           <button id="rail-history" class="btn icon" type="button" data-command="session.history" aria-label="命令历史"><span class="mi" data-icon="clock"></span></button>
+        </span>
+        <span class="rail-tip" data-tip="批量执行" role="presentation">
+          <button id="rail-batch" class="btn icon" type="button" data-command="tools.batch" aria-label="批量执行"><span class="mi" data-icon="listChecks"></span></button>
         </span>
         <span class="rail-tip" data-tip="端口转发" role="presentation">
           <button id="rail-forwards" class="btn icon" type="button" data-command="tools.forwards" aria-label="端口转发"><span class="mi" data-icon="plug"></span></button>
@@ -215,19 +214,11 @@
         <span id="ro-badge" class="ro-badge hidden">只读</span>
         <button id="log-badge" class="log-badge hidden" type="button" data-command="session.log" title="会话日志记录中 — 点击停止"><i class="log-badge-dot" aria-hidden="true"></i><span id="log-badge-text">记录中</span></button>
         <span class="spacer"></span>
-        <!-- 传输任务状态按钮保留 DOM 契约(主入口已迁至左轨 #rail-transfers) -->
-        <button id="btn-file-tasks-status" class="btn small icon-tb hidden" title="传输任务"><span class="mi" data-icon="transfer"></span><span id="file-task-badge" class="fp-badge hidden">0</span></button>
         <span class="session-actions">
           <button id="btn-reconnect" class="btn small icon-tb session-act" disabled title="重连" aria-label="重连"><span class="mi" data-icon="rotate"></span></button>
           <!-- U+23FB ⏻ 在 Windows 默认字体无字形(渲染为方框),故用内联 SVG -->
           <button id="btn-disconnect" class="btn small icon-tb session-act" disabled title="断开连接" aria-label="断开连接"><span class="mi" data-icon="power"></span></button>
           <button id="btn-session-more" class="btn small icon-tb session-act" type="button" disabled title="更多会话操作" aria-label="更多会话操作" aria-haspopup="menu" aria-expanded="false"><span class="mi" data-icon="dots"></span></button>
-        </span>
-        <!-- 日志/清屏/只读迁入 ⋯ 更多菜单;保留隐藏命令代理维持既有测试/自动化选择器兼容 -->
-        <span class="session-cmd-proxies" hidden aria-hidden="true">
-          <button id="btn-log-toggle" class="btn small icon-tb" disabled tabindex="-1" title="记录会话日志到文件"><span class="mi" data-icon="circleDot"></span></button>
-          <button id="btn-clear" class="btn small icon-tb" disabled tabindex="-1" title="清屏并清空回滚"><span class="mi" data-icon="broom"></span></button>
-          <button id="btn-readonly" class="btn small icon-tb" disabled tabindex="-1" title="只读模式,防止误触"><span class="mi" data-icon="lock"></span></button>
         </span>
       </div>
     </main>

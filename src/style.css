@@ -956,15 +956,6 @@ body.tab-dragging #tabs::before {
 }
 .tb-drag { flex: 1 1 auto; align-self: stretch; min-width: 24px; }
 .tb-sep { flex: none; width: 1px; height: 16px; margin: 0 6px; background: var(--border-subtle); }
-/* 面板开关:按下态(面板打开)由命令注册表写 .active / aria-pressed */
-.tb-btn {
-  flex: none; width: 30px; height: 28px; padding: 0;
-  display: inline-flex; align-items: center; justify-content: center;
-  border: none; border-radius: var(--radius-sm); background: none; color: var(--muted); cursor: pointer;
-}
-.tb-btn:hover { color: var(--text); background: var(--surface-hover); }
-.tb-btn.active { color: var(--text); background: var(--surface-hover); }
-.tb-btn svg { width: 16px; height: 16px; }
 /* 平台差异(红绿灯/菜单栏/窗口按钮的显隐与顺序)统一放在文件末尾「平台覆盖层」段落,
    见契约 R5;这里只保留与平台无关的状态规则。 */
 body.is-fullscreen .tb-traffic { display: none; }
@@ -1228,8 +1219,6 @@ body.is-fullscreen #win-controls { display: none; }
 #statusbar > .dot, #statusbar > .ro-badge, #statusbar > .log-badge { flex: 0 0 auto; }
 #statusbar > .spacer { flex: 1 1 0; min-width: 0; }
 #statusbar > .btn { flex: 0 0 auto; }
-#statusbar #btn-file-tasks-status { display: none; }
-.session-cmd-proxies[hidden] { display: none; }
 .session-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 #statusbar .session-act {
   --ctl-h: 22px; width: 22px; height: 22px; padding: 0;
@@ -1268,8 +1257,6 @@ body.is-fullscreen #win-controls { display: none; }
   color: var(--warn);
 }
 .log-badge.paused .log-badge-dot { animation: none; }
-#btn-log-toggle.recording { color: var(--danger); animation: pulse 1s infinite; }
-#btn-log-toggle.paused { color: var(--danger); }
 .dot { width: 8px; height: 8px; border-radius: var(--radius-pill); }
 .dot.idle { background: var(--muted); }
 .dot.connecting { background: var(--warn); animation: pulse 1s infinite; }
@@ -4301,7 +4288,7 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 /* 文件分屏的 ✕⤢ 在文件工具栏行尾、常显(悬浮在右上角会盖住窄窗格里的工具按钮) */
 .file-toolbar .pane-toolbar { position: static; flex: none; margin-left: auto; gap: 4px; pointer-events: auto; }
 .file-toolbar .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
-.file-toolbar .fp-more { display: none; }
+.file-toolbar .fp-more { display: inline-flex; }
 /* 书签 ★:当前目录已收藏时实心 */
 .file-toolbar .fp-bookmark.marked { color: var(--warn); }
 .file-toolbar .fp-bookmark.marked svg { fill: currentColor; }
@@ -4322,15 +4309,14 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
   .file-toolbar .btn.icon,
   .file-toolbar .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { --ctl-h: 26px; width: 26px; min-width: 26px; height: 26px; }
   .file-toolbar :is(.file-pane-badge, .fp-mkdir, .fp-selectall, .file-toolbar-hint) { display: none; }
-  .file-toolbar .fp-more { display: inline-flex; }
 }
 @container (max-width: 330px) {
   .file-toolbar .fp-forward { display: none; }
 }
 .term-pane.file-pane .file-drop-hint { z-index: var(--z-pane-overlay); }
 
-/* 任务中心(状态栏入口 + 向上浮层,见 file-transfer.js)。
-   浮层挂在 body 上 position:fixed,left/top 由 JS 按 #btn-file-tasks-status
+/* 任务中心(左轨 #rail-transfers 入口 + 向上浮层,见 file-transfer.js)。
+   浮层挂在 body 上 position:fixed,left/top 由 JS 按 #rail-transfers
    锚点计算(popupPosition)——此前它作为 #statusbar 子元素
    绝对定位到状态栏上方,被 #statusbar 的 overflow-y:hidden 整体裁掉,
    表现为"点击 ⇅ 毫无反应"。 */
@@ -4402,17 +4388,6 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 }
 .task-clear-all:hover { text-decoration: underline; }
 .task-clear-all.hidden { display: none; }
-.fp-badge {
-  display: inline-block; min-width: 14px; height: 14px; margin-left: 2px;
-  padding: 0 3px; border-radius: var(--radius-sm); background: var(--danger); color: var(--text-on-accent);
-  font-size: var(--fs-2xs); line-height: 14px; text-align: center;
-}
-.fp-badge.hidden { display: none; }
-/* ⇅ 按钮是 icon-tb 定宽方块(26px),而"⇅ + 徽标"内容约 40px,徽标会溢出
-   按钮边界画到旁边的按钮上 —— 宽度放开为内容自适应,保持高度档位不变 */
-#btn-file-tasks-status { width: auto; min-width: var(--ctl-h); padding: 0 7px; gap: 4px; }
-/* 任务中心入口有需要注意的失败任务:提醒色 */
-#btn-file-tasks-status.attention { color: var(--warn); }
 /* 内部拖拽:ghost 跟随指针,合法落点高亮 */
 .file-drag-ghost {
   position: fixed; z-index: var(--z-drag); pointer-events: none;
@@ -5727,10 +5702,8 @@ body.platform-darwin #win-controls { display: none; }
 /* 红绿灯占位:窗口化时标题栏左侧内距归零(红绿灯悬在内容之上),全屏时留 10px */
 body.platform-darwin #titlebar { padding-left: 0; }
 body.platform-darwin.is-fullscreen #titlebar { padding-left: 10px; }
-/* 红绿灯排到最左,其后依次是侧栏开关、AI 开关,故给这两个按钮补右侧间距 */
+/* 红绿灯排到最左;标题栏右侧只剩窗口按钮(Windows/Linux 的 #win-controls) */
 body.platform-darwin .tb-traffic { order: -2; }
-body.platform-darwin #btn-sidebar-toggle { order: -1; margin-right: 4px; }
-body.platform-darwin #btn-ai-toggle { margin-right: 8px; }
 
 /* ===== 主机导入 / 导出(简化版) =====
    两张小卡片,取代原来的 960×620 迁移工作区:

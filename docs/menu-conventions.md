@@ -101,11 +101,11 @@ export function menuLabelOf(id, ctx) {
 
 **E6 菜单标题(分组标题)不带 `…`**:分组标题不是动作(例:`终端菜单`、`标签菜单`、`文件操作`、`移动到分组`、`布局`)。
 
-**E7 45 条命令的判定结果**(实施时照抄,不需再判):
+**E7 44 条命令的判定结果**(实施时照抄,不需再判):
 
-**带 `…` 的 17 条**:15 条公开命令 `palette.open`、`settings.open`、`tab.rename`、`session.history`、`tools.snippets`、`session.search`、`hosts.library`、`settings.fingerprints`、`host.new`、`cloud.import`、`hosts.import`、`hosts.export`、`tools.forwards`、`tools.batch`、`tools.broadcast`(仅选择菜单态),加 2 条 internal 别名 `panel.history`、`panel.snippets`(它们从不显示,但 kind 与目标一致)。
+**带 `…` 的 15 条**:`palette.open`、`settings.open`、`tab.rename`、`session.history`、`tools.snippets`、`session.search`、`hosts.library`、`settings.fingerprints`、`host.new`、`cloud.import`、`hosts.import`、`hosts.export`、`tools.forwards`、`tools.batch`、`tools.broadcast`(仅选择菜单态)。
 
-**不带 `…` 的 28 条**:其余全部,包括 `app.about`(E3-4)、`tabs.list`(E3-3)、`session.disconnect`/`window.close`/`app.quit`(E3-5)、`window.fullscreen`、`files.revealLastDownload`、`session.log.folder`、`view.hostDensity`、`panel.sidebar`、`panel.tools`、`ai.newThread`、`ai.cycleEffort`、`workspace.tile`、`term.*`、`pane.*`、`tab.new`、`tab.file.add`、`session.clear`、`session.reconnect`、`session.readonly`、`session.log`、`session.diagnose`、`workspace.close`,以及 internal 别名 `panel.ai`。
+**不带 `…` 的 29 条**:其余全部,包括 `app.about`(E3-4)、`tabs.list`(E3-3)、`session.disconnect`/`window.close`/`app.quit`(E3-5)、`window.fullscreen`、`files.revealLastDownload`、`session.log.folder`、`view.hostDensity`、`panel.sidebar`、`panel.ai`、`ai.newThread`、`ai.cycleEffort`、`workspace.tile`、`term.*`、`pane.*`、`tab.new`、`tab.file.add`、`session.clear`、`session.reconnect`、`session.readonly`、`session.log`、`session.diagnose`、`workspace.close`。
 
 > 与现状的净变化:去掉 `tabs.list` 的 `…`(P0-2);`tools.broadcast` 的 `…` 改由渲染层给(P0-4);其余 14 条的 `…` 保持不变。新增带 `…` 的静态项只有 `新建文件夹…`(sftp)与 `管理模型…`(AI 模型下拉),因为它们同样是"点了要你填/进设置改"。
 
@@ -171,12 +171,22 @@ export function menuLabelOf(id, ctx) {
 
 ## 4. 规则 G —— 分组、顺序与标题
 
-**G1 一级菜单**:顺序固定为 `NebulaShell(mac) / 文件 / 编辑 / 视图 / 主机 / 会话 / 窗口(mac) / 帮助`,不新增一级菜单,不合并。平台差异只有两处,且为规范(P1-12):
+**G1 主菜单结构(0.11.0 起,唯一来源 `src/shared/menu-spec.js`)**:
 
-| 命令 | macOS | Windows/Linux |
+- **macOS 原生菜单栏(8 栏,Apple HIG)**:顺序固定为 `NebulaShell / 文件 / 编辑 / 视图 / 主机 / 会话 / 窗口 / 帮助`,`MAC_MENU_SPEC` 共 **38 条唯一命令**。系统预定义项(Undo/Redo/Cut/Copy/Paste/SelectAll/进入全屏/Services/窗口项)承担的动作不再重复声明同名命令;`palette.open` 只在「帮助」出现一次;AI 面板内的微操作(`ai.newThread` / `ai.cycleEffort`)不进原生菜单。
+- **Windows/Linux 收拢式主菜单(Logo 下拉)**:`PC_MENU_SPEC` 共 **41 条唯一命令,整棵树严格零重复**。根层顶区 3 条高频 1 击直达(`新建标签 / 新建主机 / 命令面板`)→ 分隔线 → 4 个领域子菜单 `工作区与分屏 / 终端与会话 / 主机与工具 / 视图与面板` → 分隔线 → 根层底区 `设置 / 关于 NebulaShell` → 分隔线 → 根层末区唯一 `退出 NebulaShell`。`menubar.js` 只做声明树的纯映射(按节点类型产出命令项 / 分隔线 / 子菜单),不手写任何一条菜单项,也不额外拼接 `app.quit`;`menubarSnapshot()` 直接观测这棵真实渲染树。
+- **平台差异只有条目归属**,不再有 `only: 'pc'` 的重复声明:复制/粘贴/全选/全屏在 Windows·Linux 是命令(`term.copy`、`term.paste`、`term.selectAll`、`window.fullscreen`),在 macOS 由系统预定义项承担;`window.close` 只在 macOS 菜单。
+
+**G-1 ~ G-6 门禁**(与 `SPEC.md` 同名,改任何一条都要同步本文与 CHANGELOG):
+
+| 门禁 | 内容 | 钉住它的测试 |
 | --- | --- | --- |
-| `settings.open` | 应用菜单第 2 项 | 文件菜单(倒数第二组) |
-| `app.about` | 应用菜单第 1 项 | 帮助菜单 |
+| G-1 | 全树命令唯一性:PC 41 / macOS 38,重复数 === 0 | `tests/menu-conventions.test.mjs`、`tests/interaction-ux.test.mjs` |
+| G-2 | 渲染树与 `specFor('pc')` 1:1;命令面板 100% 可达;`exposure: 'localOnly'` 严禁进主菜单 | 同上 |
+| G-3 | 常驻 Chrome 零重复:无 `#btn-sidebar-toggle` / `#btn-ai-toggle`,同一 `data-command` 只出现一次,左轨上区顺序固定 `主机 → 常用命令 → 命令历史 → 批量执行 → 端口转发` | `tests/rail-entries.test.mjs` |
+| G-4 | 零幽灵代理 DOM(`.session-cmd-proxies` / `#btn-log-toggle` / `#btn-clear` / `#btn-readonly` / `#btn-file-tasks-status`)与零 `internal: true` 别名 | `tests/menu-conventions.test.mjs` |
+| G-5 | 局部菜单一致性:终端右键 `term.copy` / `term.paste` 在只读/断连态的 `aria-disabled` 与原因;SFTP `.fp-more` 与可见工具栏交集 === 0 | `tests/interaction-ux.test.mjs`、`e2e/file-tools.unit.test.mjs` |
+| G-6 | 全局规则与几何:省略号只有 U+2026、`button` 零嵌套、`:focus-visible` 单一全局规则、`openCtxSubmenu` 以 `#titlebar` 底边为下界 | `tests/menu-conventions.test.mjs`、`tests/interaction-ux.test.mjs` |
 
 **G2 组内顺序**(自上而下,缺项不留空行):
 1. 新建/创建类(`新建主机…`、`新建标签`、`新建 AI 对话`)
@@ -295,7 +305,7 @@ export function menuLabelOf(id, ctx) {
 | 17 | `workspace.tile` | 标签平铺 | 标签平铺 | — | 否 | toggle(checked 缺省) | layout |
 | 18 | `workspace.close` | 关闭该窗格 / 关闭标签 / 关闭当前窗格 / 关闭当前标签 | **关闭窗格或标签** | 关闭该窗格 → **关闭窗格**;关闭当前窗格 → **关闭窗格**;关闭标签 → 关闭标签;关闭当前标签 → **关闭标签** | 否 | action | layout |
 | 19 | `panel.sidebar` | 主机侧栏 | 主机侧栏 | — | 否 | toggle | panel |
-| 20 | `panel.tools` | AI 助手 | AI 助手 | — | 否 | toggle | panel |
+| 20 | `panel.ai` | AI 助手 | AI 助手 | — | 否 | toggle | panel |
 | 21 | `ai.newThread` | 新建 AI 对话 | 新建 AI 对话 | —(菜单开始显示 ⌘N) | 否 | action | panel |
 | 22 | `ai.cycleEffort` | 切换思考强度 | 切换思考强度 | —(菜单开始显示 ⌘⌥E) | 否 | action | panel |
 | 23 | `session.history` | 命令历史 | 命令历史 | — | 是 | dialog | session |
@@ -318,9 +328,9 @@ export function menuLabelOf(id, ctx) {
 | 40 | `settings.fingerprints` | 主机指纹 | 主机指纹 | 侧栏 主机指纹 → 主机指纹… | 是 | dialog | host |
 | 41 | `hosts.library` | 主机库 | 主机库 | 侧栏 主机管理 → **主机库…** | 是 | dialog | host |
 | 42 | `view.hostDensity` | 紧凑列表 | 紧凑列表 | —(**菜单项从「视图」移到「主机」组末**) | 否 | toggle | panel → **host** |
-| 43 | `panel.ai` | AI 助手(internal 别名) | AI 助手 | 不显示 | 否 | toggle | panel |
-| 44 | `panel.history` | 命令历史(internal 别名) | 命令历史 | 不显示 | 是 | dialog | panel |
-| 45 | `panel.snippets` | 常用命令(internal 别名) | 常用命令 | 不显示 | 是 | dialog | panel |
+| 43 | ~~`panel.ai`~~ | — | — | 0.11.0 起 `panel.ai` 是正式命令(第 20 行),internal 别名层删除 | — | — | — |
+| 44 | ~~`panel.history`~~ | — | — | 已下线,统一用 `session.history` | — | — | — |
+| 45 | ~~`panel.snippets`~~ | — | — | 已下线,统一用 `tools.snippets` | — | — | — |
 
 **entry.js 其它改动**
 
@@ -366,7 +376,7 @@ export function menuLabelOf(id, ctx) {
 | 12 | `settings.open` | 设置 | 设置 | ⌘, | Ctrl+, |
 | 13 | `session.clear` | 清屏 | 清屏 | ⌘K | —(无) |
 | 14 | `panel.sidebar` | 主机侧栏 | 主机侧栏 | ⌘B | Ctrl+Shift+B |
-| 15 | `panel.tools` | AI 助手 | AI 助手 | 规格 `alt+cmd+B` → 显示 **⌘⌥B** | Ctrl+Shift+Alt+B |
+| 15 | `panel.ai` | AI 助手 | AI 助手 | 规格 `alt+cmd+B` → 显示 **⌘⌥B** | Ctrl+Shift+Alt+B |
 | 16 | `ai.newThread` | 新建 AI 对话 | 新建 AI 对话 | ⌘N | Ctrl+Shift+N |
 | 17 | `ai.cycleEffort` | 切换思考强度 | 切换思考强度 | **⌘T → ⌘⌥E** | **Ctrl+T → Ctrl+Shift+Alt+E** |
 | 18 | `session.history` | 命令历史 | 命令历史 | ⌘⇧H | Ctrl+Shift+H |
@@ -534,7 +544,7 @@ export function menuLabelOf(id, ctx) {
 | `settings.open` | ⌘, | Ctrl+, | Ctrl+, |
 | `session.clear` | ⌘K | — | — |
 | `panel.sidebar` | ⌘B | Ctrl+Shift+B | Ctrl+Shift+B |
-| `panel.tools` | ⌘⌥B | Ctrl+Shift+Alt+B | Ctrl+Shift+Alt+B |
+| `panel.ai` | ⌘⌥B | Ctrl+Shift+Alt+B | Ctrl+Shift+Alt+B |
 | `ai.newThread` | ⌘N | Ctrl+Shift+N | Ctrl+Shift+N |
 | `ai.cycleEffort` | ⌘⌥E | Ctrl+Shift+Alt+E | Ctrl+Shift+Alt+E |
 | `session.history` | ⌘⇧H | Ctrl+Shift+H | Ctrl+Shift+H |
