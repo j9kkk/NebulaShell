@@ -34,7 +34,6 @@ function selectTab(tab) {
     button.tabIndex = on ? 0 : -1;
   }
   for (const page of root.querySelectorAll('.rp-page')) page.classList.toggle('active', page.dataset.page === tab);
-  for (const acts of root.querySelectorAll('.rp-head-acts')) acts.classList.toggle('hidden', acts.dataset.for !== tab);
 }
 
 function focusTerminal() {

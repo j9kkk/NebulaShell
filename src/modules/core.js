@@ -768,6 +768,11 @@ export function closeCtxMenu(restore = true) {
   const trigger = m._trigger;
   m._trigger = null;
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
+  // 关闭钩子:菜单的宿主(如抽屉里那行)要靠它复位 hover/焦点留下的临时样式。
+  // 不管怎么关(选中项、点外、Esc)都要走到这里。
+  const onClose = m._onClose;
+  m._onClose = null;
+  if (onClose) { try { onClose(); } catch { /* 复位失败不影响菜单关闭 */ } }
   if (restore && focused && m._returnFocus?.isConnected) m._returnFocus.focus();
 }
 
@@ -931,6 +936,8 @@ export function showCtxMenu(x, y, items, opts = {}) {
   closeCtxMenu(false);
   menu._returnFocus = opts.returnFocus || opts.trigger || document.activeElement;
   menu._trigger = opts.trigger || null;
+  // 关闭钩子(可选):宿主用它复位 ⋯ 的常显态 / aria 等。见 closeCtxMenu。
+  menu._onClose = typeof opts.onClose === 'function' ? opts.onClose : null;
   menu.setAttribute('aria-label', opts.label || '上下文菜单');
   if (opts.trigger) opts.trigger.setAttribute('aria-expanded', 'true');
   menu.style.zIndex = modal ? String(Math.max(600, Number(modal.style.zIndex) + 10)) : '600';

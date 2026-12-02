@@ -11,7 +11,7 @@ import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } fro
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
-import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, isAiDrawerOpen, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, refreshAiModels, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, setAiBody, setAiBusy, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, isAiDrawerOpen, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, refreshAiModels, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, setAiBody, setAiBusy, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
 import {
   clickFromMenu, closeModeMenu, closeTargetMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown,
   revokeGrant, routeToolOutput, selectMode, showModeHelp, toggleModeMenu, toggleTargetMenu,
@@ -1217,6 +1217,9 @@ export function bindEvents() {
     const h = match.holder;
     aiTouchRequest(requestId);
     h.thinking = (h.thinking || '') + text;
+    // 首帧到达时刻：胶囊「已深度思考 · Ns」的起点。合帧/同帧收尾都会让渲染
+    // 晚于这一刻，用渲染时刻计时会把时长低估。
+    if (!h.thinkStartedAt) h.thinkStartedAt = Date.now();
     if (!h.bubble) return;
     // 思考帧按 rAF 合帧:逐 token 直接写 DOM 会让折叠头/摘要每帧重排,
     // 长推理(数十秒、上千帧)会明显掉帧。合帧后视觉上仍是连续增长。
@@ -1228,7 +1231,7 @@ export function bindEvents() {
       // 回合已收尾(completed/aborted/failed):迟到的思考帧不能再把气泡拉回流式态
       if (stateNow !== 'streaming' && stateNow !== 'pending') return;
       markBubbleStreaming(h.bubble);
-      aiShowThinking(h.bubble, h.thinking || '');
+      aiShowThinking(h.bubble, h.thinking || '', { startedAt: h.thinkStartedAt });
       // 思考块插入让气泡长高:纯思考阶段(推理型模型可长达数十秒)也要跟住贴底。
       // 只在活动线程跟随,后台线程气泡增长不打扰当前阅读。
       if (match.thread?.id == null || match.thread?.id === state.activeThreadId) {
@@ -1249,7 +1252,10 @@ export function bindEvents() {
     if (!h.bubble) return;
     // 首个 token:撤掉"正在思考…"占位,转入流式态
     markBubbleStreaming(h.bubble);
-    // 正文开始后思考已结束:头部从"思考中…"切换为收起态文案,点击仍可展开回看
+    // 正文开始后思考已结束:头部从"思考中…"切换为收起态文案,点击仍可展开回看。
+    // 同帧竞态：思考帧可能还排在 rAF 队列里（thinking → delta 同帧），先同步
+    // 刷出思考块再 seal —— 否则 seal 空跑、迟到的帧反而在正文流式期建出「思考中」。
+    flushThinking(h);
     aiSealThinking(h.bubble);
     // 同一帧内的多个 delta 合并成一次 DOM 写入:逐 token 直接写会让长回复
     // 每帧重排几十次(气泡在滚动容器里,每次都要重算 scrollHeight),

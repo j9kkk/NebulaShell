@@ -368,10 +368,24 @@ export function endAiTurn(thread, token) {
   const pinned = nodes.filter((n) => n !== keep && n.classList.contains('ai-notice'));
   const others = nodes.filter((n) => n !== keep && !n.classList.contains('ai-notice'));
   const countIn = (sel) => others.reduce((n, x) => n + (x.matches(sel) ? 1 : x.querySelectorAll(sel).length), 0);
+  const collectIn = (sel) => others.flatMap((x) => (x.matches(sel) ? [x] : [...x.querySelectorAll(sel)]));
   const stepCount = countIn('.ai-step');
   // 没有工具步骤（模型直接作答）不折叠：一轮只有一条回复时，折叠块只是噪音。
   if (!stepCount) return;
   const execCount = countIn('.ai-step[data-tool="exec"]');
+  const failedCount = countIn('.ai-step[data-status="error"]');
+  // 多机回合：折叠头要点出「几台机器、几步、几步失败」（SPEC §7.2 #4）。
+  // 主机数取步骤行上的 @主机 徽标去重——每步都带自己那台，单机自然只有 1 个。
+  // 作用域声明条（`作用域：@a、@b（2 台·手动确认）`）声明的台数取二者较大值：
+  // 有主机一步都没跑成（不可达）时，徽标只能数到跑过的那几台。
+  const observedHosts = new Set(
+    collectIn('.ai-step-host')
+      .map((b) => String(b.textContent || '').replace(/^@/, '').trim().toLowerCase())
+      .filter(Boolean),
+  ).size;
+  const scopeBar = collectIn('.ai-scope-bar')[0];
+  const declaredHosts = Number((/(\d+)\s*台/.exec(scopeBar?.textContent || '') || [])[1] || 0);
+  const hostCount = Math.max(observedHosts, declaredHosts);
   const fold = document.createElement('div');
   fold.className = 'ai-turn-fold';
   const head = document.createElement('button');
@@ -380,7 +394,12 @@ export function endAiTurn(thread, token) {
   head.setAttribute('aria-expanded', 'false');
   head.innerHTML = icon('chevronDown', { size: 12 });
   const label = document.createElement('span');
-  label.textContent = `执行过程 · ${stepCount} 步${execCount ? `，${execCount} 条命令` : ''}`;
+  // 多机：`执行过程 · 3 台主机 · 9 步（1 失败）`；单机：`执行过程 · N 步，M 条命令`。
+  // 多机已经有「主机数 + 步数 + 失败数」三个维度，再叠命令数会把 260px 宽度撑爆。
+  const hostsPart = hostCount > 1 ? `${hostCount} 台主机 · ` : '';
+  const cmdPart = hostCount > 1 || !execCount ? '' : `，${execCount} 条命令`;
+  const failPart = failedCount ? `（${failedCount} 失败）` : '';
+  label.textContent = `执行过程 · ${hostsPart}${stepCount} 步${failPart}${cmdPart}`;
   head.appendChild(label);
   const body = document.createElement('div');
   body.className = 'ai-turn-fold-body';
@@ -837,6 +856,9 @@ const EMPTY_GUIDES = {
 
 /// 空对话引导卡的挂载点:只在「当前会话没有任何消息且未在生成」时存在,
 /// 首句发出后 refreshThreadUi 会把它摘掉。
+/// 引导卡的内容跟着 scope 走(纯对话 / 单机 / 多机三套),所以用签名缓存:
+/// 用户在会话里改了主机范围,签名一变就整块重建 —— 否则空态会一直停在
+/// 进会话时的那一套卡片上(改了范围却还是「解释一段命令」)。
 export function refreshAiEmptyGuide() {
   const thread = activeAiThread();
   const container = thread?.containerEl;
@@ -847,8 +869,21 @@ export function refreshAiEmptyGuide() {
     existing?.remove?.();
     return;
   }
-  if (existing) return;
-  container.appendChild(buildEmptyGuide(thread));
+  const sig = emptyGuideSignature(thread);
+  if (existing) {
+    if (existing.dataset?.scopeSig === sig) return;
+    existing.remove?.();
+  }
+  const el = buildEmptyGuide(thread);
+  el.dataset.scopeSig = sig;
+  container.appendChild(el);
+}
+
+/// 引导卡签名 = 模式(纯对话/单机/多机) + 范围内主机 key(有序)。
+function emptyGuideSignature(thread) {
+  const scope = threadScope(thread, state.hosts);
+  const mode = scope.length >= 2 ? 'multi' : (scope.length ? 'host' : 'chat');
+  return `${mode}:${scope.slice().map(String).sort().join(',')}`;
 }
 
 function buildEmptyGuide(thread) {
@@ -1150,13 +1185,13 @@ function openThreadRowMenu(th, x, y, trigger, onClosed) {
     },
     '-',
     { label: '删除对话', command: 'ai.thread.delete', danger: true, run: () => requestDeleteAiThread(th.id) },
-  ], { trigger, label: '会话菜单' });
-  // 菜单关掉后 ⋯ 回到悬浮才显示的常态:下一次指针按下即复位(一次性监听,不常驻)。
-  if (onClosed) {
-    setTimeout(() => {
-      document.addEventListener('pointerdown', () => onClosed(), { once: true, capture: true });
-    }, 0);
-  }
+  ], {
+    trigger,
+    label: '会话菜单',
+    // 菜单不管怎么关(选项 / 点外 / Esc)都要把行的 .menu-open 复位:
+    // 只监听 pointerdown 会让 Esc 关掉的菜单留下一颗常驻的 ⋯ 钮。
+    onClose: () => onClosed?.(),
+  });
 }
 
 async function renameThreadInline(id) {
@@ -1176,7 +1211,13 @@ async function renameThreadInline(id) {
 export function openDrawerMoreMenu(trigger) {
   const btn = trigger || $('#ai-drawer-more');
   const r = btn?.getBoundingClientRect?.() || { right: 0, bottom: 0 };
-  const emptyCount = [...state.aiThreads.values()].filter((th) => !th.history?.length && !threadBusy(th)).length;
+  // 禁用态必须与真正会删的集合一致:活动会话不会被清理,就不能把它算成「可清理」,
+  // 否则按钮可点、点完只弹一句「没有可清理的空对话」。
+  const act = activeAiThread();
+  const victimsOf = (pred) => [...state.aiThreads.values()]
+    .filter((th) => th !== act && !threadBusy(th) && pred(th));
+  const emptyCount = victimsOf((th) => !th.history?.length).length;
+  const unpinnedCount = victimsOf((th) => !th.pinned).length;
   showCtxMenu(r.right - 4, r.bottom + 4, [
     { label: '清空当前对话', command: 'ai.thread.clear', run: () => requestClearAiThread() },
     {
@@ -1189,8 +1230,8 @@ export function openDrawerMoreMenu(trigger) {
     {
       label: '清空非置顶历史',
       command: 'ai.thread.purgeUnpinned',
-      disabled: state.aiThreads.size <= 1,
-      reason: '至少保留一个对话',
+      disabled: unpinnedCount === 0,
+      reason: '没有可清理的非置顶对话',
       run: () => purgeUnpinnedThreads(),
     },
   ], { trigger: btn, label: '更多管理操作' });
@@ -1940,12 +1981,32 @@ export function markBubbleStreaming(bubble) {
   bubble.classList.add('streaming');
 }
 
+/// 把还在 rAF 队列里的思考帧**同步**刷到 DOM。
+/// 同帧内 `ai:thinking → ai:delta` / `ai:thinking → ai:done` 是真实会发生的:
+/// 思考帧刚排进帧回调、正文/收尾紧接着到达,收尾那边一 cancelAnimationFrame
+/// 就会把整段思考吞掉(或反过来在正文流式期补建出「思考中」节点)。
+/// 所以凡是「思考要结束」的路径都先过这里,再 seal/finalize。
+export function flushThinking(holder) {
+  if (!holder) return false;
+  if (holder.thinkRaf) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(holder.thinkRaf);
+    holder.thinkRaf = 0;
+  }
+  if (!holder.bubble) return false;
+  const text = holder.thinking || '';
+  if (!text) return false;
+  aiShowThinking(holder.bubble, text, { startedAt: holder.thinkStartedAt });
+  return true;
+}
+
 /// 思考内容展示:首帧时在 .ai-body 之前插入折叠块,之后只追加文本。
 /// 默认收起只留一行摘要;点头部展开可读。结构独立于 .ai-body,正文 delta 的
 /// setAiBody 重写 .ai-body 不会碰它。
 /// 关键契约:流式**结束后不销毁**。收尾只把它收敛成默认折叠的胶囊
 /// (`已深度思考 · 4.2s`),点开仍能复盘思考过程。
-export function aiShowThinking(bubble, text) {
+/// opts.startedAt:首个思考帧的到达时刻。耗时从它算起,而不是从这次渲染算起
+/// (合帧/同帧收尾会让渲染晚于真实开始,时长会被低估成 0)。
+export function aiShowThinking(bubble, text, opts = {}) {
   let box = bubble.querySelector('.ai-thinking');
   if (!box) {
     const body = aiBodyOf(bubble);
@@ -1953,7 +2014,7 @@ export function aiShowThinking(bubble, text) {
     box = document.createElement('div');
     box.className = 'ai-thinking streaming';
     // 耗时从首个思考帧算到首个正文字符(或回合收尾),胶囊标签要用。
-    box.__startedAt = Date.now();
+    box.__startedAt = opts.startedAt || Date.now();
     const head = document.createElement('button');
     head.type = 'button';
     head.className = 'ai-thinking-head';
@@ -2216,6 +2277,9 @@ export function aiFinishHolder(done) {
   refreshThreadUi();
 
   if (h.bubble) {
+    // 同帧竞态：thinking 帧还排在 rAF 队列里就收尾（thinking → done 同帧）时，
+    // 先同步刷出思考块；这里若直接 cancelAnimationFrame，整段思考就丢了。
+    flushThinking(h);
     // 顺序要紧:先撤等待态(会把"正在思考…"占位清空),再把最终累积文本落盘。
     // 取消未落地的合帧写入时**必须补写一次 h.acc** —— 最后一个 delta 可能已经
     // 累加进 h.acc 但还没被 rAF 画上去,直接 cancel 会把结尾整段吞掉。
@@ -2225,7 +2289,6 @@ export function aiFinishHolder(done) {
       : h.cancelled || done?.finishReason === 'aborted' ? 'aborted'
         : done?.finishReason === 'stop' ? 'completed' : 'incomplete';
     if (h.raf) { cancelAnimationFrame(h.raf); h.raf = 0; }
-    if (h.thinkRaf) { cancelAnimationFrame(h.thinkRaf); h.thinkRaf = 0; }
     // 思考块留成默认折叠的胶囊(已深度思考 · Ns),点开可复盘;不再销毁。
     finalizeThinking(h.bubble);
     if (!h.failed && h.acc) setAiBody(h.bubble, h.acc);
@@ -2574,7 +2637,10 @@ function truncateThreadAt(thread, bubble) {
   }
 }
 
-/// 重新生成最后一条回复:截掉末尾的助手消息,用原用户消息重发。
+/// 重新生成最后一条回复:把这一轮(用户气泡 + 作用域条 + 执行过程 + 助手回复)
+/// 整个从视图里摘掉,再用原用户消息重发。
+/// 重发参数取自用户气泡:mentions 挂在气泡上(__mentions)、模式/标题/Markdown
+/// 存在 dataset 里 —— 历史条目只存 role/content,拿它重发会丢 @主机 与诊断语义。
 export function regenerateLastAnswer() {
   const thread = activeAiThread();
   if (!thread) return false;
@@ -2582,12 +2648,21 @@ export function regenerateLastAnswer() {
   const idx = thread.history.findLastIndex((m) => m.role === 'user');
   if (idx < 0) return false;
   const userMsg = thread.history[idx];
-  const bubble = lastAssistantBubbleOf(thread);
+  const userBubble = lastUserBubbleOf(thread);
+  const anchor = turnStartNode(userBubble) || lastAssistantBubbleOf(thread);
   // 历史截到这条用户消息之前(它会由 aiSend 重新写入);对应气泡一起摘掉。
   thread.history = thread.history.slice(0, idx);
-  if (bubble) truncateThreadAt(thread, bubble);
-  const text = String(userMsg.content || '');
-  aiSend({ text, mentions: userMsg.mentions || [] }, undefined, { md: /```/.test(text) });
+  if (anchor) truncateThreadAt(thread, anchor);
+  const text = String(userBubble?.__raw ?? userMsg.content ?? '');
+  if (!text) return false;
+  const mentions = Array.isArray(userBubble?.__mentions) && userBubble.__mentions.length
+    ? userBubble.__mentions
+    : (Array.isArray(userMsg.mentions) ? userMsg.mentions : undefined);
+  aiSend(text, userBubble?.dataset?.aiMode || '', {
+    md: userBubble?.dataset?.aiMd === '1' || /```/.test(text),
+    title: userBubble?.dataset?.aiTitle || undefined,
+    mentions,
+  });
   return true;
 }
 
@@ -2649,8 +2724,14 @@ export function startEditUserBubble(bubble) {
     const mentions = Array.isArray(bubble.__mentions) ? bubble.__mentions : [];
     close();
     thread.history = thread.history.slice(0, idx);
-    truncateThreadAt(thread, bubble);
-    aiSend({ text: next, mentions });
+    // 从这一轮的起点截断:前面的作用域声明条也属于这一轮,留着会和重发的
+    // 新作用域条叠成两条。
+    truncateThreadAt(thread, turnStartNode(bubble) || bubble);
+    aiSend(next, bubble.dataset?.aiMode || '', {
+      md: bubble.dataset?.aiMd === '1',
+      title: bubble.dataset?.aiTitle || undefined,
+      mentions,
+    });
   });
   ta.focus?.();
   ta.setSelectionRange?.(ta.value.length, ta.value.length);
@@ -2662,6 +2743,28 @@ function lastAssistantBubbleOf(thread) {
     if (bubbles[i].dataset?.role === 'assistant') return bubbles[i];
   }
   return null;
+}
+
+function lastUserBubbleOf(thread) {
+  const bubbles = [...(thread?.containerEl?.querySelectorAll?.('.ai-msg') || [])];
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    if (bubbles[i].dataset?.role === 'user') return bubbles[i];
+  }
+  return null;
+}
+
+/// 一轮对话的起点节点:用户气泡本身 + 它前面紧邻的作用域声明条。
+/// 截断/重发都要从这里开始摘 —— 只从助手气泡摘会把这轮的用户气泡与
+/// 执行过程留在原地,随后 aiSend 再渲染一条用户气泡,视觉上就重复了。
+function turnStartNode(bubble) {
+  if (!bubble) return null;
+  let node = bubble;
+  let prev = node.previousElementSibling;
+  while (prev && prev.classList?.contains?.('ai-scope-bar')) {
+    node = prev;
+    prev = node.previousElementSibling;
+  }
+  return node;
 }
 
 /// 气泡右键菜单入口(entry.js 的全局 contextmenu 监听调用)。

@@ -527,3 +527,60 @@ test('sudo 缓存按目标主机会话隔离（B-4）：两台主机各问一次
   assert.equal(cache.get('sess-1'), 'pw');
   assert.equal(cache.get('sess-2'), 'pw');
 });
+
+test('批量确认卡等待期间中止:按「已中止」收束,不写成「已跳过」', async () => {
+  const audits = [];
+  const steps = [];
+  const controller = new AbortController();
+  const { ctx } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'uptime', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'uptime', host: 'dev-2' }),
+      ],
+    }, { content: 'ok' }],
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    signal: controller.signal,
+    onExec: (req) => (req.confirmed
+      ? { status: 'done', output: 'up', exitCode: 0 }
+      : { status: 'needs-confirm', tier: 'normal' }),
+    adapter: {
+      // 用户在中止按钮上点了停止:确认卡应把它当「中止」而不是「跳过」。
+      requestBatchConfirm: async () => { controller.abort(); return { decision: 'abort' }; },
+      audit: (entry) => audits.push(entry),
+      stepStart: (step) => steps.push(step),
+    },
+  });
+  await runAgentTurn(ctx);
+
+  assert.ok(audits.length >= 2);
+  assert.ok(audits.every((a) => a.decision === 'aborted'), '中止不写进审计的 skipped');
+  assert.ok(steps.every((s) => s.status === 'aborted'), '步骤行收成「已中止」而不是「已跳过」');
+});
+
+test('B-4 sudo 缓存跟随确认卡改派后的目标主机,不沿用旧主机的会话', async () => {
+  const cache = new Map();
+  const { ctx, execs } = harness({
+    rounds: [{ toolCalls: [call('a', 'exec', { cmd: 'sudo ls', host: 'dev-1' })] }, { content: 'ok' }],
+    sudoCache: cache,
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    sessionIdForHost: (h) => ({
+      'dev-1': 'sess-1', 'dev-2': 'sess-2',
+    }[String(h || '').replace(/^@/, '').trim()] || null),
+    onExec: (req) => {
+      if (req.sudoPassword) return { status: 'done', output: 'root', exitCode: 0 };
+      if (req.confirmed) return { status: 'needs-sudo-password', host: req.args.host };
+      // 首轮判定:回执带的是旧主机(dev-1)的会话 id
+      return { status: 'needs-confirm', tier: 'normal', sessionId: 'sess-1' };
+    },
+    adapter: {
+      requestConfirm: async () => ({ decision: 'run', host: 'dev-2', hostKey: 'dev-2' }),
+      requestSudoPassword: async () => ({ password: 'pw', remember: true }),
+    },
+  });
+  await runAgentTurn(ctx);
+
+  assert.equal(cache.get('sess-2'), 'pw', '密码记在改派后的主机会话上');
+  assert.equal(cache.get('sess-1'), undefined, '不会串到旧主机的缓存');
+  assert.deepEqual(execs.at(-1).args.host, 'dev-2');
+});

@@ -368,7 +368,9 @@ input[type="checkbox"] {
   width: 14px; height: 14px; min-width: 14px;
   padding: 0; margin: 0;
   background: var(--field);
-  border: 1px solid var(--border);
+  /* 未勾选描边用 border-strong：普通 border 在亮色浅灰底上几乎看不见，
+     勾选框等于消失（终审硬约束 #3）。 */
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-xs);
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
@@ -382,15 +384,15 @@ input[type="checkbox"]:checked::after {
   transform: rotate(-45deg) translate(0, -1px);
 }
 input[type="checkbox"]:disabled {
-  opacity: 0.55; cursor: not-allowed;
+  cursor: not-allowed;
   background: var(--surface-inset-dim);
-  /* 描边保持可辨识：禁用不等于看不见勾选框（暗色下不能糊成一块） */
+  /* 描边保持可辨识：禁用不等于看不见勾选框（暗色下不能糊成一块）。
+     禁用态不叠 opacity：宿主行若也降透明度，两者相乘会把方框和徽标一起洗白。 */
   border-color: var(--border-strong);
 }
 input[type="checkbox"]:disabled:checked {
   background: var(--accent);
   border-color: var(--accent);
-  opacity: 0.45;
 }
 /* 三态（目录半选）：与全局复选框同源，只换内部标记为 8×2 横杠 */
 input[type="checkbox"]:indeterminate {
@@ -1391,9 +1393,8 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-header .btn { flex: none; }
 .ai-header .spacer { flex: 1 1 0; min-width: 0; }
-.rp-head-acts { display: flex; align-items: center; gap: 2px; flex: none; }
-.rp-head-acts.hidden { display: none !important; }
-.rp-head-sep { width: 1px; height: 14px; background: var(--border-subtle); margin: 0 3px; flex: none; }
+/* 方案 2：顶栏不再有 AI 业务钮（全量收进 28px 会话条 + 抽屉），
+   .rp-head-acts / .rp-head-sep 已随旧 4 钮顶栏一起删除，不再保留占位样式。 */
 .rp-close-btn { color: var(--muted); }
 .rp-close-btn:hover { color: var(--text); }
 /* 28px 轻次级会话标题条(AI 页内,顶栏不再挂业务钮):
@@ -1574,7 +1575,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .rp-tab-dot[data-state="connected"] { background: var(--ok-color); }
 .rp-tab-dot[data-state="connecting"] { background: var(--warn); }
 .rp-tab-dot[data-state="disconnected"] { background: var(--danger); }
-@container (max-width: 280px) { .rp-tab .rp-tab-lbl { display: none; } .rp-tab { padding: 0 7px; } }
+/* 方案 2：顶栏只剩页签 + 关闭钮，页签文案在 260px 极窄面板里也不能藏起来
+   （SPEC §二 L44）。只有真的窄到放不下图标+两字以下时才退回纯图标。 */
+@container (max-width: 210px) { .rp-tab .rp-tab-lbl { display: none; } .rp-tab { padding: 0 7px; } }
 /* 页签页叠在同一格:非活动页只是不可见(visibility 而非 display:none),
    滚动位置、过滤词、输入草稿原样保留,也不打断隐藏期间 AI 回复的贴底跟随。
    子元素可能自设 visibility:visible(如"回到底部"按钮),一并压住。 */
@@ -2089,9 +2092,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-chat-note[hidden] { display: none; }
 
-/* 主机范围选择器浮层（P5 / A6 重做：搜索行 → 已选汇总条 → 目录三态列表 → 底栏） */
+/* 主机范围选择器浮层（P5 / A6 重做：搜索行 → 快捷行 → 已选胶囊 → 目录三态列表）
+   位置与宽度由 ai-agent-ui.js#positionScopeMenu 按 .ai-composer 的边界算，
+   这里只兜底：绝不超过视口，也不再写死 min-width（260px 面板会被顶出横滚）。 */
 #ai-scope-menu.ai-target-menu {
-  width: min(320px, calc(100vw - 16px)); min-width: 264px; max-width: min(320px, calc(100vw - 16px));
+  width: min(320px, calc(100vw - 16px)); min-width: 0; max-width: min(320px, calc(100vw - 16px));
   max-height: min(420px, calc(100vh - 24px)); padding: 0; overflow: hidden;
   border-radius: var(--radius);
 }
@@ -2200,7 +2205,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-pick-host-v2:hover, .ai-pick-host-v2:focus-visible { background: var(--surface-hover); }
 .ai-pick-host-v2.is-search { padding-left: 8px; }
-.ai-pick-host-v2.deny { opacity: 0.62; cursor: not-allowed; }
+/* 禁止 AI 的行：只弱化名称/地址文字，不对整行做 opacity —— 整行透明度会和
+   禁用复选框自身的弱化叠乘，把「禁止 AI」红标洗成极浅粉红。 */
+.ai-pick-host-v2.deny { cursor: not-allowed; }
+.ai-pick-host-v2.deny .ai-pick-host-name { color: var(--muted); }
+.ai-pick-host-v2.deny .ai-pick-host-meta { color: var(--muted); }
+.ai-pick-host-v2.deny .ai-pick-dot { background: var(--muted); }
 .ai-pick-chk { flex: none; }
 .ai-pick-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .ai-pick-dot.connected { background: var(--ok-color); }
@@ -2824,6 +2834,9 @@ textarea.ai-confirm-cmd {
   border: 1px solid transparent; resize: none;
 }
 textarea.ai-confirm-cmd:hover { border-color: var(--border); }
+/* 批量确认卡的命令框只读（同一命令多机执行）：不给悬停描边，光标也说明不可编辑。 */
+textarea.ai-confirm-cmd[readonly] { cursor: default; }
+textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .ai-confirm-reasons { margin: 0; padding-left: 18px; color: var(--tier); }
 .ai-confirm-preview-title { margin-bottom: 4px; color: var(--muted); }
 .ai-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

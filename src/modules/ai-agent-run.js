@@ -510,12 +510,20 @@ export function redrawTargetMenu({ focusHostId } = {}) {
   renderTargetMenu(getTargetMenuData(), targetMenuHandlers(), { focusHostId });
 }
 
+/// 主机是否被明确禁止 AI 访问（SPEC §6.2 #5：这类主机不得被任何批量/单选入口加进范围）。
+function hostDeniedForAi(key) {
+  const host = (state.hosts || []).find((h) => hostKeyOf(h) === key);
+  return !!host && host.aiAccess === 'deny';
+}
+
 /// 把「目标范围」落到实处：新增主机走 linkHosts（建连 + 占引用），移除主机走 unlinkHost
 /// （引用归零才真断），清空时走 clearThreadLinks。B-1 的修复就落在这里 ——
 /// 任何批量勾选（目录全选 / 搜索结果 / 全选）都经过同一条路径，不再只改 thread.scope。
+/// 这里是最后一道闸：所有入口（目录 / 搜索全选 / 已连接 / 当前终端 / 仅选）都可能带进
+/// 禁止 AI 的主机，统一在落地前滤掉，避免「禁止 AI 的主机被建连写进 scope」。
 async function applyScopeSelection(thread, nextScope) {
   const cur = threadScope(thread, state.hosts);
-  const next = Array.isArray(nextScope) ? nextScope.filter(Boolean) : [];
+  const next = (Array.isArray(nextScope) ? nextScope.filter(Boolean) : []).filter((k) => !hostDeniedForAi(k));
   const nextSet = new Set(next);
   const toAdd = next.filter((k) => !cur.includes(k));
   const toRemove = cur.filter((k) => !nextSet.has(k));
@@ -657,7 +665,7 @@ export function targetMenuHandlers() {
     onToggleAll: async (on) => {
       const t = thread();
       if (!t) return;
-      const allKeys = (state.hosts || []).map(hostKeyOf).filter(Boolean);
+      const allKeys = (state.hosts || []).map(hostKeyOf).filter((k) => k && !hostDeniedForAi(k));
       const next = on ? allKeys : [];
       await applyScopeSelection(t, next);
       syncAfterScopeChange(t);
@@ -683,7 +691,7 @@ export function targetMenuHandlers() {
         [...(state.sessions?.values?.() || [])]
           .filter((s) => connected(s))
           .map((s) => hostKeyOf(s?.host))
-          .filter(Boolean),
+          .filter((k) => k && !hostDeniedForAi(k)),
       )];
       if (!keys.length) return;
       await applyScopeSelection(t, keys);
@@ -927,11 +935,15 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           {
             label: '移出范围',
             action: 'remove-scope-all',
-            onClick: (_e, row) => {
-              const drop = new Set(unreachableEntries.map((u) => u.hostKey));
-              const next = threadScope(thread, state.hosts).filter((k) => !drop.has(k));
-              setThreadScope(thread, next, state.hosts);
-              thread.hostId = thread.scope[0] || null;
+            onClick: async (_e, row) => {
+              // 走 unlinkHost（引用归零才真断）而不是直接改 thread.scope：
+              // 与目录勾选/仅选同一条 B-1 路径，否则连接引用与范围会脱节。
+              for (const u of unreachableEntries) {
+                await unlinkHost(thread, u.hostKey).catch(() => {});
+              }
+              const left = threadScope(thread, state.hosts);
+              if (!left.length) await clearThreadLinks(thread).catch(() => {});
+              thread.hostId = left[0] || null;
               const firstH = hostForKey(thread.hostId);
               thread.hostName = firstH ? hostLabelOf(firstH) : null;
               if (row.__label) row.__label.textContent = `已将 ${names.join('、')} 从本会话允许范围移除`;

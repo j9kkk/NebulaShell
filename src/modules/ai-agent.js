@@ -248,7 +248,9 @@ export async function runAgentTurn(ctx) {
     let password = null;
     // B-4：sudo 密码缓存按「目标主机会话」隔离。多机并发/串行时用 ctx.sessionId
     // 会把 A 机的密码串到 B 机、或在 A 机失败时误删 B 机的缓存。
-    const sudoKey = () => (initialRes?.sessionId || ctx.sessionIdForHost?.(args?.host) || ctx.sessionId);
+    // 顺序：本次执行回执的 sessionId → 按 args.host 解析出的会话 → args.host 本身
+    // （确认卡改派主机后 args.host 才是新目标）→ 最后才是全局 ctx.sessionId。
+    const sudoKey = () => (res?.sessionId || initialRes?.sessionId || ctx.sessionIdForHost?.(args?.host) || args?.host || ctx.sessionId);
     let res = initialRes || await exec(step, { tool: AI_EXEC_TOOL, args });
     for (let round = 0; round < 8 && !aborted(); round++) {
       if (res.status === 'needs-confirm') {
@@ -435,7 +437,23 @@ export async function runAgentTurn(ctx) {
         }), signal)
         : null;
 
-      if (decision?.decision === 'skip') {
+      if (decision?.decision === 'abort' || aborted()) {
+        // 用户在批量确认卡等待期间中止:按「已中止」收束,不能记成「已跳过」——
+        // 跳过是用户对这条命令做的决定,中止是整轮被打断。
+        for (const { i } of prefetched) {
+          const p = items[i];
+          finish(p.step, { status: 'aborted' });
+          execs.push({
+            cmd: batch.cmd,
+            tier: 'normal',
+            decision: 'aborted',
+            status: 'aborted',
+            ...(p.step.hostName ? { host: p.step.hostName } : {}),
+          });
+          adapter.audit?.({ cmd: batch.cmd, tier: 'normal', decision: 'aborted' });
+          contents[i] = '用户已中止';
+        }
+      } else if (decision?.decision === 'skip') {
         for (const { i } of prefetched) {
           const p = items[i];
           finish(p.step, { status: 'skipped' });

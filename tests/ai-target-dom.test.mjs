@@ -86,6 +86,7 @@ class MockElement {
     if (this.parentNode) this.parentNode.removeChild(this);
   }
   addEventListener(type, fn) { this.listeners.set(type, fn); }
+  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   click() { this.listeners.get('click')?.({ stopPropagation: () => {}, preventDefault: () => {} }); }
   dblclick() { this.listeners.get('dblclick')?.({ stopPropagation: () => {}, preventDefault: () => {} }); }
   setAttribute(k, v) {
@@ -95,7 +96,15 @@ class MockElement {
   getAttribute(k) { return this._attrs?.get(k) || null; }
   matches(selector) {
     if (!selector) return false;
+    // 选择器列表(逗号)与 :not(.cls) 是键盘导航要用的形态:
+    // 'onTargetMenuKeydown' 传的是 '.ai-pick-host-v2:not(.deny), .ai-pick-dir'。
+    if (selector.includes(',')) return selector.split(',').some((s) => this.matches(s.trim()));
     let sel = selector;
+    const notMatch = /:not\(\.([\w-]+)\)/.exec(sel);
+    if (notMatch) {
+      if (this.classList.contains(notMatch[1])) return false;
+      sel = sel.replace(notMatch[0], '');
+    }
     if (sel.startsWith('.')) {
       const dotIdx = sel.indexOf('[');
       if (dotIdx === -1) return this.classList.contains(sel.slice(1));
@@ -155,7 +164,12 @@ test('renderTargetMenu（2 层极简）：搜索/快捷行/已选胶囊/已连�
   trigger.appendChild(triggerShort);
 
   const doc = {
-    createElement: (tag) => new MockElement(tag),
+    activeElement: null,
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      el.ownerDocument = doc;
+      return el;
+    },
     getElementById: (id) => (
       id === 'ai-scope-menu' ? root
         : id === 'ai-scope-menu-list' ? list
@@ -302,6 +316,19 @@ test('renderTargetMenu（2 层极简）：搜索/快捷行/已选胶囊/已连�
   assert.equal(rowOf('h3').querySelector('.ai-pick-chk').disabled, true, '禁止 AI 的主机禁选');
   assert.equal(rowOf('h3').getAttribute('aria-disabled'), 'true');
 
+  // 键盘导航：方向键在主机行/目录行之间移动，并且跳过「禁止 AI」的行。
+  // （旧实现查的是已改名的 .ai-target-host，整个菜单键盘操作完全无响应。）
+  const pressKey = (k) => ui.onTargetMenuKeydown({ key: k, preventDefault() {}, stopPropagation() {} });
+  const focusTrail = [];
+  for (let i = 0; i < 8; i += 1) {
+    pressKey('ArrowDown');
+    focusTrail.push(doc.activeElement);
+  }
+  assert.ok(focusTrail.every((el) => el && !el.classList.contains('deny')), '方向键不停在禁止 AI 的行上');
+  assert.ok(focusTrail.some((el) => el.classList.contains('ai-pick-host-v2')), '方向键能落到主机行');
+  assert.ok(!focusTrail.includes(rowOf('h3')), '禁止 AI 的主机永远不会被键盘选中');
+  doc.activeElement = null;
+
   // 单击行勾选；「仅选」切单机；双击切单机
   rowOf('h2').click();
   assert.equal(toggledHost, 'h2', '单击行触发勾选');
@@ -320,15 +347,21 @@ test('renderTargetMenu（2 层极简）：搜索/快捷行/已选胶囊/已连�
   quickBtn('clear').click();
   assert.equal(cleared, true);
 
-  // 目录行：点行展开、点三态复选框整目录全选
+  // 目录行：点行展开、点三态复选框整目录全选。
+  // 「禁止 AI」的主机不参与全选（SPEC §6.2 #5）：目录里全是拒绝主机时复选框禁用。
   const dirRows = root.querySelectorAll('.ai-pick-dir');
   assert.equal(dirRows.length, 2, '其他主机目录：生产环境 / 测试环境');
   dirRows[1].click();
   assert.equal(toggledFolder, '测试环境');
-  const dirChk = dirRows[1].querySelector('.ai-pick-dir-chk');
-  assert.equal(dirChk.dataset.state, 'none');
+  const denyDirChk = dirRows[1].querySelector('.ai-pick-dir-chk');
+  assert.equal(denyDirChk.dataset.state, 'none');
+  assert.equal(denyDirChk.disabled, true, '目录内全是禁止 AI 主机 → 复选框禁用');
+  assert.equal(dirRows[1].querySelector('.ai-pick-dir-count').textContent, '0/1', '计数仍显示目录共 1 台');
+  denyDirChk.click();
+  assert.equal(toggledGroup, null, '禁止 AI 主机不会被目录全选带进范围');
+  const dirChk = dirRows[0].querySelector('.ai-pick-dir-chk');
   dirChk.click();
-  assert.deepEqual([...toggledGroup.keys], ['h3']);
+  assert.deepEqual([...toggledGroup.keys], ['h2'], '目录全选只含可选主机');
 
   // 已选胶囊条：范围 ≥ 2 台才出现，点 × 立即取消
   ui.renderTargetMenu({
@@ -366,4 +399,24 @@ test('renderTargetMenu（2 层极简）：搜索/快捷行/已选胶囊/已连�
   assert.deepEqual([...selectedSearchKeys], ['h1', 'h2']);
   root.querySelector('.ai-pick-qx').click();
   assert.equal(clearedSearch, true);
+
+  // 目录三态：同一目录两台里只勾一台且都未连接 → 半选（indeterminate）。
+  // 真机菜单里勾中即建连、被勾主机随即提到「已连接」组，所以半选只在
+  // 「已勾选但连接尚未建立」的瞬态出现；这里直接验证组件对该态的渲染契约。
+  ui.renderTargetMenu({
+    scope: ['h5'],
+    scopeCount: 1,
+    totalCount: 2,
+    query: '',
+    hosts: [
+      { hostId: 'h5', name: 'pre-05', group: '预发', address: '10.0.3.5 · root', checked: true, connected: false },
+      { hostId: 'h6', name: 'pre-06', group: '预发', address: '10.0.3.6 · root', checked: false, connected: false },
+    ],
+  }, handlers);
+  const partDir = root.querySelectorAll('.ai-pick-dir')[0];
+  const partChk = partDir.querySelector('.ai-pick-dir-chk');
+  assert.equal(partChk.dataset.state, 'part', '目录半选态');
+  assert.equal(partChk.indeterminate, true, '半选走原生 indeterminate 呈现');
+  assert.equal(partChk.checked, false);
+  assert.equal(partDir.querySelector('.ai-pick-dir-count').textContent, '1/2');
 });

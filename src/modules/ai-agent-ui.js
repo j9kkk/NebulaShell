@@ -3,7 +3,7 @@
 // 模态层级、「模态打开时终端拒写」的规则互相干扰。
 import { icon } from '../shared/icons.js';
 import { $, api } from './core.js';
-import { closeAnchoredPopover, openAnchoredPopover, positionAnchoredElement } from './popover.js';
+import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 
 const TOOL_ICONS = {
   exec: 'terminal', read_terminal: 'terminal', read_file: 'file', tail_file: 'file', search_file: 'zoom',
@@ -584,6 +584,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         cmd.value = String(p.cmd || '');
         cmd.rows = 2;
         cmd.spellcheck = false;
+        // 批量卡代表「同一命令在多台主机上执行」,执行全部时只会跑 p.cmd。
+        // 这里必须只读:可编辑但被忽略等于静默丢弃用户的修改(想改命令就选「逐台确认」)。
+        cmd.readOnly = true;
+        cmd.title = '批量执行同一命令；需要修改命令请选「逐台确认」';
 
         const actions = el('div', 'ai-confirm-actions');
         const runAll = btn(null, 'btn primary');
@@ -598,10 +602,12 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
 
         const done = (decision, note) => {
           p.signal?.removeEventListener?.('abort', onAbort);
-          for (const refs of refsList) settleCard(refs, note, decision.decision === 'skip' ? 'muted' : '');
+          for (const refs of refsList) settleCard(refs, note, ['skip', 'abort'].includes(decision.decision) ? 'muted' : '');
           resolve(decision);
         };
-        const onAbort = () => done({ decision: 'skip' }, '已中止');
+        // 中止不是「跳过」:记成 skipped 会污染执行记录与审计(用户根本没做选择)。
+        // 交给内核按 aborted 收束。
+        const onAbort = () => done({ decision: 'abort' }, '已中止');
         p.signal?.addEventListener?.('abort', onAbort, { once: true });
         runAll.addEventListener('click', () => done({ decision: 'run', hosts: hosts.filter((h) => picked.has(String(h).toLowerCase())) }, '批量确认执行'));
         each.addEventListener('click', () => done({ decision: 'each' }, '逐台确认'));
@@ -1129,7 +1135,7 @@ function createDirRow(g) {
     : '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
   const dirName = el('span', 'ai-pick-dir-name', g.name);
   dirName.title = g.name;
-  const dirCount = el('span', 'ai-pick-dir-count', `${g.selectedCount}/${g.totalCount}`);
+  const dirCount = el('span', 'ai-pick-dir-count', `${g.selectedCount}/${g.hostCount ?? g.totalCount}`);
   const chk = document.createElement('input');
   chk.type = 'checkbox';
   chk.className = 'ai-pick-chk ai-pick-dir-chk';
@@ -1137,9 +1143,14 @@ function createDirRow(g) {
   chk.indeterminate = g.state === 'part';
   chk.dataset.state = g.state;
   chk.setAttribute('aria-label', `全选目录 ${g.name}`);
-  chk.title = g.state === 'all' ? `取消全选「${g.name}」` : `全选「${g.name}」`;
+  // 目录里全是「禁止 AI」主机:全选无从谈起,复选框置灰而不是点了没反应。
+  chk.disabled = !(g.keys && g.keys.length);
+  chk.title = chk.disabled
+    ? `目录「${g.name}」内的主机都禁止 AI 访问`
+    : (g.state === 'all' ? `取消全选「${g.name}」` : `全选「${g.name}」`);
   chk.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (chk.disabled) return;
     if (targetHandlers.onToggleGroup) targetHandlers.onToggleGroup(g.name, g.keys);
     else for (const k of g.keys) targetHandlers.onToggleHost?.(k);
   });
@@ -1162,10 +1173,14 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   const query = String(data.query || '');
   const hasQuery = query.trim().length > 0;
   const q = query.trim().toLowerCase();
+  // 「禁止 AI」主机不可选(SPEC §6.2 #5):目录全选 / 搜索结果 / 已连接 都跳过它,
+  // 行本身仍显示(带「禁止 AI」徽标、复选框禁用),用户能看到它为什么用不了。
+  const selectable = (h) => h && h.aiAccess !== 'deny';
   const scopeCount = typeof data.scopeCount === 'number'
     ? data.scopeCount
     : rawHosts.filter((h) => h.checked).length;
   const connectedHosts = rawHosts.filter((h) => h.connected);
+  const connSelectableCount = connectedHosts.filter(selectable).length;
   const selected = rawHosts.filter((h) => h.checked);
 
   const matches = (h) => `${h.name || ''} ${h.address || ''} ${h.group || ''} ${(h.tags || []).join(' ')}`.toLowerCase().includes(q);
@@ -1220,10 +1235,10 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
     e.stopPropagation();
     if (targetHandlers.onSelectCurrentTerminal) targetHandlers.onSelectCurrentTerminal();
   });
-  const connBtn = btn(`已连接 (${connectedHosts.length})`, 'ai-pick-quick-btn');
+  const connBtn = btn(`已连接 (${connSelectableCount})`, 'ai-pick-quick-btn');
   connBtn.dataset.scopeAction = 'select-connected';
-  connBtn.disabled = connectedHosts.length === 0;
-  connBtn.title = connectedHosts.length ? '把已连接的主机全部加入本会话范围' : '当前没有已连接的主机';
+  connBtn.disabled = connSelectableCount === 0;
+  connBtn.title = connSelectableCount ? '把已连接的主机全部加入本会话范围' : '当前没有可加入的已连接主机';
   connBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     if (targetHandlers.onSelectConnected) targetHandlers.onSelectConnected();
@@ -1264,13 +1279,14 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   if (hasQuery) {
     const resHead = el('div', 'ai-pick-res-head');
     resHead.append(el('span', 'n', `${filtered.length} 条结果`));
-    if (filtered.length > 0) {
+    const selectableFiltered = filtered.filter(selectable);
+    if (selectableFiltered.length > 0) {
       const actLabel = filtered.length > 10 ? '选择前 10 条' : '全选结果';
       const selectResBtn = btn(actLabel, 'act ai-pick-select-results ai-target-hosts-select-all');
       selectResBtn.dataset.scopeAction = 'select-results';
       selectResBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const keys = filtered.map((h) => h.hostId).filter(Boolean);
+        const keys = selectableFiltered.map((h) => h.hostId).filter(Boolean);
         if (targetHandlers.onSelectSearchResults) targetHandlers.onSelectSearchResults(keys);
         else targetHandlers.onToggleAll?.(true);
       });
@@ -1315,14 +1331,18 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
         map.get(gName).push(h);
       }
       groups = [...map.entries()].map(([name, gHosts]) => {
-        const sel = gHosts.filter((h) => h.checked).length;
+        const pickable = gHosts.filter(selectable);
+        const keys = pickable.map((h) => h.hostId);
+        const sel = pickable.filter((h) => h.checked).length;
         return {
           name,
-          keys: gHosts.map((h) => h.hostId),
+          keys,
           hosts: gHosts,
-          totalCount: gHosts.length,
+          totalCount: keys.length,
+          // 显示用的总台数含「禁止 AI」的主机：0/1 比 0/0 更能说明这目录里有一台但用不了。
+          hostCount: gHosts.length,
           selectedCount: sel,
-          state: sel === 0 ? 'none' : (sel === gHosts.length ? 'all' : 'part'),
+          state: sel === 0 ? 'none' : (sel === keys.length ? 'all' : 'part'),
           expanded: sel > 0,
         };
       });
@@ -1333,14 +1353,17 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
     if (restGroups.length) {
       listEl.append(el('div', 'ai-pick-group-title', '其他主机目录'));
       for (const g of restGroups) {
-        // 已连接主机被提到上面后，目录行只统计剩余主机的选中数
-        const sel = g.hosts.filter((h) => h.checked).length;
+        // 已连接主机被提到上面后，目录行只统计剩余主机中「可选」的选中数：
+        // 禁止 AI 的主机不参与全选，目录里一个可选的都没有时复选框直接禁用。
+        const pickable = g.hosts.filter(selectable);
+        const sel = pickable.filter((h) => h.checked).length;
         const row = {
           ...g,
-          keys: g.hosts.map((h) => h.hostId),
-          totalCount: g.hosts.length,
+          keys: pickable.map((h) => h.hostId),
+          totalCount: pickable.length,
+          hostCount: g.hosts.length,
           selectedCount: sel,
-          state: sel === 0 ? 'none' : (sel === g.hosts.length ? 'all' : 'part'),
+          state: pickable.length === 0 ? 'none' : (sel === 0 ? 'none' : (sel === pickable.length ? 'all' : 'part')),
         };
         listEl.append(createDirRow(row));
         if (row.expanded !== false) {
@@ -1362,16 +1385,44 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   list.append(listEl);
 
   const menu = $('#ai-scope-menu');
-  const trigger = $('#ai-scope-trigger');
-  if (menu && trigger && !menu.classList.contains('hidden') && typeof trigger.getBoundingClientRect === 'function') {
-    positionAnchoredElement(menu, trigger, { placement: 'top', align: 'start', gap: 4, width: 320, height: 360, reparent: false });
-  }
+  positionScopeMenu();
 
   if (focusHostId) {
-    const row = list.querySelector(`.ai-target-host[data-host-id="${CSS.escape(focusHostId)}"]`)
-      || list.querySelector(`.ai-pick-host-v2[data-host-id="${CSS.escape(focusHostId)}"]`);
+    const row = list.querySelector(`.ai-pick-host-v2[data-host-id="${CSS.escape(focusHostId)}"]`);
     row?.focus?.();
   }
+}
+
+/// #ai-scope-menu 的锚点:输入区一体外框 `.ai-composer`。
+/// 早先锚在左下角的 `#ai-scope-trigger` 上,浮层会横切输入框(底边压住 #ai-input,
+/// 左缘内缩还露出半个占位符首字)。贴在 composer 上方、左右与输入区边界对齐,
+/// 宽度也跟 composer 走 —— 260px 极窄面板下浮层不会比输入框更宽。
+function composerAnchorEl() {
+  const el = $('#rp-ai .ai-composer') || $('#ai-scope-trigger')?.closest?.('.ai-composer');
+  return el || $('#ai-scope-trigger');
+}
+
+const SCOPE_MENU_MAX_W = 320;
+const SCOPE_MENU_GAP = 8;
+
+export function positionScopeMenu() {
+  const menu = $('#ai-scope-menu');
+  const anchor = composerAnchorEl();
+  if (!menu || !anchor || typeof menu.getBoundingClientRect !== 'function') return null;
+  const rect = anchor.getBoundingClientRect?.();
+  if (!rect) return null;
+  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+  const margin = 8;
+  const width = Math.max(216, Math.min(SCOPE_MENU_MAX_W, Math.round(rect.width)));
+  menu.style.width = `${width}px`;
+  const height = menu.offsetHeight || 360;
+  let top = rect.top - SCOPE_MENU_GAP - height;
+  if (top < margin) top = Math.min(rect.bottom + SCOPE_MENU_GAP, Math.max(margin, vh - margin - height));
+  const left = Math.max(margin, Math.min(rect.left, Math.max(margin, vw - margin - width)));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  return { left, top, width, height };
 }
 
 export function openTargetMenu(menuData, handlers) {
@@ -1390,7 +1441,12 @@ export function openTargetMenu(menuData, handlers) {
     width: 320,
     height: 360,
     reparent: false,
+    // 锚点是 composer 而不是触发钮:由 positionScopeMenu 接管定位,
+    // resize 时重新贴一次而不是收掉面板。
+    closeOnResize: false,
+    onResize: () => positionScopeMenu(),
   });
+  positionScopeMenu();
 
   const searchInp = menu.querySelector('.ai-pick-search-inp');
   if (searchInp) searchInp.focus?.();
@@ -1425,5 +1481,8 @@ export function clickFromMenu(event, ids) {
 
 export function onTargetMenuKeydown(e) {
   const menu = $('#ai-scope-menu');
-  menuKeydown(e, menu, '.ai-target-host', { onClose: closeTargetMenu });
+  // 主机行在 2 层极简版里叫 .ai-pick-host-v2（旧的 .ai-target-host 已不存在）。
+  // 只把可勾选的主机行作为方向键的落点：跳过 .deny（tabIndex=-1、按不动），
+  // 也不含目录行（目录行本身不可聚焦，混进来会让方向键卡在第一行）。
+  menuKeydown(e, menu, '.ai-pick-host-v2:not(.deny)', { onClose: closeTargetMenu });
 }
