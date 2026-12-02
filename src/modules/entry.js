@@ -24,7 +24,7 @@ import {
   resetExpandedFoldersForMenu, restoreOutChipsToScope, syncComposerScopeCheck, targetMenuHandlers,
 } from './ai-agent-run.js';
 import { clearThreadLinks, handleLinkSessionStatus, markLinkSessionClosed, setLinksChangeHandler } from './ai-links.js';
-import { addSnippet, currentMonitorHost, monitorSwitcherOpen, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, setMonitorSwitcherOpen, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
+import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
 import {
   filePaneBookmarks, filePaneFromEl, focusedFilePane, paneSnapshot, routeProgress,
   selectAllEntries, syncFilePanesForSession, uploadLocalPaths,
@@ -1135,16 +1135,8 @@ export function bindEvents() {
     setMonitorQuery('');
     $('#rp-mon-search')?.focus();
   });
-  // 快切菜单:点面板外任意处或按 Esc 收起
-  document.addEventListener('click', (event) => {
-    if (monitorSwitcherOpen() && !event.target?.closest?.('.rp-mon-switcher-wrap')) setMonitorSwitcherOpen(false);
-  });
-  monPage?.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && monitorSwitcherOpen()) {
-      event.preventDefault();
-      setMonitorSwitcherOpen(false);
-    }
-  });
+  // 快切菜单的点外关闭与 Esc 统一交给全局 overlay-manager(单一弹层栈);
+  // 窄屏 body.rp-overlay 下 Esc 先收菜单、再收监控抽屉。
   // 会话日志按钮/录制徽标悬停:录制中时查一次后端,刷新已记录的大小(悬停提示)
   const refreshLogHover = () => {
     const s = state.sessions.get(state.activeId);

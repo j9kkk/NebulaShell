@@ -1,5 +1,6 @@
 // 资源监控:指标采集与监控条
 import { $, api, askPrompt, closeModal, openModal, state, toast } from './core.js';
+import { closeOverlay, isOverlayOpen, openOverlay } from './overlay-manager.js';
 import { feedTrusted } from './terminal.js';
 import { icon } from '../shared/icons.js';
 
@@ -663,6 +664,7 @@ function syncSearch(hosts) {
 }
 
 function renderL1(hosts) {
+  closeSwitcher();
   $('#rp-mon-l1')?.classList?.remove('hidden');
   $('#rp-mon-l2')?.classList?.add('hidden');
   setSummary(hosts);
@@ -704,6 +706,7 @@ function renderL1(hosts) {
 }
 
 function renderMonitorEmpty() {
+  closeSwitcher();
   $('#rp-mon-l1')?.classList?.add('hidden');
   $('#rp-mon-l2')?.classList?.remove('hidden');
   $('#rp-mon-l2-bar')?.classList?.add('hidden');
@@ -851,14 +854,58 @@ function renderTrendCharts(host) {
   }
 }
 
-// L2 顶栏的主机快切菜单是否展开(纯 UI 态,不进 state)
+// L2 顶栏的主机快切菜单是否展开(纯 UI 态,不进 state)。
+// 同时注册进全局 overlay-manager:点外关闭 / 单一 Esc 栈 / nebula:close-menus 都由它统一处理,
+// 窄屏 body.rp-overlay 下按 Esc 先收快切菜单、再收监控抽屉。
 let switcherOpen = false;
+let switcherUnregistering = false;
+
+function hideSwitcherDom() {
+  const btn = $('#rp-mon-switcher');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  const menu = $('#rp-mon-menu');
+  if (!menu) return;
+  menu.classList.add('hidden');
+  if (menu.innerHTML) menu.innerHTML = '';
+}
+
+/// overlay-manager 侧关闭(点外 / Esc / 互斥 / close-menus / resize)时收敛 UI 态。
+/// 这时 overlay 条目已被摘除,不能再回调 closeOverlay,否则与 setMonitorSwitcherOpen 形成回环。
+function collapseSwitcherFromOverlay(opts = {}) {
+  if (!switcherOpen) return;
+  switcherOpen = false;
+  hideSwitcherDom();
+  if (opts.focusTrigger) $('#rp-mon-switcher')?.focus?.();
+}
+
+function syncSwitcherOverlay() {
+  if (switcherOpen) {
+    openOverlay({
+      id: 'monitor-switcher',
+      kind: 'popover',
+      group: 'popover',
+      el: () => $('#rp-mon-menu'),
+      triggers: () => $('#rp-mon-switcher'),
+      closeOnResize: false,
+      close: (opts) => collapseSwitcherFromOverlay(opts),
+    });
+    return;
+  }
+  if (switcherUnregistering || !isOverlayOpen('monitor-switcher')) return;
+  switcherUnregistering = true;
+  try {
+    closeOverlay('monitor-switcher', { focusTrigger: false, reason: 'switcher-closed' });
+  } finally {
+    switcherUnregistering = false;
+  }
+}
 
 export function setMonitorSwitcherOpen(open) {
   const next = !!open;
   if (switcherOpen === next) return;
   switcherOpen = next;
   renderMonitorDrawer();
+  syncSwitcherOverlay();
   if (switcherOpen) $('#rp-mon-menu')?.querySelector?.('.rp-mon-menu-item[aria-selected="true"]')?.focus?.();
 }
 
@@ -866,7 +913,13 @@ export function toggleMonitorSwitcher() { setMonitorSwitcherOpen(!switcherOpen);
 
 export const monitorSwitcherOpen = () => switcherOpen;
 
-function closeSwitcher() { switcherOpen = false; }
+/// 内部收起(离开 L2 / 主机数 <2 / 返回总览):只收敛 UI 并同步弹层栈,不抢焦点。
+function closeSwitcher() {
+  if (!switcherOpen) return;
+  switcherOpen = false;
+  hideSwitcherDom();
+  syncSwitcherOverlay();
+}
 
 function renderSwitcher(hosts, host) {
   const btn = $('#rp-mon-switcher');
@@ -878,8 +931,14 @@ function renderSwitcher(hosts, host) {
   const menu = $('#rp-mon-menu');
   if (!menu) return;
   menu.classList.toggle('hidden', !switcherOpen);
-  if (!switcherOpen) { menu.innerHTML = ''; return; }
-  menu.innerHTML = hosts.map((h) => {
+  if (!switcherOpen) { if (menu.innerHTML) menu.innerHTML = ''; return; }
+  // ssh:metrics 周期刷新会反复走到这里:内容没变就不重写 DOM,
+  // 变了也要把焦点还给重绘前聚焦的那个主机选项(否则键盘用户被踢回 body)。
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const focusHost = active && typeof menu.contains === 'function' && menu.contains(active)
+    ? (active.closest?.('[data-host]')?.dataset?.host ?? null)
+    : null;
+  const html = hosts.map((h) => {
     const meta = h.status === 'connected' ? fmtLat(h.metrics?.latencyMs) : h.manualDisconnect ? '手动断开' : '已断开';
     return `<button type="button" class="rp-mon-menu-item" role="option" aria-selected="${h.hostKey === host.hostKey}"`
       + ` data-mon="pick-host" data-host="${esc(h.hostKey)}">`
@@ -888,6 +947,12 @@ function renderSwitcher(hosts, host) {
       + `${h.isCurrent ? '<span class="mon-badge-cur">当前</span>' : ''}`
       + `<span class="rp-mon-menu-meta">${esc(meta)}</span></button>`;
   }).join('');
+  if (menu.innerHTML === html) return;
+  menu.innerHTML = html;
+  if (focusHost) {
+    const items = typeof menu.querySelectorAll === 'function' ? [...menu.querySelectorAll('[data-host]')] : [];
+    items.find((el) => el.dataset?.host === focusHost)?.focus?.();
+  }
 }
 
 function renderL2(hosts, host) {

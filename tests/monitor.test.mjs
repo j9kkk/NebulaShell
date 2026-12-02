@@ -8,6 +8,8 @@ class Element {
     this.value = ''; this.children = []; this.dataset = {}; this.disabled = false;
     this._text = ''; this._html = ''; this.attributes = new Map(); this.listeners = new Map();
     this.style = {};
+    // 记录 innerHTML 被真正重写的次数:用来断言周期刷新不会无谓重建 DOM(破坏焦点)。
+    this._htmlWrites = 0;
     const classes = new Set();
     this.classList = {
       add: (...items) => items.forEach((x) => classes.add(x)),
@@ -18,7 +20,7 @@ class Element {
   }
   set textContent(value) { this._text = String(value ?? ''); this._html = ''; }
   get textContent() { return this._text; }
-  set innerHTML(value) { this._html = String(value); this._text = this._html.replace(/<[^>]+>/g, ''); this.children = []; }
+  set innerHTML(value) { this._htmlWrites += 1; this._html = String(value); this._text = this._html.replace(/<[^>]+>/g, ''); this.children = []; }
   get innerHTML() { return this._html; }
   appendChild(child) { this.children.push(child); return child; }
   addEventListener(type, fn) { this.listeners.set(type, fn); }
@@ -76,6 +78,33 @@ async function createMonitorModule({ nullDom = false } = {}) {
     icon: () => '<svg></svg>',
   };
 
+  // overlay-manager 轻量替身(真实实现见 src/modules/overlay-manager.js):
+  // 只覆盖监控快切菜单依赖的注册 / 关闭 / 单一 Esc 栈语义。
+  const overlayStack = [];
+  const overlay = {
+    isOverlayOpen: (id) => overlayStack.some((e) => e.id === id),
+    openOverlay: (entry) => {
+      const i = overlayStack.findIndex((e) => e.id === entry.id);
+      if (i >= 0) overlayStack.splice(i, 1);
+      overlayStack.push({ kind: 'popover', ...entry });
+      return entry;
+    },
+    closeOverlay: (id, opts = {}) => {
+      const i = overlayStack.findIndex((e) => e.id === id);
+      if (i < 0) return false;
+      const [entry] = overlayStack.splice(i, 1);
+      entry.close?.(opts);
+      return true;
+    },
+    // 模拟 document 捕获层的 Esc:只关栈顶允许 Esc 的浮层(与真实实现一致)
+    escape: () => {
+      const top = [...overlayStack].reverse().find((e) => e.closeOnEsc !== false);
+      if (!top) return false;
+      return overlay.closeOverlay(top.id, { reason: 'escape', focusTrigger: true });
+    },
+    ids: () => overlayStack.map((e) => e.id),
+  };
+
   const context = vm.createContext({
     document: {
       body: new Element(),
@@ -103,11 +132,12 @@ async function createMonitorModule({ nullDom = false } = {}) {
     if (specifier === './core.js') return new vm.SyntheticModule(Object.keys(core), function() { for (const [k, v] of Object.entries(core)) this.setExport(k, v); }, { context });
     if (specifier === './interaction.js') return new vm.SyntheticModule(Object.keys(interaction), function() { for (const [k, v] of Object.entries(interaction)) this.setExport(k, v); }, { context });
     if (specifier === './terminal.js') return new vm.SyntheticModule(Object.keys(terminal), function() { for (const [k, v] of Object.entries(terminal)) this.setExport(k, v); }, { context });
+    if (specifier === './overlay-manager.js') return new vm.SyntheticModule(Object.keys(overlay), function() { for (const [k, v] of Object.entries(overlay)) this.setExport(k, v); }, { context });
     if (specifier === '../shared/icons.js') return new vm.SyntheticModule(Object.keys(icons), function() { for (const [k, v] of Object.entries(icons)) this.setExport(k, v); }, { context });
     throw new Error(`Unmapped import: ${specifier}`);
   });
   await mod.evaluate();
-  return { mod: mod.namespace, state, domMap, getEl };
+  return { mod: mod.namespace, state, domMap, getEl, overlay };
 }
 
 test('fmtPct / fmtLat 格式化与边界处理', async () => {
@@ -667,4 +697,96 @@ test('recordSessionMetrics 为每个会话独立记账,同一采样对象不重�
 
   mod.dropSessionMetrics('bg-1');
   assert.equal(state.metricHistory.has('bg-1'), false);
+});
+
+// 3 台主机(其中 1 台活动)的 L2 夹具:快切菜单需要 >=2 台才出现
+async function threeHostL2() {
+  const ctx = await createMonitorModule();
+  const { mod, state } = ctx;
+  state.sessions.clear();
+  state.activeId = 'a1';
+  for (const [id, host] of [
+    ['a1', hostOf('h-a', 'web-01', '10.0.1.11')],
+    ['b1', hostOf('h-b', 'db-01', '10.0.1.21')],
+    ['c1', hostOf('h-c', 'cache-02', '10.0.1.31')],
+  ]) {
+    state.sessions.set(id, { sessionId: id, status: 'connected', host });
+    state.metrics.set(id, { supported: true, cpuPct: 20, memPct: 30, diskPct: 40, latencyMs: 20 });
+  }
+  mod.openMonitorHost('h-b');
+  return ctx;
+}
+
+test('L2 快切菜单接入 overlay-manager:打开注册、Esc 只收菜单、离开 L2 同步注销', async () => {
+  const { mod, getEl, overlay } = await threeHostL2();
+
+  mod.setMonitorSwitcherOpen(true);
+  assert.equal(mod.monitorSwitcherOpen(), true);
+  assert.deepEqual(overlay.ids(), ['monitor-switcher'], '快切菜单必须注册为全局浮层(点外/Esc/close-menus 才有单一栈)');
+  assert.equal(getEl('rp-mon-switcher').getAttribute('aria-expanded'), 'true');
+  assert.equal(getEl('rp-mon-menu').classList.contains('hidden'), false);
+
+  // overlay-manager 的 Esc 捕获层只关栈顶:菜单收起,且不会穿透去关监控抽屉
+  assert.equal(overlay.escape(), true);
+  assert.equal(mod.monitorSwitcherOpen(), false);
+  assert.deepEqual(overlay.ids(), []);
+  assert.equal(getEl('rp-mon-menu').classList.contains('hidden'), true);
+  assert.equal(getEl('rp-mon-switcher').getAttribute('aria-expanded'), 'false');
+
+  // 再次打开后返回总览:内部收起必须注销浮层,否则残留条目会吞掉下一次 Esc
+  mod.setMonitorSwitcherOpen(true);
+  assert.deepEqual(overlay.ids(), ['monitor-switcher']);
+  mod.openMonitorOverview();
+  assert.equal(mod.monitorSwitcherOpen(), false);
+  assert.deepEqual(overlay.ids(), [], '离开 L2 要注销浮层');
+  assert.equal(getEl('rp-mon-menu').classList.contains('hidden'), true);
+
+  // toggle 收起同样注销
+  mod.setMonitorSwitcherOpen(true);
+  mod.toggleMonitorSwitcher();
+  assert.equal(mod.monitorSwitcherOpen(), false);
+  assert.deepEqual(overlay.ids(), []);
+});
+
+test('1 台主机直落 L2 没有顶栏:快切菜单打开请求自愈为关闭且不注册浮层', async () => {
+  const { mod, state, getEl, overlay } = await createMonitorModule();
+  state.sessions.clear();
+  state.sessions.set('s1', { sessionId: 's1', status: 'connected', host: hostOf('h-a', 'web-01', '10.0.1.11') });
+  state.metrics.set('s1', { supported: true, cpuPct: 10 });
+  mod.renderMonitorDrawer();
+  mod.setMonitorSwitcherOpen(true);
+  assert.equal(mod.monitorSwitcherOpen(), false, '单机 L2 不提供快切');
+  assert.deepEqual(overlay.ids(), []);
+  assert.equal(getEl('rp-mon-menu').classList.contains('hidden'), true);
+});
+
+test('ssh:metrics 采样重绘不重建快切菜单 DOM(焦点不会被踢回 body)', async () => {
+  const { mod, state, getEl } = await threeHostL2();
+  mod.setMonitorSwitcherOpen(true);
+  const menu = getEl('rp-mon-menu');
+  const writesAfterOpen = menu._htmlWrites;
+  const htmlBefore = menu.innerHTML;
+  assert.ok(htmlBefore.includes('data-host="h-a"') && htmlBefore.includes('data-host="h-c"'));
+
+  // 一轮周期采样:数据没变 → 不得重写 innerHTML(重写会销毁焦点)
+  mod.renderMonitorDrawer();
+  mod.renderMonitorDrawer();
+  assert.equal(menu._htmlWrites, writesAfterOpen, '内容未变化时不得重写菜单');
+  assert.equal(menu.innerHTML, htmlBefore);
+  assert.equal(menu.classList.contains('hidden'), false);
+
+  // 采样值真的变了才重写,且菜单保持展开
+  state.metrics.set('b1', { supported: true, cpuPct: 20, memPct: 30, diskPct: 40, latencyMs: 180 });
+  mod.renderMonitorDrawer();
+  assert.equal(menu._htmlWrites, writesAfterOpen + 1, '内容变化重写一次');
+  assert.equal(menu.classList.contains('hidden'), false, '重绘后菜单仍展开');
+  assert.ok(menu.innerHTML.includes('180'), '新延迟写进菜单元信息');
+});
+
+test('快切菜单 DOM 缺失时打开/关闭均不抛错', async () => {
+  const { mod, state } = await createMonitorModule({ nullDom: true });
+  state.sessions.clear();
+  assert.doesNotThrow(() => mod.setMonitorSwitcherOpen(true));
+  assert.doesNotThrow(() => mod.setMonitorSwitcherOpen(false));
+  assert.doesNotThrow(() => mod.toggleMonitorSwitcher());
 });

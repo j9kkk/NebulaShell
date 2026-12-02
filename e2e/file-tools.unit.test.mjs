@@ -136,7 +136,7 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
       setModalDismissHandler: (element, handler) => { element.dismiss = handler; },
       hasOpenModal: () => false, stripFpMark: (s) => String(s || '').replace(/\[NB-FP [^\]]+\]/, '').trim(),
       applyAccelTitles: () => {} },
-    './overlay-manager.js': { openOverlay: () => {}, closeOverlay: () => {}, closeAllOverlays: () => {}, closeOverlayGroup: () => {} },
+    './overlay-manager.js': { openOverlay: () => {}, closeOverlay: () => {}, closeAllOverlays: () => {}, closeOverlayGroup: () => {}, isOverlayOpen: () => false },
     './hosts.js': { escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;') },
     // SVG 图标注册表:vm 桩给最小实现(占位 svg 串),测试只断言结构不断言图形
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>`, ICON_NAMES: ['stub'] },
