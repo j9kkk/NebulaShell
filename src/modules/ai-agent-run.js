@@ -16,11 +16,11 @@ import {
 } from './ai-composer.js';
 import { readTerminalLines } from './terminal.js';
 import {
-  clearThreadLinks, linkHost, linkedSessionIds, linksForThread, reviveLink, unlinkHost,
+  clearThreadLinks, linkHost, linkHosts, linkedSessionIds, linksForThread, reviveLink, unlinkHost,
 } from './ai-links.js';
 import {
   activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
-  clearBubbleState, endAiTurn, markBubblePending, refreshThreadScopeChips,
+  clearBubbleState, endAiTurn, focusAiInput, markBubblePending, refreshThreadScopeChips,
   refreshThreadUi, renderAiMessage, setAiBusy, threadBusy, trimAiHistory,
 } from './ai.js';
 
@@ -308,12 +308,20 @@ export function refreshAgentHostBar() {
 
   const primary = primarySessionFor(thread);
   const host = primary?.host || view.singleHost || {};
-  const modeLocked = view.hosts?.some((h) => h?.aiAccess === 'manual') || host.aiAccess === 'manual';
+  // B-3：多机范围里哪些主机把档位锁在手动，要点名说清楚（而不是一句「该主机」）。
+  const lockedNames = [...new Set(
+    (view.hosts || [])
+      .filter((h) => h?.aiAccess === 'manual')
+      .map((h) => hostLabelOf(h) || h?.name || '')
+      .filter(Boolean),
+  )];
+  const modeLocked = lockedNames.length > 0 || host.aiAccess === 'manual';
   const mode = modeLocked ? 'manual' : threadExecMode(thread);
 
   updateModePicker({
     mode,
     modeLocked,
+    modeLockedBy: modeLocked && lockedNames.length ? lockedNames : (host.aiAccess === 'manual' && host ? [hostLabelOf(host) || host.name || ''] : []),
     showModeControl: view.showModeControl,
     disabled: !!view.blocked,
     hostSummary: view.hostSummary,
@@ -344,6 +352,9 @@ function getExpandedFolderSet(thread, groups, scopeSet) {
     for (const g of groups) {
       if (g.keys.some((k) => scopeSet.has(k))) initial.add(g.name);
     }
+    // 还没选任何主机（或所选主机的目录都不在列表里）时全部展开：
+    // 打开选择器就该看得到可勾的主机，而不是一排折叠目录。
+    if (!initial.size) for (const g of groups) initial.add(g.name);
     expandedFoldersByThread.set(tid, initial);
   }
   return expandedFoldersByThread.get(tid);
@@ -377,6 +388,10 @@ export function getTargetMenuData() {
       errorKeys.set(k, s.lastError || '连接超时');
     }
   }
+  // 无头链接（AI 自己建的会话）也算已连接：否则刚从选择器勾上的主机会一直显示灰点。
+  for (const l of (thread ? linksForThread(thread) : [])) {
+    if (l?.status === 'connected' && (l.hostKey || l.hostId)) connectedKeys.add(l.hostKey || l.hostId);
+  }
 
   let notice = '';
   if (isBusy) notice = 'AI 执行中，调整范围仅对下一条消息生效';
@@ -404,6 +419,9 @@ export function getTargetMenuData() {
       unreachable: !!errText,
       errorText: errText,
       status: errText ? 'error' : (isConn ? 'connected' : 'idle'),
+      // 徽标与生产约束需要标签；aiAccess 决定「禁止 AI / 仅手动」与复选框禁用态。
+      tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
+      aiAccess: h.aiAccess || 'allowed',
     };
   };
 
@@ -490,6 +508,36 @@ export function redrawTargetMenu({ focusHostId } = {}) {
   const menu = $('#ai-scope-menu');
   if (!menu || menu.classList.contains('hidden')) return;
   renderTargetMenu(getTargetMenuData(), targetMenuHandlers(), { focusHostId });
+}
+
+/// 把「目标范围」落到实处：新增主机走 linkHosts（建连 + 占引用），移除主机走 unlinkHost
+/// （引用归零才真断），清空时走 clearThreadLinks。B-1 的修复就落在这里 ——
+/// 任何批量勾选（目录全选 / 搜索结果 / 全选）都经过同一条路径，不再只改 thread.scope。
+async function applyScopeSelection(thread, nextScope) {
+  const cur = threadScope(thread, state.hosts);
+  const next = Array.isArray(nextScope) ? nextScope.filter(Boolean) : [];
+  const nextSet = new Set(next);
+  const toAdd = next.filter((k) => !cur.includes(k));
+  const toRemove = cur.filter((k) => !nextSet.has(k));
+
+  if (toAdd.length) {
+    const results = await linkHosts(thread, toAdd).catch(() => []);
+    const failed = (results || []).filter((r) => r && r.ok === false);
+    if (failed.length) {
+      const names = failed.map((f) => hostLabelOf(hostForKey(f.hostId)) || f.hostId).join('、');
+      toast(`${names} 连接失败，未加入范围`, 'error');
+    }
+  }
+  for (const key of toRemove) await unlinkHost(thread, key).catch(() => {});
+  if (!next.length) await clearThreadLinks(thread).catch(() => {});
+
+  if (toAdd.length || toRemove.length) {
+    // 范围变了：会话授权、下载污点与执行档位按老规则一起复位。
+    clearTargetGrants(thread);
+    thread.execMode = 'manual';
+    thread.sendBlocked = null;
+  }
+  setThreadScope(thread, threadScope(thread, state.hosts), state.hosts);
 }
 
 /// 主机范围选择器的交互处理器（F2 / F3：范围随时可改，只影响后续消息；B.1–B.4 全部目录与搜索分支）。
@@ -583,7 +631,7 @@ export function targetMenuHandlers() {
       else expandedSet.add(folderName);
       redrawTargetMenu();
     },
-    onToggleGroup: (folderName, keys) => {
+    onToggleGroup: async (folderName, keys) => {
       const t = thread();
       if (!t || !Array.isArray(keys) || !keys.length) return;
       const cur = threadScope(t, state.hosts);
@@ -591,31 +639,66 @@ export function targetMenuHandlers() {
       // B.1 #2/#3/#4：未选(none) 或 部分(part) 点方框 → 整目录全选；全选(all) 点方框 → 整目录全不选
       const turnOn = st !== 'all';
       const next = setGroup(cur, keys, turnOn);
-      setThreadScope(t, next, state.hosts);
+      // B-1：批量勾选必须走 linkHosts / unlinkHost，让底层连接引用与技术范围同步，
+      // 否则「目录全选」只改了 thread.scope，连接池里没有引用，第一条命令就 session_gone。
+      await applyScopeSelection(t, next);
       syncAfterScopeChange(t);
     },
-    onSelectSearchResults: (keys) => {
+    onSelectSearchResults: async (keys) => {
       const t = thread();
       if (!t || !Array.isArray(keys) || !keys.length) return;
       // B.3 #12 / L15：点「全选结果」追加当前搜索结果集（>10 条时最多取前 10 条），不清空原有选择
       const toAdd = keys.length > 10 ? keys.slice(0, 10) : keys;
       const cur = threadScope(t, state.hosts);
       const next = setGroup(cur, toAdd, true);
-      setThreadScope(t, next, state.hosts);
+      await applyScopeSelection(t, next);
       syncAfterScopeChange(t);
     },
-    onToggleAll: (on) => {
+    onToggleAll: async (on) => {
       const t = thread();
       if (!t) return;
       const allKeys = (state.hosts || []).map(hostKeyOf).filter(Boolean);
-      setThreadScope(t, on ? allKeys : [], state.hosts);
+      const next = on ? allKeys : [];
+      await applyScopeSelection(t, next);
       syncAfterScopeChange(t);
     },
-    onClearHosts: () => {
+    onClearHosts: async () => {
       const t = thread();
       if (!t) return;
-      setThreadScope(t, [], state.hosts);
+      await applyScopeSelection(t, []);
       syncAfterScopeChange(t);
+    },
+    onSelectOnlyHost: async (hostKey) => {
+      const t = thread();
+      if (!t || !hostKey) return;
+      await applyScopeSelection(t, [hostKey]);
+      syncAfterScopeChange(t);
+      closeTargetMenu({ focusTrigger: true });
+      focusAiInput();
+    },
+    onSelectConnected: async () => {
+      const t = thread();
+      if (!t) return;
+      const keys = [...new Set(
+        [...(state.sessions?.values?.() || [])]
+          .filter((s) => connected(s))
+          .map((s) => hostKeyOf(s?.host))
+          .filter(Boolean),
+      )];
+      if (!keys.length) return;
+      await applyScopeSelection(t, keys);
+      syncAfterScopeChange(t);
+    },
+    onSelectCurrentTerminal: async () => {
+      const t = thread();
+      if (!t) return;
+      const active = state.sessions?.get?.(state.activeId);
+      const key = active ? hostKeyOf(active.host) : '';
+      if (!key) return;
+      await applyScopeSelection(t, [key]);
+      syncAfterScopeChange(t);
+      closeTargetMenu({ focusTrigger: true });
+      focusAiInput();
     },
     onClearSearch: () => {
       clearTimeout(searchTimer);
@@ -771,6 +854,15 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     }
   }
 
+  // 多机回合：消息区顶部 1 行作用域声明（单机不占地方）。
+  if (runScope.length > 1) {
+    const modeLabel = EXEC_MODE_LABELS[runExecMode] || '手动确认';
+    const bar = document.createElement('div');
+    bar.className = 'ai-scope-bar';
+    bar.textContent = `作用域：${runScope.map((k) => '@' + (hostLabelOf(hostForKey(k)) || k)).join('、')}（${runScope.length} 台·${modeLabel}）`;
+    appendToThreadView(thread, bar);
+  }
+
   renderAiMessage('user', display, { md, thread, mentions });
 
   // L19：发送前/回合启动不可达主机预检黄条
@@ -787,58 +879,72 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       && reachableEntries.length > 0;
 
     if (!hasOnlyOtherReachableMentions) {
-      for (const u of unreachableEntries) {
-        const suffix = reachableEntries.length > 0
-          ? '，本轮仅在其余可达主机上执行'
-          : '，无法执行主机命令';
-        const warnNotice = createAiNoticeElement({
-          kind: 'unreachable-host',
-          level: 'warn',
-          iconName: 'alert',
-          text: `${u.name} 当前不可达（${u.errorText || '连接超时'}）${suffix}`,
-          actions: [
-            {
-              label: '重连',
-              action: 'reconnect',
-              hostKey: u.hostKey,
-              onClick: async (_e, row) => {
-                const targetHost = hostForKey(u.hostKey);
+      // 多台不可达时合并成 1 条黄条（禁止每台弹一条），动作也合并为「全部重连 / 移出范围」。
+      const names = unreachableEntries.map((u) => u.name);
+      const reasons = [...new Set(unreachableEntries.map((u) => u.errorText || '连接超时'))].join(' / ');
+      const suffix = reachableEntries.length > 0
+        ? '，本轮仅在其余可达主机上执行'
+        : '，无法执行主机命令';
+      const headText = names.length > 1
+        ? `${names.length} 台主机不可达（${names.join('、')}${reasons ? `：${reasons}` : ''}）`
+        : `${names[0]} 当前不可达（${reasons}）`;
+      const warnNotice = createAiNoticeElement({
+        kind: 'unreachable-hosts',
+        level: 'warn',
+        iconName: 'alert',
+        text: headText + suffix,
+        actions: [
+          {
+            label: '全部重连',
+            action: 'reconnect-all',
+            onClick: async (_e, row) => {
+              const targets = unreachableEntries.slice();
+              const results = await Promise.all(targets.map(async (u) => {
                 const res = await reviveLink(thread, u.hostKey).catch(() => null);
+                const targetHost = hostForKey(u.hostKey);
                 if (targetHost && res?.ok) {
                   targetHost.unreachable = false;
                   targetHost.statusError = '';
                 }
-                if (row.__label) row.__label.textContent = `已重连 ${u.name}`;
-                row.dataset.level = 'info';
+                return res?.ok ? null : u.name;
+              }));
+              const failed = results.filter(Boolean);
+              if (row.__label) {
+                row.__label.textContent = failed.length
+                  ? `仍无法连接：${failed.join('、')}`
+                  : `已重连 ${targets.map((u) => u.name).join('、')}`;
+              }
+              row.dataset.level = failed.length ? 'warn' : 'info';
+              if (!failed.length) {
                 row.className = 'ai-notice';
                 row.querySelector('.ai-notice-actions')?.remove();
-                refreshThreadUi();
-                refreshAgentHostBar();
-                redrawTargetMenu();
-              },
+              }
+              refreshThreadUi();
+              refreshAgentHostBar();
+              redrawTargetMenu();
             },
-            {
-              label: '从范围移除',
-              action: 'remove-scope',
-              hostKey: u.hostKey,
-              onClick: (_e, row) => {
-                const next = threadScope(thread, state.hosts).filter((k) => k !== u.hostKey);
-                setThreadScope(thread, next, state.hosts);
-                thread.hostId = thread.scope[0] || null;
-                const firstH = hostForKey(thread.hostId);
-                thread.hostName = firstH ? hostLabelOf(firstH) : null;
-                if (row.__label) row.__label.textContent = `已将 ${u.name} 从本会话允许范围移除`;
-                row.querySelector('.ai-notice-actions')?.remove();
-                refreshThreadScopeChips(thread);
-                refreshThreadUi();
-                refreshAgentHostBar();
-                redrawTargetMenu();
-              },
+          },
+          {
+            label: '移出范围',
+            action: 'remove-scope-all',
+            onClick: (_e, row) => {
+              const drop = new Set(unreachableEntries.map((u) => u.hostKey));
+              const next = threadScope(thread, state.hosts).filter((k) => !drop.has(k));
+              setThreadScope(thread, next, state.hosts);
+              thread.hostId = thread.scope[0] || null;
+              const firstH = hostForKey(thread.hostId);
+              thread.hostName = firstH ? hostLabelOf(firstH) : null;
+              if (row.__label) row.__label.textContent = `已将 ${names.join('、')} 从本会话允许范围移除`;
+              row.querySelector('.ai-notice-actions')?.remove();
+              refreshThreadScopeChips(thread);
+              refreshThreadUi();
+              refreshAgentHostBar();
+              redrawTargetMenu();
             },
-          ],
-        });
-        appendToThreadView(thread, warnNotice);
-      }
+          },
+        ],
+      });
+      appendToThreadView(thread, warnNotice);
     }
   }
 
@@ -1148,6 +1254,12 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       },
       signal: ctrl.signal,
       sudoCache,
+      // B-4：sudo 缓存按目标主机会话隔离；这里给出「主机名 → 该主机会话」的解析。
+      sessionIdForHost: (hostName) => {
+        const wanted = String(hostName || '').replace(/^@/, '').trim().toLowerCase();
+        if (!wanted) return primaryEntry?.session?.sessionId || session?.sessionId || null;
+        return hostIndex.get(wanted)?.sessionId || null;
+      },
       uuid: () => crypto.randomUUID(),
     });
   } finally {

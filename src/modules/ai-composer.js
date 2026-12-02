@@ -318,6 +318,7 @@ let mentionState = {
   atOffset: -1,
   caretOffset: -1,
   onInsert: null,
+  onInsertAll: null,
   onOpenScope: null,
 };
 
@@ -486,7 +487,7 @@ export function isMentionPopOpen() {
 }
 
 /// 渲染 `#ai-mention-pop` 候选浮层（只展示当前会话 `scope` 内的主机，F9 / A2 / A3）。
-export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onOpenScope } = {}) {
+export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSelectAll, onOpenScope } = {}) {
   const pop = $('#ai-mention-pop');
   if (!pop) return;
 
@@ -502,6 +503,7 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onOpen
     mentionState.activeIndex = 0;
   }
   if (onSelect) mentionState.onInsert = onSelect;
+  if (onSelectAll) mentionState.onInsertAll = onSelectAll;
   if (onOpenScope) mentionState.onOpenScope = onOpenScope;
 
   const doc = pop.ownerDocument || (typeof document !== 'undefined' ? document : null);
@@ -546,6 +548,37 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onOpen
     pop.appendChild(empty);
     showMentionPop(pop);
     return;
+  }
+
+  // 多机范围：首行提供 @全部主机（一次引用范围内所有主机），只在不带搜索词时出现。
+  if (scopeHosts.length >= 2 && !q) {
+    const all = doc.createElement('button');
+    all.type = 'button';
+    all.className = 'ai-mention-row all';
+    all.setAttribute('role', 'option');
+    all.setAttribute('aria-selected', 'false');
+    const dot = doc.createElement('span');
+    dot.className = 'dot';
+    const nm = doc.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = '全部主机';
+    const meta = doc.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = `${scopeHosts.length} 台`;
+    all.appendChild(dot);
+    all.appendChild(nm);
+    all.appendChild(meta);
+    all.addEventListener('mousedown', (e) => e.preventDefault());
+    all.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (typeof mentionState.onInsertAll === 'function') {
+        mentionState.onInsertAll(scopeHosts);
+      } else {
+        for (const h of scopeHosts) mentionState.onInsert?.(h);
+      }
+      closeMentionPop();
+    });
+    pop.appendChild(all);
   }
 
   filtered.forEach((h, idx) => {
@@ -661,7 +694,8 @@ export function handleComposerKeydown(e, el) {
 function updateMentionActiveRow() {
   const pop = $('#ai-mention-pop');
   if (!pop || !pop.querySelectorAll) return;
-  const rows = pop.querySelectorAll('.ai-mention-row');
+  // 「@全部主机」是额外首行，不参与 ↑/↓ 候选索引
+  const rows = [...pop.querySelectorAll('.ai-mention-row')].filter((r) => !r.classList.contains('all'));
   rows.forEach((r, idx) => {
     const on = idx === mentionState.activeIndex;
     r.classList.toggle('active', on);
@@ -693,6 +727,11 @@ export function bindComposerEvents(el, { onInput, getScopeHosts, onOpenScope } =
       query: hit.query,
       onSelect: (h) => {
         insertChipAtMention(h, root, hit);
+        onInput?.();
+      },
+      onSelectAll: (hosts) => {
+        // 第一台替换当前 @ 片段，其余依次追加为独立 chip。
+        (hosts || []).forEach((h, i) => insertChipAtMention(h, root, i === 0 ? hit : null));
         onInput?.();
       },
       onOpenScope,

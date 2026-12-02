@@ -70,11 +70,8 @@ class MockElement {
     }
     newNode.parentNode = this;
     const refIdx = this.children.indexOf(refNode);
-    if (refIdx >= 0) {
-      this.children.splice(refIdx, 0, newNode);
-    } else {
-      this.children.push(newNode);
-    }
+    if (refIdx >= 0) this.children.splice(refIdx, 0, newNode);
+    else this.children.push(newNode);
     return newNode;
   }
   removeChild(child) {
@@ -86,12 +83,11 @@ class MockElement {
     return child;
   }
   remove() {
-    if (this.parentNode) {
-      this.parentNode.removeChild(this);
-    }
+    if (this.parentNode) this.parentNode.removeChild(this);
   }
   addEventListener(type, fn) { this.listeners.set(type, fn); }
   click() { this.listeners.get('click')?.({ stopPropagation: () => {}, preventDefault: () => {} }); }
+  dblclick() { this.listeners.get('dblclick')?.({ stopPropagation: () => {}, preventDefault: () => {} }); }
   setAttribute(k, v) {
     if (!this._attrs) this._attrs = new Map();
     this._attrs.set(k, String(v));
@@ -142,7 +138,7 @@ class MockElement {
   }
 }
 
-test('renderTargetMenu 渲染会话主机范围勾选列表、支持整行点击勾选与清空 (F1/F2)', async () => {
+test('renderTargetMenu（2 层极简）：搜索/快捷行/已选胶囊/已连接置顶/目录三态/仅选与拒绝态', async () => {
   const root = new MockElement('div');
   root.id = 'ai-scope-menu';
   const list = new MockElement('div');
@@ -153,7 +149,10 @@ test('renderTargetMenu 渲染会话主机范围勾选列表、支持整行点击
   trigger.id = 'ai-scope-trigger';
   const triggerName = new MockElement('span');
   triggerName.id = 'ai-scope-name';
+  const triggerShort = new MockElement('span');
+  triggerShort.id = 'ai-scope-short';
   trigger.appendChild(triggerName);
+  trigger.appendChild(triggerShort);
 
   const doc = {
     createElement: (tag) => new MockElement(tag),
@@ -161,14 +160,16 @@ test('renderTargetMenu 渲染会话主机范围勾选列表、支持整行点击
       id === 'ai-scope-menu' ? root
         : id === 'ai-scope-menu-list' ? list
           : id === 'ai-scope-trigger' ? trigger
-            : id === 'ai-scope-name' ? triggerName : null
+            : id === 'ai-scope-name' ? triggerName
+              : id === 'ai-scope-short' ? triggerShort : null
     ),
     querySelector: (sel) => (
       sel === '#ai-scope-menu' ? root
         : sel === '#ai-scope-menu-list' ? list
           : sel === '#ai-scope-trigger' ? trigger
             : sel === '#ai-scope-name' ? triggerName
-              : root.querySelector(sel)
+              : sel === '#ai-scope-short' ? triggerShort
+                : root.querySelector(sel)
     ),
   };
 
@@ -195,17 +196,13 @@ test('renderTargetMenu 渲染会话主机范围勾选列表、支持整行点击
   await icons.link(() => {});
   await icons.evaluate();
 
-  const interaction = new vm.SyntheticModule(['popupPosition'], function () {
-    this.setExport('popupPosition', () => ({ left: 0, top: 0, placement: 'top' }));
-  }, { context });
-
   const core = new vm.SyntheticModule(['$', 'api'], function () {
     this.setExport('$', (sel) => doc.querySelector(sel));
     this.setExport('api', async () => ({}));
   }, { context });
 
   const popover = new vm.SyntheticModule(['openAnchoredPopover', 'closeAnchoredPopover', 'positionAnchoredElement'], function () {
-    this.setExport('openAnchoredPopover', ({ el, trigger }) => { el?.classList?.remove('hidden'); trigger?.setAttribute?.('aria-expanded', 'true'); });
+    this.setExport('openAnchoredPopover', ({ el, trigger: t }) => { el?.classList?.remove('hidden'); t?.setAttribute?.('aria-expanded', 'true'); });
     this.setExport('closeAnchoredPopover', () => false);
     this.setExport('positionAnchoredElement', () => null);
   }, { context });
@@ -213,7 +210,6 @@ test('renderTargetMenu 渲染会话主机范围勾选列表、支持整行点击
   const uiMod = await load('../src/modules/ai-agent-ui.js');
   await uiMod.link((specifier) => {
     if (specifier === '../shared/icons.js') return icons;
-    if (specifier === './interaction.js') return interaction;
     if (specifier === './core.js') return core;
     if (specifier === './popover.js') return popover;
     throw new Error('Unknown import: ' + specifier);
@@ -221,184 +217,151 @@ test('renderTargetMenu 渲染会话主机范围勾选列表、支持整行点击
   await uiMod.evaluate();
   const ui = uiMod.namespace;
 
-  // 1. updateTargetBar 更新左下角主机范围按钮
+  // 1. 触发钮：多机摘要在触发钮上显示「N 台主机」，极窄档另有「N 台」
   ui.updateTargetBar({
-    kind: 'single',
-    count: 1,
+    kind: 'multi',
+    count: 3,
     tone: 'connected',
-    displayName: 'web-prod-01',
-    title: '会话可操作主机：web-prod-01',
-    buttonDisabled: false,
+    hostSummary: '3 台可操作',
+    ariaLabel: '会话主机范围: 3 台可操作',
   });
-  assert.equal(triggerName.textContent, 'web-prod-01');
+  assert.equal(triggerName.textContent, '3 台主机');
+  assert.equal(triggerShort.textContent, '3 台');
+  assert.equal(trigger.dataset.count, '3');
   assert.equal(trigger.dataset.empty, 'false');
-  assert.equal(trigger.dataset.count, '1');
 
-  // 2. renderTargetMenu 渲染主机范围勾选清单
   let toggledHost = null;
+  let onlyHost = null;
   let cleared = false;
+  let selectedConnected = false;
+  let selectedCurrent = false;
+  let toggledGroup = null;
+  let toggledFolder = null;
+  let selectedSearchKeys = null;
+  let clearedSearch = false;
   const handlers = {
     onToggleHost: (id) => { toggledHost = id; },
+    onSelectOnlyHost: (id) => { onlyHost = id; },
     onClearHosts: () => { cleared = true; },
+    onSelectConnected: () => { selectedConnected = true; },
+    onSelectCurrentTerminal: () => { selectedCurrent = true; },
+    onToggleGroup: (f, keys) => { toggledGroup = { f, keys }; },
+    onToggleFolderExpand: (f) => { toggledFolder = f; },
+    onSelectSearchResults: (keys) => { selectedSearchKeys = keys; },
+    onClearSearch: () => { clearedSearch = true; },
   };
 
   ui.renderTargetMenu({
     scope: ['h1'],
     scopeCount: 1,
-    totalCount: 2,
+    totalCount: 3,
     query: '',
     hosts: [
-      { hostId: 'h1', name: 'web-prod-01', address: 'root@10.0.1.11', checked: true, status: 'connected' },
-      { hostId: 'h2', name: 'db-prod-02', address: 'postgres@10.0.1.12', checked: false, status: 'idle' },
-    ],
-  }, handlers);
-
-  const hostRows = root.querySelectorAll('.ai-target-host');
-  assert.equal(hostRows.length, 2, '渲染 2 台主机行');
-  assert.equal(hostRows[0].getAttribute('role'), 'switch', '主机行是开关，不再是勾选框');
-  assert.equal(hostRows[0].getAttribute('aria-checked'), 'true');
-  assert.ok(hostRows[0].classList.contains('is-on'));
-  assert.equal(hostRows[1].getAttribute('aria-checked'), 'false');
-  // 开关外观只有 off / on / connecting / half 四种；勾选行 = on，未勾选 = off
-  assert.equal(hostRows[0].querySelector('.ai-pick-sw')?.dataset.state, 'on');
-  assert.equal(hostRows[1].querySelector('.ai-pick-sw')?.dataset.state, 'off');
-  assert.equal(hostRows[1].querySelector('.ai-pick-sw').getAttribute('aria-hidden'), 'true', '轨道是装饰，语义在行上');
-
-  // 3. 点击第 2 台主机行触发 onToggleHost('h2')
-  hostRows[1].click();
-  assert.equal(toggledHost, 'h2');
-
-  // 4. 点击清空按钮触发 onClearHosts
-  const clearBtn = root.querySelector('.ai-target-hosts-clear');
-  assert.ok(clearBtn, '存在清空按钮');
-  clearBtn.click();
-  assert.equal(cleared, true);
-
-  // 5. P5 / A6 重做：按目录分组 + 三态方框 + 搜索扁平化（D1–D4）
-  let toggledFolder = null;
-  let toggledGroup = null;
-  let selectedSearchKeys = null;
-  let clearedSearch = false;
-  let doneClicked = false;
-  const p5Handlers = {
-    onToggleHost: (id) => { toggledHost = id; },
-    onToggleFolderExpand: (f) => { toggledFolder = f; },
-    onToggleGroup: (f, keys) => { toggledGroup = { f, keys }; },
-    onSelectSearchResults: (keys) => { selectedSearchKeys = keys; },
-    onClearSearch: () => { clearedSearch = true; },
-    onDone: () => { doneClicked = true; },
-  };
-
-  ui.renderTargetMenu({
-    scope: ['h1', 'h2', 'h5'],
-    scopeCount: 3,
-    selectedNames: ['web-prod-01', 'db-prod-02', 'staging-01'],
-    totalCount: 6,
-    groupCount: 2,
-    query: '',
-    hosts: [
-      { hostId: 'h1', name: 'web-prod-01', group: '生产环境', address: '10.0.1.11 · root', checked: true },
-      { hostId: 'h2', name: 'db-prod-02', group: '生产环境', address: '10.0.1.25 · root', checked: true },
-      { hostId: 'h3', name: 'cache-redis-03', group: '生产环境', address: '10.0.1.30 · root', checked: false },
-      { hostId: 'h4', name: 'mq-worker-04', group: '生产环境', address: '10.0.1.41 · root', checked: false, unreachable: true, errorText: '连接超时' },
-      { hostId: 'h5', name: 'staging-01', group: '测试环境', address: '10.0.2.11 · deploy', checked: true },
-      { hostId: 'h6', name: 'staging-02', group: '测试环境', address: '10.0.2.12 · deploy', checked: false },
+      { hostId: 'h1', name: 'web-prod-01', group: '生产环境', address: '10.0.1.11 · root', checked: true, connected: true, tags: ['prod'], aiAccess: 'allowed' },
+      { hostId: 'h2', name: 'db-prod-02', group: '生产环境', address: '10.0.1.25 · root', checked: false, connected: false, tags: ['prod'], aiAccess: 'manual' },
+      { hostId: 'h3', name: 'cache-03', group: '测试环境', address: '10.0.2.30 · root', checked: false, connected: false, aiAccess: 'deny' },
     ],
     groups: [
       {
-        name: '生产环境',
-        keys: ['h1', 'h2', 'h3', 'h4'],
-        hosts: [
-          { hostId: 'h1', name: 'web-prod-01', group: '生产环境', address: '10.0.1.11 · root', checked: true },
-          { hostId: 'h2', name: 'db-prod-02', group: '生产环境', address: '10.0.1.25 · root', checked: true },
-          { hostId: 'h3', name: 'cache-redis-03', group: '生产环境', address: '10.0.1.30 · root', checked: false },
-          { hostId: 'h4', name: 'mq-worker-04', group: '生产环境', address: '10.0.1.41 · root', checked: false, unreachable: true, errorText: '连接超时' },
-        ],
-        totalCount: 4,
-        selectedCount: 2,
-        state: 'part',
-        expanded: true,
+        name: '生产环境', keys: ['h2'], totalCount: 1, selectedCount: 0, state: 'none', expanded: true,
+        hosts: [{ hostId: 'h2', name: 'db-prod-02', group: '生产环境', address: '10.0.1.25 · root', checked: false, tags: ['prod'], aiAccess: 'manual' }],
       },
       {
-        name: '测试环境',
-        keys: ['h5', 'h6'],
-        hosts: [
-          { hostId: 'h5', name: 'staging-01', group: '测试环境', address: '10.0.2.11 · deploy', checked: true },
-          { hostId: 'h6', name: 'staging-02', group: '测试环境', address: '10.0.2.12 · deploy', checked: false },
-        ],
-        totalCount: 2,
-        selectedCount: 1,
-        state: 'part',
-        expanded: false,
+        name: '测试环境', keys: ['h3'], totalCount: 1, selectedCount: 0, state: 'none', expanded: true,
+        hosts: [{ hostId: 'h3', name: 'cache-03', group: '测试环境', address: '10.0.2.30 · root', checked: false, aiAccess: 'deny' }],
       },
     ],
-  }, p5Handlers);
+  }, handlers);
 
-  // 常驻汇总条显示「已选 3 台」及「web-prod-01、db-prod-02 +1」
-  const sumNames = root.querySelector('.ai-pick-sum-names');
-  assert.equal(sumNames.textContent, 'web-prod-01、db-prod-02 +1');
+  // 2 层结构：第一行搜索、第二行快捷；无底栏 / 汇总条 / 滑动开关
+  const rows = list.children.filter((c) => c.classList.contains('ai-pick-search'));
+  assert.equal(rows.length, 1, '存在搜索行');
+  assert.equal(list.children.filter((c) => c.classList.contains('ai-pick-quick')).length, 1, '存在快捷行');
+  assert.equal(root.querySelectorAll('.ai-pick-foot').length, 0, '底栏已移除');
+  assert.equal(root.querySelectorAll('.ai-pick-sum').length, 0, '汇总条已移除');
+  assert.equal(root.querySelectorAll('.ai-pick-done').length, 0, '「完成」钮已移除');
+  assert.equal(root.querySelectorAll('.ai-pick-sw').length, 0, '滑动开关已移除');
 
-  // 渲染 2 个目录行，第一个展开显示 4 台主机，第二个折叠不渲染子主机
+  // 已连接置顶 + 其他主机目录：h1 只在已连接组出现一次
+  const hostRows = root.querySelectorAll('.ai-pick-host-v2');
+  assert.equal(hostRows.length, 3, '3 台主机各一行');
+  assert.equal(hostRows.filter((r) => r.dataset.hostId === 'h1').length, 1, '已连接主机不重复出现在目录组');
+  assert.equal(root.querySelectorAll('.ai-pick-group-title').length, 2, '已连接 / 其他主机目录 两条分组头');
+  assert.equal(root.querySelectorAll('.ai-pick-group-title')[0].textContent, '已连接');
+  assert.equal(root.querySelectorAll('.ai-pick-group-title')[1].textContent, '其他主机目录');
+
+  // 主机行：全局自定义复选框 + 真实状态点 + 徽标
+  const rowOf = (id) => root.querySelector(`.ai-pick-host-v2[data-host-id="${id}"]`);
+  assert.equal(rowOf('h1').getAttribute('role'), 'checkbox');
+  assert.equal(rowOf('h1').getAttribute('aria-checked'), 'true');
+  assert.equal(rowOf('h1').querySelector('.ai-pick-chk').checked, true, '勾选态同步到复选框');
+  assert.ok(rowOf('h1').querySelector('.ai-pick-dot').classList.contains('connected'), '已连接绿点');
+  assert.ok(rowOf('h1').querySelectorAll('.ai-pick-badge').some((b) => b.classList.contains('prod')), 'prod 环境徽标');
+  assert.ok(rowOf('h2').querySelectorAll('.ai-pick-badge').some((b) => b.classList.contains('manual')), '仅手动策略徽标');
+  assert.ok(rowOf('h2').querySelector('.ai-pick-dot').classList.contains('off'), '未连接主机不得误显绿点（B-2）');
+  assert.equal(rowOf('h3').querySelector('.ai-pick-chk').disabled, true, '禁止 AI 的主机禁选');
+  assert.equal(rowOf('h3').getAttribute('aria-disabled'), 'true');
+
+  // 单击行勾选；「仅选」切单机；双击切单机
+  rowOf('h2').click();
+  assert.equal(toggledHost, 'h2', '单击行触发勾选');
+  rowOf('h2').querySelector('.ai-pick-only').click();
+  assert.equal(onlyHost, 'h2', '悬停「仅选」只留这一台');
+  rowOf('h2').dblclick();
+  assert.equal(onlyHost, 'h2', '双击行=仅选');
+
+  // 快捷行：当前终端 / 已连接 / 纯对话
+  const quickBtns = root.querySelectorAll('.ai-pick-quick-btn');
+  const quickBtn = (action) => quickBtns.find((b) => b.dataset.scopeAction === action);
+  quickBtn('current-terminal').click();
+  assert.equal(selectedCurrent, true);
+  quickBtn('select-connected').click();
+  assert.equal(selectedConnected, true);
+  quickBtn('clear').click();
+  assert.equal(cleared, true);
+
+  // 目录行：点行展开、点三态复选框整目录全选
   const dirRows = root.querySelectorAll('.ai-pick-dir');
-  assert.equal(dirRows.length, 2);
-  assert.equal(root.querySelectorAll('.ai-pick-host').length, 4);
-
-  // 点击目录行触发 onToggleFolderExpand，点击三态方框触发 onToggleGroup
+  assert.equal(dirRows.length, 2, '其他主机目录：生产环境 / 测试环境');
   dirRows[1].click();
   assert.equal(toggledFolder, '测试环境');
-  // P2：目录行三态方框 → 开关（half 外观 + checkbox 的 mixed 语义）
-  const dirBoxes = root.querySelectorAll('.ai-pick-dir-sw');
-  assert.equal(dirBoxes[0].dataset.state, 'half');
-  assert.equal(dirBoxes[0].getAttribute('role'), 'checkbox');
-  assert.equal(dirBoxes[0].getAttribute('aria-checked'), 'mixed');
-  dirBoxes[0].click();
-  assert.equal(toggledGroup.f, '生产环境');
-  assert.deepEqual([...toggledGroup.keys], ['h1', 'h2', 'h3', 'h4']);
+  const dirChk = dirRows[1].querySelector('.ai-pick-dir-chk');
+  assert.equal(dirChk.dataset.state, 'none');
+  dirChk.click();
+  assert.deepEqual([...toggledGroup.keys], ['h3']);
 
-  // P2：主机行开关只有 off / on / connecting / half 四种外观；
-  // error / dropped 一律按 off 渲染，不再有专属类名与专属配色。
-  const swOf = (id) => root.querySelector(`.ai-pick-host[data-host-id="${id}"]`)?.querySelector('.ai-pick-sw');
-  assert.equal(swOf('h1').dataset.state, 'on', '已勾选 → on');
-  assert.equal(swOf('h3').dataset.state, 'off', '未勾选 → off');
-  assert.equal(swOf('h4').dataset.state, 'off', '不可达主机也按 off 渲染');
-  assert.ok(!/[\s"]error[\s"]/.test(swOf('h4').className), '不得给失败行开关加 error 类');
-  assert.ok(!/[\s"]dropped[\s"]/.test(swOf('h4').className), '不得给断线行开关加 dropped 类');
-  assert.equal(root.querySelectorAll('.ai-pick-box').length, 0, '旧勾选框节点已移除');
-
-  // P3：连接中的主机还没进范围，开关也要显示 connecting（而不是 off），行内提示「连接中…」
+  // 已选胶囊条：范围 ≥ 2 台才出现，点 × 立即取消
   ui.renderTargetMenu({
-    scope: [],
-    scopeCount: 0,
-    totalCount: 1,
-    groupCount: 1,
+    scope: ['h1', 'h2'],
+    scopeCount: 2,
+    totalCount: 3,
+    query: '',
     hosts: [
-      { hostId: 'h9', name: 'k8s-node-09', group: '客户机房-南京', address: '10.0.3.9 · root', checked: false, connectState: 'connecting' },
+      { hostId: 'h1', name: 'web-prod-01', group: '生产环境', address: '10.0.1.11 · root', checked: true, connected: true },
+      { hostId: 'h2', name: 'db-prod-02', group: '生产环境', address: '10.0.1.25 · root', checked: true, connected: false },
+      { hostId: 'h3', name: 'cache-03', group: '测试环境', address: '10.0.2.30 · root', checked: false },
     ],
-  }, p5Handlers);
-  const connecting = root.querySelector('.ai-pick-host[data-host-id="h9"]');
-  assert.equal(connecting.querySelector('.ai-pick-sw').dataset.state, 'connecting', '连接中即使未勾选也显示 connecting');
-  assert.equal(connecting.getAttribute('aria-checked'), 'false', '连接中语义上尚未加入范围');
-  assert.equal(connecting.querySelector('.ai-pick-host-meta').textContent, '连接中…');
+  }, handlers);
+  const chips = root.querySelectorAll('.ai-pick-chip');
+  assert.equal(chips.length, 2, '已选 2 台 → 2 颗胶囊');
+  chips[0].querySelector('.ai-pick-chip-x').click();
+  assert.equal(toggledHost, 'h1', '胶囊 × 立即取消该主机');
 
-  // 点击底栏「完成」按钮触发 onDone
-  root.querySelector('.ai-pick-done').click();
-  assert.equal(doneClicked, true);
-
-  // 搜索态（D2）：扁平展示 + 面包屑 + 全选结果
+  // 搜索态：扁平结果 + 面包屑 + 全选结果 + 清空
   ui.renderTargetMenu({
     scope: ['h1'],
     scopeCount: 1,
-    totalCount: 6,
-    groupCount: 2,
+    totalCount: 3,
     query: 'prod',
     hosts: [
-      { hostId: 'h1', name: 'web-prod-01', group: '生产环境', address: '10.0.1.11 · root', checked: true },
+      { hostId: 'h1', name: 'web-prod-01', group: '生产环境', address: '10.0.1.11 · root', checked: true, connected: true },
       { hostId: 'h2', name: 'db-prod-02', group: '生产环境', address: '10.0.1.25 · root', checked: false },
     ],
-  }, p5Handlers);
+  }, handlers);
   assert.equal(root.querySelectorAll('.ai-pick-dir').length, 0, '搜索态不显示目录行');
-  assert.equal(root.querySelectorAll('.ai-pick-host').length, 2, '搜索态扁平显示匹配主机');
-  assert.equal(root.querySelector('.ai-pick-crumb').textContent, '生产环境 ›');
+  assert.equal(root.querySelectorAll('.ai-pick-host-v2').length, 2, '搜索态扁平显示匹配主机');
+  assert.equal(root.querySelector('.ai-pick-host-v2[data-host-id="h1"]').querySelector('.ai-pick-host-meta').textContent, '生产环境 ›');
+  assert.equal(root.querySelectorAll('.ai-pick-chip').length, 0, '搜索态隐藏已选胶囊条，省出结果高度');
   root.querySelector('.ai-pick-select-results').click();
   assert.deepEqual([...selectedSearchKeys], ['h1', 'h2']);
   root.querySelector('.ai-pick-qx').click();

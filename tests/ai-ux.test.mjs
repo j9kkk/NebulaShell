@@ -1896,7 +1896,7 @@ test('empty scope sends as plain chat without tools (F6)', async () => {
   await p;
 });
 
-test('ai drawer rows: empty scope shows 纯对话; 1 host shows host name; multi scope shows N 台可操作 (F16)', async () => {
+test('ai drawer rows: empty scope shows 纯对话; 1 host shows host name; multi scope shows 首台 +N (F16)', async () => {
   const { ai, $, state } = await setup();
   state.hosts = [
     { id: 'h1', name: 'web-prod-01', host: '10.0.1.11' },
@@ -1941,8 +1941,9 @@ test('ai drawer rows: empty scope shows 纯对话; 1 host shows host name; multi
 
   const rowMulti = rowOf(thMulti.id);
   assert.ok(rowMulti);
-  assert.match(rowHtml(rowMulti), /ai-drawer-host-tag/, '多主机 scope 显示数量标签');
-  assert.match(rowHtml(rowMulti), /3 台可操作/);
+  assert.match(rowHtml(rowMulti), /ai-drawer-host-tag/, '多主机 scope 显示首台 +N 标签');
+  assert.match(rowHtml(rowMulti), /web-prod-01 \+2/, '多机行显示「首台 +N」');
+  assert.match(rowHtml(rowMulti), /dot idle/, '全部未连接 → 灰点');
   assert.match(rowHtml(rowMulti), /生成中/, 'busy 对话在行内标出生成中');
 });
 
@@ -2311,4 +2312,50 @@ test('#rp-diag-ai:诊断请求携带 #rp-diag-raw 原始错误快照', async () 
   assert.match(prompt, /Connection refused/);
   ai.aiFinishHolder({ requestId: state.aiThreads.get(state.activeThreadId).req.id, finishReason: 'stop' });
   await p;
+});
+
+test('P0 多机空态:范围 ≥ 2 台时切「多机协同」3 卡并显示 首台、次台 +M', async () => {
+  const { ai, $, state } = await setup();
+  $('#ai-drawer').classList.add('hidden');
+  state.hosts = [
+    { id: 'h1', name: 'web-prod-01', host: '10.0.1.11' },
+    { id: 'h2', name: 'db-prod-02', host: '10.0.1.12' },
+    { id: 'h3', name: 'cache-redis-03', host: '10.0.2.21' },
+  ];
+  const th = ai.createAiThread({ title: '多机空态', scope: ['h1', 'h2', 'h3'] });
+  ai.switchAiThread(th.id);
+  ai.refreshAiEmptyGuide();
+
+  const guide = th.containerEl.children.find((c) => c.className === 'ai-empty-guide');
+  assert.ok(guide, '多机空对话也渲染引导卡');
+  assert.match(guide.innerHTML, /多机协同 · 已选 3 台（web-prod-01、db-prod-02 \+1）/, '抬头按首台、次台 +M 展示');
+  const prompts = guide.children.find((c) => c.className === 'ai-empty-prompts');
+  assert.equal(prompts.children.length, 3, '多机态恰好 3 张专属卡');
+  assert.match(prompts.children[0].innerHTML, /横向对比负载与磁盘/);
+  assert.match(prompts.children[1].innerHTML, /跨机检查统一服务状态/);
+  assert.match(prompts.children[2].innerHTML, /比对关键配置文件差异/);
+});
+
+test('P0 抽屉全主机搜索:范围内任一主机名/标签都能命中该会话', async () => {
+  const { ai, $, state } = await setup();
+  state.hosts = [
+    { id: 'h1', name: 'web-prod-01', host: '10.0.1.11', tags: ['prod'] },
+    { id: 'h2', name: 'db-prod-02', host: '10.0.1.12', tags: ['prod'] },
+    { id: 'h3', name: 'cache-redis-03', host: '10.0.2.21' },
+  ];
+  const multi = ai.createAiThread({ title: '跨主机排查', scope: ['h1', 'h2'] });
+  ai.createAiThread({ title: '缓存排查', scope: ['h3'] });
+  ai.openAiDrawer();
+  const list = $('#ai-drawer-list');
+  const rows = () => list.children.filter((c) => (c.className || '').includes('ai-drawer-row'));
+  ai.renderAiDrawer('db-prod-02');
+  assert.equal(rows().length, 1, '按第二台主机名搜索命中多机会话');
+  assert.equal(rows()[0].dataset.threadId, multi.id);
+  ai.renderAiDrawer('cache-redis');
+  assert.equal(rows().length, 1, '按另一台主机名命中对应会话');
+  ai.renderAiDrawer('prod');
+  assert.equal(rows().length, 1, '按主机标签索引命中多机会话');
+  assert.equal(rows()[0].dataset.threadId, multi.id);
+  ai.renderAiDrawer('不会命中');
+  assert.match(list.innerHTML, /未找到匹配的对话/, '精确搜索空态文案不变');
 });

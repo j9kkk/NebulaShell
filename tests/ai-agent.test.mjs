@@ -412,3 +412,118 @@ test('P6 确认卡临时改派目标主机：在确认卡将主机从 web-prod-0
   assert.ok(stepUpdates.some((u) => u.hostName === 'db-prod-02' && u.hostKey === 'h-db-02'));
   assert.equal(summaries[0].execs[0].host, 'db-prod-02');
 });
+
+// ---------------------------------------------------------------
+// P0 多主机：批量确认 / prod 独立确认 / 只读并发 / sudo 缓存隔离
+// ---------------------------------------------------------------
+
+test('批量确认：同一命令在多台非 prod 主机合并一张卡，取消的主机按跳过收束', async () => {
+  const batches = [];
+  const confirms = [];
+  const { ctx, chats, execs } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'uptime', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'uptime', host: 'dev-2' }),
+        call('c', 'exec', { cmd: 'uptime', host: 'dev-3' }),
+      ],
+    }, { content: 'ok' }],
+    scopeHosts: [
+      { name: 'dev-1', tags: ['dev'] },
+      { name: 'dev-2', tags: ['dev'] },
+      { name: 'dev-3', tags: ['dev'] },
+    ],
+    onExec: (req) => (req.confirmed
+      ? { status: 'done', output: 'up', exitCode: 0, decision: 'confirmed' }
+      : { status: 'needs-confirm', tier: 'normal' }),
+    adapter: {
+      requestBatchConfirm: async (p) => { batches.push(p); return { decision: 'run', hosts: ['dev-1', 'dev-3'] }; },
+      requestConfirm: async () => { confirms.push(1); return { decision: 'run' }; },
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(batches.length, 1, '同一命令跨 3 台非 prod 主机合并为一张批量卡');
+  assert.equal(batches[0].cmd, 'uptime');
+  assert.deepEqual([...batches[0].hosts].sort(), ['dev-1', 'dev-2', 'dev-3']);
+  assert.equal(confirms.length, 0, '批量卡确认后不再逐台弹确认卡');
+  assert.deepEqual(execs.filter((e) => e.confirmed).map((e) => e.args.host).sort(), ['dev-1', 'dev-3']);
+  const results = chats[1].messages.filter((m) => m.role === 'tool');
+  assert.equal(results.length, 3);
+  assert.match(results[1].content, /用户拒绝执行该命令/, '批量卡上取消的主机回填为跳过');
+  assertPaired(ctx.thread.history);
+});
+
+test('prod 主机命令不打包：任何一台是 prod 就逐台独立确认', async () => {
+  const batches = [];
+  const confirms = [];
+  const { ctx, execs } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'systemctl status nginx', host: 'web-prod-01' }),
+        call('b', 'exec', { cmd: 'systemctl status nginx', host: 'dev-1' }),
+      ],
+    }, { content: 'ok' }],
+    scopeHosts: [
+      { name: 'web-prod-01', tags: ['prod'] },
+      { name: 'dev-1', tags: ['dev'] },
+    ],
+    onExec: (req) => (req.confirmed
+      ? { status: 'done', output: 'active', exitCode: 0, decision: 'confirmed' }
+      : { status: 'needs-confirm', tier: 'normal' }),
+    adapter: {
+      requestBatchConfirm: async (p) => { batches.push(p); return { decision: 'run', hosts: p.hosts }; },
+      requestConfirm: async (p) => { confirms.push(p.step?.hostName || p.cmd); return { decision: 'run' }; },
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(batches.length, 0, '含 prod 的组严禁打包');
+  assert.equal(confirms.length, 2, 'prod 与普通主机各自独立确认');
+  assert.equal(execs.filter((e) => e.confirmed).length, 2);
+});
+
+test('只读工具并发上限 5，结果按调用顺序回填', async () => {
+  let inflight = 0;
+  let peak = 0;
+  const toolCalls = Array.from({ length: 6 }, (_, i) => call('r' + i, 'read_file', { path: '/f' + i }));
+  const { ctx, chats } = harness({
+    rounds: [{ toolCalls }, { content: 'ok' }],
+    onExec: async (req) => {
+      inflight += 1;
+      peak = Math.max(peak, inflight);
+      await new Promise((r) => setTimeout(r, 5));
+      inflight -= 1;
+      return { status: 'done', output: 'file ' + req.args.path, exitCode: 0 };
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(peak, 5, '只读并发上限 5');
+  const results = chats[1].messages.filter((m) => m.role === 'tool');
+  assert.deepEqual(results.map((r) => (/file \/f(\d)/.exec(r.content) || [])[1]), ['0', '1', '2', '3', '4', '5'],
+    '结果仍按调用顺序回填');
+});
+
+test('sudo 缓存按目标主机会话隔离（B-4）：两台主机各问一次，互不串用', async () => {
+  const cache = new Map();
+  const prompts = [];
+  const { ctx } = harness({
+    rounds: [{
+      toolCalls: [
+        call('a', 'exec', { cmd: 'sudo ls', host: 'dev-1' }),
+        call('b', 'exec', { cmd: 'sudo id', host: 'dev-2' }),
+      ],
+    }, { content: 'ok' }],
+    sudoCache: cache,
+    scopeHosts: [{ name: 'dev-1', tags: ['dev'] }, { name: 'dev-2', tags: ['dev'] }],
+    sessionIdForHost: (h) => (String(h).includes('dev-1') ? 'sess-1' : (String(h).includes('dev-2') ? 'sess-2' : null)),
+    onExec: (req) => (req.sudoPassword
+      ? { status: 'done', output: 'root', exitCode: 0 }
+      : { status: 'needs-sudo-password', host: req.args.host }),
+    adapter: {
+      requestSudoPassword: async (p) => { prompts.push(p.host); return { password: 'pw', remember: true }; },
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.deepEqual(prompts, ['dev-1', 'dev-2'], '两台主机各自弹一次 sudo，不串用缓存');
+  assert.equal(cache.get('sess-1'), 'pw');
+  assert.equal(cache.get('sess-2'), 'pw');
+});

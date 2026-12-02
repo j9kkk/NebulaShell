@@ -888,12 +888,12 @@ async function aiCommandBlockRegressions() {
   const openTargetMenu = () => evalJs(`const m = document.querySelector('#ai-scope-menu');
     if (m.classList.contains('hidden')) document.querySelector('#ai-scope-trigger').click();
     return 1`);
-  const clearTargetScope = () => evalJs(`const b = document.querySelector('#ai-scope-menu .ai-pick-clear');
+  const clearTargetScope = () => evalJs(`const b = document.querySelector('#ai-scope-menu .ai-pick-quick-right');
     if (b) b.click();
     return 1`);
   const selectAllTargetScope = () => evalJs(`for (const d of document.querySelectorAll('#ai-scope-menu .ai-pick-dir')) {
-      const box = d.querySelector('.ai-pick-dir-box');
-      if (d.getAttribute('aria-checked') !== 'true' && box) box.click();
+      const box = d.querySelector('.ai-pick-dir-chk');
+      if (box && box.dataset.state !== 'all') box.click();
     }
     return 1`);
   const targetName = () => evalJs(`return document.querySelector('#ai-scope-name')?.textContent || ''`);
@@ -963,12 +963,14 @@ async function aiHostToolRegressions() {
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     const menuShape = asObj(await evalJs(`return JSON.stringify({
       hasSearch: !!document.querySelector('#ai-scope-menu .ai-pick-search .inp'),
-      hasSelbar: !!document.querySelector('#ai-scope-menu .ai-pick-selbar'),
+      hasQuick: !!document.querySelector('#ai-scope-menu .ai-pick-quick [data-scope-action="clear"]'),
       dirs: document.querySelectorAll('#ai-scope-menu .ai-pick-dir').length,
       foot: !!document.querySelector('#ai-scope-menu .ai-pick-foot'),
+      legacySwitch: !!document.querySelector('#ai-scope-menu .ai-pick-sw'),
+      chk: document.querySelectorAll('#ai-scope-menu input.ai-pick-chk').length,
     })`));
-    check('T-TM2 主机范围选择器结构齐备:搜索行 + 已选汇总条 + 目录分组列表 + 底栏',
-      menuShape.hasSearch && menuShape.hasSelbar && menuShape.dirs >= 1 && menuShape.foot,
+    check('T-TM2 主机范围选择器 2 层极简:搜索行 + 快捷行 + 目录三态复选框,底栏/滑动开关已移除',
+      menuShape.hasSearch && menuShape.hasQuick && menuShape.chk >= 1 && !menuShape.foot && !menuShape.legacySwitch,
       JSON.stringify(menuShape));
 
     // T-AT9a:点「清空」切到纯对话(0 台可操作)→ 主机钮「未选主机」,执行档位钮隐藏并显示「纯对话 · 不调用主机工具」。
@@ -996,7 +998,7 @@ async function aiHostToolRegressions() {
     await openTargetMenu();
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     await selectAllTargetScope();
-    await evalJs(`document.querySelector('#ai-scope-menu .ai-pick-done')?.click(); return 1`);
+    await evalJs(`document.querySelector('#ai-scope-trigger')?.click(); return 1`);
     await waitEval(`return document.querySelector('#ai-mode-trigger')?.dataset?.mode`, 'manual');
     // 范围落盘要过一次 IPC,主机钮文案在回复到达后才更新;同步读会读到上一帧的
     // 「未选主机」(慢渲染/软件 GL 环境下必然踩到)。这里退化为有上限的轮询,

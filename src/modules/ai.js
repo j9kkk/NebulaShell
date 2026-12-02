@@ -824,6 +824,15 @@ const EMPTY_GUIDES = {
       { icon: 'sparkles', t: '梳理排障思路', d: '从现象到验证步骤', prompt: '我把现象描述一下，请给出一步步的排障思路与验证命令：\n' },
     ],
   },
+  // 多机协同：范围 ≥ 2 台时用跨机对比/联调任务替代单机排障卡。
+  multi: {
+    sub: '多机协同 · 结果会按主机对齐汇总',
+    cards: [
+      { icon: 'activity', t: '横向对比负载与磁盘', d: '按主机对齐 CPU / IO / 磁盘占用', prompt: '请横向对比所选主机的负载与磁盘占用：CPU、内存、磁盘使用率和 IO 等指标按主机列成对照表。' },
+      { icon: 'server', t: '跨机检查统一服务状态', d: '同一服务的进程与端口逐台核对', prompt: '逐台检查所选主机上统一服务的运行状态：进程、监听端口与最近的错误日志，最后按主机汇总差异。' },
+      { icon: 'file', t: '比对关键配置文件差异', d: '同一路径的配置逐台 diff', prompt: '请比对所选主机上关键配置文件的差异：先读取同一路径的配置文件，再按主机列出差异项与影响。' },
+    ],
+  },
 };
 
 /// 空对话引导卡的挂载点:只在「当前会话没有任何消息且未在生成」时存在,
@@ -845,10 +854,14 @@ export function refreshAiEmptyGuide() {
 function buildEmptyGuide(thread) {
   const scope = threadScope(thread, state.hosts);
   const hostMode = scope.length > 0;
-  const preset = hostMode ? EMPTY_GUIDES.host : EMPTY_GUIDES.chat;
-  const head = hostMode
-    ? `已关联 ${scopeSummary(scope, state.hosts).label || thread.hostName || scope[0]}`
-    : '纯对话';
+  const multiMode = scope.length >= 2;
+  const preset = multiMode ? EMPTY_GUIDES.multi : (hostMode ? EMPTY_GUIDES.host : EMPTY_GUIDES.chat);
+  const summary = scopeSummary(scope, state.hosts);
+  const names = scope.map((k) => hostLabelOf((state.hosts || []).find((h) => hostKeyOf(h) === k)) || k);
+  // 多机抬头：首台、次台 +M（与抽屉行「首台 +N」同一套口径）
+  const head = multiMode
+    ? `多机协同 · 已选 ${scope.length} 台（${names.slice(0, 2).join('、')}${names.length > 2 ? ` +${names.length - 2}` : ''}）`
+    : (hostMode ? `已关联 ${summary.label || thread.hostName || scope[0]}` : '纯对话');
   const el = document.createElement('div');
   el.className = 'ai-empty-guide';
   el.innerHTML = '<div class="ai-empty-head">'
@@ -963,7 +976,16 @@ export function renderAiDrawer(kw = '') {
   const query = (kw || '').trim().toLowerCase();
   const allThreads = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   const filtered = query
-    ? allThreads.filter((th) => `${th.title || ''} ${th.hostName || ''}`.toLowerCase().includes(query))
+    ? allThreads.filter((th) => {
+      // 全主机搜索：标题、当前主机名，以及范围内任一主机的名称/地址/标签都参与匹配。
+      const scopeKeys = threadScope(th, state.hosts);
+      const hostText = scopeKeys.map((k) => {
+        const h = (state.hosts || []).find((x) => hostKeyOf(x) === k);
+        if (!h) return k;
+        return [h.name, h.host, h.ip, ...(Array.isArray(h.tags) ? h.tags : [])].filter(Boolean).join(' ');
+      }).join(' ');
+      return `${th.title || ''} ${th.hostName || ''} ${hostText}`.toLowerCase().includes(query);
+    })
     : allThreads;
 
   // 抽屉头计数:过滤态显示「命中 / 总数」,与列表内容始终对得上。
@@ -1083,16 +1105,36 @@ function buildThreadRow(th, activeId) {
   return row;
 }
 
-/// 行内范围标签:纯对话 / 单主机名 / N 台可操作。无外框、极轻,不再当徽标堆。
+/// 行内范围标签:纯对话 / 单主机名 / 「首台 +N」+ 三色状态点。无外框、极轻。
 function scopeTagHtml(th, msgCount) {
   const sc = threadScope(th, state.hosts);
   if (!sc.length) return '<span class="ai-drawer-host-tag chat"><span class="t">纯对话</span></span>';
+  const connectedKeys = new Set(
+    [...(state.sessions?.values?.() || [])]
+      .filter((s) => s?.status === 'connected')
+      .map((s) => hostKeyOf(s?.host))
+      .filter(Boolean),
+  );
+  for (const link of state.aiLinks?.values?.() || []) {
+    if (link?.status === 'connected' && (link.hostKey || link.hostId)) connectedKeys.add(link.hostKey || link.hostId);
+  }
+  const isConn = (k) => connectedKeys.has(k);
   if (sc.length === 1) {
     const hName = scopeSummary(sc, state.hosts).label || th.hostName || sc[0];
-    const isHostConnected = [...(state.sessions?.values?.() || [])].some((s) => s?.status === 'connected' && hostKeyOf(s.host) === sc[0]);
-    return `<span class="ai-drawer-host-tag" title="主机范围: ${escapeHtml(hName)}"><span class="dot ${isHostConnected ? 'connected' : 'idle'}"></span><span class="t">${escapeHtml(hName)}</span></span>`;
+    return `<span class="ai-drawer-host-tag" title="主机范围: ${escapeHtml(hName)}"><span class="dot ${isConn(sc[0]) ? 'connected' : 'idle'}"></span><span class="t">${escapeHtml(hName)}</span></span>`;
   }
-  return `<span class="ai-drawer-host-tag" title="会话可操作范围"><span class="dot connected"></span><span class="t">${sc.length} 台可操作</span></span>`;
+  // 多机：首台 +N；状态点按整体连接态三色（全连绿 / 部分黄 / 全断灰）
+  const firstKey = sc[0];
+  const firstHost = (state.hosts || []).find((h) => hostKeyOf(h) === firstKey);
+  const firstName = (firstHost && (hostLabelOf(firstHost) || firstHost.name)) || th.hostName || firstKey;
+  const joined = sc.filter(isConn).length;
+  const dotCls = joined === sc.length ? 'connected' : (joined > 0 ? 'warn' : 'idle');
+  const label = `${escapeHtml(firstName)} +${sc.length - 1}`;
+  const fullNames = sc.map((k) => {
+    const h = (state.hosts || []).find((x) => hostKeyOf(x) === k);
+    return (h && (hostLabelOf(h) || h.name)) || k;
+  }).join('、');
+  return `<span class="ai-drawer-host-tag multi" title="主机范围: ${escapeHtml(fullNames)}"><span class="dot ${dotCls}"></span><span class="t">${label}</span></span>`;
 }
 
 /// 会话行统一菜单(右键与 ⋯ 共用):重命名 / 清空当前对话(仅活动行) / 删除。
@@ -3661,14 +3703,22 @@ export function openContextPopover() {
     },
   });
   // 锚点在输入区工具行(.ai-composer 内部),按它向上排会压住输入框与引用 chip。
-  // 这里再上推到 composer 之上:浮层底边永远高于输入区顶边 6px。
-  const composer = document.querySelector?.('.ai-composer');
-  const compRect = composer?.getBoundingClientRect?.();
-  const popRect = pop.getBoundingClientRect?.();
-  if (compRect && popRect && pop.style && popRect.bottom > compRect.top - 6) {
-    const nextTop = Math.max(8, popRect.top - (popRect.bottom - (compRect.top - 6)));
-    pop.style.top = `${Math.round(nextTop)}px`;
-  }
+  // 这里直接以「浮层底边 = 输入区顶边 − 8px」重算 top:不依赖 openAnchoredPopover
+  // 的初始落点,极窄/长 chip 场景也不会压到输入框。内容高度在下一帧才稳定,
+  // 所以用 rAF 再校正一次。
+  const repositionAboveComposer = () => {
+    const composer = document.querySelector?.('.ai-composer');
+    const compRect = composer?.getBoundingClientRect?.();
+    const popRect = pop.getBoundingClientRect?.();
+    if (!compRect || !popRect || !pop.style || !popRect.height) return;
+    const maxBottom = compRect.top - 16;
+    if (popRect.bottom > maxBottom) {
+      const nextTop = Math.max(8, Math.round(maxBottom - popRect.height));
+      pop.style.top = `${nextTop}px`;
+    }
+  };
+  repositionAboveComposer();
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(repositionAboveComposer);
 }
 
 export function closeContextPopover() {

@@ -129,10 +129,16 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
         rows.push(splitTableRow(lines[i]));
         i += 1;
       }
-      const cell = (c) => `<td>${inline(esc(c))}</td>`;
-      const headHtml = `<tr>${head.map((c) => `<th>${inline(esc(c))}</th>`).join('')}</tr>`;
+      // 状态列不折行（✓ 成功 / ⚠ 跳过）：列头命中「状态/结果」或单元格以
+      // 状态符号开头时打上 md-cell-status，360px 下不会折成「✓ 成/功」。
+      const statusCols = new Set(
+        head.map((c, ci) => (/状态|结果|status/i.test(String(c)) ? ci : -1)).filter((ci) => ci >= 0),
+      );
+      const STATUS_ICON = /^(?:✓|✗|⚠|⏭|×|√)\s*\S/;
+      const cell = (c, ci) => `<td${statusCols.has(ci) || STATUS_ICON.test(String(c).trim()) ? ' class="md-cell-status"' : ''}>${inline(esc(c))}</td>`;
+      const headHtml = `<tr>${head.map((c, ci) => `<th${statusCols.has(ci) ? ' class="md-cell-status"' : ''}>${inline(esc(c))}</th>`).join('')}</tr>`;
       const bodyHtml = rows
-        .map((r) => `<tr>${head.map((_, ci) => cell(r[ci] ?? '')).join('')}</tr>`)
+        .map((r) => `<tr>${head.map((_, ci) => cell(r[ci] ?? '', ci)).join('')}</tr>`)
         .join('');
       push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`, i < lines.length);
       continue;
