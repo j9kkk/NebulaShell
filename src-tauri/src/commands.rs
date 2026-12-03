@@ -253,9 +253,10 @@ pub fn host_meta_of(host: &serde_json::Value) -> HostMeta {
 }
 
 /// 内部会话(批量执行、AI 多主机链接)不参与会话日志/监控/转发:它们没有终端,
-/// 只是 AI 的执行通道。前缀判定集中在这里,新增用途直接加前缀即可。
+/// 只是 AI 的执行通道。判定(前缀 → 类型)只有 SSH 传输层一个来源,
+/// 这里是唯一的转发出口,别再在别处写字符串前缀。
 fn is_internal_session(sid: &str) -> bool {
-    sid.starts_with("batch-") || sid.starts_with("ailink-")
+    crate::ssh::SessionKind::from_session_id(sid).is_internal()
 }
 
 /// 是否自动记录:批量执行等内部连接不参与;主机单独设置优先于全局开关。
@@ -418,7 +419,11 @@ fn ok(data: Value) -> Result<Value, String> {
 /// 与 `nebula_invoke` 里的分支一一对应，但不依赖 `AppHandle`：单元测试可以直接
 /// 传 `&AppState` 覆盖「写盘/淘汰/清理/脱敏/策略映射」的真实语义，而不必构造
 /// Tauri runtime。返回 `None` 表示该命令需要 UI（系统保存对话框），由调用方继续。
-pub fn ai_data_invoke(state: &AppState, channel: &str, payload: &Value) -> Option<Result<Value, String>> {
+pub fn ai_data_invoke(
+    state: &AppState,
+    channel: &str,
+    payload: &Value,
+) -> Option<Result<Value, String>> {
     Some(match channel {
         // 列表:顺带把生效上限一起给前端,避免两边各读一份配置算出不同结果。
         "ai:threads" => {
@@ -854,6 +859,13 @@ pub async fn nebula_invoke(
                 .as_str()
                 .map(String::from)
                 .unwrap_or_else(uid);
+            // 会话类型由 sessionId 前缀定,payload 可选传 "kind" 做断言(声明与
+            // 前缀不一致就拒绝连接,避免"按终端建连、按内部通道登记"的分裂)。
+            let kind = match crate::ssh::SessionKind::resolve(&session_id, payload["kind"].as_str())
+            {
+                Ok(kind) => kind,
+                Err(e) => return err_msg(e),
+            };
             // 会话日志"连接即录"(J1 自动记录):建在连接之前,登录欢迎信息也能录到。
             // 目录/文件建不了只把错误带给前端(logError),不影响连接本身。
             // 主机元信息在连接成功后缓存(手动开始日志时文件头/文件名要用)
@@ -894,7 +906,7 @@ pub async fn nebula_invoke(
                         return ok(json!({ "sessionId": session_id, "cancelled": true }));
                     };
                     // 监控任务随连接启动(内部会话除外:它们没有终端,不采指标)
-                    if !is_internal_session(&session_id) {
+                    if !kind.is_internal() {
                         state.start_monitor(&app, &session_id);
                         // 清理台账:该主机上可能还挂着上次传输任务的临时文件
                         state
@@ -2034,11 +2046,13 @@ pub async fn nebula_invoke(
         "ai:guard-classify" => ok(crate::ai_tools::guard_classify(&payload)),
 
         // ---- AI 会话历史 / 路径守卫 / 凭据脱敏 ----
-        // 这几条是纯数据分支（不碰 app / 窗口 / 对话框），统一走 ai_data_invoke —— 
+        // 这几条是纯数据分支（不碰 app / 窗口 / 对话框），统一走 ai_data_invoke ——
         // 单元测试可以直接传 &AppState 覆盖，不必构造 Tauri runtime。
         "ai:threads" | "ai:threadsSave" | "ai:threadsDelete" | "ai:threadsClear"
-        | "ai:guard-path" | "ai:redact" => ai_data_invoke(state.inner(), channel.as_str(), &payload)
-            .unwrap_or_else(|| err_msg("未知的 AI 数据命令")),
+        | "ai:guard-path" | "ai:redact" => {
+            ai_data_invoke(state.inner(), channel.as_str(), &payload)
+                .unwrap_or_else(|| err_msg("未知的 AI 数据命令"))
+        }
         // 导出 Markdown:测试模式落 NEBULA_TEST_SAVE_PATH(由 ai_data_invoke 处理)，
         // 否则走系统保存对话框。
         "ai:threadsExport" => {
