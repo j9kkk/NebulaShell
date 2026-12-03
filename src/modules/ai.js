@@ -604,11 +604,13 @@ export function recordThreadEntry(thread, entry) {
 export function messageEntryOf(text, { role = 'user', mentions = [], chips = [], at } = {}) {
   const chipMeta = (chips || []).filter((c) => c && c.type === 'chip').map((c) => ({
     kind: c.kind || 'host',
+    label: c.label || '',
     hostKey: c.hostKey || '',
     hostName: c.hostName || '',
     path: c.path || '',
     size: c.size ?? null,
     redact: !!c.redact,
+    text: c.text || '',
   }));
   return {
     kind: 'message',
@@ -728,6 +730,8 @@ function historyToolNode(entry) {
 }
 
 /// 用户消息里的轻量引用 chip（文件/目录/终端选区/指标快照）在历史回看时也要可见。
+/// 终端选区 / 指标快照恢复持久化的短标签（`>_ 终端选区 · N 行` / `指标快照 · CPU …`），
+/// 不能被主机名覆盖——它们的 hostKey 只是来源主机，可见文案是 label。
 function attachHistoryChips(bubble, chips) {
   if (!bubble || !Array.isArray(chips) || !chips.length) return;
   const body = aiBodyOf(bubble);
@@ -736,9 +740,11 @@ function attachHistoryChips(bubble, chips) {
   wrap.className = 'ai-msg-refs';
   for (const chip of chips) {
     if (!chip) continue;
-    const label = chip.kind === 'host'
-      ? (chip.hostName || chip.hostKey || '')
-      : (chip.path || chip.hostName || chip.hostKey || '');
+    const kind = chip.kind || 'host';
+    let label;
+    if (kind === 'host') label = chip.hostName || chip.hostKey || '';
+    else if (kind === 'term' || kind === 'snap') label = chip.label || chip.text || '';
+    else label = chip.label || chip.path || chip.hostName || chip.hostKey || '';
     const el = createChipElement(document, { ...chip, label });
     if (el) wrap.appendChild(el);
   }

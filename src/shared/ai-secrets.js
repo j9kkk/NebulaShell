@@ -25,7 +25,39 @@ const TOKEN_RES = [
 
 const BEARER_RE = /\b(Bearer|Basic)([ \t]+)([A-Za-z0-9._~+/=-]{8,})/gi;
 const URL_CRED_RE = /(:\/\/)([^\s:/@]+):([^\s@/]+)@/g;
-const KEY_VALUE_RE = /([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential)[A-Za-z0-9_.-]*)([ \t]*[:=][ \t]*)(["']?)([^\s,;&"'<>)\]}]+)\3/gi;
+
+// 键名口径与 Rust `ai_exec_guard::redact::is_secret_key` 逐一对应（改一边必须同步另一边）：
+// 键名包含下列片段、以 `_pwd` / `_pass` 结尾，或键名本身就是 `pass`。
+// 漏掉 `_pwd` / `_pass` / 独立 `pass` 会让 `db_pwd=hunter2` 这类真实口令绕过
+// `ai:redact` IPC 静默明文外发。
+const SECRET_KEY_FRAGMENTS = [
+  'password',
+  'passwd',
+  'passphrase',
+  'secret',
+  'token',
+  'api_key',
+  'apikey',
+  'api-key',
+  'access_key',
+  'accesskey',
+  'private_key',
+  'privatekey',
+  'credential',
+];
+
+export function isSecretKeyName(key) {
+  const raw = String(key ?? '').toLowerCase();
+  if (!raw) return false;
+  return SECRET_KEY_FRAGMENTS.some((frag) => raw.includes(frag))
+    || raw.endsWith('_pwd')
+    || raw.endsWith('_pass')
+    || raw === 'pass';
+}
+
+// 键名本身先粗召回（任意标识符），是否算凭据交给 isSecretKeyName 判定，
+// 这样新增键名只改一处规则、不必再维护易漂移的正则白名单。
+const KEY_VALUE_RE = /([A-Za-z0-9_.-]+)([ \t]*[:=][ \t]*)(["']?)([^\s,;&"'<>)\]}]+)\3/g;
 
 function worthMasking(value) {
   if (!value) return false;
@@ -60,11 +92,25 @@ export function redactSecrets(input) {
     return `${sep}${user}:${SECRET_MASK}@`;
   });
   text = text.replace(KEY_VALUE_RE, (whole, key, sep, quote, value) => {
-    if (!worthMasking(value)) return whole;
+    if (!isSecretKeyName(key) || !worthMasking(value)) return whole;
     count += 1;
     return `${key}${sep}${quote}${SECRET_MASK}${quote}`;
   });
   return { text, count };
+}
+
+/// 扫一遍键值对，确认是否存在「键名像凭据且值可脱敏」的组合（secretKinds 用）。
+function hasSecretKeyValue(raw) {
+  KEY_VALUE_RE.lastIndex = 0;
+  let m;
+  while ((m = KEY_VALUE_RE.exec(raw))) {
+    if (isSecretKeyName(m[1]) && worthMasking(m[4])) {
+      KEY_VALUE_RE.lastIndex = 0;
+      return true;
+    }
+  }
+  KEY_VALUE_RE.lastIndex = 0;
+  return false;
 }
 
 /// 只判定有没有命中（发送前守卫用，不关心脱敏结果）。
@@ -83,7 +129,6 @@ export function secretKinds(input) {
   BEARER_RE.lastIndex = 0;
   if (URL_CRED_RE.test(raw)) kinds.push('URL 口令');
   URL_CRED_RE.lastIndex = 0;
-  if (KEY_VALUE_RE.test(raw)) kinds.push('口令键值');
-  KEY_VALUE_RE.lastIndex = 0;
+  if (hasSecretKeyValue(raw)) kinds.push('口令键值');
   return kinds;
 }

@@ -1382,14 +1382,49 @@ function trimPathSpaces(root) {
     if (!raw) return;
     const m = /(@[^\s:@]{1,64}:)[ \t]+$/.exec(raw);
     if (m) {
-      node.nodeValue = raw.slice(0, m.index) + m[1];
+      rewriteTextKeepingCaret(root, node, raw.slice(0, m.index) + m[1]);
       return;
     }
     const prev = node.previousSibling;
     if (prev?.classList?.contains?.('ai-chip')) {
       const lead = /^[ \t]+:/.exec(raw);
-      if (lead) node.nodeValue = raw.slice(lead[0].length - 1).replace(/^:[ \t]+/, ':');
+      if (lead) {
+        rewriteTextKeepingCaret(root, node, raw.slice(lead[0].length - 1).replace(/^:[ \t]+/, ':'));
+      }
     }
     return;
   }
+}
+
+/// 改写 `Text.nodeValue` 后把 Selection caret 恢复到同一逻辑位置。
+/// 真实 Chromium 里直接赋值 `nodeValue` 会把 selection 坍缩到节点偏移 0（而不是保留
+/// 原 offset），随后 detectPathAtCursor 读到空前缀、二段补全浮层直接失效、继续输入
+/// 还会倒插在 `:` 前面。被删掉的字符都位于 caret 之前，因此按长度差回推即可。
+function rewriteTextKeepingCaret(root, node, next) {
+  const value = String(next ?? '');
+  const before = String(node.nodeValue ?? '');
+  if (before === value) return;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+  let caret = -1;
+  if (win && typeof win.getSelection === 'function') {
+    const sel = win.getSelection();
+    if (sel && sel.rangeCount > 0 && sel.isCollapsed && sel.anchorNode === node) {
+      caret = sel.anchorOffset;
+    }
+  }
+  node.nodeValue = value;
+  if (caret < 0) return;
+  const nextCaret = Math.max(0, Math.min(value.length, caret - Math.max(0, before.length - value.length)));
+  if (win && doc?.createRange) {
+    try {
+      const range = doc.createRange();
+      range.setStart(node, nextCaret);
+      range.setEnd(node, nextCaret);
+      const sel = win.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch { /* mock DOM：无 Range 实现时忽略 */ }
+  }
+  syncComposerState(root);
 }

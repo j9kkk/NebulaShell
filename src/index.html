@@ -312,7 +312,7 @@
             <div class="ai-composer">
               <!-- @ 候选浮层(F9/A2/A3):在 #ai-input 内打单个 @ 立刻弹出,只列当前会话 scope 内主机 -->
               <div id="ai-mention-pop" class="ai-mention-pop hidden" role="listbox" aria-label="引用会话内主机"></div>
-              <div id="ai-input" class="ai-input-ed" contenteditable="true" role="textbox" aria-multiline="true" data-empty="1" data-placeholder="输入 @ 从范围内选主机，或直接提问…"></div>
+              <div id="ai-input" class="ai-input-ed" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" autocorrect="off" autocapitalize="off" data-empty="1" data-placeholder="输入 @ 从范围内选主机，或直接提问…"></div>
               <!-- chip 被移出范围 / 草稿命中凭据时的提示条：有阻断项时展开并禁用发送，二选一后放行。
                    data-mode="scope" 处理失效 chip；data-mode="secret" 处理输入侧凭据脱敏守卫。 -->
               <div id="ai-chip-warn" class="ai-chip-warn hidden" role="alert" hidden data-mode="scope">

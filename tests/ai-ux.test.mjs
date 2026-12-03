@@ -2838,6 +2838,38 @@ test('agent 模式 record:false 时思考 / 工具步骤仍完整落入 entries�
     '本轮 record:false 不写助手消息（由 agent 回合自己补写）');
 });
 
+test('输入 db_pwd=… 的草稿必须先打 ai:redact IPC 并拦下明文外发（第 2 轮评审回归）', async () => {
+  const { ai, $, calls, composer } = await setup((channel, payload) => {
+    if (channel === 'ai:redact') {
+      return { text: payload.text, count: payload.text.includes('db_pwd') ? 1 : 0 };
+    }
+    return { requestId: payload.requestId };
+  });
+  ai.ensureDefaultAiThread();
+  composer.setComposerText('检查一下 db_pwd=' + 'hunter2' + ' 为什么连不上', $('#ai-input'));
+  await ai.aiSend();
+  assert.ok(calls.some((c) => c.channel === 'ai:redact'), 'JS 镜像命中后必须走 Rust 权威检测');
+  assert.equal(calls.some((c) => c.channel === 'ai:chat'), false, '明文口令不得外发');
+  assert.equal($('#ai-chip-warn').dataset.mode, 'secret');
+  assert.equal($('#ai-send').disabled, true, '警示条出现时发送钮同步禁用');
+});
+
+test('messageEntryOf 保留 chip.label（term/snap 历史标签不丢）', async () => {
+  const { ai } = await setup();
+  const entry = ai.messageEntryOf('看下这个', {
+    chips: [
+      { type: 'chip', kind: 'term', label: '>_ 终端选区 · 3 行', text: 'a\nb' },
+      { type: 'chip', kind: 'snap', label: '指标快照 · CPU 96%', text: 'CPU 96%' },
+      { type: 'chip', kind: 'host', hostKey: 'h1', hostName: 'edge-hk-01', label: 'edge-hk-01' },
+    ],
+  });
+  assert.equal(entry.chips.length, 3);
+  assert.equal(entry.chips[0].label, '>_ 终端选区 · 3 行');
+  assert.equal(entry.chips[1].label, '指标快照 · CPU 96%');
+  assert.equal(entry.chips[0].text, 'a\nb');
+  assert.equal(entry.chips[2].hostName, 'edge-hk-01');
+});
+
 test('切回历史会话按 entries 懒渲染：消息 + 折叠思考 + 工具步骤 + chip 全都在', async () => {
   const { ai } = await setup();
   const th = ai.createAiThread({ title: '历史 502' });
@@ -2848,6 +2880,16 @@ test('切回历史会话按 entries 懒渲染：消息 + 折叠思考 + 工具�
       text: '排查 @edge-hk-01 的 502',
       mentions: [{ hostKey: 'h1', label: 'edge-hk-01' }],
       chips: [{ kind: 'file', hostKey: 'h1', hostName: 'edge-hk-01', path: '/etc/nginx/nginx.conf', redact: true }],
+    },
+    {
+      kind: 'message',
+      role: 'user',
+      text: '这一段报错什么意思',
+      mentions: [],
+      chips: [
+        { kind: 'term', hostKey: 'h1', label: '>_ 终端选区 · 3 行', text: 'a\nb\nc' },
+        { kind: 'snap', hostKey: '', label: '指标快照 · CPU 96% · 内存 88%', text: 'CPU 96% 内存 88%' },
+      ],
     },
     { kind: 'thinking', text: '先看 upstream 是否活着' },
     { kind: 'tool', name: 'exec', command: 'ss -lntp' },
@@ -2867,6 +2909,15 @@ test('切回历史会话按 entries 懒渲染：消息 + 折叠思考 + 工具�
   const refs = container.querySelector('.ai-msg-refs');
   assert.ok(refs, 'chip 元信息被还原');
   assert.ok(refs.children.some((c) => c.classList.contains('ai-chip-file')), '文件引用 chip 可见');
+  // 终端选区 / 指标快照 chip 必须还原持久化的短标签，不能被主机名覆盖（第 2 轮评审回归）
+  const allRefs = container.querySelectorAll('.ai-msg-refs');
+  const termChip = allRefs.flatMap((r) => r.children).find((c) => c.classList.contains('ai-chip-term'));
+  const snapChip = allRefs.flatMap((r) => r.children).find((c) => c.classList.contains('ai-chip-snap'));
+  assert.ok(termChip, '终端选区 chip 可见');
+  assert.match(termChip.textContent, /终端选区 · 3 行/);
+  assert.ok(!termChip.textContent.includes('edge-hk-01'), '终端选区 chip 不显示主机名');
+  assert.ok(snapChip, '指标快照 chip 可见');
+  assert.match(snapChip.textContent, /CPU 96%/);
   const assistant = container.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant');
   assert.equal(assistant.length, 1);
   assert.match(assistant[0].querySelector('.ai-body').textContent, /upstream/);

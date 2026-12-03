@@ -912,7 +912,11 @@ function startDrag(press) {
   press.targets = targets;
   // D2-1 入口 2：AI 输入区也是合法落点（SFTP 走自定义指针拖拽 + press.targets 命中检测，
   // 不是 HTML5 DnD，所以这里手动把 .ai-composer 注册成目标）。
-  const composerEl = document.querySelector?.('.ai-composer');
+  // 抽屉展开时 `#ai-drawer` 整面覆盖 `#rp-ai`，此时草稿区在视觉与命中上都不可达，
+  // 必须跳过，否则拖拽会误命中被盖住的底层输入区。
+  const aiDrawer = document.querySelector?.('#ai-drawer');
+  const aiDrawerOpen = !!aiDrawer && !aiDrawer.classList?.contains?.('hidden');
+  const composerEl = aiDrawerOpen ? null : document.querySelector?.('.ai-composer');
   if (composerEl) {
     const rect = composerEl.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {

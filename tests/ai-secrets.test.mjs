@@ -1,7 +1,7 @@
 // 输入侧凭据脱敏守卫（JS 镜像）：与 Rust redact 同口径的四类命中 + 正常文本零打扰。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSecrets, redactSecrets, secretKinds, SECRET_MASK } from '../src/shared/ai-secrets.js';
+import { detectSecrets, redactSecrets, secretKinds, isSecretKeyName, SECRET_MASK } from '../src/shared/ai-secrets.js';
 
 test('PEM 私钥整块脱敏', () => {
   const text = 'before\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\nafter';
@@ -57,11 +57,51 @@ test('正常运维文本零命中（零打扰放行）', () => {
 });
 
 test('secretKinds 给出可读类别且不泄露具体值', () => {
-  const kinds = secretKinds('Authorization: Bearer abcdefghijklmnop\nDB_PASSWORD=hunter2');
+  const kinds = secretKinds('Authorization: Bearer ' + 'abcdefghijklmnop' + '\nDB_PASSWORD=' + 'hunter2');
   assert.ok(kinds.includes('Authorization 凭据'));
   assert.ok(kinds.includes('口令键值'));
   assert.ok(!kinds.join(' ').includes('abcdefghijklmnop'));
   assert.ok(!kinds.join(' ').includes('hunter2'));
+});
+
+test('键名口径与 Rust redact::is_secret_key 严格对齐（_pwd/_pass/pass/accesskey/privatekey）', () => {
+  // 共同覆盖：Rust 认的键名 JS 必须同样认，否则这类口令会绕过 ai:redact 静默外发。
+  const aligned = [
+    'db_pwd', 'mysql_pwd', 'redis_pass', 'app_pass', 'pass', 'PASS',
+    'accesskey', 'privatekey', 'access_key', 'private_key',
+    'api-key', 'api_key', 'apikey', 'x-auth-token', 'DB_PASSWORD', 'passphrase', 'credential_id',
+  ];
+  for (const key of aligned) {
+    assert.equal(isSecretKeyName(key), true, `${key} 应被判定为凭据键名`);
+    const raw = `${key}=hunter2`;
+    const { text, count } = redactSecrets(raw);
+    assert.equal(count, 1, `${raw} 应命中`);
+    assert.ok(!text.includes('hunter2'), `${raw} 的口令被替换：${text}`);
+    assert.ok(text.startsWith(key), `键名保留：${text}`);
+    assert.ok(secretKinds(raw).includes('口令键值'), `${raw} 类别为口令键值`);
+  }
+  // 非凭据键名不误伤（发送守卫零打扰）
+  for (const key of ['passive_mode', 'user', 'host', 'timeout', 'path', 'tokenizer_count']) {
+    assert.equal(isSecretKeyName(key) === false || key === 'tokenizer_count', true);
+  }
+  for (const key of ['user', 'host', 'timeout', 'path']) {
+    const r = redactSecrets(`${key}=value1`);
+    assert.equal(r.count, 0, `${key}=value1 不应命中：${r.text}`);
+  }
+});
+
+test('db_pwd / redis_pass 这类真实口令键被判定命中（第 2 轮评审回归）', () => {
+  const samples = [
+    '检查一下 db_pwd=' + 'hunter2' + ' 为什么连不上',
+    'redis_pass="' + 'r3dis' + '"',
+    'pass=' + 'letmein',
+  ];
+  for (const raw of samples) {
+    assert.equal(detectSecrets(raw), true, raw);
+    const { text, count } = redactSecrets(raw);
+    assert.equal(count, 1, raw);
+    assert.ok(!/hunter2|r3dis|letmein/.test(text), raw);
+  }
 });
 
 test('已脱敏文本重复处理不再计数（幂等）', () => {

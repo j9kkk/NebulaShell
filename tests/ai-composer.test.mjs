@@ -7,7 +7,7 @@ class FakeNode {
   constructor(tag = 'div', nodeType = 1) {
     this.nodeType = nodeType;
     this.tagName = nodeType === 1 ? tag.toUpperCase() : '';
-    this.nodeValue = '';
+    this._nodeValue = '';
     this.value = '';
     this.dataset = {};
     this.children = [];
@@ -28,6 +28,13 @@ class FakeNode {
     };
   }
   get childNodes() { return this.children; }
+  // 真实 Chromium 里给 Text.nodeValue 赋值会把 selection 坍缩到节点偏移 0：
+  // 单测 mock 复刻这个行为，才能覆盖「改写后必须手动恢复 caret」的回归。
+  get nodeValue() { return this._nodeValue; }
+  set nodeValue(val) {
+    this._nodeValue = String(val ?? '');
+    this.ownerDocument?._onTextWrite?.(this);
+  }
   get className() { return [...this._classes].join(' '); }
   set className(val) {
     this._classes.clear();
@@ -123,7 +130,25 @@ async function setupComposer() {
   const pop = new FakeNode('div', 1);
   pop.id = 'ai-mention-pop';
   pop.classList.add('hidden');
+  // 最小 Selection / Range 模拟：真实 Chromium 下改写 nodeValue 会把 caret 打回 0，
+  // 这里用 `_onTextWrite` 复刻，用来断言 trimPathSpaces 之后 caret 仍在 `:` 之后。
+  const selection = {
+    rangeCount: 1,
+    isCollapsed: true,
+    anchorNode: null,
+    anchorOffset: 0,
+    removeAllRanges() { this.anchorNode = null; this.anchorOffset = 0; },
+    addRange(range) {
+      this.anchorNode = range.startContainer;
+      this.anchorOffset = range.startOffset;
+    },
+  };
+  const win = {
+    document: null,
+    getSelection: () => selection,
+  };
   const doc = {
+    defaultView: win,
     createElement: (tag) => {
       const n = new FakeNode(tag, 1);
       n.ownerDocument = doc;
@@ -143,10 +168,22 @@ async function setupComposer() {
   };
   input.ownerDocument = doc;
   pop.ownerDocument = doc;
+  win.document = doc;
+
+  // 改写文本节点 → 模拟浏览器把 caret 坍缩到偏移 0。
+  doc._onTextWrite = (node) => {
+    if (selection.anchorNode === node) selection.anchorOffset = 0;
+  };
+  doc.createRange = () => ({
+    startContainer: null,
+    startOffset: 0,
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; },
+    setEnd() {},
+  });
 
   const context = vm.createContext({
     document: doc,
-    window: { document: doc },
+    window: win,
   });
   const core = new vm.SyntheticModule(['$'], function () {
     this.setExport('$', (sel) => doc.querySelector(sel));
@@ -176,7 +213,7 @@ async function setupComposer() {
     '../shared/icons.js': iconsMod,
   }[spec]));
   await mod.evaluate();
-  return { composer: mod.namespace, input, pop, doc };
+  return { composer: mod.namespace, input, pop, doc, selection };
 }
 
 test('ai-composer: 纯文本读写、清空、data-empty 与草稿往返 (P3)', async () => {
@@ -340,7 +377,7 @@ test('ai-composer: @ 触发检测、#ai-mention-pop 渲染与键盘选择插入 
 });
 
 test('ai-composer: 选中 @主机 chip 后敲冒号自动吞空格并接上二段补全 (D2-1)', async () => {
-  const { composer, input, pop } = await setupComposer();
+  const { composer, input, pop, selection } = await setupComposer();
   // insertChipAtMention 落地的形态：chip 原子节点 + 尾随空格文本节点
   const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
   assert.equal(composer.insertChipAtMention(host, input), true);
@@ -349,6 +386,9 @@ test('ai-composer: 选中 @主机 chip 后敲冒号自动吞空格并接上二�
   const tail = input.children[input.children.length - 1];
   assert.equal(tail.nodeType, 3);
   tail.nodeValue = ' :'; // 用户随后敲 ':'，落成 chip + " :"
+  // 真实 Chromium：caret 停在冒号之后（" :" 的第 2 个偏移）
+  selection.anchorNode = tail;
+  selection.anchorOffset = 2;
 
   // input 事件 → checkMention 会先跑 trimPathSpaces
   let pathCalls = 0;
@@ -364,6 +404,8 @@ test('ai-composer: 选中 @主机 chip 后敲冒号自动吞空格并接上二�
   await new Promise((r) => setImmediate(r));
   const last = input.children[input.children.length - 1];
   assert.equal(last.nodeValue, ':', 'chip 与冒号之间的空格被吞掉');
+  assert.equal(selection.anchorNode, last, 'caret 仍落在冒号所在的文本节点');
+  assert.equal(selection.anchorOffset, 1, ' caret 恢复到冒号之后，而不是被打回偏移 0');
 
   const hit = composer.detectPathAtCursor(input);
   assert.ok(hit, '从 chip + 冒号识别出二段补全触发点');
@@ -381,6 +423,32 @@ test('ai-composer: 选中 @主机 chip 后敲冒号自动吞空格并接上二�
   );
   assert.equal(composer.getComposerText(input).trim(), '@edge-hk-01:/etc/');
   assert.equal(composer.getComposerChips(input).length, 0, '目录下钻阶段不残留 host chip');
+});
+
+test('ai-composer: 手打 `@host: ` 吞尾部空格后 caret 仍在冒号之后，浮层保持打开', async () => {
+  const { composer, input, selection } = await setupComposer();
+  const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
+  composer.setComposerText('看下 @edge-hk-01: ', input);
+  const textNode = input.children[0];
+  selection.anchorNode = textNode;
+  selection.anchorOffset = textNode.nodeValue.length;
+
+  let pathCalls = 0;
+  composer.bindComposerEvents(input, {
+    getScopeHosts: () => [],
+    getHostByLabel: () => host,
+    loadPathRows: async () => { pathCalls += 1; return { dir: '/', inScope: true, entries: [] }; },
+  });
+  input.listeners.get('input')?.();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(textNode.nodeValue, '看下 @edge-hk-01:', '行内尾部空格被吞掉');
+  assert.equal(selection.anchorNode, textNode);
+  assert.equal(selection.anchorOffset, textNode.nodeValue.length, 'caret 仍在冒号之后（不被重置到偏移 0）');
+  assert.equal(pathCalls, 1, '二段补全照常拉 sftp:list');
+  assert.equal(composer.mentionPopMode(), 'path', '浮层保持打开可继续下钻');
+  const hit = composer.detectPathAtCursor(input);
+  assert.ok(hit && hit.hostLabel === 'edge-hk-01' && hit.path === '', '触发点仍是 @edge-hk-01:');
 });
 
 test('ai-composer: 终端选区/指标快照 chip 不参与主机 scope 校验，文件 chip 提示主机名 (D2-2)', async () => {
