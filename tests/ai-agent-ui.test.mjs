@@ -128,8 +128,12 @@ class El {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
 
-async function setup(extra = {}) {
+async function setup(extra = {}, { api } = {}) {
   const container = new El('div');
+  // 计时器注册表：requestConfirm/requestSudoPassword 收口后必须为空，否则步骤头会一直
+  // 假报「运行中 N 秒」（1s setInterval 还在跑）。
+  const timers = new Map();
+  let timerSeq = 0;
   const doc = {
     activeElement: null,
     createElement: (tag) => new El(tag),
@@ -138,8 +142,8 @@ async function setup(extra = {}) {
   const context = vm.createContext({
     console,
     document: doc,
-    setInterval: () => 1,
-    clearInterval: () => {},
+    setInterval: (fn) => { timerSeq += 1; timers.set(timerSeq, fn); return timerSeq; },
+    clearInterval: (id) => { timers.delete(id); },
     setTimeout: (fn) => { void fn; return 0; },
     clearTimeout: () => {},
   });
@@ -149,7 +153,7 @@ async function setup(extra = {}) {
   await icons.evaluate();
   const core = new vm.SyntheticModule(['$', 'api'], function () {
     this.setExport('$', () => null);
-    this.setExport('api', async () => ({ ok: true }));
+    this.setExport('api', api || (async () => ({ ok: true })));
   }, { context });
   const hosts = new vm.SyntheticModule(['escapeHtml'], function () {
     this.setExport('escapeHtml', (s) => String(s));
@@ -176,7 +180,7 @@ async function setup(extra = {}) {
   }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await ui.evaluate();
   const adapter = ui.namespace.createAgentAdapter({ mount: (node) => container.append(node), ...extra });
-  return { adapter, container };
+  return { adapter, container, timers };
 }
 
 const step = (id) => ({ id, tool: 'exec', args: { cmd: 'sudo apt-get install -y nginx' }, status: 'running' });
@@ -316,4 +320,131 @@ test('重跑同一步会清掉上一轮的错误行（确认卡/密码卡重发�
   assert.equal(container.querySelector('.ai-step-err').hidden, false);
   adapter.stepRun(s, 'run-x2');
   assert.equal(container.querySelector('.ai-step-err').hidden, true, '重跑时必须先清掉旧错误行');
+});
+
+/* ---------------- 等待确认 / 密码 / 批量确认态的假计时与死停止按钮 ---------------- */
+
+const stateOf = (container) => container.querySelector('.ai-step-state');
+const stopAncestorButton = (stop) => {
+  for (let n = stop.parentNode; n; n = n.parentNode) if (n.tagName === 'button') return n;
+  return null;
+};
+
+test('确认态：摘下停止按钮与计时器、状态「待确认」，点执行后重新起表并挂回按钮', async () => {
+  const { adapter, container, timers } = await setup();
+  const s = step('s-confirm');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-c1');
+  assert.equal(stops(container), 1);
+  assert.equal(timers.size, 1, '真实运行态应有 1 个 1s 计时器');
+
+  const pending = adapter.requestConfirm({ step: s, tier: 'normal', cmd: s.args.cmd });
+
+  assert.equal(stops(container), 0, '等待确认时不能留绑在已失效预检 toolRunId 上的停止按钮');
+  assert.equal(timers.size, 0, '等待确认时必须停表，否则步骤头假报「运行中 N 秒」');
+  assert.equal(stateOf(container).textContent, '待确认');
+  assert.equal(container.querySelector('.ai-step').dataset.status, 'pending');
+
+  // 用户点「执行」→ ai-agent 用新 toolRunId 再进一轮 stepRun
+  container.querySelector('.primary').dispatchEvent({ type: 'click' });
+  assert.equal((await pending).decision, 'run');
+  adapter.stepRun(s, 'run-c2');
+
+  assert.equal(stops(container), 1, '确认后真实运行态要重新挂出停止按钮');
+  assert.match(stateOf(container).textContent, /^运行中 /);
+  assert.equal(timers.size, 1, '确认后计时器要重新起');
+  adapter.stepEnd(s, { status: 'done', exitCode: 0, durationMs: 20 });
+  assert.equal(timers.size, 0);
+});
+
+test('sudo 密码态：摘下停止按钮与计时器，状态「待输入密码」', async () => {
+  const { adapter, container, timers } = await setup();
+  const s = step('s-sudo');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-s1');
+
+  const pending = adapter.requestSudoPassword({ host: 'web-prod-01', step: s });
+
+  assert.equal(stops(container), 0);
+  assert.equal(timers.size, 0, '等密码时不能继续假计时');
+  assert.equal(stateOf(container).textContent, '待输入密码');
+  assert.equal(container.querySelector('.ai-step').dataset.status, 'pending');
+
+  // 收尾：填密码确定，把 Promise 结束掉
+  container.querySelector('.ai-confirm-input').value = 'pw';
+  container.querySelector('.ai-sudo').querySelector('.primary').dispatchEvent({ type: 'click' });
+  const got = await pending;
+  assert.equal(got.password, 'pw', '确定后把密码交回调用方，Promise 正常收束');
+});
+
+test('批量确认态：批次内每一行（不只第一行）都摘下停止按钮与计时器', async () => {
+  const { adapter, container, timers } = await setup();
+  const batch = ['b1', 'b2', 'b3'].map((id) => step(id));
+  for (const s of batch) {
+    adapter.stepStart(s);
+    adapter.stepRun(s, 'run-' + s.id);
+  }
+  assert.equal(stops(container), 3);
+  assert.equal(timers.size, 3);
+
+  const pending = adapter.requestBatchConfirm({ steps: batch, hosts: ['web-01', 'web-02', 'db-01'], cmd: 'uptime' });
+
+  assert.equal(stops(container), 0, '批次内所有行的停止按钮都要摘掉');
+  assert.equal(timers.size, 0, '批次内所有计时器都要停');
+  const rows = container.querySelectorAll('.ai-step');
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.dataset.status, 'pending');
+    assert.equal(row.querySelector('.ai-step-state').textContent, '待确认');
+  }
+  assert.equal(container.querySelectorAll('.ai-batch-confirm').length, 1, '批量卡只挂一张');
+  assert.ok(rows[0].querySelector('.ai-batch-confirm'), '批量卡挂在本轮首条步骤行');
+
+  container.querySelector('.ai-batch-confirm').querySelector('.primary').dispatchEvent({ type: 'click' });
+  const decision = await pending;
+  assert.equal(decision.decision, 'run');
+  assert.deepEqual(decision.hosts, ['web-01', 'web-02', 'db-01']);
+});
+
+test('真实运行态点停止：发 ai:tool-cancel、禁用按钮、状态「正在停止…」，且不再嵌套 button', async () => {
+  const calls = [];
+  const { adapter, container } = await setup({}, {
+    api: async (name, payload) => { calls.push({ name, payload }); return { cancelled: true }; },
+  });
+  const s = step('s-stop');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-st1');
+
+  const head = container.querySelector('.ai-step-head');
+  const stop = container.querySelector('.ai-step-stop');
+  assert.ok(head && stop);
+  assert.equal(stopAncestorButton(stop), null, '嵌套 <button> 必须为 0：停止按钮不能落在任何 button 祖先内');
+  assert.equal(head.contains(stop), false, '停止按钮是 .ai-step-head 的兄弟节点');
+  assert.equal(head.tagName, 'button', '展开/收起仍由 .ai-step-head 承担');
+  assert.equal(head.getAttribute('aria-expanded'), 'false');
+  head.dispatchEvent({ type: 'click' });
+  assert.equal(head.getAttribute('aria-expanded'), 'true', '展开交互不受结构改动影响');
+
+  stop.dispatchEvent({ type: 'click' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'ai:tool-cancel');
+  assert.equal(calls[0].payload.toolRunId, 'run-st1');
+  assert.equal(stop.disabled, true, '点过就必须禁用，避免重复下发取消');
+  assert.equal(stateOf(container).textContent, '正在停止…');
+  stop.dispatchEvent({ type: 'click' });
+  assert.equal(calls.length, 1, '重复点击不再发取消请求');
+});
+
+// 悬停底色只能画一层。--hover-bg 是半透明 rgba：父行 .ai-step-row:hover 与
+// .ai-step-head:hover 同时命中时会在 head 区域叠成两层 alpha，行尾停止按钮那一段
+// 只有一层，视觉上出现明暗竖缝（已发生过一次回归，用规则层面钉死）。
+test('悬停底色单层：head 不得自带 :hover 背景，运行行由 .ai-step-row:hover 承担', async () => {
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  assert.equal(/\.ai-step-head:hover/.test(css), false, '.ai-step-head 不能再声明 :hover 背景');
+  assert.match(css, /\.ai-step-row:hover\s*\{[^}]*background:\s*var\(--hover-bg\)/,
+    '运行中的步骤行由 .ai-step-row:hover 统一承担悬停底色');
+  assert.match(css, /\.ai-step-history:hover\s*\{[^}]*background:\s*var\(--hover-bg\)/,
+    '只读历史行没有 .ai-step-row 容器，需自己承担悬停底色');
+  const headRule = css.match(/^\.ai-step-head\s*\{[^}]*\}/m)[0];
+  assert.match(headRule, /background:\s*transparent/, '.ai-step-head 自身背景必须透明，悬停底色只由父行提供');
 });

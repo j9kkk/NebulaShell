@@ -2886,12 +2886,20 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
    否则右边界比气泡多出 32px,长命令截断后与响应框右缘错位。 */
 .ai-step, .ai-turn-card { flex-shrink: 0; align-self: flex-start; max-width: calc(92% - 32px); margin-left: 32px; font-size: var(--fs-sm); }
 .ai-step { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg2); overflow: hidden; }
+/* 步骤行头部：非按钮容器 .ai-step-row + 两个并列按钮（展开 .ai-step-head / 运行中 .ai-step-stop）。
+   button 里套 button 是非法 DOM，停止按钮必须是 head 的兄弟节点，视觉上仍贴在同一行尾部。 */
+.ai-step-row { display: flex; align-items: center; min-width: 0; }
+.ai-step-row:hover { background: var(--hover-bg); }
 .ai-step-head {
-  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0;
+  display: flex; align-items: center; gap: 6px; flex: 1 1 auto; width: 100%; min-width: 0;
   padding: 5px 8px; border: 0; background: transparent; color: var(--text);
   font: inherit; text-align: left; cursor: pointer;
 }
-.ai-step-head:hover { background: var(--hover-bg); }
+/* 悬停底色只画一层：运行中的步骤行由 .ai-step-row:hover 统一承担（head 必须保持透明，
+   否则父子两条规则同时命中，半透明 --hover-bg 会在 head 区域 Alpha 叠加成两层，
+   行尾停止按钮那一段只有一层，出现明暗竖缝）。只读的历史步骤行没有 .ai-step-row 容器，
+   在这里单独给底色，保持它与改动前一致的悬停反馈。 */
+.ai-step-history:hover { background: var(--hover-bg); }
 .ai-step-icon { flex: none; display: inline-flex; color: var(--muted); }
 .ai-step[data-status="running"] .ai-step-icon, .ai-step[data-status="pending"] .ai-step-icon { animation: ai-step-pulse 1.2s ease-in-out infinite; }
 @keyframes ai-step-pulse { 50% { opacity: .35; } }
@@ -2917,11 +2925,15 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 /* 完全托管下未经确认的高危命令：同一位置换成危险色，和「按授权」区分开 */
 .ai-step-tag.danger { color: var(--danger); border-color: var(--danger); }
+/* 停止按钮：真实运行中的 exec 才挂，位于行尾（head 的兄弟）。禁用态是「已点过」，
+   降透明 + default 光标，给出明确已响应反馈；焦点环仍走全局唯一 -2px 规则，不另写 :focus。 */
 .ai-step-stop {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
-  width: 20px; height: 20px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-xs);
+  width: 20px; height: 20px; margin-right: 8px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-xs);
   background: transparent; color: var(--danger); cursor: pointer;
 }
+.ai-step-stop:hover:not(:disabled) { border-color: var(--danger); background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.ai-step-stop:disabled { opacity: .45; cursor: default; }
 .ai-step-body[hidden], .ai-step-card:empty { display: none; }
 /* 失败原因独立成行:不再挤进 26px 的步骤头(会压掉标题、与 @主机 胶囊叠字) */
 .ai-step-err {
@@ -7120,6 +7132,7 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-empty-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   /* 260px 极窄档：步骤头仍是单行（图标不折行、文件名完整可见）。 */
   .ai-step-head { gap: 4px; padding-left: 6px; padding-right: 6px; }
+  .ai-step-stop { margin-right: 6px; }
 }
 @container composer (max-width: 262px) {   /* 面板 < 294px */
   /* 极限档:模式钮降为 26×26 纯图标(语义色 + title 兜底),「纯对话」提示让位给主机名 */
