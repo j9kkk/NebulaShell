@@ -7,6 +7,52 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [0.12.0] - 2026-12-03
+
+一条主线：AI 主机连接与终端会话彻底解耦 —— 后端新增显式会话类型与无 PTY 轻量内部通道，AI 链路拥有自己的连接池与实时延迟探活；前端连接选择器从「三态复选框」改为零复选框的连接语义行。同周期合并的 P1 / P2 能力（历史双轨持久化、远程 `edit_file` Diff 审阅与回滚、主机运维画像）一并发布。
+
+### AI 独立连接域（后端）
+- **会话类型显式化**：新增 `SessionKind`（Terminal / AiLink / Batch）与唯一判定源 `from_session_id`，`Session` 建连时定死 `kind`。`AiLink` / `Batch` 跳过 `channel_open_session` + `request_pty` + `request_shell` 与 `ssh:data` 数据泵，只保留 SSH transport 与 exec / sftp —— 远端不再多一个登录 shell 进程和一整块 PTY。
+- **端口转发串台修复**：`find_by_host` 只认 `Terminal` 且存活会话，转发不再挂到 `ailink-` / `batch-` 隐藏链路上（此前转发跟着一条隐藏 AI 链接活着，链接被回收后转发静默失效）；单测补齐 `alive=false` 分支。
+- **内部通道收尾**：新增 `watch_internal_transport`，没有 shell 通道就轮询 `Handle::is_closed()`（500ms、`try_lock` 不抢 exec 锁）兜住远端踢断 / 网络中断 / keepalive 超时，回收会话并推 `ssh:status` `disconnected`（主动断开不重复误报）；`reclaim_session` 按 `Arc::ptr_eq` 代次回收。
+- **错误语义与声明**：`write` 落到内部通道明确报错（不再伪装「会话已断开」），`resize` 静默忽略；`ssh:connect` 支持可选 `kind` 声明，与 `sessionId` 前缀不一致时直接拒绝连接。
+- **零残留**：删除 `is_internal_session` 兼容包装，`should_auto_log` 直接走 `SessionKind`。
+
+### 实时延迟探活
+- **建连即测、周期推送**：`AiLink` 建连成功立即探测一次，之后每 15s 一次，只推 `ssh:latency`（`{ sessionId, latencyMs }`）；单轮 4s 超时，失败 / 超时一律不伪造读数，也不抢占断连上报。
+- **按需 IPC**：新增 `ssh:probeLatency`，与周期探活共用按会话 `ping` 锁自然串行；会话不存在 / 已断开返回明确错误。
+- **按代次回收**：探活任务自持这一代 `Arc<Session>`，每轮探测前后核对 `is_alive`，等待拆成 250ms 分片；启停纳入 pending 发布屏障，旧代际回收不会误杀新代际（终端继续走 `start_monitor` / `ssh:metrics`，`Batch` 不启动周期探测）。
+- **量具修复**：`latency_probe` 的延迟代理改按传播时延建模（每块等到「到达时刻 + 单程时延」再写、两端 `TCP_NODELAY`），修掉分块放大导致的假 125ms；单次往返实测 83–85ms，断言窗口未放宽。
+
+### 连接选择器 v2（零复选框）
+- **应用级连接池**：`ai-links.js` 重写为单飞状态机（idle / connecting / connected / disconnecting / error），并发 `linkHost` 复用同一个 pending Promise、同主机只计 1 次 refs，`refs` 归零才真正 `ssh:disconnect`，不再复用终端会话。
+- **断链保范围**：删除 `pruneDroppedScope`，`ssh:status` 命中连接池只标记 `disconnected` / `error`，范围不掉；已在范围内的断链主机原位重连不清档位。
+- **单一事实源**：`ai-scope` / `ai-target-state` / `ai-agent-run` / `ai.js` 的连接态一律读连接池，不再读 `state.sessions`（修掉 `@` 提及触发 `ReferenceError`）。
+- **连接语义行**：去掉快捷行 / 提示行 / 三态复选框，主机行按 7 态原位反馈（idle / connecting 旋转环 / connected + 延迟 / disconnecting / error / disconnected + 重连 / deny 禁止 AI）；结构上非 idle / connected 不再渲染悬停动作，行语义为 `role="button"` + `aria-pressed`；目录行常显「全连 / 全断」，已选胶囊条件出现。
+- **延迟 3 档色阶**：按阈值分档着色，只在首帧 / 色阶变化 / 幅度 ≥ max(10ms, 20%) 时重绘；弹框打开即探活，按需探活 3s 节流。
+- **宽度预算**：底栏状态字拆成独立的 `#ai-scope-lat` 单写（修掉 360 档「已断开」双写把文字顶到模式钮上）；260px 档隐去 server 图标、模式钮降为 24px 纯锁图标、模型钮保底 74px、主机名可读 5 字；主机名上限 132px，prod 徽标紧跟名字不漂移。
+- **安全契约**：新增 `resetScopeGuards()`，凡真实改写 `thread.scope` 的路径统一 `clearTargetGrants` + `execMode='manual'` + 清 `sendBlocked` + 落盘。
+- **视觉细节**：断链提示条「移出范围」改深底 + 实描边（暗色 13.3:1 / 亮色 15.8:1）；失败原因按句截断 40 字、显示宽度交给 CSS ellipsis；行内悬停动作改透明底，选中行上不再抠出色块。
+
+### AI P1 · 历史双轨持久化与主机资源引用
+- **双轨持久化**：新增 `src-tauri/src/ai_threads.rs`（独立 `ai-threads.json`，写 `.tmp` 再 rename 原子落盘、2s 去抖、`ExitRequested` / `Exit` 双刷盘、落盘前全量 `redact` 脱敏）；`history` 只给 LLM / 压缩用，`entries` 保留完整 UI 时间线；`settings.ai.maxThreads` 默认 100、钳制 20..=500、淘汰候选排除置顶。
+- **抽屉极简管理**：单行全文搜索（标题 / 主机 / 命令 / 正文 + `<mark>` 片段）、内嵌漏斗筛选、行内就地重命名、右键 / ⋯ 统一 `#ctx-menu`、批量管理、软删 + 10s 倒计时撤销。
+- **主机资源引用**：`@主机:/路径` 二段补全（`sftp:list`，Deny 硬拦 / Redact 琥珀标 / 越界走显式扩权）、SFTP 右键与拖拽「引用到 AI 对话」、终端右键「引用到 AI 追问」、监控「带指标快照问 AI」（只落轻量 chip，不预读远程文件）。
+- **输入侧守卫**：本地镜像快检 + Rust `ai:redact` 权威确认，键名口径与 `redact::is_secret_key` 对齐（`db_pwd=` / `redis_pass=` / `pass=` / `accesskey=` / `privatekey=` 不再绕过静默外发）；干净草稿零 IPC。
+- **斜杠指令**：`/` 5 个运维指令复用 `#ai-mention-pop`。
+
+### AI P2 · 远程 edit_file 与运维画像
+- **edit_file 闭环**：新增 Rust `src/ai_tools/edit.rs`（精确文本块 / 行范围替换；预演产出带行号 Unified Diff、原文件与写后 SHA256、文件 mode、`.bak` 路径）；写入先校验 SHA256 与预演一致、保留原权限、`open_with_flags(CREATE|WRITE|TRUNCATE)` + `write_all` 并回读校验；`edit_stage` 只读 `ai:tool-exec` 顶层（`args` 里出现 `stage` 直接判协议错误），`SftpIo::write` 修好 `.bak` / 临时文件此前建不出来的问题。
+- **一键回滚**：新增 IPC `ai:rollback-edit`，回滚前再校验当前 SHA256 仍等于写入值，外部又改过则明确拒绝静默覆盖；撤销每次解析实时会话，`session_gone` 强制重连重试一次。
+- **多机红线**：文件修改逐台独立审阅、独立 `.bak` / SHA256 / 回滚，绝不并入批量确认（批量只限「同命令 + 非 prod 的 exec」）。
+- **运维备注画像**：主机模型新增 `opsNote`（多行 ≤500 字，纳入保存、导入校验 `E_NOTE`、查重一致性与导出白名单），注入 `buildHostSystemPrompt` 的 scope 摘要；prod 主机把备注里的时间窗 / 验证步骤当硬约束；多机要求按主机对齐的 Markdown 对比表，状态列固定 ✓ 成功 / ⚠ 跳过 / ✕ 不可达。
+
+### 修复
+- **命令确认态假计时与死停止按钮**：后端判定 `needs-confirm` / `needs-sudo-password` 后 `RunGuard` 已 Drop，前端仍继续计时并挂着绑失效 id 的停止按钮 → 新增 `pauseStepForCard` 统一停表、摘除按钮、清理失效 runs 映射；确认后由下一轮 `stepRun` 重新起表，真实运行态点停止立即禁用并显示「正在停止…」。
+- **步骤头嵌套按钮**：改为 `div.ai-step-row` 容器内并列 `.ai-step-head` 与 `.ai-step-stop`，嵌套 `<button>` 归零；悬停底色只由 row 承担，消除父子双层 alpha 造成的明暗竖缝。
+- **输入框光标与 IME**：空态占位语改为绝对定位伪元素（caret 回到首行起点，窄档不再被挤到第 2 行）；`compositionstart/end` 维护 `data-composing`，`setComposerSegs` / `clearComposer` 同步复位模块级 `isComposing`，修掉 `compositionend` 被跳帧吞掉后 Enter 发送与 `@` / `/` 补全永久失效。
+- **其它**：`edit.rs` 文本块替换按行边界精确切割（整行删除不再凭空多出空新增行）；`path_denied` 文案按读取 / 修改区分；`#ai-input` 关闭拼写检查，主机 chip / 路径不再被画红色波浪线。
+
 ## [0.11.0] - 2026-12-03
 
 三条主线一次落地：多主机实时监控面板重做（L1 总览与 L2 焦点解耦）、P0 AI 对话流式交互重构与顶栏/抽屉极简收敛、菜单与全局入口架构重构（SSOT、顶栏 × 左轨去重、死代码清理）。
