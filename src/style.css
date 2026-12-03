@@ -2895,7 +2895,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   padding: 5px 8px; border: 0; background: transparent; color: var(--text);
   font: inherit; text-align: left; cursor: pointer;
 }
-.ai-step-head:hover { background: var(--hover-bg); }
+/* 悬停底色只画一层：运行中的步骤行由 .ai-step-row:hover 统一承担（head 必须保持透明，
+   否则父子两条规则同时命中，半透明 --hover-bg 会在 head 区域 Alpha 叠加成两层，
+   行尾停止按钮那一段只有一层，出现明暗竖缝）。只读的历史步骤行没有 .ai-step-row 容器，
+   在这里单独给底色，保持它与改动前一致的悬停反馈。 */
+.ai-step-history:hover { background: var(--hover-bg); }
 .ai-step-icon { flex: none; display: inline-flex; color: var(--muted); }
 .ai-step[data-status="running"] .ai-step-icon, .ai-step[data-status="pending"] .ai-step-icon { animation: ai-step-pulse 1.2s ease-in-out infinite; }
 @keyframes ai-step-pulse { 50% { opacity: .35; } }

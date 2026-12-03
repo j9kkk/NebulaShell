@@ -434,3 +434,17 @@ test('真实运行态点停止：发 ai:tool-cancel、禁用按钮、状态「�
   stop.dispatchEvent({ type: 'click' });
   assert.equal(calls.length, 1, '重复点击不再发取消请求');
 });
+
+// 悬停底色只能画一层。--hover-bg 是半透明 rgba：父行 .ai-step-row:hover 与
+// .ai-step-head:hover 同时命中时会在 head 区域叠成两层 alpha，行尾停止按钮那一段
+// 只有一层，视觉上出现明暗竖缝（已发生过一次回归，用规则层面钉死）。
+test('悬停底色单层：head 不得自带 :hover 背景，运行行由 .ai-step-row:hover 承担', async () => {
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  assert.equal(/\.ai-step-head:hover/.test(css), false, '.ai-step-head 不能再声明 :hover 背景');
+  assert.match(css, /\.ai-step-row:hover\s*\{[^}]*background:\s*var\(--hover-bg\)/,
+    '运行中的步骤行由 .ai-step-row:hover 统一承担悬停底色');
+  assert.match(css, /\.ai-step-history:hover\s*\{[^}]*background:\s*var\(--hover-bg\)/,
+    '只读历史行没有 .ai-step-row 容器，需自己承担悬停底色');
+  const headRule = css.match(/^\.ai-step-head\s*\{[^}]*\}/m)[0];
+  assert.match(headRule, /background:\s*transparent/, '.ai-step-head 自身背景必须透明，悬停底色只由父行提供');
+});
