@@ -32,40 +32,81 @@ test('多机对比表：状态列（✓ 成功 / ⚠ 跳过）不折行', () => 
   assert.match(css, /td\.md-cell-status\s*\{[^}]*white-space:\s*nowrap/, 'CSS 必须给状态列 nowrap');
 });
 
-test('主机选择器 2 层极简：无底栏/完成钮/汇总条/滑动开关', () => {
+test('主机选择器 v2：单行连接语义、无快捷行/提示条/复选框（旧实现清零）', () => {
   for (const dead of ['.ai-pick-foot', '.ai-pick-done', '.ai-pick-sum', '.ai-pick-sw']) {
     assert.ok(!css.includes(dead), `样式表不得保留已废弃的 ${dead}`);
   }
-  assert.ok(!agentUi.includes('createSwitch'), '选择器不再有滑动开关构建函数');
+  // 旧实现的 5 类元素必须连样式一起消失，不能只改隐藏
+  for (const dead of ['.ai-pick-quick', '.ai-pick-tip', '.ai-pick-group-empty', '.ai-pick-chk', '.ai-pick-dir-chk', '.ai-chat-note']) {
+    assert.ok(!css.includes(dead), `样式表不得保留已废弃的 ${dead}`);
+  }
+  for (const dead of ['ai-pick-quick', 'ai-pick-tip', 'ai-pick-group-empty', 'ai-pick-chk', 'ai-pick-dir-chk', 'ai-chat-note']) {
+    assert.ok(!agentUi.includes(dead), `选择器模块不得再产出 ${dead}`);
+  }
+  assert.ok(!indexHtml.includes('ai-chat-note'), '底栏不再有「纯对话」说明元素');
   assert.match(agentUi, /ai-pick-search/, '存在搜索行');
-  assert.match(agentUi, /ai-pick-quick/, '存在快捷行');
   assert.match(agentUi, /ai-pick-selected-bar/, '存在条件已选胶囊条');
+  assert.match(agentUi, /ai-pick-chip-re/, '断链胶囊带 ↻ 重连图标');
+  assert.match(agentUi, /ai-pick-clear/, '胶囊条行尾有「清空」');
   assert.match(agentUi, /ai-pick-host-v2/, '主机行走 2 层极简行');
-  assert.match(agentUi, /ai-pick-chk/, '复用全局自定义复选框');
-  assert.match(agentUi, /onSelectOnlyHost/, '悬停「仅选」/双击切单机');
+  assert.match(agentUi, /dir-toggle-all/, '目录行右侧是「全连 / 全断」');
   assert.match(agentUi, /ai-pick-badge prod/, 'prod 徽标');
+  assert.ok(!/createSwitch/.test(agentUi), '选择器不再有滑动开关构建函数');
 });
 
-test('B-2：主机状态点严格按实时连接态映射，不再用 unreachable 猜测', () => {
-  assert.match(agentUi, /if \(h\.connected\) return \{ cls: 'ai-pick-dot connected'/, 'connected → 绿点');
-  assert.match(agentUi, /status === 'error' \|\| h\.unreachable/, 'error/unreachable → 红点');
-  assert.ok(!/const isOff = !!h\.unreachable \|\| h\.status === 'error'/.test(agentUi), '旧猜测式判定已移除');
+test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 猜测）', () => {
+  assert.match(agentUi, /row\.dataset\.linkState = state/, '状态落在 data-link-state 上供 CSS 分态');
+  assert.match(agentUi, /'ai-pick-dot connected'/, 'connected → 绿点');
+  assert.match(agentUi, /'ai-pick-dot connecting'/, 'connecting → 琥珀脉冲点');
+  assert.match(agentUi, /'ai-pick-dot disconnecting'/, 'disconnecting → 灰脉冲点');
+  assert.match(agentUi, /'ai-pick-dot err'/, 'error / disconnected → 红点');
+  assert.match(agentUi, /ai-pick-retry/, 'error / disconnected 行尾给「重连」');
+  assert.match(agentUi, /ai-pick-row-x/, 'disconnected 行尾给「×」移出范围');
+  assert.match(agentUi, /ai-pick-latency/, '稳定连接显示延迟读数');
+  assert.match(agentUi, /latencyTier/, '延迟色阶复用统一档位');
+  assert.ok(!/linkState\s*=\s*[^;]*unreachable/.test(agentUi), '行状态不得由 unreachable 推导');
+  // 悬停主动作只在 idle / connected 两态出现（CSS 里其余状态 display:none）
+  assert.match(css, /\[data-link-state="connecting"\] \.ai-pick-row-act[\s\S]{0,800}display: none !important/,
+    'connecting/error/disconnecting/deny 的悬停按钮必须彻底隐藏');
 });
 
-test('B-3：模式锁定点名具体主机，而非泛化「该主机」', () => {
-  assert.match(agentUi, /modeLockedBy/, 'updateModePicker 消费 modeLockedBy');
-  assert.match(agentUi, /锁定为仅手动确认/, '菜单里点名锁定来源');
-  assert.match(agentRun, /lockedNames/, 'refreshAgentHostBar 汇总被锁主机');
+test('B-0：AI 连接态只有一个事实源（ai-links 连接池），范围/目标模块不读 state.sessions', () => {
+  const links = read('src/modules/ai-links.js');
+  const targetState = read('src/shared/ai-target-state.js');
+  const scope = read('src/shared/ai-scope.js');
+  for (const [name, src] of [['ai-links.js', links], ['ai-target-state.js', targetState], ['ai-scope.js', scope]]) {
+    assert.ok(!/state\.sessions/.test(src), `${name} 不得读取终端会话表判断 AI 连接态`);
+  }
+  assert.ok(!/liveSessionForHost|markLinkSessionClosed/.test(links), '终端会话复用分支已删除');
+  assert.match(links, /HEADLESS_PREFIX = 'ailink-'/, 'AI 通道一律用独立 ailink- 会话');
+  assert.match(links, /entry\.pending/, '单飞去重：同主机并发建连共用同一个 pending Promise');
+  assert.match(links, /refs/, '引用计数归零才真正断开');
+  assert.ok(!/headless:\s*false/.test(links), '不得再有复用终端会话的分支');
+  // 主机库不再被 AI 连接态污染
+  assert.ok(!/\bhost\.connectState\s*=/.test(agentRun), '不再向 state.hosts 写 connectState');
+  assert.ok(!/\bhost\.unreachable\s*=/.test(agentRun), '不再向 state.hosts 写 unreachable');
+  assert.ok(!/\bhost\.statusError\s*=/.test(agentRun), '不再向 state.hosts 写 statusError');
+  // 对话淘汰要回收链接引用
+  assert.match(ai, /clearThreadLinks\(victim\)/, '淘汰旧对话必须回收 ailink 连接');
 });
 
 test('B-1：批量勾选统一走 linkHosts / unlinkHost / clearThreadLinks', () => {
   assert.match(agentRun, /await linkHosts\(thread, toAdd\)/, '批量新增必须建链并占引用');
   assert.match(agentRun, /for \(const key of toRemove\) await unlinkHost\(thread, key\)/, '移除必须走 unlinkHost');
   assert.match(agentRun, /if \(!next\.length\) await clearThreadLinks\(thread\)/, '清空范围必须 clearThreadLinks');
-  for (const fn of ['onToggleGroup', 'onSelectSearchResults', 'onToggleAll', 'onClearHosts']) {
-    const body = new RegExp(`${fn}: async[\\s\\S]{0,600}?applyScopeSelection\\(t,`).test(agentRun);
+  for (const fn of ['onSelectSearchResults', 'onToggleAll', 'onClearHosts', 'onDirAction']) {
+    const body = new RegExp(`${fn}: async[\\s\\S]{0,700}?applyScopeSelection\\(`).test(agentRun);
     assert.ok(body, `${fn} 必须走 applyScopeSelection`);
   }
+  // 单台勾选是「建链 / 摘引用」而不是批量路径：连接走 connectOne，移除走 unlinkHost
+  assert.match(agentRun, /onToggleHost: async[\s\S]{0,700}?await unlinkHost\(t, hostKey\)/, '单台移除走 unlinkHost');
+  assert.match(agentRun, /onToggleHost: async[\s\S]{0,700}?await connectOne\(t, hostKey\)/, '单台新增走 connectOne → linkHost');
+});
+
+test('B-3：模式锁定点名具体主机，而非泛化「该主机」', () => {
+  assert.match(agentUi, /modeLockedBy/, 'updateModePicker 消费 modeLockedBy');
+  assert.match(agentUi, /锁定为仅手动确认/, '菜单里点名锁定来源');
+  assert.match(agentRun, /lockedNames/, 'refreshAgentHostBar 汇总被锁主机');
 });
 
 test('B-4：sudo 缓存以目标主机会话为键', () => {

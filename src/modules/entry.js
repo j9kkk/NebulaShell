@@ -22,11 +22,11 @@ import {
 } from './ai-composer.js';
 import { hostKeyOf, hostLabelOf } from '../shared/ai-target-state.js';
 import {
-  applyScopeSelection, getScopeMentionHosts, getTargetMenuData, pruneDroppedScope, redrawTargetMenu,
+  applyScopeSelection, getScopeMentionHosts, getTargetMenuData, redrawTargetMenu,
   refreshAgentHostBar, removeOutChipsFromComposer, resetExpandedFoldersForMenu, restoreOutChipsToScope,
   syncComposerScopeCheck, targetMenuHandlers,
 } from './ai-agent-run.js';
-import { clearThreadLinks, handleLinkSessionStatus, markLinkSessionClosed, setLinksChangeHandler } from './ai-links.js';
+import { aiLinkSession, clearThreadLinks, handleLinkSessionStatus, setLinkLatency, setLinksChangeHandler } from './ai-links.js';
 import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
 import {
   filePaneBookmarks, filePaneFromEl, focusedFilePane, paneSnapshot, routeProgress,
@@ -964,10 +964,11 @@ export function bindEvents() {
     },
     loadPathRows: async (host, dir) => {
       const key = hostKeyOf(host);
-      const session = [...state.sessions.values()]
-        .find((s) => s.status === 'connected' && hostKeyOf(s.host) === key);
-      if (!session) return null; // 未连接：不开补全，手打路径仍会在发送前走守卫
-      const res = await api('sftp:list', { sessionId: session.sessionId, path: dir || '/' });
+      // 路径补全要走 AI 自己的连接：AI 通道是独立的 ailink- 会话，用户没开终端也连着；
+      // 只看 state.sessions 会出现「AI 已连上但补全打不开」。
+      const link = aiLinkSession(key);
+      if (!link?.sessionId) return null; // 未连接：不开补全，手打路径仍会在发送前走守卫
+      const res = await api('sftp:list', { sessionId: link.sessionId, path: dir || '/' });
       if (!res || !Array.isArray(res.entries)) return null;
       const base = String(res.path || dir || '/');
       const items = res.entries.filter((e) => e && e.name && e.name !== '.' && e.name !== '..');
@@ -1179,13 +1180,10 @@ export function bindEvents() {
   });
   window.nebula.on('ssh:status', (payload) => {
     const { sessionId, state: st, label } = payload;
-    // 无头链接会话不在 state.sessions 里:A 先交给链接注册表跟踪状态,
-    // 由它按 sessionId 前缀判定归属(见 ai-links.js)。
-    if (handleLinkSessionStatus(payload)) {
-      // 掉线的无头链接：把主机从对话范围里摘掉（开关随之回到 off）
-      setTimeout(() => { try { pruneDroppedScope(); } catch { /* 界面刷新失败不影响连接状态 */ } }, 0);
-      return;
-    }
+    // 无头链接会话不在 state.sessions 里：先交给链接池按 sessionId 前缀判定归属。
+    // 掉线由链接池标记 disconnected 并 emit —— 范围**不摘**（断链不是用户取消授权），
+    // 弹框行、胶囊、底栏就地变成「已断开 + 重连」，用户自己决定重连还是移出。
+    if (handleLinkSessionStatus(payload)) return;
     const s = state.sessions.get(sessionId);
     if (!s || !handleSessionStatus(payload)) return;
     if (label) { s.label = label; updateTab(s); }
@@ -1412,17 +1410,20 @@ export function bindEvents() {
     aiTouchRequest(requestId);
     showToolPrep(requestId, name);
   });
-  // 会话主机范围与终端标签切换彻底解耦(不再监听 nb:active-session 改写主机绑定);
-  // 仅在底层会话连接状态变化时刷新范围内主机的可达点。
-  window.addEventListener('nb:session-status', (e) => {
-    // 复用标签会话的链接：标签关了就等于连接没了，范围要跟着收（掉线即出范围的同一条规则）
-    if (e?.detail?.status === 'closed' && markLinkSessionClosed(e.detail.sessionId)) {
-      setTimeout(() => { try { pruneDroppedScope(); } catch { /* 界面刷新失败不影响连接状态 */ } }, 0);
-    }
+  // 会话主机范围与终端标签切换彻底解耦：终端标签的开关不再影响任何 AI 会话范围。
+  window.addEventListener('nb:session-status', () => {
     refreshAgentHostBar();
   });
   window.nebula.on('ssh:status', () => setTimeout(refreshAgentHostBar, 0));
-  setLinksChangeHandler(() => refreshAgentHostBar());
+  // 后端对 AiLink 会话的轻量延迟探活（建连即测 + 15s 周期）：只回填读数，不建连不断连。
+  window.nebula.on('ssh:latency', (p) => {
+    if (!p || !p.sessionId || p.latencyMs == null) return;
+    setLinkLatency(p);
+  });
+  setLinksChangeHandler(() => {
+    refreshAgentHostBar();
+    redrawTargetMenu();
+  });
   window.addEventListener('beforeunload', () => {
     for (const th of state.aiThreads?.values?.() || []) {
       if (th.scope?.length) clearThreadLinks(th);

@@ -55,7 +55,7 @@ import {
 import {
   agentAvailable, agentBinding, refreshAgentHostBar, runAgentSend, syncComposerScopeCheck,
 } from './ai-agent-run.js';
-import { clearThreadLinks } from './ai-links.js';
+import { clearThreadLinks, connectedAiHostKeys } from './ai-links.js';
 import {
   COMPACT_KEEP_TURNS,
   COMPACT_MAX_OUTPUT,
@@ -535,6 +535,9 @@ export async function flushThreadPersist() {
       for (const evictedId of evicted) {
         const victim = state.aiThreads?.get(evictedId);
         if (!victim) continue;
+        // 对话被淘汰 = 它对这些主机的引用消失，必须回收 ailink 连接，
+        // 否则池里留下一个没有主人、也永远不会被断开的后台会话。
+        clearThreadLinks(victim);
         victim.containerEl?.remove?.();
         state.aiThreads.delete(evictedId);
         if (state.activeThreadId === evictedId) {
@@ -784,6 +787,7 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
       if (victim.history.length > 0) {
         toast(`对话已达上限（${limit} 条），已移除较早的「${victim.title || '对话'}」`, 'info');
       }
+      clearThreadLinks(victim);
       if (victim.containerEl) victim.containerEl.remove();
       state.aiThreads.delete(victim.id);
       persistThreadsDelete([victim.id]);
@@ -804,11 +808,9 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
     box.appendChild(container);
   }
 
-  const activeSess = state.sessions?.get?.(state.activeId);
-  const activeHostKey = activeSess?.status === 'connected' ? hostKeyOf(activeSess.host) : null;
   const initialScope = Array.isArray(scope)
     ? [...scope]
-    : (hostId ? [hostId] : defaultScopeForNewThread({ activeHostKey }));
+    : (hostId ? [hostId] : defaultScopeForNewThread());
 
   const now = Date.now();
   const thread = {
@@ -817,7 +819,7 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
     autoTitle: !title || title === '新对话',
     scope: initialScope,
     hostId: initialScope[0] || hostId || null,
-    hostName: hostName || (initialScope[0] === activeHostKey ? hostLabelOf(activeSess?.host) : null),
+    hostName: hostName || (initialScope[0] ? hostLabelOf((state.hosts || []).find((h) => hostKeyOf(h) === initialScope[0])) : null),
     sessionId,
     history: [],
     containerEl: container,
@@ -1313,17 +1315,13 @@ export function aiDrawerFilter() { return drawerFilter; }
 export function isAiDrawerBatchMode() { return batchMode; }
 export function aiBatchSelection() { return [...batchSelected]; }
 
-/// 「当前主机」的命中口径：活动会话 scope ∪ 已连接终端，二者与线程 host 有交集即命中。
+/// 「当前主机」的命中口径：当前对话范围 ∪ AI 连接池里已连接的主机。
+/// 不再混算终端标签的连接态 —— 那是另一条通道，和 AI 用不用得到这台机器无关。
 function currentHostKeys() {
   const keys = new Set();
   const th = activeAiThread();
   if (th) for (const k of threadScope(th, state.hosts)) keys.add(k);
-  for (const s of state.sessions?.values?.() || []) {
-    if (s?.status === 'connected') {
-      const k = hostKeyOf(s.host);
-      if (k) keys.add(k);
-    }
-  }
+  for (const k of connectedAiHostKeys()) keys.add(k);
   return [...keys];
 }
 
@@ -1653,18 +1651,11 @@ function buildThreadRow({ thread: th, snippet }, activeId) {
 }
 
 /// 行内范围标签:纯对话 / 单主机名 / 「首台 +N」+ 三色状态点。无外框、极轻。
+/// 连接态只认 AI 连接池 —— 历史对话的范围是授权记录，和终端标签开不开无关。
 function scopeTagHtml(th, msgCount) {
   const sc = threadScope(th, state.hosts);
   if (!sc.length) return '<span class="ai-drawer-host-tag chat"><span class="t">纯对话</span></span>';
-  const connectedKeys = new Set(
-    [...(state.sessions?.values?.() || [])]
-      .filter((s) => s?.status === 'connected')
-      .map((s) => hostKeyOf(s?.host))
-      .filter(Boolean),
-  );
-  for (const link of state.aiLinks?.values?.() || []) {
-    if (link?.status === 'connected' && (link.hostKey || link.hostId)) connectedKeys.add(link.hostKey || link.hostId);
-  }
+  const connectedKeys = new Set(connectedAiHostKeys());
   const isConn = (k) => connectedKeys.has(k);
   if (sc.length === 1) {
     const hName = scopeSummary(sc, state.hosts).label || th.hostName || sc[0];

@@ -91,8 +91,8 @@ test('scopeSummary：0 台 / 1 台 / 多台文案', () => {
   assert.equal(scopeSummary(['h-gone'], HOSTS).label, 'h-gone');
 });
 
-test('defaultScopeForNewThread：快照当前终端那一台，没有活跃会话就是空', () => {
-  assert.deepEqual(defaultScopeForNewThread({ activeHostKey: 'h-db' }), ['h-db']);
+test('defaultScopeForNewThread：恒为空（v2 不再快照终端,杜绝未建连的幽灵范围）', () => {
+  assert.deepEqual(defaultScopeForNewThread({ activeHostKey: 'h-db' }), []);
   assert.deepEqual(defaultScopeForNewThread({ activeHostKey: null }), []);
   assert.deepEqual(defaultScopeForNewThread(), []);
 });
@@ -128,24 +128,36 @@ test('resolveScopeTarget：空范围 = 纯对话，且不显示档位控件', ()
 });
 
 test('resolveScopeTarget：单台已连接 / 未连接的文案', () => {
-  const sessions = [{ status: 'connected', host: { id: 'h-db', name: 'db-prod-02' } }];
-  const conn = resolveScopeTarget({ thread: { scope: ['h-db'] }, hosts: HOSTS, sessions });
+  const links = [{ hostKey: 'h-db', status: 'connected', sessionId: 'ailink-1' }];
+  const conn = resolveScopeTarget({ thread: { scope: ['h-db'] }, hosts: HOSTS, links });
   assert.equal(conn.kind, 'scoped');
   assert.equal(conn.reachable, 1);
   assert.equal(conn.statusText, '已连接');
-  const off = resolveScopeTarget({ thread: { scope: ['h-web'] }, hosts: HOSTS, sessions });
+  const off = resolveScopeTarget({ thread: { scope: ['h-web'] }, hosts: HOSTS, links });
   assert.equal(off.reachable, 0);
   assert.equal(off.statusText, '未连接');
 });
 
 test('resolveScopeTarget：多台部分连接要报未连通台数', () => {
-  const sessions = [{ status: 'connected', host: { id: 'h-web', name: 'web-prod-01' } }];
-  const t = resolveScopeTarget({ thread: { scope: ['h-web', 'h-db', 'h-cache'] }, hosts: HOSTS, sessions });
+  const links = [{ hostKey: 'h-web', status: 'connected', sessionId: 'ailink-1' }];
+  const t = resolveScopeTarget({ thread: { scope: ['h-web', 'h-db', 'h-cache'] }, hosts: HOSTS, links });
   assert.equal(t.count, 3);
   assert.equal(t.reachable, 1);
   assert.equal(t.statusText, '2 台未连接');
   assert.equal(t.showModeControl, true);
   assert.equal(t.summary.label, '3 台可操作');
+});
+
+test('resolveScopeTarget：终端会话不算 AI 连接（只认 links）', () => {
+  // 同一台主机开着终端标签、但 AI 池里没有条目 —— 底栏必须说「未连接」
+  const t = resolveScopeTarget({
+    thread: { scope: ['h-web'] },
+    hosts: HOSTS,
+    sessions: [{ status: 'connected', host: { id: 'h-web' } }],
+    links: [],
+  });
+  assert.equal(t.reachable, 0);
+  assert.equal(t.statusText, '未连接');
 });
 
 test('resolveScopeTarget：已删除主机不参与范围（读时自愈）', () => {

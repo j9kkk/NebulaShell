@@ -1,30 +1,45 @@
-// AI 多主机链接:一个对话同时作用于多台主机时,每台主机对应一条后端 SSH 会话。
+// AI 主机连接池 —— AI 连接态的唯一事实源。
 //
-// 两层结构,分别解决两个问题:
-//   1. 连接池 state.aiLinks(Map<hostId, link>) —— 应用级。同一台主机只连一次,
-//      跨对话/标签共享真实连接,避免为每个对话重复建链。
-//   2. 对话的目标集合 thread.scope —— 对话级。一个对话"允许操作哪几台主机"
-//      是它自己的状态;切换对话不会继承别人的目标集合,退出也不会误断别人在用的连接。
-//      池条目带 refs(被几个对话引用),归零才真正断开无头会话。
+// 两层结构，分别解决两个问题：
+//   1. 连接池 state.aiLinks(Map<hostKey, entry>) —— 应用级。同一台主机只连一次，
+//      跨对话/标签共享同一条 ailink- 会话，避免为每个对话重复建链。
+//   2. 对话的目标集合 thread.scope —— 对话级。一个对话“允许操作哪几台主机”是它
+//      自己的状态；池条目带 refs（被几个对话引用），归零才真正断开。
 //
-// 与终端标签的关系:
-//   - 该主机已在某个标签里连着 → 复用那条会话(id 不变、标签不受影响),关链接不断开;
-//   - 否则建"无头会话"(ailink- 前缀):没有标签、没有 xterm,只是一条 AI 执行通道。
-//   后端对 ailink- 前缀按内部会话处理(不录日志/不采指标/不起转发),见 commands.rs。
+// 与终端标签彻底解耦：AI 勾选任何主机都通过 ssh:connect 建独立 ailink- 会话
+// （后端 SessionKind::AiLink 走无 PTY 轻量通道），不读终端会话表、不复用
+// 终端连接，关终端标签也不会影响任何 AI 连接。AI 连接态只从这里问：
+//   getLinkState(hostKey)         单机状态（idle/connecting/connected/error/disconnected）
+//   linksForThread(thread)        本对话范围内的链接快照（顺序跟 scope）
+//   connectedAiHostKeys()         全应用已连接的 AI 主机
+//   connectedAiSessionForKey(key) 该主机当前的 ailink 会话 id
+//
+// 单飞去重：同一台主机的并发连接（连点、目录全选 + 单点）共用 entry.pending，
+// 只发一次 ssh:connect；并发调用者 await 同一个 Promise，而不是因 status 不是
+// 'connected' 就报失败。
+//
+// 断链保范围（用户拍板）：后端 ssh:status 推掉线时只把条目标成 disconnected，
+// 绝不从 thread.scope 摘主机 —— 恢复靠 3 处就地重连（弹框行 / 胶囊 / 对话流提示条）。
 import { api, state } from './core.js';
 import { hostKeyOf, hostLabelOf } from '../shared/ai-target-state.js';
 
 const MAX_PARALLEL = 5;
 export const HEADLESS_PREFIX = 'ailink-';
+/// 刚连上的原位回执时长：行内先绿字「已连接」，1.5s 后退回延迟读数。
+export const JUST_CONNECTED_MS = 1500;
+
+/// 状态枚举。disconnected 是「曾经连上、中途断链」——它和 error 的区别是仍留在
+/// thread.scope 里等重连，而 error（首次建连/重连失败）从不写入范围。
+export const LINK_STATES = ['idle', 'connecting', 'connected', 'disconnecting', 'error', 'disconnected'];
 
 let onChange = () => {};
-/// 由 entry 在接线时注入,用于链接状态变化后刷新目标栏/菜单。
+/// 由 entry 在接线时注入：连接态任何变化后刷新底栏 / 弹框 / 胶囊。
 export function setLinksChangeHandler(fn) {
   onChange = typeof fn === 'function' ? fn : () => {};
 }
 
 function pool() {
-  if (!state.aiLinks) state.aiLinks = new Map();
+  if (!(state.aiLinks instanceof Map)) state.aiLinks = new Map();
   return state.aiLinks;
 }
 
@@ -38,17 +53,66 @@ function emit() {
   try { onChange(); } catch { /* 界面刷新失败不应影响链接本身 */ }
 }
 
-/// 某个对话当前链接的主机条目(顺序跟 thread.scope)。
+function hostOf(hostKey) {
+  const key = String(hostKey || '').trim();
+  if (!key) return null;
+  return (state.hosts || []).find((h) => h && (h.id === key || hostKeyOf(h) === key)) || null;
+}
+
+function labelOf(host, key) {
+  return (host && (hostLabelOf(host) || host.host || host.name)) || key;
+}
+
+/// 池条目 → 对外快照。界面/工具循环只消费这个形状，不碰内部定时器与 Promise。
+function publicEntry(entry) {
+  if (!entry) return null;
+  return {
+    hostKey: entry.hostKey,
+    hostId: entry.hostId,
+    hostName: entry.hostName,
+    status: entry.status,
+    error: entry.error || null,
+    sessionId: entry.status === 'connected' ? entry.sessionId : null,
+    refs: entry.refs || 0,
+    latencyMs: entry.status === 'connected' ? (entry.latencyMs ?? null) : null,
+    justConnected: entry.status === 'connected' && entry.justConnectedUntil > Date.now(),
+  };
+}
+
+function idleState(hostKey) {
+  return {
+    hostKey: String(hostKey || ''),
+    hostId: String(hostKey || ''),
+    hostName: '',
+    status: 'idle',
+    error: null,
+    sessionId: null,
+    refs: 0,
+    latencyMs: null,
+    justConnected: false,
+  };
+}
+
+/// 单机连接态。池里没有条目 = idle（从未连 / 已断开且引用归零）。
+export function getLinkState(hostKey) {
+  const key = String(hostKey || '').trim();
+  if (!key) return idleState('');
+  return publicEntry(pool().get(key)) || idleState(key);
+}
+
+/// 本对话范围内的链接快照（顺序跟 thread.scope）。
+/// 池里暂时没有条目的 key（例如刚恢复的历史对话还没按需补连）按 idle 返回，
+/// 保证界面拿到的台数与本会话范围一致。
 export function linksForThread(thread) {
   const p = pool();
-  return threadIds(thread).map((id) => p.get(id)).filter(Boolean);
+  return threadIds(thread).map((key) => publicEntry(p.get(key)) || { ...idleState(key), hostKey: key, hostId: key });
 }
 
 export function linkCountFor(thread) {
-  return linksForThread(thread).length;
+  return threadIds(thread).length;
 }
 
-/// 本对话当前可执行的全部会话 id(用于 ai:tool-exec 的 linkedSessions 白名单)。
+/// 本对话当前可执行的全部会话 id（ai:tool-exec 的 linkedSessions 白名单）。
 export function linkedSessionIds(thread) {
   const ids = new Set();
   for (const link of linksForThread(thread)) {
@@ -57,220 +121,343 @@ export function linkedSessionIds(thread) {
   return [...ids];
 }
 
-function liveSessionForHost(host) {
-  const key = hostKeyOf(host);
-  if (!key || !state.sessions) return null;
-  return [...state.sessions.values()].find(
-    (s) => s && ['connected', 'connecting'].includes(s.status) && hostKeyOf(s.host) === key,
-  ) || null;
+/// 全应用已连接的 AI 主机 key（连接池口径，与终端会话无关）。
+export function connectedAiHostKeys() {
+  return [...pool().values()].filter((e) => e.status === 'connected').map((e) => e.hostKey);
 }
 
-/// 确保某主机在池里有一条可用链接(必要时建链)。返回池条目,失败返回 null。
-/// force=true 时不复用任何现存会话(池里的、终端标签里的都不要):
-/// 后端已经判定这条会话没了的时候，「池里写着 connected」本身才是要丢掉的信息。
-async function ensurePoolEntry(host, { force = false } = {}) {
-  const p = pool();
-  const existing = p.get(host.id);
-  if (existing && !force) {
-    // 池里已有:可能被别的对话引着。掉线的复用型条目重连一次,无头失败条目重建。
-    if (existing.status === 'connected' || existing.status === 'connecting') return existing;
-  }
+/// 某主机当前的 ailink 会话 id；未连接返回 null。
+export function connectedAiSessionForKey(hostKey) {
+  const entry = pool().get(String(hostKey || '').trim());
+  return entry && entry.status === 'connected' ? entry.sessionId : null;
+}
 
-  const live = force ? null : liveSessionForHost(host);
-  if (live) {
-    // 复用标签会话:关链接只解除引用,绝不 disconnect。
-    const entry = existing || {};
-    Object.assign(entry, {
-      hostId: host.id,
-      hostKey: hostKeyOf(host),
-      hostName: hostLabelOf(host) || host.host || host.id,
-      sessionId: live.sessionId,
-      status: 'connected',
-      headless: false,
-      error: null,
-      refs: entry.refs || 0,
+/// 供工具循环复用的会话形状（ai-agent-run 的 connectedSessionForKey）。
+export function aiLinkSession(hostKey) {
+  const key = String(hostKey || '').trim();
+  const entry = pool().get(key);
+  if (!entry || entry.status !== 'connected' || !entry.sessionId) return null;
+  return {
+    sessionId: entry.sessionId,
+    status: 'connected',
+    aiLink: true,
+    host: hostOf(key) || { id: key, name: entry.hostName || key },
+  };
+}
+
+function clearJustConnected(entry) {
+  if (entry.jcTimer) {
+    clearTimeout(entry.jcTimer);
+    entry.jcTimer = null;
+  }
+  entry.justConnectedUntil = 0;
+}
+
+/// 建链（单飞）：写 entry.pending，成功后 connected + 1.5s 原位回执，
+/// 失败保留 error 原因供行内「重连」。
+function startConnect(entry) {
+  clearJustConnected(entry);
+  const sid = HEADLESS_PREFIX + crypto.randomUUID();
+  entry.status = 'connecting';
+  entry.error = null;
+  entry.errorDetail = '';
+  entry.latencyMs = null;
+  entry.sessionId = sid;
+  // 先把「连接中」推出去：点击后立刻有反馈，而不是等 IPC 回来。
+  emit();
+
+  const p = Promise.resolve()
+    .then(() => api('ssh:connect', { hostId: entry.hostId, sessionId: sid }))
+    .then((res) => {
+      // 期间条目被移出池 / 被新的连接顶替：这一代结果作废。
+      if (pool().get(entry.hostKey) !== entry || entry.sessionId !== sid) return entry;
+      if (res && res.cancelled) {
+        entry.status = 'error';
+        entry.error = '连接已取消';
+        entry.errorDetail = '连接已取消';
+        entry.sessionId = null;
+      } else {
+        entry.status = 'connected';
+        entry.error = null;
+        entry.justConnectedUntil = Date.now() + JUST_CONNECTED_MS;
+        entry.jcTimer = setTimeout(() => {
+          entry.jcTimer = null;
+          entry.justConnectedUntil = 0;
+          if (pool().get(entry.hostKey) === entry) emit();
+        }, JUST_CONNECTED_MS);
+      }
+      return entry;
+    })
+    .catch((e) => {
+      if (pool().get(entry.hostKey) === entry && entry.sessionId === sid) {
+        entry.status = 'error';
+        entry.error = String(e?.message || '连接失败');
+        entry.errorDetail = entry.error;
+        entry.sessionId = null;
+        api('ssh:disconnect', { sessionId: sid }).catch(() => {});
+      }
+      return entry;
+    })
+    .finally(() => {
+      if (entry.pending === p) entry.pending = null;
+      if (pool().get(entry.hostKey) === entry) emit();
     });
-    p.set(host.id, entry);
-    return entry;
-  }
-
-  const sessionId = HEADLESS_PREFIX + crypto.randomUUID();
-  const entry = existing || {};
-  Object.assign(entry, {
-    hostId: host.id,
-    hostKey: hostKeyOf(host),
-    hostName: hostLabelOf(host) || host.host || host.id,
-    sessionId,
-    status: 'connecting',
-    headless: true,
-    error: null,
-    refs: entry.refs || 0,
-  });
-  p.set(host.id, entry);
-  try {
-    const res = await api('ssh:connect', { hostId: host.id, sessionId });
-    const cur = p.get(host.id);
-    if (cur !== entry || entry.sessionId !== sessionId) return null;
-    if (res?.cancelled) {
-      if (!entry.refs) p.delete(host.id);
-      entry.status = 'error';
-      entry.error = '连接已取消';
-      return entry; // 带回失败原因，调用方才有话可说
-    }
-    entry.status = 'connected';
-    entry.error = null;
-    return entry;
-  } catch (e) {
-    const cur = p.get(host.id);
-    if (cur === entry && entry.sessionId === sessionId) {
-      api('ssh:disconnect', { sessionId }).catch(() => {});
-      if (!entry.refs) p.delete(host.id);
-      entry.status = 'error';
-      entry.error = e?.message || '连接失败';
-    }
-    return entry;
-  }
+  entry.pending = p;
+  return p;
 }
 
-/// 对话链接一台主机。失败时不会写进 thread.scope(界面回退到未勾选)。
-export async function linkHost(thread, hostId) {
-  // scope 里存的是 hostKeyOf：库主机即 id，快速连接主机才是 user@host:port
-  const host = (state.hosts || []).find((h) => h && (h.id === hostId || hostKeyOf(h) === hostId));
-  if (!host) return { ok: false, error: '主机不存在' };
-  const ids = threadIds(thread);
-  if (ids.includes(hostId)) return { ok: true, reused: true };
+/// 确保某主机在池里有可用链接（必要时建链）。单飞：并发调用共用 entry.pending。
+/// force=true 时不信任任何现存会话（后端已判死的会话，“池里写着 connected”
+/// 本身就是要丢掉的信息）。
+async function ensureEntry(hostKey, { force = false } = {}) {
+  const key = String(hostKey || '').trim();
+  const host = hostOf(key);
+  if (!host) return { error: '主机不存在' };
+  const p = pool();
+  let entry = p.get(key);
 
-  const entry = await ensurePoolEntry(host);
+  if (force && entry) {
+    const sid = entry.sessionId;
+    clearJustConnected(entry);
+    p.delete(key);
+    if (sid && entry.status !== 'disconnecting') api('ssh:disconnect', { sessionId: sid }).catch(() => {});
+    entry = null;
+  }
+
+  if (entry && entry.status === 'connected' && entry.sessionId) return { entry };
+  if (entry && entry.pending) {
+    await entry.pending.catch(() => {});
+    entry = p.get(key);
+    if (entry && entry.status === 'connected' && entry.sessionId) return { entry };
+    if (entry) return { entry };
+  }
+
+  if (!entry) {
+    entry = {
+      hostKey: key,
+      hostId: host.id,
+      hostName: labelOf(host, key),
+      refs: 0,
+      status: 'idle',
+      error: null,
+      errorDetail: '',
+      sessionId: null,
+      latencyMs: null,
+      justConnectedUntil: 0,
+      jcTimer: null,
+      pending: null,
+    };
+    p.set(key, entry);
+  }
+  entry.hostId = host.id;
+  entry.hostName = labelOf(host, key);
+  await startConnect(entry).catch(() => {});
+  return { entry: p.get(key) };
+}
+
+/// 对话链接一台主机。成功才写进 thread.scope；失败保留池里的 error 条目
+/// 供弹框行内展示原因与「重连」，绝不半途写入范围。
+export async function linkHost(thread, hostKey) {
+  const key = String(hostKey || '').trim();
+  if (!key) return { ok: false, error: '缺少主机' };
+  const ids = threadIds(thread);
+  if (ids.includes(key)) return { ok: true, reused: true };
+
+  const { entry, error } = await ensureEntry(key);
   if (!entry || entry.status !== 'connected') {
     emit();
-    return { ok: false, error: entry?.error || '连接失败' };
+    return { ok: false, hostId: key, error: entry?.error || error || '连接失败' };
   }
   entry.refs = (entry.refs || 0) + 1;
-  ids.push(hostId);
+  ids.push(key);
   emit();
-  return { ok: true, reused: entry.headless === false };
+  return { ok: true, hostId: key, sessionId: entry.sessionId };
 }
 
-/// 让一台本来就在 scope 里的主机重新接上会话（重连按钮、回合中途掉线自愈都走这里）。
-/// 不写 thread.scope —— 主机已经在范围内，这里只负责把池里的会话接上并占一个引用。
+/// 批量链接（目录全连 / 搜索结果全连），并发上限 MAX_PARALLEL。逐台各自成败。
+export async function linkHosts(thread, hostKeys = []) {
+  const keys = [...new Set(hostKeys.filter(Boolean))];
+  const results = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < keys.length) {
+      const key = keys[cursor++];
+      results.push({ hostKey: key, ...(await linkHost(thread, key)) });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, keys.length) }, worker));
+  return results;
+}
+
+/// 让一台本来就在 scope 里的主机重新接上（行内「重连」、胶囊 ↻、回合自愈都走这里）。
+/// 不写 thread.scope —— 主机已经在范围内，这里只负责把池里的会话接上并保住引用。
 export async function reviveLink(thread, hostKey, { force = false } = {}) {
   const key = String(hostKey || '').trim();
   if (!key) return { ok: false, error: '缺少主机' };
-  const host = (state.hosts || []).find((h) => h && (h.id === key || hostKeyOf(h) === key));
-  if (!host) return { ok: false, error: '主机不存在' };
   const p = pool();
-  const prev = p.get(host.id);
-  const prevRefs = prev?.refs || 0;
-  if (force) {
-    // 后端说这条会话已经没了：旧的 sessionId 别再复用，先摘掉再从头接一次。
-    p.delete(host.id);
-    const sId = prev?.headless ? prev.sessionId : null;
-    if (sId) api('ssh:disconnect', { sessionId: sId }).catch(() => {});
+  const prevRefs = p.get(key)?.refs || (threadIds(thread).includes(key) ? 1 : 0);
+  const live = p.get(key);
+  // 健康连接直接返回，别为了「探活」把好链接重建一遍。
+  if (!force && live && live.status === 'connected' && live.sessionId) {
+    return { ok: true, hostId: key, sessionId: live.sessionId, reused: true };
   }
-  const entry = await ensurePoolEntry(host, { force });
+  const { entry, error } = await ensureEntry(key, { force });
   if (!entry || entry.status !== 'connected') {
     emit();
-    return { ok: false, error: entry?.error || '连接失败' };
+    return { ok: false, hostId: key, error: entry?.error || error || '重连失败' };
   }
-  entry.refs = Math.max(entry.refs || 0, prevRefs || 0) || 1;
+  // 引用：范围内主机在断开时引用没减，这里保持原值；不在范围内的调用方只是探活。
+  entry.refs = Math.max(entry.refs || 0, prevRefs || 0);
   emit();
-  return { ok: true, sessionId: entry.sessionId };
+  return { ok: true, hostId: key, sessionId: entry.sessionId };
 }
 
-/// 解除一台主机的链接。引用归零且是无头会话才真正断开;复用中的标签会话只解除引用。
-/// 断开是无头会话的网络操作,可能耗时数秒:先标 disconnecting 让界面显示「断开中…」,
-/// 真正结束再摘条目(失败也只回退到未链接,不留在半断开态)。
-export async function unlinkHost(thread, hostId) {
-  const ids = threadIds(thread);
-  const idx = ids.indexOf(hostId);
-  if (idx < 0) return;
-  const entry = pool().get(hostId);
-  // 先从本对话的目标集合里摘掉:断开期间这个对话不该再往它上面发命令。
-  ids.splice(idx, 1);
-  if (entry) {
-    entry.refs = Math.max(0, (entry.refs || 0) - 1);
-    if (!entry.refs) {
-      entry.status = 'disconnecting';
-      emit();
-      if (entry.headless && entry.sessionId) {
-        try { await api('ssh:disconnect', { sessionId: entry.sessionId }); } catch { /* 已断开 */ }
-      }
-      pool().delete(hostId);
+/// 真正断开一条池条目（引用归零后调用）。先标 disconnecting 让界面显示「断开中…」，
+/// 结束后摘条目；失败也只回到 idle，不留半断开态。
+async function disconnectEntry(entry) {
+  const p = pool();
+  if (p.get(entry.hostKey) !== entry) return;
+  const sid = entry.sessionId;
+  clearJustConnected(entry);
+  entry.status = 'disconnecting';
+  emit();
+  const p2 = (async () => {
+    if (sid) {
+      try { await api('ssh:disconnect', { sessionId: sid }); } catch { /* 已断开 */ }
     }
-  }
+    if (p.get(entry.hostKey) === entry) p.delete(entry.hostKey);
+  })();
+  entry.pending = p2;
+  await p2.catch(() => {});
+  if (entry.pending === p2) entry.pending = null;
   emit();
 }
 
-/// 清空某个对话的全部链接(退出多主机模式 / 关闭对话 / 应用退出)。
+/// 解除一台主机的链接：先从本对话范围摘掉（断开期间不再往它上面发命令），
+/// 引用归零才真正断开。
+export async function unlinkHost(thread, hostKey) {
+  const key = String(hostKey || '').trim();
+  const ids = threadIds(thread);
+  const idx = ids.indexOf(key);
+  if (idx < 0) return;
+  ids.splice(idx, 1);
+  emit();
+  const entry = pool().get(key);
+  if (!entry) return;
+  entry.refs = Math.max(0, (entry.refs || 0) - 1);
+  if (entry.refs > 0) return;
+  await disconnectEntry(entry);
+}
+
+/// 清空某个对话的全部链接（关闭对话 / maxThreads 淘汰 / 应用退出）。
+/// 顺带清掉没被任何对话引用的失败条目，避免弹框里长期挂着早已放弃的红行。
 export async function clearThreadLinks(thread) {
   if (!thread) return 0;
-  const ids = [...threadIds(thread)];
+  const keys = [...threadIds(thread)];
   if (Array.isArray(thread.scope)) thread.scope = [];
   let closed = 0;
   const p = pool();
-  await Promise.all(ids.map(async (id) => {
-    const entry = p.get(id);
+  await Promise.all(keys.map(async (key) => {
+    const entry = p.get(key);
     if (!entry) return;
     entry.refs = Math.max(0, (entry.refs || 0) - 1);
     if (entry.refs) return;
-    p.delete(id);
-    if (entry.headless && entry.sessionId) {
+    const sid = entry.sessionId;
+    clearJustConnected(entry);
+    p.delete(key);
+    if (sid) {
       closed++;
-      await api('ssh:disconnect', { sessionId: entry.sessionId }).catch(() => {});
+      await api('ssh:disconnect', { sessionId: sid }).catch(() => {});
     }
   }));
+  for (const [key, entry] of [...p.entries()]) {
+    if ((entry.refs || 0) > 0 || entry.pending) continue;
+    if (entry.status === 'error') p.delete(key);
+  }
   emit();
   return closed;
 }
 
-/// 后端会话掉线时同步链接状态(无头会话没有 state.sessions 条目,靠自己跟踪)。
-export function handleLinkSessionStatus({ sessionId, state: status }) {
+/// 后端 ssh:status 掉线：只标 disconnected，保留范围与引用（等 3 处就地重连）。
+/// 返回 true 表示这条事件属于 AI 连接池（调用方不要再当终端会话处理）。
+export function handleLinkSessionStatus({ sessionId, state: status } = {}) {
   if (!sessionId || !String(sessionId).startsWith(HEADLESS_PREFIX)) return false;
   let hit = false;
-  for (const link of pool().values()) {
-    if (link.sessionId !== sessionId) continue;
+  for (const entry of pool().values()) {
+    if (entry.sessionId !== sessionId) continue;
     hit = true;
     if (status === 'connected') {
-      link.status = 'connected';
-      link.error = null;
+      if (entry.status !== 'connected') {
+        entry.status = 'connected';
+        entry.error = null;
+        entry.justConnectedUntil = Date.now() + JUST_CONNECTED_MS;
+        if (entry.jcTimer) clearTimeout(entry.jcTimer);
+        entry.jcTimer = setTimeout(() => {
+          entry.jcTimer = null;
+          entry.justConnectedUntil = 0;
+          if (pool().get(entry.hostKey) === entry) emit();
+        }, JUST_CONNECTED_MS);
+      }
     } else if (status === 'connecting') {
-      link.status = 'connecting';
+      entry.status = 'connecting';
+    } else if (status === 'disconnecting') {
+      entry.status = 'disconnecting';
     } else {
-      link.status = 'error';
-      link.error = link.error || '连接已断开';
+      // disconnected / error / closed：通道已死，但主机留在范围内。
+      clearJustConnected(entry);
+      entry.status = 'disconnected';
+      entry.error = entry.error || '连接已断开';
+      entry.errorDetail = entry.errorDetail || entry.error;
+      entry.latencyMs = null;
+      entry.sessionId = null;
     }
   }
   if (hit) emit();
   return hit;
 }
 
-/// 终端标签被关掉时,复用它会话的链接条目要跟着失效 —— 否则范围里那台主机
-/// 会一直显示「已连接」,直到发命令才报错。
-export function markLinkSessionClosed(sessionId) {
+function latencyTier(ms) {
+  if (ms == null) return 'none';
+  if (ms < 75) return 'ok';
+  if (ms < 200) return 'mid';
+  return 'bad';
+}
+
+/// ssh:latency 推送（建连即测 + 每 15s 一次）。只有色阶变化或读数明显变化才重绘：
+/// 15s 一次的读数抖动不该反复重建已打开的弹框 DOM（会把搜索框焦点顶掉）。
+export function setLinkLatency({ sessionId, latencyMs } = {}) {
   if (!sessionId) return false;
+  const ms = Number.isFinite(Number(latencyMs)) ? Number(latencyMs) : null;
   let hit = false;
-  for (const link of pool().values()) {
-    if (link.sessionId !== sessionId) continue;
+  let repaint = false;
+  for (const entry of pool().values()) {
+    if (entry.sessionId !== sessionId) continue;
     hit = true;
-    link.status = 'error';
-    link.error = '会话已关闭';
+    if (entry.status !== 'connected') continue;
+    const prev = entry.latencyMs;
+    if (prev !== ms) {
+      const prevTier = latencyTier(prev);
+      const nextTier = latencyTier(ms);
+      const bigShift = prev == null || ms == null || Math.abs(ms - prev) >= Math.max(10, prev * 0.2);
+      if (prevTier !== nextTier || bigShift || entry.justConnectedUntil === 0) repaint = true;
+      entry.latencyMs = ms;
+    }
   }
-  if (hit) emit();
+  if (hit && repaint) emit();
   return hit;
 }
 
-/// 批量链接(多主机模式「全部开启」用),并发上限 MAX_PARALLEL。
-/// 逐台各自成败,失败的主机在结果里带 error,调用方负责提示。
-export async function linkHosts(thread, hostIds = []) {
-  const ids = [...new Set(hostIds.filter(Boolean))];
-  const results = [];
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < ids.length) {
-      const id = ids[cursor++];
-      results.push({ hostId: id, ...(await linkHost(thread, id)) });
+/// 按需探测（弹框打开时让读数立刻是新的）。后端 ssh:probeLatency 成功后会推
+/// ssh:latency，所以结果统一由 setLinkLatency 落地。
+export async function probeLinkLatency(hostKey) {
+  const sid = connectedAiSessionForKey(hostKey);
+  if (!sid) return null;
+  try {
+    const res = await api('ssh:probeLatency', { sessionId: sid });
+    if (res && Number.isFinite(Number(res.latencyMs))) {
+      setLinkLatency({ sessionId: sid, latencyMs: Number(res.latencyMs) });
+      return Number(res.latencyMs);
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, ids.length) }, worker));
-  return results;
+  } catch { /* 探测失败不影响已有读数 */ }
+  return null;
 }

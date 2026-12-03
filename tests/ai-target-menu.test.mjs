@@ -21,32 +21,86 @@ async function evaluate(module, context, linkMap = {}) {
   return module.namespace;
 }
 
-/// thread.scope 就是连接池的引用清单(与 ai-links 的真实语义一致):
-/// link 进来占一个 key,unlink 摘掉,clear 清空。桩只记调用、不做 IO。
-function installLinkStubs(context, { state, thread, linkCalls }) {
+/// thread.scope 就是连接池的引用清单(与 ai-links 的真实语义一致):link 进去占一个 key,
+/// unlink 摘掉,clear 清空;池条目同时写进 state.aiLinks,因为 getTargetMenuData 的 7 态
+/// 严格由连接池驱动,不能用测试自己的猜测代替。
+function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
+  const pool = () => (state.aiLinks ||= new Map());
+  const entryFor = (key) => {
+    const existing = pool().get(key);
+    if (existing) return existing;
+    const entry = {
+      hostKey: key,
+      hostId: key,
+      status: 'connected',
+      error: null,
+      sessionId: 'ailink-' + key,
+      refs: 0,
+      latencyMs: 24,
+    };
+    pool().set(key, entry);
+    return entry;
+  };
   const linkMod = new vm.SyntheticModule(
-    ['clearThreadLinks', 'linkHost', 'linkHosts', 'linkedSessionIds', 'linksForThread', 'reviveLink', 'unlinkHost'],
+    ['clearThreadLinks', 'getLinkState', 'aiLinkSession', 'linkHost', 'linkHosts',
+      'linkedSessionIds', 'linksForThread', 'probeLinkLatency', 'reviveLink', 'unlinkHost'],
     function () {
       const scopeOf = (t) => (Array.isArray(t?.scope) ? t.scope : (t.scope = []));
-      const add = (t, key) => { linkCalls.push({ op: 'link', key }); if (!scopeOf(t).includes(key)) scopeOf(t).push(key); };
+      const add = (t, key) => {
+        linkCalls.push({ op: 'link', key });
+        if (connectFails) {
+          pool().set(key, { hostKey: key, hostId: key, status: 'error', error: 'connect failed', sessionId: null, refs: 0 });
+          return null;
+        }
+        const entry = entryFor(key);
+        entry.refs = (entry.refs || 0) + 1;
+        entry.status = 'connected';
+        if (!scopeOf(t).includes(key)) scopeOf(t).push(key);
+        return { hostId: key, ok: true };
+      };
       const remove = (t, key) => {
         linkCalls.push({ op: 'unlink', key });
         const list = scopeOf(t);
         const idx = list.indexOf(key);
         if (idx >= 0) list.splice(idx, 1);
+        const entry = pool().get(key);
+        if (entry) {
+          entry.refs = Math.max(0, (entry.refs || 0) - 1);
+          if (!entry.refs) pool().delete(key);
+        }
       };
-      this.setExport('linkHost', async (t, key) => { add(t, key); return { ok: true }; });
-      this.setExport('linkHosts', async (t, keys) => (keys || []).map((key) => {
-        add(t, key);
-        return { hostId: key, ok: true };
-      }));
+      this.setExport('linkHost', async (t, key) => add(t, key));
+      this.setExport('linkHosts', async (t, keys) => (keys || []).map((key) => add(t, key)).filter(Boolean));
       this.setExport('unlinkHost', async (t, key) => { remove(t, key); });
-      this.setExport('clearThreadLinks', async (t) => { linkCalls.push({ op: 'clear' }); if (t) t.scope = []; return 0; });
-      this.setExport('reviveLink', async () => ({ ok: true }));
-      this.setExport('linkedSessionIds', () => []);
+      this.setExport('clearThreadLinks', async (t) => {
+        linkCalls.push({ op: 'clear' });
+        for (const key of scopeOf(t)) {
+          const entry = pool().get(key);
+          if (entry) pool().delete(key);
+        }
+        if (t) t.scope = [];
+        return 0;
+      });
+      this.setExport('reviveLink', async (_t, key) => {
+        linkCalls.push({ op: 'revive', key });
+        return { ok: !connectFails };
+      });
+      this.setExport('linkedSessionIds', () => [...pool().values()]
+        .filter((l) => l.status === 'connected' && l.sessionId)
+        .map((l) => l.sessionId));
       this.setExport('linksForThread', (t) => (Array.isArray(t?.scope) ? t.scope : [])
-        .map((key) => state.aiLinks?.get(key))
+        .map((key) => pool().get(key))
         .filter(Boolean));
+      this.setExport('getLinkState', (key) => pool().get(key)
+        || { hostKey: key, status: 'idle', error: null, sessionId: null, refs: 0 });
+      this.setExport('aiLinkSession', (key) => {
+        const entry = pool().get(key);
+        return entry && entry.status === 'connected' && entry.sessionId ? entry : null;
+      });
+      this.setExport('probeLinkLatency', async (key) => {
+        const entry = pool().get(key);
+        return entry ? entry.latencyMs : null;
+      });
     },
     { context },
   );
@@ -135,7 +189,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('trimAiHistory', (h) => h);
   }, { context });
 
-  const linkMod = installLinkStubs(context, { state, thread, linkCalls });
+  const linkMod = installLinkStubs(context, { state, linkCalls });
   const scope = await loadModule('../src/shared/ai-scope.js', context);
   const scopeNs = await evaluate(scope, context);
   const targetState = await loadModule('../src/shared/ai-target-state.js', context);
@@ -197,40 +251,69 @@ test('getTargetMenuData:标签搜索在数据层就命中,不再被预过滤筛�
   assert.equal(run.getTargetMenuData().hosts.length, 2, '清空搜索回到全量');
 });
 
-test('已连接 (N) 与点击结果同源:无头链接计入,禁止 AI 的主机不计入', async () => {
+test('主机行 7 态与范围同源:连接态只认连接池,禁止 AI 的主机不进范围也不建链', async () => {
   const hosts = [
     host('h1', 'web-a', '10.0.0.1'),
     host('h2', 'cache-b', '10.0.0.2'),
-    { ...host('h3', 'headless-c', '10.0.0.3'), aiAccess: 'deny' },
+    { ...host('h3', 'locked-c', '10.0.0.3'), aiAccess: 'deny' },
   ];
-  const sessions = [{ id: 's1', status: 'connected', host: hosts[0] }];
-  const links = [{ hostKey: 'h2', hostId: 'h2', status: 'connected' }];
-  const thread = threadWith(['h2', 'h3']);
-  const { run, linkCalls, state } = await setup({ hosts, sessions, activeId: 's1', links, thread });
+  const links = [{ hostKey: 'h2', hostId: 'h2', status: 'connected', sessionId: 'ailink-h2' }];
+  const thread = threadWith(['h2']);
+  const { run, linkCalls, state } = await setup({ hosts, links, thread });
 
-  // 数据层统计:会话 h1 + 无头链接 h2(h3 是禁止 AI,渲染层会滤掉)
+  // h1 没有任何 AI 链接(即使终端开着也不算):数据层必须报 idle
   const data = run.getTargetMenuData();
-  assert.deepEqual(data.hosts.filter((h) => h.connected).map((h) => h.hostId).sort(), ['h1', 'h2']);
+  const byId = Object.fromEntries(data.hosts.map((h) => [h.hostId, h]));
+  assert.equal(byId.h2.linkState, 'connected');
+  assert.equal(byId.h1.linkState, 'idle');
+  assert.equal(byId.h3.denied, true, '禁止 AI 的主机渲染成 deny 态');
 
-  await run.targetMenuHandlers().onSelectConnected();
-  const scope = [...thread.scope].sort();
-  assert.deepEqual(scope, ['h1', 'h2'], '点「已连接」把会话与无头链接一并加入,且不踢掉原有的');
-  assert.ok(!scope.includes('h3'), '禁止 AI 的主机不进范围');
-  assert.ok(linkCalls.some((c) => c.op === 'link' && c.key === 'h1'), '新加入的主机走 linkHost(s) 建链');
-  assert.ok(!linkCalls.some((c) => c.op === 'link' && c.key === 'h3'), '禁止 AI 的主机不会被建链');
-  assert.equal(state.sessions.get('s1').status, 'connected');
+  // 勾选一台 → 建链 + 进范围
+  await run.targetMenuHandlers().onToggleHost('h1');
+  assert.deepEqual([...thread.scope].sort(), ['h1', 'h2']);
+  assert.ok(linkCalls.some((c) => c.op === 'link' && c.key === 'h1'), '新加入的主机走建链');
+  assert.equal(state.aiLinks.get('h1').status, 'connected');
+
+  // 取消勾选 → 摘引用,池条目归零即回收
+  await run.targetMenuHandlers().onToggleHost('h1');
+  assert.deepEqual([...thread.scope], ['h2']);
+  assert.ok(!state.aiLinks.has('h1'), '引用归零后池里不留条目');
 });
 
-test('当前终端是禁止 AI 主机:保持原范围并提示,不静默清空', async () => {
-  const hosts = [host('h1', 'web-a', '10.0.0.1'), { ...host('h4', 'locked-d', '10.0.0.4'), aiAccess: 'deny' }];
-  const sessions = [{ id: 's4', status: 'connected', host: hosts[1] }];
+test('目录行「全连 / 全断」只按非 deny 主机计算', async () => {
+  const hosts = [
+    host('h1', 'web-a', '10.0.0.1'),
+    host('h2', 'web-b', '10.0.0.2'),
+    { ...host('h3', 'locked-c', '10.0.0.3'), aiAccess: 'deny' },
+  ];
+  const links = [{ hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' }];
   const thread = threadWith(['h1']);
-  const { run, toasts, linkCalls } = await setup({ hosts, sessions, activeId: 's4', thread });
+  const { run } = await setup({ hosts, links, thread });
 
-  await run.targetMenuHandlers().onSelectCurrentTerminal();
-  assert.deepEqual(thread.scope, ['h1'], '原范围保持不变');
-  assert.ok(!linkCalls.some((c) => c.op === 'link' && c.key === 'h4'), '不会给禁止 AI 的主机建链');
-  assert.ok(toasts.some((t) => /已禁止 AI 访问/.test(t.message) && t.type === 'warn'), '给出明确提示');
+  const dir = run.getTargetMenuData().groups[0];
+  assert.equal(dir.pickableCount, 2, 'deny 主机不计入可操作台数');
+  assert.equal(dir.connectedCount, 1);
+  assert.equal(dir.allConnected, false);
+  assert.equal(dir.action, 'connect');
+
+  await run.targetMenuHandlers().onToggleHost('h2');
+  const dir2 = run.getTargetMenuData().groups[0];
+  assert.equal(dir2.connectedCount, 2);
+  assert.equal(dir2.action, 'disconnect', '全部可用主机已连时目录行给「全断」');
+});
+
+test('清空范围必须回收连接池', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'web-b', '10.0.0.2')];
+  const links = [
+    { hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' },
+    { hostKey: 'h2', hostId: 'h2', status: 'connected', sessionId: 'ailink-h2' },
+  ];
+  const thread = threadWith(['h1', 'h2']);
+  const { run, linkCalls } = await setup({ hosts, links, thread });
+
+  await run.targetMenuHandlers().onClearHosts();
+  assert.deepEqual([...thread.scope], []);
+  assert.ok(linkCalls.some((c) => c.op === 'clear'), '清空走 clearThreadLinks 而不是逐台摘');
 });
 
 test('onToggleHost 兜底:禁止 AI 的主机即使被程序化触发也不建链', async () => {

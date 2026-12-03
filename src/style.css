@@ -2157,21 +2157,17 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 
 .ai-header .spacer { flex: 1 1 0; min-width: 0; }
 
-/* 纯对话静态提示:当会话主机范围为空时显示在档位钮原位(F6) */
-.ai-chat-note {
-  display: inline-flex; align-items: center; gap: 5px; flex: none;
-  height: 26px; padding: 0 6px;
-  color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; user-select: none;
-}
-.ai-chat-note[hidden] { display: none; }
-
-/* 主机范围选择器浮层（P5 / A6 重做：搜索行 → 快捷行 → 已选胶囊 → 目录三态列表）
+/* 主机范围选择器浮层（v2 · 已验收原型 .oil-ui/ai-scope-decouple）
+   结构：32px 搜索行 → 条件已选胶囊条 → 统一目录树（目录行 + 主机行）。
+   无快捷行、无分组标题、无空态教学条、无 Checkbox —— 主机行本身就是控件。
    位置与宽度由 ai-agent-ui.js#positionScopeMenu 按 .ai-composer 的边界算，
    这里只兜底：绝不超过视口，也不再写死 min-width（260px 面板会被顶出横滚）。 */
 #ai-scope-menu.ai-target-menu {
   width: min(320px, calc(100vw - 16px)); min-width: 0; max-width: min(320px, calc(100vw - 16px));
   max-height: min(420px, calc(100vh - 24px)); padding: 0; overflow: hidden;
   border-radius: var(--radius);
+  /* 自身即容器：行内的截断/收紧按弹框实际宽度（= 输入框宽度）分档，不看窗口宽度 */
+  container: scope-menu / inline-size;
 }
 #ai-scope-menu-list {
   display: flex; flex-direction: column; width: 100%;
@@ -2202,49 +2198,53 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-pick-qx:hover { background: var(--surface-hover); color: var(--text); }
 
-/* 第 2 层：28px 快捷行（当前终端 / 已连接 N / 纯对话） */
-.ai-pick-quick {
-  flex: none; display: flex; align-items: center; gap: 2px;
-  height: 28px; padding: 0 6px; border-bottom: 1px solid var(--border-subtle);
-}
-.ai-pick-quick-btn {
-  height: 22px; padding: 0 6px; border: 0; border-radius: var(--radius-xs);
-  background: transparent; color: var(--muted);
-  font-family: inherit; font-size: var(--fs-xs); cursor: pointer; white-space: nowrap;
-}
-.ai-pick-quick-btn:hover:not(:disabled) { background: var(--hover-bg); color: var(--text); }
-.ai-pick-quick-btn:disabled { opacity: 0.45; cursor: default; }
-.ai-pick-quick-right { margin-left: auto; }
-.ai-pick-quick-spacer { flex: 1; }
-
-/* 条件已选胶囊条：仅 scopeCount >= 2 时出现，最多 2 行，点 × 立即取消 */
+/* 条件已选胶囊条：范围 ≥ 1 台且无搜索词时出现；断链胶囊带 ↻（与 × 拉开间距防误触），
+   行尾一枚轻量「清空」。max-height 52px，超出内部滚动。 */
 .ai-pick-selected-bar {
-  flex: none; display: flex; flex-wrap: wrap; gap: 4px;
-  max-height: 52px; overflow-y: auto; padding: 6px 10px;
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px;
+  max-height: 52px; overflow-y: auto; padding: 5px 6px;
   border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--panel) 88%, var(--bg2));
 }
 .ai-pick-chip {
-  display: inline-flex; align-items: center; gap: 2px; max-width: 140px;
-  height: 20px; padding: 0 2px 0 6px; border-radius: var(--radius-xs);
+  display: inline-flex; align-items: center; gap: 3px; max-width: 144px;
+  height: 20px; padding: 0 2px 0 5px; border-radius: var(--radius-xs);
   background: var(--active-bg); color: var(--accent); font-size: var(--fs-2xs);
 }
+.ai-pick-chip.is-lost {
+  max-width: 158px;
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 36%, transparent);
+  color: var(--danger);
+}
+.ai-pick-chip-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.ai-pick-chip-dot[data-tone="connected"] { background: var(--ok-color); }
+.ai-pick-chip-dot[data-tone="connecting"] { background: var(--warn); animation: ai-breathe 1.2s ease-in-out infinite; }
+.ai-pick-chip-dot[data-tone="warn"] { background: var(--danger); }
 .ai-pick-chip-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-pick-chip-re,
 .ai-pick-chip-x {
-  flex: none; width: 16px; height: 16px; padding: 0;
+  flex: none; width: 14px; height: 14px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border: 0; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
 }
+/* 断链胶囊里 ↻ 与 × 都是「对这台主机动手」的入口（重连 / 移出范围），
+   挨在一起就会误触移出：彼此留 9px 净空隙，各自 14px 热区。 */
+.ai-pick-chip.is-lost .ai-pick-chip-re { margin-right: 6px; }
+.ai-pick-chip-re { color: var(--danger); }
+.ai-pick-chip-re:hover { background: var(--danger-hover-bg); }
 .ai-pick-chip-x:hover { background: var(--surface-hover); color: var(--text); }
-
-/* 列表区：分组 A 已连接 / 分组 B 其他主机目录 */
-.ai-pick-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 6px; display: flex; flex-direction: column; }
-.ai-pick-group-title {
-  padding: 7px 8px 3px; font-size: var(--fs-2xs); font-weight: 600;
-  color: var(--muted); letter-spacing: 0.02em; user-select: none;
+.ai-pick-clear {
+  flex: none; margin-left: auto; height: 20px; padding: 0 4px;
+  border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); font-size: var(--fs-2xs);
+  cursor: pointer; white-space: nowrap;
 }
-.ai-pick-group-title:first-child { padding-top: 3px; }
-.ai-pick-group-empty { padding: 4px 8px 6px; font-size: var(--fs-xs); line-height: 1.5; color: var(--muted); }
+.ai-pick-clear:hover { color: var(--danger); background: var(--danger-hover-bg); }
+
+/* 列表区：统一目录树（主机库原序，连接成功/失败都不重排） */
+.ai-pick-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 6px; display: flex; flex-direction: column; gap: 1px; }
 .ai-pick-res-head {
   display: flex; align-items: center; gap: 8px; padding: 4px 10px;
 }
@@ -2256,7 +2256,8 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-pick-res-head .act:hover { background: var(--surface-hover); }
 
-/* 目录行：点行展开/收起，点右侧三态复选框整目录全选 */
+/* 目录行：展开箭头 + 名称 + 「已连/总数」+ 行尾「全连 / 全断」。
+   计数列必须纵向对齐：动作钮固定 34px 槽位，没有动作的目录用等宽占位。 */
 .ai-pick-dir {
   display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px;
   border-radius: var(--radius-xs); cursor: pointer;
@@ -2267,65 +2268,169 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-xs); color: var(--text);
 }
-.ai-pick-dir-count { flex: none; font-size: var(--fs-2xs); color: var(--muted); font-variant-numeric: tabular-nums; }
-.ai-pick-dir-chk { flex: none; }
+.ai-pick-dir-count {
+  flex: none; width: 26px; text-align: right;
+  font-size: var(--fs-2xs); color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.ai-pick-dir-act {
+  flex: none; width: 34px; height: 18px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--accent);
+  font-size: var(--fs-2xs); font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+/* 0 台已选时只降字色：入口必须在，不做可见性门控（hover-only 等于没有入口） */
+.ai-pick-dir-act.is-idle { color: var(--muted); }
+.ai-pick-dir-act:hover { background: var(--hover-bg); color: var(--accent); }
+.ai-pick-dir-act.is-disconn { color: var(--muted); }
+.ai-pick-dir-act.is-disconn:hover { color: var(--danger); background: var(--danger-hover-bg); }
+.ai-pick-dir-act.is-empty { visibility: hidden; pointer-events: none; }
 
-/* 主机行：全局自定义复选框 + 实时状态点 + 名称/徽标 + 行内「仅选」 */
+/* 主机行（7 态，无 Checkbox，连接态只来自 AI 连接池，原位刷新不跳行）
+   结构：状态点 · 主机名 · 徽标 · 次要信息 · 延迟读数 · 行尾动作 · 悬停主动作 */
 .ai-pick-host-v2 {
   position: relative;
   display: flex; align-items: center; gap: 6px;
-  min-height: 28px; padding: 2px 8px; border-radius: var(--radius-sm); cursor: pointer;
+  min-height: 28px; padding: 2px 8px; border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  cursor: pointer; user-select: none;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
 }
-.ai-pick-host-v2:hover, .ai-pick-host-v2:focus-visible { background: var(--surface-hover); }
 .ai-pick-host-v2.is-search { padding-left: 8px; }
-/* 禁止 AI 的行：只弱化名称/地址文字，不对整行做 opacity —— 整行透明度会和
-   禁用复选框自身的弱化叠乘，把「禁止 AI」红标洗成极浅粉红。 */
+.ai-pick-host-v2.is-on { background: var(--active-bg); }
+.ai-pick-host-v2.is-on:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+.ai-pick-host-v2[data-link-state="disconnected"] {
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+}
+.ai-pick-host-v2[data-link-state="disconnected"]:hover {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+}
+.ai-pick-host-v2:hover:not(.deny):not(.is-on):not([data-link-state="disconnected"]),
+.ai-pick-host-v2:focus-visible:not(.deny) { background: var(--surface-hover); }
+.ai-pick-host-v2[data-link-state="connecting"],
+.ai-pick-host-v2[data-link-state="disconnecting"] { cursor: progress; }
 .ai-pick-host-v2.deny { cursor: not-allowed; }
-.ai-pick-host-v2.deny .ai-pick-host-name { color: var(--muted); }
+/* 禁止 AI 的行：名称与地址一起降噪，只留满饱和的「禁止 AI」红标 ——
+   整行 opacity 会把红标一起洗淡，所以只压文字。 */
+.ai-pick-host-v2.deny .ai-pick-host-name,
 .ai-pick-host-v2.deny .ai-pick-host-meta { color: var(--muted); }
 .ai-pick-host-v2.deny .ai-pick-dot { background: var(--muted); }
-.ai-pick-chk { flex: none; }
+.ai-pick-host-v2.deny .ai-pick-badge.prod { opacity: 0.72; }
 .ai-pick-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .ai-pick-dot.connected { background: var(--ok-color); }
 .ai-pick-dot.off { background: var(--muted); }
 .ai-pick-dot.err { background: var(--danger); }
-.ai-pick-dot.connecting { background: var(--warn); }
+.ai-pick-dot.connecting { background: var(--warn); animation: ai-breathe 1.2s ease-in-out infinite; }
+.ai-pick-dot.disconnecting {
+  background: color-mix(in srgb, var(--muted) 40%, transparent);
+  animation: ai-breathe 1s ease-in-out infinite;
+}
 .ai-pick-host-name {
-  min-width: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  /* 主机名是唯一可以牺牲的信息：它先缩，次要信息（IP · user）与行尾动作保持完整。 */
+  flex: 1 1 auto; min-width: 0; max-width: 150px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-sm); color: var(--text);
 }
 .ai-pick-host-v2.is-on .ai-pick-host-name { color: var(--accent); font-weight: 600; }
-.ai-pick-badges { display: inline-flex; gap: 4px; flex: none; }
+.ai-pick-badges { display: inline-flex; gap: 3px; flex: none; }
 .ai-pick-badge {
   padding: 0 4px; border-radius: var(--radius-xs);
   background: var(--surface-hover); color: var(--muted);
-  font-size: var(--fs-2xs); line-height: 14px;
+  font-size: var(--fs-2xs); line-height: 15px; white-space: nowrap;
 }
-.ai-pick-badge.prod { color: var(--warn); }
+.ai-pick-badge.prod {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn-text); font-weight: 600;
+}
 .ai-pick-badge.manual { color: var(--text); }
-.ai-pick-badge.deny { color: var(--danger); }
+.ai-pick-badge.deny {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 48%, transparent);
+  color: var(--danger); font-weight: 600;
+}
 .ai-pick-host-meta {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  /* 不参与压缩：截断只发生在主机名上，否则一行长名会把 IP·user 一起吃掉。 */
+  flex: none; min-width: 0; margin-left: auto;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   text-align: right; font-size: var(--fs-2xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
-.ai-pick-host-meta.bad, .ai-pick-host-meta.connecting { color: var(--warn); }
-/* 悬浮露出「仅选」时把 meta 的内容区让出按钮宽度（省略号收在按钮左侧，不重叠） */
-.ai-pick-host-v2:hover .ai-pick-host-meta,
-.ai-pick-host-v2:focus-within .ai-pick-host-meta { padding-right: 36px; }
-.ai-pick-only {
+.ai-pick-host-meta.connecting { color: var(--warn-text); font-weight: 500; }
+.ai-pick-host-meta.bad { color: var(--danger); font-weight: 500; }
+/* 全局延迟色阶：<75ms 绿 / 75–199ms 黄 / ≥200ms 红（与 monitor.js 同源） */
+.ai-pick-latency {
+  flex: none; font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; font-weight: 600;
+  transition: opacity var(--dur-1) var(--ease);
+}
+.ai-pick-latency.lat-ok { color: var(--ok-color); }
+.ai-pick-latency.lat-mid { color: var(--warn-text); }
+.ai-pick-latency.lat-bad { color: var(--danger); }
+/* 行尾动作组：重连（error / disconnected）+ 轻量 ×（移出范围） */
+.ai-pick-tail-acts { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+.ai-pick-retry {
+  flex: none; height: 18px; padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  border-radius: var(--radius-xs);
+  background: transparent; color: var(--danger);
+  font-family: inherit; font-size: var(--fs-2xs); font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+}
+.ai-pick-retry:hover { background: var(--danger-hover-bg); border-color: var(--danger); }
+.ai-pick-row-x {
+  flex: none; width: 18px; height: 18px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.ai-pick-row-x:hover { background: var(--surface-hover); color: var(--text); }
+/* 悬停主动作：只出现在 idle（连接）与 connected（断开）两态；其余状态
+   （connecting / disconnected / error / disconnecting / deny）绝不渲染按钮遮挡文字。 */
+.ai-pick-row-act {
   position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
-  flex: none; opacity: 0; visibility: hidden;
-  height: 18px; padding: 0 5px; border: 0; border-radius: var(--radius-xs);
-  background: var(--panel); color: var(--accent);
-  font-size: var(--fs-2xs); cursor: pointer;
+  flex: none; opacity: 0; visibility: hidden; pointer-events: none;
+  height: 18px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs);
+  /* 透明底：选中行本身有高亮，实心底会在蓝底上抠出一块白/黑方块；
+     按钮靠边框与字色成立，悬停才填充。 */
+  background: transparent; color: var(--accent);
+  font-family: inherit; font-size: var(--fs-2xs); font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+  transition: opacity var(--dur-1) var(--ease);
 }
-.ai-pick-host-v2:hover .ai-pick-only,
-.ai-pick-host-v2:focus-within .ai-pick-only { opacity: 1; visibility: visible; }
+.ai-pick-row-act:hover { border-color: var(--accent); background: var(--active-bg); }
+.ai-pick-row-act.is-disconn,
+.ai-pick-row-act[data-host-act="disconnect"] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+}
+.ai-pick-row-act.is-disconn:hover,
+.ai-pick-row-act[data-host-act="disconnect"]:hover {
+  background: var(--danger-hover-bg); border-color: var(--danger);
+}
+.ai-pick-host-v2[data-link-state="idle"]:hover .ai-pick-host-meta,
+.ai-pick-host-v2[data-link-state="idle"]:focus-within .ai-pick-host-meta,
+.ai-pick-host-v2[data-link-state="connected"]:hover .ai-pick-host-meta,
+.ai-pick-host-v2[data-link-state="connected"]:focus-within .ai-pick-host-meta {
+  opacity: 0;
+}
+.ai-pick-host-v2[data-link-state="idle"]:hover .ai-pick-latency,
+.ai-pick-host-v2[data-link-state="idle"]:focus-within .ai-pick-latency,
+.ai-pick-host-v2[data-link-state="connected"]:hover .ai-pick-latency,
+.ai-pick-host-v2[data-link-state="connected"]:focus-within .ai-pick-latency {
+  opacity: 0;
+}
+.ai-pick-host-v2[data-link-state="idle"]:hover .ai-pick-row-act,
+.ai-pick-host-v2[data-link-state="idle"]:focus-within .ai-pick-row-act,
+.ai-pick-host-v2[data-link-state="connected"]:hover .ai-pick-row-act,
+.ai-pick-host-v2[data-link-state="connected"]:focus-within .ai-pick-row-act {
+  opacity: 1; visibility: visible; pointer-events: auto;
+}
+.ai-pick-host-v2[data-link-state="connecting"] .ai-pick-row-act,
+.ai-pick-host-v2[data-link-state="disconnected"] .ai-pick-row-act,
+.ai-pick-host-v2[data-link-state="error"] .ai-pick-row-act,
+.ai-pick-host-v2[data-link-state="disconnecting"] .ai-pick-row-act,
+.ai-pick-host-v2.deny .ai-pick-row-act { display: none !important; }
 
-.ai-pick-tip {
-  margin: 4px 6px; padding: 6px 8px; border-radius: var(--radius-sm);
-  background: var(--surface-inset-dim); font-size: var(--fs-2xs); line-height: 1.55; color: var(--muted);
-}
 .ai-pick-empty { padding: 18px 12px; text-align: center; font-size: var(--fs-xs); color: var(--muted); }
 .ai-pick-empty .t { font-size: var(--fs-sm); color: var(--muted); }
 .ai-pick-empty .s {
@@ -2334,6 +2439,33 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   font-size: var(--fs-xs); color: var(--accent); cursor: pointer;
 }
 .ai-pick-empty .s:hover { background: var(--surface-hover); }
+
+/* 弹框自己的容器查询（宽度跟 .ai-composer 走）：<=280px 时收紧行内间距，
+   主机名优先截断，绝不把徽标 / 延迟 / 重连顶出边界。 */
+@container scope-menu (max-width: 280px) {
+  .ai-pick-selected-bar { max-height: 54px; padding: 5px 6px; gap: 4px; }
+  .ai-pick-chip { max-width: 92px; padding: 0 1px 0 4px; gap: 2px; }
+  .ai-pick-chip-x, .ai-pick-chip-re { width: 14px; height: 14px; }
+  .ai-pick-clear { padding: 0 3px; }
+  .ai-pick-host-v2 { gap: 4px; padding: 2px 6px; }
+  .ai-pick-host-name { flex: 0 1 auto; max-width: 104px; }
+  .ai-pick-host-meta { max-width: 96px; }
+}
+
+/* 对话流中途断链提示条（.ai-notice[data-kind^="link"] / unreachable-hosts）：
+   保留在范围内，就地「重连 / 移出范围」。移出范围是黄条上的次级按钮 ——
+   必须给它足够对比度与边界，否则暗底上等于没有入口。 */
+.ai-notice-act.is-lost-primary {
+  border: 1px solid color-mix(in srgb, var(--danger) 48%, transparent);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger); font-weight: 600;
+}
+.ai-notice-act.is-lost-primary:hover { background: var(--danger-hover-bg); border-color: var(--danger); }
+.ai-notice-act.is-lost-ghost {
+  border: 1px solid var(--border);
+  background: var(--bg2); color: var(--text); font-weight: 500;
+}
+.ai-notice-act.is-lost-ghost:hover { background: var(--surface-hover); border-color: var(--border-hover, var(--muted)); }
 
 /* ---- 多机交互：作用域声明条 / 批量审批卡 ---- */
 .ai-scope-bar {
@@ -7151,9 +7283,12 @@ body.platform-darwin .tb-traffic { order: -2; }
     background: var(--bg2); border: 1px solid var(--border);
   }
   .ai-mode-short { display: none; }
-  .ai-chat-note { display: none; }
   .ai-scope-trigger { min-width: 71px; }
   .ai-scope-name { display: none; }
   .ai-scope-short { display: inline; }
   .ai-model-trigger { min-width: 50px; }
+  /* 占位语换短句：长句在 260px 面板里只能显示半句，半句比没有更误导 */
+  #ai-input[data-empty="1"]:not([data-composing="1"])::before {
+    content: attr(data-placeholder-narrow);
+  }
 }

@@ -344,12 +344,16 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     this.setExport('snippetNameFor', (cmd) => String(cmd).trim().slice(0, 16));
     this.setExport('isSnippetCmd', () => false);
   }, { context });
-  const aiLinks = new vm.SyntheticModule(['clearThreadLinks', 'linksForThread'], function () {
+  const aiLinks = new vm.SyntheticModule(['clearThreadLinks', 'connectedAiHostKeys', 'linksForThread'], function () {
     // 桩:与真实模块同语义地读 state.aiLinks(测试直接往 state.aiLinks 里塞条目)。
     this.setExport('clearThreadLinks', (thread) => {
       if (thread) thread.scope = [];
       return 0;
     });
+    this.setExport('connectedAiHostKeys', () => [...(state.aiLinks?.values?.() || [])]
+      .filter((l) => l?.status === 'connected')
+      .map((l) => l.hostKey || l.hostId)
+      .filter(Boolean));
     this.setExport('linksForThread', (thread) => {
       const pool = state.aiLinks;
       if (!pool || !thread?.scope) return [];
@@ -1085,18 +1089,18 @@ test('multi-thread lifecycle: create, derive title, switch, clear and delete', a
   assert.equal(state.activeThreadId, t2.id);
 });
 
-test('ensureThreadForSession returns current active thread without auto-rebinding or creating threads on tab switch (F5)', async () => {
+test('ensureThreadForSession returns current active thread without auto-binding terminal hosts (F5 / v2)', async () => {
   const { ai, state } = await setup();
   const sessA = { sessionId: 's-a', status: 'connected', host: { id: 'host-a', name: 'web-01' } };
   const sessB = { sessionId: 's-b', status: 'connected', host: { id: 'host-b', name: 'db-01' } };
 
-  // 新建会话时默认快照一次当前已连接终端主机到 scope (F5)
+  // v2:新建对话默认范围为空 —— 终端开着不代表 AI 连得上,不再快照当前终端制造幽灵范围
   state.sessions.set('s-a', sessA);
   state.activeId = 's-a';
   const th1 = ai.ensureDefaultAiThread();
-  assert.deepEqual([...th1.scope], ['host-a']);
-  assert.equal(th1.hostId, 'host-a');
-  assert.equal(th1.hostName, 'web-01');
+  assert.deepEqual([...th1.scope], []);
+  assert.equal(th1.hostId, null);
+  assert.equal(th1.hostName, null);
   th1.history.push({ role: 'user', content: 'check nginx' });
 
   // 切换到主机 B 的终端窗口或调用 ensureThreadForSession:不改变当前会话的 scope,也不自动新建会话
@@ -1104,7 +1108,7 @@ test('ensureThreadForSession returns current active thread without auto-rebindin
   state.activeId = 's-b';
   const cur = ai.ensureThreadForSession(sessB);
   assert.equal(cur.id, th1.id);
-  assert.deepEqual([...cur.scope], ['host-a'], '切终端窗口不自动修改已有会话的 scope');
+  assert.deepEqual([...cur.scope], [], '切终端窗口不自动修改已有会话的 scope');
 });
 
 test('background streaming multiplexing updates background thread without polluting active thread', async () => {
@@ -1529,7 +1533,8 @@ test('newAiThread reuse rules and default scope snapshot from active connected t
   const res1 = ai.newAiThread();
   assert.equal(res1.id, th1.id);
 
-  // 2. Non-empty current thread -> newAiThread creates new thread and snapshots active connected session into scope
+  // 2. Non-empty current thread -> newAiThread creates a new thread with an EMPTY scope (v2):
+  //    an open terminal no longer seeds the scope; the user picks hosts in the selector.
   th1.history.push({ role: 'user', content: 'hello' });
   const sess1 = { sessionId: 's1', status: 'connected', host: { quick: true, id: 'quick-uuid-1', user: 'root', host: '192.168.1.10', port: 22 } };
   state.sessions.set('s1', sess1);
@@ -1537,10 +1542,11 @@ test('newAiThread reuse rules and default scope snapshot from active connected t
   const th2 = ai.newAiThread();
   assert.notEqual(th2.id, th1.id);
   assert.equal(state.activeThreadId, th2.id);
-  assert.deepEqual([...th2.scope], ['root@192.168.1.10:22']);
-  assert.equal(th2.hostId, 'root@192.168.1.10:22');
+  assert.deepEqual([...th2.scope], []);
+  assert.equal(th2.hostId, null);
 
   // 3. clearCurrentAiThread clears messages but preserves thread.scope (F15 / L12)
+  th2.scope = ['root@192.168.1.10:22'];
   th2.history.push({ role: 'user', content: 'uptime' });
   ai.clearCurrentAiThread();
   assert.equal(th2.history.length, 0);

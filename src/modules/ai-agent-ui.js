@@ -1008,7 +1008,6 @@ export function revokeGrant(index) {
 
 export function updateModePicker(info, { onSelectMode, onRevoke } = {}) {
   const trigger = $('#ai-mode-trigger');
-  const chatNote = $('#ai-chat-note');
   const input = $('#ai-input');
   if (!trigger) return;
   if (info) {
@@ -1017,14 +1016,20 @@ export function updateModePicker(info, { onSelectMode, onRevoke } = {}) {
   }
   const showMode = info ? info.showModeControl !== false : false;
   trigger.hidden = !showMode;
-  if (chatNote) chatNote.hidden = showMode;
   if (input) {
+    // 0 台主机：底栏只剩「未选主机 ▾」，提示语指向那个入口；
+    // ≥1 台：提示 @ 可以点名范围内主机。极窄档（<262px）用更短的一句，
+    // 由容器查询切到 data-placeholder-narrow，不靠 JS 量宽度。
     const ph = showMode
       ? '输入 @ 从范围内选主机，或直接提问…'
-      : '纯对话模式（未选择主机）…';
+      : '输入问题，或先在左下角选择主机…';
+    const phNarrow = showMode
+      ? '输入 @ 选主机，或直接提问…'
+      : '输入问题，或左下角选主机…';
     if (input.tagName === 'TEXTAREA') input.placeholder = ph;
     if (input.dataset) input.dataset.placeholder = ph;
     input.setAttribute?.('data-placeholder', ph);
+    input.setAttribute?.('data-placeholder-narrow', phNarrow);
   }
   if (!showMode) closeModeMenu();
 
@@ -1274,21 +1279,14 @@ export function updateTargetBar(view) {
 }
 
 // -------------------------------------------------------------
-// 2 层极简主机选择器（帧 08 / 帧 09）
-//   第 1 层：32px 搜索行
-//   第 2 层：28px 快捷行（当前终端 / 已连接 N / 纯对话）
-//   条件条：范围 ≥ 2 台时出现已选胶囊条（点 × 立即取消）
-//   列表：分组 A「已连接」置顶；分组 B「其他主机目录」按目录分组
-// 无底栏、「完成」钮、汇总条与滑动开关：勾选即生效，面板常驻。
+// 主机选择器（v2 · 已验收原型 .oil-ui/ai-scope-decouple）
+//   32px 搜索行
+//   条件胶囊条（范围 ≥ 1 台且无搜索词：点 × 移除、断链胶囊带 ↻ 重连、行尾「清空」）
+//   统一目录树：目录行（展开箭头 + 名称 + 已连/总数 + 全连|全断）+ 主机行
+// 无快捷行、无分组标题、无空态提示条、无复选框：行本身就是控件。
+// 主机行 7 态：idle / connecting / connected（~1.5s 已连接回执）/ error /
+//   disconnected / disconnecting / deny，状态只来自 AI 连接池，原位刷新不跳行。
 // -------------------------------------------------------------
-
-function hostStatusMeta(h) {
-  // B-2：状态严格按实时连接态映射，不再用 unreachable/status 猜测。
-  if (h.connectState === 'connecting') return { cls: 'ai-pick-dot connecting', text: '连接中…', tone: 'connecting' };
-  if (h.status === 'error' || h.unreachable) return { cls: 'ai-pick-dot err', text: h.errorText || '连接失败', tone: 'error' };
-  if (h.connected) return { cls: 'ai-pick-dot connected', text: h.address || '', tone: 'connected' };
-  return { cls: 'ai-pick-dot off idle', text: h.address || '', tone: 'idle' };
-}
 
 function tagsOfHost(h) {
   return Array.isArray(h?.tags) ? h.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : [];
@@ -1304,57 +1302,113 @@ function hostBadges(h) {
   return wrap;
 }
 
-/// 单条主机行：全局自定义复选框 + 实时状态点 + 名称/徽标 + 行内「仅选」。
-/// 单击勾选/取消，双击（或悬停出现的「仅选」）= 只留这一台并收起面板。
+/// 延迟色阶与 monitor.js 同源：<75ms 绿 / 75–199ms 黄 / ≥200ms 红。
+function latencyTier(ms) {
+  if (ms == null) return '';
+  if (ms < 75) return 'lat-ok';
+  if (ms < 200) return 'lat-mid';
+  return 'lat-bad';
+}
+
+/// 单条主机行（7 态，原位不跳行）。
+/// 结构：状态点 · 名称 · 徽标 · 次要信息(地址/原因/连接中) · 延迟读数 · 行尾动作。
+/// 单击 = 连接（或断开已在范围内的）；双击 = 单机快切；error/disconnected 行尾给「重连」。
 function createHostRow(h, { isSearch = false } = {}) {
-  const checked = !!h.checked;
   const deny = h.aiAccess === 'deny';
-  const row = el('div', 'ai-pick-host-v2' + (checked ? ' is-on' : '') + (deny ? ' deny' : '') + (isSearch ? ' is-search' : ''));
+  const state = deny ? 'deny' : (h.linkState || 'idle');
+  const row = el('div', 'ai-pick-host-v2'
+    + (h.checked && !deny ? ' is-on' : '')
+    + (deny ? ' deny' : '')
+    + (isSearch ? ' is-search' : ''));
   row.dataset.hostId = h.hostId;
+  row.dataset.linkState = state;
   row.setAttribute('role', 'checkbox');
-  row.setAttribute('aria-checked', checked ? 'true' : 'false');
+  row.setAttribute('aria-checked', h.checked && !deny ? 'true' : 'false');
   row.tabIndex = deny ? -1 : 0;
   if (deny) row.setAttribute('aria-disabled', 'true');
 
   const name = h.name || h.hostId;
-  row.title = deny ? `${name}：已禁止 AI 访问` : `${name}\n单击勾选/取消，双击仅选此台`;
+  row.title = deny
+    ? `${name}：已禁止 AI 访问`
+    : (state === 'error'
+      ? `${name}：${h.errorText || '连接失败'}（点击重连）`
+      : `${name}\n单击连接/断开，双击仅用这一台`);
 
-  const chk = document.createElement('input');
-  chk.type = 'checkbox';
-  chk.className = 'ai-pick-chk';
-  chk.checked = checked;
-  chk.disabled = deny;
-  chk.tabIndex = -1;
-  chk.setAttribute('aria-label', `在本会话使用 ${name}`);
-
-  const st = hostStatusMeta(h);
-  const dot = el('span', st.cls);
+  const dotCls = state === 'connected' ? 'ai-pick-dot connected'
+    : state === 'connecting' ? 'ai-pick-dot connecting'
+      : state === 'disconnecting' ? 'ai-pick-dot disconnecting'
+        : (state === 'error' || state === 'disconnected') ? 'ai-pick-dot err'
+          : 'ai-pick-dot off idle';
+  const dot = el('span', dotCls);
   const nameEl = el('span', 'ai-pick-host-name', name);
-  // 窄宽截断时靠原生 title 悬浮补全主机名
+  // 260px 极窄档优先截断主机名，绝不把徽标/延迟/重连顶出边界。
   nameEl.title = name;
-  const meta = el('span', 'ai-pick-host-meta' + (st.tone === 'error' ? ' bad' : '') + (st.tone === 'connecting' ? ' connecting' : ''));
-  meta.textContent = isSearch && h.group ? `${h.group} ›` : st.text;
 
-  const only = btn('仅选', 'ai-pick-only');
-  only.hidden = deny;
-  only.title = `只在本会话使用 ${name}`;
-  only.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (targetHandlers.onSelectOnlyHost) targetHandlers.onSelectOnlyHost(h.hostId);
-    else targetHandlers.onToggleHost?.(h.hostId);
-  });
+  let metaText = h.address || '';
+  if (state === 'connecting') metaText = '连接中…';
+  else if (state === 'disconnecting') metaText = '断开中…';
+  else if (state === 'error') metaText = h.errorText || '连接失败';
+  else if (state === 'disconnected') metaText = '已断开';
+  else if (state === 'connected') {
+    metaText = h.justConnected
+      ? (h.latencyMs != null ? `已连接 · ${h.latencyMs}ms` : '已连接')
+      : (isSearch && h.group ? `${h.group} ›` : (h.address || ''));
+  }
+  const meta = el('span', 'ai-pick-host-meta'
+    + (state === 'error' || state === 'disconnected' ? ' bad' : '')
+    + (state === 'connecting' || state === 'disconnecting' ? ' connecting' : ''));
+  meta.textContent = metaText;
+  if (state === 'error' && h.errorText) meta.title = h.errorText;
 
-  chk.addEventListener('click', (e) => {
+  // 延迟读数：只在稳定连接且已知读数时显示；刚连上的 1.5s 让位给「已连接」回执。
+  const lat = el('span', 'ai-pick-latency ' + latencyTier(h.latencyMs));
+  if (state === 'connected' && !h.justConnected && h.latencyMs != null) {
+    lat.textContent = `${h.latencyMs}ms`;
+    lat.title = `往返延迟 ${h.latencyMs}ms`;
+  }
+
+  const acts = el('span', 'ai-pick-tail-acts');
+  if (state === 'error' || state === 'disconnected') {
+    const retry = btn('重连', 'ai-pick-retry');
+    retry.dataset.hostAct = 'reconnect';
+    retry.title = `重新建立 ${name} 的 AI 连接`;
+    retry.addEventListener('click', (e) => {
+      e.stopPropagation();
+      targetHandlers.onReconnectHost?.(h.hostId);
+    });
+    acts.append(retry);
+    if (state === 'disconnected' || (h.checked && !deny)) {
+      const x = btn('', 'ai-pick-row-x');
+      x.dataset.hostAct = 'remove';
+      x.title = `把 ${name} 移出本会话范围`;
+      x.setAttribute('aria-label', `把 ${name} 移出本会话范围`);
+      x.innerHTML = icon('x', { size: 10 });
+      x.addEventListener('click', (e) => {
+        e.stopPropagation();
+        targetHandlers.onToggleHost?.(h.hostId);
+      });
+      acts.append(x);
+    }
+  }
+
+  // 悬停主动作：仅 idle（连接）与 connected（断开）两态出现，其余状态不遮挡文字。
+  const act = btn(state === 'connected' ? '断开' : '连接', 'ai-pick-row-act');
+  act.dataset.hostAct = state === 'connected' ? 'disconnect' : 'connect';
+  act.title = state === 'connected' ? `断开 ${name} 的 AI 连接` : `为 ${name} 建立 AI 连接并加入范围`;
+  act.tabIndex = -1;
+  act.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (deny) return;
     targetHandlers.onToggleHost?.(h.hostId);
   });
 
-  row.append(chk, dot, nameEl, hostBadges(h), meta, only);
+  row.append(dot, nameEl, hostBadges(h), meta, lat, acts, act);
   row.addEventListener('click', (e) => {
-    if (e.target?.closest?.('.ai-pick-only, .ai-pick-chk')) return;
+    if (e.target?.closest?.('.ai-pick-row-act, .ai-pick-retry, .ai-pick-row-x')) return;
     if (deny) return;
-    targetHandlers.onToggleHost?.(h.hostId);
+    if (state === 'connecting' || state === 'disconnecting') return;
+    // error 行点击 = 重连；其余 = 连接/断开。
+    if (state === 'error') targetHandlers.onReconnectHost?.(h.hostId);
+    else if (state !== 'connected') targetHandlers.onToggleHost?.(h.hostId);
   });
   row.addEventListener('dblclick', (e) => {
     e.preventDefault?.();
@@ -1364,7 +1418,8 @@ function createHostRow(h, { isSearch = false } = {}) {
   return row;
 }
 
-/// 目录行：点行 = 展开/收起，点右侧三态复选框 = 整目录全选/全不选。
+/// 目录行：点行 = 展开/收起；右侧轻量「全连 / 全断」= 整目录批量建链 / 断开。
+/// 计数列恒为「已连/总数」，按钮不参与计算列宽，所有目录的计数列纵向对齐。
 function createDirRow(g) {
   const dir = el('div', 'ai-pick-dir' + (g.expanded ? ' is-expanded' : ''));
   dir.dataset.folder = g.name;
@@ -1374,32 +1429,88 @@ function createDirRow(g) {
     : '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
   const dirName = el('span', 'ai-pick-dir-name', g.name);
   dirName.title = g.name;
-  const dirCount = el('span', 'ai-pick-dir-count', `${g.selectedCount}/${g.hostCount ?? g.totalCount}`);
-  const chk = document.createElement('input');
-  chk.type = 'checkbox';
-  chk.className = 'ai-pick-chk ai-pick-dir-chk';
-  chk.checked = g.state === 'all';
-  chk.indeterminate = g.state === 'part';
-  chk.dataset.state = g.state;
-  chk.setAttribute('aria-label', `全选目录 ${g.name}`);
-  // 目录里全是「禁止 AI」主机:全选无从谈起,复选框置灰而不是点了没反应。
-  chk.disabled = !(g.keys && g.keys.length);
-  chk.title = chk.disabled
-    ? `目录「${g.name}」内的主机都禁止 AI 访问`
-    : (g.state === 'all' ? `取消全选「${g.name}」` : `全选「${g.name}」`);
-  chk.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (chk.disabled) return;
-    if (targetHandlers.onToggleGroup) targetHandlers.onToggleGroup(g.name, g.keys);
-    else for (const k of g.keys) targetHandlers.onToggleHost?.(k);
-  });
+  const connectedCount = g.connectedCount ?? (g.hosts || []).filter((h) => h.connected).length;
+  const dirCount = el('span', 'ai-pick-dir-count', `${connectedCount}/${g.totalCount ?? (g.hosts || []).length}`);
+
+  dir.append(chev, dirName, dirCount);
+
+  // 目录里全是禁止 AI 的主机时不渲染动作钮（点了也没东西可连）。
+  // 其余情况常显「全连 / 全断」：它是这个目录唯一的批量入口，藏到 hover 里等于没有
+  // （触控板/键盘用户永远找不到）；0 台已选时也只降低字色，不做可见性门控。
+  if ((g.pickableCount ?? (g.hosts || []).filter((h) => h.aiAccess !== 'deny').length) > 0) {
+    const action = g.action || (g.allConnected ? 'disconnect' : 'connect');
+    const label = action === 'disconnect' ? '全断' : '全连';
+    const actBtn = btn(label, 'ai-pick-dir-act'
+      + (action === 'disconnect' ? ' is-disconn' : '')
+      + ((g.selectedCount || 0) === 0 ? ' is-idle' : ''));
+    actBtn.dataset.action = 'dir-toggle-all';
+    actBtn.dataset.dirMode = action;
+    actBtn.dataset.folderAct = g.name;
+    actBtn.title = action === 'disconnect'
+      ? `断开目录「${g.name}」里全部 AI 连接`
+      : `连接目录「${g.name}」里全部可用主机`;
+    actBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      targetHandlers.onDirAction?.(g.keys, action);
+    });
+    dir.append(actBtn);
+  } else {
+    // 占位保持计数列对齐：所有目录的「已连/总数」必须在同一条竖线上。
+    const slot = el('span', 'ai-pick-dir-act is-empty');
+    slot.setAttribute('aria-hidden', 'true');
+    dir.append(slot);
+  }
+
   dir.addEventListener('click', () => targetHandlers.onToggleFolderExpand?.(g.name));
-  dir.append(chev, dirName, dirCount, chk);
   return dir;
 }
 
-/// 主机范围选择器浮层（2 层极简）：搜索 → 快捷行 → 已选胶囊 → 分组列表。
-/// 菜单内勾选/取消/切单机原地生效，不自动收起（「当前终端 / 纯对话 / 仅选 / 双击」才收）。
+/// 已选胶囊条：范围 ≥ 1 台且无搜索词时出现。
+/// 断链胶囊带 ↻ 重连图标（与 × 拉开间距，防误触），行尾一枚轻量「清空」。
+function createChipsBar(selected) {
+  const bar = el('div', 'ai-pick-selected-bar');
+  for (const h of selected) {
+    const chip = el('span', 'ai-pick-chip');
+    if (h.linkState === 'connected') chip.classList.add('is-on');
+    if (h.linkState === 'disconnected' || h.linkState === 'error') chip.classList.add('is-lost');
+    const dot = el('span', 'ai-pick-chip-dot');
+    dot.dataset.tone = h.linkState === 'connected' ? 'connected'
+      : (h.linkState === 'disconnected' || h.linkState === 'error') ? 'warn'
+        : (h.linkState === 'connecting' ? 'connecting' : 'idle');
+    chip.append(dot, el('span', 'ai-pick-chip-t', h.name || h.hostId));
+    if (h.linkState === 'disconnected' || h.linkState === 'error') {
+      const re = btn('', 'ai-pick-chip-re');
+      re.title = `重连 ${h.name || h.hostId}`;
+      re.setAttribute('aria-label', `重连 ${h.name || h.hostId}`);
+      re.innerHTML = icon('refresh', { size: 10 });
+      re.addEventListener('click', (e) => {
+        e.stopPropagation();
+        targetHandlers.onReconnectHost?.(h.hostId);
+      });
+      chip.append(re);
+    }
+    const x = btn('', 'ai-pick-chip-x');
+    x.title = `从本会话移除 ${h.name || h.hostId}`;
+    x.setAttribute('aria-label', `从本会话移除 ${h.name || h.hostId}`);
+    x.innerHTML = icon('x', { size: 10 });
+    x.addEventListener('click', (e) => {
+      e.stopPropagation();
+      targetHandlers.onToggleHost?.(h.hostId);
+    });
+    chip.append(x);
+    bar.append(chip);
+  }
+  const clear = btn('清空', 'ai-pick-clear');
+  clear.title = '清空范围，只做纯对话';
+  clear.addEventListener('click', (e) => {
+    e.stopPropagation();
+    targetHandlers.onClearHosts?.();
+  });
+  bar.append(clear);
+  return bar;
+}
+
+/// 主机范围选择器浮层：搜索行 → 已选胶囊 → 目录树（主机库原序，连接/失败都不跳行）。
 export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) {
   const list = $('#ai-scope-menu-list');
   if (!list) return;
@@ -1412,16 +1523,11 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   const query = String(data.query || '');
   const hasQuery = query.trim().length > 0;
   const q = query.trim().toLowerCase();
-  // 「禁止 AI」主机不可选(SPEC §6.2 #5):目录全选 / 搜索结果 / 已连接 都跳过它,
-  // 行本身仍显示(带「禁止 AI」徽标、复选框禁用),用户能看到它为什么用不了。
   const selectable = (h) => h && h.aiAccess !== 'deny';
   const scopeCount = typeof data.scopeCount === 'number'
     ? data.scopeCount
     : rawHosts.filter((h) => h.checked).length;
-  const connectedHosts = rawHosts.filter((h) => h.connected);
-  const connSelectableCount = connectedHosts.filter(selectable).length;
-  const selected = rawHosts.filter((h) => h.checked);
-
+  const selected = rawHosts.filter((h) => h.checked && !h.denied);
   const matches = (h) => hostMatchesQuery(h, q);
   const filtered = hasQuery ? rawHosts.filter(matches) : rawHosts;
 
@@ -1465,54 +1571,12 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   }
   list.append(searchRow);
 
-  // 2. 28px 快捷行：当前终端 / 已连接 N / 纯对话
-  const quick = el('div', 'ai-pick-quick');
-  const curBtn = btn('当前终端', 'ai-pick-quick-btn');
-  curBtn.dataset.scopeAction = 'current-terminal';
-  curBtn.title = '只保留当前终端这台主机并收起';
-  curBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (targetHandlers.onSelectCurrentTerminal) targetHandlers.onSelectCurrentTerminal();
-  });
-  const connBtn = btn(`已连接 (${connSelectableCount})`, 'ai-pick-quick-btn');
-  connBtn.dataset.scopeAction = 'select-connected';
-  connBtn.disabled = connSelectableCount === 0;
-  connBtn.title = connSelectableCount ? '把已连接的主机全部加入本会话范围' : '当前没有可加入的已连接主机';
-  connBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (targetHandlers.onSelectConnected) targetHandlers.onSelectConnected();
-  });
-  const chatBtn = btn('纯对话', 'ai-pick-quick-btn ai-pick-quick-right');
-  chatBtn.dataset.scopeAction = 'clear';
-  chatBtn.title = '清空范围，只做纯对话';
-  chatBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    targetHandlers.onClearHosts?.();
-  });
-  quick.append(curBtn, connBtn, el('span', 'ai-pick-quick-spacer'), chatBtn);
-  list.append(quick);
-
-  // 3. 条件已选胶囊条（范围 ≥ 2 台才出现；最多 2 行，点 × 立即取消）
-  if (!hasQuery && scopeCount >= 2 && selected.length) {
-    const bar = el('div', 'ai-pick-selected-bar');
-    for (const h of selected) {
-      const chip = el('span', 'ai-pick-chip');
-      chip.append(el('span', 'ai-pick-chip-t', h.name || h.hostId));
-      const x = btn('', 'ai-pick-chip-x');
-      x.title = `从本会话移除 ${h.name || h.hostId}`;
-      x.setAttribute('aria-label', `从本会话移除 ${h.name || h.hostId}`);
-      x.innerHTML = icon('x', { size: 10 });
-      x.addEventListener('click', (e) => {
-        e.stopPropagation();
-        targetHandlers.onToggleHost?.(h.hostId);
-      });
-      chip.append(x);
-      bar.append(chip);
-    }
-    list.append(bar);
+  // 2. 已选胶囊条（仅范围 ≥ 1 台且未搜索时出现；0 台整条隐藏）
+  if (!hasQuery && scopeCount >= 1 && selected.length) {
+    list.append(createChipsBar(selected));
   }
 
-  // 4. 列表区
+  // 3. 列表区
   const listEl = el('div', 'ai-pick-list ai-target-hosts-list');
 
   if (hasQuery) {
@@ -1550,80 +1614,41 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   } else if (!rawHosts.length) {
     listEl.append(el('div', 'ai-pick-empty ai-target-hosts-empty', '还没有配置主机'));
   } else {
-    // 分组 A：已连接主机置顶（真实连接态，零重复）
-    if (connectedHosts.length) {
-      listEl.append(el('div', 'ai-pick-group-title', '已连接'));
-      for (const h of connectedHosts) listEl.append(createHostRow(h));
-    } else {
-      listEl.append(el('div', 'ai-pick-group-title', '已连接'));
-      listEl.append(el('div', 'ai-pick-group-empty', '当前没有已连接的主机，勾选目录里的主机会自动建连。'));
-    }
-
-    // 分组 B：其余主机按目录分组（不出现在上面的已连接组里，零重复）
-    const connectedIds = new Set(connectedHosts.map((h) => h.hostId));
+    // 统一目录树：主机库原序、连接成功/失败都不重排（用户按位置找机器）。
     let groups = Array.isArray(data.groups) ? data.groups : [];
     if (!groups.length) {
       const map = new Map();
-      for (const h of rawHosts.filter((x) => !connectedIds.has(x.hostId))) {
+      for (const h of rawHosts) {
         const gName = h.group || '我的主机';
         if (!map.has(gName)) map.set(gName, []);
         map.get(gName).push(h);
       }
       groups = [...map.entries()].map(([name, gHosts]) => {
         const pickable = gHosts.filter(selectable);
-        const keys = pickable.map((h) => h.hostId);
-        const sel = pickable.filter((h) => h.checked).length;
+        const connectedCount = gHosts.filter((h) => h.connected).length;
         return {
           name,
-          keys,
+          keys: pickable.map((h) => h.hostId),
           hosts: gHosts,
-          totalCount: keys.length,
-          // 显示用的总台数含「禁止 AI」的主机：0/1 比 0/0 更能说明这目录里有一台但用不了。
-          hostCount: gHosts.length,
-          selectedCount: sel,
-          state: sel === 0 ? 'none' : (sel === keys.length ? 'all' : 'part'),
-          expanded: sel > 0,
+          totalCount: gHosts.length,
+          connectedCount,
+          pickableCount: pickable.length,
+          selectedCount: gHosts.filter((h) => h.checked && !h.denied).length,
+          allConnected: pickable.length > 0 && pickable.every((h) => h.connected),
+          action: (pickable.length > 0 && pickable.every((h) => h.connected)) ? 'disconnect' : 'connect',
+          expanded: gHosts.some((h) => h.checked),
         };
       });
     }
-    const restGroups = groups
-      .map((g) => ({ ...g, hosts: (g.hosts || []).filter((h) => !connectedIds.has(h.hostId)) }))
-      .filter((g) => g.hosts.length);
-    if (restGroups.length) {
-      listEl.append(el('div', 'ai-pick-group-title', '其他主机目录'));
-      for (const g of restGroups) {
-        // 已连接主机被提到上面后，目录行只统计剩余主机中「可选」的选中数：
-        // 禁止 AI 的主机不参与全选，目录里一个可选的都没有时复选框直接禁用。
-        const pickable = g.hosts.filter(selectable);
-        const sel = pickable.filter((h) => h.checked).length;
-        const row = {
-          ...g,
-          keys: pickable.map((h) => h.hostId),
-          totalCount: pickable.length,
-          hostCount: g.hosts.length,
-          selectedCount: sel,
-          state: pickable.length === 0 ? 'none' : (sel === 0 ? 'none' : (sel === pickable.length ? 'all' : 'part')),
-        };
-        listEl.append(createDirRow(row));
-        if (row.expanded !== false) {
-          for (const h of g.hosts) listEl.append(createHostRow(h));
-        }
+    for (const g of groups) {
+      listEl.append(createDirRow(g));
+      if (g.expanded !== false) {
+        for (const h of g.hosts || []) listEl.append(createHostRow(h));
       }
-    }
-
-    if (scopeCount === 0) {
-      listEl.append(
-        el(
-          'div',
-          'ai-pick-tip',
-          '未选主机时 AI 只回答问题，不会连接任何机器。要它排查就勾上至少一台 —— 勾选即授予本会话的操作权限。',
-        ),
-      );
     }
   }
   list.append(listEl);
 
-  const menu = $('#ai-scope-menu');
   positionScopeMenu();
 
   if (focusHostId) {
