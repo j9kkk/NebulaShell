@@ -57,9 +57,13 @@ test('主机选择器 v2：单行连接语义、无快捷行/提示条/复选框
 test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 猜测）', () => {
   assert.match(agentUi, /row\.dataset\.linkState = state/, '状态落在 data-link-state 上供 CSS 分态');
   assert.match(agentUi, /'ai-pick-dot connected'/, 'connected → 绿点');
-  assert.match(agentUi, /'ai-pick-dot connecting'/, 'connecting → 琥珀脉冲点');
-  assert.match(agentUi, /'ai-pick-dot disconnecting'/, 'disconnecting → 灰脉冲点');
   assert.match(agentUi, /'ai-pick-dot err'/, 'error / disconnected → 红点');
+  // connecting / disconnecting 必须是 12px 旋转环（点看起来像「已就绪但颜色不对」）
+  assert.match(agentUi, /ai-spinner ai-pick-spin/, 'connecting / disconnecting 走旋转环');
+  assert.match(css, /\.ai-pick-spin \{ flex: none; width: 12px; height: 12px; \}/, '旋转环 12px');
+  assert.match(css, /\[data-link-state="connecting"\] \.ai-pick-spin[\s\S]{0,200}border-top-color: var\(--warn\)/, '连接中琥珀环');
+  assert.match(css, /\[data-link-state="connecting"\] \{[\s\S]{0,160}background: color-mix\(in srgb, var\(--warn\) 8%/, '连接中整行淡琥珀底');
+  assert.match(css, /\[data-link-state="disconnecting"\] \.ai-pick-spin[\s\S]{0,200}border-top-color: var\(--text\)/, '断开中高对比中性环');
   assert.match(agentUi, /ai-pick-retry/, 'error / disconnected 行尾给「重连」');
   assert.match(agentUi, /ai-pick-row-x/, 'disconnected 行尾给「×」移出范围');
   assert.match(agentUi, /ai-pick-latency/, '稳定连接显示延迟读数');
@@ -72,6 +76,50 @@ test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 
   assert.match(agentUi, /\(state === 'idle' \|\| state === 'connected'\) \? btn\(/, '只有 idle/connected 才建悬停动作按钮');
   assert.ok(!/setAttribute\('role',\s*'checkbox'\)/.test(agentUi), '主机行不再有复选框语义');
   assert.match(agentUi, /row\.setAttribute\('role',\s*'button'\)/, '主机行是连接语义按钮');
+  // 单击语义：connected 必须能断开；disconnected 只能重连，不能误删范围
+  assert.match(agentUi, /state === 'disconnected' \|\| state === 'error'\) targetHandlers\.onReconnectHost/,
+    '断链/失败行单击 = 重连');
+  assert.match(agentUi, /else targetHandlers\.onToggleHost\?\.\(h\.hostId\)/, 'idle/connected 行单击 = 连接/断开');
+});
+
+test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（防回流）', () => {
+  const links = read('src/modules/ai-links.js');
+  const entry = read('src/modules/entry.js');
+  const html = read('src/index.html');
+  const css = read('src/style.css');
+  // 断链只在池里标状态，绝不写 thread.scope
+  assert.ok(!/pruneDroppedScope/.test(links), '强制踢出范围的旧逻辑已删除');
+  assert.match(links, /status === 'disconnecting'\) \{[\s\S]{0,120}continue;/, '自己发起的断开不再闪红灯');
+  assert.match(links, /entry\.status = wasConnected \? 'disconnected' : 'error'/, '掉线保留范围；建连中失败记 error');
+  assert.match(links, /entry\.error = reason \|\| entry\.error/, 'ssh:status 的 error 文案必须落地');
+  // 单飞：await 之后二次检查范围，避免同 thread 并发双计 refs / 重复写 scope
+  assert.match(links, /const \{ entry, error \} = await ensureEntry\(key\)[\s\S]{0,600}if \(ids\.includes\(key\)\) return \{ ok: true, reused: true/,
+    'linkHost 单飞后二次检查范围');
+  // 延迟：首枚读数必须重绘；按需探测带 3s 节流
+  assert.ok(!/entry\.justConnectedUntil === 0/.test(links), '重绘条件不再被「刚连上」窗口吞掉');
+  assert.match(links, /PROBE_MIN_INTERVAL_MS = 3000/, '按需探测 3s 节流');
+  assert.match(links, /export function probeConnectedLinks/, '批量按需探测出口');
+  // 接线：ssh:latency 推送 + 弹框打开即探测
+  assert.match(entry, /ssh:latency[\s\S]{0,200}setLinkLatency/, 'ssh:latency 必须落到连接池');
+  assert.match(agentUi, /targetHandlers\.onProbeLatency\?\.\(\)/, '打开弹框触发按需探测');
+  assert.match(agentRun, /onProbeLatency: \(\) => probeConnectedLinks\(\)/, 'onProbeLatency 真正调用批量探测');
+  // error 态「重连」= 重新建链并写入范围（否则留 refs=0 孤儿连接）
+  assert.match(links, /if \(force && !inScope\) \{[\s\S]{0,200}await linkHost\(thread, key\)/,
+    '不在范围内的主机重连必须顺带进入范围');
+  assert.match(agentRun, /onReconnectHost: async \(hostKey\) => \{[\s\S]{0,400}reviveLink\(t, hostKey, \{ force: true \}\)/,
+    'onReconnectHost 只有一条重连路径（不再重写范围分流）');
+  // 底栏：单机状态字独立成 span（名字可截、状态字不可截）+ <1ms 格式化
+  assert.match(agentUi, /if \(singleLink\.status === 'disconnected'\) \{ latText = '已断开';/, '底栏断链文案');
+  assert.match(agentUi, /fmtLinkLatency\(singleLink\.latencyMs\)/, '底栏单机延迟读数');
+  assert.match(agentUi, /const latEl = \$\('#ai-scope-lat'\)/, '底栏状态字独立节点（不与主机名拼成一串）');
+  assert.match(html, /id="ai-scope-lat"/, 'index.html 提供 #ai-scope-lat');
+  assert.match(css, /\.ai-scope-lat \{ flex: none;/, '状态字 flex:none：宽度紧张时截主机名而不是截它');
+  assert.match(agentUi, /if \(n < 1\) return '<1ms'/, '<1ms 不再显示 0ms');
+  assert.match(agentUi, /chip\.title = chipState/, '胶囊补 title（截断时能看全名与读数）');
+  // 弹框宽度：与 .ai-composer 等宽，不再写死 320
+  assert.ok(!/SCOPE_MENU_MAX_W/.test(agentUi), '320px 硬上限已删除');
+  assert.ok(!/width: min\(320px/.test(css), '样式不再写死 320px');
+  assert.match(agentUi, /Math\.min\(Math\.max\(SCOPE_MENU_MIN_W, Math\.round\(rect\.width\)\)/, '宽度取输入区实际宽度');
 });
 
 test('B-0：AI 连接态只有一个事实源（ai-links 连接池），范围/目标模块不读 state.sessions', () => {
@@ -146,13 +194,41 @@ test('抽屉：首台 +N 三色点 + 全主机搜索', () => {
   assert.match(css, /\.ai-drawer-host-tag \.dot\.warn \{ background: var\(--warn\); \}/);
 });
 
-test('极窄 260px：会话条计数/箭头让位，标题单行省略不撞 [＋]', () => {
+test('极窄 260px：会话条 ▾/计数保留、标题单行省略不撞 [＋]、模型 ▾ 不隐藏', () => {
   assert.match(css, /@container subbar \(max-width: 308px\)/);
   assert.match(css, /\.ai-thread-subbar \{ container-type: inline-size; container-name: subbar; \}/);
+  // 260px 也要留住「有几个会话 / 能不能展开」的唯一线索
+  assert.ok(!/@container subbar[\s\S]{0,200}\.ai-thread-count-badge \{ display: none/.test(css),
+    '极窄档不得隐藏会话计数');
+  assert.ok(!/@container subbar[\s\S]{0,200}\.ai-subbar-caret \{ display: none/.test(css),
+    '极窄档不得隐藏 ▾');
+  assert.ok(!/\.ai-model-trigger \.ai-model-caret \{ display: none; \}/.test(css),
+    '模型下拉 ▾ 任何档位都不隐藏');
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-scope-tag \{ display: inline-flex/, '260px 仍保留 prod 徽标');
   assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-name \{ display: none; \}/);
   assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-short \{ display: inline; \}/);
   assert.match(indexHtml, /id="ai-scope-short"/, '触发钮提供紧凑摘要 span');
   assert.match(agentUi, /nameEl\.title = name/, '主机名窄宽截断时补原生 title 全名');
+  // 360 档（容器 336）的宽度预算：主机的「28ms / 已断开」必须完整，凑不出空间的三处都是
+  // 装饰性冗余（server 图标、模式钮文字、模型钮宽度），且档位名落进 title 兜底。
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-icon \{ display: none; \}/,
+    '360 档去掉范围钮前置图标腾出主机名空间');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-name \{ flex: 0 0 auto; max-width: 96px; \}/,
+    '360 档主机名不可缩、上限 96px，宽度让给模型钮而不是把名字砍成 web-pr…');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-model-trigger \{ min-width: 56px; flex: 0 1 auto; \}/,
+    '360 档模型钮先让位（它的全名在下拉里）');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-mode-name \{ display: none; \}/,
+    '360 档模式钮降为短档位名（手动/自动/托管）');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-mode-short \{ display: inline; \}/,
+    '360 档模式钮仍显示短档位名，不是纯图标');
+  assert.match(agentUi, /执行模式：/, '模式钮档位名落进 title（图标档也读得到当前档位）');
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,300}\.ai-scope-lat \{ display: none; \}/,
+    '260 档状态字退到圆点色 + title，不再挤主机名');
+  // 260px 主机行：隐藏 IP · user，但延迟读数与断链状态必须留着
+  assert.match(css, /@container scope-menu \(max-width: 280px\)[\s\S]{0,900}\[data-link-state="connected"\] \.ai-pick-host-meta \{ display: none; \}/,
+    '260px 隐藏主机行 IP · user');
+  assert.ok(!/@container scope-menu[\s\S]{0,900}\.ai-pick-latency \{ display: none/.test(css),
+    '260px 不得隐藏延迟读数');
 });
 
 test('全局复选框：暗/亮同源，禁用态描边可辨识', () => {

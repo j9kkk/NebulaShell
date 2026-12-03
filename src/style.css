@@ -1425,13 +1425,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   height: auto; min-width: 0; line-height: 14px; padding: 0 4px;
 }
 .ai-thread-subbar .ai-drawer-toggle .ai-thread-count-badge.visible { display: inline-block; }
-/* 极窄（260px 面板）防碰撞：标题单行省略，计数徽章与展开箭头先让位，
-   右侧 [＋] 永远固定 22px 不被挤压。 */
+/* 极窄（260px 面板）防碰撞：标题自己单行省略，计数徽章与 ▾ 必须保留
+   （它们是在 260px 里判断「有几个会话/能不能展开」的唯一线索）；
+   右侧 [＋] 固定 22px 不被挤压。 */
 .ai-thread-subbar { container-type: inline-size; container-name: subbar; }
 .ai-thread-subbar .ai-drawer-toggle { flex: 0 1 auto; min-width: 0; }
 @container subbar (max-width: 308px) {
-  .ai-thread-subbar .ai-drawer-toggle .ai-thread-count-badge { display: none !important; }
-  .ai-thread-subbar .ai-subbar-caret { display: none; }
+  .ai-thread-subbar .ai-subbar-toggle { gap: 3px; padding: 0 4px; }
+  .ai-thread-subbar .ai-subbar-title { min-width: 24px; }
 }
 .ai-drawer-toggle { position: relative; }
 .ai-drawer-toggle.active { background: var(--active-bg); color: var(--accent); }
@@ -2124,6 +2125,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-scope-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
 .ai-scope-icon svg { width: 13px; height: 13px; }
 .ai-scope-name { min-width: 0; max-width: 112px; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+/* 单机实时状态字（28ms / 已断开 / 连接中…）：flex:none + 不截断。
+   底栏唯一回答「这台现在通不通」的信息，宽度紧张时让位的是主机名而不是它。 */
+.ai-scope-lat { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--muted); }
+.ai-scope-lat[hidden] { display: none; }
+.ai-scope-lat.lat-ok { color: var(--ok-color); }
+.ai-scope-lat.lat-mid { color: var(--warn-text); }
+.ai-scope-lat.lat-bad, .ai-scope-lat.is-bad { color: var(--danger); }
+.ai-scope-lat.is-wait { color: var(--warn-text); }
 /* 极窄档的紧凑摘要（多机时「N 台」）：默认不占位，只在 262 容器档替换主文案 */
 .ai-scope-short { display: none; min-width: 0; max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 /* prod 环境徽标：只表达「范围里有生产主机」，与右侧实时连接状态点（--ok-color/--danger）相互独立。
@@ -2163,7 +2172,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
    位置与宽度由 ai-agent-ui.js#positionScopeMenu 按 .ai-composer 的边界算，
    这里只兜底：绝不超过视口，也不再写死 min-width（260px 面板会被顶出横滚）。 */
 #ai-scope-menu.ai-target-menu {
-  width: min(320px, calc(100vw - 16px)); min-width: 0; max-width: min(320px, calc(100vw - 16px));
+  /* 宽度由 positionScopeMenu 按 .ai-composer 的边界写死（两者必须等宽），
+     这里只兜底视口上限：绝不写死 320px，也不给 360px 输入区截短。 */
+  width: auto; min-width: 0; max-width: calc(100vw - 16px);
   max-height: min(420px, calc(100vh - 24px)); padding: 0; overflow: hidden;
   border-radius: var(--radius);
   /* 自身即容器：行内的截断/收紧按弹框实际宽度（= 输入框宽度）分档，不看窗口宽度 */
@@ -2229,9 +2240,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   border: 0; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
 }
-/* 断链胶囊里 ↻ 与 × 都是「对这台主机动手」的入口（重连 / 移出范围），
-   挨在一起就会误触移出：彼此留 9px 净空隙，各自 14px 热区。 */
-.ai-pick-chip.is-lost .ai-pick-chip-re { margin-right: 6px; }
+/* 断链胶囊里文字、↻（重连）、×（移出范围）是三个独立点击目标：
+   文字与 ↻ 留 6px，↻ 与 × 留 10px 净空隙 —— 之前 3px / 9px 的失衡会让
+   「想重连」变成「把主机移出范围」。 */
+.ai-pick-chip.is-lost { gap: 4px; }
+.ai-pick-chip.is-lost .ai-pick-chip-re { margin-left: 2px; margin-right: 6px; }
 .ai-pick-chip-re { color: var(--danger); }
 .ai-pick-chip-re:hover { background: var(--danger-hover-bg); }
 .ai-pick-chip-x:hover { background: var(--surface-hover); color: var(--text); }
@@ -2306,33 +2319,50 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-pick-host-v2[data-link-state="disconnected"]:hover {
   background: color-mix(in srgb, var(--danger) 13%, transparent);
 }
-.ai-pick-host-v2:hover:not(.deny):not(.is-on):not([data-link-state="disconnected"]),
+.ai-pick-host-v2:hover:not(.deny):not(.is-on):not([data-link-state="disconnected"]):not([data-link-state="connecting"]):not([data-link-state="disconnecting"]),
 .ai-pick-host-v2:focus-visible:not(.deny) { background: var(--surface-hover); }
+.ai-pick-host-v2[data-link-state="connecting"] {
+  /* 建链中的行给一层极淡琥珀底：12px 旋转环之外，整行也在「有动作」 */
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
 .ai-pick-host-v2[data-link-state="connecting"],
 .ai-pick-host-v2[data-link-state="disconnecting"] { cursor: progress; }
 .ai-pick-host-v2.deny { cursor: not-allowed; }
 /* 禁止 AI 的行：名称与地址一起降噪，只留满饱和的「禁止 AI」红标 ——
-   整行 opacity 会把红标一起洗淡，所以只压文字。 */
+   整行 opacity 会把红标一起洗淡，所以只压文字。亮色下地址比名称更抢眼，
+   额外压一档透明度。 */
 .ai-pick-host-v2.deny .ai-pick-host-name,
 .ai-pick-host-v2.deny .ai-pick-host-meta { color: var(--muted); }
+.ai-pick-host-v2.deny .ai-pick-host-meta { opacity: 0.72; }
 .ai-pick-host-v2.deny .ai-pick-dot { background: var(--muted); }
 .ai-pick-host-v2.deny .ai-pick-badge.prod { opacity: 0.72; }
 .ai-pick-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .ai-pick-dot.connected { background: var(--ok-color); }
 .ai-pick-dot.off { background: var(--muted); }
 .ai-pick-dot.err { background: var(--danger); }
-.ai-pick-dot.connecting { background: var(--warn); animation: ai-breathe 1.2s ease-in-out infinite; }
-.ai-pick-dot.disconnecting {
-  background: color-mix(in srgb, var(--muted) 40%, transparent);
-  animation: ai-breathe 1s ease-in-out infinite;
+/* connecting / disconnecting：复用全局 .ai-spinner（12px 环 + ai-spin），
+   只按状态换色 —— 暗色「断开中」的灰环必须比背景亮一档才看得见。 */
+.ai-pick-spin { flex: none; width: 12px; height: 12px; }
+.ai-pick-host-v2[data-link-state="connecting"] .ai-pick-spin {
+  border-color: color-mix(in srgb, var(--warn) 28%, transparent);
+  border-top-color: var(--warn);
+}
+.ai-pick-host-v2[data-link-state="disconnecting"] .ai-pick-spin,
+.ai-pick-spin.is-off {
+  border-color: color-mix(in srgb, var(--text) 22%, transparent);
+  border-top-color: var(--text);
 }
 .ai-pick-host-name {
-  /* 主机名是唯一可以牺牲的信息：它先缩，次要信息（IP · user）与行尾动作保持完整。 */
-  flex: 1 1 auto; min-width: 0; max-width: 150px;
+  /* 主机名是唯一可以牺牲的信息：它先缩，次要信息（IP · user）与行尾动作保持完整。
+     宽度上限与原型一致（132px），prod / 禁止 AI 徽标「紧跟主机名」；
+     再往上的话徽标会随名字长短漂出去，读成「徽标和名字不是一台机器的」。 */
+  flex: 0 1 auto; min-width: 0; max-width: 132px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-sm); color: var(--text);
 }
 .ai-pick-host-v2.is-on .ai-pick-host-name { color: var(--accent); font-weight: 600; }
+/* 断链行仍在范围内（is-on），但名字不能继续是「已连接」的蓝高亮 —— 那会读成正常态。 */
+.ai-pick-host-v2.is-on[data-link-state="disconnected"] .ai-pick-host-name { color: var(--danger); }
 .ai-pick-badges { display: inline-flex; gap: 3px; flex: none; }
 .ai-pick-badge {
   padding: 0 4px; border-radius: var(--radius-xs);
@@ -2350,13 +2380,16 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   color: var(--danger); font-weight: 600;
 }
 .ai-pick-host-meta {
-  /* 不参与压缩：截断只发生在主机名上，否则一行长名会把 IP·user 一起吃掉。 */
-  flex: none; min-width: 0; margin-left: auto;
+  /* 只让主机名先缩；次要信息给死一个上限（error 的长原因已在 JS 里截成短句），
+     这样长名字不会把 IP·user 吃掉，长原因也不会把主机名挤成 1 个字。 */
+  flex: 0 1 auto; min-width: 0; max-width: 132px; margin-left: auto;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   text-align: right; font-size: var(--fs-2xs); color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 .ai-pick-host-meta.connecting { color: var(--warn-text); font-weight: 500; }
+/* 断开中不借 warn 的琥珀（暗色下与断链红底糊在一起），用中性文字色。 */
+.ai-pick-host-meta.disconnecting { color: var(--text); font-weight: 500; }
 .ai-pick-host-meta.bad { color: var(--danger); font-weight: 500; }
 /* 全局延迟色阶：<75ms 绿 / 75–199ms 黄 / ≥200ms 红（与 monitor.js 同源） */
 .ai-pick-latency {
@@ -2449,7 +2482,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   .ai-pick-clear { padding: 0 3px; }
   .ai-pick-host-v2 { gap: 4px; padding: 2px 6px; }
   .ai-pick-host-name { flex: 0 1 auto; max-width: 104px; }
-  .ai-pick-host-meta { max-width: 96px; }
+  .ai-pick-host-meta { max-width: 78px; }
+  /* 260px 面板：主机行只留「名称 + 延迟/状态 + 动作」，IP · user 让位。
+     延迟读数与断链原因/行尾按钮必须完整保留 —— 它们才是这一行的判断依据。 */
+  .ai-pick-host-v2[data-link-state="idle"] .ai-pick-host-meta,
+  .ai-pick-host-v2[data-link-state="connected"] .ai-pick-host-meta { display: none; }
 }
 
 /* 对话流中途断链提示条（.ai-notice[data-kind^="link"] / unreachable-hosts）：
@@ -2462,12 +2499,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-notice-act.is-lost-primary:hover { background: var(--danger-hover-bg); border-color: var(--danger); }
 .ai-notice-act.is-lost-ghost {
-  /* 提示条自身是 --bg2，按钮若也用 --bg2 就只剩一圈细边、等于没有入口；
-     用更深的 --bg 打底 + 半透明文字色描边，保证暗/亮双主题都能一眼看见。 */
-  border: 1px solid color-mix(in srgb, var(--text) 42%, transparent);
-  background: var(--bg); color: var(--text); font-weight: 500;
+  /* 次要动作（移出范围）：描边 + 文字同用 danger，透明底 ——
+     用 --bg 实底会比提示条(--bg2)更黑、抠出一块凹陷，纯白字又会抢「重连」主按钮。 */
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  background: transparent; color: var(--danger); font-weight: 500;
 }
-.ai-notice-act.is-lost-ghost:hover { background: var(--surface-hover); border-color: var(--border-hover, var(--muted)); }
+.ai-notice-act.is-lost-ghost:hover { background: var(--danger-hover-bg); border-color: var(--danger); }
 
 /* ---- 多机交互：作用域声明条 / 批量审批卡 ---- */
 .ai-scope-bar {
@@ -7240,23 +7277,43 @@ body.platform-darwin .tb-traffic { order: -2; }
    T1 需 419 / T2 需 318 / T3 需 258 / T4 需 216 → 面板 ≈ 412 / 354 / 294 / 252。
    降级顺序:先丢可有可无的附加信息,最后才动安全语义(范围 > 模式 > 模型)。 */
 @container composer (max-width: 380px) {   /* 面板 < 412px（容器 = .ai-composer 内容盒 ≈ 面板 − 32） */
-  .ai-composer-tools { gap: 4px; }
+  .ai-composer-tools { gap: 2px; padding: 0 0 2px; }
   .ai-scope-tag { display: none; }
-  .ai-input-row .ai-send { width: 28px; height: 28px; font-size: var(--fs-lg); }
+  .ai-input-row .ai-send { width: 26px; height: 26px; font-size: var(--fs-lg); }
   /* 模式钮的 ▼ 是纯装饰:它本身已是「点开菜单」的可点控件 */
   .ai-mode-trigger .ai-model-caret { display: none; }
-  /* 范围钮的 ▼ 同理让位给「N 台主机」文案(340/360 档要求完整显示) */
+  /* 范围钮的 ▼ 同理让位给「主机名 · 延迟」文案(340/360 档要求完整显示) */
   .ai-scope-trigger .ai-scope-caret { display: none; }
   .ai-scope-trigger { min-width: 93px; }
   .ai-model-trigger { min-width: 78px; }
+  /* 底栏宽度预算(360 面板 = 326px 工具行)：范围钮要完整放下「主机名 + 28ms」,
+     其余控件让位。360 档的让位顺序(信息密度从低到高):
+     ① 范围钮前置的 server 图标 —— 钮内已有状态点,图标只是重复语义;
+     ② 模式钮的图标 + 完整档位名 —— 只留「手动 / 自动 / 托管」短档位名,
+        完整名在 title(「执行模式：手动确认 …」)与下拉菜单里,档位本身没有隐藏;
+     ③ 模型钮收窄到 72px —— 名字可截,▼ 与名字主体保留。 */
+  .ai-scope-icon { display: none; }
+  /* 范围钮吃满剩余宽度(grow),名字在钮内 grow、宽度不够时 ellipsis;
+     模型钮固定不缩(它的名字在下拉里有全称),所以宽度紧张时先截主机名而不是挤掉模型/发送。 */
+  .ai-scope-trigger { padding: 0 4px; flex: 1 1 auto; min-width: 0; }
+  .ai-scope-name { flex: 0 0 auto; max-width: 96px; }
+  /* 底栏只有一个控件组,spacer 在这里没有对齐作用,却会和范围钮抢 grow 出来的空间 */
+  .ai-composer-tools .spacer { display: none; }
+  /* 模式钮保留可读文字，但降级为短档位名（手动 / 自动 / 托管）——
+     图标单独一个锁不说明档位，完整名仍在 title 与菜单里。 */
+  .ai-mode-trigger { padding: 0 5px; }
+  .ai-mode-trigger .ai-mode-icon { display: none; }
+  .ai-mode-name { display: none; }
+  .ai-mode-short { display: inline; }
+  .ai-context-trigger { width: 24px; }
+  .ai-model-trigger { min-width: 56px; flex: 0 1 auto; }
 }
 @container composer (max-width: 322px) {   /* 面板 < 354px */
   .ai-scope-trigger { min-width: 77px; }
   .ai-scope-trigger .ai-scope-caret { display: none; }
-  .ai-mode-name { display: none; }
-  .ai-mode-short { display: inline; }
-  .ai-model-trigger { min-width: 60px; }
-  .ai-model-trigger .ai-model-caret { display: none; }
+  .ai-model-trigger { min-width: 44px; max-width: 76px; }
+  /* 模型名可截，但 ▼ 必须永远在：它是「这里有下拉」的唯一视觉线索 */
+  .ai-model-trigger .ai-model-caret { display: inline-flex; }
   .ai-context-trigger { width: 24px; flex: 0 0 24px; }
   /* 窄档占位文案单行省略:否则「…或直接提问」会在 260px 下折出孤字。
      不能回落 display: block —— 伪元素一旦占普通流,窄档 caret 会被挤到第 2 行;
@@ -7279,16 +7336,16 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-step-stop { margin-right: 6px; }
 }
 @container composer (max-width: 262px) {   /* 面板 < 294px */
-  /* 极限档:模式钮降为 26×26 纯图标(语义色 + title 兜底),「纯对话」提示让位给主机名 */
-  .ai-mode-trigger {
-    width: 26px; padding: 0; justify-content: center;
-    background: var(--bg2); border: 1px solid var(--border);
-  }
-  .ai-mode-short { display: none; }
+  /* 极限档：主机名 + 状态点 + prod 徽标已是上限，延迟读数退到圆点色与 title */
+  .ai-scope-lat { display: none; }
   .ai-scope-trigger { min-width: 71px; }
   .ai-scope-name { display: none; }
   .ai-scope-short { display: inline; }
-  .ai-model-trigger { min-width: 50px; }
+  /* 260px 仍要保住三个信息点：prod 徽标、状态点、模型下拉 ▼。
+     让位的只能是模型名（它在下拉里有全称）与主机行 IP。 */
+  .ai-scope-tag { display: inline-flex; padding: 0 3px; }
+  #ai-model-name { display: none; }
+  .ai-model-trigger { min-width: 26px; padding: 0 4px; }
   /* 占位语换短句：长句在 260px 面板里只能显示半句，半句比没有更误导 */
   #ai-input[data-empty="1"]:not([data-composing="1"])::before {
     content: attr(data-placeholder-narrow);

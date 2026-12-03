@@ -328,6 +328,9 @@
                 <button id="ai-scope-trigger" class="ai-scope-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="ai-scope-menu" title="选择本会话允许操作的主机范围" data-empty="true">
                   <span class="ai-scope-icon mi" data-icon="server" aria-hidden="true"></span>
                   <span id="ai-scope-name" class="ai-scope-name">未选主机</span>
+                  <!-- 单机实时状态（28ms / 已断开 / 连接中…）：独立 span 且 flex:none，
+                       主机名再长也只截名字，绝不把状态字挤没 -->
+                  <span id="ai-scope-lat" class="ai-scope-lat" hidden></span>
                   <!-- 极窄档（面板 <294px）只留「N 台」，由容器查询切换 -->
                   <span id="ai-scope-short" class="ai-scope-short" hidden>未选主机</span>
                   <span id="ai-scope-tag" class="ai-scope-tag" hidden></span>

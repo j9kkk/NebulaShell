@@ -345,13 +345,15 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   assert.equal(rowOf('h2').querySelector('.ai-pick-row-act').textContent, '连接', '空闲行悬停给「连接」');
 
   assert.equal(rowOf('h3').dataset.linkState, 'connecting');
-  assert.ok(rowOf('h3').querySelector('.ai-pick-dot').classList.contains('connecting'), '连接中走琥珀脉冲点');
+  assert.ok(rowOf('h3').querySelector('.ai-pick-spin'), '连接中走 12px 旋转环');
+  assert.equal(rowOf('h3').querySelector('.ai-pick-dot'), null, '连接中不再画「点」');
   assert.equal(rowOf('h3').querySelector('.ai-pick-host-meta').textContent, '连接中…', '原位回执，不跳行');
   assert.equal(rowOf('h3').querySelectorAll('.ai-pick-retry').length, 0, '连接中不给重试钮（防连点）');
 
   assert.equal(rowOf('h4').dataset.linkState, 'error');
   assert.ok(rowOf('h4').querySelector('.ai-pick-dot').classList.contains('err'), '失败红点');
-  assert.equal(rowOf('h4').querySelector('.ai-pick-host-meta').textContent, 'connection refused', '行内显示失败原因');
+  assert.equal(rowOf('h4').querySelector('.ai-pick-host-meta').textContent, 'connection refus…', '行内只显示短原因');
+  assert.equal(rowOf('h4').querySelector('.ai-pick-host-meta').title, 'connection refused', '悬停看全文');
   assert.ok(rowOf('h4').querySelector('.ai-pick-host-meta').classList.contains('bad'));
   rowOf('h4').querySelector('.ai-pick-retry').click();
   assert.equal(reconnected, 'h4', 'error 行尾「重连」可用');
@@ -361,7 +363,7 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   assert.ok(rowOf('h5').querySelector('.ai-pick-row-x'), '断链且仍在范围内 → 行尾给 × 移出');
 
   assert.equal(rowOf('h6').dataset.linkState, 'disconnecting');
-  assert.ok(rowOf('h6').querySelector('.ai-pick-dot').classList.contains('disconnecting'));
+  assert.ok(rowOf('h6').querySelector('.ai-pick-spin'), '断开中走 12px 中性灰环');
   assert.equal(rowOf('h6').querySelector('.ai-pick-host-meta').textContent, '断开中…');
 
   assert.equal(rowOf('h7').dataset.linkState, 'deny');
@@ -400,6 +402,16 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   toggledHost = null;
   rowOf('h7').click();
   assert.equal(toggledHost, null, '禁止 AI 的行点击无效');
+
+  // 已连接行也必须能断开（旧实现里 connected 行点了完全没反应）
+  rowOf('h1').click();
+  assert.equal(toggledHost, 'h1', '已连接行单击 = 断开');
+  // 断链行点击 = 重连；绝不能走 toggle 把主机从范围里删掉
+  toggledHost = null;
+  reconnected = null;
+  rowOf('h5').click();
+  assert.equal(reconnected, 'h5', '断链行单击 = 重连');
+  assert.equal(toggledHost, null, '断链行点击不会误删范围');
 
   // 键盘导航只落在可操作主机行上，跳过 deny
   const pressKey = (k) => ui.onTargetMenuKeydown({ key: k, preventDefault() {}, stopPropagation() {} });

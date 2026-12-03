@@ -24,6 +24,8 @@ import { api, state } from './core.js';
 import { hostKeyOf, hostLabelOf } from '../shared/ai-target-state.js';
 
 const MAX_PARALLEL = 5;
+/// 按需探测节流：弹框反复开合不该每次都打一轮 ssh:probeLatency。
+export const PROBE_MIN_INTERVAL_MS = 3000;
 export const HEADLESS_PREFIX = 'ailink-';
 /// 刚连上的原位回执时长：行内先绿字「已连接」，1.5s 后退回延迟读数。
 export const JUST_CONNECTED_MS = 1500;
@@ -246,6 +248,7 @@ async function ensureEntry(hostKey, { force = false } = {}) {
       justConnectedUntil: 0,
       jcTimer: null,
       pending: null,
+      lastProbeAt: 0,
     };
     p.set(key, entry);
   }
@@ -268,6 +271,9 @@ export async function linkHost(thread, hostKey) {
     emit();
     return { ok: false, hostId: key, error: entry?.error || error || '连接失败' };
   }
+  // 单飞期间同一个 thread 可能又调了一次 linkHost：await 之后必须再看一眼范围，
+  // 否则 t.scope 会写成 ['h1','h1'] 且 refs 多计一次，unlinkHost 永远归不了零。
+  if (ids.includes(key)) return { ok: true, reused: true, sessionId: entry.sessionId };
   entry.refs = (entry.refs || 0) + 1;
   ids.push(key);
   emit();
@@ -295,18 +301,27 @@ export async function reviveLink(thread, hostKey, { force = false } = {}) {
   const key = String(hostKey || '').trim();
   if (!key) return { ok: false, error: '缺少主机' };
   const p = pool();
-  const prevRefs = p.get(key)?.refs || (threadIds(thread).includes(key) ? 1 : 0);
+  const ids = threadIds(thread);
+  const inScope = ids.includes(key);
+  const prevRefs = p.get(key)?.refs || (inScope ? 1 : 0);
   const live = p.get(key);
   // 健康连接直接返回，别为了「探活」把好链接重建一遍。
   if (!force && live && live.status === 'connected' && live.sessionId) {
     return { ok: true, hostId: key, sessionId: live.sessionId, reused: true };
+  }
+  // 「重连」是这台主机在这个对话里的语义，不只是探活：不在范围的（首连就失败过的
+  // error 行、用户点胶囊里的 ↻）必须顺带进入范围，否则会留下 refs=0 的孤儿连接 ——
+  // 行变绿了，底栏还是「未选主机」，发消息也用不上。
+  if (force && !inScope) {
+    const added = await linkHost(thread, key);
+    return added.ok ? { ok: true, hostId: key, sessionId: added.sessionId, added: true } : added;
   }
   const { entry, error } = await ensureEntry(key, { force });
   if (!entry || entry.status !== 'connected') {
     emit();
     return { ok: false, hostId: key, error: entry?.error || error || '重连失败' };
   }
-  // 引用：范围内主机在断开时引用没减，这里保持原值；不在范围内的调用方只是探活。
+  // 引用：范围内主机在断开时引用没减，这里保持原值。
   entry.refs = Math.max(entry.refs || 0, prevRefs || 0);
   emit();
   return { ok: true, hostId: key, sessionId: entry.sessionId };
@@ -380,8 +395,9 @@ export async function clearThreadLinks(thread) {
 
 /// 后端 ssh:status 掉线：只标 disconnected，保留范围与引用（等 3 处就地重连）。
 /// 返回 true 表示这条事件属于 AI 连接池（调用方不要再当终端会话处理）。
-export function handleLinkSessionStatus({ sessionId, state: status } = {}) {
+export function handleLinkSessionStatus({ sessionId, state: status, error } = {}) {
   if (!sessionId || !String(sessionId).startsWith(HEADLESS_PREFIX)) return false;
+  const reason = String(error || '').trim();
   let hit = false;
   for (const entry of pool().values()) {
     if (entry.sessionId !== sessionId) continue;
@@ -390,6 +406,7 @@ export function handleLinkSessionStatus({ sessionId, state: status } = {}) {
       if (entry.status !== 'connected') {
         entry.status = 'connected';
         entry.error = null;
+        entry.errorDetail = '';
         entry.justConnectedUntil = Date.now() + JUST_CONNECTED_MS;
         if (entry.jcTimer) clearTimeout(entry.jcTimer);
         entry.jcTimer = setTimeout(() => {
@@ -402,12 +419,17 @@ export function handleLinkSessionStatus({ sessionId, state: status } = {}) {
       entry.status = 'connecting';
     } else if (status === 'disconnecting') {
       entry.status = 'disconnecting';
+    } else if (entry.status === 'disconnecting') {
+      // 我们自己发起的断开：后端回报掉线是预期内的，不要把它渲染成断链红灯。
+      continue;
     } else {
       // disconnected / error / closed：通道已死，但主机留在范围内。
+      // 只有「连上过」的才叫 disconnected（仍在范围内等重连）；正在建连时失败是 error。
       clearJustConnected(entry);
-      entry.status = 'disconnected';
-      entry.error = entry.error || '连接已断开';
-      entry.errorDetail = entry.errorDetail || entry.error;
+      const wasConnected = entry.status === 'connected';
+      entry.status = wasConnected ? 'disconnected' : 'error';
+      entry.error = reason || entry.error || '连接已断开';
+      entry.errorDetail = entry.error;
       entry.latencyMs = null;
       entry.sessionId = null;
     }
@@ -439,7 +461,9 @@ export function setLinkLatency({ sessionId, latencyMs } = {}) {
       const prevTier = latencyTier(prev);
       const nextTier = latencyTier(ms);
       const bigShift = prev == null || ms == null || Math.abs(ms - prev) >= Math.max(10, prev * 0.2);
-      if (prevTier !== nextTier || bigShift || entry.justConnectedUntil === 0) repaint = true;
+      // 首枚读数必须落地（旧条件 justConnectedUntil===0 在刚连上的 1.5s 内恒假，
+      // 于是第一次读数永远不重绘，底栏/行内一直显示「已连接」没有延迟）。
+      if (prevTier !== nextTier || bigShift || prev == null) repaint = true;
       entry.latencyMs = ms;
     }
   }
@@ -449,9 +473,16 @@ export function setLinkLatency({ sessionId, latencyMs } = {}) {
 
 /// 按需探测（弹框打开时让读数立刻是新的）。后端 ssh:probeLatency 成功后会推
 /// ssh:latency，所以结果统一由 setLinkLatency 落地。
-export async function probeLinkLatency(hostKey) {
-  const sid = connectedAiSessionForKey(hostKey);
+export async function probeLinkLatency(hostKey, { force = false } = {}) {
+  const key = String(hostKey || '').trim();
+  const sid = connectedAiSessionForKey(key);
   if (!sid) return null;
+  const entry = pool().get(key);
+  const now = Date.now();
+  // 节流放在这里而不是只放在批量入口：单机探测（胶囊 ↻、行内重试）也不能
+  // 被反复点击/反复开合弹框打成一串 ssh:probeLatency。
+  if (entry && !force && now - (entry.lastProbeAt || 0) < PROBE_MIN_INTERVAL_MS) return null;
+  if (entry) entry.lastProbeAt = now;
   try {
     const res = await api('ssh:probeLatency', { sessionId: sid });
     if (res && Number.isFinite(Number(res.latencyMs))) {
@@ -460,4 +491,27 @@ export async function probeLinkLatency(hostKey) {
     }
   } catch { /* 探测失败不影响已有读数 */ }
   return null;
+}
+
+/// 弹框打开时的批量探测：只打已连接、且距上次探测超过 minInterval 的主机。
+/// 返回本轮真正发出探测的主机数（0 表示全部命中节流，调用方无需等待）。
+export function probeConnectedLinks({ minInterval = PROBE_MIN_INTERVAL_MS } = {}) {
+  const now = Date.now();
+  const due = [];
+  for (const entry of pool().values()) {
+    if (entry.status !== 'connected' || !entry.sessionId) continue;
+    if (now - (entry.lastProbeAt || 0) < minInterval) continue;
+    due.push(entry);
+  }
+  for (const entry of due) {
+    entry.lastProbeAt = now;
+    api('ssh:probeLatency', { sessionId: entry.sessionId })
+      .then((res) => {
+        if (res && Number.isFinite(Number(res.latencyMs))) {
+          setLinkLatency({ sessionId: entry.sessionId, latencyMs: Number(res.latencyMs) });
+        }
+      })
+      .catch(() => { /* 探测失败保留旧读数 */ });
+  }
+  return due.length;
 }

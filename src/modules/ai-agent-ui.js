@@ -1240,11 +1240,37 @@ export function updateTargetBar(view) {
   // 极窄档（<294px 面板）再降一级只留「N 台」。抽屉/提示文案仍沿用内核原始摘要。
   const multi = /^(\d+)\s*台可操作$/.exec(summaryText);
   const fullLabel = multi ? `${multi[1]} 台主机` : summaryText;
+  // 单机：底栏要能直接读出「这台现在怎么样」——延迟或已断开，而不是只挂一个点。
+  const singleName = view.kind === 'single' ? (view.hostLabel || view.singleHost?.name || summaryText) : '';
+  const singleLink = view.kind === 'single' ? view.singleLink : null;
+  // 底栏状态字与主机名分开两个 span：主机名可截断，状态字（延迟 / 已断开）必须完整。
+  // 早先把两者拼成一个字符串，360 面板下 flex 预算不够，截断先砍掉的是「28ms」，
+  // 结果「这台现在怎么样」这个唯一信息反而看不见了。
+  let nameText = fullLabel;
+  let latText = '';
+  let latCls = 'ai-scope-lat';
+  if (singleName && singleLink) {
+    nameText = singleName;
+    if (singleLink.status === 'disconnected') { latText = '已断开'; latCls += ' is-bad'; }
+    else if (singleLink.status === 'connecting') { latText = '连接中…'; latCls += ' is-wait'; }
+    else if (singleLink.status === 'connected' && singleLink.latencyMs != null) {
+      latText = fmtLinkLatency(singleLink.latencyMs);
+      latCls += ' ' + latencyTier(singleLink.latencyMs);
+    }
+  }
   const name = $('#ai-scope-name');
-  if (name) name.textContent = fullLabel;
+  if (name) name.textContent = nameText;
+  const latEl = $('#ai-scope-lat');
+  if (latEl) {
+    latEl.hidden = !latText;
+    latEl.textContent = latText;
+    latEl.className = latCls;
+    latEl.title = latText ? `当前连接：${latText.replace('…', '')}` : '';
+  }
   const shortEl = $('#ai-scope-short');
   if (shortEl) {
-    shortEl.textContent = multi ? `${multi[1]} 台` : fullLabel;
+    // 极窄档放不下「主机名 + 延迟」：只留主机名，状态仍由圆点与 title 承载。
+    shortEl.textContent = singleName || (multi ? `${multi[1]} 台` : fullLabel);
     shortEl.hidden = false;
   }
 
@@ -1257,7 +1283,9 @@ export function updateTargetBar(view) {
     status.hidden = !showDot;
     if (showDot) {
       status.dataset.tone = view.tone || 'idle';
-      status.textContent = (view.tone === 'warn' && view.count === 1) ? '未连接' : '';
+      status.textContent = (view.tone === 'warn' && view.count === 1)
+        ? (view.disconnectedCount > 0 ? '已断开' : '未连接')
+        : '';
       status.title = view.statusText || '';
     } else {
       status.textContent = '';
@@ -1310,6 +1338,24 @@ function latencyTier(ms) {
   return 'lat-bad';
 }
 
+/// 延迟读数：<1ms 显「<1ms」（Math.round 会给出误导性的「0ms」），其余取整毫秒。
+function fmtLinkLatency(ms) {
+  if (ms == null) return '';
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return '';
+  if (n < 1) return '<1ms';
+  return `${Math.round(n)}ms`;
+}
+
+/// 行内失败原因只留一句短话（悬停看全文）：IPC 的报错常常是
+/// 「Error: connect ECONNREFUSED 10.0.1.11:22 — retry 3/3 failed」，原样塞进行
+/// 会把主机名和行尾「重连」挤到看不见。
+function shortReason(text, limit = 16) {
+  const one = String(text || '').replace(/^Error:\s*/i, '').split(/[\r\n]/)[0].trim();
+  if (!one) return '连接失败';
+  return one.length > limit ? `${one.slice(0, limit)}…` : one;
+}
+
 /// 单条主机行（7 态，原位不跳行）。
 /// 结构：状态点 · 名称 · 徽标 · 次要信息(地址/原因/连接中) · 延迟读数 · 行尾动作。
 /// 单击 = 连接（或断开已在范围内的）；双击 = 单机快切；error/disconnected 行尾给「重连」。
@@ -1328,6 +1374,7 @@ function createHostRow(h, { isSearch = false } = {}) {
   row.tabIndex = deny ? -1 : 0;
   if (deny) row.setAttribute('aria-disabled', 'true');
   if (state === 'connected') row.setAttribute('aria-label', `${h.name || h.hostId}，已连接，回车断开`);
+  else if (state === 'disconnected' || state === 'error') row.setAttribute('aria-label', `${h.name || h.hostId}，${state === 'error' ? '连接失败' : '已断开'}，回车重连`);
 
   const name = h.name || h.hostId;
   row.title = deny
@@ -1337,11 +1384,13 @@ function createHostRow(h, { isSearch = false } = {}) {
       : `${name}\n单击连接/断开，双击仅用这一台`);
 
   const dotCls = state === 'connected' ? 'ai-pick-dot connected'
-    : state === 'connecting' ? 'ai-pick-dot connecting'
-      : state === 'disconnecting' ? 'ai-pick-dot disconnecting'
-        : (state === 'error' || state === 'disconnected') ? 'ai-pick-dot err'
-          : 'ai-pick-dot off idle';
-  const dot = el('span', dotCls);
+    : state === 'error' || state === 'disconnected' ? 'ai-pick-dot err'
+      : 'ai-pick-dot off idle';
+  // connecting / disconnecting 不画「会呼吸的点」而画 12px 旋转环：
+  // 点看起来像「已就绪但颜色不对」，旋转环才读得出「正在建链/正在断开」。
+  const dot = (state === 'connecting' || state === 'disconnecting')
+    ? el('span', `ai-spinner ai-pick-spin${state === 'disconnecting' ? ' is-off' : ''}`)
+    : el('span', dotCls);
   const nameEl = el('span', 'ai-pick-host-name', name);
   // 260px 极窄档优先截断主机名，绝不把徽标/延迟/重连顶出边界。
   nameEl.title = name;
@@ -1349,24 +1398,25 @@ function createHostRow(h, { isSearch = false } = {}) {
   let metaText = h.address || '';
   if (state === 'connecting') metaText = '连接中…';
   else if (state === 'disconnecting') metaText = '断开中…';
-  else if (state === 'error') metaText = h.errorText || '连接失败';
+  else if (state === 'error') metaText = shortReason(h.errorText);
   else if (state === 'disconnected') metaText = '已断开';
   else if (state === 'connected') {
     metaText = h.justConnected
-      ? (h.latencyMs != null ? `已连接 · ${h.latencyMs}ms` : '已连接')
+      ? (h.latencyMs != null ? `已连接 · ${fmtLinkLatency(h.latencyMs)}` : '已连接')
       : (isSearch && h.group ? `${h.group} ›` : (h.address || ''));
   }
   const meta = el('span', 'ai-pick-host-meta'
     + (state === 'error' || state === 'disconnected' ? ' bad' : '')
-    + (state === 'connecting' || state === 'disconnecting' ? ' connecting' : ''));
+    + (state === 'connecting' ? ' connecting' : '')
+    + (state === 'disconnecting' ? ' disconnecting' : ''));
   meta.textContent = metaText;
   if (state === 'error' && h.errorText) meta.title = h.errorText;
 
   // 延迟读数：只在稳定连接且已知读数时显示；刚连上的 1.5s 让位给「已连接」回执。
   const lat = el('span', 'ai-pick-latency ' + latencyTier(h.latencyMs));
   if (state === 'connected' && !h.justConnected && h.latencyMs != null) {
-    lat.textContent = `${h.latencyMs}ms`;
-    lat.title = `往返延迟 ${h.latencyMs}ms`;
+    lat.textContent = fmtLinkLatency(h.latencyMs);
+    lat.title = `往返延迟 ${fmtLinkLatency(h.latencyMs)}`;
   }
 
   const acts = el('span', 'ai-pick-tail-acts');
@@ -1408,13 +1458,17 @@ function createHostRow(h, { isSearch = false } = {}) {
 
   row.append(dot, nameEl, hostBadges(h), meta, lat, acts);
   if (act) row.append(act);
+  // 单击语义按状态分流，任何一态都不能「点空白等于移出范围」：
+  //   idle        → 连接并入范围
+  //   connected   → 断开（行本身就是 toggle，回车走同一条 click）
+  //   disconnected/error → 重连；error 从未进范围，重连会顺带写入范围
+  //   connecting/disconnecting/deny → 不响应（连点/误触）
   row.addEventListener('click', (e) => {
     if (e.target?.closest?.('.ai-pick-row-act, .ai-pick-retry, .ai-pick-row-x')) return;
     if (deny) return;
     if (state === 'connecting' || state === 'disconnecting') return;
-    // error 行点击 = 重连；其余 = 连接/断开。
-    if (state === 'error') targetHandlers.onReconnectHost?.(h.hostId);
-    else if (state !== 'connected') targetHandlers.onToggleHost?.(h.hostId);
+    if (state === 'disconnected' || state === 'error') targetHandlers.onReconnectHost?.(h.hostId);
+    else targetHandlers.onToggleHost?.(h.hostId);
   });
   row.addEventListener('dblclick', (e) => {
     e.preventDefault?.();
@@ -1477,8 +1531,16 @@ function createChipsBar(selected) {
   const bar = el('div', 'ai-pick-selected-bar');
   for (const h of selected) {
     const chip = el('span', 'ai-pick-chip');
+    const chipName = h.name || h.hostId;
     if (h.linkState === 'connected') chip.classList.add('is-on');
     if (h.linkState === 'disconnected' || h.linkState === 'error') chip.classList.add('is-lost');
+    // 胶囊被 max-width 截断时，title 是唯一能看到全名与实时读数的地方。
+    const chipState = h.linkState === 'disconnected' ? '已断开'
+      : h.linkState === 'error' ? '连接失败'
+        : h.linkState === 'connecting' ? '连接中'
+          : h.linkState === 'connected' && h.latencyMs != null ? fmtLinkLatency(h.latencyMs)
+            : h.linkState === 'connected' ? '已连接' : '';
+    chip.title = chipState ? `${chipName} · ${chipState}` : chipName;
     const dot = el('span', 'ai-pick-chip-dot');
     dot.dataset.tone = h.linkState === 'connected' ? 'connected'
       : (h.linkState === 'disconnected' || h.linkState === 'error') ? 'warn'
@@ -1672,7 +1734,7 @@ function composerAnchorEl() {
   return el || $('#ai-scope-trigger');
 }
 
-const SCOPE_MENU_MAX_W = 320;
+const SCOPE_MENU_MIN_W = 216;
 const SCOPE_MENU_GAP = 8;
 
 export function positionScopeMenu() {
@@ -1684,7 +1746,9 @@ export function positionScopeMenu() {
   const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
   const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
   const margin = 8;
-  const width = Math.max(216, Math.min(SCOPE_MENU_MAX_W, Math.round(rect.width)));
+  // 与 .ai-composer 等宽（不再锁 320px）：360px 面板下弹框必须与输入区同宽，
+  // 只有窄于最小可读宽度或撞到视口时才收敛。
+  const width = Math.min(Math.max(SCOPE_MENU_MIN_W, Math.round(rect.width)), Math.max(SCOPE_MENU_MIN_W, vw - margin * 2));
   menu.style.width = `${width}px`;
   const height = menu.offsetHeight || 360;
   let top = rect.top - SCOPE_MENU_GAP - height;
@@ -1717,6 +1781,9 @@ export function openTargetMenu(menuData, handlers) {
     onResize: () => positionScopeMenu(),
   });
   positionScopeMenu();
+
+  // 弹框一打开就让延迟读数变新：ai-links 内部按 3s 节流，重复开合不会连打 IPC。
+  targetHandlers.onProbeLatency?.();
 
   const searchInp = menu.querySelector('.ai-pick-search-inp');
   if (searchInp) searchInp.focus?.();

@@ -43,8 +43,12 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
   };
   const linkMod = new vm.SyntheticModule(
     ['clearThreadLinks', 'getLinkState', 'aiLinkSession', 'linkHost', 'linkHosts',
-      'linkedSessionIds', 'linksForThread', 'probeLinkLatency', 'reviveLink', 'unlinkHost'],
+      'linkedSessionIds', 'linksForThread', 'connectedAiHostKeys', 'probeConnectedLinks',
+      'reviveLink', 'unlinkHost'],
     function () {
+      this.setExport('connectedAiHostKeys', () => [...pool().values()]
+        .filter((e) => e.status === 'connected')
+        .map((e) => e.hostKey));
       const scopeOf = (t) => (Array.isArray(t?.scope) ? t.scope : (t.scope = []));
       const add = (t, key) => {
         linkCalls.push({ op: 'link', key });
@@ -97,10 +101,7 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
         const entry = pool().get(key);
         return entry && entry.status === 'connected' && entry.sessionId ? entry : null;
       });
-      this.setExport('probeLinkLatency', async (key) => {
-        const entry = pool().get(key);
-        return entry ? entry.latencyMs : null;
-      });
+      this.setExport('probeConnectedLinks', () => 0);
     },
     { context },
   );

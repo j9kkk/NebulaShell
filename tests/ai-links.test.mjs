@@ -189,7 +189,85 @@ test('error 保留失败原因，行内「重连」(reviveLink force) 可恢复'
   assert.equal(revived.ok, true);
   assert.equal(links.getLinkState('h3').status, 'connected');
   assert.equal(connects(calls).length, 2, '重连是新的一次建链');
-  assert.deepEqual(sc(thread), [], 'reviveLink 不负责写范围（界面走 linkHost 加入）');
+  // 首连失败的主机从未进范围：重连必须顺带入范围，否则行变绿而底栏仍「未选主机」、
+  // 池里留一条 refs=0 的孤儿连接（多机并发下永不归零）。
+  assert.deepEqual(sc(thread), ['h3'], 'error 行重连后必须写入范围');
+  assert.equal(links.getLinkState('h3').refs, 1, '引用计数从 0 抬到 1');
+  const sidH3 = links.connectedAiSessionForKey('h3');
+  await links.unlinkHost(thread, 'h3');
+  assert.equal(disconnects(calls).filter((c) => c.args.sessionId === sidH3).length, 1, '归零后能真正断开');
+});
+
+test('同对话并发 linkHost 同一台：只写一次范围、refs 只加一次', async () => {
+  const { links, calls } = await bootAiLinks();
+  const thread = { scope: [] };
+  const [a, b] = await Promise.all([links.linkHost(thread, 'h1'), links.linkHost(thread, 'h1')]);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(connects(calls).length, 1, '仍然只建一条链路');
+  assert.deepEqual(sc(thread), ['h1'], '范围不得出现重复主机');
+  assert.equal(links.getLinkState('h1').refs, 1, '并发不该把 refs 记成 2（否则永远归不了零）');
+  await links.unlinkHost(thread, 'h1');
+  assert.equal(links.getLinkState('h1').status, 'idle', '一次移除即可断开');
+  assert.equal(disconnects(calls).length, 1);
+});
+
+test('自己发起的断开：先 disconnecting，随后掉线不渲染成红灯', async () => {
+  const { links, changes } = await bootAiLinks();
+  const thread = { scope: [] };
+  await links.linkHost(thread, 'h1');
+  const sid = links.connectedAiSessionForKey('h1');
+  const before = changes.length;
+  const p = links.unlinkHost(thread, 'h1');
+  assert.equal(links.getLinkState('h1').status, 'disconnecting', '先进入断开中');
+  assert.ok(changes.length > before, '断开中要重绘一次');
+  // 后端在主动断开后回报掉线：不能把这台标成 disconnected/error
+  links.handleLinkSessionStatus({ sessionId: sid, state: 'disconnected', error: 'network error' });
+  const st = links.getLinkState('h1');
+  assert.notEqual(st.status, 'error', '主动断开不得渲染成失败');
+  await p;
+  const done = links.getLinkState('h1');
+  assert.equal(done.status, 'idle', '断开完成后回到 idle');
+  assert.equal(done.sessionId, null);
+  assert.equal(done.refs, 0);
+});
+
+test('按需探测：probeConnectedLinks 只打已连主机，且 3s 内重复调用被节流', async () => {
+
+
+  const { links, calls } = await bootAiLinks();
+  const thread = { scope: [] };
+  await links.linkHost(thread, 'h1');
+  await links.linkHost(thread, 'h2');
+  const probedOnce = () => calls.filter((c) => c.channel === 'ssh:probeLatency').length;
+
+  assert.equal(await links.probeConnectedLinks(), 2, '两台已连主机各探一次');
+  assert.equal(probedOnce(), 2);
+  assert.equal(await links.probeConnectedLinks(), 0, '3s 内重复调用被节流');
+  assert.equal(probedOnce(), 2);
+  // 单机节流同样生效：反复开合弹框不该每次都打一轮探测
+  await links.probeLinkLatency('h1');
+  assert.equal(probedOnce(), 2, '同一台 3s 内不重复探测');
+
+});
+
+test('首枚延迟读数必须落地（刚连上的 1.5s 窗口内也要重绘）', async () => {
+  const { links, changes } = await bootAiLinks();
+  const thread = { scope: [] };
+  await links.linkHost(thread, 'h1');
+  const sid = links.connectedAiSessionForKey('h1');
+  const before = changes.length;
+  assert.equal(links.setLinkLatency({ sessionId: sid, latencyMs: 12 }), true);
+  assert.equal(links.getLinkState('h1').latencyMs, 12);
+  assert.ok(changes.length > before, '首个读数不能因为 justConnected 窗口被吞掉');
+  // 小幅抖动（< 20% 且同档）不重绘，避免每秒刷一次弹框
+  const quiet = changes.length;
+  links.setLinkLatency({ sessionId: sid, latencyMs: 13 });
+  assert.equal(links.getLinkState('h1').latencyMs, 13, '读数仍然更新');
+  assert.equal(changes.length, quiet, '同档小抖动不触发重绘');
+  // 跨档必须重绘（13ms → 300ms）
+  links.setLinkLatency({ sessionId: sid, latencyMs: 300 });
+  assert.ok(changes.length > quiet, '进红档必须重绘');
 });
 
 test('reviveLink 对健康连接不做无谓重建', async () => {

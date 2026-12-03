@@ -17,8 +17,8 @@ import {
 } from './ai-composer.js';
 import { readTerminalLines } from './terminal.js';
 import {
-  clearThreadLinks, getLinkState, aiLinkSession, linkHost, linkHosts,
-  linkedSessionIds, linksForThread, probeLinkLatency, reviveLink, unlinkHost,
+  clearThreadLinks, connectedAiHostKeys, getLinkState, aiLinkSession, linkHost, linkHosts,
+  linkedSessionIds, linksForThread, probeConnectedLinks, reviveLink, unlinkHost,
 } from './ai-links.js';
 import {
   activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
@@ -229,12 +229,7 @@ export function getScopeMentionHosts() {
   const thread = activeAiThread();
   if (!thread) return [];
   const sc = threadScope(thread, state.hosts);
-  const connectedKeys = new Set(
-    [...(state.sessions?.values?.() || [])]
-      .filter((s) => connected(s))
-      .map((s) => hostKeyOf(s.host))
-      .filter(Boolean),
-  );
+  const connectedKeys = new Set(connectedAiHostKeys());
   const allHosts = state.hosts || [];
   const byKey = new Map();
   for (const h of allHosts) {
@@ -608,10 +603,15 @@ export function targetMenuHandlers() {
       closeTargetMenu({ focusTrigger: true });
       focusAiInput();
     },
-    // 行内 / 胶囊 / 对话流提示条的「重连」：强制换一条新 ailink 会话，范围不动。
+    // 行内 / 胶囊 / 对话流提示条的「重连」：强制换一条新 ailink 会话。
+    // 已在范围内 → reviveLink 保住引用；error 态主机从未进过范围（refs=0），
+    // 必须回到 connectOne 建链并写入范围，否则行变绿而底栏仍是「未选主机」，
+    // 池里留下一条没人引用的孤儿连接。
     onReconnectHost: async (hostKey) => {
       const t = thread();
       if (!t || !hostKey) return false;
+      // 范围内外都由 reviveLink 处理（不在范围的会走 linkHost 顺带入范围），
+      // 这里不再重写一份「是否在范围」的分流逻辑。
       const res = await reviveLink(t, hostKey, { force: true }).catch(() => null);
       const ok = !!res?.ok;
       if (ok) syncAfterScopeChange(t, { focusHostId: hostKey });
@@ -667,13 +667,8 @@ export function targetMenuHandlers() {
       syncAfterScopeChange(t);
     },
     // 弹框打开时让已连主机的延迟读数立刻是新的（后端建连即测 + 15s 周期推送）。
-    onProbeLatency: () => {
-      const t = thread();
-      if (!t) return;
-      for (const key of threadScope(t, state.hosts)) {
-        if (getLinkState(key).status === 'connected') probeLinkLatency(key);
-      }
-    },
+    // 节流在 ai-links 里（3s 内重复开合不再打 IPC），这里只负责触发。
+    onProbeLatency: () => probeConnectedLinks(),
     onClearSearch: () => {
       clearTimeout(searchTimer);
       setTargetMenuQuery('');
