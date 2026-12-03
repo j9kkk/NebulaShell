@@ -95,6 +95,26 @@ export const AI_TOOLS_SCHEMA = [
     },
   },
   {
+    name: 'edit_file',
+    description: '结构化修改远程文本文件：先返回带行号的 Unified Diff 预览，等用户在确认卡上点「确认写入」后才落盘；写入前自动把原文件备份为 <路径>.bak 并保留原权限，写入后可用「撤销修改」一键回滚。' +
+      '两种改法二选一：① 精确文本块替换——search 是文件中必须唯一出现的原文片段，replace 是替换后的文本；② 行范围替换——startLine/endLine 为 1 基闭区间，content 为替换内容（content 传空字符串表示删除这些行）。' +
+      '目标路径必须真实存在（不支持新建文件）；二进制文件、超过 512KB 的文件、密钥/凭据类敏感路径一律拒绝。' +
+      '重要限制：多台主机要修改时，必须对每台主机分别调用一次 edit_file（各自 host），严禁用一次调用覆盖多台；每次调用都会拆成独立的人工审阅卡。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '要修改的文件绝对路径或 ~ 开头路径' },
+        search: { type: 'string', description: '精确替换：要在文件中唯一出现的原文片段' },
+        replace: { type: 'string', description: '精确替换：search 命中后替换成的新文本' },
+        startLine: { type: 'integer', description: '行范围替换：起始行号（1 基，含）' },
+        endLine: { type: 'integer', description: '行范围替换：结束行号（1 基，含）' },
+        content: { type: 'string', description: '行范围替换：替换后的内容；传空字符串表示删除该行范围' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'exec',
     description: '在当前主机的会话里执行一条 Shell 命令并返回输出（已脱敏、头尾截断）。' +
       '重要限制：每次 exec 都是一个全新 Shell，cd / export 等不会延续到下一次调用，需要持久状态的命令要写成单条组合命令（如 cd /var/log && tail -n 50 app.log）。' +
@@ -181,5 +201,7 @@ export const AI_AGENT_TOOLS_MULTI = [
 
 // exec 工具名（循环层据此区分确认流程与只读流程）
 export const AI_EXEC_TOOL = 'exec';
+// edit_file 工具名（循环层走「Diff 预览 → 确认写入 → 撤销」专用流程）
+export const AI_EDIT_TOOL = 'edit_file';
 // 前端执行（读终端缓冲）的工具名
 export const AI_FRONTEND_TOOLS = ['read_terminal'];

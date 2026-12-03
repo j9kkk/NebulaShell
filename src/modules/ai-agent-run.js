@@ -875,6 +875,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       address: hostAddr ? `${hostAddr} · ${user}` : user,
       // 主机标签带进系统提示词(生产标签会换来更保守的操作约束)
       tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
+      // 运维备注（可选短文本）同样注入 buildHostSystemPrompt：时间窗/验证步骤是硬约束。
+      opsNote: typeof h.opsNote === 'string' ? h.opsNote.trim() : '',
       unreachable: !!errReason || !s,
       errorText: errReason || (!s ? '未连接' : ''),
       session: s,
@@ -1150,6 +1152,35 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       redrawTargetMenu();
       return ok;
     },
+    // edit_file 落定态的「撤销修改」：回滚 IPC 与工具调用共用同一轮 runScope / 会话白名单。
+    // 回滚成功后补一条 thread.entries，切回历史会话仍能看到「已回滚」而不是一条悬空的写入。
+    onRollbackEdit: async ({ step, written }) => {
+      const target = resolveExecSession({ args: { host: step?.hostName || step?.args?.host } });
+      if (target.error) return { status: 'error', message: target.error };
+      let res = null;
+      try {
+        res = await api('ai:rollback-edit', {
+          sessionId: target.sessionId,
+          hostKey: target.hostKey,
+          path: written.path,
+          writtenSha: written.writtenSha,
+          runScope,
+          linkedSessions: allowedIds,
+        });
+      } catch (e) {
+        return { status: 'error', message: e?.message || String(e) };
+      }
+      if (res?.status === 'done') {
+        recordThreadEntry(thread, {
+          kind: 'tool',
+          name: 'edit_file',
+          command: `回滚 ${written.path}`,
+          text: `已回滚 ${written.path}，恢复原文件与权限（SHA256 ${String(res.restoredSha || '').slice(0, 12)}…）`,
+        });
+        refreshThreadUi();
+      }
+      return res;
+    },
   });
 
   const resolveExecSession = (req) => {
@@ -1269,6 +1300,15 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       },
       cancelTool: (toolRunId) => api('ai:tool-cancel', { toolRunId }),
       readTerminal: (lines) => readTerminalLines(state.sessions?.get?.(session?.sessionId) || session, lines),
+      // edit_file 写入成功后把落定结果写进 thread.entries（双轨持久化，切回历史仍可见）。
+      onEditWritten: ({ res }) => {
+        recordThreadEntry(thread, {
+          kind: 'tool',
+          name: 'edit_file',
+          command: `写入 ${res.path}`,
+          text: `已写入 ${res.path}（权限 ${res.mode || '—'}），已备份 ${res.backup}，SHA256 ${String(res.writtenSha || '').slice(0, 12)}…`,
+        });
+      },
       adapter: {
         ...baseAdapter,
         stepStart: (step) => {

@@ -52,7 +52,7 @@ pub(super) async fn resolve(sftp: &SftpSession, raw: &str) -> Result<String, Pat
     Ok(real)
 }
 
-fn looks_binary(b: &[u8]) -> bool {
+pub(super) fn looks_binary(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().filter(|x| **x == 0).count() * 100 > b.len()
 }
 

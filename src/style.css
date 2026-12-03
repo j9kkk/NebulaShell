@@ -2126,6 +2126,15 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-scope-name { min-width: 0; max-width: 112px; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
 /* 极窄档的紧凑摘要（多机时「N 台」）：默认不占位，只在 262 容器档替换主文案 */
 .ai-scope-short { display: none; min-width: 0; max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+/* prod 环境徽标：只表达「范围里有生产主机」，与右侧实时连接状态点（--ok-color/--danger）相互独立。
+   宽态显示，<=380 容器档隐藏（360/340 档优先保住「N 台主机」文案）。 */
+.ai-scope-tag {
+  flex: none; display: inline-flex; align-items: center; height: 16px; padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn-text); font-size: var(--fs-2xs); line-height: 16px; white-space: nowrap;
+}
+.ai-scope-tag[hidden] { display: none; }
 .ai-scope-trigger[data-empty="true"] .ai-scope-name { font-weight: 400; }
 .ai-scope-caret { flex: none; display: inline-flex; color: var(--muted); }
 .ai-scope-caret svg { width: 12px; height: 12px; }
@@ -2986,6 +2995,64 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .ai-confirm-actions .btn.ai-confirm-allow { height: auto; min-height: 26px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .ai-confirm-hint { font-size: var(--fs-xs); color: var(--muted); }
 .ai-confirm-targets { font-size: var(--fs-xs); color: var(--muted); overflow-wrap: anywhere; }
+
+/* ---- D2-4 edit_file：Diff 审阅卡 + 落定态撤销条 ----
+   步骤头 26px 高、单行不折：图标不收缩，目录可省略，文件名必须完整（中间省略）。
+   红删绿增只给内容行上色，行号列保持中性，亮色主题改走 --bg2 保清透对比。 */
+.ai-step-head { flex-wrap: nowrap; }
+.ai-step-title { flex-wrap: nowrap; }
+.ai-step-verb { white-space: nowrap; }
+.ai-step-detail { display: inline-flex; align-items: center; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; }
+.ai-step-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-step-file { flex: none; }
+.ai-step-note { flex: none; color: var(--muted); }
+/* 主机胶囊也是可收缩项：长主机名不能把文件名挤出卡片（min-width:auto 会按整串主机名的
+   min-content 撑宽，必须显式归零才能省略）。 */
+.ai-step-title .ai-step-host { flex: 0 1 auto; min-width: 0; }
+.ai-step[data-confirm="true"] { border-color: var(--accent); }
+
+.ai-confirm-diff .ai-confirm-head { flex-wrap: wrap; row-gap: 4px; }
+.ai-confirm-diff .ai-confirm-title { flex: none; white-space: nowrap; }
+.ai-confirm-diff .ai-confirm-meta { font-size: var(--fs-xs); flex-wrap: wrap; }
+.ai-confirm-sep { color: var(--muted); }
+.ai-diff-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--field);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.diff-line { display: flex; padding: 0 6px; white-space: pre; }
+.diff-ln {
+  width: 34px; flex: none; text-align: right; padding-right: 6px;
+  color: var(--muted); opacity: .72; user-select: none;
+}
+.diff-code { flex: none; min-width: 0; }
+.diff-line.del { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.diff-line.add { background: color-mix(in srgb, var(--accent2) 14%, transparent); color: var(--accent2); }
+.ai-rollback-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border-top: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--accent2) 6%, transparent);
+  font-size: var(--fs-xs);
+}
+.ai-rollback-bar.rolled { background: color-mix(in srgb, var(--ok-color) 6%, transparent); }
+.ai-rollback-note { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.ai-rollback-note.bad { color: var(--danger); }
+.ai-rollback-bar .btn { flex: none; white-space: nowrap; }
+/* 亮色主题：Diff 底色回到纯白 --bg2（不发灰），删除/新增行用 11% 色调 + 加深文字保对比 */
+[data-theme="light"] .ai-diff-box { background: var(--bg2); }
+[data-theme="light"] .diff-ln { opacity: .88; }
+[data-theme="light"] .diff-line.del {
+  background: color-mix(in srgb, var(--danger) 11%, var(--bg2));
+  color: color-mix(in srgb, var(--danger) 92%, var(--text));
+}
+[data-theme="light"] .diff-line.add {
+  background: color-mix(in srgb, var(--accent2) 11%, var(--bg2));
+  color: color-mix(in srgb, var(--accent2) 92%, var(--text));
+}
 
 .ai-turn-card { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px dashed var(--border); border-radius: var(--radius-sm); }.ai-turn-summary-title { color: var(--muted); }
 .ai-turn-summary ul { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; }
@@ -6984,6 +7051,7 @@ body.platform-darwin .tb-traffic { order: -2; }
    降级顺序:先丢可有可无的附加信息,最后才动安全语义(范围 > 模式 > 模型)。 */
 @container composer (max-width: 380px) {   /* 面板 < 412px（容器 = .ai-composer 内容盒 ≈ 面板 − 32） */
   .ai-composer-tools { gap: 4px; }
+  .ai-scope-tag { display: none; }
   .ai-input-row .ai-send { width: 28px; height: 28px; font-size: var(--fs-lg); }
   /* 模式钮的 ▼ 是纯装饰:它本身已是「点开菜单」的可点控件 */
   .ai-mode-trigger .ai-model-caret { display: none; }
@@ -7006,8 +7074,16 @@ body.platform-darwin .tb-traffic { order: -2; }
   }
 }
 /* 空态引导副标题在极窄消息区单行省略,避免「机」字孤行 */
+@container messages (max-width: 380px) {
+  /* 340/360px 档：动作词与主机胶囊都让位给路径 —— 卡片头里已经有 @host 与 prod/root 红标，
+     这里优先保证「中间省略 + 完整文件名」看得见。 */
+  .ai-step-verb { display: none; }
+  .ai-step-title .ai-step-host { display: none; }
+}
 @container messages (max-width: 300px) {
   .ai-empty-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* 260px 极窄档：步骤头仍是单行（图标不折行、文件名完整可见）。 */
+  .ai-step-head { gap: 4px; padding-left: 6px; padding-right: 6px; }
 }
 @container composer (max-width: 262px) {   /* 面板 < 294px */
   /* 极限档:模式钮降为 26×26 纯图标(语义色 + title 兜底),「纯对话」提示让位给主机名 */

@@ -318,6 +318,7 @@ fn export_fields_roundtrip_through_import() {
         "cloud",
         "sessionLog",
         "aiAccess",
+        "opsNote",
     ]
     .into_iter()
     .collect();
@@ -361,6 +362,7 @@ fn export_fields_roundtrip_through_import() {
         "initcmd",
         "sessionLog",
         "aiAccess",
+        "opsNote",
     ] {
         assert_eq!(full[field], source[field], "字段 {} 导入后不一致", field);
     }

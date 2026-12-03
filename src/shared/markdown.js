@@ -134,7 +134,7 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       const statusCols = new Set(
         head.map((c, ci) => (/状态|结果|status/i.test(String(c)) ? ci : -1)).filter((ci) => ci >= 0),
       );
-      const STATUS_ICON = /^(?:✓|✗|⚠|⏭|×|√)\s*\S/;
+      const STATUS_ICON = /^(?:✓|✗|✕|⚠|⏭|×|√)\s*\S/;
       const cell = (c, ci) => `<td${statusCols.has(ci) || STATUS_ICON.test(String(c).trim()) ? ' class="md-cell-status"' : ''}>${inline(esc(c))}</td>`;
       const headHtml = `<tr>${head.map((c, ci) => `<th${statusCols.has(ci) ? ' class="md-cell-status"' : ''}>${inline(esc(c))}</th>`).join('')}</tr>`;
       const bodyHtml = rows
