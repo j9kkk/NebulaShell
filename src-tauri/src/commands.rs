@@ -1337,6 +1337,17 @@ pub async fn nebula_invoke(
             }
         }
 
+        // 按需延迟探测(AiLink 弹框打开时触发):带 4s 超时测一次 RTT,
+        // 成功后推一次 ssh:latency 并回传读数,与 15s 周期探活共用同一把
+        // 按会话探测锁(见 ssh.rs probe_latency_and_emit)。
+        "ssh:probeLatency" => {
+            let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
+            match state.ssh.probe_latency_and_emit(&app, &sid).await {
+                Ok(ms) => ok(json!({ "sessionId": sid, "latencyMs": ms })),
+                Err(e) => err_msg(e),
+            }
+        }
+
         "forwards:list" => {
             let data = state.store.data.lock().unwrap();
             ok(data["forwards"].clone())
