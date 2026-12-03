@@ -312,3 +312,53 @@ fn small_formatters() {
         "ab\ncde…（此行过长，已截断）"
     );
 }
+
+#[test]
+fn edit_file_stage_comes_from_request_top_level_only() {
+    // 正确形态：stage 在 payload 顶层（与 expectedOldSha / confirmed 对齐）。
+    let preview = json!({
+        "tool": "edit_file",
+        "stage": "preview",
+        "args": { "path": "/etc/nginx/nginx.conf", "search": "a", "replace": "b" }
+    });
+    assert_eq!(edit_stage(&preview).unwrap(), "preview");
+    let apply = json!({
+        "tool": "edit_file",
+        "stage": "apply",
+        "args": { "path": "/etc/nginx/nginx.conf", "search": "a", "replace": "b" },
+        "expectedOldSha": "aa",
+        "expectedNewSha": "bb"
+    });
+    assert_eq!(edit_stage(&apply).unwrap(), "apply", "顶层 apply 必须生效");
+    // 缺省 / 空串按 preview 处理（首次调用不带 stage）。
+    assert_eq!(edit_stage(&json!({ "args": {} })).unwrap(), "preview");
+    assert_eq!(
+        edit_stage(&json!({ "stage": "", "args": {} })).unwrap(),
+        "preview"
+    );
+    // 旧 Bug 形态：stage 塞在 args 里 → 明确报协议错误，不再静默落回 preview。
+    let wrong = json!({
+        "tool": "edit_file",
+        "args": { "path": "/etc/nginx/nginx.conf", "stage": "apply" }
+    });
+    let e = edit_stage(&wrong).unwrap_err();
+    assert_eq!(e["code"], "protocol");
+    assert!(e["message"].as_str().unwrap().contains("顶层"));
+    // 未知 stage 也拒绝，不猜。
+    let bad = json!({ "stage": "applyy", "args": {} });
+    assert_eq!(edit_stage(&bad).unwrap_err()["code"], "invalid");
+}
+
+#[test]
+fn path_denied_message_matches_the_tool_action() {
+    let denied = || PathError::Denied("/root/.ssh/id_rsa".to_string());
+    let read = path_error(denied(), "读取");
+    assert!(read["message"].as_str().unwrap().contains("不允许读取"));
+    let edit = path_error(denied(), "修改");
+    assert_eq!(edit["code"], "path_denied");
+    assert!(
+        edit["message"].as_str().unwrap().contains("不允许修改"),
+        "{edit}"
+    );
+    assert!(!edit["message"].as_str().unwrap().contains("不允许读取"));
+}

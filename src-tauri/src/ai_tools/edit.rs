@@ -25,12 +25,23 @@ pub struct FileMeta {
     pub mode: Option<u32>,
 }
 
-/// 远程文件访问抽象（读 / 写 / stat），生产实现见 `mod.rs` 的 `SftpIo`。
+/// 远程文件访问抽象（读 / 写 / stat / rename / remove），生产实现见 `mod.rs` 的 `SftpIo`。
 #[async_trait]
 pub trait EditIo: Send + Sync {
     async fn stat(&self, path: &str) -> Result<FileMeta, String>;
     async fn read(&self, path: &str) -> Result<Vec<u8>, String>;
     async fn write(&self, path: &str, data: &[u8], mode: Option<u32>) -> Result<(), String>;
+    /// 覆盖式重命名：把已经写好的临时文件原子替换到目标路径。
+    /// 服务端不支持时返回 Err，由 [`write_atomic`] 回落到直接覆盖写。
+    async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        let _ = (from, to);
+        Err("rename unsupported".to_string())
+    }
+    /// 清理临时文件（回落路径用）。
+    async fn remove(&self, path: &str) -> Result<(), String> {
+        let _ = path;
+        Err("remove unsupported".to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +156,43 @@ pub fn backup_path(real: &str) -> String {
     format!("{real}.bak")
 }
 
+/// 同目录唯一临时文件：先写它再 rename 覆盖目标，网络中断不会留下半截配置文件。
+fn temp_path(real: &str) -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{real}.nbx{n}.tmp")
+}
+
+/// 权限位只传低 12 位：`S_IFREG` 等文件类型高位（`0o100644`）有些 SFTP 服务端会直接拒绝。
+pub fn perm_bits(mode: Option<u32>) -> Option<u32> {
+    mode.map(|m| m & 0o7777)
+}
+
+/// 原子写入：先写同目录临时文件，再 rename 覆盖目标（SFTP 的 posix-rename）。
+/// 服务端不支持覆盖式 rename（或缺该扩展）时清理临时文件，回落成直接覆盖写——
+/// 这条路径下 `.bak` 仍然保留了原内容，可以一键回滚。
+pub async fn write_atomic(
+    io: &dyn EditIo,
+    real: &str,
+    data: &[u8],
+    mode: Option<u32>,
+) -> Result<(), String> {
+    let tmp = temp_path(real);
+    if let Err(e) = io.write(&tmp, data, mode).await {
+        let _ = io.remove(&tmp).await;
+        return Err(e);
+    }
+    match io.rename(&tmp, real).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = io.remove(&tmp).await;
+            io.write(real, data, mode).await
+        }
+    }
+}
+
 pub fn looks_binary(b: &[u8]) -> bool {
     super::files::looks_binary(b)
 }
@@ -195,6 +243,21 @@ fn push_rows(rows: &mut Vec<DiffRow>, truncated: &mut bool, kind: &'static str, 
     }
 }
 
+/// 把 `[from, to)` 扩到行边界：起点回到所在行行首，终点停在所在行行尾（不含换行）。
+/// `to` 正好落在行首（前一个字节是 `\n`）或文件末尾时不吞下一行 —— 整行 `search`
+/// 以 `\n` 结尾时，diff 只能显示被删掉的那一行，不能把下一行也算成删除。
+fn line_span(text: &str, from: usize, to: usize) -> (usize, usize) {
+    let from = from.min(text.len());
+    let to = to.min(text.len()).max(from);
+    let start = text[..from].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = if to >= text.len() || text[..to].ends_with('\n') {
+        to
+    } else {
+        text[to..].find('\n').map(|i| to + i).unwrap_or(text.len())
+    };
+    (start, end)
+}
+
 /// 计算替换后的内容与逐行 diff（不做任何 IO）。
 pub fn compute_change(old: &str, spec: &EditSpec) -> Result<Change, EditError> {
     if spec.is_text() {
@@ -224,25 +287,24 @@ pub fn compute_change(old: &str, spec: &EditSpec) -> Result<Change, EditError> {
         }
         // Diff 按「完整行」展示（和真实运维看配置的习惯一致）：把命中块扩到所在行边界，
         // 行号也按文件真实行号标注，而不是只显示 search 片段本身。
-        let line_start = old[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let line_end = old[pos + search.len()..]
-            .find('\n')
-            .map(|i| pos + search.len() + i)
-            .unwrap_or(old.len());
+        let (line_start, line_end) = line_span(old, pos, pos + search.len());
         let start_line = old[..line_start].matches('\n').count() + 1;
         let after = pos + replace.len();
-        let new_end = new_text[after..]
-            .find('\n')
-            .map(|i| after + i)
-            .unwrap_or(new_text.len());
-        let old_block: Vec<String> = lines_of(&old[line_start..line_end])
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let new_block: Vec<String> = lines_of(&new_text[line_start..new_end])
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let (_, new_end) = line_span(&new_text, line_start, after);
+        let block = |text: &str, from: usize, to: usize| -> Vec<String> {
+            if to <= from {
+                return Vec::new();
+            }
+            // 行块末尾的换行属于分隔符，不算「一行」；否则 diff 会凭空多出一条空删除/空新增。
+            let raw = &text[from..to];
+            let body = raw.strip_suffix('\n').unwrap_or(raw);
+            if body.is_empty() {
+                return Vec::new();
+            }
+            lines_of(body).iter().map(|s| (*s).to_string()).collect()
+        };
+        let old_block = block(old, line_start, line_end);
+        let new_block = block(&new_text, line_start, new_end);
         let old_refs: Vec<&str> = old_block.iter().map(String::as_str).collect();
         let new_refs: Vec<&str> = new_block.iter().map(String::as_str).collect();
         let mut rows = Vec::new();
@@ -438,10 +500,10 @@ pub async fn apply(
         ));
     }
     let backup = backup_path(real);
-    io.write(&backup, &bytes, meta.mode)
+    write_atomic(io, &backup, &bytes, meta.mode)
         .await
         .map_err(|e| EditError::Io(format!("备份 {backup} 失败，未写入：{e}")))?;
-    io.write(real, change.new_text.as_bytes(), meta.mode)
+    write_atomic(io, real, change.new_text.as_bytes(), meta.mode)
         .await
         .map_err(|e| EditError::Io(format!("写入 {real} 失败（原文件已备份到 {backup}）：{e}")))?;
     // 回读校验：确认落盘内容就是预演的那份，才能对外宣称 SHA256 校验通过。
@@ -485,7 +547,7 @@ pub async fn rollback(io: &dyn EditIo, real: &str, written_sha: &str) -> Result<
         EditError::Io(format!("备份文件不存在：{backup}，无法回滚"))
     })?;
     let original = io.read(&backup).await.map_err(EditError::Io)?;
-    io.write(real, &original, backup_meta.mode)
+    write_atomic(io, real, &original, backup_meta.mode)
         .await
         .map_err(|e| EditError::Io(format!("回滚写入 {real} 失败：{e}")))?;
     let after = io.read(real).await.map_err(EditError::Io)?;
@@ -512,9 +574,17 @@ mod tests {
     #[derive(Default)]
     struct MemIo {
         files: Mutex<HashMap<String, (Vec<u8>, Option<u32>)>>,
+        /// 模拟不支持覆盖式 rename 的 SFTP 服务端（write_atomic 应回落直接写）。
+        no_rename: bool,
     }
 
     impl MemIo {
+        fn without_rename() -> Self {
+            Self {
+                no_rename: true,
+                ..Default::default()
+            }
+        }
         fn put(&self, path: &str, text: &str, mode: u32) {
             self.files
                 .lock()
@@ -554,6 +624,21 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(path.to_string(), (data.to_vec(), mode));
+            Ok(())
+        }
+        async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+            if self.no_rename {
+                return Err("rename unsupported by server".to_string());
+            }
+            let mut files = self.files.lock().unwrap();
+            let v = files
+                .remove(from)
+                .ok_or_else(|| format!("no such file {from}"))?;
+            files.insert(to.to_string(), v);
+            Ok(())
+        }
+        async fn remove(&self, path: &str) -> Result<(), String> {
+            self.files.lock().unwrap().remove(path);
             Ok(())
         }
     }
@@ -768,6 +853,117 @@ mod tests {
             String::from_utf8(io.get("/etc/nginx/nginx.conf").unwrap().0).unwrap(),
             "# someone else edited\n",
             "外部改动不能被静默覆盖"
+        );
+    }
+
+    #[test]
+    fn text_replace_whole_line_ending_with_newline_does_not_swallow_next_line() {
+        // 整行删除：search 带末尾换行符，replace 为空。diff 只能删除那一行，
+        // 不能把下一行（events { …）也算成被删除。
+        let spec = EditSpec {
+            search: Some("worker_processes auto;\n".to_string()),
+            replace: Some(String::new()),
+            ..Default::default()
+        };
+        let change = compute_change(CONF, &spec).unwrap();
+        assert_eq!(change.removed, 1, "只删 1 行");
+        assert_eq!(change.added, 0, "删除整行不产生新增行");
+        assert!(!change.new_text.contains("worker_processes"));
+        assert!(change.new_text.contains("events {"), "下一行必须原样保留");
+        let dels: Vec<&str> = change
+            .rows
+            .iter()
+            .filter(|r| r.kind == "del")
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(dels, vec!["worker_processes auto;"], "diff 不得吞掉下一行");
+        assert_eq!(change.rows.len(), 1, "没有新增/多删行");
+        assert_eq!(change.rows[0].ln, 2, "行号按真实文件行号");
+        let text = diff_text("/etc/nginx/nginx.conf", &change);
+        assert!(text.contains("@@ -2,1 +2,0 @@"), "{text}");
+        assert!(!text.contains("events {"), "{text}");
+    }
+
+    #[test]
+    fn text_replace_multiline_search_ending_with_newline_stops_at_boundary() {
+        // 两行整体替换成一行：search 以换行结尾时不能把第三行也拉进 diff。
+        let old = "a1\na2\na3\na4\n";
+        let spec = EditSpec {
+            search: Some("a2\na3\n".to_string()),
+            replace: Some("b2\n".to_string()),
+            ..Default::default()
+        };
+        let change = compute_change(old, &spec).unwrap();
+        assert_eq!(change.new_text, "a1\nb2\na4\n");
+        let dels: Vec<&str> = change
+            .rows
+            .iter()
+            .filter(|r| r.kind == "del")
+            .map(|r| r.text.as_str())
+            .collect();
+        let adds: Vec<&str> = change
+            .rows
+            .iter()
+            .filter(|r| r.kind == "add")
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(dels, vec!["a2", "a3"]);
+        assert_eq!(adds, vec!["b2"]);
+        assert_eq!(change.removed, 2);
+        assert_eq!(change.added, 1);
+    }
+
+    #[test]
+    fn perm_bits_drops_file_type_bits() {
+        // SFTP 的 stat 会带回 S_IFREG（0o100644）：写回时只能传 0o644。
+        assert_eq!(perm_bits(Some(0o100644)), Some(0o644));
+        assert_eq!(perm_bits(Some(0o644)), Some(0o644));
+        assert_eq!(perm_bits(Some(0o100600)), Some(0o600));
+        assert_eq!(perm_bits(None), None);
+    }
+
+    #[tokio::test]
+    async fn apply_writes_through_temp_file_and_keeps_no_residue() {
+        let io = MemIo::default();
+        io.put("/etc/nginx/nginx.conf", CONF, 0o640);
+        let spec = text_spec();
+        let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
+        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
+            .await
+            .unwrap();
+        assert_eq!(done.written_sha, pv.new_sha);
+        let residue: Vec<String> = io.paths().into_iter().filter(|p| p.ends_with(".tmp")).collect();
+        assert!(residue.is_empty(), "原子写入后不能留下临时文件：{residue:?}");
+        let (bak, bak_mode) = io.get("/etc/nginx/nginx.conf.bak").expect(".bak 必须生成");
+        assert_eq!(String::from_utf8(bak).unwrap(), CONF);
+        assert_eq!(bak_mode, Some(0o640));
+    }
+
+    #[tokio::test]
+    async fn apply_and_rollback_fall_back_when_server_cannot_rename() {
+        // 不支持覆盖式 rename 的服务端：回落直接覆盖写，内容与权限仍然正确，
+        // 临时文件被清理，回滚同样可用。
+        let io = MemIo::without_rename();
+        io.put("/etc/nginx/nginx.conf", CONF, 0o640);
+        let spec = text_spec();
+        let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
+        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
+            .await
+            .unwrap();
+        let (now, mode) = io.get("/etc/nginx/nginx.conf").unwrap();
+        assert!(String::from_utf8(now).unwrap().contains("4096"));
+        assert_eq!(mode, Some(0o640), "回落路径也要保留原权限");
+        assert!(
+            !io.paths().iter().any(|p| p.ends_with(".tmp")),
+            "回落路径必须清理临时文件"
+        );
+        let back = rollback(&io, "/etc/nginx/nginx.conf", &done.written_sha)
+            .await
+            .unwrap();
+        assert_eq!(back.restored_sha, pv.old_sha);
+        assert_eq!(
+            String::from_utf8(io.get("/etc/nginx/nginx.conf").unwrap().0).unwrap(),
+            CONF
         );
     }
 }

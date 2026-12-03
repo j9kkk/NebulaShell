@@ -195,6 +195,65 @@ test('needs-confirm：跳过即拒绝回填模型，确认则带 confirmedTier �
   assertPaired(thread.history);
 });
 
+test('edit_file：stage 必须放请求顶层（preview → apply），不污染 args', async () => {
+  const confirms = [];
+  const written = [];
+  const { ctx, execs, thread } = harness({
+    tools: [{ name: 'edit_file' }],
+    rounds: [
+      { toolCalls: [call('e1', 'edit_file', { path: '/etc/nginx/nginx.conf', search: 'a', replace: 'b', host: 'web-1' })] },
+      { content: '已写入' },
+    ],
+    onExec: (req) => {
+      if (req.stage === 'preview') {
+        return {
+          status: 'needs-confirm', tool: 'edit_file', path: '/etc/nginx/nginx.conf',
+          oldSha: 'a'.repeat(64), newSha: 'b'.repeat(64),
+          backup: '/etc/nginx/nginx.conf.bak', mode: '0644', diff: [], added: 1, removed: 1,
+        };
+      }
+      return {
+        status: 'done', tool: 'edit_file', path: '/etc/nginx/nginx.conf',
+        writtenSha: 'b'.repeat(64), backup: '/etc/nginx/nginx.conf.bak', mode: '0644', output: '已写入',
+      };
+    },
+    adapter: {
+      requestDiffConfirm: async (p) => { confirms.push(p.path); return { decision: 'run' }; },
+      stepWritten: (step, res) => written.push(res.writtenSha),
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.deepEqual(execs.map((e) => e.stage), ['preview', 'apply'], 'stage 必须在 payload 顶层');
+  for (const e of execs) {
+    assert.equal(e.tool, 'edit_file');
+    assert.ok(!('stage' in e.args), 'stage 不能被塞进 args（Rust 只读顶层，塞进去会永远落回 preview）');
+  }
+  assert.deepEqual(execs[1].args, { path: '/etc/nginx/nginx.conf', search: 'a', replace: 'b', host: 'web-1' }, 'args 原样透传');
+  assert.equal(execs[1].expectedOldSha, 'a'.repeat(64), 'apply 带预演时的原文件 SHA256');
+  assert.equal(execs[1].expectedNewSha, 'b'.repeat(64), 'apply 带预演时的预期写后 SHA256');
+  assert.equal(confirms.length, 1, '自动档也必须过人工确认卡');
+  assert.deepEqual(written, ['b'.repeat(64)]);
+  assertPaired(thread.history);
+});
+
+test('edit_file：模型在 args 里编了 stage 也会被剥掉再转发', async () => {
+  const { ctx, execs } = harness({
+    tools: [{ name: 'edit_file' }],
+    rounds: [
+      { toolCalls: [call('e9', 'edit_file', { path: '/etc/a.conf', search: 'a', replace: 'b', stage: 'apply' })] },
+      { content: 'ok' },
+    ],
+    onExec: (req) => (req.stage === 'preview'
+      ? { status: 'needs-confirm', path: '/etc/a.conf', oldSha: 'a'.repeat(64), newSha: 'b'.repeat(64), backup: '/etc/a.conf.bak', mode: '0644', diff: [] }
+      : { status: 'done', path: '/etc/a.conf', writtenSha: 'b'.repeat(64), backup: '/etc/a.conf.bak', mode: '0644' }),
+    adapter: { requestDiffConfirm: async () => ({ decision: 'skip' }) },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(execs.length, 1);
+  assert.equal(execs[0].stage, 'preview');
+  assert.ok(!('stage' in execs[0].args), '模型编的 stage 必须被剥掉');
+});
+
 test('会话授权数据通路：确认卡拿到 allowable/allowBlocked，步骤结束拿到 whitelisted', async () => {
   const confirms = [];
   const ends = [];
@@ -669,7 +728,8 @@ test('edit_file：预览 → 确认 → 校验写入，落定后回调 onEditWri
     ],
     onExec: (req, n) => {
       if (req.tool !== 'edit_file') return { status: 'done', output: 'ok' };
-      if (req.args.stage === 'preview') {
+      // stage 只在请求顶层：args.stage 存在就是协议错位，直接失败（这才是真实 Rust 的行为）。
+      if (req.stage === 'preview') {
         return {
           status: 'needs-confirm', path: '/etc/nginx/nginx.conf', mode: '0644',
           oldSha: 'oldsha', newSha: 'newsha', backup: '/etc/nginx/nginx.conf.bak',
@@ -696,8 +756,9 @@ test('edit_file：预览 → 确认 → 校验写入，落定后回调 onEditWri
 
   const callsReq = harnessResult.execs.filter((e) => e.tool === 'edit_file');
   assert.equal(callsReq.length, 2, '必须先预览再写入');
-  assert.equal(callsReq[0].args.stage, 'preview');
-  assert.equal(callsReq[1].args.stage, 'apply');
+  assert.equal(callsReq[0].stage, 'preview');
+  assert.equal(callsReq[1].stage, 'apply');
+  assert.ok(!('stage' in callsReq[0].args) && !('stage' in callsReq[1].args), 'stage 不得塞进 args');
   assert.equal(callsReq[1].expectedOldSha, 'oldsha');
   assert.equal(callsReq[1].expectedNewSha, 'newsha');
   assert.equal(confirms.length, 1, '写盘前必须有且只有一张审阅卡');
@@ -713,7 +774,7 @@ test('edit_file：用户跳过则不写入，也不会自动重试', async () =>
       { content: '', toolCalls: [call('c1', 'edit_file', { path: '/etc/redis.conf', startLine: 3, endLine: 3, content: 'port 6380' })] },
       { content: '好的' },
     ],
-    onExec: (req) => (req.args.stage === 'preview'
+    onExec: (req) => (req.stage === 'preview'
       ? { status: 'needs-confirm', path: '/etc/redis.conf', mode: '0600', oldSha: 'a', newSha: 'b', backup: '/etc/redis.conf.bak', diff: [] }
       : { status: 'error', code: 'failed', message: '不应写入' }),
     adapter: { requestDiffConfirm: async () => ({ decision: 'skip' }) },
@@ -721,7 +782,7 @@ test('edit_file：用户跳过则不写入，也不会自动重试', async () =>
   await runAgentTurn(h.ctx);
   const editCalls = h.execs.filter((e) => e.tool === 'edit_file');
   assert.equal(editCalls.length, 1, '跳过之后不能再发 apply');
-  assert.equal(editCalls[0].args.stage, 'preview');
+  assert.equal(editCalls[0].stage, 'preview');
   const msg = h.thread.history.find((m) => m.role === 'tool');
   assert.match(String(msg.content), /拒绝写入/);
 });

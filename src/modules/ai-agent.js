@@ -356,14 +356,18 @@ export async function runAgentTurn(ctx) {
 
   /// edit_file：预演 Diff → 行内确认卡 → 校验 SHA256 写入 → 落定态（撤销按钮）。
   /// 与 exec 的区别：无论手动/自动/托管档都必须经过人工确认卡，绝不静默写盘。
+  /// stage 必须放请求顶层（Rust 只读 payload.stage）；塞进 args 会被后端判协议错误。
   async function runEditFile(step, args) {
-    let res = await exec(step, { tool: AI_EDIT_TOOL, args: { ...args, stage: 'preview' } });
+    // stage 是协议字段：模型偶尔会在参数里编一个，转发前剥掉，避免污染 args / 触发协议校验。
+    const spec = { ...args };
+    delete spec.stage;
+    let res = await exec(step, { tool: AI_EDIT_TOOL, stage: 'preview', args: spec });
     for (let round = 0; round < 4 && !aborted(); round += 1) {
       if (res.status !== 'needs-confirm') break;
       const answer = await untilAbort(adapter.requestDiffConfirm?.({
         ...res,
         step,
-        args,
+        args: spec,
         signal,
         ...(ctx.scopeHosts ? { scopeHosts: ctx.scopeHosts } : {}),
       }), signal);
@@ -377,7 +381,8 @@ export async function runAgentTurn(ctx) {
       }
       res = await exec(step, {
         tool: AI_EDIT_TOOL,
-        args: { ...args, stage: 'apply' },
+        stage: 'apply',
+        args: spec,
         expectedOldSha: res.oldSha,
         expectedNewSha: res.newSha,
       });

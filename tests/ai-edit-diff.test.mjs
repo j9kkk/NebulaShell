@@ -238,8 +238,18 @@ test('Diff 审阅卡：行号红删绿增 + 权限/.bak 声明 + 确认写入/�
   const meta = card.querySelector('.ai-confirm-meta').textContent;
   assert.ok(meta.includes('0644'), '必须标注权限');
   assert.ok(meta.includes('.bak'), '必须声明自动备份');
+  const sha = card.querySelector('.ai-confirm-meta-sha').textContent;
+  assert.ok(sha.includes('SHA256') && sha.includes('→'), 'SHA256 写前/写后独立一行');
+  // 元信息不再用独立 `·` 分隔符（窄宽下会孤零零占一行）
+  assert.ok(!container.querySelectorAll('.ai-confirm-sep').length, '不得再有独立分隔符节点');
+  assert.ok(![...container.querySelectorAll('.ai-confirm-meta, .ai-confirm-meta-sha')]
+    .some((n) => n.textContent.trim() === '·'));
+  // 标题行只放图标 + 标题；prod/root/@host 徽标独立成行，标题行才能严格 nowrap
   const head = card.querySelector('.ai-confirm-head').textContent;
-  assert.ok(head.includes('prod') && head.includes('root'), 'prod/root 独立红标');
+  assert.ok(head.includes('配置修改 Diff 审阅'));
+  const badges = card.querySelector('.ai-confirm-badges').textContent;
+  assert.ok(badges.includes('prod') && badges.includes('root'), 'prod/root 独立红标');
+  assert.ok(badges.includes('@prod-web-01'));
   const actions = card.querySelector('.ai-confirm-actions');
   const labels = actions.querySelectorAll('button').map((b) => b.textContent);
   assert.deepEqual(labels, ['确认写入', '跳过']);

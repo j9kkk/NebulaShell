@@ -22,13 +22,14 @@ use edit::{EditError, EditSpec};
 use files::PathError;
 use run::{RunEnd, RunSpec};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileAttributes;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 /// 正在执行的工具调用的取消标记（toolRunId → flag）。
 fn runs() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
@@ -311,11 +312,11 @@ pub async fn tool_exec(app: &tauri::AppHandle, state: &AppState, p: &Value) -> V
     }
 }
 
-fn path_error(e: PathError) -> Value {
+fn path_error(e: PathError, verb: &str) -> Value {
     match e {
         PathError::Denied(p) => err(
             "path_denied",
-            format!("{p} 属于密钥/凭据类敏感文件，AI 工具不允许读取"),
+            format!("{p} 属于密钥/凭据类敏感文件，AI 工具不允许{verb}"),
         ),
         PathError::Missing(p) => err("not_found", format!("文件或目录不存在：{p}")),
         PathError::Failed(m) => err("failed", m),
@@ -329,7 +330,7 @@ async fn sftp_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
     };
     let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
         Ok(r) => r,
-        Err(e) => return path_error(e),
+        Err(e) => return path_error(e, "读取"),
     };
     let res = match tool {
         "read_file" => {
@@ -376,17 +377,49 @@ impl edit::EditIo for SftpIo<'_> {
     }
 
     async fn write(&self, path: &str, data: &[u8], mode: Option<u32>) -> Result<(), String> {
-        self.0.write(path, data).await.map_err(|e| e.to_string())?;
-        if let Some(perm) = mode {
-            // 覆盖写会把目标权限重置成默认值：写完立即把原权限贴回去。
+        // 权限位只取低 12 位（S_IFREG 等类型高位有些 SFTP 服务端会直接拒绝）。
+        let perm = edit::perm_bits(mode);
+        // 覆盖写会把目标权限重置成默认值：创建时就带上原权限，写完再贴一次兜底。
+        // CREATE 必需：`.bak` / 临时文件都是新文件，光 WRITE 会报 NoSuchFile。
+        let mut attrs = FileAttributes::default();
+        attrs.permissions = perm;
+        let mut file = self
+            .0
+            .open_with_flags_and_attributes(
+                path,
+                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                attrs,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        file.write_all(data).await.map_err(|e| e.to_string())?;
+        file.close().await.map_err(|e| e.to_string())?;
+        if let Some(bits) = perm {
             let mut attrs = FileAttributes::default();
-            attrs.permissions = Some(perm);
-            self.0
-                .set_metadata(path, attrs)
-                .await
-                .map_err(|e| e.to_string())?;
+            attrs.permissions = Some(bits);
+            if self.0.set_metadata(path, attrs).await.is_err() {
+                // 少数服务端没有 SETSTAT：创建时已带权限位，回读确认一致即可；
+                // 真的没保住才报错（权限是安全属性，不能静默放过）。
+                let m = self.0.metadata(path).await.map_err(|e| e.to_string())?;
+                if m.permissions.map(|v| v & 0o7777) != Some(bits) {
+                    return Err(format!("无法把 {path} 的权限设置为 {bits:04o}"));
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        // posix-rename@openssh.com 才是覆盖式原子替换；服务端没有该扩展时返回错误，
+        // 由 edit::write_atomic 回落成直接覆盖写（.bak 已经保存了原内容）。
+        self.0
+            .posix_rename(from, to)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), String> {
+        self.0.remove_file(path).await.map_err(|e| e.to_string())
     }
 }
 
@@ -406,21 +439,44 @@ async fn open_sftp_io(ctx: &Ctx<'_>) -> Result<std::sync::Arc<SftpSession>, Valu
     }
 }
 
+/// `edit_file` 的 stage 只认请求顶层字段。`args` 里出现 stage 说明前后端协议错位
+/// （前端曾把 stage 塞进 args，后端只读顶层 → 点「确认写入」永远落回 preview），
+/// 这里直接报协议错误，不再静默降级成 preview。
+fn edit_stage(p: &Value) -> Result<&'static str, Value> {
+    if p["args"].get("stage").is_some() {
+        return Err(err(
+            "protocol",
+            "edit_file 的 stage 必须放在请求顶层（payload.stage），不能放进 args",
+        ));
+    }
+    match p["stage"].as_str() {
+        None | Some("") | Some("preview") => Ok("preview"),
+        Some("apply") => Ok("apply"),
+        Some(other) => Err(err(
+            "invalid",
+            format!("edit_file 的 stage 取值未知：{other}"),
+        )),
+    }
+}
+
 async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Value {
+    let stage = match edit_stage(p) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     let sftp = match open_sftp_io(ctx).await {
         Ok(s) => s,
         Err(e) => return e,
     };
     let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
         Ok(r) => r,
-        Err(e) => return path_error(e),
+        Err(e) => return path_error(e, "修改"),
     };
     let spec = match EditSpec::from_args(args) {
         Ok(s) => s,
         Err(e) => return edit_error_value(e),
     };
     let io = SftpIo(sftp.as_ref());
-    let stage = p["stage"].as_str().unwrap_or("preview");
     match stage {
         "apply" => {
             let old_sha = p["expectedOldSha"].as_str().unwrap_or("");
@@ -436,13 +492,13 @@ async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Value {
                             "backup": done.backup, "mode": edit::mode_display(done.mode),
                         }),
                     );
-                    let output = format!(
+                    let output = redacted(&format!(
                         "已写入 {}（权限 {}）。已备份至 {}，SHA256 校验通过：{}",
                         done.path,
                         edit::mode_display(done.mode),
                         done.backup,
                         done.written_sha
-                    );
+                    ));
                     json!({
                         "status": "done", "tool": "edit_file", "host": ctx.label,
                         "path": done.path, "previousSha": done.previous_sha,
@@ -494,13 +550,13 @@ async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Value {
                     "truncated": pv.truncated,
                     "diff": rows,
                     "diffText": diff_text,
-                    "output": format!(
+                    "output": redacted(&format!(
                         "准备修改 {}（权限 {}，+{} −{}），等待用户确认",
                         pv.path,
                         edit::mode_display(pv.mode),
                         pv.added,
                         pv.removed
-                    ),
+                    )),
                 })
             }
             Err(e) => edit_error_value(e),
@@ -536,7 +592,7 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
     };
     let real = match files::resolve(&sftp, p["path"].as_str().unwrap_or("")).await {
         Ok(r) => r,
-        Err(e) => return path_error(e),
+        Err(e) => return path_error(e, "修改"),
     };
     let written_sha = p["writtenSha"].as_str().unwrap_or("");
     let io = SftpIo(sftp.as_ref());
@@ -561,7 +617,11 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
             json!({
                 "status": "done", "path": done.path, "restoredSha": done.restored_sha,
                 "mode": edit::mode_display(done.mode),
-                "output": format!("已回滚 {}（权限 {}），已恢复原文件内容", done.path, edit::mode_display(done.mode)),
+                "output": redacted(&format!(
+                    "已回滚 {}（权限 {}），已恢复原文件内容",
+                    done.path,
+                    edit::mode_display(done.mode)
+                )),
             })
         }
         Err(e) => edit_error_value(e),
@@ -670,7 +730,7 @@ async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
         };
         let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
             Ok(r) => r,
-            Err(e) => return path_error(e),
+            Err(e) => return path_error(e, "读取"),
         };
         let gz = args["gz"] == true || real.ends_with(".gz");
         if tool == "tail_file" {

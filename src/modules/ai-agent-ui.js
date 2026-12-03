@@ -71,9 +71,9 @@ function paintDetail(detailEl, step, detail) {
   if (extra) detailEl.append(el('span', 'ai-step-note', extra));
 }
 
-function shortSha(sha) {
+function shortSha(sha, keep = 12) {
   const s = String(sha || '');
-  return s ? s.slice(0, 12) + '…' : '—';
+  return s ? s.slice(0, keep) + '…' : '—';
 }
 
 function baseName(path) {
@@ -549,20 +549,32 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         const isProd = tags.some((t) => /^(prod|prd|production|生产|线上|正式)$/.test(t));
         const user = String(hostMeta.username || hostMeta.host?.username || '').toLowerCase();
 
+        // 标题行严格单行（图标不收缩 + 标题省略）：260px 下图标不能孤立占首行、标题不能掉第二行。
+        // 徽标（prod/root/@host）单独一行，整行可换行但每个徽标自身不折裂。
         const head = el('div', 'ai-confirm-head');
         head.innerHTML = icon('file', { size: 14 });
         head.append(el('span', 'ai-confirm-title', '配置修改 Diff 审阅'));
-        if (isProd) head.append(el('span', 'ai-step-tag danger', 'prod'));
-        if (user === 'root') head.append(el('span', 'ai-step-tag danger', 'root'));
-        if (hostName) head.append(el('span', 'ai-confirm-host-tag', '@' + hostName));
+        const badges = el('div', 'ai-confirm-badges');
+        if (isProd) badges.append(el('span', 'ai-step-tag danger', 'prod'));
+        if (user === 'root') badges.append(el('span', 'ai-step-tag danger', 'root'));
+        if (hostName) badges.append(el('span', 'ai-confirm-host-tag', '@' + hostName));
 
+        // 元信息按「标签 + 值」成对换行，不用独立 `·` 分隔符 —— 窄宽下不会出现孤零零一个点。
+        const metaItem = (label, value) => {
+          const it = el('span', 'ai-diff-meta-item');
+          it.append(el('span', 'ai-diff-meta-label', label), el('span', 'ai-diff-meta-value', value));
+          return it;
+        };
         const meta = el('div', 'ai-confirm-meta');
-        meta.append(el('span', null, `权限 ${p.mode || '—'}`));
-        meta.append(el('span', 'ai-confirm-sep', '·'));
-        meta.append(el('span', null, `写入前自动备份 ${baseName(p.backup)}`));
-        meta.append(el('span', 'ai-confirm-sep', '·'));
-        meta.append(el('span', null, `SHA256 ${shortSha(p.oldSha)} → ${shortSha(p.newSha)}`));
-        if (p.truncated) meta.append(el('span', 'ai-confirm-sep', '·'), el('span', null, 'Diff 过长已截断'));
+        meta.append(metaItem('权限', p.mode || '—'));
+        const backupItem = metaItem('自动备份', baseName(p.backup));
+        backupItem.title = `写入前自动备份到 ${p.backup || '同目录 .bak'}（回滚用）`;
+        meta.append(backupItem);
+        const shaRow = el('div', 'ai-confirm-meta ai-confirm-meta-sha');
+        shaRow.append(el('span', 'ai-diff-meta-label', 'SHA256'));
+        const shaText = el('code', 'ai-diff-meta-hash', `${shortSha(p.oldSha, 8)} → ${shortSha(p.newSha, 8)}`);
+        shaText.title = `写前 ${p.oldSha || '—'}\n写后 ${p.newSha || '—'}`;
+        shaRow.append(shaText);
 
         const box = el('div', 'ai-diff-box');
         for (const row of Array.isArray(p.diff) ? p.diff : []) {
@@ -573,6 +585,15 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
           );
           box.append(line);
         }
+        // 长行在窄面板里只能横滚：右侧渐隐 + 滚动条一起提示「还有内容」，滚到末尾渐隐消失。
+        const wrap = el('div', 'ai-diff-wrap');
+        wrap.append(box);
+        const syncScrollHint = () => {
+          const more = box.scrollWidth - box.clientWidth - Math.round(box.scrollLeft || 0);
+          if (more > 2) wrap.classList.add('is-scrollable');
+          else wrap.classList.remove('is-scrollable');
+        };
+        box.addEventListener('scroll', syncScrollHint, { passive: true });
 
         const actions = el('div', 'ai-confirm-actions');
         const run = btn(null, 'btn primary');
@@ -580,10 +601,16 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         const skip = btn('跳过', 'btn ghost');
         actions.append(run, skip);
 
-        card.append(head, meta, box, actions);
+        card.append(head);
+        if (badges.children.length) card.append(badges);
+        card.append(meta, shaRow);
+        if (p.truncated) card.append(el('div', 'ai-confirm-hint', 'Diff 过长，仅展示前面的修改行'));
+        card.append(wrap, actions);
         const onAbort = () => done(null, '已中止');
+        let ro = null;
         function done(decision, note) {
           p.signal?.removeEventListener?.('abort', onAbort);
+          ro?.disconnect();
           settleCard(refs, note, decision?.decision === 'skip' ? 'muted' : '');
           refs.root.dataset.confirm = 'false';
           resolve(decision);
@@ -595,6 +622,12 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
           if (e.key === 'Escape') { e.preventDefault(); done({ decision: 'skip' }, '已跳过'); }
         });
         attachCard(refs, card, run);
+        // 卡片挂上后才量得到 overflow；面板拉宽/收窄同样要重算横滚提示。
+        syncScrollHint();
+        if (typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(syncScrollHint);
+          ro.observe(wrap);
+        }
       });
     },
 
@@ -632,7 +665,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
           refs.root.dataset.status = 'ok';
           stateText(refs, '已回滚', 'muted');
           const doneBar = el('div', 'ai-rollback-bar rolled');
-          doneBar.append(el('span', 'ai-rollback-note', `已回滚 · 已恢复原文件与权限（SHA256 ${shortSha(out.restoredSha)}）`));
+          const doneNote = el('span', 'ai-rollback-note', '已恢复原文件与权限（SHA256 ');
+          doneNote.append(el('code', 'ai-rollback-sha', shortSha(out.restoredSha)), el('span', null, '）'));
+          doneNote.title = `${res.path}\n回滚后 SHA256：${out.restoredSha || ''}`;
+          doneBar.append(doneNote);
           refs.card.replaceChildren(doneBar);
           onGrow?.();
           return;
