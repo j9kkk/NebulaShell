@@ -910,6 +910,15 @@ function startDrag(press) {
     }
   }
   press.targets = targets;
+  // D2-1 入口 2：AI 输入区也是合法落点（SFTP 走自定义指针拖拽 + press.targets 命中检测，
+  // 不是 HTML5 DnD，所以这里手动把 .ai-composer 注册成目标）。
+  const composerEl = document.querySelector?.('.ai-composer');
+  if (composerEl) {
+    const rect = composerEl.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      targets.push({ type: 'ai', pane: press.pane, path: '', rect, el: composerEl });
+    }
+  }
   document.body.classList.add('file-dragging');
 }
 
@@ -929,12 +938,18 @@ function moveDrag(press, x, y) {
   }
   if (press.hit && press.hit.el.classList.contains('drop-ok')) press.hit.el.classList.remove('drop-ok');
   if (press.hit && press.hit.el.classList.contains('drop-ok-pane')) press.hit.el.classList.remove('drop-ok-pane');
+  if (press.hit && press.hit.el.classList.contains('drop-active')) press.hit.el.classList.remove('drop-active');
   press.hit = hit;
-  if (hit) hit.el.classList.add(hit.type === 'dir' ? 'drop-ok' : 'drop-ok-pane');
+  if (hit) {
+    // AI 落点用整块虚线高亮（.ai-composer.drop-active），文件分屏沿用原来的绿色落点样式。
+    hit.el.classList.add(hit.type === 'ai' ? 'drop-active' : (hit.type === 'dir' ? 'drop-ok' : 'drop-ok-pane'));
+  }
   if (press.ghost) press.ghost.classList.toggle('deny', !hit);
 }
 
 function isValidDrop(press, t) {
+  // AI 输入区任何文件/目录都能引用（只传路径，不搬文件）
+  if (t.type === 'ai') return true;
   // 同窗格同目录 = 自复制,拒绝;目录拖进自身子树,拒绝
   if (t.pane === press.pane && t.path === press.pane.cwd) return false;
   if (press.isDir) {
@@ -949,6 +964,16 @@ function dropDrag(press) {
   cleanupDragVisuals(press);
   markDragEnd();
   if (!hit) return;
+  // AI 落点：只引用路径（不传输文件）。越界主机由 ai.js 的 scope 守卫弹 #ai-chip-warn。
+  if (hit.type === 'ai') {
+    const host = paneSession(press.pane)?.host;
+    if (!host) return toast('连接不可用，无法引用', 'error');
+    const bridge = state.aiReference;
+    if (!bridge?.paths) return toast('AI 助手未就绪，请稍后重试', 'error');
+    const path = (press.pane.cwd === '/' ? '' : press.pane.cwd) + '/' + press.name;
+    bridge.paths({ host, paths: [{ path, kind: press.isDir ? 'dir' : 'file' }] });
+    return;
+  }
   // 源/目标会话在松手时快照:通道是"提交时解析"的(重连/切换无感知)
   const srcSession = paneSession(press.pane);
   const dstSession = paneSession(hit.pane);
@@ -968,7 +993,7 @@ function cleanupDragVisuals(press) {
   document.body.classList.remove('file-dragging');
   press.ghost?.remove();
   for (const t of press.targets || []) {
-    t.el.classList.remove('drop-ok', 'drop-ok-pane');
+    t.el.classList.remove('drop-ok', 'drop-ok-pane', 'drop-active');
   }
 }
 

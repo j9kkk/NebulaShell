@@ -389,6 +389,8 @@ pub struct AppState {
     pub batch_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     pub test_results: Arc<Mutex<HashMap<String, String>>>,
     pub test_mode: bool,
+    /// AI 会话历史(独立 ai-threads.json,与主配置分开落盘)
+    pub ai_threads: Arc<crate::ai_threads::AiThreads>,
 }
 
 impl AppState {
@@ -1939,6 +1941,102 @@ pub async fn nebula_invoke(
         "ai:tool-cancel" => ok(crate::ai_tools::tool_cancel(&payload)),
         "ai:tool-audit" => ok(crate::ai_tools::tool_audit(&state, &payload)),
         "ai:guard-classify" => ok(crate::ai_tools::guard_classify(&payload)),
+
+        // ---- AI 会话历史持久化(ai-threads.json) ----
+        // 列表:顺带把生效上限一起给前端,避免两边各读一份配置算出不同结果。
+        "ai:threads" => {
+            let max = {
+                let data = state.store.data.lock().unwrap();
+                crate::ai_threads::max_threads_from_settings(&data["settings"])
+            };
+            ok(json!({ "threads": state.ai_threads.list(), "maxThreads": max }))
+        }
+        // 保存/更新单条脏会话。evicted 是被上限挤掉的会话 id,前端据此同步内存态。
+        "ai:threadsSave" => {
+            let thread = payload["thread"].clone();
+            if !thread.is_object() {
+                return err_msg("缺少会话数据");
+            }
+            let max = {
+                let data = state.store.data.lock().unwrap();
+                crate::ai_threads::max_threads_from_settings(&data["settings"])
+            };
+            let evicted = state.ai_threads.upsert(thread, max);
+            ok(json!({ "saved": true, "evicted": evicted, "maxThreads": max }))
+        }
+        // 删除单条或批量:ids 为空时不动任何数据(防误清)。
+        "ai:threadsDelete" => {
+            let ids: Vec<String> = payload["ids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok(json!({ "removed": state.ai_threads.remove(&ids) }))
+        }
+        // 批量清理:all / unpinned / empty;keepId 为当前活动会话,永不清理。
+        "ai:threadsClear" => {
+            let mode = payload["mode"].as_str().unwrap_or("all");
+            let keep = payload["keepId"].as_str().filter(|s| !s.is_empty());
+            ok(json!({ "removed": state.ai_threads.clear(mode, keep) }))
+        }
+        // 导出 Markdown:走系统保存对话框(测试模式落 NEBULA_TEST_SAVE_PATH)。
+        "ai:threadsExport" => {
+            let markdown = payload["markdown"].as_str().unwrap_or("");
+            if markdown.is_empty() {
+                return err_msg("没有可导出的内容");
+            }
+            let name = payload["defaultName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "ai-thread.md".to_string());
+            if state.test_mode {
+                if let Ok(p) = std::env::var("NEBULA_TEST_SAVE_PATH") {
+                    std::fs::write(&p, markdown).map_err(|e| e.to_string())?;
+                    return ok(json!({ "path": p }));
+                }
+            }
+            match rfd::AsyncFileDialog::new()
+                .set_file_name(&name)
+                .add_filter("Markdown", &["md"])
+                .save_file()
+                .await
+            {
+                Some(f) => {
+                    let path = f.path().to_string_lossy().to_string();
+                    std::fs::write(&path, markdown).map_err(|e| e.to_string())?;
+                    ok(json!({ "path": path }))
+                }
+                None => ok(json!(null)),
+            }
+        }
+        // 路径守卫:与工具侧共用 paths::path_policy,前端不再自带一份正则副本。
+        // 支持单条 (`path`) 与批量 (`paths`: `@` 补全一次判一屏)。
+        "ai:guard-path" => {
+            let policy_of = |p: &str| match crate::ai_exec_guard::path_policy(p) {
+                crate::ai_exec_guard::PathPolicy::Deny => "deny",
+                crate::ai_exec_guard::PathPolicy::Redact => "redact",
+                crate::ai_exec_guard::PathPolicy::Allow => "allow",
+            };
+            if let Some(paths) = payload["paths"].as_array() {
+                let out: Vec<Value> = paths
+                    .iter()
+                    .map(|p| json!(policy_of(p.as_str().unwrap_or(""))))
+                    .collect();
+                return ok(json!({ "policies": out }));
+            }
+            let path = payload["path"].as_str().unwrap_or("");
+            ok(json!({ "policy": policy_of(path) }))
+        }
+        // 输入侧凭据检测/脱敏:同一套 redact 规则,count = 0 即未命中。
+        "ai:redact" => {
+            let text = payload["text"].as_str().unwrap_or("");
+            let (clean, count) = crate::ai_exec_guard::redact(text);
+            ok(json!({ "text": clean, "count": count }))
+        }
 
         "dialog:pickKey" => {
             if state.test_mode {

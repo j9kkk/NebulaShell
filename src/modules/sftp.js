@@ -639,6 +639,24 @@ export function openFileCtxMenu(x, y, en, pane) {
     { label: '复制名称', run: () => { const names = group ? group.map((g) => g.name) : [en.name]; copyText(names.join('\n')).then((ok) => toast(ok ? `已复制 ${names.length} 个名称` : '复制失败', ok ? 'success' : 'error')); } },
     { label: '复制完整路径', run: () => { const paths = group ? group.map((g) => remoteEntryPath(pane.cwd, g.name)) : [full]; copyText(paths.join('\n')).then((ok) => toast(ok ? `已复制 ${paths.length} 个路径` : '复制失败', ok ? 'success' : 'error')); } },
     '-',
+    // D2-1 入口 1：轻量引用到 AI 对话（只传路径 + 元信息，发送前绝不预读文件内容）
+    { label: '引用到 AI 对话', disabled: !connected, run: guarded(async (p) => {
+      const host = paneSession(p)?.host;
+      if (!host) return toast('连接不可用，无法引用', 'error');
+      // 走 entry.js 在启动时注册的引用桥（避免 sftp → ai-reference 的模块环）。
+      const bridge = state.aiReference;
+      if (!bridge?.paths) return toast('AI 助手未就绪，请稍后重试', 'error');
+      const items = group || [en];
+      await bridge.paths({
+        host,
+        paths: items.map((it) => ({
+          path: remoteEntryPath(p.cwd, it.name),
+          kind: it.dir ? 'dir' : 'file',
+          size: it.size ?? null,
+        })),
+      });
+    }) },
+    '-',
     { label: group ? `删除${batchLabel}` : (en.dir ? '删除目录' : '删除文件'), danger: true, disabled: !connected, run: guarded((p) => removeEntry(en, p)) },
   ]);
 }

@@ -5,6 +5,7 @@
 
 import { $ } from './core.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
+import { matchSlashCommands } from '../shared/ai-slash.js';
 
 let isComposing = false;
 
@@ -51,9 +52,21 @@ export function getComposerSegs(el) {
     if (node.classList?.contains?.('ai-chip') || node.dataset?.hostKey) {
       const hostKey = node.dataset?.hostKey || node.getAttribute?.('data-host-key') || '';
       const rawLabel = (node.textContent || '').trim().replace(/^@/, '');
-      const label = node.dataset?.hostLabel || rawLabel || hostKey;
+      const label = node.dataset?.hostLabel || node.dataset?.label || rawLabel || hostKey;
       const out = node.dataset?.out === 'true' || node.getAttribute?.('data-out') === 'true';
-      segs.push({ type: 'chip', hostKey, label, out });
+      segs.push({
+        type: 'chip',
+        hostKey,
+        label,
+        out,
+        kind: node.dataset?.kind || 'host',
+        hostName: node.dataset?.hostName || label,
+        path: node.dataset?.path || '',
+        size: node.dataset?.size ? Number(node.dataset.size) : null,
+        redact: node.dataset?.redact === 'true',
+        policy: node.dataset?.policy || 'allow',
+        text: node.dataset?.text || '',
+      });
       return;
     }
     if (tag === 'BR') {
@@ -89,14 +102,35 @@ export function getComposerSegs(el) {
   return segs;
 }
 
-/// 序列化为纯文本（chip 序列化为 `@${label}`），用于发送给模型、计算 token 与复制。
+/// chip 的纯文本序列化（发给模型 / 复制 / 草稿镜像共用一套口径）：
+/// - 主机 chip → `@主机名`
+/// - 文件/目录 chip → `@主机:/路径`（只传路径与元信息锚点，AI 需要时自己调只读工具）
+/// - 终端选区 chip → 围栏代码块（用户已显式引用，正文要带上）
+/// - 指标快照 chip → `[指标快照] CPU …`
+export function chipPlainText(seg) {
+  if (!seg || seg.type !== 'chip') return '';
+  const kind = seg.kind || 'host';
+  if (kind === 'file' || kind === 'dir') {
+    const host = seg.hostName || seg.label || seg.hostKey || '';
+    return `@${host}:${seg.path || ''}`;
+  }
+  if (kind === 'term') {
+    return `> 终端选区：\n\`\`\`\n${seg.text || ''}\n\`\`\``;
+  }
+  if (kind === 'snap') {
+    return `[指标快照] ${seg.text || seg.label || ''}`;
+  }
+  return `@${seg.label}`;
+}
+
+/// 序列化为纯文本（chip 按上面口径展开），用于发送给模型、计算 token 与复制。
 export function getComposerText(el) {
   const root = composerEl(el);
   if (!root) return '';
   const segs = getComposerSegs(root);
   if (segs.length === 0) return '';
   return segs
-    .map((s) => (s.type === 'chip' ? `@${s.label}` : s.text))
+    .map((s) => (s.type === 'chip' ? chipPlainText(s) : s.text))
     .join('');
 }
 
@@ -123,19 +157,49 @@ export function getComposerChips(el) {
 }
 
 /// 创建单个内联 chip DOM 节点（contenteditable="false" 原子节点）。
-export function createChipElement(doc, { hostKey, label, out = false }) {
+/// 除主机 chip 外还支持 file / dir / term / snap 四种轻量引用：
+/// 文字只显示短标签，完整路径/正文/元信息挂在 dataset 上（UI 紧凑、序列化不缺信息）。
+export function createChipElement(doc, spec = {}) {
   const d = doc || (typeof document !== 'undefined' ? document : null);
   const span = d ? d.createElement('span') : null;
   if (!span) return null;
+  const {
+    hostKey, label, out = false, kind = 'host', hostName = '', path = '',
+    size = null, redact = false, policy = 'allow', text = '',
+  } = spec;
   span.className = 'ai-chip';
+  if (kind !== 'host') span.classList.add?.(`ai-chip-${kind}`);
   span.setAttribute('contenteditable', 'false');
   span.dataset.hostKey = String(hostKey || '');
   span.dataset.hostLabel = String(label || hostKey || '');
+  span.dataset.kind = kind;
+  if (hostName) span.dataset.hostName = String(hostName);
+  if (path) {
+    span.dataset.path = String(path);
+    span.title = String(path);
+  }
+  if (size != null) span.dataset.size = String(size);
+  if (redact) {
+    span.dataset.redact = 'true';
+    span.dataset.policy = 'redact';
+  }
+  if (policy && policy !== 'allow') span.dataset.policy = policy;
+  if (text) span.dataset.text = String(text);
   if (out) {
     span.dataset.out = 'true';
     span.setAttribute('data-out', 'true');
   }
-  span.textContent = `@${label || hostKey}`;
+  // 文字：主机 `@name`；文件/目录只显示名字（路径进 title）；终端选区/快照显示摘要。
+  let face = `@${label || hostKey}`;
+  if (kind === 'file' || kind === 'dir') {
+    const base = String(path || label || '').split('/').filter(Boolean).pop() || label || hostKey;
+    face = `${kind === 'dir' ? '▸ ' : ''}${base}`;
+  } else if (kind === 'term') {
+    face = String(label || '终端选区');
+  } else if (kind === 'snap') {
+    face = String(label || text || '指标快照');
+  }
+  span.textContent = face;
   return span;
 }
 
@@ -152,7 +216,7 @@ export function syncComposerState(el) {
     root.setAttribute('data-empty', hasContent ? '0' : '1');
   }
   // 同步镜像到 root.value，兼容旧读取点
-  const plain = segs.map((s) => (s.type === 'chip' ? `@${s.label}` : s.text)).join('');
+  const plain = segs.map((s) => (s.type === 'chip' ? chipPlainText(s) : s.text)).join('');
   root.value = plain;
 }
 
@@ -186,7 +250,7 @@ export function setComposerSegs(draft, el) {
 
   for (const s of segs) {
     if (!s) continue;
-    if (s.type === 'chip' && s.hostKey) {
+    if (s.type === 'chip') {
       const chip = createChipElement(doc, s);
       if (chip) root.appendChild(chip);
     } else if (s.type === 'text' && s.text) {
@@ -220,7 +284,7 @@ export function getComposerDraft(el) {
   const segs = getComposerSegs(el);
   if (segs.length === 0) return '';
   const hasChip = segs.some((s) => s.type === 'chip');
-  const text = segs.map((s) => (s.type === 'chip' ? `@${s.label}` : s.text)).join('');
+  const text = segs.map((s) => (s.type === 'chip' ? chipPlainText(s) : s.text)).join('');
   if (!hasChip) return text;
   return {
     text,
@@ -300,6 +364,96 @@ export function removeOutChips(el) {
   return chips.length;
 }
 
+// -------------------------------------------------------------
+// P1 · 轻量引用：主机文件/目录、终端选区、监控指标快照
+// 只插入 chip（路径 + 元信息），发送前绝不预读远程文件内容。
+// -------------------------------------------------------------
+
+/// 在光标处插入一颗引用 chip（尾部补一个空格，便于继续输入追问）。
+export function insertComposerChip(spec, el) {
+  const root = composerEl(el);
+  if (!root) return null;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const chip = createChipElement(doc, spec);
+  if (!chip) return null;
+  const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+  const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+  const inRoot = sel && sel.rangeCount > 0 && root.contains?.(sel.anchorNode);
+  if (inRoot) {
+    const range = sel.getRangeAt(0);
+    range.deleteContents();
+    range.insertNode(chip);
+    const space = doc.createTextNode(' ');
+    if (chip.nextSibling) root.insertBefore(space, chip.nextSibling);
+    else root.appendChild(space);
+    const after = doc.createRange();
+    after.setStart(space, 1);
+    after.setEnd(space, 1);
+    sel.removeAllRanges();
+    sel.addRange(after);
+  } else {
+    root.appendChild(chip);
+    if (doc?.createTextNode) root.appendChild(doc.createTextNode(' '));
+  }
+  syncComposerState(root);
+  return chip;
+}
+
+/// 批量引用（SFTP 右键 / 拖拽落点）：Deny 直接拦下不插入。
+/// 返回 { added: spec[], denied: spec[] }；越界主机的 chip 先按正常态插入，
+/// 由 ai.js 在事件回执里统一置 data-out 并弹 #ai-chip-warn 二选一。
+export function referencePathsToComposer(specs, el) {
+  const root = composerEl(el);
+  const added = [];
+  const denied = [];
+  if (!root) return { added, denied };
+  for (const spec of Array.isArray(specs) ? specs : []) {
+    if (!spec) continue;
+    if (spec.policy === 'deny') {
+      denied.push(spec);
+      continue;
+    }
+    insertComposerChip({
+      kind: spec.kind === 'dir' ? 'dir' : 'file',
+      hostKey: spec.hostKey || '',
+      hostName: spec.hostName || spec.label || '',
+      label: spec.label || String(spec.path || '').split('/').filter(Boolean).pop() || '',
+      path: spec.path || '',
+      size: spec.size ?? null,
+      redact: !!spec.redact || spec.policy === 'redact',
+      policy: spec.policy || 'allow',
+    }, root);
+    added.push(spec);
+  }
+  return { added, denied };
+}
+
+/// 终端选区 → 可折叠 chip `>_ 终端选区 · N 行`（不自动发送，用户还能补追问）。
+export function referenceTerminalSelection(text, { hostKey = '', hostName = '', el } = {}) {
+  const body = String(text || '');
+  if (!body.trim()) return null;
+  const lines = body.split('\n').length;
+  return insertComposerChip({
+    kind: 'term',
+    hostKey,
+    hostName,
+    label: `>_ 终端选区 · ${lines} 行`,
+    text: body,
+  }, el);
+}
+
+/// 监控指标快照 → 轻量 chip（CPU/内存峰值均值摘要）。
+export function referenceMetricsSnapshot({ label, text, hostKey = '', hostName = '', el } = {}) {
+  if (!text) return null;
+  return insertComposerChip({
+    kind: 'snap',
+    hostKey,
+    hostName,
+    label: label || text,
+    text,
+  }, el);
+}
+
 /// 当前是否处于 IME 组合输入中。
 export function isComposerComposing() {
   return isComposing;
@@ -311,15 +465,19 @@ export function isComposerComposing() {
 
 let mentionState = {
   open: false,
+  mode: 'host', // host | path | slash
   query: '',
   activeIndex: 0,
   candidates: [],
   textNode: null,
   atOffset: -1,
   caretOffset: -1,
+  slashHit: null,
+  pathHit: null,
   onInsert: null,
   onInsertAll: null,
   onOpenScope: null,
+  onPick: null,
 };
 
 /// 检测当前光标是否紧跟在一个合法的 `@[A-Za-z0-9_.-]*` 触发词后（F9）。
@@ -385,6 +543,128 @@ export function detectMentionAtCursor(el) {
     caretOffset,
     query,
   };
+}
+
+/// 光标所在文本节点与偏移（无 selection 时退化到最后一个文本节点末尾，兼容单测）。
+function caretInComposer(root) {
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+  let textNode = null;
+  let caretOffset = -1;
+  if (win && typeof win.getSelection === 'function') {
+    const sel = win.getSelection();
+    if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+      const anchor = sel.anchorNode;
+      if (anchor && root.contains?.(anchor)) {
+        if (anchor.nodeType === 3) {
+          textNode = anchor;
+          caretOffset = sel.anchorOffset;
+        } else if (anchor === root && root.childNodes?.length) {
+          const idx = Math.min(sel.anchorOffset, root.childNodes.length) - 1;
+          const child = root.childNodes[idx];
+          if (child && child.nodeType === 3) {
+            textNode = child;
+            caretOffset = (child.nodeValue || '').length;
+          }
+        }
+      }
+    }
+  }
+  if (!textNode) {
+    const kids = root.childNodes || root.children || [];
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i]?.nodeType === 3) {
+        textNode = kids[i];
+        caretOffset = (textNode.nodeValue || '').length;
+        break;
+      }
+    }
+  }
+  if (!textNode) return null;
+  return { textNode, caretOffset, before: String(textNode.nodeValue ?? textNode.textContent ?? '').slice(0, caretOffset) };
+}
+
+/// 检测 `@主机:/路径` 二段补全触发点。返回 `{ hostLabel, path, dir, prefix, atOffset, caretOffset }`。
+/// `path` 为空串表示刚敲完冒号（列出家目录/根目录）。
+export function detectPathAtCursor(el) {
+  const root = composerEl(el);
+  if (!root) return null;
+  const hit = caretInComposer(root);
+  if (!hit) return null;
+  const m = /@([^\s:@]{1,64}):([^\s]*)$/.exec(hit.before);
+  if (!m) return null;
+  const atOffset = hit.caretOffset - m[0].length;
+  if (atOffset > 0 && /[A-Za-z0-9_.-]/.test(hit.before[atOffset - 1])) return null;
+  const path = m[2] || '';
+  const slash = path.lastIndexOf('/');
+  const dir = slash >= 0 ? path.slice(0, slash + 1) : '';
+  const prefix = slash >= 0 ? path.slice(slash + 1) : path;
+  return {
+    textNode: hit.textNode,
+    atOffset,
+    caretOffset: hit.caretOffset,
+    hostLabel: m[1],
+    path,
+    dir,
+    prefix,
+  };
+}
+
+/// 检测行首 `/` 斜杠指令触发点（只在行首第一个词、还没出现空格时触发）。
+export function detectSlashAtCursor(el) {
+  const root = composerEl(el);
+  if (!root) return null;
+  const hit = caretInComposer(root);
+  if (!hit) return null;
+  const m = /(^|\n)\/([A-Za-z]*)$/.exec(hit.before);
+  if (!m) return null;
+  const atOffset = hit.caretOffset - m[2].length - 1;
+  return {
+    textNode: hit.textNode,
+    atOffset,
+    caretOffset: hit.caretOffset,
+    query: m[2],
+  };
+}
+
+/// 把 `@host:/旧片段` 或 `/cmd` 的触发词替换成给定文本，并把光标放到文本末尾。
+function replaceTriggerWithText(hit, text, el) {
+  const root = composerEl(el);
+  if (!root || !hit?.textNode || hit.textNode.parentNode !== root) return false;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+  const raw = String(hit.textNode.nodeValue ?? hit.textNode.textContent ?? '');
+  const prefix = raw.slice(0, hit.atOffset);
+  const suffix = raw.slice(hit.caretOffset);
+  const node = doc.createTextNode(prefix + text + suffix);
+  root.replaceChild(node, hit.textNode);
+  if (win && typeof win.getSelection === 'function' && doc.createRange) {
+    try {
+      const range = doc.createRange();
+      const pos = prefix.length + text.length;
+      range.setStart(node, pos);
+      range.setEnd(node, pos);
+      const sel = win.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch { /* mock DOM */ }
+  }
+  syncComposerState(root);
+  return true;
+}
+
+/// 选中斜杠指令：把模板填进输入框（不自动发送）。
+export function applySlashTemplate(cmd, el, hitOverride = null) {
+  const root = composerEl(el);
+  if (!root || !cmd) return false;
+  const hit = hitOverride || mentionState.slashHit || detectSlashAtCursor(root);
+  const ok = hit ? replaceTriggerWithText(hit, cmd.template, root) : false;
+  if (!ok) {
+    insertComposerText(cmd.template, root);
+  }
+  closeMentionPop();
+  syncComposerState(root);
+  return true;
 }
 
 /// 在当前 `@query` 位置替换为 `.ai-chip` 原子节点 + 尾随空格，并把光标放到空格后（F9 / F10）。
@@ -455,15 +735,24 @@ export function insertChipAtMention(host, el, hitOverride = null) {
 /// 关闭 `#ai-mention-pop` 浮层。
 export function closeMentionPop() {
   mentionState.open = false;
+  mentionState.mode = 'host';
   mentionState.candidates = [];
   mentionState.textNode = null;
   mentionState.atOffset = -1;
   mentionState.caretOffset = -1;
+  mentionState.slashHit = null;
+  mentionState.pathHit = null;
+  mentionState.onPick = null;
   const pop = $('#ai-mention-pop');
   if (pop) {
     pop.classList.add('hidden');
   }
   closeOverlay('ai-mention-pop');
+}
+
+/// 当前浮层模式（host / path / slash），供测试与 Esc 语义断言。
+export function mentionPopMode() {
+  return mentionState.open ? mentionState.mode : null;
 }
 
 function showMentionPop(pop) {
@@ -497,8 +786,10 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSele
     : scopeHosts;
 
   mentionState.open = true;
+  mentionState.mode = 'host';
   mentionState.query = query;
   mentionState.candidates = filtered;
+  mentionState.onPick = null;
   if (mentionState.activeIndex >= filtered.length) {
     mentionState.activeIndex = 0;
   }
@@ -616,6 +907,203 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSele
   showMentionPop(pop);
 }
 
+/// `@主机:/路径` 补全浮层：目录在前、文件在后；
+/// 每行展示文件大小 / `目录` 标 / `读取时脱敏` 黄标 / `禁止引用` 红标。
+export function renderPathPop({
+  host = null, dirPath = '', entries = [], prefix = '',
+  inScope = true, onPick = null, onAddScope = null,
+} = {}) {
+  const pop = $('#ai-mention-pop');
+  if (!pop) return;
+  const doc = pop.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  mentionState.open = true;
+  mentionState.mode = 'path';
+  mentionState.query = prefix;
+  mentionState.activeIndex = 0;
+  mentionState.onPick = onPick;
+
+  const q = String(prefix || '').toLowerCase();
+  const list = (Array.isArray(entries) ? entries : []).filter((e) => {
+    if (!q) return true;
+    return String(e.name || '').toLowerCase().startsWith(q);
+  });
+  const dirs = list.filter((e) => e.dir);
+  const files = list.filter((e) => !e.dir);
+  const ordered = [...dirs, ...files];
+  mentionState.candidates = ordered;
+
+  pop.replaceChildren?.();
+  if (!pop.replaceChildren) pop.innerHTML = '';
+
+  const hd = doc.createElement('div');
+  hd.className = 'ai-mention-hd';
+  hd.textContent = host
+    ? `@${host.label}${dirPath || ':'} · ${ordered.length} 项`
+    : '未找到对应主机';
+  pop.appendChild(hd);
+
+  if (!ordered.length) {
+    const empty = doc.createElement('div');
+    empty.className = 'ai-mention-empty';
+    empty.textContent = q ? `「${prefix}」下无匹配项` : '目录为空';
+    pop.appendChild(empty);
+  }
+
+  const mkRow = (entry, idx) => {
+    const row = doc.createElement('button');
+    row.type = 'button';
+    row.className = 'ai-mention-row ai-path-row' + (idx === mentionState.activeIndex ? ' active' : '');
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', idx === mentionState.activeIndex ? 'true' : 'false');
+    row.dataset.path = entry.path || '';
+    row.dataset.policy = entry.policy || 'allow';
+
+    const ico = doc.createElement('span');
+    ico.className = 'ai-path-ico';
+    ico.textContent = entry.dir ? '▸' : '·';
+    const nm = doc.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = entry.dir ? `${entry.name}/` : entry.name;
+    const meta = doc.createElement('span');
+    meta.className = 'meta';
+    if (entry.policy === 'deny') {
+      meta.classList.add('deny');
+      meta.textContent = '禁止引用';
+    } else if (entry.policy === 'redact') {
+      meta.classList.add('redact');
+      meta.textContent = '读取时脱敏';
+    } else if (entry.dir) {
+      meta.textContent = '目录';
+    } else {
+      meta.textContent = formatChipSize(entry.size);
+    }
+    row.appendChild(ico);
+    row.appendChild(nm);
+    row.appendChild(meta);
+    row.addEventListener('mousedown', (e) => e.preventDefault());
+    row.addEventListener('click', (e) => {
+      e.stopPropagation();
+      mentionState.onPick?.(entry, { dirPath });
+    });
+    return row;
+  };
+  ordered.forEach((entry, idx) => pop.appendChild(mkRow(entry, idx)));
+
+  // 范围外主机：显式扩权行（只保留单一 `+` 图标，文案里不再带 `+`）。
+  if (host && !inScope) {
+    const add = doc.createElement('button');
+    add.type = 'button';
+    add.className = 'ai-mention-row ai-path-add-scope';
+    const plus = doc.createElement('span');
+    plus.className = 'ai-path-plus';
+    plus.textContent = '+';
+    const nm = doc.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = `将「${host.label}」加入本会话范围并引用`;
+    add.appendChild(plus);
+    add.appendChild(nm);
+    add.title = '该主机不在当前会话范围内，不会自动扩大范围';
+    add.addEventListener('mousedown', (e) => e.preventDefault());
+    add.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeMentionPop();
+      onAddScope?.(host);
+    });
+    pop.appendChild(add);
+  }
+
+  showMentionPop(pop);
+}
+
+/// 在 `@主机:/路径` 补全浮层里选中一项（键盘 Enter 与鼠标点击共用）：
+/// - 目录：把触发词补成该目录并继续下钻（重新触发 sftp:list）
+/// - 文件：触发词换成轻量路径 chip（只带路径/大小/脱敏策略，不读内容）
+export function applyPathPickToComposer(entry, hit, el, { hostKey = '', hostName = '' } = {}) {
+  const root = composerEl(el);
+  if (!root || !entry || !hit?.textNode) return false;
+  if (entry.dir) {
+    const ok = replaceTriggerWithText(hit, `@${hit.hostLabel}:${entry.path}/`, root);
+    if (ok && typeof Event === 'function') {
+      root.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return ok;
+  }
+  const ok = replaceTriggerWithText(hit, '', root);
+  if (!ok) return false;
+  insertComposerChip({
+    kind: 'file',
+    hostKey,
+    hostName: hostName || hit.hostLabel,
+    label: entry.name,
+    path: entry.path,
+    size: entry.size ?? null,
+    policy: entry.policy || 'allow',
+    redact: entry.policy === 'redact',
+  }, root);
+  return true;
+}
+
+/// 行首 `/` 斜杠指令浮层（复用同一个 `#ai-mention-pop`）。
+export function renderSlashPop({ query = '', onPick = null, hit = null } = {}) {
+  const pop = $('#ai-mention-pop');
+  if (!pop) return;
+  const doc = pop.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const list = matchSlashCommands(query);
+  mentionState.open = true;
+  mentionState.mode = 'slash';
+  mentionState.query = query;
+  mentionState.activeIndex = 0;
+  mentionState.slashHit = hit;
+  mentionState.candidates = list;
+  mentionState.onPick = onPick;
+
+  pop.replaceChildren?.();
+  if (!pop.replaceChildren) pop.innerHTML = '';
+
+  const hd = doc.createElement('div');
+  hd.className = 'ai-mention-hd';
+  hd.textContent = '运维指令模板（↑↓ 选择 · Enter 填入 · Esc 关闭）';
+  pop.appendChild(hd);
+
+  list.forEach((cmd, idx) => {
+    const row = doc.createElement('button');
+    row.type = 'button';
+    row.className = 'ai-mention-row ai-slash-row' + (idx === mentionState.activeIndex ? ' active' : '');
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', idx === mentionState.activeIndex ? 'true' : 'false');
+    row.dataset.slash = cmd.id;
+    const nm = doc.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = cmd.name;
+    const lbl = doc.createElement('span');
+    lbl.className = 'ai-slash-label';
+    lbl.textContent = cmd.label;
+    const meta = doc.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = cmd.hint;
+    row.appendChild(nm);
+    row.appendChild(lbl);
+    row.appendChild(meta);
+    row.addEventListener('mousedown', (e) => e.preventDefault());
+    row.addEventListener('click', (e) => {
+      e.stopPropagation();
+      mentionState.onPick?.(cmd, { hit: mentionState.slashHit });
+    });
+    pop.appendChild(row);
+  });
+
+  showMentionPop(pop);
+}
+
+function formatChipSize(size) {
+  const n = Number(size);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
 /// 处理 `#ai-mention-pop` 打开时的键盘导航（↑ / ↓ / Enter / Tab / Escape）及 Backspace 整颗删除 chip。
 export function handleComposerKeydown(e, el) {
   const root = composerEl(el);
@@ -644,7 +1132,8 @@ export function handleComposerKeydown(e, el) {
         e.preventDefault();
         const chosen = mentionState.candidates[mentionState.activeIndex] || mentionState.candidates[0];
         if (chosen) {
-          mentionState.onInsert?.(chosen);
+          if (typeof mentionState.onPick === 'function') mentionState.onPick(chosen);
+          else mentionState.onInsert?.(chosen);
           return true;
         }
       } else {
@@ -704,15 +1193,81 @@ function updateMentionActiveRow() {
 }
 
 /// 绑定 contenteditable 编辑器的基础事件（input / composition / paste）。
-export function bindComposerEvents(el, { onInput, getScopeHosts, onOpenScope } = {}) {
+/// P1 起额外支持三种浮层：`@主机`、`@主机:/路径` 实时补全、行首 `/` 斜杠指令。
+export function bindComposerEvents(el, {
+  onInput, getScopeHosts, onOpenScope,
+  getHostByLabel, loadPathRows, pickPathEntry, addScopeForHost,
+} = {}) {
   const root = composerEl(el);
   if (!root || root._composerBound) return;
   root._composerBound = true;
 
   syncComposerState(root);
+  let pathSeq = 0;
+
+  const checkPath = async (hit) => {
+    if (!hit || typeof getHostByLabel !== 'function' || typeof loadPathRows !== 'function') return false;
+    const found = getHostByLabel(hit.hostLabel);
+    if (!found) return false;
+    // 主库里的主机只有 name/host 字段，补全浮层与扩权行统一按 label 取展示名。
+    const host = found.label
+      ? found
+      : { ...found, label: found.name || found.hostKey || found.host || hit.hostLabel };
+    const seq = ++pathSeq;
+    let payload = null;
+    try {
+      payload = await loadPathRows(host, hit.dir || '');
+    } catch {
+      payload = null;
+    }
+    if (seq !== pathSeq) return true;
+    if (!payload) {
+      // 主机未连接时不开浮层：保留手打路径，发送前仍会走路径守卫。
+      if (isMentionPopOpen() && mentionPopMode() === 'path') closeMentionPop();
+      return true;
+    }
+    renderPathPop({
+      host,
+      dirPath: payload.dir || hit.dir || '',
+      entries: payload.entries || [],
+      prefix: hit.prefix || '',
+      inScope: payload.inScope !== false,
+      // 契约：范围外的显式扩权行是「加入本会话范围并引用」——加完范围要把该主机
+      // 直接换成一枚 @chip 落在草稿里，否则用户点完还得自己再打一遍 @主机。
+      onAddScope: (h) => {
+        addScopeForHost?.(h);
+        insertChipAtMention(h, root, hit);
+        onInput?.();
+      },
+      onPick: (entry, ctx) => {
+        pickPathEntry?.(entry, { ...ctx, host, hit });
+      },
+    });
+    return true;
+  };
 
   const checkMention = () => {
-    if (isComposing || typeof getScopeHosts !== 'function') return;
+    if (isComposing) return;
+    // 冒号后的空格自动吞掉（`@host:  /etc` → `@host:/etc`）
+    trimPathSpaces(root);
+    const slashHit = detectSlashAtCursor(root);
+    if (slashHit) {
+      renderSlashPop({
+        query: slashHit.query,
+        hit: slashHit,
+        onPick: (cmd, ctx) => {
+          applySlashTemplate(cmd, root, ctx?.hit || slashHit);
+          onInput?.();
+        },
+      });
+      return;
+    }
+    const pathHit = detectPathAtCursor(root);
+    if (pathHit) {
+      checkPath(pathHit);
+      return;
+    }
+    if (typeof getScopeHosts !== 'function') return;
     const hit = detectMentionAtCursor(root);
     if (!hit) {
       if (isMentionPopOpen()) closeMentionPop();
@@ -764,4 +1319,18 @@ export function bindComposerEvents(el, { onInput, getScopeHosts, onOpenScope } =
       onInput?.();
     }
   });
+}
+
+/// 把 `@host:` 后面多余的空格删掉（只作用于最后一个文本节点）。
+function trimPathSpaces(root) {
+  const kids = root.childNodes || root.children || [];
+  for (let i = kids.length - 1; i >= 0; i--) {
+    const node = kids[i];
+    if (!node) continue;
+    if (node.nodeType !== 3) return;
+    const raw = String(node.nodeValue ?? '');
+    const m = /(@[^\s:@]{1,64}:)[ \t]+$/.exec(raw);
+    if (m) node.nodeValue = m[1];
+    return;
+  }
 }

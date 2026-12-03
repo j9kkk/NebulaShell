@@ -190,6 +190,7 @@ const TOAST_ICONS = { success: 'checkCircle', error: 'xCircle', warn: 'alert', i
 
 /// opts.action = { label, run }:提示里带一个按钮(如「在文件夹中显示」),点了即关闭提示;
 /// 带按钮的提示默认停留 10 秒,opts.duration 可改。
+/// opts.countdown = true:同时渲染「10s」倒计时,让撤销窗口的剩余时间可见(仅 action 场景用)。
 export function toast(msg, type = '', opts = {}) {
   const el = document.createElement('div');
   el.className = 'toast ' + type;
@@ -201,19 +202,37 @@ export function toast(msg, type = '', opts = {}) {
   body.textContent = msg;
   el.appendChild(iconEl); el.appendChild(body);
   const action = opts?.action;
+  const total = opts?.duration ?? (action ? 10000 : 6000);
+  let timer = null;
+  const close = () => {
+    if (timer) clearInterval(timer);
+    el.remove();
+  };
+  if (opts?.countdown && total >= 1000) {
+    const count = document.createElement('span');
+    count.className = 'toast-count';
+    count.textContent = `${Math.round(total / 1000)}s`;
+    el.appendChild(count);
+    let left = Math.round(total / 1000);
+    timer = setInterval(() => {
+      left -= 1;
+      if (left <= 0) { close(); return; }
+      count.textContent = `${left}s`;
+    }, 1000);
+  }
   if (action?.label && typeof action.run === 'function') {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'toast-action';
     button.textContent = action.label;
     button.addEventListener('click', () => {
-      el.remove();
+      close();
       Promise.resolve().then(action.run).catch((e) => toast(e?.message || String(e), 'error'));
     });
     el.appendChild(button);
   }
   $('#toasts').appendChild(el);
-  setTimeout(() => el.remove(), opts?.duration ?? (action ? 10000 : 6000));
+  setTimeout(close, total);
 }
 
 /// 复制文本到剪贴板:优先 async Clipboard API,被拒时退回 execCommand('copy')。

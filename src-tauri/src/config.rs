@@ -23,7 +23,7 @@ fn defaults() -> Value {
         "history": [],
         "settings": {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
-            "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180 },
+            "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
             "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000 },
             // 会话日志:自动记录默认关;dir 空 = 主目录下 NebulaShell-logs;
             // format: text(纯文本,可读) | raw(原始终端流,可回放);时间戳仅对 text 生效;
@@ -807,6 +807,11 @@ impl Store {
         if data["settings"]["ai"]["models"].is_null() {
             data["settings"]["ai"]["models"] = json!([]);
         }
+        // 会话历史上限(2026-12,P1):老配置补默认 100,越界值夹到 20..=500。
+        // 写入端也钳一次,配置被手改成 5 时前后端仍按 20 走。
+        let raw_max = data["settings"]["ai"]["maxThreads"].as_i64();
+        let clamped = crate::ai_threads::clamp_max_threads(raw_max);
+        data["settings"]["ai"]["maxThreads"] = json!(clamped);
         if let Some(obj) = data["settings"]["ai"].as_object_mut() {
             obj.remove("temperature");
         }

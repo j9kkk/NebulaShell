@@ -71,6 +71,15 @@ class FakeNode {
     }
     return child;
   }
+  replaceChild(newNode, oldNode) {
+    const idx = this.children.indexOf(oldNode);
+    if (idx >= 0) {
+      newNode.parentNode = this;
+      this.children.splice(idx, 1, newNode);
+      oldNode.parentNode = null;
+    }
+    return oldNode;
+  }
   get nextSibling() {
     if (!this.parentNode) return null;
     const idx = this.parentNode.children.indexOf(this);
@@ -149,7 +158,14 @@ async function setupComposer() {
 
   const code = await readFile(new URL('../src/modules/ai-composer.js', import.meta.url), 'utf8');
   const mod = new vm.SourceTextModule(code, { context });
-  await mod.link((spec) => ({ './core.js': core, './overlay-manager.js': overlayMgr }[spec]));
+  // `/` 斜杠指令模板是独立的纯数据模块：直接按同源加载，避免在测试里复制一份。
+  const slash = new vm.SourceTextModule(
+    await readFile(new URL('../src/shared/ai-slash.js', import.meta.url), 'utf8'),
+    { context },
+  );
+  await slash.link(() => {});
+  await slash.evaluate();
+  await mod.link((spec) => ({ './core.js': core, './overlay-manager.js': overlayMgr, '../shared/ai-slash.js': slash }[spec]));
   await mod.evaluate();
   return { composer: mod.namespace, input, pop, doc };
 }
@@ -169,6 +185,83 @@ test('ai-composer: 纯文本读写、清空、data-empty 与草稿往返 (P3)', 
   composer.clearComposer(input);
   assert.equal(input.dataset.empty, '1');
   assert.equal(composer.getComposerText(input), '');
+});
+
+test('ai-composer: `@主机:/路径` 补全浮层展示大小/目录/脱敏/禁止，扩权行只有一个 + (D2-1)', async () => {
+  const { composer, input, pop } = await setupComposer();
+  const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
+  composer.renderPathPop({
+    host,
+    dirPath: '/etc/nginx',
+    prefix: '',
+    inScope: false,
+    entries: [
+      { name: 'conf.d', dir: true, path: '/etc/nginx/conf.d' },
+      { name: 'nginx.conf', dir: false, size: 3120, path: '/etc/nginx/nginx.conf', policy: 'allow' },
+      { name: '.env.production', dir: false, size: 512, path: '/etc/nginx/.env.production', policy: 'redact' },
+      { name: 'id_ed25519', dir: false, size: 411, path: '/etc/nginx/id_ed25519', policy: 'deny' },
+    ],
+    onPick: () => {},
+    onAddScope: () => {},
+  });
+  assert.equal(pop.classList.contains('hidden'), false, '浮层展开');
+  assert.equal(composer.mentionPopMode(), 'path');
+  const rows = pop.querySelectorAll('.ai-mention-row');
+  // 目录排在文件前面
+  assert.match(rows[0].textContent, /conf\.d\/.*目录/);
+  assert.match(rows[1].textContent, /nginx\.conf.*3\.0 KB/);
+  assert.match(rows[2].textContent, /读取时脱敏/);
+  assert.match(rows[3].textContent, /禁止引用/);
+  // 范围外主机：显式扩权行只有一个 `+` 图标，文案里不再带 `+`（杜绝「+ + 将…」）
+  const addRow = rows.find((r) => r.classList.contains('ai-path-add-scope'));
+  assert.ok(addRow, '范围外主机给出显式扩权行');
+  const plus = addRow.children.find((c) => c.classList.contains('ai-path-plus'));
+  assert.equal(plus.textContent, '+');
+  assert.equal(addRow.textContent, '+将「edge-hk-01」加入本会话范围并引用');
+  assert.ok(!addRow.textContent.includes('+ +'), '不会渲染成双加号');
+});
+
+test('ai-composer: `@host:` 触发路径补全，选中文件插入轻量路径 chip（不读内容）', async () => {
+  const { composer, input, pop } = await setupComposer();
+  composer.setComposerText('@edge-hk-01:/var/ng', input);
+  const textNode = input.children[0];
+  const hit = composer.detectPathAtCursor(input);
+  // 无 selection 环境退化到最后一个文本节点末尾
+  assert.ok(hit, '识别出 @主机:/路径 触发点');
+  assert.equal(hit.hostLabel, 'edge-hk-01');
+  assert.equal(hit.path, '/var/ng');
+  assert.equal(hit.dir, '/var/');
+  assert.equal(hit.prefix, 'ng');
+
+  const ok = composer.applyPathPickToComposer(
+    { name: 'nginx.conf', dir: false, size: 3120, path: '/var/nginx.conf', policy: 'redact' },
+    { ...hit, textNode, atOffset: 0 },
+    input,
+    { hostKey: 'h-edge', hostName: 'edge-hk-01' },
+  );
+  assert.equal(ok, true);
+  const chips = composer.getComposerChips(input);
+  assert.equal(chips.length, 1);
+  assert.equal(chips[0].kind, 'file');
+  assert.equal(chips[0].path, '/var/nginx.conf');
+  assert.equal(chips[0].redact, true, 'Redact 档 chip 带盾牌标记');
+  assert.equal(composer.getComposerText(input), '@edge-hk-01:/var/nginx.conf ', 'chip 序列化为路径文本，尾部留一个空格便于继续追问');
+  assert.equal(pop.classList.contains('hidden'), true, '选完收起浮层');
+});
+
+test('ai-composer: 行首 `/` 填模板（不自动发送），↑↓ 只动候选索引 (D2-5)', async () => {
+  const { composer, input, pop } = await setupComposer();
+  composer.bindComposerEvents(input, { getScopeHosts: () => [] });
+  composer.setComposerText('/', input);
+  input.listeners.get('input')?.();
+  assert.equal(composer.mentionPopMode(), 'slash');
+  const rows = pop.querySelectorAll('.ai-mention-row');
+  assert.equal(rows.length, 5, '5 个运维斜杠指令');
+  composer.handleComposerKeydown({ key: 'ArrowDown', preventDefault() {} }, input);
+  composer.handleComposerKeydown({ key: 'Enter', shiftKey: false, preventDefault() {} }, input);
+  const text = composer.getComposerText(input);
+  assert.match(text, /^请分析以下日志/, '回车填入 /log 模板而不是发送');
+  assert.equal(composer.isMentionPopOpen(), false);
 });
 
 test('ai-composer: 含内联 chip 的分段序列化、mentions 提取与 scope 失效灰化 (F10/F11/F13/F21)', async () => {

@@ -229,17 +229,23 @@ export function syncComposerScopeCheck() {
   const warnText = $('#ai-chip-warn-text');
   const sendBtn = $('#ai-send');
 
-  if (warnEl) {
+  // 凭据脱敏提示条占着同一条 warn 时，不要被范围检查覆盖（两者语义不同）。
+  const secretMode = warnEl?.dataset?.mode === 'secret' && !warnEl.classList.contains('hidden');
+  if (warnEl && !secretMode) {
     const show = outCount > 0;
+    warnEl.dataset.mode = 'scope';
     warnEl.classList.toggle('hidden', !show);
     if (show) warnEl.removeAttribute('hidden');
     else warnEl.setAttribute('hidden', '');
+    $('#ai-chip-warn-acts-scope')?.classList?.toggle('hidden', !show);
+    // 范围阻断时凭据模式的两个按钮必须收起：同一条提示条只能有一组动作。
+    if (show) $('#ai-chip-warn-acts-secret')?.classList?.add('hidden');
     if (warnText && show) {
       const names = [...new Set(outLabels)].map((n) => `@${n}`).join('、');
       warnText.textContent = `${names} 已不在允许范围`;
     }
   }
-  if (sendBtn && !state.aiReq && !threadBusy(thread)) {
+  if (sendBtn && !state.aiReq && !threadBusy(thread) && !secretMode) {
     sendBtn.disabled = outCount > 0;
   }
   return outCount;
