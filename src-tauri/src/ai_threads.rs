@@ -432,7 +432,10 @@ mod tests {
 
     #[test]
     fn export_name_is_filesystem_safe() {
-        assert_eq!(export_default_name("nginx / 503: 排查"), "nginx - 503- 排查.md");
+        assert_eq!(
+            export_default_name("nginx / 503: 排查"),
+            "nginx - 503- 排查.md"
+        );
         assert_eq!(export_default_name("   "), "ai-thread.md");
     }
 }

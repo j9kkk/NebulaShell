@@ -125,7 +125,9 @@ impl EditSpec {
             ));
         }
         if text_mode && spec.replace.is_none() {
-            return Err(EditError::Invalid("提供 search 时必须同时提供 replace".to_string()));
+            return Err(EditError::Invalid(
+                "提供 search 时必须同时提供 replace".to_string(),
+            ));
         }
         if range_mode && (spec.start_line.is_none() || spec.end_line.is_none()) {
             return Err(EditError::Invalid(
@@ -229,7 +231,13 @@ fn lines_of(text: &str) -> Vec<&str> {
     text.split('\n').collect()
 }
 
-fn push_rows(rows: &mut Vec<DiffRow>, truncated: &mut bool, kind: &'static str, start: usize, lines: &[&str]) {
+fn push_rows(
+    rows: &mut Vec<DiffRow>,
+    truncated: &mut bool,
+    kind: &'static str,
+    start: usize,
+    lines: &[&str],
+) {
     for (i, line) in lines.iter().enumerate() {
         if rows.len() >= DIFF_ROW_MAX {
             *truncated = true;
@@ -373,7 +381,8 @@ pub fn diff_text_from(
     truncated: bool,
 ) -> String {
     let old_start = rows.first().map(|r| r.ln).unwrap_or(1);
-    let mut out = format!("--- a{path}\n+++ b{path}\n@@ -{old_start},{removed} +{old_start},{added} @@\n");
+    let mut out =
+        format!("--- a{path}\n+++ b{path}\n@@ -{old_start},{removed} +{old_start},{added} @@\n");
     for r in rows {
         out.push(if r.kind == "del" { '-' } else { '+' });
         out.push_str(&r.text);
@@ -386,7 +395,13 @@ pub fn diff_text_from(
 }
 
 pub fn diff_text(path: &str, change: &Change) -> String {
-    diff_text_from(path, &change.rows, change.added, change.removed, change.truncated)
+    diff_text_from(
+        path,
+        &change.rows,
+        change.added,
+        change.removed,
+        change.truncated,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -414,14 +429,19 @@ async fn load(io: &dyn EditIo, real: &str) -> Result<(FileMeta, Vec<u8>, String)
     guard_path(real)?;
     let meta = io.stat(real).await.map_err(|e| {
         let lower = e.to_ascii_lowercase();
-        if lower.contains("no such file") || lower.contains("nosuchfile") || lower.contains("not found") {
+        if lower.contains("no such file")
+            || lower.contains("nosuchfile")
+            || lower.contains("not found")
+        {
             EditError::NotFound(real.to_string())
         } else {
             EditError::Io(e)
         }
     })?;
     if meta.is_dir {
-        return Err(EditError::Invalid(format!("{real} 是目录，不能用 edit_file 修改")));
+        return Err(EditError::Invalid(format!(
+            "{real} 是目录，不能用 edit_file 修改"
+        )));
     }
     if meta.size as usize > EDIT_MAX {
         return Err(EditError::TooLarge(real.to_string()));
@@ -438,9 +458,8 @@ async fn load(io: &dyn EditIo, real: &str) -> Result<(FileMeta, Vec<u8>, String)
 }
 
 fn decode(bytes: &[u8], real: &str) -> Result<String, EditError> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| {
-        EditError::Invalid(format!("{real} 不是 UTF-8 文本，无法按文本修改"))
-    })
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| EditError::Invalid(format!("{real} 不是 UTF-8 文本，无法按文本修改")))
 }
 
 /// 预演：只读，返回 diff / 权限 / 原文件与写后 SHA256 / 备份路径。
@@ -531,9 +550,15 @@ pub struct RolledBack {
 }
 
 /// 回滚：当前 SHA256 必须仍等于刚写入的值，否则说明外部又改过，拒绝覆盖。
-pub async fn rollback(io: &dyn EditIo, real: &str, written_sha: &str) -> Result<RolledBack, EditError> {
+pub async fn rollback(
+    io: &dyn EditIo,
+    real: &str,
+    written_sha: &str,
+) -> Result<RolledBack, EditError> {
     if written_sha.is_empty() {
-        return Err(EditError::Invalid("缺少写入时的 SHA256，无法校验回滚".to_string()));
+        return Err(EditError::Invalid(
+            "缺少写入时的 SHA256，无法校验回滚".to_string(),
+        ));
     }
     let (_, current, current_sha) = load(io, real).await?;
     let _ = current;
@@ -543,9 +568,10 @@ pub async fn rollback(io: &dyn EditIo, real: &str, written_sha: &str) -> Result<
         )));
     }
     let backup = backup_path(real);
-    let backup_meta = io.stat(&backup).await.map_err(|_| {
-        EditError::Io(format!("备份文件不存在：{backup}，无法回滚"))
-    })?;
+    let backup_meta = io
+        .stat(&backup)
+        .await
+        .map_err(|_| EditError::Io(format!("备份文件不存在：{backup}，无法回滚")))?;
     let original = io.read(&backup).await.map_err(EditError::Io)?;
     write_atomic(io, real, &original, backup_meta.mode)
         .await
@@ -617,7 +643,10 @@ mod tests {
             })
         }
         async fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-            Ok(self.get(path).ok_or_else(|| format!("no such file {path}"))?.0)
+            Ok(self
+                .get(path)
+                .ok_or_else(|| format!("no such file {path}"))?
+                .0)
         }
         async fn write(&self, path: &str, data: &[u8], mode: Option<u32>) -> Result<(), String> {
             self.files
@@ -643,7 +672,8 @@ mod tests {
         }
     }
 
-    const CONF: &str = "user nginx;\nworker_processes auto;\nevents {\n    worker_connections  1024;\n}\n";
+    const CONF: &str =
+        "user nginx;\nworker_processes auto;\nevents {\n    worker_connections  1024;\n}\n";
 
     fn text_spec() -> EditSpec {
         EditSpec {
@@ -729,8 +759,9 @@ mod tests {
         assert!(both.message().contains("二选一"));
         let none = EditSpec::from_args(&serde_json::json!({ "path": "/etc/x" })).unwrap_err();
         assert!(none.message().contains("缺少修改方式"));
-        let only_start = EditSpec::from_args(&serde_json::json!({ "startLine": 3, "content": "x" }))
-            .unwrap_err();
+        let only_start =
+            EditSpec::from_args(&serde_json::json!({ "startLine": 3, "content": "x" }))
+                .unwrap_err();
         assert!(only_start.message().contains("startLine"));
     }
 
@@ -738,7 +769,9 @@ mod tests {
     async fn preview_reports_mode_and_detects_binary_and_oversize() {
         let io = MemIo::default();
         io.put("/etc/nginx/nginx.conf", CONF, 0o644);
-        let pv = preview(&io, "/etc/nginx/nginx.conf", &text_spec()).await.unwrap();
+        let pv = preview(&io, "/etc/nginx/nginx.conf", &text_spec())
+            .await
+            .unwrap();
         assert_eq!(mode_display(pv.mode), "0644");
         assert_eq!(pv.old_sha.len(), 64);
         assert_eq!(pv.new_sha.len(), 64);
@@ -746,19 +779,27 @@ mod tests {
         assert_eq!(pv.backup, "/etc/nginx/nginx.conf.bak");
 
         io.put("/etc/blob.bin", "abc\0\0def", 0o600);
-        let err = preview(&io, "/etc/blob.bin", &text_spec()).await.unwrap_err();
+        let err = preview(&io, "/etc/blob.bin", &text_spec())
+            .await
+            .unwrap_err();
         assert!(matches!(err, EditError::Binary(_)));
 
         let big = "x".repeat(EDIT_MAX + 8);
         io.put("/etc/big.conf", &big, 0o644);
-        let err = preview(&io, "/etc/big.conf", &text_spec()).await.unwrap_err();
+        let err = preview(&io, "/etc/big.conf", &text_spec())
+            .await
+            .unwrap_err();
         assert!(matches!(err, EditError::TooLarge(_)), "{err:?}");
     }
 
     #[test]
     fn deny_paths_are_rejected_before_any_io() {
         // 密钥/凭据类路径：连 stat 都不做就该拒绝。
-        for p in ["/root/.ssh/id_rsa", "~/.ssh/config", "/home/u/.aws/credentials"] {
+        for p in [
+            "/root/.ssh/id_rsa",
+            "~/.ssh/config",
+            "/home/u/.aws/credentials",
+        ] {
             assert!(matches!(guard_path(p), Err(EditError::Denied(_))), "{p}");
         }
         assert!(guard_path("/etc/nginx/nginx.conf").is_ok());
@@ -770,9 +811,15 @@ mod tests {
         io.put("/etc/nginx/nginx.conf", CONF, 0o640);
         let spec = text_spec();
         let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
-        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
-            .await
-            .unwrap();
+        let done = apply(
+            &io,
+            "/etc/nginx/nginx.conf",
+            &spec,
+            &pv.old_sha,
+            &pv.new_sha,
+        )
+        .await
+        .unwrap();
         assert_eq!(done.written_sha, pv.new_sha);
         assert_eq!(done.previous_sha, pv.old_sha);
         assert_eq!(mode_display(done.mode), "0640");
@@ -792,12 +839,21 @@ mod tests {
         let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
         // 预演之后另一个管理员改了文件 → 当前 SHA 不再等于预览值。
         io.set_raw("/etc/nginx/nginx.conf", b"user nobody;\n");
-        let err = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
-            .await
-            .unwrap_err();
+        let err = apply(
+            &io,
+            "/etc/nginx/nginx.conf",
+            &spec,
+            &pv.old_sha,
+            &pv.new_sha,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, EditError::Conflict(_)), "{err:?}");
         assert!(err.message().contains("已被修改"));
-        assert!(!io.paths().iter().any(|p| p.ends_with(".bak")), "竞态拒绝时不得留下 .bak");
+        assert!(
+            !io.paths().iter().any(|p| p.ends_with(".bak")),
+            "竞态拒绝时不得留下 .bak"
+        );
         assert_eq!(
             String::from_utf8(io.get("/etc/nginx/nginx.conf").unwrap().0).unwrap(),
             "user nobody;\n",
@@ -821,16 +877,26 @@ mod tests {
         io.put("/etc/nginx/nginx.conf", CONF, 0o640);
         let spec = text_spec();
         let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
-        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
-            .await
-            .unwrap();
+        let done = apply(
+            &io,
+            "/etc/nginx/nginx.conf",
+            &spec,
+            &pv.old_sha,
+            &pv.new_sha,
+        )
+        .await
+        .unwrap();
         let back = rollback(&io, "/etc/nginx/nginx.conf", &done.written_sha)
             .await
             .unwrap();
         assert_eq!(back.restored_sha, pv.old_sha);
         assert_eq!(mode_display(back.mode), "0640");
         let (now, mode) = io.get("/etc/nginx/nginx.conf").unwrap();
-        assert_eq!(String::from_utf8(now).unwrap(), CONF, "回滚必须恢复原文件内容");
+        assert_eq!(
+            String::from_utf8(now).unwrap(),
+            CONF,
+            "回滚必须恢复原文件内容"
+        );
         assert_eq!(mode, Some(0o640), "回滚必须恢复原权限");
     }
 
@@ -840,9 +906,15 @@ mod tests {
         io.put("/etc/nginx/nginx.conf", CONF, 0o644);
         let spec = text_spec();
         let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
-        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
-            .await
-            .unwrap();
+        let done = apply(
+            &io,
+            "/etc/nginx/nginx.conf",
+            &spec,
+            &pv.old_sha,
+            &pv.new_sha,
+        )
+        .await
+        .unwrap();
         io.set_raw("/etc/nginx/nginx.conf", b"# someone else edited\n");
         let err = rollback(&io, "/etc/nginx/nginx.conf", &done.written_sha)
             .await
@@ -928,12 +1000,25 @@ mod tests {
         io.put("/etc/nginx/nginx.conf", CONF, 0o640);
         let spec = text_spec();
         let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
-        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
-            .await
-            .unwrap();
+        let done = apply(
+            &io,
+            "/etc/nginx/nginx.conf",
+            &spec,
+            &pv.old_sha,
+            &pv.new_sha,
+        )
+        .await
+        .unwrap();
         assert_eq!(done.written_sha, pv.new_sha);
-        let residue: Vec<String> = io.paths().into_iter().filter(|p| p.ends_with(".tmp")).collect();
-        assert!(residue.is_empty(), "原子写入后不能留下临时文件：{residue:?}");
+        let residue: Vec<String> = io
+            .paths()
+            .into_iter()
+            .filter(|p| p.ends_with(".tmp"))
+            .collect();
+        assert!(
+            residue.is_empty(),
+            "原子写入后不能留下临时文件：{residue:?}"
+        );
         let (bak, bak_mode) = io.get("/etc/nginx/nginx.conf.bak").expect(".bak 必须生成");
         assert_eq!(String::from_utf8(bak).unwrap(), CONF);
         assert_eq!(bak_mode, Some(0o640));
@@ -947,9 +1032,15 @@ mod tests {
         io.put("/etc/nginx/nginx.conf", CONF, 0o640);
         let spec = text_spec();
         let pv = preview(&io, "/etc/nginx/nginx.conf", &spec).await.unwrap();
-        let done = apply(&io, "/etc/nginx/nginx.conf", &spec, &pv.old_sha, &pv.new_sha)
-            .await
-            .unwrap();
+        let done = apply(
+            &io,
+            "/etc/nginx/nginx.conf",
+            &spec,
+            &pv.old_sha,
+            &pv.new_sha,
+        )
+        .await
+        .unwrap();
         let (now, mode) = io.get("/etc/nginx/nginx.conf").unwrap();
         assert!(String::from_utf8(now).unwrap().contains("4096"));
         assert_eq!(mode, Some(0o640), "回落路径也要保留原权限");

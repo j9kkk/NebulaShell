@@ -76,7 +76,11 @@ fn threads_ipc_saves_lists_deletes_and_clears() {
     assert_eq!(data["data"]["threads"].as_array().unwrap().len(), 0);
     assert_eq!(data["data"]["maxThreads"], json!(100), "缺省上限 100");
 
-    let saved = invoke(&state, "ai:threadsSave", json!({ "thread": thread("t1", "排查 502") }));
+    let saved = invoke(
+        &state,
+        "ai:threadsSave",
+        json!({ "thread": thread("t1", "排查 502") }),
+    );
     assert_eq!(saved["data"]["saved"], json!(true));
     assert_eq!(saved["data"]["evicted"].as_array().unwrap().len(), 0);
 
@@ -115,7 +119,11 @@ fn threads_ipc_saves_lists_deletes_and_clears() {
     for t in [pinned, with_hist, empty] {
         invoke(&state, "ai:threadsSave", json!({ "thread": t }));
     }
-    let cleared = invoke(&state, "ai:threadsClear", json!({ "mode": "empty", "keepId": "hist" }));
+    let cleared = invoke(
+        &state,
+        "ai:threadsClear",
+        json!({ "mode": "empty", "keepId": "hist" }),
+    );
     assert_eq!(cleared["data"]["removed"], json!(1), "只清理空会话");
     let after = invoke(&state, "ai:threads", json!({}));
     let ids: Vec<String> = after["data"]["threads"]
@@ -128,7 +136,11 @@ fn threads_ipc_saves_lists_deletes_and_clears() {
     assert!(ids.contains(&"hist".to_string()));
     assert!(!ids.contains(&"empty".to_string()));
 
-    let unpinned = invoke(&state, "ai:threadsClear", json!({ "mode": "unpinned", "keepId": "pin" }));
+    let unpinned = invoke(
+        &state,
+        "ai:threadsClear",
+        json!({ "mode": "unpinned", "keepId": "pin" }),
+    );
     assert_eq!(unpinned["data"]["removed"], json!(1), "非置顶被清掉");
     let all = invoke(&state, "ai:threadsClear", json!({ "mode": "all" }));
     assert_eq!(all["data"]["removed"], json!(1));
@@ -139,7 +151,11 @@ fn threads_ipc_saves_lists_deletes_and_clears() {
 #[test]
 fn threads_save_redacts_secrets_on_disk() {
     let (state, dir) = mock_state("redact");
-    invoke(&state, "ai:threadsSave", json!({ "thread": thread("t1", "口令") }));
+    invoke(
+        &state,
+        "ai:threadsSave",
+        json!({ "thread": thread("t1", "口令") }),
+    );
     // 队列是去抖落盘的：这里直接触发一次同步刷盘，断言真正写进磁盘的内容。
     state.ai_threads.flush_now();
     let path = state.ai_threads.path();
@@ -152,15 +168,28 @@ fn threads_save_redacts_secrets_on_disk() {
 fn settings_save_persists_max_threads_and_threads_reports_it() {
     let (state, dir) = mock_state("maxthreads");
     // 白名单必须接受合法值
-    let saved = state.store.save_settings(&json!({ "ai": { "maxThreads": 64 } })).unwrap();
+    let saved = state
+        .store
+        .save_settings(&json!({ "ai": { "maxThreads": 64 } }))
+        .unwrap();
     assert_eq!(saved["ai"]["maxThreads"], json!(64));
     let listed = invoke(&state, "ai:threads", json!({}));
-    assert_eq!(listed["data"]["maxThreads"], json!(64), "生效上限跟设置一致");
+    assert_eq!(
+        listed["data"]["maxThreads"],
+        json!(64),
+        "生效上限跟设置一致"
+    );
 
     // 越界钳制：低于 20 / 高于 500
-    let low = state.store.save_settings(&json!({ "ai": { "maxThreads": 3 } })).unwrap();
+    let low = state
+        .store
+        .save_settings(&json!({ "ai": { "maxThreads": 3 } }))
+        .unwrap();
     assert_eq!(low["ai"]["maxThreads"], json!(20));
-    let high = state.store.save_settings(&json!({ "ai": { "maxThreads": 9000 } })).unwrap();
+    let high = state
+        .store
+        .save_settings(&json!({ "ai": { "maxThreads": 9000 } }))
+        .unwrap();
     assert_eq!(high["ai"]["maxThreads"], json!(500));
     assert_eq!(
         invoke(&state, "ai:threads", json!({}))["data"]["maxThreads"],
@@ -176,7 +205,11 @@ fn guard_path_and_redact_ipc_share_the_rust_policy() {
     let single = invoke(&state, "ai:guard-path", json!({ "path": "/etc/shadow" }));
     assert_eq!(single["data"]["policy"], json!("deny"));
     let home_key = invoke(&state, "ai:guard-path", json!({ "path": "~/.ssh/id_rsa" }));
-    assert_eq!(home_key["data"]["policy"], json!("deny"), "~ 开头的私钥同样是 Deny");
+    assert_eq!(
+        home_key["data"]["policy"],
+        json!("deny"),
+        "~ 开头的私钥同样是 Deny"
+    );
 
     let batch = invoke(
         &state,
@@ -219,7 +252,10 @@ fn threads_export_writes_markdown_through_test_hook() {
         json!({ "markdown": "# 排查记录\n\n- nginx 502", "defaultName": "排查.md" }),
     );
     std::env::remove_var("NEBULA_TEST_SAVE_PATH");
-    assert_eq!(res["data"]["path"], json!(out.to_string_lossy().to_string()));
+    assert_eq!(
+        res["data"]["path"],
+        json!(out.to_string_lossy().to_string())
+    );
     assert!(std::fs::read_to_string(&out).unwrap().contains("nginx 502"));
 
     let empty = invoke(&state, "ai:threadsExport", json!({ "markdown": "" }));
