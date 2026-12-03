@@ -11,7 +11,7 @@ import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } fro
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
-import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, redactComposerDraft, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, redactComposerDraft, redactTextViaIpc, takePendingSecretSend, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
 import { referenceHostPaths, referenceMetricsForHost, referenceTerminalText } from './ai-reference.js';
 import {
   clickFromMenu, closeModeMenu, closeTargetMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown,
@@ -22,8 +22,9 @@ import {
 } from './ai-composer.js';
 import { hostKeyOf, hostLabelOf } from '../shared/ai-target-state.js';
 import {
-  getScopeMentionHosts, getTargetMenuData, pruneDroppedScope, refreshAgentHostBar, removeOutChipsFromComposer,
-  resetExpandedFoldersForMenu, restoreOutChipsToScope, syncComposerScopeCheck, targetMenuHandlers,
+  applyScopeSelection, getScopeMentionHosts, getTargetMenuData, pruneDroppedScope, redrawTargetMenu,
+  refreshAgentHostBar, removeOutChipsFromComposer, resetExpandedFoldersForMenu, restoreOutChipsToScope,
+  syncComposerScopeCheck, targetMenuHandlers,
 } from './ai-agent-run.js';
 import { clearThreadLinks, handleLinkSessionStatus, markLinkSessionClosed, setLinksChangeHandler } from './ai-links.js';
 import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
@@ -1004,31 +1005,55 @@ export function bindEvents() {
       });
     },
     // 越界主机不静默扩 scope：由浮层底部的显式扩权行触发这里。
-    addScopeForHost: (host) => {
+    // 扩权走与范围选择器完全相同的 applyScopeSelection（linkHosts + 授权复位 +
+    // 禁止 AI 主机拦截 + 落盘），并在这里再拦一次 aiAccess === 'deny' 的主机。
+    addScopeForHost: async (host) => {
       const th = activeAiThread();
       const key = host ? hostKeyOf(host) : '';
-      if (!th || !key) return;
-      const cur = Array.isArray(th.scope) ? th.scope : [];
-      if (cur.includes(key)) return;
-      th.scope = [...cur, key];
+      if (!th || !key) return false;
+      if (host.aiAccess === 'deny') {
+        toast(`${hostLabelOf(host) || host.name || key} 已禁止 AI 访问，无法加入范围`, 'warn');
+        return false;
+      }
+      const cur = Array.isArray(th.scope) ? [...th.scope] : [];
+      if (cur.includes(key)) return true;
+      await applyScopeSelection(th, [...cur, key]);
+      if (!Array.isArray(th.scope) || !th.scope.includes(key)) return false;
       th.hostId = th.hostId || key;
       th.hostName = th.hostName || (hostLabelOf(host) || host.name || null);
+      scheduleThreadPersist?.(th);
       refreshThreadUi();
+      refreshAgentHostBar();
+      redrawTargetMenu();
       syncComposerScopeCheck();
       toast(`已把「${hostLabelOf(host) || host.name || key}」加入本会话范围`, 'success');
+      return true;
     },
   });
   $('#ai-chip-warn-restore')?.addEventListener('click', () => restoreOutChipsToScope());
   $('#ai-chip-warn-remove')?.addEventListener('click', () => removeOutChipsFromComposer());
   // D2-3 凭据守卫二选一：自动脱敏后发送（推荐）/ 仍按原文发送。
-  $('#ai-chip-warn-redact')?.addEventListener('click', () => {
-    const n = redactComposerDraft();
+  // 诊断这类非草稿文本会暂存待发内容（takePendingSecretSend），优先按它发送。
+  $('#ai-chip-warn-redact')?.addEventListener('click', async () => {
+    const pending = takePendingSecretSend();
     hideAiChipWarn();
+    if (pending) {
+      const r = await redactTextViaIpc(pending.text);
+      if (r.count > 0) toast(`已脱敏 ${r.count} 处凭据后发送`, 'info');
+      aiSend(r.text, pending.mode, { ...(pending.opts || {}), secretAck: true });
+      return;
+    }
+    const n = await redactComposerDraft();
     if (n > 0) toast(`已脱敏 ${n} 处凭据后发送`, 'info');
     aiSend(null, undefined, { secretAck: true });
   });
   $('#ai-chip-warn-raw')?.addEventListener('click', () => {
+    const pending = takePendingSecretSend();
     hideAiChipWarn();
+    if (pending) {
+      aiSend(pending.text, pending.mode, { ...(pending.opts || {}), secretAck: true });
+      return;
+    }
     aiSend(null, undefined, { secretAck: true });
   });
   $('#ai-input').addEventListener('keydown', (e) => {
@@ -1619,6 +1644,16 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
   });
   window.__nbTest = {
     workspaceState,
+    // P1 轻量引用取证：直接调用真实入口函数（不是伪造 DOM），供 Playwright 稳定态截图。
+    aiReferenceTerminal: (text) => !!referenceTerminalText(text, { focus: true }),
+    aiReferenceMetrics: (host) => !!referenceMetricsForHost(host),
+    // AI 输入区落点高亮：与 SFTP 拖拽 moveDrag 用的是同一个类，仅用于视觉取证。
+    aiComposerDropState: (on) => {
+      const el = document.querySelector('.ai-composer');
+      if (!el) return false;
+      el.classList.toggle('drop-active', !!on);
+      return el.classList.contains('drop-active');
+    },
     askPrompt,
     askConfirm,
     confirmOpen: () => !$('#modal-confirm').classList.contains('hidden'),

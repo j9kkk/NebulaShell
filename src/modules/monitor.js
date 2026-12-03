@@ -961,6 +961,15 @@ function renderL2(hosts, host) {
   $('#rp-mon-l2')?.classList?.remove('hidden');
   $('#rp-mon-empty')?.classList?.add('hidden');
   $('#rp-mon-hero')?.classList?.remove('hidden');
+  // 「带指标快照问 AI」只在真的采到了指标时才有意义：断开/连接中/不支持监控时
+  // 隐藏并禁用，避免点一下只弹一句「暂无可用指标」。
+  const askAi = $('#rp-mon-ask-ai');
+  if (askAi) {
+    const canAsk = host.status === 'connected' && !(host.metrics && host.metrics.supported === false);
+    askAi.classList.toggle('hidden', !canAsk);
+    askAi.disabled = !canAsk;
+    askAi.setAttribute('aria-hidden', canAsk ? 'false' : 'true');
+  }
 
   // 顶栏只在 >=2 台主机时出现:1 台直落 L2 时"全部主机"没有落点
   const hasBar = hosts.length >= 2;

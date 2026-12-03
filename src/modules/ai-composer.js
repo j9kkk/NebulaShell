@@ -6,6 +6,7 @@
 import { $ } from './core.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { matchSlashCommands } from '../shared/ai-slash.js';
+import { icon } from '../shared/icons.js';
 
 let isComposing = false;
 
@@ -200,6 +201,16 @@ export function createChipElement(doc, spec = {}) {
     face = String(label || text || '指标快照');
   }
   span.textContent = face;
+  // Redact 档（.env / 凭据配置）：琥珀色盾牌 + 「读取时脱敏」，让用户在草稿里
+  // 一眼看出这枚引用发出去的是路径，内容会被守卫在读取时打码。
+  if (redact) {
+    const shield = d.createElement('span');
+    shield.className = 'ai-chip-shield';
+    shield.setAttribute('aria-hidden', 'true');
+    shield.innerHTML = icon('shield', { size: 10 });
+    span.insertBefore(shield, span.firstChild);
+    span.title = path ? `${path} · 读取时脱敏` : '读取时脱敏';
+  }
   return span;
 }
 
@@ -330,6 +341,8 @@ export function insertComposerText(text, el) {
 
 /// 当 thread.scope 变化时，实时更新编辑器内已有 chip 的 data-out 状态（F13 / F25）：
 /// 不在 scope 内的 chip 标 data-out="true"（灰化+删除线），重新加回 scope 后恢复正常。
+/// 只有绑定主机权限语义的 chip（host / file / dir）参与 scope 校验：
+/// 终端选区与指标快照不属于任何主机范围，用主机 scope 去判它们只会把合法草稿锁死。
 export function refreshComposerChipsScope(scope = [], el) {
   const root = composerEl(el);
   if (!root || !root.querySelectorAll) return { outCount: 0, outLabels: [] };
@@ -338,13 +351,15 @@ export function refreshComposerChipsScope(scope = [], el) {
   let outCount = 0;
   const outLabels = [];
   for (const chip of chips) {
+    const kind = chip.dataset?.kind || 'host';
     const key = chip.dataset?.hostKey || chip.getAttribute?.('data-host-key') || '';
-    const isOut = !set.has(key);
+    const isOut = (kind === 'host' || kind === 'file' || kind === 'dir') && !!key && !set.has(key);
     if (isOut) {
       chip.dataset.out = 'true';
       chip.setAttribute?.('data-out', 'true');
       outCount++;
-      outLabels.push(chip.dataset?.hostLabel || (chip.textContent || '').replace(/^@/, '') || key);
+      // 提示条要指名「哪台主机」：hostLabel 是文件名（nginx.conf），hostName 才是主机名。
+      outLabels.push(chip.dataset?.hostName || chip.dataset?.hostLabel || key);
     } else {
       delete chip.dataset.out;
       chip.removeAttribute?.('data-out');
@@ -584,29 +599,54 @@ function caretInComposer(root) {
   return { textNode, caretOffset, before: String(textNode.nodeValue ?? textNode.textContent ?? '').slice(0, caretOffset) };
 }
 
+/// 紧贴光标前方的主机 chip（chip 是 contenteditable=false 的原子节点，正则跨不过去）。
+function precedingHostChip(textNode) {
+  let prev = textNode?.previousSibling;
+  while (prev && prev.nodeType === 3 && !String(prev.nodeValue || '').trim()) {
+    prev = prev.previousSibling;
+  }
+  if (!prev || !prev.classList?.contains?.('ai-chip')) return null;
+  const kind = prev.dataset?.kind || 'host';
+  return kind === 'host' ? prev : null;
+}
+
 /// 检测 `@主机:/路径` 二段补全触发点。返回 `{ hostLabel, path, dir, prefix, atOffset, caretOffset }`。
-/// `path` 为空串表示刚敲完冒号（列出家目录/根目录）。
+/// `path` 为空串表示刚敲完冒号（列出根目录）。
+/// 两种形态都认：手打的 `@host:/etc` 文本，以及「选中 @主机 chip 后紧接着敲 `:`」——
+/// 后者在 DOM 里是 `[span.ai-chip, Text(":/etc")]`，从前驱 chip 取 hostLabel 继续下钻。
 export function detectPathAtCursor(el) {
   const root = composerEl(el);
   if (!root) return null;
   const hit = caretInComposer(root);
   if (!hit) return null;
+  const withPath = (hostLabel, path, extra = {}) => {
+    const slash = path.lastIndexOf('/');
+    const dir = slash >= 0 ? path.slice(0, slash + 1) : '';
+    const prefix = slash >= 0 ? path.slice(slash + 1) : path;
+    return { ...extra, hostLabel, path, dir, prefix };
+  };
   const m = /@([^\s:@]{1,64}):([^\s]*)$/.exec(hit.before);
-  if (!m) return null;
-  const atOffset = hit.caretOffset - m[0].length;
-  if (atOffset > 0 && /[A-Za-z0-9_.-]/.test(hit.before[atOffset - 1])) return null;
-  const path = m[2] || '';
-  const slash = path.lastIndexOf('/');
-  const dir = slash >= 0 ? path.slice(0, slash + 1) : '';
-  const prefix = slash >= 0 ? path.slice(slash + 1) : path;
+  if (m) {
+    const atOffset = hit.caretOffset - m[0].length;
+    if (atOffset > 0 && /[A-Za-z0-9_.-]/.test(hit.before[atOffset - 1])) return null;
+    return {
+      textNode: hit.textNode,
+      atOffset,
+      caretOffset: hit.caretOffset,
+      ...withPath(m[1], m[2] || ''),
+    };
+  }
+  const chip = precedingHostChip(hit.textNode);
+  if (!chip) return null;
+  const m2 = /^:[ \t]*([^\s]*)$/.exec(hit.before);
+  if (!m2) return null;
+  const hostLabel = chip.dataset?.hostLabel || String(chip.textContent || '').replace(/^@/, '');
   return {
     textNode: hit.textNode,
-    atOffset,
+    atOffset: 0,
     caretOffset: hit.caretOffset,
-    hostLabel: m[1],
-    path,
-    dir,
-    prefix,
+    chipEl: chip,
+    ...withPath(hostLabel, m2[1] || ''),
   };
 }
 
@@ -938,7 +978,7 @@ export function renderPathPop({
   const hd = doc.createElement('div');
   hd.className = 'ai-mention-hd';
   hd.textContent = host
-    ? `@${host.label}${dirPath || ':'} · ${ordered.length} 项`
+    ? `@${host.label}:${dirPath || '/'} · ${ordered.length} 项`
     : '未找到对应主机';
   pop.appendChild(hd);
 
@@ -1021,13 +1061,18 @@ export function renderPathPop({
 export function applyPathPickToComposer(entry, hit, el, { hostKey = '', hostName = '' } = {}) {
   const root = composerEl(el);
   if (!root || !entry || !hit?.textNode) return false;
+  // chip + `:` 触发的补全：chip 本身就是 `@host` 的那半截，落定后不能留两颗 `@host`，
+  // 目录下钻直接把 chip 换成 `@host:/path/` 文本，文件引用则换成文件 chip。
+  const dropChip = () => { hit.chipEl?.remove?.(); };
   if (entry.dir) {
+    dropChip();
     const ok = replaceTriggerWithText(hit, `@${hit.hostLabel}:${entry.path}/`, root);
     if (ok && typeof Event === 'function') {
       root.dispatchEvent(new Event('input', { bubbles: true }));
     }
     return ok;
   }
+  dropChip();
   const ok = replaceTriggerWithText(hit, '', root);
   if (!ok) return false;
   insertComposerChip({
@@ -1235,9 +1280,12 @@ export function bindComposerEvents(el, {
       // 契约：范围外的显式扩权行是「加入本会话范围并引用」——加完范围要把该主机
       // 直接换成一枚 @chip 落在草稿里，否则用户点完还得自己再打一遍 @主机。
       onAddScope: (h) => {
-        addScopeForHost?.(h);
-        insertChipAtMention(h, root, hit);
-        onInput?.();
+        // 扩权先落地（含禁止 AI 主机拦截），失败就不插 chip，避免出现「已引用但不在范围」的死草稿。
+        Promise.resolve(addScopeForHost?.(h)).then((ok) => {
+          if (ok === false) return;
+          insertChipAtMention(h, root, hit);
+          onInput?.();
+        });
       },
       onPick: (entry, ctx) => {
         pickPathEntry?.(entry, { ...ctx, host, hit });
@@ -1322,6 +1370,8 @@ export function bindComposerEvents(el, {
 }
 
 /// 把 `@host:` 后面多余的空格删掉（只作用于最后一个文本节点）。
+/// 另外处理「@主机 chip + 空格 + :」：chip 是原子节点，冒号落在它后面的文本节点里
+/// （`" :"`），这里把 chip 与冒号之间的空格吃掉，让 detectPathAtCursor 能接上二段补全。
 function trimPathSpaces(root) {
   const kids = root.childNodes || root.children || [];
   for (let i = kids.length - 1; i >= 0; i--) {
@@ -1329,8 +1379,17 @@ function trimPathSpaces(root) {
     if (!node) continue;
     if (node.nodeType !== 3) return;
     const raw = String(node.nodeValue ?? '');
+    if (!raw) return;
     const m = /(@[^\s:@]{1,64}:)[ \t]+$/.exec(raw);
-    if (m) node.nodeValue = m[1];
+    if (m) {
+      node.nodeValue = raw.slice(0, m.index) + m[1];
+      return;
+    }
+    const prev = node.previousSibling;
+    if (prev?.classList?.contains?.('ai-chip')) {
+      const lead = /^[ \t]+:/.exec(raw);
+      if (lead) node.nodeValue = raw.slice(lead[0].length - 1).replace(/^:[ \t]+/, ':');
+    }
     return;
   }
 }

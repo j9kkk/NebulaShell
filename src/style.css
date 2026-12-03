@@ -2716,16 +2716,17 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 /* chip 移出范围阻塞提示条(F13/A4) */
 .ai-chip-warn {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 2px;
   min-height: 24px; padding: 2px 6px;
   font-size: var(--fs-xs); color: var(--warn);
 }
 .ai-chip-warn.hidden, .ai-chip-warn[hidden] { display: none; }
 .ai-chip-warn-icon { flex: none; display: inline-flex; color: var(--warn); }
 .ai-chip-warn-icon svg { width: 12px; height: 12px; }
+/* 360px 窄面板下允许两行：文案不能被截成「草稿里检测到口令键...」，
+   命中类别必须完整可读；按钮组整体换到第二行，不压掉文案。 */
 .ai-chip-warn-text {
-  flex: 1 1 auto; min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere;
 }
 .ai-chip-warn-act {
   flex: none; height: 20px; padding: 0 6px;
@@ -2747,6 +2748,15 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-chip[data-policy="deny"] { border-color: var(--danger); color: var(--danger); text-decoration: line-through; }
 .ai-chip-term { color: var(--accent2); }
 .ai-chip-snap { color: var(--accent2); }
+/* 历史回看时的轻量引用 chip 行：跟在用户消息正文下方，不与正文连成一行 */
+.ai-msg-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.ai-msg-refs .ai-chip { margin: 0; }
+/* Redact 档 chip 的琥珀盾牌（图标注册在 shared/icons.js） */
+.ai-chip-shield { display: inline-flex; align-items: center; color: var(--warn); }
+.ai-chip-shield svg { width: 10px; height: 10px; }
+/* 历史里的工具步骤摘要只读：不提供重跑/停止，光标留给文本选择 */
+.ai-step-history .ai-step-head { cursor: default; }
+.ai-step-history .ai-step-title { min-width: 0; }
 /* `@主机:/路径` 补全行：目录/文件 + 大小 + 脱敏/禁止标 */
 .ai-path-ico { flex: none; width: 12px; display: inline-flex; justify-content: center; color: var(--muted); }
 .ai-path-row .nm { font-family: var(--font-mono); }
@@ -2762,13 +2772,21 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   flex: none; width: 12px; display: inline-flex; justify-content: center;
   font-weight: 700; color: var(--accent);
 }
-/* / 斜杠指令行：指令名 + 中文标签 + 一句说明 */
+/* / 斜杠指令行：指令名 + 中文标签 + 一句说明
+   指令名定宽，中文标签紧随其后左对齐，说明吃满剩余宽度（不再被 .nm 的 flex:1 顶到最右，
+   也不会因 .meta 的 max-width:48% 把「故障诊断」这类说明截掉）。 */
+/* 说明：这三条必须比 `.ai-mention-row .nm/.meta` 更具体 —— 后者在文件后面，
+   同权重会被它的 flex:1/flex:none 覆盖回去，标签就又参差不齐了。 */
+.ai-mention-pop .ai-slash-row .nm { flex: none; width: 58px; min-width: 58px; }
 .ai-slash-label {
   flex: none; padding: 1px 5px; border-radius: var(--radius-xs);
   background: var(--surface-hover); color: var(--accent);
   font-size: var(--fs-2xs); font-weight: 600;
 }
-.ai-slash-row .meta { max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-mention-pop .ai-slash-row .meta {
+  flex: 1 1 auto; min-width: 0; max-width: none;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
+}
 /* SFTP 指针拖拽落点：拖入 .ai-composer 时整块虚线高亮（仅传路径，按需读取） */
 .ai-composer-drop {
   position: absolute; inset: 0; z-index: var(--z-panel-drawer);

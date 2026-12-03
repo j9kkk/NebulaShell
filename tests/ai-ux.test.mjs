@@ -366,7 +366,12 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   await popoverMod.link((specifier) => ({ '../shared/overlay-position.js': overlayPosMod, './overlay-manager.js': overlayMgrMod }[specifier]));
   await popoverMod.evaluate();
   const composerMod = await load('../src/modules/ai-composer.js');
-  await composerMod.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, '../shared/ai-slash.js': aiSlash }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
+  await composerMod.link((specifier) => ({
+    './core.js': core,
+    './overlay-manager.js': overlayMgrMod,
+    '../shared/ai-slash.js': aiSlash,
+    '../shared/icons.js': icons,
+  }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await composerMod.evaluate();
   const module = await load('../src/modules/ai.js');
   await module.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, './popover.js': popoverMod, './hosts.js': hosts, './terminal.js': terminal, './interaction.js': interaction, './ai-composer.js': composerMod, './ai-agent-run.js': agentRun, './ai-links.js': aiLinks, './monitor.js': monitor, '../shared/icons.js': icons, '../shared/markdown.js': markdown, '../shared/ai-command-blocks.js': classification, '../shared/ai-presets.js': presets, '../shared/term-text.js': termText, '../shared/ai-target-state.js': targetState, '../shared/ai-context-reasoning.js': contextReasoning, '../shared/ai-compact.js': compact, '../shared/ai-thread-store.js': threadStore, '../shared/ai-secrets.js': aiSecrets }[specifier]));
@@ -1655,11 +1660,11 @@ test('unread status: background completion sets unread, switching back clears un
   assert.equal($('#ai-drawer-toggle').classList.contains('has-unread'), false);
 });
 
-test('requestDeleteAiThread and requestClearAiThread prompt confirmation only for non-empty threads', async () => {
+test('requestDeleteAiThread 空闲会话走 10s 软删撤销，忙碌会话才二次确认', async () => {
   let userChoice = false;
-  const { ai, state, confirmations } = await setup(null, { confirm: async () => userChoice });
+  const { ai, state, confirmations, toasts } = await setup(null, { confirm: async () => userChoice });
 
-  // 1. Empty thread: delete and clear do not confirm
+  // 1. 空会话：直接软删，不弹确认（撤销 Toast 就是确认）
   const th1 = ai.ensureDefaultAiThread();
   const th2 = ai.createAiThread({ title: 'Empty 2' });
   assert.equal(th2.history.length, 0);
@@ -1667,27 +1672,37 @@ test('requestDeleteAiThread and requestClearAiThread prompt confirmation only fo
   await ai.requestDeleteAiThread(th2.id);
   assert.equal(confirmations.length, 0);
   assert.equal(state.aiThreads.has(th2.id), false);
+  const undoToast = toasts.filter((t) => t.opts?.action?.label === '撤销').at(-1);
+  assert.ok(undoToast, '软删必须给出可撤销 Toast');
+  assert.equal(undoToast.opts.countdown, true, '撤销窗口带 10s 倒计时反馈');
+  undoToast.opts.action.run();
+  assert.equal(state.aiThreads.has(th2.id), true, '撤销后会话恢复');
 
   await ai.requestClearAiThread();
   assert.equal(confirmations.length, 0);
 
-  // 2. Non-empty thread: delete confirms
+  // 2. 有内容的空闲会话：同样走软删，不再弹「此操作不可撤销」
   const th3 = ai.createAiThread({ title: 'Has History' });
   th3.history.push({ role: 'user', content: 'msg' });
-
-  // User cancels delete -> thread stays
-  userChoice = false;
   await ai.requestDeleteAiThread(th3.id);
-  assert.equal(confirmations.length, 1);
-  assert.equal(state.aiThreads.has(th3.id), true);
-
-  // User confirms delete -> thread deleted
-  userChoice = true;
-  await ai.requestDeleteAiThread(th3.id);
-  assert.equal(confirmations.length, 2);
+  assert.equal(confirmations.length, 0, '空闲会话不再二次确认');
   assert.equal(state.aiThreads.has(th3.id), false);
+  assert.equal(toasts.filter((t) => t.opts?.action?.label === '撤销').length >= 2, true);
 
-  // 3. Non-empty active thread: clear confirms
+  // 3. 忙碌会话：先确认（中止生成不可悄悄发生），确认后仍给撤销
+  const th4 = ai.createAiThread({ title: 'Busy' });
+  th4.req = { id: 'busy-holder', detached: false, resolve: () => {} };
+  userChoice = false;
+  await ai.requestDeleteAiThread(th4.id);
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0].message, /正在生成回复/);
+  assert.equal(state.aiThreads.has(th4.id), true, '取消则保留');
+  userChoice = true;
+  await ai.requestDeleteAiThread(th4.id);
+  assert.equal(confirmations.length, 2);
+  assert.equal(state.aiThreads.has(th4.id), false);
+
+  // 4. 非空活动会话的清空仍要确认
   th1.history.push({ role: 'user', content: 'important' });
   userChoice = false;
   await ai.requestClearAiThread();
@@ -2458,7 +2473,8 @@ test('P1 输入侧凭据守卫：命中不静默外发，二选一后按脱敏/�
   assert.equal($('#ai-chip-warn').classList.contains('hidden'), false, '展开内联警示条');
   assert.equal($('#ai-send').disabled, true, '阻断态同步禁用发送钮');
 
-  ai.redactComposerDraft();
+  const redactPending = ai.redactComposerDraft();
+  await redactPending;
   assert.match(composer.getComposerText($('#ai-input')), /\[已脱敏\]/);
   ai.hideAiChipWarn();
   assert.equal($('#ai-chip-warn').dataset.mode, 'scope');
@@ -2536,6 +2552,7 @@ test('#rp-diag-ai:诊断请求携带 #rp-diag-raw 原始错误快照', async () 
     host: { id: 'h1', name: 'web-prod-01' },
   });
   const p = ai.aiDiagnose('ssh: connect to host 10.0.1.11 port 22: Connection refused');
+  await flush();
   const chat = calls.filter((c) => c.channel === 'ai:chat').at(-1);
   const prompt = chat.payload.messages.at(-1).content;
   assert.match(prompt, /连接\/会话错误快照/);
@@ -2772,4 +2789,172 @@ test('评审#4 折叠头主机数取「作用域声明台数」与「实际跑�
   const head = fold.children.find((c) => String(c.className).includes('ai-turn-fold-head'));
   assert.equal(head.children[0].textContent, '执行过程 · 3 台主机 · 1 步',
     '不可达主机也要计入台数，靠作用域声明条兜底');
+});
+
+// ── 第 1 轮评审修复回归（D1-6 / D2-1 / D2-3）───────────────────────────────
+
+test('toolCallSummary 从 JSON 字符串参数里取 cmd / path，不再持久化空命令', async () => {
+  const { ai } = await setup();
+  assert.equal(ai.toolCallSummary({ name: 'exec', arguments: '{"cmd":"ss -lntp"}' }).command, 'ss -lntp');
+  assert.equal(
+    ai.toolCallSummary({ name: 'read_file', arguments: '{"path":"/var/log/nginx/error.log"}' }).command,
+    '/var/log/nginx/error.log',
+  );
+  // 已被解析成对象（agent 内部形态）同样可用
+  assert.equal(ai.toolCallSummary({ tool: 'exec', args: { cmd: 'df -h' } }).command, 'df -h');
+  // 非法 JSON 不能抛，也不能写出假命令
+  assert.equal(ai.toolCallSummary({ name: 'exec', arguments: '{oops' }).command, '');
+});
+
+test('agent 模式 record:false 时思考 / 工具步骤仍完整落入 entries（带真实命令）', async () => {
+  const { ai, doc } = await setup();
+  const th = ai.ensureDefaultAiThread();
+  // 真实气泡结构（.ai-msg > .ai-col > .ai-body）：思考胶囊要挂在 .ai-body 之前
+  const bubble = doc.createElement('div');
+  bubble.className = 'ai-msg assistant';
+  bubble.dataset.role = 'assistant';
+  const col = doc.createElement('div');
+  col.className = 'ai-col';
+  const body = doc.createElement('div');
+  body.className = 'ai-body';
+  col.appendChild(body);
+  bubble.appendChild(col);
+  const p = ai.aiRequest([{ role: 'user', content: '看端口' }], bubble, undefined, { thread: th, record: false });
+  const req = th.req;
+  req.thinking = '先确认 443 有没有监听';
+  ai.aiFinishHolder({
+    requestId: req.id,
+    finishReason: 'stop',
+    toolCalls: [{ name: 'exec', arguments: '{"cmd":"ss -lntp | grep 443"}' }],
+  });
+  await p;
+  const entries = th.entries || [];
+  const thinking = entries.find((e) => e.kind === 'thinking');
+  assert.ok(thinking && /443/.test(thinking.text), '思考条目落库');
+  const tool = entries.find((e) => e.kind === 'tool');
+  assert.ok(tool, '工具步骤落库');
+  assert.equal(tool.command, 'ss -lntp | grep 443', '命令来自 JSON arguments.cmd');
+  assert.equal(entries.some((e) => e.kind === 'message' && e.role === 'assistant'), false,
+    '本轮 record:false 不写助手消息（由 agent 回合自己补写）');
+});
+
+test('切回历史会话按 entries 懒渲染：消息 + 折叠思考 + 工具步骤 + chip 全都在', async () => {
+  const { ai } = await setup();
+  const th = ai.createAiThread({ title: '历史 502' });
+  th.entries = [
+    {
+      kind: 'message',
+      role: 'user',
+      text: '排查 @edge-hk-01 的 502',
+      mentions: [{ hostKey: 'h1', label: 'edge-hk-01' }],
+      chips: [{ kind: 'file', hostKey: 'h1', hostName: 'edge-hk-01', path: '/etc/nginx/nginx.conf', redact: true }],
+    },
+    { kind: 'thinking', text: '先看 upstream 是否活着' },
+    { kind: 'tool', name: 'exec', command: 'ss -lntp' },
+    { kind: 'message', role: 'assistant', text: 'nginx 未监听 443，upstream 已挂' },
+  ];
+  // createAiThread 已建过容器：模拟「从磁盘载入」时容器是空的
+  th.containerEl.children = [];
+  th.containerEl.__entriesRendered = false;
+  ai.ensureDefaultAiThread();
+  const container = th.containerEl;
+  const thinking = container.querySelector('.ai-thinking');
+  assert.ok(thinking, '折叠思考胶囊被还原');
+  assert.match(thinking.querySelector('.ai-thinking-text').textContent, /upstream/);
+  const tool = container.querySelector('.ai-step-history');
+  assert.ok(tool, '工具步骤摘要被还原');
+  assert.match(tool.querySelector('.ai-step-detail').textContent, /ss -lntp/);
+  const refs = container.querySelector('.ai-msg-refs');
+  assert.ok(refs, 'chip 元信息被还原');
+  assert.ok(refs.children.some((c) => c.classList.contains('ai-chip-file')), '文件引用 chip 可见');
+  const assistant = container.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant');
+  assert.equal(assistant.length, 1);
+  assert.match(assistant[0].querySelector('.ai-body').textContent, /upstream/);
+});
+
+test('会话上限淘汰保护置顶会话', async () => {
+  const { ai, state } = await setup();
+  state.settings.ai.maxThreads = 20;
+  const threads = [];
+  for (let i = 0; i < 20; i++) {
+    const t = ai.createAiThread({ title: `T${i}` });
+    t.updatedAt = 1000 + i;
+    threads.push(t);
+  }
+  threads[0].pinned = true; // 最旧但置顶
+  ai.createAiThread({ title: 'overflow' });
+  assert.equal(state.aiThreads.has(threads[0].id), true, '置顶会话不被淘汰');
+  assert.equal(state.aiThreads.has(threads[1].id), false, '淘汰最旧的非置顶会话');
+});
+
+test('输入侧凭据检测/脱敏优先走 Rust ai:redact IPC', async () => {
+  const { ai, $, calls, composer } = await setup((channel, payload) => {
+    if (channel === 'ai:redact') {
+      return payload.text.includes('PASSWORD')
+        ? { text: 'export PASSWORD=[已脱敏]', count: 1 }
+        : { text: payload.text, count: 0 };
+    }
+    return { requestId: payload.requestId };
+  });
+  const hit = await ai.detectSecretsViaIpc('export PASSWORD="hunter2"');
+  assert.equal(hit.count, 1);
+  assert.ok(hit.kinds.length > 0, '命中类别用于提示条文案');
+  assert.equal(calls.filter((c) => c.channel === 'ai:redact').length, 1, '确实调了 IPC');
+
+  const clean = await ai.detectSecretsViaIpc('ls -lh /var/log');
+  assert.equal(clean.count, 0);
+
+  composer.setComposerText('export PASSWORD="hunter2"', $('#ai-input'));
+  const n = await ai.redactComposerDraft();
+  assert.equal(n, 1);
+  assert.match(composer.getComposerText($('#ai-input')), /\[已脱敏\]/);
+});
+
+test('Deny 路径不被 secretAck 绕过，且覆盖 ~/ 私钥写法', async () => {
+  const { ai, $, calls, toasts, composer } = await setup((channel, payload) => {
+    if (channel === 'ai:guard-path') {
+      const paths = payload.paths || [];
+      return { policies: paths.map((p) => (/shadow|id_rsa/.test(p) ? 'deny' : 'allow')) };
+    }
+    if (channel === 'ai:redact') return { text: payload.text, count: 0 };
+    return { requestId: payload.requestId };
+  });
+  ai.ensureDefaultAiThread();
+  composer.setComposerText('@edge-hk-01:/etc/shadow 帮我看看', $('#ai-input'));
+  await ai.aiSend(null, undefined, { secretAck: true });
+  assert.equal(calls.some((c) => c.channel === 'ai:chat'), false, 'secretAck 也要被路径守卫拦住');
+  assert.ok(toasts.some((t) => /禁止引用/.test(t.message)));
+
+  calls.length = 0;
+  toasts.length = 0;
+  composer.setComposerText('@edge-hk-01:~/.ssh/id_rsa 内容是什么', $('#ai-input'));
+  await ai.aiSend(null, undefined, { secretAck: true });
+  const guard = calls.find((c) => c.channel === 'ai:guard-path');
+  assert.ok(guard, '~/ 路径同样触发守卫');
+  assert.deepEqual([...guard.payload.paths], ['~/.ssh/id_rsa']);
+  assert.equal(calls.some((c) => c.channel === 'ai:chat'), false);
+});
+
+test('草稿命中凭据时发送被拦下并给出二选一，未命中零打扰', async () => {
+  const { ai, $, calls, composer } = await setup((channel, payload) => {
+    if (channel === 'ai:redact') {
+      return payload.text.includes('Bearer') ? { text: payload.text, count: 1 } : { text: payload.text, count: 0 };
+    }
+    return { requestId: payload.requestId };
+  });
+  ai.ensureDefaultAiThread();
+  composer.setComposerText('curl -H "Authorization: Bearer abcdefghijklmnop" https://x', $('#ai-input'));
+  await ai.aiSend();
+  assert.equal(calls.some((c) => c.channel === 'ai:chat'), false, '命中外发前必须拦下');
+  assert.equal($('#ai-chip-warn').dataset.mode, 'secret');
+  assert.match($('#ai-chip-warn-text').textContent, /凭据|令牌/);
+  assert.equal($('#ai-send').disabled, true);
+
+  // 未命中的普通草稿零打扰
+  ai.hideAiChipWarn();
+  composer.setComposerText('ls -lh /var/log', $('#ai-input'));
+  ai.aiSend();
+  await flush();
+  assert.equal($('#ai-chip-warn').dataset.mode, 'scope');
+  assert.equal(calls.some((c) => c.channel === 'ai:chat'), true, '普通提问照常发车');
 });

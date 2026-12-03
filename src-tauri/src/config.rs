@@ -2579,6 +2579,9 @@ impl Store {
                 "model": ai["model"], "models": ai["models"], "toolSupport": ai["toolSupport"],
                 // 缺键/越界在这里收敛一次:手改配置文件也逃不掉(写端同样 clamp)
                 "requestTimeoutSec": crate::ai::clamp_timeout_secs(ai["requestTimeoutSec"].as_i64()),
+                // 会话历史上限同样是「读端兜底 + 写端钳制」：不在这里回传的话，
+                // 设置页保存后前端读回 undefined，看起来就像没存上。
+                "maxThreads": crate::ai_threads::clamp_max_threads(ai["maxThreads"].as_i64()),
                 "apiKeySet": api_key_set,
                 "apiKeyLen": api_key_len
             },
@@ -2966,6 +2969,12 @@ impl Store {
             // 请求空闲超时(秒):白名单里没登记的字段会被静默丢弃,这个键必须显式处理。
             if let Some(n) = ai.get("requestTimeoutSec").and_then(Value::as_i64) {
                 out["requestTimeoutSec"] = json!(crate::ai::clamp_timeout_secs(Some(n)));
+            }
+            // 会话历史上限:同样走白名单,并在写入时钳到 20..=500(缺省 100)。
+            // 漏掉这个键会让设置页改了 maxThreads 也被静默丢弃,前后端上限各自为政。
+            if let Some(v) = ai.get("maxThreads") {
+                let raw = v.as_i64();
+                out["maxThreads"] = json!(crate::ai_threads::clamp_max_threads(raw));
             }
             if let Some(v) = ai.get("apiKey") {
                 let plain = v.as_str().unwrap_or("");

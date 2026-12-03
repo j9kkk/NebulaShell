@@ -95,40 +95,27 @@ export function referenceTerminalText(text, { session = null, focus = true } = {
   return chip;
 }
 
-/// 监控指标快照：当前采样 + 历史峰值/均值，压成一行摘要 chip。
-export function metricsSnapshotText(host) {
-  if (!host) return '';
-  const m = host.metrics || {};
-  const hist = host.hist || {};
-  const cpuHist = Array.isArray(hist) ? hist : (hist.cpu || []);
-  const memHist = Array.isArray(hist) ? [] : (hist.mem || []);
-  const pct = (v) => (v == null || !Number.isFinite(Number(v)) ? null : `${Math.round(Number(v))}%`);
-  const parts = [];
-  const cpu = pct(m.cpuPct);
-  if (cpu) parts.push(`CPU ${cpu}`);
-  const mem = pct(m.memPct);
-  if (mem) parts.push(`内存 ${mem}`);
-  const cpuPeak = cpuHist.length ? pct(Math.max(...cpuHist)) : null;
-  const memPeak = memHist.length ? pct(Math.max(...memHist)) : null;
-  if (cpuPeak) parts.push(`CPU 峰值 ${cpuPeak}`);
-  if (memPeak) parts.push(`内存峰值 ${memPeak}`);
-  const disk = host.metrics?.diskPct != null ? pct(host.metrics.diskPct) : null;
-  if (disk) parts.push(`磁盘 ${disk}`);
-  const name = host.name || host.addr || '';
-  if (!parts.length) return name ? `（${name}）暂无可用指标` : '';
-  return `${parts.join(' · ')}${name ? ` (${name})` : ''}`;
-}
+/// 监控指标快照：当前采样 + 历史峰值/均值，压成一行摘要 chip（纯计算在 shared 里，便于单测）。
+import { metricsSnapshotText } from '../shared/ai-metrics-snapshot.js';
+export { metricsSnapshotText };
 
 /// 「带指标快照问 AI」：注入 `data-kind="snap"` 的轻量 chip 并切到 AI 面板。
+/// chip 表面只留「指标快照 · CPU x% · 内存 y%」——完整摘要（含峰值/均值）挂在
+/// dataset.text 上发给模型；否则一行十几个字段在 260–360px 面板里必然溢出被裁。
 export function referenceMetricsForHost(host) {
   const text = metricsSnapshotText(host);
   if (!text) {
     toast('当前主机还没有可用指标', 'info');
     return null;
   }
+  const m = host?.metrics || {};
+  const pct = (v) => (v == null || !Number.isFinite(Number(v)) ? null : `${Math.round(Number(v))}%`);
+  const head = [pct(m.cpuPct) && `CPU ${pct(m.cpuPct)}`, pct(m.memPct) && `内存 ${pct(m.memPct)}`]
+    .filter(Boolean)
+    .join(' · ');
   const chip = referenceMetricsSnapshot({
     text,
-    label: text,
+    label: head ? `指标快照 · ${head}` : '指标快照',
     hostKey: host.hostKey || '',
     hostName: host.name || '',
     el: $('#ai-input'),

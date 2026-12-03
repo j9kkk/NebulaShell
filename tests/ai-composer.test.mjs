@@ -155,6 +155,10 @@ async function setupComposer() {
     this.setExport('openOverlay', () => {});
     this.setExport('closeOverlay', () => false);
   }, { context });
+  // chip 上的脱敏盾牌走 icons 注册表；这里只关心节点结构，图标内容无关紧要。
+  const iconsMod = new vm.SyntheticModule(['icon'], function () {
+    this.setExport('icon', () => '<svg data-icon="shield"></svg>');
+  }, { context });
 
   const code = await readFile(new URL('../src/modules/ai-composer.js', import.meta.url), 'utf8');
   const mod = new vm.SourceTextModule(code, { context });
@@ -165,7 +169,12 @@ async function setupComposer() {
   );
   await slash.link(() => {});
   await slash.evaluate();
-  await mod.link((spec) => ({ './core.js': core, './overlay-manager.js': overlayMgr, '../shared/ai-slash.js': slash }[spec]));
+  await mod.link((spec) => ({
+    './core.js': core,
+    './overlay-manager.js': overlayMgr,
+    '../shared/ai-slash.js': slash,
+    '../shared/icons.js': iconsMod,
+  }[spec]));
   await mod.evaluate();
   return { composer: mod.namespace, input, pop, doc };
 }
@@ -328,4 +337,89 @@ test('ai-composer: @ 触发检测、#ai-mention-pop 渲染与键盘选择插入 
   assert.equal(composer.isMentionPopOpen(), false);
   assert.equal(composer.getComposerText(input), '排查 @db-prod-02 ');
   assert.deepEqual([...composer.getComposerMentions(input)], ['h-db-02']);
+});
+
+test('ai-composer: 选中 @主机 chip 后敲冒号自动吞空格并接上二段补全 (D2-1)', async () => {
+  const { composer, input, pop } = await setupComposer();
+  // insertChipAtMention 落地的形态：chip 原子节点 + 尾随空格文本节点
+  const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
+  assert.equal(composer.insertChipAtMention(host, input), true);
+  const chip = input.children.find((c) => c.classList.contains('ai-chip'));
+  assert.ok(chip, 'chip 已插入');
+  const tail = input.children[input.children.length - 1];
+  assert.equal(tail.nodeType, 3);
+  tail.nodeValue = ' :'; // 用户随后敲 ':'，落成 chip + " :"
+
+  // input 事件 → checkMention 会先跑 trimPathSpaces
+  let pathCalls = 0;
+  composer.bindComposerEvents(input, {
+    getScopeHosts: () => [],
+    getHostByLabel: () => host,
+    loadPathRows: async () => { pathCalls += 1; return { dir: '/', inScope: true, entries: [] }; },
+  });
+  input.listeners.get('input')?.();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pathCalls, 1, 'checkPath 真的跑了 loadPathRows');
+  await new Promise((r) => setImmediate(r));
+  const last = input.children[input.children.length - 1];
+  assert.equal(last.nodeValue, ':', 'chip 与冒号之间的空格被吞掉');
+
+  const hit = composer.detectPathAtCursor(input);
+  assert.ok(hit, '从 chip + 冒号识别出二段补全触发点');
+  assert.equal(hit.hostLabel, 'edge-hk-01');
+  assert.equal(hit.path, '');
+  assert.equal(hit.chipEl, chip);
+  assert.equal(composer.mentionPopMode(), 'path', '立即触发 sftp:list 路径浮层');
+
+  // 目录下钻：chip 被吸收进 `@host:/path/` 文本，不会留下两颗 @host
+  composer.applyPathPickToComposer(
+    { name: 'etc', dir: true, path: '/etc' },
+    hit,
+    input,
+    { hostKey: 'h-edge', hostName: 'edge-hk-01' },
+  );
+  assert.equal(composer.getComposerText(input).trim(), '@edge-hk-01:/etc/');
+  assert.equal(composer.getComposerChips(input).length, 0, '目录下钻阶段不残留 host chip');
+});
+
+test('ai-composer: 终端选区/指标快照 chip 不参与主机 scope 校验，文件 chip 提示主机名 (D2-2)', async () => {
+  const { composer, input } = await setupComposer();
+  composer.setComposerSegs([
+    { type: 'chip', kind: 'term', hostKey: 'h-gone', label: '>_ 终端选区 · 3 行', text: 'a\nb\nc' },
+    { type: 'chip', kind: 'snap', hostKey: '', label: 'CPU 96%', text: 'CPU 96%' },
+    { type: 'chip', kind: 'file', hostKey: 'h-file', hostName: 'cache-03', label: 'nginx.conf', path: '/etc/nginx/nginx.conf' },
+  ], input);
+  const res = composer.refreshComposerChipsScope(['h-live'], input);
+  assert.equal(res.outCount, 1, '只有越界的 file chip 被标记');
+  assert.deepEqual([...res.outLabels], ['cache-03'], '提示条给主机名而不是文件名');
+  const chips = composer.getComposerChips(input);
+  assert.equal(chips[0].out, false, '终端选区 chip 永不被 scope 判失效');
+  assert.equal(chips[1].out, false, '指标快照 chip 永不被 scope 判失效');
+});
+
+test('ai-composer: Redact 档路径 chip 带琥珀盾牌与「读取时脱敏」标识', async () => {
+  const { composer, input } = await setupComposer();
+  composer.insertComposerChip({
+    kind: 'file', hostKey: 'h-edge', hostName: 'edge-hk-01', label: '.env.production',
+    path: '/srv/app/.env.production', redact: true, policy: 'redact',
+  }, input);
+  const chip = input.children.find((c) => c.classList.contains('ai-chip'));
+  assert.ok(chip, 'chip 已插入');
+  const shield = chip.children.find((c) => c.classList.contains('ai-chip-shield'));
+  assert.ok(shield, 'Redact 档渲染盾牌图标');
+  assert.match(shield.innerHTML, /shield/);
+  assert.match(chip.title, /读取时脱敏/);
+});
+
+test('ai-composer: 路径补全浮层标题始终带冒号', async () => {
+  const { composer, pop } = await setupComposer();
+  composer.renderPathPop({
+    host: { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' },
+    dirPath: '/etc/nginx/',
+    entries: [{ name: 'nginx.conf', dir: false, size: 10, path: '/etc/nginx/nginx.conf' }],
+    inScope: true,
+  });
+  const hd = pop.children.find((c) => c.classList.contains('ai-mention-hd'));
+  assert.equal(hd.textContent.startsWith('@edge-hk-01:/etc/nginx/'), true, hd.textContent);
 });

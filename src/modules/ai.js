@@ -20,6 +20,7 @@ let aiKeySecretState = {
 import { popupPosition } from './interaction.js';
 import {
   clearComposer,
+  createChipElement,
   getComposerChips,
   getComposerDraft,
   getComposerMentions,
@@ -620,6 +621,9 @@ export function messageEntryOf(text, { role = 'user', mentions = [], chips = [],
 }
 
 /// 历史会话切回时按 entries 懒渲染（容器首次创建时才跑；不触发生成、不建连）。
+/// entries 是完整 UI 时间线：消息气泡 + 折叠思考胶囊 + 工具步骤摘要 + chip 元信息，
+/// 逐条按原顺序还原。思考/工具条目挂在紧随其后的助手气泡上（agent 模式一轮可能
+/// 有多次思考与工具调用），末尾没有后续消息时单独挂一个助手气泡，绝不丢条目。
 function renderThreadEntries(thread) {
   const container = thread?.containerEl;
   if (!container || container.__entriesRendered) return;
@@ -628,20 +632,117 @@ function renderThreadEntries(thread) {
   if (container.children?.length) return;
   const entries = threadEntriesOf(thread);
   if (!entries.length) return;
-  const box = $('#ai-messages');
+  const pending = [];
+  const attachPending = (bubble) => {
+    if (!pending.length || !bubble) return;
+    const col = bubble.querySelector('.ai-col');
+    const body = aiBodyOf(bubble);
+    if (!col || !body) return;
+    for (const item of pending.splice(0)) {
+      const node = item.kind === 'thinking' ? historyThinkingNode(item.text) : historyToolNode(item);
+      if (node) col.insertBefore(node, body);
+    }
+  };
   for (const entry of entries) {
-    if (entry.kind === 'message' || entry.kind === 'text') {
-      const role = entry.role === 'assistant' ? 'assistant' : 'user';
-      const el = renderAiMessage(role, entry.text || '', {
-        thread,
-        mentions: entry.mentions || [],
-        md: role === 'assistant',
-        silent: true,
-      });
-      el?.classList?.add('ai-msg-history');
+    if (entry.kind === 'thinking' || entry.kind === 'tool') {
+      pending.push(entry);
+      continue;
+    }
+    if (entry.kind !== 'message' && entry.kind !== 'text') continue;
+    const role = entry.role === 'assistant' ? 'assistant' : 'user';
+    const el = renderAiMessage(role, entry.text || '', {
+      thread,
+      mentions: entry.mentions || [],
+      md: role === 'assistant',
+      silent: true,
+    });
+    if (!el) continue;
+    el.classList.add('ai-msg-history');
+    if (role === 'assistant') attachPending(el);
+    else attachHistoryChips(el, entry.chips);
+  }
+  if (pending.length) {
+    const tail = renderAiMessage('assistant', '', { thread, silent: true });
+    if (tail) {
+      tail.classList.add('ai-msg-history');
+      attachPending(tail);
     }
   }
+  const box = $('#ai-messages');
   if (box && thread.id === state.activeThreadId) restoreThreadScroll(thread);
+}
+
+/// 历史里的折叠思考胶囊：结构与流式态一致，默认收起，点开可复盘。
+function historyThinkingNode(text) {
+  if (!text) return null;
+  const box = document.createElement('div');
+  box.className = 'ai-thinking';
+  const head = document.createElement('button');
+  head.type = 'button';
+  head.className = 'ai-thinking-head';
+  head.setAttribute('aria-expanded', 'false');
+  const label = document.createElement('span');
+  label.className = 'ai-thinking-label';
+  label.textContent = '已深度思考';
+  const chev = document.createElement('span');
+  chev.className = 'ai-chev';
+  chev.innerHTML = icon('chevronRight', { size: 12 });
+  head.append(label, chev);
+  head.addEventListener('click', () => {
+    const open = box.classList.toggle('open');
+    head.setAttribute('aria-expanded', String(open));
+  });
+  const pre = document.createElement('div');
+  pre.className = 'ai-thinking-text';
+  pre.textContent = String(text);
+  box.append(head, pre);
+  return box;
+}
+
+/// 历史里的工具步骤摘要：只读一行（工具名 + 命令/路径），不提供重跑与停止。
+function historyToolNode(entry) {
+  if (!entry) return null;
+  const root = document.createElement('div');
+  root.className = 'ai-step ai-step-history';
+  root.dataset.tool = entry.name || 'tool';
+  const head = document.createElement('div');
+  head.className = 'ai-step-head';
+  const ic = document.createElement('span');
+  ic.className = 'ai-step-icon';
+  ic.innerHTML = icon('zap', { size: 14 });
+  const title = document.createElement('span');
+  title.className = 'ai-step-title';
+  const verb = document.createElement('span');
+  verb.className = 'ai-step-verb';
+  verb.textContent = entry.name || '工具调用';
+  title.appendChild(verb);
+  if (entry.command) {
+    const detail = document.createElement('code');
+    detail.className = 'ai-step-detail';
+    detail.textContent = String(entry.command);
+    title.appendChild(detail);
+  }
+  head.append(ic, title);
+  root.appendChild(head);
+  return root;
+}
+
+/// 用户消息里的轻量引用 chip（文件/目录/终端选区/指标快照）在历史回看时也要可见。
+function attachHistoryChips(bubble, chips) {
+  if (!bubble || !Array.isArray(chips) || !chips.length) return;
+  const body = aiBodyOf(bubble);
+  if (!body) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'ai-msg-refs';
+  for (const chip of chips) {
+    if (!chip) continue;
+    const label = chip.kind === 'host'
+      ? (chip.hostName || chip.hostKey || '')
+      : (chip.path || chip.hostName || chip.hostKey || '');
+    const el = createChipElement(document, { ...chip, label });
+    if (el) wrap.appendChild(el);
+  }
+  if (wrap.children.length) body.appendChild(wrap);
 }
 
 export function ensureDefaultAiThread() {
@@ -665,7 +766,7 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
   const limit = aiMaxThreads();
   if (state.aiThreads.size >= limit) {
     const candidates = [...state.aiThreads.values()]
-      .filter((th) => th.id !== state.activeThreadId && !threadBusy(th));
+      .filter((th) => th.id !== state.activeThreadId && !threadBusy(th) && !th.pinned);
     if (candidates.length > 0) {
       candidates.sort((a, b) => {
         const aEmpty = a.history.length === 0 ? 0 : 1;
@@ -887,24 +988,20 @@ export async function requestDeleteAiThread(threadId) {
     return requestClearAiThread();
   }
 
-  const hasContent = thread.history?.length > 0;
-  const isBusy = !!thread.req;
+  const isBusy = !!thread.req || threadBusy(thread);
 
-  if (hasContent || isBusy) {
+  // 空闲会话直接软删：10s 撤销 Toast 就是这里的确认，不再叠一层「不可撤销」弹窗。
+  // 忙碌会话要先中止生成（正在跑的命令可能还在写主机），保留二次确认。
+  if (isBusy) {
     const title = thread.title || '此对话';
-    let msg = `确定要删除对话「${title}」吗？此操作不可撤销。`;
-    if (isBusy) {
-      msg += '\n\n当前对话正在生成回复，删除将中止生成。';
-    }
-    const ok = await askConfirm(msg, {
-      title: '删除对话',
-      okText: '删除',
-      danger: true,
-      defaultFocus: 'cancel',
-    });
+    const ok = await askConfirm(
+      `对话「${title}」正在生成回复，删除将中止生成。删除后 10 秒内可撤销。`,
+      { title: '删除对话', okText: '删除', danger: true, defaultFocus: 'cancel' },
+    );
     if (!ok) return;
   }
-  deleteAiThread(id);
+  softDeleteThreads([id], { label: '已删除', force: isBusy });
+  renderAiDrawer($('#ai-drawer-search')?.value || '');
 }
 
 export async function requestClearAiThread() {
@@ -1295,14 +1392,15 @@ export function requestBatchDelete() {
 }
 
 /// 软删：从内存移除但保留快照，10s 内可撤销（撤销只还原数据，不自动建连）。
-function softDeleteThreads(ids, { label = '删除' } = {}) {
+/// `force` 用于用户已二次确认中止生成的忙碌会话（请求持有者会被解绑）。
+function softDeleteThreads(ids, { label = '删除', force = false } = {}) {
   const pool = (Array.isArray(ids) ? ids : [ids])
     .map((id) => state.aiThreads?.get(id))
     .filter(Boolean);
   const removed = [];
   for (const th of pool) {
     if (state.aiThreads.size <= 1) break;
-    if (threadBusy(th)) continue;
+    if (!force && threadBusy(th)) continue;
     if (th.req) {
       discardHolder(th.req);
       th.req = null;
@@ -1701,9 +1799,9 @@ function purgeEmptyThreads() {
     .filter((th) => th !== act && !th.history?.length && !threadEntriesOf(th).length && !threadBusy(th))
     .map((th) => th.id);
   if (!victims.length) return toast('没有可清理的空对话', 'info');
-  const removed = softDeleteThreads(victims, { label: '清理空对话' });
+  // 软删自己会弹带 10s 倒计时与「撤销」的 Toast，这里不再补第二条，避免双 Toast 叠压。
+  softDeleteThreads(victims, { label: '已清理' });
   renderAiDrawer($('#ai-drawer-search')?.value || '');
-  if (removed) toast(`已清理 ${removed} 个空对话`, 'success');
 }
 
 function purgeUnpinnedThreads() {
@@ -1712,9 +1810,8 @@ function purgeUnpinnedThreads() {
     .filter((th) => th !== act && !th.pinned && !threadBusy(th))
     .map((th) => th.id);
   if (!victims.length) return toast('没有可清理的非置顶对话', 'info');
-  const removed = softDeleteThreads(victims, { label: '清空非置顶历史' });
+  softDeleteThreads(victims, { label: '已清空' });
   renderAiDrawer($('#ai-drawer-search')?.value || '');
-  if (removed) toast(`已清理 ${removed} 个非置顶对话`, 'success');
 }
 
 export function ensureThreadForSession() {
@@ -2700,6 +2797,21 @@ export function aiRequest(messages, bubble, override, { thread = null, detached 
   });
 }
 
+/// 工具调用 → 可持久化的单行摘要。
+/// 协议里 `call.arguments` 是 JSON 字符串（OpenAI 工具调用格式），参数名：
+/// `exec` 用 `cmd`、文件工具用 `path` —— 直接取 `arguments.command` 永远是空串，
+/// 会让全文搜索与 Markdown 导出丢掉最关键的命令行。
+export function toolCallSummary(call) {
+  const name = call?.name || call?.tool || '工具调用';
+  let args = call?.arguments ?? call?.args ?? null;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { args = null; }
+  }
+  const pick = (key) => (args && typeof args === 'object' && args[key] != null ? String(args[key]) : '');
+  const command = pick('cmd') || pick('command') || pick('path');
+  return { name, command };
+}
+
 export function aiFinishHolder(done) {
   const match = done?.requestId ? findRequestHolder(done.requestId) : null;
   if (!match) return;
@@ -2774,11 +2886,8 @@ export function aiFinishHolder(done) {
     if (Array.isArray(done?.toolCalls)) {
       for (const call of done.toolCalls) {
         if (!call) continue;
-        recordThreadEntry(thread, {
-          kind: 'tool',
-          name: call.name || call.tool || '工具调用',
-          command: call.arguments?.command || call.args?.command || '',
-        });
+        const info = toolCallSummary(call);
+        recordThreadEntry(thread, { kind: 'tool', name: info.name, command: info.command });
       }
     }
     if (h.acc && h.recordHistory) {
@@ -2906,7 +3015,11 @@ function needsCompaction(thread, incomingTokens = 0) {
 
 // ── 输入侧守卫：Deny 路径硬拦（D2-1）+ 凭据脱敏二选一（D2-3）──────────────
 /// 显示 `#ai-chip-warn` 的凭据模式（与失效 chip 的 scope 模式共用一条提示条）。
-export function showAiSecretWarn(kinds = []) {
+/// `pending`：诊断这类非草稿文本命中凭据时暂存待发内容，二选一按钮据此发送。
+let pendingSecretSend = null;
+
+export function showAiSecretWarn(kinds = [], pending = null) {
+  pendingSecretSend = pending || null;
   const warnEl = $('#ai-chip-warn');
   const warnText = $('#ai-chip-warn-text');
   const scopeActs = $('#ai-chip-warn-acts-scope');
@@ -2926,6 +3039,13 @@ export function showAiSecretWarn(kinds = []) {
   if (sendBtn && !state.aiReq) sendBtn.disabled = true;
 }
 
+/// 取出并清空暂存的待发诊断文本（凭据二选一按钮用）。
+export function takePendingSecretSend() {
+  const pending = pendingSecretSend;
+  pendingSecretSend = null;
+  return pending;
+}
+
 export function hideAiChipWarn() {
   const warnEl = $('#ai-chip-warn');
   if (!warnEl || warnEl.dataset.mode !== 'secret') return;
@@ -2935,22 +3055,64 @@ export function hideAiChipWarn() {
   // 凭据模式下才显示的两个按钮必须一起收起，否则下次切换成范围阻断时
   // 两组按钮会同时挂在同一条提示条上（视觉上多出两枚无意义的动作）。
   $('#ai-chip-warn-acts-secret')?.classList?.add('hidden');
-  const sendBtn = $('#ai-send');
-  if (sendBtn && !state.aiReq) sendBtn.disabled = false;
+  pendingSecretSend = null;
+  // 不能无条件解锁发送：草稿里若还有越界 chip（#ai-chip-warn 的 scope 阻断），
+  // 收起凭据条后必须由范围检查重新决定 #ai-send.disabled。
+  if (!state.aiReq) syncComposerScopeCheck();
+}
+
+/// 走 Rust `ai:redact` 的权威检测；纯 Web / 单测环境没有 IPC 时回退 JS 镜像。
+/// 返回 `{ count, kinds }`，kinds 只用于提示条文案（不暴露具体值）。
+export async function detectSecretsViaIpc(rawText) {
+  const text = String(rawText ?? '');
+  if (!text) return { count: 0, kinds: [] };
+  let count = null;
+  try {
+    const res = await api('ai:redact', { text });
+    if (res && typeof res.count === 'number') count = res.count;
+  } catch { /* 纯 Web 预览 / 单测：走本地镜像 */ }
+  if (count == null) count = redactSecrets(text).count;
+  if (!count) return { count: 0, kinds: [] };
+  const kinds = secretKinds(text);
+  return { count, kinds: kinds.length ? kinds : ['凭据'] };
+}
+
+/// 走 Rust `ai:redact` 的权威脱敏；返回 `{ text, count }`。
+export async function redactTextViaIpc(rawText) {
+  const text = String(rawText ?? '');
+  if (!text) return { text, count: 0 };
+  try {
+    const res = await api('ai:redact', { text });
+    if (res && typeof res.text === 'string') {
+      return { text: res.text, count: Number(res.count) || 0 };
+    }
+  } catch { /* 纯 Web 预览 / 单测：走本地镜像 */ }
+  return redactSecrets(text);
+}
+
+/// 草稿凭据快检（同步、零 IPC）：JS 镜像与 Rust 同口径，干净草稿直接放行，
+/// 保持「普通提问同步建请求」的既有语义；命中时才走 IPC 做权威判定。
+function draftSecretHint() {
+  const input = $('#ai-input');
+  const text = getComposerText(input);
+  if (!text || !text.trim()) return null;
+  const local = redactSecrets(text);
+  const kinds = secretKinds(text);
+  if (!local.count && !kinds.length) return null;
+  return { text, kinds };
 }
 
 /// 扫描草稿（正文 + 终端选区 chip 正文）：命中凭据就问一次，不静默外发。
-function guardDraftSecrets() {
-  const input = $('#ai-input');
-  const text = getComposerText(input);
-  if (!text || !text.trim()) return { blocked: false };
-  const kinds = secretKinds(text);
-  if (!kinds.length) return { blocked: false };
-  showAiSecretWarn(kinds);
-  return { blocked: true, kinds };
+/// `hint.text` 已由 draftSecretHint 判定为可疑，这里用 Rust `ai:redact` 做权威确认。
+async function guardDraftSecrets(hint) {
+  const hit = await detectSecretsViaIpc(hint.text);
+  if (!hit.count) return { blocked: false };
+  showAiSecretWarn(hit.kinds.length ? hit.kinds : hint.kinds);
+  return { blocked: true, kinds: hit.kinds };
 }
 
 /// 草稿变更时复核凭据状态：警示条开着但用户已经把密钥删掉/改成占位符时，及时收起。
+/// 输入过程中的即时反馈用本地镜像（零延迟、零 IPC）；发送前的权威判定走 Rust。
 export function refreshSecretGuard() {
   const warnEl = $('#ai-chip-warn');
   if (!warnEl || warnEl.dataset.mode !== 'secret') return false;
@@ -2964,10 +3126,14 @@ export function refreshSecretGuard() {
 }
 
 /// 手打进正文的 `@主机:/路径`：Deny 档（私钥 / shadow / 凭据目录）硬拦。
-async function guardDraftPaths(text) {
-  const paths = [...String(text || '').matchAll(/@[^\s:@]{1,64}:(\/[^\s，。；、）)】]*)/g)]
+/// 覆盖绝对路径、`~/` 与 `$HOME/` —— 私钥最常写的形态恰恰是 `~/.ssh/id_rsa`。
+function draftPathRefs(text) {
+  return [...String(text || '').matchAll(/@[^\s:@]{1,64}:((?:~|\$HOME)?\/[^\s，。；、）)】]*)/g)]
     .map((m) => m[1])
     .filter(Boolean);
+}
+async function guardDraftPaths(text) {
+  const paths = draftPathRefs(text);
   if (!paths.length) return [];
   try {
     const res = await api('ai:guard-path', { paths });
@@ -2978,24 +3144,22 @@ async function guardDraftPaths(text) {
   }
 }
 
-/// 「自动脱敏后发送」：正文与终端选区 chip 的正文都过一遍本地脱敏规则，再原样发送。
-export function redactComposerDraft() {
+/// 「自动脱敏后发送」：正文与终端选区 chip 的正文都过一遍脱敏规则（桌面端走 Rust
+/// `ai:redact` 权威实现，纯 Web 走 JS 镜像），再原样发送。
+export async function redactComposerDraft() {
   const input = $('#ai-input');
   if (!input) return 0;
   let count = 0;
-  const next = getComposerSegs(input).map((seg) => {
-    if (seg.type === 'text') {
-      const r = redactSecrets(seg.text);
+  const next = [];
+  for (const seg of getComposerSegs(input)) {
+    if (seg.type === 'text' || (seg.type === 'chip' && seg.kind === 'term' && seg.text)) {
+      const r = await redactTextViaIpc(seg.text);
       count += r.count;
-      return { ...seg, text: r.text };
+      next.push({ ...seg, text: r.text });
+    } else {
+      next.push(seg);
     }
-    if (seg.type === 'chip' && seg.kind === 'term' && seg.text) {
-      const r = redactSecrets(seg.text);
-      count += r.count;
-      return { ...seg, text: r.text };
-    }
-    return seg;
-  });
+  }
   if (count) setComposerSegs(next, input);
   return count;
 }
@@ -3019,22 +3183,26 @@ export async function aiSend(rawText, mode, opts) {
   if (isFromInput && syncComposerScopeCheck() > 0) {
     return;
   }
-  // D2-3 输入侧凭据守卫：草稿/终端选区 chip 命中 PEM、令牌、URL 口令、密码键值时，
-  // 不静默外发，也不静默拦截 —— 在 #ai-chip-warn 里给「自动脱敏 / 仍按原文」二选一。
-  if (isFromInput && !opts?.secretAck) {
-    const verdict = guardDraftSecrets(thread);
-    if (verdict.blocked) return;
-  }
-  // D2-1 第三层守卫：手打进正文的 `@主机:/路径` 若命中 Deny（私钥/凭据），硬拦不发。
-  // 只有草稿里真的出现路径引用时才走 IPC，普通提问保持同步发车。
-  if (isFromInput && !opts?.secretAck) {
+  // D2-1 第三层守卫（先于凭据二选一）：手打进正文的 `@主机:/路径` 命中 Deny 就是硬拦，
+  // 即使上一轮是「仍按原文发送凭据」也不许绕过 —— secretAck 只对凭据生效，不放行路径。
+  if (isFromInput) {
     const draftText = getComposerText($('#ai-input'));
-    if (/@[^\s:@]{1,64}:\//.test(draftText)) {
+    if (draftPathRefs(draftText).length) {
       const denied = await guardDraftPaths(draftText);
       if (denied.length) {
         toast(`「${denied[0]}」属于禁止引用的敏感路径，已拦截发送`, 'error');
         return;
       }
+    }
+  }
+  // D2-3 输入侧凭据守卫：草稿/终端选区 chip 命中 PEM、令牌、URL 口令、密码键值时，
+  // 不静默外发，也不静默拦截 —— 在 #ai-chip-warn 里给「自动脱敏 / 仍按原文」二选一。
+  // 干净草稿全程同步放行（不额外 await），普通提问的建请求时机保持不变。
+  if (isFromInput && !opts?.secretAck) {
+    const hint = draftSecretHint();
+    if (hint) {
+      const verdict = await guardDraftSecrets(hint);
+      if (verdict.blocked) return;
     }
   }
   let text = rawStr.trim();
@@ -3048,7 +3216,9 @@ export async function aiSend(rawText, mode, opts) {
     inputChips = typeof getComposerChips === 'function' ? getComposerChips(input) : [];
     if (!mentions.length) {
       mentions = inputChips.length
-        ? inputChips.filter((c) => !c.out).map((c) => ({ hostKey: c.hostKey, label: c.label }))
+        ? inputChips
+          .filter((c) => !c.out && (!c.kind || c.kind === 'host'))
+          .map((c) => ({ hostKey: c.hostKey, label: c.hostName || c.label || c.hostKey }))
         : getComposerMentions(input);
     }
   }
@@ -4505,11 +4675,15 @@ export async function aiDiagnose(extraRaw = '') {
   ].filter(Boolean).join('\n\n').slice(-3000);
   const firstCmdLine = cmd ? cmd.split('\n').map((l) => l.trim()).find(Boolean) : '';
   const title = firstCmdLine ? `诊断：${firstCmdLine}` : '诊断报错';
-  aiSend(
-    '请诊断以下最后一次命令及其控制台输出,指出关键报错与修复建议:\n```\n' + recent + '\n```',
-    'diagnose',
-    { md: true, session: s, title },
-  );
+  const prompt = '请诊断以下最后一次命令及其控制台输出,指出关键报错与修复建议:\n```\n' + recent + '\n```';
+  // D2-3：诊断文本同样属于「用户输入」，命中凭据不能静默外发明文 ——
+  // 在 #ai-chip-warn 给「自动脱敏 / 仍按原文」二选一，二选一后由 entry.js 发送暂存内容。
+  const hit = await detectSecretsViaIpc(prompt);
+  if (hit.count) {
+    showAiSecretWarn(hit.kinds, { text: prompt, mode: 'diagnose', opts: { md: true, session: s, title } });
+    return true;
+  }
+  aiSend(prompt, 'diagnose', { md: true, session: s, title });
   return true;
 }
 
