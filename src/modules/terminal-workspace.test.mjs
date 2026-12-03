@@ -133,7 +133,7 @@ async function fixture() {
   const root = add('layout-root', stack), hint = add('workspace-layout-hint', stack, 'div', 'hidden');
   add('welcome', stack); add('tabs'); add('app'); add('toasts'); add('ctx-menu', document.body, 'div', 'hidden');
   add('file-panel');
-  for (const id of ['status-dot', 'status-text', 'btn-reconnect', 'btn-disconnect', 'btn-readonly', 'btn-clear', 'btn-log-toggle', 'ro-badge', 'btn-broadcast']) add(id);
+  for (const id of ['status-dot', 'status-text', 'btn-reconnect', 'btn-disconnect', 'ro-badge', 'btn-broadcast']) add(id);
   const modal = add('modal-prompt', document.body, 'div', 'modal hidden');
   for (const id of ['prompt-title', 'prompt-message', 'prompt-hint']) add(id, modal, id === 'prompt-title' ? 'h3' : 'div');
   const input = add('prompt-input', modal, 'input');

@@ -215,18 +215,19 @@ export function buildFilePane(pane) {
     e.stopPropagation();
     invertSelection(pane);
   });
-  // ⋯:窄窗格里被收起的按钮(前进 / 新建文件夹 / 全选 / 反选)。按钮是否被收起
-  // 以它此刻是否显示为准,项列表与可见按钮从不重复。
+  // ⋯:窄窗格里被收起的按钮(前进 / 新建文件夹 / 全选)+ 只在菜单里的「反选」。
+  // 按钮是否被收起以它此刻是否显示为准:宽窗格工具栏全展开时只剩「反选」,
+  // 菜单项与可见按钮的交集恒为 0(同一动作绝不出现两处)。
   const folded = (sel) => !q(sel)?.getClientRects().length;
   bindMenuButton(q('.fp-more'), () => {
     const total = pane.entries.length;
     const allPicked = total > 0 && (pane.selectedNames || []).length === total;
     return [
       folded('.fp-forward') && { label: '前进', disabled: !(pane.histIdx < (pane.hist || []).length - 1), reason: '没有可前进的目录', run: () => fileNavForward(pane) },
-      { label: '新建文件夹…', run: () => q('.fp-mkdir').click() },
-      { label: allPicked ? '全不选' : '全选', disabled: !total, reason: '当前目录为空', run: () => selectAllBtn.click() },
+      folded('.fp-mkdir') && { label: '新建文件夹…', run: () => q('.fp-mkdir').click() },
+      folded('.fp-selectall') && { label: allPicked ? '全不选' : '全选', disabled: !total, reason: '当前目录为空', run: () => selectAllBtn.click() },
       { label: '反选', disabled: !total, reason: '当前目录为空', run: () => invertSelection(pane) },
-    ];
+    ].filter(Boolean);
   }, { label: '文件操作', alignRight: true });
   q('.fp-mkdir').addEventListener('click', () => {
     const target = paneSnapshot(pane);

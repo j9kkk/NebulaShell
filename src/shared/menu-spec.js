@@ -1,15 +1,61 @@
-/// 一级菜单表:macOS 原生菜单栏(native-menu.js)与 Windows/Linux 标题栏里的菜单栏
-/// (menubar.js)共用这一份。{ cmd } 是命令,{ predefined } 是 macOS 系统预定义项
-/// (只在 mac),'-' 是分隔线;only: 'mac' | 'pc' 把条目限定在一个平台。
-/// 标签、快捷键文字、勾选与禁用原因运行时取自命令注册表与 keymap。
+/// 菜单声明树(唯一来源 SSOT):Windows/Linux 的收拢式应用主菜单(menubar.js)与
+/// macOS 原生菜单栏(native-menu.js)都只消费这一份,不各自拼接。
+///
+/// 节点形态:
+///   { cmd }                    命令项(名称/键位/勾选/禁用原因运行时取自注册表)
+///   { predefined, text }       macOS 系统预定义项(只在 mac)
+///   '-'                        分隔线
+///   { submenu, items, role? }  子菜单(role 只对 macOS 生效)
+/// only: 'mac' | 'pc' 把一个节点限定在单平台;specFor() 清理后输出该平台的树。
+///
+/// 两条互斥口径(架构门禁 G-1):
+///   · PC_MENU_SPEC 是一棵「收拢式」树:根层只放 3 条高频直达命令 + 4 个领域
+///     子菜单 + 设置/关于 + 唯一退出,共 41 条唯一命令,整棵树零重复;
+///   · MAC_MENU_SPEC 是 8 栏 Apple HIG 菜单栏,共 38 条唯一命令,整棵树零重复。
+///     系统预定义项(Copy/Paste/全屏)已覆盖的动作不再重复声明同名命令。
 /// 纯数据 + 纯函数,不 import 任何模块。
 
 export const SEP = '-';
 const cmd = (id, extra = {}) => ({ cmd: id, ...extra });
-const pre = (item, text) => ({ predefined: item, text, only: 'mac' });
+const pre = (item, text) => ({ predefined: item, text });
 
-export const MENU_SPEC = [
-  { submenu: 'NebulaShell', only: 'mac', items: [
+/// PC 收拢树:一个下拉里的完整应用主菜单。
+export const PC_MENU_SPEC = [
+  // 根层顶区:3 条最高频动作,一次点击直达(不藏进子菜单)
+  cmd('tab.new'), cmd('host.new'), cmd('palette.open'),
+  SEP,
+  { submenu: '工作区与分屏', items: [
+    cmd('pane.split'), cmd('tab.file.add'), cmd('tab.rename'), SEP,
+    cmd('tabs.list'), cmd('workspace.tile'), cmd('pane.reflow'), cmd('pane.zoom'), SEP,
+    cmd('files.revealLastDownload'), SEP,
+    cmd('workspace.close'),
+  ] },
+  { submenu: '终端与会话', items: [
+    cmd('session.search'), cmd('term.copy'), cmd('term.paste'), cmd('term.selectAll'), cmd('session.clear'), SEP,
+    cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), SEP,
+    cmd('tools.broadcast'), cmd('session.diagnose'),
+  ] },
+  { submenu: '主机与工具', items: [
+    cmd('hosts.library'), cmd('cloud.import'), cmd('hosts.import'), cmd('hosts.export'), cmd('settings.fingerprints'), SEP,
+    cmd('tools.snippets'), cmd('session.history'), cmd('tools.batch'), cmd('tools.forwards'), SEP,
+    cmd('view.hostDensity'),
+  ] },
+  { submenu: '视图与面板', items: [
+    cmd('panel.sidebar'), cmd('panel.ai'), cmd('panel.monitor'), SEP,
+    cmd('window.fullscreen'),
+  ] },
+  SEP,
+  // 根层底区:应用级低频入口
+  cmd('settings.open'), cmd('app.about'),
+  SEP,
+  // 根层末区:整棵树的唯一退出
+  cmd('app.quit'),
+];
+
+/// macOS 8 栏菜单栏(Apple HIG)。系统预定义项承担撤销/剪切/拷贝/粘贴/全选与全屏,
+/// 命令面板只保留「帮助」一处,AI 面板内的微操作不进原生菜单。
+export const MAC_MENU_SPEC = [
+  { submenu: 'NebulaShell', items: [
     cmd('app.about'), SEP,
     cmd('settings.open'), SEP,
     pre('Services', '服务'), SEP,
@@ -20,64 +66,74 @@ export const MENU_SPEC = [
     cmd('tab.new'), cmd('tab.rename'), SEP,
     cmd('pane.split'), cmd('tab.file.add'), SEP,
     cmd('files.revealLastDownload'), SEP,
-    cmd('settings.open', { only: 'pc' }), SEP,
-    cmd('workspace.close'), cmd('window.close', { only: 'mac' }), cmd('app.quit', { only: 'pc' }),
+    cmd('workspace.close'), cmd('window.close'),
   ] },
   { submenu: '编辑', items: [
     pre('Undo', '撤销'), pre('Redo', '重做'), SEP,
-    pre('Cut', '剪切'), pre('Copy', '拷贝'), pre('Paste', '粘贴'), pre('SelectAll', '全选'),
-    cmd('term.copy', { only: 'pc' }), cmd('term.paste', { only: 'pc' }), cmd('term.selectAll', { only: 'pc' }), SEP,
-    cmd('session.search'), cmd('session.clear'), SEP,
-    cmd('session.history'),
+    pre('Cut', '剪切'), pre('Copy', '拷贝'), pre('Paste', '粘贴'), pre('SelectAll', '全选'), SEP,
+    cmd('session.search'), cmd('session.clear'),
   ] },
   { submenu: '视图', items: [
-    cmd('palette.open'), SEP,
-    cmd('panel.sidebar'), cmd('panel.tools'), cmd('panel.monitor'), SEP,
-    cmd('ai.newThread'), cmd('ai.cycleEffort'), SEP,
+    cmd('panel.sidebar'), cmd('panel.ai'), cmd('panel.monitor'), SEP,
     cmd('tabs.list'), cmd('workspace.tile'), cmd('pane.reflow'), cmd('pane.zoom'), SEP,
-    pre('Fullscreen', '进入全屏'), cmd('window.fullscreen', { only: 'pc' }),
+    pre('Fullscreen', '进入全屏'),
   ] },
   { submenu: '主机', items: [
-    cmd('host.new'), cmd('cloud.import'), SEP,
-    cmd('hosts.library'), SEP,
-    cmd('hosts.import'), cmd('hosts.export'), SEP,
-    cmd('settings.fingerprints'), cmd('tools.forwards'), cmd('tools.batch'), SEP,
+    cmd('host.new'), cmd('hosts.library'), SEP,
+    cmd('cloud.import'), cmd('hosts.import'), cmd('hosts.export'), SEP,
+    cmd('settings.fingerprints'), SEP,
+    cmd('tools.snippets'), cmd('session.history'), cmd('tools.batch'), cmd('tools.forwards'), SEP,
     cmd('view.hostDensity'),
   ] },
   { submenu: '会话', items: [
     cmd('session.reconnect'), cmd('session.disconnect'), SEP,
     cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), SEP,
-    cmd('tools.snippets'), cmd('tools.broadcast'), cmd('session.diagnose'),
+    cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
-  { submenu: '窗口', role: 'window', only: 'mac', items: [
+  { submenu: '窗口', role: 'window', items: [
     pre('Minimize', '最小化'), pre('Maximize', '缩放'), SEP,
     pre('BringAllToFront', '前置全部窗口'),
   ] },
   { submenu: '帮助', role: 'help', items: [
-    cmd('palette.open', { alias: 'help' }), SEP,
-    cmd('app.about', { only: 'pc' }),
+    cmd('palette.open'),
   ] },
 ];
 
-/// 某平台('mac' | 'pc')的菜单表:去掉另一平台的条目,收拢开头、结尾与连续的分隔线。
-export function specFor(platform, spec = MENU_SPEC) {
-  const tidy = (items) => {
-    const out = [];
-    for (const item of items) {
-      if (item !== SEP && item.only && item.only !== platform) continue;
-      if (item === SEP && (!out.length || out.at(-1) === SEP)) continue;
-      out.push(item.items ? { ...item, items: tidy(item.items) } : item);
-    }
-    while (out.at(-1) === SEP) out.pop();
-    return out;
-  };
-  return tidy(spec);
+const SPECS = { pc: PC_MENU_SPEC, mac: MAC_MENU_SPEC };
+
+/// 清掉非本平台的节点,收拢开头/结尾/连续的分隔线(声明树本身是干净的,
+/// 这一步保证 only 过滤后也不会留下孤立分隔线)。
+function tidy(items, platform) {
+  const out = [];
+  for (const item of items) {
+    if (item !== SEP && item.only && item.only !== platform) continue;
+    if (item === SEP && (!out.length || out.at(-1) === SEP)) continue;
+    out.push(item.items ? { ...item, items: tidy(item.items, platform) } : item);
+  }
+  while (out.at(-1) === SEP) out.pop();
+  return out;
 }
 
-/// 菜单表里出现的全部命令 id(可达性测试用)。
-export function menuCommandIds(spec = MENU_SPEC) {
-  const ids = new Set();
-  const walk = (items) => { for (const it of items) { if (it.cmd) ids.add(it.cmd); if (it.items) walk(it.items); } };
+/// 某平台('pc' | 'mac')的声明树。传入 spec 可对任意自定义树套同一条清理规则。
+export function specFor(platform, spec = SPECS[platform]) {
+  if (!spec) throw new Error(`specFor: 未知平台 ${platform}`);
+  return tidy(spec, platform);
+}
+
+/// 展平整棵树里的命令 id(含重复,用于唯一性门禁 G-1)。
+export function menuCommandList(spec) {
+  const out = [];
+  const walk = (items) => {
+    for (const it of items) {
+      if (it.cmd) out.push(it.cmd);
+      if (it.items) walk(it.items);
+    }
+  };
   walk(spec);
-  return [...ids];
+  return out;
+}
+
+/// 菜单树里出现的全部命令 id(去重,用于可达性测试)。
+export function menuCommandIds(spec) {
+  return [...new Set(menuCommandList(spec))];
 }

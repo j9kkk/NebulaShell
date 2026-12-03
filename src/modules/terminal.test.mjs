@@ -1237,16 +1237,17 @@ test('session log: manual disconnect pauses recording, reconnect keeps the same 
   await h.disconnectSession(s.sessionId);
   assert.equal(s.logActive, true);
   assert.equal(h.calls.some((c) => c.name === 'log:stop'), false);
-  const btn = h.elements.get('#btn-log-toggle');
-  assert.equal(btn.disabled, false, '断开期间按钮仍可点(=停止)');
-  assert.equal(btn.classes.has('paused'), true);
-  assert.match(btn.title, /已暂停/);
+  // 断开期间日志仍在录:状态栏徽标转为「日志暂停」,重连后自动继续同一文件
+  const badge = h.elements.get('#log-badge');
+  assert.equal(badge.classes.has('hidden'), false, '录制中的日志断开后仍常显');
+  assert.equal(badge.classes.has('paused'), true);
+  assert.match(badge.title, /已暂停/);
   // 重连:不再重新 log:start,继续写同一个文件
   assert.equal(await h.reconnectSession(s.sessionId), true);
   assert.equal(s.logActive, true);
   assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 1);
-  const btn2 = h.elements.get('#btn-log-toggle');
-  assert.equal(btn2.classes.has('recording'), true);
+  assert.equal(badge.classes.has('paused'), false);
+  assert.equal(h.elements.get('#log-badge-text').textContent, '记录中');
 });
 
 test('session log: network drop pauses instead of stopping, auto-reconnect resumes', async () => {
@@ -1257,13 +1258,14 @@ test('session log: network drop pauses instead of stopping, auto-reconnect resum
   h.handleSessionStatus({ sessionId: s.sessionId, state: 'disconnected', reason: 'network' });
   assert.equal(s.logActive, true);
   assert.equal(h.calls.some((c) => c.name === 'log:stop'), false, '网络断开不再静默停录');
-  assert.equal(h.elements.get('#btn-log-toggle').classes.has('paused'), true);
+  assert.equal(h.elements.get('#log-badge').classes.has('paused'), true);
   assert.ok(h.timers.size > 0, '已排队自动重连');
   await h.tick();
   assert.equal(s.status, 'connected');
   assert.equal(s.logActive, true);
   assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 1);
-  assert.equal(h.elements.get('#btn-log-toggle').classes.has('recording'), true);
+  assert.equal(h.elements.get('#log-badge').classes.has('paused'), false);
+  assert.equal(h.elements.get('#log-badge-text').textContent, '记录中');
 });
 
 test('session log: rapid double toggle starts only one log', async () => {
@@ -1311,18 +1313,30 @@ test('session log: closing a tab with several recording sessions aggregates the 
   assert.equal(aggregate[2].action.label, '打开日志文件夹');
 });
 
-test('session log: statusbar button covers startable, busy and no-session states', async () => {
+test('session log: statusbar log badge covers recording, paused, busy and no-session states', async () => {
   const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   h.updateStatusbar(s);
-  const btn = h.elements.get('#btn-log-toggle');
-  assert.equal(btn.disabled, false);
-  assert.match(btn.title, /^开始记录会话日志/);
+  const badge = h.elements.get('#log-badge');
+  const badgeText = h.elements.get('#log-badge-text');
+  assert.equal(badge.classes.has('hidden'), true, '未录制时不占据状态栏');
+  s.logActive = true;
+  h.updateStatusbar(s);
+  assert.equal(badge.classes.has('hidden'), false);
+  assert.equal(badge.classes.has('paused'), false);
+  assert.equal(badgeText.textContent, '记录中');
+  assert.match(badge.title, /^停止记录会话日志/);
   s.logBusy = true;
   h.updateStatusbar(s);
-  assert.equal(btn.disabled, true, '在途操作期间禁用');
+  assert.match(badge.title, /^正在处理日志操作/);
+  s.logBusy = false;
+  s.status = 'disconnected';
+  h.updateStatusbar(s);
+  assert.equal(badge.classes.has('paused'), true);
+  assert.equal(badgeText.textContent, '日志暂停');
+  assert.match(badge.title, /已暂停/);
   h.updateStatusbar(null);
-  assert.equal(btn.disabled, true);
+  assert.equal(badge.classes.has('hidden'), true, '没有会话时徽标隐藏');
 });
 
 // —— 会话日志 0.5.0:开始记录时写入已有内容 ——

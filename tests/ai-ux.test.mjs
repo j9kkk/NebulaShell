@@ -2109,14 +2109,15 @@ test('D1-1 打开即聚焦:切到 AI 页/打开面板时聚焦 #ai-input,抽屉�
   drawer.classList.add('hidden');
 });
 
-test('D1-1 打开即聚焦:点 #btn-ai-toggle / #rail-ai 打开面板后触发器不拦焦点', async () => {
+test('D1-1 打开即聚焦:点左轨 #rail-ai 打开面板后触发器不拦焦点', async () => {
   const { ai, $, doc } = await setup();
   const input = $('#ai-input');
   $('#ai-drawer').classList.add('hidden');
 
   // 鼠标点触发器会把焦点落在按钮上,而按钮在 #ai-panel 之外 —— 打开面板时记录的
   // 触发器(triggerEl)是「打开动作」本身,不算用户主动移到面板外。
-  for (const id of ['btn-ai-toggle', 'rail-ai']) {
+  // 顶栏 AI 开关已随菜单重构下线,现役触发器只有左轨 #rail-ai 与监控条 #monitor-bar。
+  for (const id of ['rail-ai', 'monitor-bar']) {
     const trigger = doc.createElement();
     trigger.id = id;
     doc.activeElement = trigger;
@@ -2126,7 +2127,7 @@ test('D1-1 打开即聚焦:点 #btn-ai-toggle / #rail-ai 打开面板后触发�
 
   // 面板外的真实控件(终端输入等)仍然不抢:触发器之外的焦点一律尊重。
   const opened = doc.createElement();
-  opened.id = 'btn-ai-toggle';
+  opened.id = 'rail-ai';
   const outside = doc.createElement();
   outside.id = 'some-terminal-input';
   doc.activeElement = outside;

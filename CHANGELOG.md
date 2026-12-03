@@ -7,6 +7,29 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [未发布]
+
+菜单与全局入口架构重构：菜单单一来源、顶栏 × 左轨去重、死代码清理，并落地 6 条架构门禁。
+
+### 变更
+- **菜单单一声明源（SSOT）**：`src/shared/menu-spec.js` 拆成 `PC_MENU_SPEC`（收拢式主菜单单树，41 条唯一命令）与 `MAC_MENU_SPEC`（8 栏 Apple HIG 菜单栏，38 条唯一命令），由 `specFor('pc' | 'mac')` 输出清理后的声明树。`menubar.js` 只做声明树到菜单项的纯映射——不再手写拼接 `app.quit`，`menubarSnapshot()` 直接观测真实渲染树；`native-menu.js` 同步消费 `specFor('mac')`。
+- **Windows/Linux 主菜单收拢**：Logo 下拉从 6 个同名一级菜单改为「3 条高频直达（新建标签 / 新建主机 / 命令面板）+ 4 个领域子菜单（工作区与分屏 / 终端与会话 / 主机与工具 / 视图与面板）+ 设置 / 关于 + 唯一退出」，整棵树零重复，退出只剩一处。
+- **macOS 菜单栏去重**：「编辑」栏不再重复声明 copy/paste/selectAll（系统预定义项），「视图」栏移出重复的 `palette.open` 与 `ai.newThread` / `ai.cycleEffort`，「主机」栏把资产四件套（主机库 / 从云导入 / 导入 / 导出）聚拢成一组。
+
+### 修复 / 清理
+- **顶栏 × 左轨去重**：删除顶栏 `#btn-sidebar-toggle` / `#btn-ai-toggle`，面板开关的唯一常驻入口是左轨「主机」(`#rail-hosts` → `panel.sidebar`) 与「AI 助手」(`#rail-ai` → `panel.ai`)；左轨上区顺序固定为 主机 → 常用命令 → 命令历史 → 批量执行 → 端口转发。
+- **幽灵代理 DOM 清理**：删除状态栏隐藏命令代理 `.session-cmd-proxies`（`#btn-log-toggle` / `#btn-clear` / `#btn-readonly`）与 `#btn-file-tasks-status`，以及 `terminal.js` / `rdp.js` / `entry.js` / `file-transfer.js` / `style.css` 里对它们的同步、监听与样式。日志/清屏/只读的唯一入口是「⋯ 更多会话操作」菜单与命令注册表（右键菜单同源）。
+- **命令注册表**：`panel.tools` 下线，`panel.ai` 升格为正式命令；3 条 `internal: true` 历史别名（`panel.history` / `panel.snippets` / `panel.ai` 别名）与 `MODAL_SWITCH_COMMANDS` 白名单删除（管理弹窗切换改由命令自声明 `modalSwitch: true`）。新增 `exposure: 'global' | 'localOnly'`：`ai.newThread` / `ai.cycleEffort` 标为 `localOnly`（命令面板与快捷键照常可达，不进全局主菜单）。
+- **终端右键**：复制 / 粘贴改走 `commandMenuItem('term.copy' | 'term.paste')`，用 `ctx.selectionText` 保留打开菜单瞬间的选区快照；只读 / 未连接时粘贴自动 `aria-disabled="true"` 并在 `.menu-reason` 显示原因。
+- **SFTP `.fp-more`**：新建文件夹 / 全选按折叠状态条件渲染，宽屏工具栏全展开时只保留「反选」，与可见工具栏按钮交集恒为 0。
+- **二级菜单护栏**：`openCtxSubmenu` 以 `#titlebar` 底边为下界（`Math.max(tbBottom + 2, …)`），子菜单不侵入标题栏、不超出视口。
+
+### 键位迁移（破坏性）
+- **`panel.tools` → `panel.ai`**：`⌘⌥B`（Windows/Linux 为 `Ctrl+Shift+Alt+B`）的按键组合保持不变，只是动作名从「右侧工具栏开关」统一为「AI 助手」。自定义键位里若存过 `panel.tools`，会在设置页显示为未知动作 —— 请在设置里重新绑定一次 `panel.ai`。
+
+### 工程与门禁
+- 新增 G-1 ~ G-6 六条架构不变量门禁（全树命令唯一性 / SSOT 1:1 与 localOnly 隔离 / 常驻 Chrome 零重复 / 零幽灵代理 DOM 与零 internal 别名 / 局部菜单一致性 / 全局规则与几何边界），落在 `tests/menu-conventions.test.mjs`、`tests/rail-entries.test.mjs`、`tests/interaction-ux.test.mjs`、`tests/keymap.test.mjs`、`e2e/file-tools.unit.test.mjs`。同步更新 `e2e/ui.e2e.mjs` 选择器与 T91 / T92f 断言、`docs/menu-conventions.md`。
+
 ## [0.10.0] - 2026-11-30
 
 会话条下沉到工作区底缘并瘦身、分栏把手与遥测胶囊重做，修正三栏列缝宽度。

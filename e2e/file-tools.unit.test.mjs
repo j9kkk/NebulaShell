@@ -33,6 +33,8 @@ class Element {
   }
   set innerHTML(value) { this.html = value; this.children = []; this.elements.clear(); }
   get innerHTML() { return this.html || ''; }
+  // 可见性桩:窄窗格容器查询会把低频按钮收进 ⋯,折叠判定读的就是 getClientRects()。
+  getClientRects() { return this.visible === false ? [] : [this.getBoundingClientRect()]; }
   appendChild(child) { child.remove(); child.parentElement = this; this.children.push(child); return child; }
   append(...kids) { kids.forEach((k) => this.appendChild(k)); }
   insertBefore(child, ref) {
@@ -132,7 +134,7 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
         sheet.dismiss = () => finish(cancelPolicy);
         document.body.appendChild(sheet);
       }),
-      showCtxMenu: () => {}, bindMenuButton: () => {}, makeDraggable: () => {}, openModal: () => {}, closeModal: () => {},
+      showCtxMenu: () => {}, bindMenuButton: (button, items) => { button._menuItems = items; }, makeDraggable: () => {}, openModal: () => {}, closeModal: () => {},
       setModalDismissHandler: (element, handler) => { element.dismiss = handler; },
       hasOpenModal: () => false, stripFpMark: (s) => String(s || '').replace(/\[NB-FP [^\]]+\]/, '').trim(),
       applyAccelTitles: () => {} },
@@ -688,6 +690,38 @@ test('invertSelection swaps selection against current entries', async () => {
   assert.equal(pane.selectedNames.length, 3);
 });
 
+test('SFTP .fp-more 宽/窄屏互斥:菜单项与可见工具栏按钮交集严格为 0', async () => {
+  const h = await harness('sftp', { invoke: async () => [] });
+  h.connect('a', '/w');
+  const pane = h.mkPane('a', { cwd: '/w', entries: [{ name: 'one.txt' }] });
+  h.module.buildFilePane(pane);
+  const more = pane.el.elements.get('.fp-more');
+  assert.ok(more && typeof more._menuItems === 'function', '.fp-more 必须绑定 ⋯ 菜单构建器');
+  const menuLabels = () => plain(more._menuItems().map((item) => item.label.replace(/…$/, '')));
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  // 工具栏里与 ⋯ 菜单同语义的三颗低频按钮;折叠与否由 getClientRects() 决定(与生产代码一致)
+  const toolbar = [['.fp-forward', '前进'], ['.fp-mkdir', '新建文件夹'], ['.fp-selectall', '全选']];
+  const visibleLabels = () => toolbar
+    .filter(([sel]) => pane.el.elements.get(sel).getClientRects().length) 
+    .map(([, label]) => label);
+  const overlap = (menu, visible) => menu.filter((label) => visible.includes(label));
+  // 宽屏:工具栏全展开 → ⋯ 只剩工具按钮之外的「反选」,与可见按钮零交集
+  assert.deepEqual(menuLabels(), ['反选'], '宽屏 ⋯ 只保留「反选」');
+  assert.deepEqual(visibleLabels(), ['前进', '新建文件夹', '全选']);
+  assert.deepEqual(overlap(menuLabels(), visibleLabels()), []);
+  // 窄屏:低频按钮被折进 ⋯ → 菜单补齐这三项,仍与可见按钮零交集
+  for (const [sel] of toolbar) pane.el.elements.get(sel).visible = false;
+  assert.deepEqual(menuLabels(), ['前进', '新建文件夹', '全选', '反选'], '窄屏 ⋯ 补齐折叠项');
+  for (const [sel] of toolbar) {
+    assert.equal(pane.el.elements.get(sel).getClientRects().length, 0, `${sel} 窄屏必须折叠`);
+  }
+  assert.deepEqual(visibleLabels(), []);
+  assert.deepEqual(overlap(menuLabels(), visibleLabels()), []);
+  // 全选态:同一位置的文案切换为「全不选」,仍不与可见按钮重叠
+  pane.selectedNames = pane.entries.map((entry) => entry.name);
+  assert.ok(menuLabels().includes('全不选'), '已全选时 ⋯ 内该项显示「全不选」');
+});
+
 test('multi-download routes single files to save dialog and batches to folder picker', async () => {
   const pickDir = deferred();
   const h = await harness('sftp', { invoke: async (channel, payload) => {
@@ -728,10 +762,10 @@ test('task popover re-parents to body, positions on open, toggles with tasks', a
   h.module.bindTransferUi();
   const pop = h.$('#file-task-popover');
   assert.equal(pop.parentElement, h.document.body, '浮层必须移出状态栏挂到 body');
-  assert.ok(h.$('#btn-file-tasks-status').classes.has('hidden'), '无任务时入口按钮隐藏');
+  assert.ok(h.$('#rail-transfers').classes.has('hidden'), '无任务时传输入口隐藏');
   h.module.registerUploadTask({ paneId: 'p1', sessionId: 'host-a', dstDir: '/', names: ['f.txt'] });
-  assert.ok(!h.$('#btn-file-tasks-status').classes.has('hidden'), '有任务时入口按钮显示');
-  assert.equal(h.$('#file-task-badge').textContent, '1');
+  assert.ok(!h.$('#rail-transfers').classes.has('hidden'), '有任务时传输入口显示');
+  assert.equal(h.$('#rail-transfer-badge').textContent, '1');
   h.module.toggleTaskPopover(true);
   assert.ok(!pop.classes.has('hidden'), '有任务时浮层可打开');
   assert.equal(pop.style.left, '100px', '打开时按锚点定位');
@@ -742,9 +776,9 @@ test('task popover re-parents to body, positions on open, toggles with tasks', a
   h.module.toggleTaskPopover(true);
   assert.ok(!pop.classes.has('hidden'));
   const t2 = h.module.registerUploadTask({ paneId: 'p1', sessionId: 'host-a', dstDir: '/', names: ['g.txt'] });
-  assert.equal(h.$('#file-task-badge').textContent, '2');
+  assert.equal(h.$('#rail-transfer-badge').textContent, '2');
   t2.finish('done');
-  assert.equal(h.$('#file-task-badge').textContent, '1');
+  assert.equal(h.$('#rail-transfer-badge').textContent, '1');
 });
 
 // 任务中心两行布局:行 = [head(dot,label,actions), bar, info]
@@ -786,7 +820,7 @@ test('task center: single download shows bytes/speed/remaining, then size/durati
   ]);
   assert.deepEqual({ ...h.module.lastDownloadLocation() }, { path: '/Users/me/Downloads/big.tar', isDir: false });
   await r.actions.children[2].click();
-  assert.equal(h.$('#btn-file-tasks-status').classes.has('hidden'), true, '清除最后一条后入口隐藏');
+  assert.equal(h.$('#rail-transfers').classes.has('hidden'), true, '清除最后一条后传输入口隐藏');
   assert.deepEqual({ ...h.module.lastDownloadLocation() }, { path: '/Users/me/Downloads/big.tar', isDir: false }, '清除记录不影响最近下载位置');
 });
 
