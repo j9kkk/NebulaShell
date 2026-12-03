@@ -2462,8 +2462,10 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-notice-act.is-lost-primary:hover { background: var(--danger-hover-bg); border-color: var(--danger); }
 .ai-notice-act.is-lost-ghost {
-  border: 1px solid var(--border);
-  background: var(--bg2); color: var(--text); font-weight: 500;
+  /* 提示条自身是 --bg2，按钮若也用 --bg2 就只剩一圈细边、等于没有入口；
+     用更深的 --bg 打底 + 半透明文字色描边，保证暗/亮双主题都能一眼看见。 */
+  border: 1px solid color-mix(in srgb, var(--text) 42%, transparent);
+  background: var(--bg); color: var(--text); font-weight: 500;
 }
 .ai-notice-act.is-lost-ghost:hover { background: var(--surface-hover); border-color: var(--border-hover, var(--muted)); }
 
