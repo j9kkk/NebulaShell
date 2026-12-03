@@ -252,16 +252,10 @@ pub fn host_meta_of(host: &serde_json::Value) -> HostMeta {
     }
 }
 
-/// 内部会话(批量执行、AI 多主机链接)不参与会话日志/监控/转发:它们没有终端,
-/// 只是 AI 的执行通道。判定(前缀 → 类型)只有 SSH 传输层一个来源,
-/// 这里是唯一的转发出口,别再在别处写字符串前缀。
-fn is_internal_session(sid: &str) -> bool {
-    crate::ssh::SessionKind::from_session_id(sid).is_internal()
-}
-
 /// 是否自动记录:批量执行等内部连接不参与;主机单独设置优先于全局开关。
+/// 「什么算内部会话」只有 SSH 传输层一个来源(`SessionKind`),此处不再自判前缀。
 fn should_auto_log(store: &Store, host: &serde_json::Value, sid: &str) -> bool {
-    if is_internal_session(sid) {
+    if crate::ssh::SessionKind::from_session_id(sid).is_internal() {
         return false;
     }
     match host["sessionLog"].as_str() {

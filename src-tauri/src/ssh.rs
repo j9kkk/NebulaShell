@@ -2420,6 +2420,33 @@ mod session_kind_tests {
         .expect("建连超时")
         .expect("建连失败");
         assert_eq!(ssh.find_by_host("h1").await.as_deref(), Some("term-1"));
+        // 「还在表里但已断」的终端会话也必须视为未连接:数据泵收尾到记录回收之间、
+        // 或被新代际顶替的旧会话都会短暂处于这个状态。直接把 alive 置 false,
+        // 记录留在表里,若 find_by_host 漏掉 is_alive 判定这里就会串台。
+        {
+            let sessions = ssh.sessions.lock().await;
+            let term = sessions.get("term-1").expect("终端会话应仍在表里");
+            term.alive.store(false, Ordering::Relaxed);
+        }
+        assert!(
+            ssh.sessions.lock().await.contains_key("term-1"),
+            "本用例要验证的是 alive=false 而记录仍在表中的分支"
+        );
+        assert_eq!(
+            ssh.find_by_host("h1").await,
+            None,
+            "终端会话 alive=false 时不能算作该主机已连接"
+        );
+        // 恢复存活标记:过滤条件只该看 alive,不看别的副作用
+        {
+            let sessions = ssh.sessions.lock().await;
+            sessions
+                .get("term-1")
+                .expect("终端会话应仍在表里")
+                .alive
+                .store(true, Ordering::Relaxed);
+        }
+        assert_eq!(ssh.find_by_host("h1").await.as_deref(), Some("term-1"));
         // 终端断开后,残留的内部通道不能把它"顶"成已连接
         ssh.disconnect("term-1").await;
         assert_eq!(ssh.find_by_host("h1").await, None);
