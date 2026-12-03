@@ -258,8 +258,10 @@ export function setComposerSegs(draft, el) {
     if (Array.isArray(root.children)) root.children.length = 0;
   }
   root.value = '';
-  // 重绘草稿(切线程 / 清空)时兜底清掉组合态标记:compositionend 若被跳帧吞掉,
-  // 残留的 data-composing 会让空态占位语永久不显示。
+  // 重绘草稿(切线程 / 清空)时兜底清掉组合态:compositionend 若被跳帧吞掉,
+  // 只清 DOM 会让 JS 状态源 isComposing 永久卡在 true(Enter 发送与 @/斜杠补全被吞),
+  // 必须连同 DOM 标记一起复位。
+  isComposing = false;
   if (root.dataset) delete root.dataset.composing;
   root.removeAttribute?.('data-composing');
 

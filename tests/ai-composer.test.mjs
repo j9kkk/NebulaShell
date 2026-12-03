@@ -520,14 +520,18 @@ test('ai-composer: 切线程/清空草稿清掉残留 data-composing（compositi
   // 模拟 compositionend 丢失：只起了手就切线程。
   input.listeners.get('compositionstart')?.();
   assert.equal(input.getAttribute('data-composing'), '1');
+  assert.equal(composer.isComposerComposing(), true, '起手后 JS 组合态为 true');
   composer.setComposerSegs([{ type: 'text', text: '换线程后的草稿' }], input);
   assert.equal(input.getAttribute('data-composing'), null, 'setComposerSegs 兜底清标记');
   assert.equal(input.dataset.composing, undefined);
+  assert.equal(composer.isComposerComposing(), false, 'setComposerSegs 同步复位 isComposing，避免 Enter/补全被永久吞掉');
   assert.equal(input.dataset.empty, '0', '有内容时空态标记仍按内容走');
 
   input.listeners.get('compositionstart')?.();
+  assert.equal(composer.isComposerComposing(), true);
   composer.clearComposer(input);
   assert.equal(input.getAttribute('data-composing'), null, 'clearComposer 同样清标记');
+  assert.equal(composer.isComposerComposing(), false, 'clearComposer 同步复位 isComposing');
   assert.equal(input.dataset.empty, '1', '清空后回到空态，占位语可显示');
 });
 
