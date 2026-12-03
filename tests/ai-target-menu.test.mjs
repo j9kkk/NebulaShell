@@ -85,9 +85,19 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
         if (t) t.scope = [];
         return 0;
       });
-      this.setExport('reviveLink', async (_t, key) => {
+      this.setExport('reviveLink', async (t, key) => {
         linkCalls.push({ op: 'revive', key });
-        return { ok: !connectFails };
+        if (connectFails) return { ok: false, error: 'connect failed' };
+        // 与真实 ai-links 一致：不在范围里的主机「重连」顺带进入范围并回 added，
+        // 范围内的断链主机原位重连只把池条目标回 connected（scope 不动）。
+        if (!scopeOf(t).includes(key)) {
+          add(t, key);
+          return { ok: true, hostId: key, added: true };
+        }
+        const entry = entryFor(key);
+        entry.status = 'connected';
+        entry.error = null;
+        return { ok: true, hostId: key, sessionId: entry.sessionId };
       });
       this.setExport('linkedSessionIds', () => [...pool().values()]
         .filter((l) => l.status === 'connected' && l.sessionId)
@@ -122,6 +132,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const toasts = [];
   const linkCalls = [];
   const refreshCalls = [];
+  const persistCalls = [];
   const context = vm.createContext({ console, Date, performance, setTimeout, clearTimeout });
 
   const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm'], function () {
@@ -184,7 +195,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('refreshThreadScopeChips', () => refreshCalls.push('chips'));
     this.setExport('refreshThreadUi', () => refreshCalls.push('ui'));
     this.setExport('renderAiMessage', () => {});
-    this.setExport('scheduleThreadPersist', () => {});
+    this.setExport('scheduleThreadPersist', (t) => persistCalls.push(t));
     this.setExport('setAiBusy', () => {});
     this.setExport('threadBusy', () => false);
     this.setExport('trimAiHistory', (h) => h);
@@ -213,7 +224,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     './ai-links.js': linkMod,
     './ai.js': ai,
   });
-  return { run: runNs, state, thread, toasts, linkCalls, refreshCalls, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs };
+  return { run: runNs, state, thread, toasts, linkCalls, refreshCalls, persistCalls, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs };
 }
 
 /// 一台库主机(带标签),选择器里看到的是 name / 地址 / 目录 / 标签。
@@ -331,4 +342,73 @@ test('onToggleHost 兜底:禁止 AI 的主机即使被程序化触发也不建�
   thread.scope = ['h1', 'h4'];
   await run.targetMenuHandlers().onToggleHost('h4');
   assert.deepEqual(thread.scope, ['h1'], '已在范围内时允许摘除');
+});
+
+// ---- 安全不变量（评审第 3 轮 P1）：单点改范围也必须复位授权 / 档位 / 落盘 ----
+// applyScopeSelection 与 setThreadScope 早就遵守它；单点连接/断开、断链重连入范围
+// 之前绕过了它，full（完全托管）档的 allowlist 会直接作用到刚加入的生产主机上。
+
+test('单点新增/移除主机：授权与污点清零、档位退回 manual 并落盘', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'prod-b', '10.0.0.2', ['prod'])];
+  const links = [{ hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' }];
+  const thread = {
+    ...threadWith(['h1']),
+    execMode: 'full',
+    autoAcked: true,
+    allowlist: [{ pattern: 'systemctl restart nginx' }],
+    taint: ['/tmp/dump.sql'],
+    sendBlocked: 'taint',
+  };
+  const { run, persistCalls } = await setup({ hosts, links, thread });
+
+  await run.targetMenuHandlers().onToggleHost('h2');
+  assert.deepEqual([...thread.scope].sort(), ['h1', 'h2'], '单点新增真的进范围');
+  assert.equal(thread.execMode, 'manual', '范围变了 → 必须退回手动确认');
+  // 数组由 vm 沙箱内的模块重建，跨 realm 不能 deepStrictEqual（原型不同），按长度断言。
+  assert.equal(thread.allowlist.length, 0, '旧授权清零（否则会作用到新主机）');
+  assert.equal(thread.taint.length, 0, '下载污点清零');
+  assert.equal(thread.sendBlocked, null, '阻塞标记清零');
+  assert.equal(thread.autoAcked, false);
+  assert.ok(persistCalls.length > 0, '范围变化必须落盘');
+
+  // 再切回 full，走「移除」路径同样要复位
+  persistCalls.length = 0;
+  thread.execMode = 'full';
+  thread.allowlist = [{ pattern: 'x' }];
+  thread.taint = ['t'];
+  await run.targetMenuHandlers().onToggleHost('h1');
+  assert.deepEqual([...thread.scope], ['h2'], '单点移除真的出范围');
+  assert.equal(thread.execMode, 'manual');
+  assert.equal(thread.allowlist.length, 0, '移除主机同样清授权');
+  assert.ok(persistCalls.length > 0);
+});
+
+test('范围内断链主机原位重连：不改 scope，也不误清用户已选的执行档位', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1')];
+  const links = [{ hostKey: 'h1', hostId: 'h1', status: 'disconnected', error: '网络中断', sessionId: null }];
+  const thread = { ...threadWith(['h1']), execMode: 'full', allowlist: [{ pattern: 'uptime' }], taint: [] };
+  const { run, persistCalls } = await setup({ hosts, links, thread });
+
+  const ok = await run.targetMenuHandlers().onReconnectHost('h1');
+  assert.equal(ok, true);
+  assert.deepEqual([...thread.scope], ['h1'], '重连不动范围');
+  assert.equal(thread.execMode, 'full', 'scope 没变 → 档位保留');
+  assert.equal(thread.allowlist.length, 1, '授权保留');
+  assert.equal(persistCalls.length, 0, '没有范围变化就不落盘');
+});
+
+test('失败主机重连成功才首次入范围，此时同样复位档位', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'prod-b', '10.0.0.2', ['prod'])];
+  const links = [
+    { hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' },
+    { hostKey: 'h2', hostId: 'h2', status: 'error', error: '连接超时', sessionId: null },
+  ];
+  const thread = { ...threadWith(['h1']), execMode: 'full', allowlist: [{ pattern: 'x' }], taint: ['t'] };
+  const { run } = await setup({ hosts, links, thread });
+
+  const ok = await run.targetMenuHandlers().onReconnectHost('h2');
+  assert.equal(ok, true);
+  assert.deepEqual([...thread.scope].sort(), ['h1', 'h2'], 'error 主机重连成功必须真正入范围');
+  assert.equal(thread.execMode, 'manual', '新主机入范围 → 退回手动');
+  assert.equal(thread.allowlist.length, 0, '新主机入范围 → 旧授权清零');
 });

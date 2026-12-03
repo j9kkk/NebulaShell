@@ -515,6 +515,20 @@ export async function applyScopeSelection(thread, nextScope) {
   setThreadScope(thread, threadScope(thread, state.hosts), state.hosts);
 }
 
+/// 单点连接/断开、断链主机「重连」入范围、通知条「移出范围」都会真实改写 thread.scope。
+/// 它们必须和 applyScopeSelection / setThreadScope 走同一条安全不变量：
+/// 范围一变 → 清会话授权与下载污点 → 执行档位退回手动确认 → 落盘。
+/// 漏掉这一步时，full（完全托管）档的 allowlist 会直接作用到刚加入的生产主机上，
+/// 而且重启后连「范围被改过」都看不到。已在本轮范围内的断链主机原位重连不改 scope，
+/// 不能走这里，否则用户刚切的档位会被无声清掉。
+function resetScopeGuards(thread) {
+  if (!thread) return;
+  clearTargetGrants(thread);
+  thread.execMode = 'manual';
+  thread.sendBlocked = null;
+  scheduleThreadPersist(thread);
+}
+
 /// 主机范围选择器的交互处理器（F2 / F3：范围随时可改，只影响后续消息）。
 export function targetMenuHandlers() {
   const thread = () => activeAiThread();
@@ -564,6 +578,8 @@ export function targetMenuHandlers() {
     }
     const res = await linkHost(t, hostKey).catch((e) => ({ ok: false, error: String(e?.message || '连接失败') }));
     if (res?.ok) {
+      // 只有真正新进范围才复位（并发下第二发只拿到 reused，范围没动）。
+      if (!res.reused) resetScopeGuards(t);
       syncAfterScopeChange(t, { focusHostId: hostKey });
       return true;
     }
@@ -582,6 +598,7 @@ export function targetMenuHandlers() {
       const cur = threadScope(t, state.hosts);
       if (cur.includes(hostKey)) {
         await unlinkHost(t, hostKey);
+        resetScopeGuards(t);
         syncAfterScopeChange(t, { focusHostId: hostKey });
         return;
       }
@@ -614,8 +631,12 @@ export function targetMenuHandlers() {
       // 这里不再重写一份「是否在范围」的分流逻辑。
       const res = await reviveLink(t, hostKey, { force: true }).catch(() => null);
       const ok = !!res?.ok;
-      if (ok) syncAfterScopeChange(t, { focusHostId: hostKey });
-      else {
+      if (ok) {
+        // error 态主机是「这次才真正进入范围」（res.added）→ 复位档位；
+        // 已在范围内的断链主机原位重连没动 scope，必须保住用户已选的档位。
+        if (res?.added) resetScopeGuards(t);
+        syncAfterScopeChange(t, { focusHostId: hostKey });
+      } else {
         redrawTargetMenu({ focusHostId: hostKey });
         toast(`${hostLabelOf(hostForKey(hostKey)) || hostKey} 重连失败：${res?.error || '连接失败'}`, 'error');
       }
@@ -1028,6 +1049,16 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     for (const k of [...hostIndex.keys()]) {
       if (hostIndex.get(k)?.hostName === name) hostIndex.delete(k);
     }
+    // 本轮可达集合变了，但 thread.scope 故意不动（断链 ≠ 用户取消授权）。
+    // primary 指针若指着这台，退到范围内下一台，底栏才不会继续报一台本轮已不可达的主机。
+    if (thread.hostId && String(thread.hostId).toLowerCase() === key.toLowerCase()) {
+      const next = threadScope(thread, state.hosts).find((k) => k.toLowerCase() !== key.toLowerCase());
+      if (next) {
+        thread.hostId = next;
+        const nextHost = hostForKey(next);
+        if (nextHost) thread.hostName = hostLabelOf(nextHost);
+      }
+    }
     appendToThreadView(thread, createAiNoticeElement({
       kind: 'link-lost',
       level: 'warn',
@@ -1041,6 +1072,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           onClick: async (_e, row) => {
             const res = await reviveLink(thread, key, { force: true }).catch(() => null);
             if (res?.ok) {
+              if (res?.added) resetScopeGuards(thread);
               syncHostIndex(key, res.sessionId);
               if (row.__label) row.__label.textContent = `${name} 已重新连接，可在下一条消息继续使用`;
               row.dataset.level = 'info';
@@ -1060,6 +1092,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           className: 'is-lost-ghost',
           onClick: async (_e, row) => {
             await unlinkHost(thread, key).catch(() => {});
+            // 移出范围 = 真实改变 thread.scope：授权/污点清零、档位退回手动、落盘。
+            resetScopeGuards(thread);
             if (row.__label) row.__label.textContent = `${name} 已移出本会话主机范围`;
             row.querySelector('.ai-notice-actions')?.remove();
             refreshThreadScopeChips(thread);
@@ -1115,7 +1149,11 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       if (!key) return false;
       const revived = await reviveLink(thread, key, { force: true }).catch(() => null);
       const ok = !!revived?.ok;
-      if (ok) syncHostIndex(key, revived.sessionId);
+      if (ok) {
+        // 步骤卡重连同样可能把一台 error 主机首次带进范围 → 走同一道安全复位。
+        if (revived?.added) resetScopeGuards(thread);
+        syncHostIndex(key, revived.sessionId);
+      }
       refreshThreadUi();
       refreshAgentHostBar();
       redrawTargetMenu();

@@ -1525,8 +1525,11 @@ function createDirRow(g) {
 
 /// 已选胶囊条：范围 ≥ 1 台且无搜索词时出现。
 /// 断链胶囊带 ↻ 重连图标（与 × 拉开间距，防误触），行尾一枚轻量「清空」。
+/// 胶囊包进自己的 .ai-pick-chips 承担换行，「清空」固定在首行行尾（260px 面板
+/// 两枚胶囊就占满整行，它一旦跟着换行会把整条撑高）。
 function createChipsBar(selected) {
   const bar = el('div', 'ai-pick-selected-bar');
+  const chips = el('div', 'ai-pick-chips');
   for (const h of selected) {
     const chip = el('span', 'ai-pick-chip');
     const chipName = h.name || h.hostId;
@@ -1564,15 +1567,16 @@ function createChipsBar(selected) {
       targetHandlers.onToggleHost?.(h.hostId);
     });
     chip.append(x);
-    bar.append(chip);
+    chips.append(chip);
   }
   const clear = btn('清空', 'ai-pick-clear');
+  clear.dataset.scopeAction = 'clear';
   clear.title = '清空范围，只做纯对话';
   clear.addEventListener('click', (e) => {
     e.stopPropagation();
     targetHandlers.onClearHosts?.();
   });
-  bar.append(clear);
+  bar.append(chips, clear);
   return bar;
 }
 

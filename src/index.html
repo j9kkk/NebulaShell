@@ -337,7 +337,8 @@
                   <span id="ai-scope-status" class="ai-scope-status" hidden></span>
                   <span class="ai-scope-caret mi" data-icon="chevronDown" aria-hidden="true"></span>
                 </button>
-                <!-- 执行模式:当 scope 非空时显示档位(手动确认/自动执行/完全托管);scope 为空时隐藏并显示「纯对话」 -->
+                <!-- 执行模式:scope 非空时显示当前档位(手动确认/自动执行/完全托管);
+                     0 台时整个按钮隐藏 —— 纯对话没有可执行的档位可切。 -->
                 <button id="ai-mode-trigger" class="ai-mode-trigger" type="button" title="选择执行模式" aria-haspopup="menu" aria-expanded="false" aria-controls="ai-mode-menu" hidden>
                   <span class="ai-mode-icon mi" data-icon="lock" aria-hidden="true"></span>
                   <span id="ai-mode-name" class="ai-mode-name">手动确认</span>

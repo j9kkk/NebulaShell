@@ -155,6 +155,39 @@ test('B-1：批量勾选统一走 linkHosts / unlinkHost / clearThreadLinks', ()
   assert.match(agentRun, /onToggleHost: async[\s\S]{0,700}?await connectOne\(t, hostKey\)/, '单台新增走 connectOne → linkHost');
 });
 
+test('B-5：窄档底栏恒右对齐 / 连接中呼吸点 / 胶囊条单行行尾「清空」（防回流）', () => {
+  // P0 回归：380 档隐藏 spacer 后，右侧控件组失去 grow，360 空态与 260 多机时整组左漂、
+  // 发送钮右侧留大片空白。右对齐必须由永不隐藏的 #ai-context-trigger 的 auto 外边距承担。
+  assert.match(
+    css,
+    /@container composer \(max-width: 380px\)[\s\S]*?\.ai-composer-tools \.spacer \{ display: none; \}\s*\.ai-context-trigger \{ margin-left: auto; \}/,
+    '窄档 spacer 隐藏后必须给右侧组首元素 auto 外边距，否则发送钮左漂',
+  );
+  // SPEC §4.1：连接中状态点与胶囊点同源呼吸
+  assert.match(css, /\.ai-scope-trigger\[data-tone="connecting"\] \.ai-scope-status::before \{ animation: ai-breathe/,
+    '底栏 connecting 状态点必须有脉冲动画（不是静态黄点）');
+  assert.match(css, /\.ai-pick-chip-dot\[data-tone="connecting"\] \{[^}]*animation: ai-breathe/, '胶囊点同样呼吸（两者同源）');
+  // 260px 弹框：胶囊自己换行，清空固定在首行行尾
+  assert.match(agentUi, /const chips = el\('div', 'ai-pick-chips'\)/, '胶囊包进 .ai-pick-chips');
+  assert.match(agentUi, /bar\.append\(chips, clear\)/, '清空与胶囊同处一行');
+  assert.match(agentUi, /clear\.dataset\.scopeAction = 'clear'/, '清空钮带 data-scope-action="clear"');
+  assert.match(css, /\.ai-pick-chips \{ flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap;/, '胶囊容器承担换行');
+  assert.match(css, /\.ai-pick-selected-bar \{[^}]*flex-wrap: nowrap; align-items: flex-start;/, '胶囊条本身不换行');
+});
+
+test('B-6：单点连接/断开/重连入范围同样复位授权、档位与落盘（安全不变量）', () => {
+  assert.match(
+    agentRun,
+    /function resetScopeGuards\(thread\) \{[\s\S]{0,200}?clearTargetGrants\(thread\);[\s\S]{0,80}?thread\.execMode = 'manual';[\s\S]{0,80}?thread\.sendBlocked = null;[\s\S]{0,80}?scheduleThreadPersist\(thread\);/,
+    '复位必须包含清授权 / 退回手动 / 清阻塞 / 落盘四件事',
+  );
+  assert.match(agentRun, /if \(!res\.reused\) resetScopeGuards\(t\);/, '单台新增（非 reused）复位');
+  assert.match(agentRun, /await unlinkHost\(t, hostKey\);\s*resetScopeGuards\(t\);/, '单台移除复位');
+  assert.match(agentRun, /if \(res\?\.added\) resetScopeGuards\(t\);/, '重连只有真正新入范围才复位（范围内断链重连保留用户档位）');
+  assert.match(agentRun, /await unlinkHost\(thread, key\)\.catch\(\(\) => \{\}\);\s*\/\/[^\n]*\n\s*resetScopeGuards\(thread\);/,
+    '对话流「移出范围」同样复位');
+});
+
 test('B-3：模式锁定点名具体主机，而非泛化「该主机」', () => {
   assert.match(agentUi, /modeLockedBy/, 'updateModePicker 消费 modeLockedBy');
   assert.match(agentUi, /锁定为仅手动确认/, '菜单里点名锁定来源');

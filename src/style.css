@@ -2163,6 +2163,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-scope-trigger[data-tone="connected"] .ai-scope-status { color: var(--ok-color); }
 .ai-scope-trigger[data-tone="connecting"] .ai-scope-status { color: var(--warn); }
+/* SPEC §4.1 status-pulse：连接中时底栏状态点与胶囊点（.ai-pick-chip-dot）同源呼吸，
+   静态黄点读不出「还在连」，颜色单独存在时和「已连接但读数未到」不可区分。 */
+.ai-scope-trigger[data-tone="connecting"] .ai-scope-status::before { animation: ai-breathe 1.2s ease-in-out infinite; }
 .ai-scope-trigger[data-tone="warn"] .ai-scope-status { color: var(--danger); }
 .ai-scope-trigger[data-tone="idle"] .ai-scope-status { color: var(--muted); }
 
@@ -2187,9 +2190,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: flex; flex-direction: column; width: 100%;
   min-height: 0; max-height: inherit;
 }
-/* ---- 会话主机范围选择器（2 层极简：搜索行 + 快捷行 + 条件已选条 + 分组列表） ----
-   去掉旧版底栏 / 「完成」钮 / 常驻汇总条 / 滑动开关：勾选即生效，面板常驻。
-   复选框统一走全局 input[type="checkbox"] 规范（暗/亮同源，无原生白块）。 */
+/* ---- 会话主机范围选择器（搜索行 → 条件已选胶囊条 → 统一目录树） ----
+   无快捷行、无分组标题、无空态教学条、无复选框：主机行本身就是连接控件
+   （连接 / 断开 / 重连都点行或行尾按钮，没有勾选框可画）。 */
 .ai-pick-search {
   flex: none; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
   border-bottom: 1px solid var(--border-subtle); color: var(--muted);
@@ -2213,13 +2216,16 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-pick-qx:hover { background: var(--surface-hover); color: var(--text); }
 
 /* 条件已选胶囊条：范围 ≥ 1 台且无搜索词时出现；断链胶囊带 ↻（与 × 拉开间距防误触），
-   行尾一枚轻量「清空」。max-height 52px，超出内部滚动。 */
+   行尾一枚轻量「清空」。胶囊自己包在 .ai-pick-chips 里换行，「清空」固定在首行行尾
+   —— 260px 面板两枚胶囊就占满整行，之前它被挤到第二行把整条撑高。
+   max-height 52px，超出内部滚动。 */
 .ai-pick-selected-bar {
-  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px;
+  flex: none; display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 0 5px;
   max-height: 52px; overflow-y: auto; padding: 5px 6px;
   border-bottom: 1px solid var(--border-subtle);
   background: color-mix(in srgb, var(--panel) 88%, var(--bg2));
 }
+.ai-pick-chips { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px 5px; }
 .ai-pick-chip {
   display: inline-flex; align-items: center; gap: 3px; max-width: 144px;
   height: 20px; padding: 0 2px 0 5px; border-radius: var(--radius-xs);
@@ -7305,8 +7311,12 @@ body.platform-darwin .tb-traffic { order: -2; }
         （实测 fs-sm 下 53px 文字 + 2px gap + 12px ▾ + 6px 内距 = 73px，故保底 74px）。 */
   .ai-scope-trigger { padding: 0 4px; flex: 0 1 auto; min-width: 0; gap: 3px; }
   .ai-scope-name { flex: 0 1 auto; max-width: 96px; }
-  /* 底栏只有一个控件组,spacer 在这里没有对齐作用,却会和范围钮抢 grow 出来的空间 */
+  /* spacer 在本档隐藏（0 宽也会多算一个 gap）；右对齐改由右侧组首元素承担：
+     #ai-context-trigger 永不隐藏，给它 auto 外边距，发送钮才能始终贴住
+     .ai-composer 右内边距 —— 否则 360 空态 / 260 多机这类「左侧没撑满」的状态
+     整组控件左漂，发送钮右侧留下一大片空白。 */
   .ai-composer-tools .spacer { display: none; }
+  .ai-context-trigger { margin-left: auto; }
   /* 模式钮保留可读文字，但降级为短档位名（手动 / 自动 / 托管）——
      图标单独一个锁不说明档位，完整名仍在 title 与菜单里。 */
   .ai-mode-trigger { padding: 0 4px; }
