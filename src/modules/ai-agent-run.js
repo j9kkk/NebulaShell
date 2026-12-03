@@ -21,8 +21,9 @@ import {
 } from './ai-links.js';
 import {
   activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
-  clearBubbleState, endAiTurn, focusAiInput, markBubblePending, refreshThreadScopeChips,
-  refreshThreadUi, renderAiMessage, setAiBusy, threadBusy, trimAiHistory,
+  clearBubbleState, endAiTurn, focusAiInput, markBubblePending, messageEntryOf,
+  recordThreadEntry, refreshThreadScopeChips, refreshThreadUi, renderAiMessage,
+  scheduleThreadPersist, setAiBusy, threadBusy, trimAiHistory,
 } from './ai.js';
 
 // sessionId → sudo 密码（用户勾选「本会话记住」时才写入，只在内存）。
@@ -229,17 +230,23 @@ export function syncComposerScopeCheck() {
   const warnText = $('#ai-chip-warn-text');
   const sendBtn = $('#ai-send');
 
-  if (warnEl) {
+  // 凭据脱敏提示条占着同一条 warn 时，不要被范围检查覆盖（两者语义不同）。
+  const secretMode = warnEl?.dataset?.mode === 'secret' && !warnEl.classList.contains('hidden');
+  if (warnEl && !secretMode) {
     const show = outCount > 0;
+    warnEl.dataset.mode = 'scope';
     warnEl.classList.toggle('hidden', !show);
     if (show) warnEl.removeAttribute('hidden');
     else warnEl.setAttribute('hidden', '');
+    $('#ai-chip-warn-acts-scope')?.classList?.toggle('hidden', !show);
+    // 范围阻断时凭据模式的两个按钮必须收起：同一条提示条只能有一组动作。
+    if (show) $('#ai-chip-warn-acts-secret')?.classList?.add('hidden');
     if (warnText && show) {
       const names = [...new Set(outLabels)].map((n) => `@${n}`).join('、');
       warnText.textContent = `${names} 已不在允许范围`;
     }
   }
-  if (sendBtn && !state.aiReq && !threadBusy(thread)) {
+  if (sendBtn && !state.aiReq && !threadBusy(thread) && !secretMode) {
     sendBtn.disabled = outCount > 0;
   }
   return outCount;
@@ -280,18 +287,24 @@ export function getScopeMentionHosts() {
 }
 
 /// 将输入框内所有 `data-out="true"` 的失效 chip 重新加回当前会话 `thread.scope`（A4「加回范围」按钮）。
-export function restoreOutChipsToScope() {
+/// 扩权必须走 applyScopeSelection（linkHosts + 授权复位 + 禁止 AI 主机拦截），
+/// 直接改 thread.scope 会让「禁止 AI」的主机经由一条失效 chip 绕回允许范围。
+export async function restoreOutChipsToScope() {
   const thread = activeAiThread();
   if (!thread) return;
   const chips = getComposerChips();
-  const outKeys = chips.filter((c) => c.out && c.hostKey).map((c) => c.hostKey);
+  const outKeys = chips
+    .filter((c) => c.out && c.hostKey && (c.kind === 'host' || c.kind === 'file' || c.kind === 'dir'))
+    .map((c) => c.hostKey);
   if (!outKeys.length) return;
   const cur = threadScope(thread, state.hosts);
-  const next = [...new Set([...cur, ...outKeys])];
-  setThreadScope(thread, next, state.hosts);
+  const added = [...new Set(outKeys)].filter((k) => !cur.includes(k));
+  if (!added.length) return;
+  await applyScopeSelection(thread, [...cur, ...added]);
   thread.hostId = thread.scope[0] || null;
   const firstHost = (state.hosts || []).find((h) => hostKeyOf(h) === thread.hostId);
   thread.hostName = firstHost ? hostLabelOf(firstHost) : null;
+  scheduleThreadPersist(thread);
   refreshThreadUi();
   refreshAgentHostBar();
   redrawTargetMenu();
@@ -531,7 +544,9 @@ function hostDeniedForAi(key) {
 /// 任何批量勾选（目录全选 / 搜索结果 / 全选）都经过同一条路径，不再只改 thread.scope。
 /// 这里是最后一道闸：所有入口（目录 / 搜索全选 / 已连接 / 当前终端 / 仅选）都可能带进
 /// 禁止 AI 的主机，统一在落地前滤掉，避免「禁止 AI 的主机被建连写进 scope」。
-async function applyScopeSelection(thread, nextScope) {
+/// 导出给「@主机:/路径」浮层的显式扩权行复用 —— 扩权必须和选择器走同一条
+/// linkHosts / 授权复位 / 落盘路径，不能直接改 thread.scope 绕过闸门。
+export async function applyScopeSelection(thread, nextScope) {
   const cur = threadScope(thread, state.hosts);
   const next = (Array.isArray(nextScope) ? nextScope.filter(Boolean) : []).filter((k) => !hostDeniedForAi(k));
   const nextSet = new Set(next);
@@ -810,6 +825,9 @@ async function agentChat(thread, { messages, tools, scopeHosts, isMultiTurn }) {
     throw new Error(r.error);
   }
   const hasCalls = Array.isArray(r?.toolCalls) && r.toolCalls.some((c) => c && c.name);
+  // 双轨：agent 模式走 record:false（history 由 agent 自己维护），若不在这里补写，
+  // 最终助手回复就只会留在 DOM 里，切走再切回来整段消失。
+  if (r?.text) recordThreadEntry(thread, messageEntryOf(r.text, { role: 'assistant' }));
   if (isMultiTurn && !hasCalls && r?.text) {
     appendClarifyHostPicks(bubble, thread, scopeHosts, r.text);
   }

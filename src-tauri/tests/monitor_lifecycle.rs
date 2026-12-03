@@ -89,6 +89,7 @@ fn make_state(tag: &str) -> AppState {
     let dir = std::env::temp_dir().join(format!("nb-mon-store-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let dir2 = dir.clone();
+    let dir3 = dir.join("ai-threads");
     let store = Arc::new(Store::load_plain(dir));
     let remote_targets = nebulashell_lib::ssh::RemoteTargets::default();
     let ssh = Arc::new(nebulashell_lib::ssh::SshService::new(
@@ -113,6 +114,7 @@ fn make_state(tag: &str) -> AppState {
         batch_aborts: Arc::new(Mutex::new(HashMap::new())),
         test_results: Arc::new(Mutex::new(HashMap::new())),
         test_mode: true,
+        ai_threads: Arc::new(nebulashell_lib::ai_threads::AiThreads::load(dir3)),
     }
 }
 

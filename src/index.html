@@ -269,10 +269,27 @@
               <span class="spacer"></span>
               <button id="ai-drawer-more" class="btn icon-tb ai-drawer-more" type="button" title="更多管理操作" aria-label="更多管理操作" aria-haspopup="menu" aria-expanded="false"><span class="mi" data-icon="dots"></span></button>
             </div>
+            <!-- 单行搜索 + 内嵌漏斗：搜索框右侧就是筛选入口，不新增工具行 -->
             <div class="ai-drawer-search-row">
-              <input id="ai-drawer-search" class="inp" type="text" placeholder="搜索对话标题…" aria-label="搜索对话" autocomplete="off" spellcheck="false" />
+              <span class="ai-drawer-search-ico mi" data-icon="search" aria-hidden="true"></span>
+              <input id="ai-drawer-search" class="inp" type="text" placeholder="搜索标题、主机、命令与正文…" aria-label="搜索对话" autocomplete="off" spellcheck="false" />
+              <button id="ai-drawer-filter" class="ai-drawer-filter" type="button" title="筛选历史会话" aria-label="筛选历史会话" aria-haspopup="menu" aria-expanded="false"><span class="mi" data-icon="filter" aria-hidden="true"></span></button>
+            </div>
+            <!-- 仅激活非「全部」筛选时出现 1 枚紧凑标签，点 × 立即复位 -->
+            <div id="ai-drawer-filter-chip" class="ai-drawer-filter-chip hidden">
+              <button id="ai-drawer-filter-chip-btn" class="ai-drawer-filter-tag" type="button" title="清除筛选">
+                <span id="ai-drawer-filter-chip-label" class="ai-drawer-filter-tag-lbl"></span>
+                <span class="mi" data-icon="x" aria-hidden="true"></span>
+              </button>
             </div>
             <div id="ai-drawer-list" class="ai-drawer-list" role="list"></div>
+            <!-- 批量管理底栏：进入批量管理后浮现，与撤销 Toast（顶部居中）互不遮挡 -->
+            <div id="ai-batch-bar" class="ai-batch-bar hidden">
+              <span id="ai-batch-count" class="ai-batch-count">已选 0 项</span>
+              <span class="spacer"></span>
+              <button id="ai-batch-delete" class="ai-batch-act danger" type="button" disabled>批量删除</button>
+              <button id="ai-batch-exit" class="ai-batch-act" type="button">退出</button>
+            </div>
           </div>
 
           <div class="ai-messages-wrap">
@@ -286,13 +303,25 @@
             <div class="ai-composer">
               <!-- @ 候选浮层(F9/A2/A3):在 #ai-input 内打单个 @ 立刻弹出,只列当前会话 scope 内主机 -->
               <div id="ai-mention-pop" class="ai-mention-pop hidden" role="listbox" aria-label="引用会话内主机"></div>
-              <div id="ai-input" class="ai-input-ed" contenteditable="true" role="textbox" aria-multiline="true" data-empty="1" data-placeholder="输入 @ 从范围内选主机，或直接提问…"></div>
-              <!-- chip 被移出范围时的阻塞提示条(F13/A4):有失效 chip 时展开并禁用发送,二选一后放行 -->
-              <div id="ai-chip-warn" class="ai-chip-warn hidden" role="alert" hidden>
+              <div id="ai-input" class="ai-input-ed" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" autocorrect="off" autocapitalize="off" data-empty="1" data-placeholder="输入 @ 从范围内选主机，或直接提问…"></div>
+              <!-- chip 被移出范围 / 草稿命中凭据时的提示条：有阻断项时展开并禁用发送，二选一后放行。
+                   data-mode="scope" 处理失效 chip；data-mode="secret" 处理输入侧凭据脱敏守卫。 -->
+              <div id="ai-chip-warn" class="ai-chip-warn hidden" role="alert" hidden data-mode="scope">
                 <span class="ai-chip-warn-icon mi" data-icon="alert" aria-hidden="true"></span>
                 <span id="ai-chip-warn-text" class="ai-chip-warn-text"></span>
-                <button id="ai-chip-warn-restore" class="ai-chip-warn-act" type="button">加回范围</button>
-                <button id="ai-chip-warn-remove" class="ai-chip-warn-act" type="button">移除引用</button>
+                <span id="ai-chip-warn-acts-scope" class="ai-chip-warn-acts">
+                  <button id="ai-chip-warn-restore" class="ai-chip-warn-act" type="button">加回范围</button>
+                  <button id="ai-chip-warn-remove" class="ai-chip-warn-act" type="button">移除引用</button>
+                </span>
+                <span id="ai-chip-warn-acts-secret" class="ai-chip-warn-acts hidden">
+                  <button id="ai-chip-warn-redact" class="ai-chip-warn-act" type="button">自动脱敏后发送</button>
+                  <button id="ai-chip-warn-raw" class="ai-chip-warn-act ghost" type="button">仍按原文发送</button>
+                </span>
+              </div>
+              <!-- SFTP 指针拖拽落点提示：拖入 .ai-composer 时整块虚线高亮，仅传路径 -->
+              <div id="ai-composer-drop" class="ai-composer-drop" aria-hidden="true">
+                <span class="mi" data-icon="file" aria-hidden="true"></span>
+                <span class="t">松手引用主机文件到对话（仅传路径，按需读取）</span>
               </div>
               <div class="ai-composer-tools">
                 <!-- 会话主机范围按钮(最左,F1):点击列出主机列表勾选本会话允许操作的主机范围 -->
@@ -388,6 +417,11 @@
                   <span id="rp-mon-hero-cur" class="mon-badge-cur hidden">当前</span>
                   <span id="rp-mon-hero-sess" class="mon-sess-chip hidden"></span>
                   <span id="rp-mon-state-pill" class="rp-mon-pill">未连接</span>
+                  <span class="spacer"></span>
+                  <!-- 指标快照问 AI：把当前采样 + 峰值/均值作为轻量 chip 注入对话，不自动发送 -->
+                  <button id="rp-mon-ask-ai" class="rp-mon-ask-ai" type="button" title="带指标快照问 AI" aria-label="带指标快照问 AI">
+                    <span class="mi" data-icon="sparkles" aria-hidden="true"></span>
+                  </button>
                 </div>
                 <div id="rp-mon-hero-sub" class="rp-mon-hero-sub hidden">
                   <span class="rp-mon-sub-lbl">往返延迟</span>

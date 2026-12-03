@@ -1,5 +1,6 @@
 mod ai;
 pub mod ai_exec_guard;
+pub mod ai_threads;
 mod ai_tools;
 mod ai_wire;
 mod bridge;
@@ -95,6 +96,7 @@ pub fn run() {
             .join("NebulaShell"),
     };
     let store = Arc::new(config::Store::load(data_dir.clone()));
+    let ai_threads = Arc::new(ai_threads::AiThreads::load(data_dir.clone()));
     let remote_targets = ssh::RemoteTargets::default();
     let ssh = Arc::new(ssh::SshService::new(store.clone(), remote_targets.clone()));
     let rdp = rdp::RdpService::new(store.clone(), ssh.clone());
@@ -118,6 +120,7 @@ pub fn run() {
         batch_aborts: Arc::new(Mutex::new(HashMap::new())),
         test_results: test_results.clone(),
         test_mode,
+        ai_threads: ai_threads.clone(),
     };
 
     tauri::Builder::default()
@@ -189,11 +192,14 @@ pub fn run() {
             }
             // 配置去抖落盘:高频小写入(命令历史)只在脏位置位时按周期合并写盘,
             // 避免每敲一条命令就重写整份配置(含加密凭据)。
+            // AI 会话历史独立文件同周期刷盘(ai-threads.json),两者互不牵连。
             let flush_store = store.clone();
+            let flush_threads = ai_threads.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     flush_store.flush_if_dirty();
+                    flush_threads.flush_if_dirty();
                 }
             });
             #[cfg(target_os = "macos")]
@@ -222,6 +228,8 @@ pub fn run() {
                     // RDP 会话没有 SSH 那样的优雅关闭路径,退出前统一发断开信号
                     tauri::async_runtime::block_on(state.rdp.disconnect_all());
                     state.store.flush_now();
+                    // AI 会话历史独立文件:退出前无条件写一次,避免去抖窗口内丢失
+                    state.ai_threads.flush_now();
                 }
             }
             // macOS 的 ⌘Q(默认菜单)、Dock 退出、注销不经 ExitRequested,直接以
@@ -231,6 +239,7 @@ pub fn run() {
                 if let Some(state) = app.try_state::<AppState>() {
                     stop_session_logs(&state);
                     state.store.flush_if_dirty();
+                    state.ai_threads.flush_if_dirty();
                 }
             }
             _ => {}

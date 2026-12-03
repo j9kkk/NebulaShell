@@ -114,6 +114,36 @@ fn ai_request_timeout_is_whitelisted_defaulted_and_clamped() {
 }
 
 #[test]
+fn ai_max_threads_is_whitelisted_defaulted_and_clamped() {
+    let store = tmp_store("ai-maxthreads");
+    // 缺键 → 默认 100
+    let s = store
+        .save_settings(&json!({ "ai": { "model": "m1" } }))
+        .unwrap();
+    assert_eq!(s["ai"]["maxThreads"], json!(100));
+    // 合法值原样保存（白名单不能再把这个键丢掉）
+    let s = store
+        .save_settings(&json!({ "ai": { "maxThreads": 250 } }))
+        .unwrap();
+    assert_eq!(s["ai"]["maxThreads"], json!(250));
+    // 越界钳到 20..=500
+    let s = store
+        .save_settings(&json!({ "ai": { "maxThreads": 5 } }))
+        .unwrap();
+    assert_eq!(s["ai"]["maxThreads"], json!(20));
+    let s = store
+        .save_settings(&json!({ "ai": { "maxThreads": 5000 } }))
+        .unwrap();
+    assert_eq!(s["ai"]["maxThreads"], json!(500));
+    // 非数字按缺省处理
+    let s = store
+        .save_settings(&json!({ "ai": { "maxThreads": "lots" } }))
+        .unwrap();
+    assert_eq!(s["ai"]["maxThreads"], json!(100));
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
 fn snippets_persist() {
     let store = tmp_store("snips");
     store

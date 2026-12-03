@@ -1538,6 +1538,74 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-drawer-back { color: var(--muted); }
 .ai-drawer-back:hover { color: var(--text); }
 .ai-drawer-more.active { background: var(--active-bg); color: var(--accent); }
+/* ── P1 历史抽屉：单行搜索 + 内嵌漏斗 + 行内重命名 + 批量管理 ───────────── */
+.ai-drawer-search-row { position: relative; display: flex; align-items: center; gap: 6px; }
+.ai-drawer-search-ico {
+  position: absolute; left: 20px; display: inline-flex; color: var(--muted);
+  pointer-events: none;
+}
+.ai-drawer-search-ico svg { width: 13px; height: 13px; }
+.ai-drawer-search-row .inp { flex: 1 1 auto; min-width: 0; padding-left: 28px; }
+.ai-drawer-filter {
+  flex: none; width: 24px; height: 24px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.ai-drawer-filter svg { width: 13px; height: 13px; }
+.ai-drawer-filter:hover { background: var(--hover-bg); color: var(--text); }
+/* 漏斗激活（非「全部」）：图标转 --accent，与过滤标签同色呼应 */
+.ai-drawer-filter.active { color: var(--accent); background: var(--active-bg); border-color: var(--border-subtle); }
+.ai-drawer-filter-chip { display: flex; flex: none; padding: 6px 12px 0; }
+.ai-drawer-filter-chip.hidden { display: none; }
+.ai-drawer-filter-tag {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 20px; padding: 0 5px 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--surface-hover); color: var(--accent);
+  font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
+  cursor: pointer;
+}
+.ai-drawer-filter-tag:hover { border-color: var(--accent); background: var(--hover-bg); }
+.ai-drawer-filter-tag svg { width: 11px; height: 11px; }
+.ai-drawer-filter-tag-lbl {
+  max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 命中片段：1 行省略，命中词用 <mark> 提亮（不抢行高） */
+.ai-drawer-row-snippet {
+  font-size: var(--fs-2xs); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-drawer-row-snippet mark { background: transparent; color: var(--accent); font-weight: 600; }
+/* 行内就地重命名：输入框直接顶掉标题行，Enter 保存 / Esc 取消 */
+.ai-drawer-rename-inp {
+  width: 100%; box-sizing: border-box; height: 22px; padding: 0 6px;
+  border: 1px solid var(--accent); border-radius: var(--radius-xs);
+  background: var(--field); color: var(--text);
+  font-family: var(--font-ui); font-size: var(--fs-sm);
+}
+.ai-drawer-row-check { flex: none; margin: 2px 0 0; }
+/* 批量管理底栏：贴抽屉底部浮现，与顶部居中的撤销 Toast 天然不重叠 */
+.ai-batch-bar {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  height: 40px; padding: 0 10px;
+  border-top: 1px solid var(--border-subtle); background: var(--bg2);
+  animation: ai-batch-in var(--dur-2) var(--ease-out-expo) both;
+}
+.ai-batch-bar.hidden { display: none; }
+.ai-batch-count { font-size: var(--fs-xs); color: var(--muted); }
+.ai-batch-act {
+  flex: none; height: 24px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: transparent; color: var(--text);
+  font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
+  cursor: pointer;
+}
+.ai-batch-act:hover:not(:disabled) { background: var(--hover-bg); border-color: var(--border-hover); }
+.ai-batch-act.danger { color: var(--danger); }
+.ai-batch-act.danger:hover:not(:disabled) { border-color: var(--danger); }
+.ai-batch-act:disabled { opacity: 0.5; cursor: not-allowed; }
+@keyframes ai-batch-in { from { opacity: 0; transform: translateY(6px); } }
 /* 右侧上下文抽屉页签(E3:AI 助手 / 监控):极窄面板(<280px)退回纯图标 */
 .ai-header { container-type: inline-size; }
 .rp-tabs { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
@@ -1840,6 +1908,15 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: flex; flex-direction: column; gap: 6px;
 }
 .rp-mon-hero-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* 指标快照问 AI：主机行右侧 22px 轻图标钮（低频动作，不抢主视觉） */
+.rp-mon-ask-ai {
+  flex: none; width: 22px; height: 22px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.rp-mon-ask-ai svg { width: 13px; height: 13px; }
+.rp-mon-ask-ai:hover { background: var(--hover-bg); color: var(--accent); border-color: var(--border-subtle); }
 .rp-mon-host {
   flex: 1; min-width: 0; font-size: var(--fs-md); font-weight: 600; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -2626,16 +2703,17 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 /* chip 移出范围阻塞提示条(F13/A4) */
 .ai-chip-warn {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 2px;
   min-height: 24px; padding: 2px 6px;
   font-size: var(--fs-xs); color: var(--warn);
 }
 .ai-chip-warn.hidden, .ai-chip-warn[hidden] { display: none; }
 .ai-chip-warn-icon { flex: none; display: inline-flex; color: var(--warn); }
 .ai-chip-warn-icon svg { width: 12px; height: 12px; }
+/* 360px 窄面板下允许两行：文案不能被截成「草稿里检测到口令键...」，
+   命中类别必须完整可读；按钮组整体换到第二行，不压掉文案。 */
 .ai-chip-warn-text {
-  flex: 1 1 auto; min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere;
 }
 .ai-chip-warn-act {
   flex: none; height: 20px; padding: 0 6px;
@@ -2646,6 +2724,67 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   cursor: pointer; white-space: nowrap;
 }
 .ai-chip-warn-act:hover { background: var(--hover-bg); }
+/* P1：凭据脱敏守卫复用同一条提示条，只切换动作组 */
+.ai-chip-warn-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.ai-chip-warn-acts.hidden { display: none; }
+.ai-chip-warn-act.ghost { border-color: var(--border); color: var(--muted); }
+.ai-chip-warn-act.ghost:hover { border-color: var(--border-hover); color: var(--text); }
+/* 轻量引用 chip：文件/目录（红标=禁止、琥珀=读取时脱敏）、终端选区、指标快照 */
+.ai-chip-file, .ai-chip-dir { font-family: var(--font-mono); color: var(--text); }
+.ai-chip[data-redact="true"] { border-color: var(--warn); color: var(--warn); }
+.ai-chip[data-policy="deny"] { border-color: var(--danger); color: var(--danger); text-decoration: line-through; }
+.ai-chip-term { color: var(--accent2); }
+.ai-chip-snap { color: var(--accent2); }
+/* 历史回看时的轻量引用 chip 行：跟在用户消息正文下方，不与正文连成一行 */
+.ai-msg-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.ai-msg-refs .ai-chip { margin: 0; }
+/* Redact 档 chip 的琥珀盾牌（图标注册在 shared/icons.js） */
+.ai-chip-shield { display: inline-flex; align-items: center; color: var(--warn); }
+.ai-chip-shield svg { width: 10px; height: 10px; }
+/* 历史里的工具步骤摘要只读：不提供重跑/停止，光标留给文本选择 */
+.ai-step-history .ai-step-head { cursor: default; }
+.ai-step-history .ai-step-title { min-width: 0; }
+/* `@主机:/路径` 补全行：目录/文件 + 大小 + 脱敏/禁止标 */
+.ai-path-ico { flex: none; width: 12px; display: inline-flex; justify-content: center; color: var(--muted); }
+.ai-path-row .nm { font-family: var(--font-mono); }
+.ai-path-row .meta.deny { color: var(--danger); }
+.ai-path-row .meta.redact { color: var(--warn); }
+/* 范围外显式扩权行：单一 `+` 图标 + 文案（文案里不再带 +，避免双加号） */
+.ai-path-add-scope {
+  margin-top: 2px; border-top: 1px solid var(--border-subtle);
+  border-radius: 0; color: var(--accent);
+}
+.ai-path-add-scope:hover { background: var(--hover-bg); }
+.ai-path-plus {
+  flex: none; width: 12px; display: inline-flex; justify-content: center;
+  font-weight: 700; color: var(--accent);
+}
+/* / 斜杠指令行：指令名 + 中文标签 + 一句说明
+   指令名定宽，中文标签紧随其后左对齐，说明吃满剩余宽度（不再被 .nm 的 flex:1 顶到最右，
+   也不会因 .meta 的 max-width:48% 把「故障诊断」这类说明截掉）。 */
+/* 说明：这三条必须比 `.ai-mention-row .nm/.meta` 更具体 —— 后者在文件后面，
+   同权重会被它的 flex:1/flex:none 覆盖回去，标签就又参差不齐了。 */
+.ai-mention-pop .ai-slash-row .nm { flex: none; width: 58px; min-width: 58px; }
+.ai-slash-label {
+  flex: none; padding: 1px 5px; border-radius: var(--radius-xs);
+  background: var(--surface-hover); color: var(--accent);
+  font-size: var(--fs-2xs); font-weight: 600;
+}
+.ai-mention-pop .ai-slash-row .meta {
+  flex: 1 1 auto; min-width: 0; max-width: none;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
+}
+/* SFTP 指针拖拽落点：拖入 .ai-composer 时整块虚线高亮（仅传路径，按需读取） */
+.ai-composer-drop {
+  position: absolute; inset: 0; z-index: var(--z-panel-drawer);
+  display: none; align-items: center; justify-content: center; gap: 6px;
+  box-sizing: border-box;
+  border: 1px dashed var(--accent); border-radius: var(--radius);
+  background: var(--bg2); color: var(--accent);
+  font-size: var(--fs-xs); pointer-events: none;
+}
+.ai-composer.drop-active .ai-composer-drop { display: flex; }
+.ai-composer-drop svg { width: 13px; height: 13px; }
 /* @ 候选浮层(F9/A2/A3):紧贴 .ai-composer 顶部向上展开 */
 .ai-mention-pop {
   position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: var(--z-panel-drawer);
@@ -3386,6 +3525,16 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 /* 发送/停止同钮:流式期间加 .stop 切为危险色(此时按钮职责是中止生成) */
 #ai-send.stop { background: var(--danger); border-color: var(--danger); color: var(--text-on-accent); }
 #ai-send.stop:hover { filter: brightness(1.1); }
+/* 禁用态(失效 chip 阻断 / 凭据待确认):必须连同主按钮高亮底一起去掉,
+   只压 opacity 的话按钮看着仍是蓝色可点,和阻断语义对不上。 */
+#ai-send:disabled {
+  background: var(--surface-inset);
+  border-color: var(--border);
+  color: var(--muted);
+  opacity: 1;
+  filter: none;
+  cursor: not-allowed;
+}
 
 /* 按钮
    尺寸统一走一套刻度:所有按钮高度由 --ctl-h 决定,字号/内距只调水平方向。
@@ -4684,6 +4833,12 @@ body.file-dragging { user-select: none; cursor: grabbing; }
   white-space: nowrap; cursor: pointer;
 }
 .toast-action:hover { border-color: var(--accent); background: var(--hover-bg); }
+/* 撤销窗口倒计时（10s）：与动作钮同行，每秒刷新剩余秒数 */
+.toast-count {
+  flex: none; align-self: center; margin-left: 2px;
+  font-size: var(--fs-2xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 @keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } }
 
 /* 滚动条 */

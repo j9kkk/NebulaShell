@@ -7,7 +7,7 @@ class FakeNode {
   constructor(tag = 'div', nodeType = 1) {
     this.nodeType = nodeType;
     this.tagName = nodeType === 1 ? tag.toUpperCase() : '';
-    this.nodeValue = '';
+    this._nodeValue = '';
     this.value = '';
     this.dataset = {};
     this.children = [];
@@ -28,6 +28,13 @@ class FakeNode {
     };
   }
   get childNodes() { return this.children; }
+  // 真实 Chromium 里给 Text.nodeValue 赋值会把 selection 坍缩到节点偏移 0：
+  // 单测 mock 复刻这个行为，才能覆盖「改写后必须手动恢复 caret」的回归。
+  get nodeValue() { return this._nodeValue; }
+  set nodeValue(val) {
+    this._nodeValue = String(val ?? '');
+    this.ownerDocument?._onTextWrite?.(this);
+  }
   get className() { return [...this._classes].join(' '); }
   set className(val) {
     this._classes.clear();
@@ -70,6 +77,15 @@ class FakeNode {
       child.parentNode = null;
     }
     return child;
+  }
+  replaceChild(newNode, oldNode) {
+    const idx = this.children.indexOf(oldNode);
+    if (idx >= 0) {
+      newNode.parentNode = this;
+      this.children.splice(idx, 1, newNode);
+      oldNode.parentNode = null;
+    }
+    return oldNode;
   }
   get nextSibling() {
     if (!this.parentNode) return null;
@@ -114,7 +130,25 @@ async function setupComposer() {
   const pop = new FakeNode('div', 1);
   pop.id = 'ai-mention-pop';
   pop.classList.add('hidden');
+  // 最小 Selection / Range 模拟：真实 Chromium 下改写 nodeValue 会把 caret 打回 0，
+  // 这里用 `_onTextWrite` 复刻，用来断言 trimPathSpaces 之后 caret 仍在 `:` 之后。
+  const selection = {
+    rangeCount: 1,
+    isCollapsed: true,
+    anchorNode: null,
+    anchorOffset: 0,
+    removeAllRanges() { this.anchorNode = null; this.anchorOffset = 0; },
+    addRange(range) {
+      this.anchorNode = range.startContainer;
+      this.anchorOffset = range.startOffset;
+    },
+  };
+  const win = {
+    document: null,
+    getSelection: () => selection,
+  };
   const doc = {
+    defaultView: win,
     createElement: (tag) => {
       const n = new FakeNode(tag, 1);
       n.ownerDocument = doc;
@@ -134,10 +168,22 @@ async function setupComposer() {
   };
   input.ownerDocument = doc;
   pop.ownerDocument = doc;
+  win.document = doc;
+
+  // 改写文本节点 → 模拟浏览器把 caret 坍缩到偏移 0。
+  doc._onTextWrite = (node) => {
+    if (selection.anchorNode === node) selection.anchorOffset = 0;
+  };
+  doc.createRange = () => ({
+    startContainer: null,
+    startOffset: 0,
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; },
+    setEnd() {},
+  });
 
   const context = vm.createContext({
     document: doc,
-    window: { document: doc },
+    window: win,
   });
   const core = new vm.SyntheticModule(['$'], function () {
     this.setExport('$', (sel) => doc.querySelector(sel));
@@ -146,12 +192,28 @@ async function setupComposer() {
     this.setExport('openOverlay', () => {});
     this.setExport('closeOverlay', () => false);
   }, { context });
+  // chip 上的脱敏盾牌走 icons 注册表；这里只关心节点结构，图标内容无关紧要。
+  const iconsMod = new vm.SyntheticModule(['icon'], function () {
+    this.setExport('icon', () => '<svg data-icon="shield"></svg>');
+  }, { context });
 
   const code = await readFile(new URL('../src/modules/ai-composer.js', import.meta.url), 'utf8');
   const mod = new vm.SourceTextModule(code, { context });
-  await mod.link((spec) => ({ './core.js': core, './overlay-manager.js': overlayMgr }[spec]));
+  // `/` 斜杠指令模板是独立的纯数据模块：直接按同源加载，避免在测试里复制一份。
+  const slash = new vm.SourceTextModule(
+    await readFile(new URL('../src/shared/ai-slash.js', import.meta.url), 'utf8'),
+    { context },
+  );
+  await slash.link(() => {});
+  await slash.evaluate();
+  await mod.link((spec) => ({
+    './core.js': core,
+    './overlay-manager.js': overlayMgr,
+    '../shared/ai-slash.js': slash,
+    '../shared/icons.js': iconsMod,
+  }[spec]));
   await mod.evaluate();
-  return { composer: mod.namespace, input, pop, doc };
+  return { composer: mod.namespace, input, pop, doc, selection };
 }
 
 test('ai-composer: 纯文本读写、清空、data-empty 与草稿往返 (P3)', async () => {
@@ -169,6 +231,83 @@ test('ai-composer: 纯文本读写、清空、data-empty 与草稿往返 (P3)', 
   composer.clearComposer(input);
   assert.equal(input.dataset.empty, '1');
   assert.equal(composer.getComposerText(input), '');
+});
+
+test('ai-composer: `@主机:/路径` 补全浮层展示大小/目录/脱敏/禁止，扩权行只有一个 + (D2-1)', async () => {
+  const { composer, input, pop } = await setupComposer();
+  const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
+  composer.renderPathPop({
+    host,
+    dirPath: '/etc/nginx',
+    prefix: '',
+    inScope: false,
+    entries: [
+      { name: 'conf.d', dir: true, path: '/etc/nginx/conf.d' },
+      { name: 'nginx.conf', dir: false, size: 3120, path: '/etc/nginx/nginx.conf', policy: 'allow' },
+      { name: '.env.production', dir: false, size: 512, path: '/etc/nginx/.env.production', policy: 'redact' },
+      { name: 'id_ed25519', dir: false, size: 411, path: '/etc/nginx/id_ed25519', policy: 'deny' },
+    ],
+    onPick: () => {},
+    onAddScope: () => {},
+  });
+  assert.equal(pop.classList.contains('hidden'), false, '浮层展开');
+  assert.equal(composer.mentionPopMode(), 'path');
+  const rows = pop.querySelectorAll('.ai-mention-row');
+  // 目录排在文件前面
+  assert.match(rows[0].textContent, /conf\.d\/.*目录/);
+  assert.match(rows[1].textContent, /nginx\.conf.*3\.0 KB/);
+  assert.match(rows[2].textContent, /读取时脱敏/);
+  assert.match(rows[3].textContent, /禁止引用/);
+  // 范围外主机：显式扩权行只有一个 `+` 图标，文案里不再带 `+`（杜绝「+ + 将…」）
+  const addRow = rows.find((r) => r.classList.contains('ai-path-add-scope'));
+  assert.ok(addRow, '范围外主机给出显式扩权行');
+  const plus = addRow.children.find((c) => c.classList.contains('ai-path-plus'));
+  assert.equal(plus.textContent, '+');
+  assert.equal(addRow.textContent, '+将「edge-hk-01」加入本会话范围并引用');
+  assert.ok(!addRow.textContent.includes('+ +'), '不会渲染成双加号');
+});
+
+test('ai-composer: `@host:` 触发路径补全，选中文件插入轻量路径 chip（不读内容）', async () => {
+  const { composer, input, pop } = await setupComposer();
+  composer.setComposerText('@edge-hk-01:/var/ng', input);
+  const textNode = input.children[0];
+  const hit = composer.detectPathAtCursor(input);
+  // 无 selection 环境退化到最后一个文本节点末尾
+  assert.ok(hit, '识别出 @主机:/路径 触发点');
+  assert.equal(hit.hostLabel, 'edge-hk-01');
+  assert.equal(hit.path, '/var/ng');
+  assert.equal(hit.dir, '/var/');
+  assert.equal(hit.prefix, 'ng');
+
+  const ok = composer.applyPathPickToComposer(
+    { name: 'nginx.conf', dir: false, size: 3120, path: '/var/nginx.conf', policy: 'redact' },
+    { ...hit, textNode, atOffset: 0 },
+    input,
+    { hostKey: 'h-edge', hostName: 'edge-hk-01' },
+  );
+  assert.equal(ok, true);
+  const chips = composer.getComposerChips(input);
+  assert.equal(chips.length, 1);
+  assert.equal(chips[0].kind, 'file');
+  assert.equal(chips[0].path, '/var/nginx.conf');
+  assert.equal(chips[0].redact, true, 'Redact 档 chip 带盾牌标记');
+  assert.equal(composer.getComposerText(input), '@edge-hk-01:/var/nginx.conf ', 'chip 序列化为路径文本，尾部留一个空格便于继续追问');
+  assert.equal(pop.classList.contains('hidden'), true, '选完收起浮层');
+});
+
+test('ai-composer: 行首 `/` 填模板（不自动发送），↑↓ 只动候选索引 (D2-5)', async () => {
+  const { composer, input, pop } = await setupComposer();
+  composer.bindComposerEvents(input, { getScopeHosts: () => [] });
+  composer.setComposerText('/', input);
+  input.listeners.get('input')?.();
+  assert.equal(composer.mentionPopMode(), 'slash');
+  const rows = pop.querySelectorAll('.ai-mention-row');
+  assert.equal(rows.length, 5, '5 个运维斜杠指令');
+  composer.handleComposerKeydown({ key: 'ArrowDown', preventDefault() {} }, input);
+  composer.handleComposerKeydown({ key: 'Enter', shiftKey: false, preventDefault() {} }, input);
+  const text = composer.getComposerText(input);
+  assert.match(text, /^请分析以下日志/, '回车填入 /log 模板而不是发送');
+  assert.equal(composer.isMentionPopOpen(), false);
 });
 
 test('ai-composer: 含内联 chip 的分段序列化、mentions 提取与 scope 失效灰化 (F10/F11/F13/F21)', async () => {
@@ -235,4 +374,120 @@ test('ai-composer: @ 触发检测、#ai-mention-pop 渲染与键盘选择插入 
   assert.equal(composer.isMentionPopOpen(), false);
   assert.equal(composer.getComposerText(input), '排查 @db-prod-02 ');
   assert.deepEqual([...composer.getComposerMentions(input)], ['h-db-02']);
+});
+
+test('ai-composer: 选中 @主机 chip 后敲冒号自动吞空格并接上二段补全 (D2-1)', async () => {
+  const { composer, input, pop, selection } = await setupComposer();
+  // insertChipAtMention 落地的形态：chip 原子节点 + 尾随空格文本节点
+  const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
+  assert.equal(composer.insertChipAtMention(host, input), true);
+  const chip = input.children.find((c) => c.classList.contains('ai-chip'));
+  assert.ok(chip, 'chip 已插入');
+  const tail = input.children[input.children.length - 1];
+  assert.equal(tail.nodeType, 3);
+  tail.nodeValue = ' :'; // 用户随后敲 ':'，落成 chip + " :"
+  // 真实 Chromium：caret 停在冒号之后（" :" 的第 2 个偏移）
+  selection.anchorNode = tail;
+  selection.anchorOffset = 2;
+
+  // input 事件 → checkMention 会先跑 trimPathSpaces
+  let pathCalls = 0;
+  composer.bindComposerEvents(input, {
+    getScopeHosts: () => [],
+    getHostByLabel: () => host,
+    loadPathRows: async () => { pathCalls += 1; return { dir: '/', inScope: true, entries: [] }; },
+  });
+  input.listeners.get('input')?.();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pathCalls, 1, 'checkPath 真的跑了 loadPathRows');
+  await new Promise((r) => setImmediate(r));
+  const last = input.children[input.children.length - 1];
+  assert.equal(last.nodeValue, ':', 'chip 与冒号之间的空格被吞掉');
+  assert.equal(selection.anchorNode, last, 'caret 仍落在冒号所在的文本节点');
+  assert.equal(selection.anchorOffset, 1, ' caret 恢复到冒号之后，而不是被打回偏移 0');
+
+  const hit = composer.detectPathAtCursor(input);
+  assert.ok(hit, '从 chip + 冒号识别出二段补全触发点');
+  assert.equal(hit.hostLabel, 'edge-hk-01');
+  assert.equal(hit.path, '');
+  assert.equal(hit.chipEl, chip);
+  assert.equal(composer.mentionPopMode(), 'path', '立即触发 sftp:list 路径浮层');
+
+  // 目录下钻：chip 被吸收进 `@host:/path/` 文本，不会留下两颗 @host
+  composer.applyPathPickToComposer(
+    { name: 'etc', dir: true, path: '/etc' },
+    hit,
+    input,
+    { hostKey: 'h-edge', hostName: 'edge-hk-01' },
+  );
+  assert.equal(composer.getComposerText(input).trim(), '@edge-hk-01:/etc/');
+  assert.equal(composer.getComposerChips(input).length, 0, '目录下钻阶段不残留 host chip');
+});
+
+test('ai-composer: 手打 `@host: ` 吞尾部空格后 caret 仍在冒号之后，浮层保持打开', async () => {
+  const { composer, input, selection } = await setupComposer();
+  const host = { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' };
+  composer.setComposerText('看下 @edge-hk-01: ', input);
+  const textNode = input.children[0];
+  selection.anchorNode = textNode;
+  selection.anchorOffset = textNode.nodeValue.length;
+
+  let pathCalls = 0;
+  composer.bindComposerEvents(input, {
+    getScopeHosts: () => [],
+    getHostByLabel: () => host,
+    loadPathRows: async () => { pathCalls += 1; return { dir: '/', inScope: true, entries: [] }; },
+  });
+  input.listeners.get('input')?.();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(textNode.nodeValue, '看下 @edge-hk-01:', '行内尾部空格被吞掉');
+  assert.equal(selection.anchorNode, textNode);
+  assert.equal(selection.anchorOffset, textNode.nodeValue.length, 'caret 仍在冒号之后（不被重置到偏移 0）');
+  assert.equal(pathCalls, 1, '二段补全照常拉 sftp:list');
+  assert.equal(composer.mentionPopMode(), 'path', '浮层保持打开可继续下钻');
+  const hit = composer.detectPathAtCursor(input);
+  assert.ok(hit && hit.hostLabel === 'edge-hk-01' && hit.path === '', '触发点仍是 @edge-hk-01:');
+});
+
+test('ai-composer: 终端选区/指标快照 chip 不参与主机 scope 校验，文件 chip 提示主机名 (D2-2)', async () => {
+  const { composer, input } = await setupComposer();
+  composer.setComposerSegs([
+    { type: 'chip', kind: 'term', hostKey: 'h-gone', label: '>_ 终端选区 · 3 行', text: 'a\nb\nc' },
+    { type: 'chip', kind: 'snap', hostKey: '', label: 'CPU 96%', text: 'CPU 96%' },
+    { type: 'chip', kind: 'file', hostKey: 'h-file', hostName: 'cache-03', label: 'nginx.conf', path: '/etc/nginx/nginx.conf' },
+  ], input);
+  const res = composer.refreshComposerChipsScope(['h-live'], input);
+  assert.equal(res.outCount, 1, '只有越界的 file chip 被标记');
+  assert.deepEqual([...res.outLabels], ['cache-03'], '提示条给主机名而不是文件名');
+  const chips = composer.getComposerChips(input);
+  assert.equal(chips[0].out, false, '终端选区 chip 永不被 scope 判失效');
+  assert.equal(chips[1].out, false, '指标快照 chip 永不被 scope 判失效');
+});
+
+test('ai-composer: Redact 档路径 chip 带琥珀盾牌与「读取时脱敏」标识', async () => {
+  const { composer, input } = await setupComposer();
+  composer.insertComposerChip({
+    kind: 'file', hostKey: 'h-edge', hostName: 'edge-hk-01', label: '.env.production',
+    path: '/srv/app/.env.production', redact: true, policy: 'redact',
+  }, input);
+  const chip = input.children.find((c) => c.classList.contains('ai-chip'));
+  assert.ok(chip, 'chip 已插入');
+  const shield = chip.children.find((c) => c.classList.contains('ai-chip-shield'));
+  assert.ok(shield, 'Redact 档渲染盾牌图标');
+  assert.match(shield.innerHTML, /shield/);
+  assert.match(chip.title, /读取时脱敏/);
+});
+
+test('ai-composer: 路径补全浮层标题始终带冒号', async () => {
+  const { composer, pop } = await setupComposer();
+  composer.renderPathPop({
+    host: { hostKey: 'h-edge', name: 'edge-hk-01', label: 'edge-hk-01' },
+    dirPath: '/etc/nginx/',
+    entries: [{ name: 'nginx.conf', dir: false, size: 10, path: '/etc/nginx/nginx.conf' }],
+    inScope: true,
+  });
+  const hd = pop.children.find((c) => c.classList.contains('ai-mention-hd'));
+  assert.equal(hd.textContent.startsWith('@edge-hk-01:/etc/nginx/'), true, hd.textContent);
 });

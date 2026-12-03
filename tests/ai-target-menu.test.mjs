@@ -107,8 +107,9 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
 
   const ai = new vm.SyntheticModule([
     'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
-    'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'refreshThreadScopeChips',
-    'refreshThreadUi', 'renderAiMessage', 'setAiBusy', 'threadBusy', 'trimAiHistory',
+    'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
+    'recordThreadEntry', 'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
+    'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
     this.setExport('activeAiThread', () => thread);
     this.setExport('aiRequest', async () => {});
@@ -120,9 +121,15 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('endAiTurn', () => {});
     this.setExport('focusAiInput', () => {});
     this.setExport('markBubblePending', () => {});
+    this.setExport('messageEntryOf', (text, opts) => ({ kind: 'message', role: opts?.role || 'user', text }));
+    this.setExport('recordThreadEntry', (t, entry) => {
+      if (t && Array.isArray(t.entries)) t.entries.push(entry);
+      return entry;
+    });
     this.setExport('refreshThreadScopeChips', () => refreshCalls.push('chips'));
     this.setExport('refreshThreadUi', () => refreshCalls.push('ui'));
     this.setExport('renderAiMessage', () => {});
+    this.setExport('scheduleThreadPersist', () => {});
     this.setExport('setAiBusy', () => {});
     this.setExport('threadBusy', () => false);
     this.setExport('trimAiHistory', (h) => h);

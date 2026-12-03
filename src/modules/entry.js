@@ -11,17 +11,20 @@ import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } fro
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
-import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, isAiDrawerOpen, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, refreshAiModels, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, setAiBody, setAiBusy, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, redactComposerDraft, redactTextViaIpc, takePendingSecretSend, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { referenceHostPaths, referenceMetricsForHost, referenceTerminalText } from './ai-reference.js';
 import {
   clickFromMenu, closeModeMenu, closeTargetMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown,
   revokeGrant, routeToolOutput, selectMode, showModeHelp, toggleModeMenu, toggleTargetMenu,
 } from './ai-agent-ui.js';
 import {
-  bindComposerEvents, closeMentionPop, handleComposerKeydown, isComposerComposing,
+  applyPathPickToComposer, bindComposerEvents, closeMentionPop, handleComposerKeydown, isComposerComposing,
 } from './ai-composer.js';
+import { hostKeyOf, hostLabelOf } from '../shared/ai-target-state.js';
 import {
-  getScopeMentionHosts, getTargetMenuData, pruneDroppedScope, refreshAgentHostBar, removeOutChipsFromComposer,
-  resetExpandedFoldersForMenu, restoreOutChipsToScope, syncComposerScopeCheck, targetMenuHandlers,
+  applyScopeSelection, getScopeMentionHosts, getTargetMenuData, pruneDroppedScope, redrawTargetMenu,
+  refreshAgentHostBar, removeOutChipsFromComposer, resetExpandedFoldersForMenu, restoreOutChipsToScope,
+  syncComposerScopeCheck, targetMenuHandlers,
 } from './ai-agent-run.js';
 import { clearThreadLinks, handleLinkSessionStatus, markLinkSessionClosed, setLinksChangeHandler } from './ai-links.js';
 import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
@@ -48,7 +51,7 @@ export function termFromEvent(e) {
   return sid ? state.sessions.get(sid) || null : null;
 }
 
-/// 终端右键 = **光标下这一格**的内容与开关(8 项,三段)。
+/// 终端右键 = **光标下这一格**的内容与开关(9 项,三段)。
 /// 布局类(分屏/文件分屏/放大/关闭)、连接类(断开·重连)、广播、端口转发都在
 /// 标签菜单里 —— 它们的对象是"标签/连接",不是这一格的内容;而且状态栏按钮只
 /// 作用活动格,右键菜单才是唯一能对非活动格下手的地方,所以只保留这类动作。
@@ -69,6 +72,10 @@ export function openTermCtxMenu(e, session) {
     item('session.search'),
     // tips 与原 AI 面板「诊断报错」按钮的 title 一致
     item('session.diagnose', { title: '只取最后一次输入的命令及其控制台输出,让 AI 诊断' }),
+    // D2-2：选区 → AI 追问。只塞 chip 不自动发送，用户还能补一句「这段为什么慢」再回车。
+    { label: '引用到 AI 追问', disabled: !selText, reason: '没有选中的内容', run: () => {
+      referenceTerminalText(selText, { session });
+    } },
     item('session.clear'),
     '-',
     item('session.readonly'),
@@ -895,6 +902,18 @@ export function bindEvents() {
   $('#ai-drawer-search')?.addEventListener('input', (e) => {
     renderAiDrawer(e.target.value);
   });
+  // 内嵌漏斗：单选菜单（全部 / 当前主机 / 纯对话 / 已置顶），激活非「全部」时出 1 枚过滤标签
+  $('#ai-drawer-filter')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openDrawerFilterMenu(e.currentTarget);
+  });
+  $('#ai-drawer-filter-chip-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setAiDrawerFilter('all');
+  });
+  // 批量管理底栏
+  $('#ai-batch-delete')?.addEventListener('click', () => requestBatchDelete());
+  $('#ai-batch-exit')?.addEventListener('click', () => setBatchMode(false));
   $('#ai-drawer-search')?.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       // 我们已消费这次 Esc:标记 defaultPrevented,免得右侧栏/文档层再处理一遍。
@@ -929,14 +948,113 @@ export function bindEvents() {
   $('#ai-send').addEventListener('click', () => (state.aiReq || threadBusy(activeAiThread()) ? stopAiGeneration() : aiSend()));
   bindComposerEvents($('#ai-input'), {
     onInput: () => {
+      // 凭据警示条要先复核（用户可能已删掉密钥），再走范围检查。
+      refreshSecretGuard();
       syncComposerScopeCheck();
       updateAiContextIndicator();
     },
     getScopeHosts: () => getScopeMentionHosts(),
     onOpenScope: () => $('#ai-scope-trigger')?.click(),
+    // D2-1 入口 3：`@主机:/路径` 二段补全。`@主机` 后敲 `:` 即自动吞空格并拉 sftp:list。
+    getHostByLabel: (label) => {
+      const key = String(label || '').trim();
+      if (!key) return null;
+      return (state.hosts || []).find((h) => hostLabelOf(h) === key || h.name === key
+        || hostKeyOf(h) === key || h.host === key) || null;
+    },
+    loadPathRows: async (host, dir) => {
+      const key = hostKeyOf(host);
+      const session = [...state.sessions.values()]
+        .find((s) => s.status === 'connected' && hostKeyOf(s.host) === key);
+      if (!session) return null; // 未连接：不开补全，手打路径仍会在发送前走守卫
+      const res = await api('sftp:list', { sessionId: session.sessionId, path: dir || '/' });
+      if (!res || !Array.isArray(res.entries)) return null;
+      const base = String(res.path || dir || '/');
+      const items = res.entries.filter((e) => e && e.name && e.name !== '.' && e.name !== '..');
+      const paths = items.map((e) => (base === '/' ? '' : base.replace(/\/+$/, '')) + '/' + e.name);
+      let policies = [];
+      try {
+        const guard = await api('ai:guard-path', { paths });
+        policies = Array.isArray(guard?.policies) ? guard.policies : [];
+      } catch { policies = []; }
+      const scope = activeAiThread()?.scope || [];
+      return {
+        dir: base,
+        inScope: scope.includes(key),
+        entries: items.map((e, i) => ({
+          name: e.name,
+          dir: !!e.dir,
+          size: e.size ?? null,
+          path: paths[i],
+          policy: policies[i] || 'allow',
+        })),
+      };
+    },
+    pickPathEntry: (entry, ctx) => {
+      if (!entry) return;
+      // Deny 档（私钥 / shadow / 凭据目录）硬拦截：绝不插进草稿。
+      if (entry.policy === 'deny') {
+        toast(`「${entry.path}」属于禁止引用的敏感路径`, 'error');
+        return;
+      }
+      const host = ctx?.host || null;
+      applyPathPickToComposer(entry, ctx?.hit, $('#ai-input'), {
+        hostKey: host ? hostKeyOf(host) : '',
+        hostName: host ? (hostLabelOf(host) || host.name || '') : '',
+      });
+    },
+    // 越界主机不静默扩 scope：由浮层底部的显式扩权行触发这里。
+    // 扩权走与范围选择器完全相同的 applyScopeSelection（linkHosts + 授权复位 +
+    // 禁止 AI 主机拦截 + 落盘），并在这里再拦一次 aiAccess === 'deny' 的主机。
+    addScopeForHost: async (host) => {
+      const th = activeAiThread();
+      const key = host ? hostKeyOf(host) : '';
+      if (!th || !key) return false;
+      if (host.aiAccess === 'deny') {
+        toast(`${hostLabelOf(host) || host.name || key} 已禁止 AI 访问，无法加入范围`, 'warn');
+        return false;
+      }
+      const cur = Array.isArray(th.scope) ? [...th.scope] : [];
+      if (cur.includes(key)) return true;
+      await applyScopeSelection(th, [...cur, key]);
+      if (!Array.isArray(th.scope) || !th.scope.includes(key)) return false;
+      th.hostId = th.hostId || key;
+      th.hostName = th.hostName || (hostLabelOf(host) || host.name || null);
+      scheduleThreadPersist?.(th);
+      refreshThreadUi();
+      refreshAgentHostBar();
+      redrawTargetMenu();
+      syncComposerScopeCheck();
+      toast(`已把「${hostLabelOf(host) || host.name || key}」加入本会话范围`, 'success');
+      return true;
+    },
   });
   $('#ai-chip-warn-restore')?.addEventListener('click', () => restoreOutChipsToScope());
   $('#ai-chip-warn-remove')?.addEventListener('click', () => removeOutChipsFromComposer());
+  // D2-3 凭据守卫二选一：自动脱敏后发送（推荐）/ 仍按原文发送。
+  // 诊断这类非草稿文本会暂存待发内容（takePendingSecretSend），优先按它发送。
+  $('#ai-chip-warn-redact')?.addEventListener('click', async () => {
+    const pending = takePendingSecretSend();
+    hideAiChipWarn();
+    if (pending) {
+      const r = await redactTextViaIpc(pending.text);
+      if (r.count > 0) toast(`已脱敏 ${r.count} 处凭据后发送`, 'info');
+      aiSend(r.text, pending.mode, { ...(pending.opts || {}), secretAck: true });
+      return;
+    }
+    const n = await redactComposerDraft();
+    if (n > 0) toast(`已脱敏 ${n} 处凭据后发送`, 'info');
+    aiSend(null, undefined, { secretAck: true });
+  });
+  $('#ai-chip-warn-raw')?.addEventListener('click', () => {
+    const pending = takePendingSecretSend();
+    hideAiChipWarn();
+    if (pending) {
+      aiSend(pending.text, pending.mode, { ...(pending.opts || {}), secretAck: true });
+      return;
+    }
+    aiSend(null, undefined, { secretAck: true });
+  });
   $('#ai-input').addEventListener('keydown', (e) => {
     if (e.isComposing || isComposerComposing()) return;
     if (handleComposerKeydown(e, $('#ai-input'))) return;
@@ -1124,6 +1242,11 @@ export function bindEvents() {
     // 断开态诊断卡里的原始错误快照一并带上:AI 才有真实报错可看
     const raw = ($('#rp-diag-raw')?.textContent || '').trim();
     if (sessionId) executeCommand('session.diagnose', { sessionId, raw });
+  });
+  // D2-2：带指标快照问 AI（当前采样 + 峰值/均值 → 轻量 chip，不自动发送）
+  $('#rp-mon-ask-ai')?.addEventListener('click', () => {
+    const host = currentMonitorHost();
+    if (host) referenceMetricsForHost(host);
   });
   $('#rp-diag-copy')?.addEventListener('click', async () => {
     const target = $('#rp-diag-target')?.textContent || '';
@@ -1392,6 +1515,13 @@ export async function boot() {
   // data-accel 里的动作名(如 'term.copy')在 core.applyAccelTitles 渲染时
   // 经此查 keymap(core 不反向依赖 keymap,由这里注入解析器)。
   applyAccelTitles._accelSpec = accelSpec;
+  // SFTP 右键 / 指针拖拽等模块通过 state.aiReference 调「引用到 AI 对话」，
+  // 走运行期桥接而不是 import，避免 sftp → ai-reference → right-panel → ai → terminal → sftp 的模块环。
+  state.aiReference = {
+    paths: referenceHostPaths,
+    terminal: referenceTerminalText,
+    metrics: referenceMetricsForHost,
+  };
   // 解 terminal→ai 循环依赖:选中「解释」按钮点击时经此回调 aiSend;
   // 回复在 AI 页签里,先把它切出来
   bindSelectionExplain._aiSend = (text, mode, opts) => {
@@ -1433,8 +1563,12 @@ export async function boot() {
   applyTheme(state.settings?.terminal?.theme || 'nebula');
   await refreshHosts();
   await refreshAiModels();
+  // 先把磁盘上的历史会话灌回内存（独立 ai-threads.json，已脱敏），再决定显示哪条。
+  await loadAiThreadsFromDisk();
   ensureDefaultAiThread();
-  renderAiMessage('assistant', '你好，我是 NebulaShell 内置 AI 助手');
+  const opened = activeAiThread();
+  const openedHasContent = !!opened && ((opened.history?.length || 0) > 0 || (opened.entries?.length || 0) > 0);
+  if (!openedHasContent) renderAiMessage('assistant', '你好，我是 NebulaShell 内置 AI 助手');
   updateAiContextIndicator();
 }
 
@@ -1508,6 +1642,16 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
   });
   window.__nbTest = {
     workspaceState,
+    // P1 轻量引用取证：直接调用真实入口函数（不是伪造 DOM），供 Playwright 稳定态截图。
+    aiReferenceTerminal: (text) => !!referenceTerminalText(text, { focus: true }),
+    aiReferenceMetrics: (host) => !!referenceMetricsForHost(host),
+    // AI 输入区落点高亮：与 SFTP 拖拽 moveDrag 用的是同一个类，仅用于视觉取证。
+    aiComposerDropState: (on) => {
+      const el = document.querySelector('.ai-composer');
+      if (!el) return false;
+      el.classList.toggle('drop-active', !!on);
+      return el.classList.contains('drop-active');
+    },
     askPrompt,
     askConfirm,
     confirmOpen: () => !$('#modal-confirm').classList.contains('hidden'),

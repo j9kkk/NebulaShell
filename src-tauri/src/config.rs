@@ -23,7 +23,7 @@ fn defaults() -> Value {
         "history": [],
         "settings": {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
-            "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180 },
+            "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
             "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000 },
             // 会话日志:自动记录默认关;dir 空 = 主目录下 NebulaShell-logs;
             // format: text(纯文本,可读) | raw(原始终端流,可回放);时间戳仅对 text 生效;
@@ -807,6 +807,11 @@ impl Store {
         if data["settings"]["ai"]["models"].is_null() {
             data["settings"]["ai"]["models"] = json!([]);
         }
+        // 会话历史上限(2026-12,P1):老配置补默认 100,越界值夹到 20..=500。
+        // 写入端也钳一次,配置被手改成 5 时前后端仍按 20 走。
+        let raw_max = data["settings"]["ai"]["maxThreads"].as_i64();
+        let clamped = crate::ai_threads::clamp_max_threads(raw_max);
+        data["settings"]["ai"]["maxThreads"] = json!(clamped);
         if let Some(obj) = data["settings"]["ai"].as_object_mut() {
             obj.remove("temperature");
         }
@@ -2574,6 +2579,9 @@ impl Store {
                 "model": ai["model"], "models": ai["models"], "toolSupport": ai["toolSupport"],
                 // 缺键/越界在这里收敛一次:手改配置文件也逃不掉(写端同样 clamp)
                 "requestTimeoutSec": crate::ai::clamp_timeout_secs(ai["requestTimeoutSec"].as_i64()),
+                // 会话历史上限同样是「读端兜底 + 写端钳制」：不在这里回传的话，
+                // 设置页保存后前端读回 undefined，看起来就像没存上。
+                "maxThreads": crate::ai_threads::clamp_max_threads(ai["maxThreads"].as_i64()),
                 "apiKeySet": api_key_set,
                 "apiKeyLen": api_key_len
             },
@@ -2961,6 +2969,12 @@ impl Store {
             // 请求空闲超时(秒):白名单里没登记的字段会被静默丢弃,这个键必须显式处理。
             if let Some(n) = ai.get("requestTimeoutSec").and_then(Value::as_i64) {
                 out["requestTimeoutSec"] = json!(crate::ai::clamp_timeout_secs(Some(n)));
+            }
+            // 会话历史上限:同样走白名单,并在写入时钳到 20..=500(缺省 100)。
+            // 漏掉这个键会让设置页改了 maxThreads 也被静默丢弃,前后端上限各自为政。
+            if let Some(v) = ai.get("maxThreads") {
+                let raw = v.as_i64();
+                out["maxThreads"] = json!(crate::ai_threads::clamp_max_threads(raw));
             }
             if let Some(v) = ai.get("apiKey") {
                 let plain = v.as_str().unwrap_or("");
