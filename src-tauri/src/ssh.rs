@@ -403,6 +403,9 @@ fn watch_internal_transport<R: tauri::Runtime>(
         if !reclaim_session(&service, &session_id, &session).await {
             return;
         }
+        // 探活循环会在这张表留下一条已退出的 JoinHandle(AiLink 才有):回收掉,
+        // 不让死会话的句柄挂在服务上。
+        service.stop_latency_probe(&session_id);
         crate::commands::record_session_event(&app, &session_id, "连接已断开：网络中断");
         crate::ai::emit_evt(
             &app,
@@ -597,6 +600,12 @@ pub struct SshService {
     /// 只有持锁者真正协商,其余等锁后直接命中缓存,不会各开一条通道。
     /// 外层 std Mutex 只保护表本身;内层锁跨 await 持有。
     sftp_open_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// AiLink 轻量延迟探活任务,按 sessionId 一台一条。
+    ///
+    /// 与 `AppState::monitors` 同理:JoinHandle 被 drop 只是解绑、不取消,
+    /// 自动重连时若直接覆盖,旧循环会继续跑满整轮(15s)才因为 alive=false 退出。
+    /// 重连顶替必须先 abort 旧的,再挂新的。
+    latency_probes: std::sync::Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
     pub store: Arc<crate::config::Store>,
     pub remote_targets: RemoteTargets,
 }
@@ -654,6 +663,7 @@ impl SshService {
             pending: AsyncMutex::new(HashMap::new()),
             sftp_sessions: AsyncMutex::new(std::collections::HashMap::new()),
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
+            latency_probes: std::sync::Mutex::new(HashMap::new()),
             store,
             remote_targets,
         }
@@ -665,6 +675,7 @@ impl SshService {
             pending: AsyncMutex::new(HashMap::new()),
             sftp_sessions: AsyncMutex::new(std::collections::HashMap::new()),
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
+            latency_probes: std::sync::Mutex::new(HashMap::new()),
             store: self.store.clone(),
             remote_targets: self.remote_targets.clone(),
         })
@@ -1089,6 +1100,11 @@ impl SshService {
         drop(pending);
         if let Some(old) = replaced {
             tokio::spawn(shut_down_session(old));
+        }
+        // AiLink 内部通道建连即开轻量延迟探活(终端走 start_monitor 的指标采样,
+        // Batch 是一次性通道,两者都不在这里启动)。
+        if kind == SessionKind::AiLink {
+            self.start_ailink_latency_probe(&app, &session_id, &session);
         }
 
         // 终端会话才有 shell 通道;内部通道到这儿就收工 —— 它没有可泵的通道,
@@ -1562,6 +1578,8 @@ impl SshService {
     }
 
     pub async fn disconnect(&self, session_id: &str) {
+        // 延迟探活跟会话走:先停任务再拆连接,避免断开后循环还挂满一轮。
+        self.stop_latency_probe(session_id);
         let mut pending = self.pending.lock().await;
         if let Some(token) = pending.remove(session_id) {
             token.cancel();
@@ -1648,6 +1666,144 @@ impl SshService {
                 Err(e)
             }
         }
+    }
+
+    /// AiLink 轻量探活的采样节奏:建连即测一次,之后每轮隔 15s。
+    pub const AI_LINK_LATENCY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+    /// 单轮探测上限:远端 `cat` 卡死或链路黑洞时不能让它占着会话的探测锁
+    /// 拖到下一轮(前端弹框触发的按需探测同样用这个上限)。
+    pub const AI_LINK_LATENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+    /// 按需探测(IPC `ssh:probeLatency`):一次带超时的 RTT 测量,成功后推送
+    /// `ssh:latency` 并把读数返回给调用方。
+    ///
+    /// 失败/超时/会话不存在一律 Err —— 绝不返回伪造数值(0 会被前端当成
+    /// 「局域网延迟」展示)。与周期探活共用 `probe_latency` 的按会话探测锁,
+    /// 两条路径自然串行,不会并发写乱同一个回显通道。
+    pub async fn probe_latency_and_emit<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        session_id: &str,
+    ) -> Result<u64, String> {
+        if session_id.is_empty() {
+            return Err("缺少会话 ID".into());
+        }
+        let ms = match tokio::time::timeout(
+            Self::AI_LINK_LATENCY_TIMEOUT,
+            self.probe_latency(session_id),
+        )
+        .await
+        {
+            Ok(r) => r?,
+            Err(_) => return Err("延迟探测超时".into()),
+        };
+        crate::ai::emit_evt(
+            app,
+            "ssh:latency",
+            json!({ "sessionId": session_id, "latencyMs": ms }),
+        );
+        Ok(ms)
+    }
+
+    /// AiLink 会话的轻量延迟探活:建连成功后立即测一次,之后每 15s 一次。
+    ///
+    /// 只服务 `SessionKind::AiLink`:
+    /// - `Terminal` 已有 `start_monitor` 的 3s 采样(`ssh:metrics` 里带延迟),
+    ///   再挂一条就是重复探测同一会话;
+    /// - `Batch` 是一次性短命令通道,建连后很快断开,周期探测没有意义。
+    ///
+    /// 任务自持这一代 `Arc<Session>`:每轮探测前先看 `is_alive`,一旦主动断开
+    /// / 重连顶替 / 远端断连回收就立刻退出,既不向旧代际推事件,也不泄漏任务。
+    pub fn start_ailink_latency_probe<R: tauri::Runtime>(
+        self: &Arc<Self>,
+        app: &tauri::AppHandle<R>,
+        session_id: &str,
+        session: &Arc<Session>,
+    ) where
+        R: 'static,
+    {
+        if session.kind != SessionKind::AiLink {
+            return;
+        }
+        // 同 sessionId 上若是旧循环(自动重连):先 abort 再挂新的。
+        self.stop_latency_probe(session_id);
+        let handle = Self::spawn_latency_loop(
+            Arc::clone(self),
+            app.clone(),
+            session_id.to_string(),
+            Arc::clone(session),
+            Self::AI_LINK_LATENCY_INTERVAL,
+        );
+        self.latency_probes
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), handle);
+    }
+
+    /// 停掉指定会话的延迟探活(主动断开时调用,回收 JoinHandle)。
+    pub fn stop_latency_probe(&self, session_id: &str) {
+        if let Some(handle) = self.latency_probes.lock().unwrap().remove(session_id) {
+            handle.abort();
+        }
+    }
+
+    fn spawn_latency_loop<R: tauri::Runtime>(
+        service: Arc<Self>,
+        app: tauri::AppHandle<R>,
+        session_id: String,
+        session: Arc<Session>,
+        interval: std::time::Duration,
+    ) -> tauri::async_runtime::JoinHandle<()>
+    where
+        R: 'static,
+    {
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if !is_alive(&session) {
+                    return;
+                }
+                // 探测失败/超时只代表这一轮没测到:不推数值、不前移任何状态,
+                // 睡眠后重试;连接若已断,下一轮 is_alive 就把它收掉。
+                let ms = tokio::time::timeout(
+                    Self::AI_LINK_LATENCY_TIMEOUT,
+                    service.probe_latency(&session_id),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                // 探测在途期间可能已被断开/顶替:这一代不再是当前会话,
+                // 读数绝不能推出去(前端按 sessionId 归属,会显示到新连接上)。
+                if !is_alive(&session) {
+                    return;
+                }
+                if let Some(ms) = ms {
+                    crate::ai::emit_evt(
+                        &app,
+                        "ssh:latency",
+                        json!({ "sessionId": session_id.clone(), "latencyMs": ms }),
+                    );
+                }
+                if !Self::sleep_while_alive(&session, interval).await {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// 分片睡眠:整轮 15s 拆成 250ms 小块,断开/顶替时不必等满一轮才退出。
+    /// 返回 false 表示这一代会话已死。
+    async fn sleep_while_alive(session: &Session, total: std::time::Duration) -> bool {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(250);
+        let mut left = total;
+        while !left.is_zero() {
+            let slice = left.min(STEP);
+            tokio::time::sleep(slice).await;
+            if !is_alive(session) {
+                return false;
+            }
+            left -= slice;
+        }
+        true
     }
 
     /// 为会话建立常驻回显通道。
@@ -2130,6 +2286,8 @@ mod session_kind_tests {
         shell: usize,
         channels: usize,
         execs: Vec<String>,
+        /// 进入回显模式(exec `cat ...`)的通道:数据原样写回,模拟常驻 ping 通道。
+        echo_channels: Vec<ChannelId>,
     }
 
     struct MockSshd {
@@ -2195,10 +2353,34 @@ mod session_kind_tests {
             let command = String::from_utf8_lossy(data).to_string();
             self.observed.lock().unwrap().execs.push(command.clone());
             session.channel_success(channel);
+            // 常驻回显通道(延迟探测的 `cat`):不退出、不回显固定串,等客户端
+            // 写什么就回什么;通道随会话一起结束。
+            if command == PING_ECHO_CMD {
+                self.observed.lock().unwrap().echo_channels.push(channel);
+                return Ok(());
+            }
             session.data(channel, CryptoVec::from(format!("ok:{}\n", command)));
             session.exit_status_request(channel, 7);
             session.eof(channel);
             session.close(channel);
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let echo = self
+                .observed
+                .lock()
+                .unwrap()
+                .echo_channels
+                .contains(&channel);
+            if echo {
+                session.data(channel, CryptoVec::from_slice(data));
+            }
             Ok(())
         }
     }
@@ -2352,7 +2534,11 @@ mod session_kind_tests {
             .expect("建连失败");
             assert_eq!(mock.pty(), 0, "{} 不应申请 PTY", sid);
             assert_eq!(mock.shell(), 0, "{} 不应申请 shell", sid);
-            assert_eq!(mock.channels(), 0, "{} 建连不应开任何通道", sid);
+            // AiLink 建连会立刻起一条延迟探活的常驻回显通道(exec `cat`),
+            // Batch 是一次性通道、没有周期探测,所以只有 Batch 建连后仍是零通道。
+            if sid.starts_with("batch-") {
+                assert_eq!(mock.channels(), 0, "{} 建连不应开任何通道", sid);
+            }
             // exec / exec_limited 照常工作
             let (code, out) = ssh.exec(sid, "id -u").await.unwrap();
             assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
@@ -2378,9 +2564,15 @@ mod session_kind_tests {
             assert_eq!(code, Some(7));
             assert_eq!(text, "ok:whoami\n");
             // 全程仍未申请过 PTY/shell;exec 确实到达服务端
+            // (AiLink 的延迟探活会额外发一条 exec `cat` 开回显通道,这里只核对业务 exec)
             assert_eq!((mock.pty(), mock.shell()), (0, 0));
+            let business_execs: Vec<String> = mock
+                .execs()
+                .into_iter()
+                .filter(|c| c != PING_ECHO_CMD)
+                .collect();
             assert_eq!(
-                mock.execs(),
+                business_execs,
                 vec![
                     "id -u".to_string(),
                     "ls -l /tmp".to_string(),
@@ -2547,6 +2739,240 @@ mod session_kind_tests {
                 .iter()
                 .any(|e| e["sessionId"] == sid && e["state"] == "disconnected"),
             "主动断开不应推送网络中断的 disconnected 状态"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------- AiLink 轻量延迟探活(ssh:latency 推送 / ssh:probeLatency 按需 IPC) ----------
+
+    /// 收集 ssh:latency 事件的测试监听器。
+    fn latency_sink(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> Arc<StdMutex<Vec<Value>>> {
+        let events: Arc<StdMutex<Vec<Value>>> = Default::default();
+        let sink = events.clone();
+        app.listen("ssh__latency", move |ev| {
+            if let Ok(payload) = serde_json::from_str::<Value>(ev.payload()) {
+                sink.lock().unwrap().push(payload);
+            }
+        });
+        events
+    }
+
+    /// 建连即测:第一条 ssh:latency 在秒级内到达(不用等 15s 周期),且全程只用
+    /// exec echo 通道 —— AiLink 没有 shell,探测不许偷偷申请 PTY/shell。
+    #[tokio::test]
+    async fn ailink_connect_emits_first_latency_without_pty() {
+        let (port, mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let events = latency_sink(&app);
+        let sid = "ailink-first";
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(ev) = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["sessionId"] == sid)
+                    .cloned()
+                {
+                    break ev;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("建连成功应立即推送首次延迟");
+        assert!(
+            first["latencyMs"].is_u64(),
+            "载荷必须是 {{sessionId, latencyMs:u64}},实际 {}",
+            first
+        );
+        assert_eq!(
+            (mock.pty(), mock.shell()),
+            (0, 0),
+            "延迟探测不许申请 PTY/shell"
+        );
+        assert_eq!(mock.channels(), 1, "整个探活只该开一条常驻回显通道");
+        assert_eq!(
+            mock.execs(),
+            vec![PING_ECHO_CMD.to_string()],
+            "探测只走 exec echo 通道"
+        );
+        ssh.disconnect(sid).await;
+        assert!(ssh.sessions.lock().await.is_empty());
+        assert!(
+            ssh.latency_probes.lock().unwrap().is_empty(),
+            "断开必须回收探活任务"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 周期推送 + 代际回收:多轮探测持续推 ssh:latency;这一代 alive 置 false
+    /// (重连顶替 / 远端断连回收)后循环必须干净退出,退出后不得再推任何事件。
+    #[tokio::test]
+    async fn ailink_latency_loop_stops_after_generation_dies() {
+        let (port, _mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let events = latency_sink(&app);
+        let sid = "ailink-loop";
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        // 换掉自动任务,用 120ms 节奏在秒级内观察到多轮推送
+        ssh.stop_latency_probe(sid);
+        let session = ssh
+            .sessions
+            .lock()
+            .await
+            .get(sid)
+            .cloned()
+            .expect("会话应在表里");
+        let handle = SshService::spawn_latency_loop(
+            ssh.clone(),
+            app.clone(),
+            sid.to_string(),
+            session.clone(),
+            std::time::Duration::from_millis(120),
+        );
+        let count = |events: &Arc<StdMutex<Vec<Value>>>| {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e["sessionId"] == sid)
+                .count()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while count(&events) < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("周期探活应持续推送 ssh:latency");
+        // 这一代已死(与 connect 顶替旧会话、watch_internal_transport 回收同一标志)
+        session.alive.store(false, Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !handle.inner().is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("代际已死,探活循环必须干净退出(不泄漏后台任务)");
+        let settled = count(&events);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            settled,
+            count(&events),
+            "退出后不得再向旧代际推送 ssh:latency"
+        );
+        // 恢复存活标记,走正常断开收尾
+        session.alive.store(true, Ordering::Relaxed);
+        ssh.disconnect(sid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Batch 是一次性短命令通道:建连不启动周期探活,显式请求也必须被拒绝。
+    #[tokio::test]
+    async fn batch_sessions_never_start_a_periodic_latency_probe() {
+        let (port, mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let events = latency_sink(&app);
+        let sid = "batch-nolat";
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        assert!(
+            ssh.latency_probes.lock().unwrap().is_empty(),
+            "Batch 会话建连不应启动延迟探活"
+        );
+        let session = ssh.sessions.lock().await.get(sid).cloned().unwrap();
+        ssh.start_ailink_latency_probe(&app, sid, &session);
+        assert!(
+            ssh.latency_probes.lock().unwrap().is_empty(),
+            "显式请求也必须拒绝非 AiLink 会话"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "Batch 会话不该出现 ssh:latency"
+        );
+        assert_eq!((mock.pty(), mock.shell(), mock.channels()), (0, 0, 0));
+        ssh.disconnect(sid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// ssh:probeLatency:不存在/已断开的会话必须回明确错误(不许伪造 0ms),
+    /// 成功时推送一次 ssh:latency 并回传读数。
+    #[tokio::test]
+    async fn probe_latency_channel_errors_and_emits_on_success() {
+        let (port, _mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let err = ssh
+            .probe_latency_and_emit(&app, "ailink-missing")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("会话不存在或已断开"),
+            "缺会话必须报错,实际: {}",
+            err
+        );
+        let err = ssh.probe_latency_and_emit(&app, "").await.unwrap_err();
+        assert!(err.contains("缺少会话 ID"), "空 sessionId 必须报错");
+
+        let events = latency_sink(&app);
+        let sid = "ailink-ipc";
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        let ms = ssh
+            .probe_latency_and_emit(&app, sid)
+            .await
+            .expect("按需探测应成功");
+        assert!(ms < 5000, "读数应是毫秒量级的有效值,实际 {}", ms);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let hit = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["sessionId"] == sid && e["latencyMs"] == json!(ms));
+                if hit {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("按需探测成功应推送一次 ssh:latency");
+
+        ssh.disconnect(sid).await;
+        let err = ssh.probe_latency_and_emit(&app, sid).await.unwrap_err();
+        assert!(
+            err.contains("会话不存在或已断开"),
+            "已断开的会话必须报错,实际: {}",
+            err
         );
         let _ = std::fs::remove_dir_all(dir);
     }
