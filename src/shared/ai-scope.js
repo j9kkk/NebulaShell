@@ -163,10 +163,11 @@ export function scopeSummary(scope, hosts = []) {
   return { count, label: `${count} 台可操作`, single: null };
 }
 
-/// 新建会话的默认范围：快照当前终端那一台（一次性默认值，之后切标签不再变化）。
-/// 主机库之外的直连会话（快速连接）同样可以成为默认范围，所以不校验 hosts。
-export function defaultScopeForNewThread({ activeHostKey } = {}) {
-  return activeHostKey ? [activeHostKey] : [];
+/// 新建会话的默认范围：空（0 台主机）。
+/// AI 对话不再偷偷快照当前终端那一台 —— 未建连的幽灵范围会让底栏显示「1 台主机」
+/// 却一点就 session_gone。需要主机时由用户选择器显式建连（或对历史对话按需 revive）。
+export function defaultScopeForNewThread() {
+  return [];
 }
 
 /// chip 的失效判定是派生的：范围缩小时旧 chip 不变灰就落库，会与 scope 脱节（F25）。
@@ -176,13 +177,17 @@ export function mentionState(scope, key) {
 
 /// 目标解析（纯函数）：只回答「这个会话现在能操作谁」，
 /// 不猜模型会挑哪台 —— 那是模型的软判断，前端提前算出来的只是假承诺。
-export function resolveScopeTarget({ thread, hosts = [], sessions = [] } = {}) {
+/// 在线态只认 AI 连接池（links），不读终端会话表。
+export function resolveScopeTarget({ thread, hosts = [], links = [] } = {}) {
   const list = toArray(hosts);
   const scope = normalizeScope(thread?.scope, list);
   const scopeHosts = list.filter((h) => scope.includes(hostKeyOf(h)));
   const count = scopeHosts.length;
   const connected = new Set(
-    toArray(sessions).filter((s) => s && s.status === 'connected').map((s) => hostKeyOf(s.host)).filter(Boolean),
+    toArray(links)
+      .filter((l) => l && l.status === 'connected')
+      .map((l) => l.hostKey || l.hostId)
+      .filter(Boolean),
   );
   const reachable = scopeHosts.filter((h) => connected.has(hostKeyOf(h))).length;
   const kind = count === 0 ? 'chat' : 'scoped';

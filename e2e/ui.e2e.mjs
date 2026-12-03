@@ -888,12 +888,13 @@ async function aiCommandBlockRegressions() {
   const openTargetMenu = () => evalJs(`const m = document.querySelector('#ai-scope-menu');
     if (m.classList.contains('hidden')) document.querySelector('#ai-scope-trigger').click();
     return 1`);
-  const clearTargetScope = () => evalJs(`const b = document.querySelector('#ai-scope-menu .ai-pick-quick-right');
+  const clearTargetScope = () => evalJs(`const b = document.querySelector('#ai-scope-menu .ai-pick-clear');
     if (b) b.click();
     return 1`);
+  // v2 没有三态复选框：目录行的「全连」就是批量入口（全部已连时它变成「全断」）。
   const selectAllTargetScope = () => evalJs(`for (const d of document.querySelectorAll('#ai-scope-menu .ai-pick-dir')) {
-      const box = d.querySelector('.ai-pick-dir-chk');
-      if (box && box.dataset.state !== 'all') box.click();
+      const act = d.querySelector('.ai-pick-dir-act');
+      if (act && act.textContent === '全连') act.click();
     }
     return 1`);
   const targetName = () => evalJs(`return document.querySelector('#ai-scope-name')?.textContent || ''`);
@@ -963,14 +964,17 @@ async function aiHostToolRegressions() {
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     const menuShape = asObj(await evalJs(`return JSON.stringify({
       hasSearch: !!document.querySelector('#ai-scope-menu .ai-pick-search .inp'),
-      hasQuick: !!document.querySelector('#ai-scope-menu .ai-pick-quick [data-scope-action="clear"]'),
       dirs: document.querySelectorAll('#ai-scope-menu .ai-pick-dir').length,
+      dirActs: [...document.querySelectorAll('#ai-scope-menu .ai-pick-dir-act')].map((b) => b.textContent),
       foot: !!document.querySelector('#ai-scope-menu .ai-pick-foot'),
       legacySwitch: !!document.querySelector('#ai-scope-menu .ai-pick-sw'),
-      chk: document.querySelectorAll('#ai-scope-menu input.ai-pick-chk').length,
+      // v2 清零项：快捷行 / 提示行 / 空分组行 / 复选框 一个都不许留
+      legacyQuick: document.querySelectorAll('#ai-scope-menu .ai-pick-quick, #ai-scope-menu .ai-pick-tip, #ai-scope-menu .ai-pick-group-empty').length,
+      chk: document.querySelectorAll('#ai-scope-menu input[type="checkbox"]').length,
     })`));
-    check('T-TM2 主机范围选择器 2 层极简:搜索行 + 快捷行 + 目录三态复选框,底栏/滑动开关已移除',
-      menuShape.hasSearch && menuShape.hasQuick && menuShape.chk >= 1 && !menuShape.foot && !menuShape.legacySwitch,
+    check('T-TM2 主机范围选择器 v2：搜索行 + 目录树（全连/全断入口）、无快捷行/提示行/空分组/复选框，底栏与滑动开关已移除',
+      menuShape.hasSearch && menuShape.dirs > 0 && menuShape.dirActs.every((t) => t === '全连' || t === '全断')
+      && menuShape.legacyQuick === 0 && menuShape.chk === 0 && !menuShape.foot && !menuShape.legacySwitch,
       JSON.stringify(menuShape));
 
     // T-AT9a:点「清空」切到纯对话(0 台可操作)→ 主机钮「未选主机」,执行档位钮隐藏并显示「纯对话 · 不调用主机工具」。
@@ -981,10 +985,12 @@ async function aiHostToolRegressions() {
     const chatTargetState = asObj(await evalJs(`return JSON.stringify({
       targetName: document.querySelector('#ai-scope-name')?.textContent,
       modeHidden: document.querySelector('#ai-mode-trigger')?.hidden,
-      chatNoteHidden: document.querySelector('#ai-chat-note')?.hidden,
+      placeholder: document.querySelector('#ai-input')?.dataset?.placeholder || '',
+      chatNoteGone: !document.querySelector('#ai-chat-note'),
     })`));
-    check('T-AT9a 清空范围切到纯对话:主机钮显示「未选主机」,执行模式钮隐藏且显示纯对话提示',
-      chatTargetState.targetName === '未选主机' && chatTargetState.modeHidden === true && chatTargetState.chatNoteHidden === false,
+    check('T-AT9a 清空范围切到纯对话:主机钮显示「未选主机」,执行模式钮隐藏,输入框改用「先在左下角选择主机」占位语',
+      chatTargetState.targetName === '未选主机' && chatTargetState.modeHidden === true
+      && chatTargetState.chatNoteGone && chatTargetState.placeholder.includes('先在左下角选择主机'),
       JSON.stringify(chatTargetState));
     await setBase('/tools/story');
     await send('你好,介绍一下自己');
@@ -1336,7 +1342,7 @@ async function aiTargetRegressions() {
     return;
   }
   try {
-    // T-TG1: 新对话 + 已连接标签 → 输入框左下角主机钮默认快照当前活动终端主机; 顶栏旧 #ai-target-trigger 已移除; 档位默认手动
+    // T-TG1: 新对话 + 已连接标签 → 输入框左下角主机钮位于 composer，v2 默认空范围（0 台，不再偷快照活动终端）
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
     await sleep(200);
     const tg1 = asObj(await evalJs(`return JSON.stringify({
@@ -1345,13 +1351,13 @@ async function aiTargetRegressions() {
       inHeader: !!document.querySelector('.ai-header #ai-target-trigger'),
       legacyBar: !!document.querySelector('#ai-target-bar'),
       modeHidden: document.querySelector('#ai-mode-trigger')?.hidden,
-      modeName: document.querySelector('#ai-mode-name')?.textContent,
     })`));
-    check('T-TG1 输入框左下角主机钮:位于 .ai-composer-tools 内且旧顶栏 #ai-target-trigger 已移除; 默认快照当前主机; 档位默认手动',
-      !!tg1.name && tg1.name !== '未选主机' && tg1.inTools && !tg1.inHeader && !tg1.legacyBar && !tg1.modeHidden && tg1.modeName === '手动确认',
+    check('T-TG1 输入框左下角主机钮位于 .ai-composer-tools 内、旧顶栏已移除；v2 新对话默认 0 台（未选主机）且档位钮隐藏',
+      tg1.inTools && !tg1.inHeader && !tg1.legacyBar
+      && tg1.name === '未选主机' && tg1.modeHidden === true,
       JSON.stringify(tg1));
 
-    // T-TG2: 清空范围 → 切到纯对话,主机钮「未选主机」,档位钮隐藏并显示纯对话提示
+    // T-TG2: 空范围下清空是幂等的 → 主机钮「未选主机」，档位钮隐藏，占位语提示先选主机
     await openTargetMenu();
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     await clearTargetScope();
@@ -1359,10 +1365,12 @@ async function aiTargetRegressions() {
     const tg2 = asObj(await evalJs(`return JSON.stringify({
       name: document.querySelector('#ai-scope-name')?.textContent,
       modeHidden: document.querySelector('#ai-mode-trigger')?.hidden,
-      chatNoteHidden: document.querySelector('#ai-chat-note')?.hidden,
+      chatNoteGone: !document.querySelector('#ai-chat-note'),
+      placeholder: document.querySelector('#ai-input')?.dataset?.placeholder || '',
     })`));
-    check('T-TG2 清空范围切到纯对话: 主机钮「未选主机」, 档位隐藏且纯对话提示显示',
-      tg2.name === '未选主机' && tg2.modeHidden === true && tg2.chatNoteHidden === false,
+    check('T-TG2 0 台范围：主机钮「未选主机」、档位隐藏、无纯对话角标、占位语提示先在左下角选主机',
+      tg2.name === '未选主机' && tg2.modeHidden === true && tg2.chatNoteGone
+      && tg2.placeholder.includes('先在左下角选择主机'),
       JSON.stringify(tg2));
 
     // T-TG3: 重新勾选目录 → 恢复手动档
@@ -1375,26 +1383,28 @@ async function aiTargetRegressions() {
       tg3ModeHidden === false,
       JSON.stringify({ tg3ModeHidden }));
 
-    // T-TG7: 新对话默认一次性快照当前活动终端那 1 台主机、手动档、授权为空
+    // T-TG7: v2 新对话默认 0 台范围、手动档、授权为空（范围内主机靠用户点选/全连建立 ailink 连接）
     const curTh = asObj(await evalJs(`return JSON.stringify(window.__nbTest.aiThreads().find(t => t.active))`));
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
     await sleep(150);
     const newTh = asObj(await evalJs(`return JSON.stringify(window.__nbTest.aiThreads().find(t => t.active))`));
-    check('T-TG7 新对话默认快照 1 台活动终端主机、手动档且授权为空',
-      Array.isArray(newTh.scope) && newTh.scope.length === 1 && newTh.execMode === 'manual' && newTh.allowlistLength === 0,
+    check('T-TG7 新对话默认 0 台范围、手动档且授权为空',
+      Array.isArray(newTh.scope) && newTh.scope.length === 0 && newTh.execMode === 'manual' && newTh.allowlistLength === 0,
       JSON.stringify({ curTh, newTh }));
 
-    // T-TM4: 按目录分组主机范围选择器 — 展开目录出现主机行与三态复选框 + 搜索框。
+    // T-TM4: 按目录分组主机范围选择器 v2 — 目录分组 + 连接语义主机行（无复选框）+ 搜索框。
     await openTargetMenu();
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     const multiMenu = asObj(await evalJs(`return JSON.stringify({
       menuStillOpen: !document.querySelector('#ai-scope-menu').classList.contains('hidden'),
       dirs: document.querySelectorAll('#ai-scope-menu .ai-pick-dir').length,
-      hostRows: document.querySelectorAll('#ai-scope-menu .ai-pick-host').length,
+      hostRows: document.querySelectorAll('#ai-scope-menu .ai-pick-host-v2').length,
+      chk: document.querySelectorAll('#ai-scope-menu input[type="checkbox"]').length,
       search: !!document.querySelector('#ai-scope-menu .ai-pick-search .inp'),
     })`));
-    check('T-TM4 范围选择器: 目录分组 + 主机行 + 搜索框齐备',
-      multiMenu.menuStillOpen && multiMenu.dirs > 0 && multiMenu.hostRows > 0 && multiMenu.search,
+    check('T-TM4 范围选择器 v2：目录分组 + 连接语义主机行（零复选框）+ 搜索框齐备',
+      multiMenu.menuStillOpen && multiMenu.dirs > 0 && multiMenu.hostRows > 0
+      && multiMenu.chk === 0 && multiMenu.search,
       JSON.stringify(multiMenu));
 
     // 退出菜单,避免影响后续

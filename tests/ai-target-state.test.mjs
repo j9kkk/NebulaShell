@@ -134,13 +134,8 @@ test('resolveAiTarget: empty scope enters plain chat mode and hides mode control
 
 test('resolveAiTarget: 1 host in scope shows host name and enables mode control (F7)', () => {
   const hosts = [{ id: 'host-1', name: 'web-prod-01', host: '10.0.1.11' }];
-  const sess = {
-    sessionId: 'sess-1',
-    status: 'connected',
-    host: hosts[0],
-  };
-  const sessions = new Map([['sess-1', sess]]);
-  const target = resolveAiTarget({ thread: { scope: ['host-1'] }, sessions, hosts });
+  const links = [{ hostKey: 'host-1', status: 'connected', sessionId: 'ailink-1', latencyMs: 28 }];
+  const target = resolveAiTarget({ thread: { scope: ['host-1'] }, links, hosts });
 
   assert.equal(target.kind, 'single');
   assert.equal(target.count, 1);
@@ -148,7 +143,7 @@ test('resolveAiTarget: 1 host in scope shows host name and enables mode control 
   assert.equal(target.hostLabel, 'web-prod-01');
   assert.equal(target.showModeControl, true);
   assert.equal(target.tone, 'connected');
-  assert.equal(target.session?.sessionId, 'sess-1');
+  assert.equal(target.singleLink?.sessionId, 'ailink-1');
 });
 
 test('resolveAiTarget: multi-host scope summarizes count and health (F8)', () => {
@@ -157,20 +152,19 @@ test('resolveAiTarget: multi-host scope summarizes count and health (F8)', () =>
     { id: 'h2', name: 'db-02' },
     { id: 'h3', name: 'cache-03' },
   ];
-  const sessions = new Map([
-    ['s1', { sessionId: 's1', status: 'connected', host: { id: 'h1', name: 'web-01' } }],
-    ['s2', { sessionId: 's2', status: 'connected', host: { id: 'h2', name: 'db-02' } }],
-  ]);
-  const target = resolveAiTarget({ thread: { scope: ['h1', 'h2', 'h3'] }, sessions, hosts });
+  const links = [
+    { hostKey: 'h1', status: 'connected', sessionId: 'ailink-1' },
+    { hostKey: 'h2', status: 'connected', sessionId: 'ailink-2' },
+  ];
+  const target = resolveAiTarget({ thread: { scope: ['h1', 'h2', 'h3'] }, links, hosts });
 
   assert.equal(target.kind, 'multi');
   assert.equal(target.count, 3);
-  assert.equal(target.linkedCount, 3);
+  assert.equal(target.linkedCount, 2, '只有池里有条目的主机算已建链');
   assert.equal(target.hostSummary, '3 台可操作');
   assert.equal(target.showModeControl, true);
   assert.equal(target.tone, 'warn', '有未连接主机时提示部分连接');
   assert.equal(target.statusText, '1 台未连接');
-  assert.equal(target.session?.sessionId, 's1', '主执行会话取首台已连接');
 });
 
 test('resolveAiTarget: multi-host scope with all connected is healthy', () => {
@@ -178,15 +172,37 @@ test('resolveAiTarget: multi-host scope with all connected is healthy', () => {
     { id: 'h1', name: 'web-01' },
     { id: 'h2', name: 'db-02' },
   ];
-  const sessions = new Map([
-    ['s1', { sessionId: 's1', status: 'connected', host: { id: 'h1', name: 'web-01' } }],
-    ['s2', { sessionId: 's2', status: 'connected', host: { id: 'h2', name: 'db-02' } }],
-  ]);
-  const target = resolveAiTarget({ thread: { scope: ['h1', 'h2'] }, sessions, hosts });
+  const links = [
+    { hostKey: 'h1', status: 'connected', sessionId: 'ailink-1' },
+    { hostKey: 'h2', status: 'connected', sessionId: 'ailink-2' },
+  ];
+  const target = resolveAiTarget({ thread: { scope: ['h1', 'h2'] }, links, hosts });
   assert.equal(target.kind, 'multi');
   assert.equal(target.tone, 'connected');
   assert.equal(target.statusText, '全部就绪');
   assert.equal(target.connectedHosts.length, 2);
+});
+
+test('resolveAiTarget: connecting / disconnected have their own tone (v2 5 态)', () => {
+  const hosts = [{ id: 'h1', name: 'web-01' }, { id: 'h2', name: 'db-02' }];
+  const connecting = resolveAiTarget({
+    thread: { scope: ['h1', 'h2'] },
+    hosts,
+    links: [{ hostKey: 'h1', status: 'connecting' }, { hostKey: 'h2', status: 'connected' }],
+  });
+  assert.equal(connecting.tone, 'connecting');
+  assert.equal(connecting.connectingCount, 1);
+  assert.equal(connecting.statusText, '连接中…');
+
+  const dropped = resolveAiTarget({
+    thread: { scope: ['h1'] },
+    hosts,
+    links: [{ hostKey: 'h1', status: 'disconnected', error: 'connection reset' }],
+  });
+  assert.equal(dropped.tone, 'warn');
+  assert.equal(dropped.disconnectedCount, 1);
+  assert.equal(dropped.statusText, '已断开', '断链的主机仍然留在范围内');
+  assert.deepEqual(dropped.scope, ['h1']);
 });
 
 test('resolveAiTarget: blocked tools and denied host', () => {

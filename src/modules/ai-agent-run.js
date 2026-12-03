@@ -2,7 +2,7 @@
 import { $, api, askConfirm, state, toast } from './core.js';
 import { buildHostSystemPrompt, runAgentTurn } from './ai-agent.js';
 import {
-  clearTargetGrants, groupHostsByFolder, groupState, hostKeyOf, hostLabelOf,
+  clearTargetGrants, groupHostsByFolder, hostKeyOf, hostLabelOf,
   isModelToolsCapable, resolveAiTarget, setGroup, setThreadScope, snapshotRunScope,
   threadExecMode, threadScope, toggleHost, toolSupportKey, validateToolHost,
 } from '../shared/ai-target-state.js';
@@ -17,7 +17,8 @@ import {
 } from './ai-composer.js';
 import { readTerminalLines } from './terminal.js';
 import {
-  clearThreadLinks, linkHost, linkHosts, linkedSessionIds, linksForThread, reviveLink, unlinkHost,
+  clearThreadLinks, connectedAiHostKeys, getLinkState, aiLinkSession, linkHost, linkHosts,
+  linkedSessionIds, linksForThread, probeConnectedLinks, reviveLink, unlinkHost,
 } from './ai-links.js';
 import {
   activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
@@ -28,24 +29,6 @@ import {
 
 // sessionId → sudo 密码（用户勾选「本会话记住」时才写入，只在内存）。
 const sudoCache = new Map();
-
-const connected = (s) => !!s && s.status === 'connected';
-
-/// 已连接主机 key：终端会话（state.sessions 里在线的那批）+ 无头链接池里
-/// status === 'connected' 的链接。菜单绿点、「已连接 (N)」按钮与它点下去
-/// 实际加入的范围必须同源 —— 曾出现按钮按「会话 + 无头链接」计数，点击却只取会话，
-/// 显示「已连接 (3)」却把 2 台无头主机踢出范围。
-function connectedHostKeys(thread) {
-  const keys = new Set();
-  for (const s of state.sessions?.values?.() || []) {
-    const k = hostKeyOf(s?.host);
-    if (k && connected(s)) keys.add(k);
-  }
-  for (const l of (thread ? linksForThread(thread) : [])) {
-    if (l?.status === 'connected' && (l.hostKey || l.hostId)) keys.add(l.hostKey || l.hostId);
-  }
-  return keys;
-}
 
 function currentToolSupportKey() {
   return toolSupportKey(state.settings?.ai);
@@ -65,50 +48,39 @@ async function markToolsUnsupported() {
 
 function hostForKey(hostKey) {
   if (!hostKey) return null;
-  const fromHosts = (state.hosts || []).find((h) => hostKeyOf(h) === hostKey);
-  if (fromHosts) return fromHosts;
+  return (state.hosts || []).find((h) => hostKeyOf(h) === hostKey) || null;
+}
+
+/// read_terminal 用：按目标主机找当前已打开的终端标签的 xterm 缓冲。
+/// 纯前端读屏、零 SSH 通道共享 —— AI 的 ailink 会话本身没有 xterm，所以必须
+/// 借同主机的终端标签；没有打开时返回 null，由调用方给出明确提示（不假装空屏）。
+function terminalForHost(hostKey) {
+  if (!hostKey) return null;
   for (const s of state.sessions?.values?.() || []) {
-    if (s?.host && hostKeyOf(s.host) === hostKey) return s.host;
+    if (!s || !s.term?.buffer) continue;
+    if (s.aiLink || String(s.sessionId || '').startsWith('ailink-')) continue;
+    if (hostKeyOf(s.host) === hostKey) return s;
   }
   return null;
 }
 
+/// 该主机当前为什么不可用：只读 AI 连接池的状态与原因。
+/// 绝不回写 host.unreachable / host.statusError —— 主机库是配置，不是连接态快照。
 function hostUnreachableReason(host, hostKey) {
-  if (host && (host.unreachable || host.statusError)) {
-    return typeof host.statusError === 'string' && host.statusError ? host.statusError : '连接超时';
-  }
-  for (const s of state.sessions?.values?.() || []) {
-    if (s?.host && hostKeyOf(s.host) === hostKey && (s.status === 'error' || s.status === 'timeout' || s.lastError)) {
-      return s.lastError || '连接超时';
-    }
-  }
-  return '';
+  if (host && host.aiAccess === 'deny') return '主机设置为禁止 AI 访问';
+  if (!hostKey) return '主机不在主机库';
+  const link = getLinkState(hostKey);
+  if (link.status === 'connected') return '';
+  if (link.status === 'connecting') return '连接中…';
+  if (link.status === 'disconnecting') return '正在断开…';
+  return link.error || '未连接';
 }
 
-/// 根据 hostKey 查找当前已连接的终端会话或无头链接会话；
-/// 若尚未建终端标签且主机在 state.hosts 中可达（非 unreachable），则提供无头通道会话（D.1 解耦）。
+/// 按 hostKey 取 AI 链接会话（唯一事实源：ai-links 池）。
+/// 没有任何活着的 AI 链接就是 null —— 绝不凭 hostKey 拼一个后端不存在的 sessionId。
 function connectedSessionForKey(hostKey) {
   if (!hostKey) return null;
-  const sessions = state.sessions;
-  if (sessions?.values) {
-    for (const s of sessions.values()) {
-      if (connected(s) && hostKeyOf(s.host) === hostKey) return s;
-    }
-  }
-  const link = state.aiLinks?.get?.(hostKey);
-  if (link && link.status === 'connected' && link.sessionId) {
-    const live = sessions?.get?.(link.sessionId);
-    if (connected(live)) return live;
-    return {
-      sessionId: link.sessionId,
-      status: 'connected',
-      host: hostForKey(hostKey) || { id: link.hostKey || hostKey, name: link.hostName || hostKey },
-    };
-  }
-  // 没有任何活着的会话就是「未连接」。这里绝不能凭 hostKey 拼一个 sessionId 出来：
-  // 拼出来的 id 后端表里并不存在，工具调用只会回 session_gone「会话已断开」，
-  // 用户看到的是一串失败步骤，而不是「这台主机未连接、请重连」。
-  return null;
+  return aiLinkSession(hostKey);
 }
 
 /// 本对话当前可执行的会话集合（多台 scope 时返回所有已连接会话 ID）。
@@ -257,12 +229,7 @@ export function getScopeMentionHosts() {
   const thread = activeAiThread();
   if (!thread) return [];
   const sc = threadScope(thread, state.hosts);
-  const connectedKeys = new Set(
-    [...(state.sessions?.values?.() || [])]
-      .filter((s) => connected(s))
-      .map((s) => hostKeyOf(s.host))
-      .filter(Boolean),
-  );
+  const connectedKeys = new Set(connectedAiHostKeys());
   const allHosts = state.hosts || [];
   const byKey = new Map();
   for (const h of allHosts) {
@@ -326,7 +293,6 @@ export function refreshAgentHostBar() {
 
   const view = resolveAiTarget({
     thread,
-    sessions: state.sessions,
     hosts: state.hosts,
     settings: state.settings,
     busy: threadBusy(thread),
@@ -400,7 +366,6 @@ export function getTargetMenuData() {
 
   const view = resolveAiTarget({
     thread,
-    sessions: state.sessions,
     hosts: state.hosts,
     settings: state.settings,
     busy: isBusy,
@@ -408,15 +373,6 @@ export function getTargetMenuData() {
   });
 
   const scopeSet = new Set(view.scope);
-  const connectedKeys = connectedHostKeys(thread);
-  const errorKeys = new Map();
-  for (const s of state.sessions?.values?.() || []) {
-    const k = hostKeyOf(s?.host);
-    if (!k) continue;
-    if (!connected(s) && (s?.status === 'error' || s?.status === 'timeout' || s?.lastError)) {
-      errorKeys.set(k, s.lastError || '连接超时');
-    }
-  }
 
   let notice = '';
   if (isBusy) notice = 'AI 执行中，调整范围仅对下一条消息生效';
@@ -425,28 +381,36 @@ export function getTargetMenuData() {
   const allHosts = state.hosts || [];
   const q = query.trim().toLowerCase();
 
+  /// 行数据全部来自 AI 连接池（getLinkState）：同一台主机在弹框任何位置
+  /// 读到的都是同一条链接，不再有「终端会话说连上、链接池说没连」的分裂。
   const toHostItem = (h) => {
     const key = hostKeyOf(h);
-    const isConn = connectedKeys.has(key);
-    const errText = h.unreachable || h.statusError || errorKeys.get(key)
-      ? (typeof h.statusError === 'string' && h.statusError ? h.statusError : (errorKeys.get(key) || '连接超时'))
-      : '';
+    const link = getLinkState(key);
     const hostAddr = h.host || h.ip || '';
     const user = h.username || 'root';
+    const aiAccess = h.aiAccess || 'allowed';
+    const denied = aiAccess === 'deny';
     return {
       hostId: key,
       name: h.name || h.host || key,
       group: h.group || '我的主机',
       address: hostAddr ? `${hostAddr} · ${user}` : user,
       checked: scopeSet.has(key),
-      connected: isConn,
-      connectState: h.connectState === 'connecting' ? 'connecting' : '',
-      unreachable: !!errText,
-      errorText: errText,
-      status: errText ? 'error' : (isConn ? 'connected' : 'idle'),
-      // 徽标与生产约束需要标签；aiAccess 决定「禁止 AI / 仅手动」与复选框禁用态。
+      // 7 态渲染只认 linkState：idle / connecting / connected / disconnecting /
+      // disconnected / error，deny 是叠加在 idle 上的访问控制。
+      linkState: denied ? 'idle' : link.status,
+      // deny 行的点击在 UI 侧被拦下（弹提示），这里只给判定。
+      denied,
+      connected: link.status === 'connected',
+      connecting: link.status === 'connecting',
+      disconnecting: link.status === 'disconnecting',
+      disconnected: link.status === 'disconnected',
+      latencyMs: link.latencyMs,
+      justConnected: link.justConnected,
+      errorText: denied ? '' : (link.error || ''),
+      // 徽标与生产约束需要标签；aiAccess 决定「禁止 AI / 仅手动」。
       tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
-      aiAccess: h.aiAccess || 'allowed',
+      aiAccess,
     };
   };
 
@@ -457,13 +421,22 @@ export function getTargetMenuData() {
   const groups = rawGroups.map((g) => {
     const gHosts = g.hosts.map(toHostItem);
     const selectedCount = g.keys.filter((k) => scopeSet.has(k)).length;
+    const pickable = gHosts.filter((h) => !h.denied);
+    const connectedCount = gHosts.filter((h) => h.connected).length;
+    const connectingCount = gHosts.filter((h) => h.connecting).length;
     return {
       name: g.name,
       keys: g.keys,
       hosts: gHosts,
       totalCount: gHosts.length,
       selectedCount,
-      state: groupState(view.scope, g.keys), // 'all' | 'part' | 'none'
+      connectedCount,
+      connectingCount,
+      // 全连/全断按「非 deny 主机」算：禁止 AI 的主机永远连不上，不能让它把
+      // 目录永久钉死在「全连」。deny 全目录时也不渲染动作钮（pickable 为 0）。
+      pickableCount: pickable.length,
+      allConnected: pickable.length > 0 && pickable.every((h) => h.connected),
+      action: (pickable.length > 0 && pickable.every((h) => h.connected)) ? 'disconnect' : 'connect',
       expanded: expandedSet.has(g.name),
     };
   });
@@ -486,45 +459,14 @@ export function getTargetMenuData() {
     groups,
     groupCount: groups.length,
     totalCount: allHosts.length,
+    connectingCount: view.connectingCount,
+    disconnectedCount: view.disconnectedCount,
   };
 }
 
 let targetMenuQuery = '';
 export function getTargetMenuQuery() { return targetMenuQuery; }
 export function setTargetMenuQuery(q) { targetMenuQuery = String(q || ''); }
-
-/// 掉线即出范围：链接池里已变成 error 的主机，从所有对话的 scope 里摘掉。
-/// 「断开」不是一种开关外观（用户拍板：一律按 off 渲染），所以范围与可执行性必须一致 ——
-/// 连接没了就不该继续留在范围里发命令。
-export async function pruneDroppedScope() {
-  const threads = [...(state.aiThreads?.values?.() || [])];
-  let changed = false;
-  for (const t of threads) {
-    if (!t || !Array.isArray(t.scope) || !t.scope.length) continue;
-    const dead = linksForThread(t)
-      .filter((l) => l && l.status === 'error')
-      .map((l) => l.hostId)
-      .filter(Boolean);
-    const droppedNames = [];
-    for (const key of dead) {
-      const host = (state.hosts || []).find((h) => hostKeyOf(h) === key);
-      droppedNames.push(host ? hostLabelOf(host) : key);
-      // 走 unlinkHost 而不是直接改 scope：引用计数要跟着降，无头会话才好真正断开
-      await unlinkHost(t, key).catch(() => {});
-      changed = true;
-    }
-    if (droppedNames.length) {
-      // 只提示一次「为什么开关自己关掉了」；不弹循环、不留持久条
-      toast(`${droppedNames.join('、')} 已断开，已移出本会话范围`, 'warn');
-    }
-  }
-  if (changed) {
-    refreshThreadUi();
-    refreshAgentHostBar();
-    redrawTargetMenu();
-  }
-  return changed;
-}
 
 /// 菜单原地重绘（不收起）：勾选/取消主机后立即刷新。
 export function redrawTargetMenu({ focusHostId } = {}) {
@@ -573,7 +515,21 @@ export async function applyScopeSelection(thread, nextScope) {
   setThreadScope(thread, threadScope(thread, state.hosts), state.hosts);
 }
 
-/// 主机范围选择器的交互处理器（F2 / F3：范围随时可改，只影响后续消息；B.1–B.4 全部目录与搜索分支）。
+/// 单点连接/断开、断链主机「重连」入范围、通知条「移出范围」都会真实改写 thread.scope。
+/// 它们必须和 applyScopeSelection / setThreadScope 走同一条安全不变量：
+/// 范围一变 → 清会话授权与下载污点 → 执行档位退回手动确认 → 落盘。
+/// 漏掉这一步时，full（完全托管）档的 allowlist 会直接作用到刚加入的生产主机上，
+/// 而且重启后连「范围被改过」都看不到。已在本轮范围内的断链主机原位重连不改 scope，
+/// 不能走这里，否则用户刚切的档位会被无声清掉。
+function resetScopeGuards(thread) {
+  if (!thread) return;
+  clearTargetGrants(thread);
+  thread.execMode = 'manual';
+  thread.sendBlocked = null;
+  scheduleThreadPersist(thread);
+}
+
+/// 主机范围选择器的交互处理器（F2 / F3：范围随时可改，只影响后续消息）。
 export function targetMenuHandlers() {
   const thread = () => activeAiThread();
   let searchTimer = null;
@@ -585,7 +541,6 @@ export function targetMenuHandlers() {
     if (threadBusy(t) && t.agentRun) {
       const view = resolveAiTarget({
         thread: t,
-        sessions: state.sessions,
         hosts: state.hosts,
         settings: state.settings,
         busy: true,
@@ -610,56 +565,82 @@ export function targetMenuHandlers() {
     refreshAgentHostBar();
     redrawTargetMenu(focusOpts);
   };
+
+  /// 连一台主机（行内「连接」/ 双击快切共用）：
+  /// 先建链、连上才落进范围；失败保留行内红原因与「重连」，绝不写范围。
+  const connectOne = async (t, hostKey) => {
+    const cur = threadScope(t, state.hosts);
+    const host = hostForKey(hostKey);
+    const name = host ? hostLabelOf(host) : hostKey;
+    if (hostDeniedForAi(hostKey) && !cur.includes(hostKey)) {
+      toast(`${name} 已禁止 AI 访问，未加入范围`, 'warn');
+      return false;
+    }
+    const res = await linkHost(t, hostKey).catch((e) => ({ ok: false, error: String(e?.message || '连接失败') }));
+    if (res?.ok) {
+      // 只有真正新进范围才复位（并发下第二发只拿到 reused，范围没动）。
+      if (!res.reused) resetScopeGuards(t);
+      syncAfterScopeChange(t, { focusHostId: hostKey });
+      return true;
+    }
+    const reason = String(res?.error || '连接失败').trim() || '连接失败';
+    redrawTargetMenu({ focusHostId: hostKey });
+    toast(`${name} 连接失败：${reason}`, 'error');
+    return false;
+  };
+
   return {
-    // 开关即连接：开 = 先转 connecting，连上才进范围；连不上回退 off 并在行里留原因。
-    // 关 = 解除本对话对它的引用（无头会话引用归零才真断，复用中的标签会话不动）。
+    // 行内主动作：未在范围内 → 连接；已在范围内 → 解除引用（断开）。
+    // 连接态本身只由 ai-links 维护，这里绝不写 host.connectState / unreachable。
     onToggleHost: async (hostKey) => {
       const t = thread();
       if (!t || !hostKey) return;
       const cur = threadScope(t, state.hosts);
-      const host = (state.hosts || []).find((h) => hostKeyOf(h) === hostKey);
-      if (host && host.connectState === 'connecting') return; // 正在连，忽略重复点
-      // 禁止 AI 的主机：行内复选框已是禁用态，这里再兜一道 —— 键盘 / 程序化调用
-      // 也不能把它建连写进范围（applyScopeSelection 的兜底在 linkHost 之前拦不到）。
-      // 例外：它已经在范围里（主机后来被标记为禁止 AI），允许这次「关」把引用摘掉。
-      if (hostDeniedForAi(hostKey) && !cur.includes(hostKey)) {
+      if (cur.includes(hostKey)) {
+        await unlinkHost(t, hostKey);
+        resetScopeGuards(t);
+        syncAfterScopeChange(t, { focusHostId: hostKey });
+        return;
+      }
+      await connectOne(t, hostKey);
+    },
+    // 双击整行 = 单机快切：只剩这一台并收起弹框。
+    onSelectOnlyHost: async (hostKey) => {
+      const t = thread();
+      if (!t || !hostKey) return;
+      if (hostDeniedForAi(hostKey)) {
+        const host = hostForKey(hostKey);
         toast(`${host ? hostLabelOf(host) : hostKey} 已禁止 AI 访问，未加入范围`, 'warn');
         return;
       }
-
-      if (cur.includes(hostKey)) {
-        await unlinkHost(t, hostKey);
-        if (host) { host.unreachable = false; host.statusError = ''; }
+      const ok = await connectOne(t, hostKey);
+      if (!ok) return;
+      await applyScopeSelection(t, [hostKey]);
+      syncAfterScopeChange(t);
+      closeTargetMenu({ focusTrigger: true });
+      focusAiInput();
+    },
+    // 行内 / 胶囊 / 对话流提示条的「重连」：强制换一条新 ailink 会话。
+    // 已在范围内 → reviveLink 保住引用；error 态主机从未进过范围（refs=0），
+    // 必须回到 connectOne 建链并写入范围，否则行变绿而底栏仍是「未选主机」，
+    // 池里留下一条没人引用的孤儿连接。
+    onReconnectHost: async (hostKey) => {
+      const t = thread();
+      if (!t || !hostKey) return false;
+      // 范围内外都由 reviveLink 处理（不在范围的会走 linkHost 顺带入范围），
+      // 这里不再重写一份「是否在范围」的分流逻辑。
+      const res = await reviveLink(t, hostKey, { force: true }).catch(() => null);
+      const ok = !!res?.ok;
+      if (ok) {
+        // error 态主机是「这次才真正进入范围」（res.added）→ 复位档位；
+        // 已在范围内的断链主机原位重连没动 scope，必须保住用户已选的档位。
+        if (res?.added) resetScopeGuards(t);
         syncAfterScopeChange(t, { focusHostId: hostKey });
-        return;
+      } else {
+        redrawTargetMenu({ focusHostId: hostKey });
+        toast(`${hostLabelOf(hostForKey(hostKey)) || hostKey} 重连失败：${res?.error || '连接失败'}`, 'error');
       }
-
-      if (host) { host.connectState = 'connecting'; host.statusError = ''; }
-      redrawTargetMenu({ focusHostId: hostKey });
-
-      const res = await linkHost(t, hostKey).catch((e) => ({ ok: false, error: String(e?.message || '连接失败') }));
-      if (host) host.connectState = '';
-      const name = host ? hostLabelOf(host) : hostKey;
-
-      if (res?.ok) {
-        if (host) {
-          host.unreachable = false;
-          host.statusError = '';
-          if (host.status === 'error') host.status = 'connected';
-        }
-        syncAfterScopeChange(t, { focusHostId: hostKey });
-        return;
-      }
-
-      // 连不上：开关回退到 off，行内留失败原因（悬停可看全文）
-      const reason = String(res?.error || '连接失败').trim() || '连接失败';
-      if (host) {
-        host.unreachable = true;
-        host.statusError = reason;
-        host.status = 'error';
-      }
-      redrawTargetMenu({ focusHostId: hostKey });
-      toast(`${name} 连接失败：${reason}`, 'error');
+      return ok;
     },
     onToggleFolderExpand: (folderName) => {
       const t = thread();
@@ -671,16 +652,14 @@ export function targetMenuHandlers() {
       else expandedSet.add(folderName);
       redrawTargetMenu();
     },
-    onToggleGroup: async (folderName, keys) => {
+    // 目录行右侧 全连 / 全断（微调 1）：保持目录行结构稳定，按钮只在行尾。
+    onDirAction: async (keys, mode) => {
       const t = thread();
       if (!t || !Array.isArray(keys) || !keys.length) return;
       const cur = threadScope(t, state.hosts);
-      const st = groupState(cur, keys);
-      // B.1 #2/#3/#4：未选(none) 或 部分(part) 点方框 → 整目录全选；全选(all) 点方框 → 整目录全不选
-      const turnOn = st !== 'all';
-      const next = setGroup(cur, keys, turnOn);
-      // B-1：批量勾选必须走 linkHosts / unlinkHost，让底层连接引用与技术范围同步，
-      // 否则「目录全选」只改了 thread.scope，连接池里没有引用，第一条命令就 session_gone。
+      const next = mode === 'disconnect'
+        ? cur.filter((k) => !keys.includes(k))
+        : [...cur, ...keys.filter((k) => !cur.includes(k) && !hostDeniedForAi(k))];
       await applyScopeSelection(t, next);
       syncAfterScopeChange(t);
     },
@@ -688,7 +667,7 @@ export function targetMenuHandlers() {
       const t = thread();
       if (!t || !Array.isArray(keys) || !keys.length) return;
       // B.3 #12 / L15：点「全选结果」追加当前搜索结果集（>10 条时最多取前 10 条），不清空原有选择
-      const toAdd = keys.length > 10 ? keys.slice(0, 10) : keys;
+      const toAdd = (keys.length > 10 ? keys.slice(0, 10) : keys).filter((k) => !hostDeniedForAi(k));
       const cur = threadScope(t, state.hosts);
       const next = setGroup(cur, toAdd, true);
       await applyScopeSelection(t, next);
@@ -708,40 +687,9 @@ export function targetMenuHandlers() {
       await applyScopeSelection(t, []);
       syncAfterScopeChange(t);
     },
-    onSelectOnlyHost: async (hostKey) => {
-      const t = thread();
-      if (!t || !hostKey) return;
-      await applyScopeSelection(t, [hostKey]);
-      syncAfterScopeChange(t);
-      closeTargetMenu({ focusTrigger: true });
-      focusAiInput();
-    },
-    onSelectConnected: async () => {
-      const t = thread();
-      if (!t) return;
-      // 与菜单「已连接 (N)」同源（会话 + 无头链接），再滤掉禁止 AI 的主机。
-      const keys = [...connectedHostKeys(t)].filter((k) => !hostDeniedForAi(k));
-      if (!keys.length) return;
-      await applyScopeSelection(t, keys);
-      syncAfterScopeChange(t);
-    },
-    onSelectCurrentTerminal: async () => {
-      const t = thread();
-      if (!t) return;
-      const active = state.sessions?.get?.(state.activeId);
-      const key = active ? hostKeyOf(active.host) : '';
-      if (!key) return;
-      // 当前终端被禁止 AI：保持原范围不动并说明原因，不能静默清空用户已选的主机。
-      if (hostDeniedForAi(key)) {
-        const host = hostForKey(key);
-        toast(`${host ? hostLabelOf(host) : key} 已禁止 AI 访问，未加入范围`, 'warn');
-        return;
-      }
-      await applyScopeSelection(t, [key]);
-      syncAfterScopeChange(t);
-      closeTargetMenu({ focusTrigger: true });
-      focusAiInput();
-    },
+    // 弹框打开时让已连主机的延迟读数立刻是新的（后端建连即测 + 15s 周期推送）。
+    // 节流在 ai-links 里（3s 内重复开合不再打 IPC），这里只负责触发。
+    onProbeLatency: () => probeConnectedLinks(),
     onClearSearch: () => {
       clearTimeout(searchTimer);
       setTargetMenuQuery('');
@@ -845,13 +793,14 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   const hostIndex = new Map();
   const connectedScopeNames = [];
 
-  // 预检补连：范围里「开关是开的」但池里的会话已经没了（合盖睡眠、网络切换后 keepalive 到期），
-  // 发回合前先就地重连一次 —— 用户打开过的主机就应该能用，而不是回一句「会话已断开」。
-  // 只有一台会话都没有的主机才走这条路，正常回合零额外延迟；整轮最多等 6s，超时按未连接处理。
+  // 预检补连：范围里的主机若链接池显示 disconnected/error/idle（合盖睡眠、网络切换后
+  // 连接被后端回收、上次重连失败），发回合前先就地重连一次 —— 用户放进范围的主机
+  // 就应该能用，而不是回一句「会话已断开」。整轮最多等 6s，超时按不可达处理。
   const needsRevive = runScope.filter((key) => {
     const h = hostForKey(key);
-    if (!h || hostUnreachableReason(h, key)) return false;
-    return !connectedSessionForKey(key);
+    if (h && h.aiAccess === 'deny') return false;
+    const st = getLinkState(key).status;
+    return st === 'disconnected' || st === 'error' || st === 'idle';
   });
   if (needsRevive.length) {
     await Promise.race([
@@ -955,17 +904,14 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
         text: headText + suffix,
         actions: [
           {
-            label: '全部重连',
+            label: unreachableEntries.length > 1 ? '全部重连' : '重连',
             action: 'reconnect-all',
+            className: 'is-lost-primary',
             onClick: async (_e, row) => {
               const targets = unreachableEntries.slice();
               const results = await Promise.all(targets.map(async (u) => {
-                const res = await reviveLink(thread, u.hostKey).catch(() => null);
-                const targetHost = hostForKey(u.hostKey);
-                if (targetHost && res?.ok) {
-                  targetHost.unreachable = false;
-                  targetHost.statusError = '';
-                }
+                const res = await reviveLink(thread, u.hostKey, { force: true }).catch(() => null);
+                if (res?.ok) syncHostIndex(u.hostKey, res.sessionId);
                 return res?.ok ? null : u.name;
               }));
               const failed = results.filter(Boolean);
@@ -987,6 +933,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           {
             label: '移出范围',
             action: 'remove-scope-all',
+            className: 'is-lost-ghost',
             onClick: async (_e, row) => {
               // 走 unlinkHost（引用归零才真断）而不是直接改 thread.scope：
               // 与目录勾选/仅选同一条 B-1 路径，否则连接引用与范围会脱节。
@@ -1076,9 +1023,10 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     }
   };
 
-  // 回合执行中会话断掉（最典型：合盖睡眠后 keepalive 到期）时把这台主机请出本轮：
-  // 从 runScope / 白名单 / 名称表一起摘掉，后续工具调用直接判越界，
-  // 不会再刷出第二、三张一模一样的「会话已断开」失败卡；开关回落到关，等用户重连。
+  // 回合执行中链接断掉（合盖睡眠后 keepalive 到期、服务端主动踢）：先把这台从*本轮*
+  // 可达集合里摘掉，后续工具调用直接判不可达，不会刷出第二、三张重复失败卡。
+  // 但**绝不**动 thread.scope —— 断链不是用户取消授权；对话流里给「重连 / 移出范围」
+  // 两个按钮，用户自己决定，多机其余可达主机继续排查。
   const demoteHost = (hostKey, reason) => {
     const key = String(hostKey || '').trim();
     if (!key) return;
@@ -1101,12 +1049,60 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     for (const k of [...hostIndex.keys()]) {
       if (hostIndex.get(k)?.hostName === name) hostIndex.delete(k);
     }
-    unlinkHost(thread, key).catch(() => {});
+    // 本轮可达集合变了，但 thread.scope 故意不动（断链 ≠ 用户取消授权）。
+    // primary 指针若指着这台，退到范围内下一台，底栏才不会继续报一台本轮已不可达的主机。
+    if (thread.hostId && String(thread.hostId).toLowerCase() === key.toLowerCase()) {
+      const next = threadScope(thread, state.hosts).find((k) => k.toLowerCase() !== key.toLowerCase());
+      if (next) {
+        thread.hostId = next;
+        const nextHost = hostForKey(next);
+        if (nextHost) thread.hostName = hostLabelOf(nextHost);
+      }
+    }
     appendToThreadView(thread, createAiNoticeElement({
-      kind: 'session-gone',
+      kind: 'link-lost',
       level: 'warn',
       iconName: 'alert',
-      text: `${name} 的会话已断开，已移出本会话主机范围；重连后重新打开开关即可继续`,
+      text: `${name} 连接已断开（${reason || '会话已断开'}），已停止在本轮向它执行命令`,
+      actions: [
+        {
+          label: '重连',
+          action: 'reconnect-host',
+          className: 'is-lost-primary',
+          onClick: async (_e, row) => {
+            const res = await reviveLink(thread, key, { force: true }).catch(() => null);
+            if (res?.ok) {
+              if (res?.added) resetScopeGuards(thread);
+              syncHostIndex(key, res.sessionId);
+              if (row.__label) row.__label.textContent = `${name} 已重新连接，可在下一条消息继续使用`;
+              row.dataset.level = 'info';
+              row.querySelector('.ai-notice-actions')?.remove();
+            } else if (row.__label) {
+              row.__label.textContent = `${name} 重连失败：${res?.error || '连接失败'}`;
+            }
+            refreshThreadScopeChips(thread);
+            refreshThreadUi();
+            refreshAgentHostBar();
+            redrawTargetMenu();
+          },
+        },
+        {
+          label: '移出范围',
+          action: 'remove-lost-host',
+          className: 'is-lost-ghost',
+          onClick: async (_e, row) => {
+            await unlinkHost(thread, key).catch(() => {});
+            // 移出范围 = 真实改变 thread.scope：授权/污点清零、档位退回手动、落盘。
+            resetScopeGuards(thread);
+            if (row.__label) row.__label.textContent = `${name} 已移出本会话主机范围`;
+            row.querySelector('.ai-notice-actions')?.remove();
+            refreshThreadScopeChips(thread);
+            refreshThreadUi();
+            refreshAgentHostBar();
+            redrawTargetMenu();
+          },
+        },
+      ],
     }));
     if (isActive()) aiStickScroll();
     refreshThreadScopeChips(thread);
@@ -1146,19 +1142,17 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       host: e.host || primaryEntry?.name || hostLabelOf(session?.host),
     }).catch(() => {}),
     canUseSaved: () => !!(session?.host?.hasPassword || session?.host?.password),
-    // 步骤卡错误行上的「重连」：走与无头托管同一条连接路径，成功后清掉不可达标记。
+    // 步骤卡错误行上的「重连」：走池里的建链路径（不是临时 ssh:connect），
+    // 会话重新登记进 aiLinks，下一轮才能继续用。连接态只由 ai-links 维护。
     onReconnectHost: async (hostKey) => {
       const key = String(hostKey || '').trim();
       if (!key) return false;
-      // 走池里的建链路径（而不是直接 ssh:connect 一个临时 sessionId）：
-      // 会话必须登记进 state.aiLinks，否则重连后下一轮又会被判成「未连接」。
-      const revived = await reviveLink(thread, key).catch(() => null);
+      const revived = await reviveLink(thread, key, { force: true }).catch(() => null);
       const ok = !!revived?.ok;
-      const targetHost = (state.hosts || []).find((h) => hostKeyOf(h) === key || hostLabelOf(h) === key);
-      if (ok && targetHost) {
-        targetHost.unreachable = false;
-        targetHost.statusError = '';
-        if (targetHost.status === 'error') targetHost.status = 'connected';
+      if (ok) {
+        // 步骤卡重连同样可能把一台 error 主机首次带进范围 → 走同一道安全复位。
+        if (revived?.added) resetScopeGuards(thread);
+        syncHostIndex(key, revived.sessionId);
       }
       refreshThreadUi();
       refreshAgentHostBar();
@@ -1333,7 +1327,15 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
         return res;
       },
       cancelTool: (toolRunId) => api('ai:tool-cancel', { toolRunId }),
-      readTerminal: (lines) => readTerminalLines(state.sessions?.get?.(session?.sessionId) || session, lines),
+      readTerminal: (lines) => {
+        const targetKey = primaryEntry?.hostKey || '';
+        const target = terminalForHost(targetKey);
+        if (!target) {
+          return `主机「${primaryEntry?.name || targetKey || '当前主机'}」没有打开终端标签，读不到屏幕内容。`
+            + '可以打开该主机的终端后重试，或改用 exec 直接查看日志/命令输出。';
+        }
+        return readTerminalLines(target, lines);
+      },
       // edit_file 写入成功后把落定结果写进 thread.entries（双轨持久化，切回历史仍可见）。
       onEditWritten: ({ res }) => {
         recordThreadEntry(thread, {

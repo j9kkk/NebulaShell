@@ -124,52 +124,38 @@ function toArray(v) {
   return [];
 }
 
-/// 计算当前线程的操作范围视图（TargetView，基于 thread.scope，与当前活动终端窗口解耦）
+/// 计算当前线程的操作范围视图（TargetView，基于 thread.scope，与终端窗口完全解耦）
+/// 在线态只认 AI 连接池（links，见 ai-links.js），绝不读终端会话表：
+/// AI 通道是独立 ailink- 会话，终端标签开着不代表 AI 连得上，反之亦然。
 export function resolveAiTarget({
   thread,
-  sessions,
   hosts = [],
   settings,
   busy = false,
   links = [],
 } = {}) {
   const hostList = toArray(hosts);
-  const sessionList = toArray(sessions);
   const linkList = toArray(links).filter(Boolean);
-
-  // 把已在终端连接、但不在主机库里的快速连接主机也并入可见列表，确保默认快照/范围解析不丢
-  const knownKeys = new Set(hostList.map(hostKeyOf).filter(Boolean));
-  const combinedHosts = [...hostList];
-  for (const s of sessionList) {
-    if (!s?.host) continue;
-    const k = hostKeyOf(s.host);
-    if (k && !knownKeys.has(k)) {
-      knownKeys.add(k);
-      combinedHosts.push(s.host);
-    }
-  }
-
-  const base = resolveScopeTarget({
-    thread,
-    hosts: combinedHosts,
-    sessions: sessionList,
-  });
-
-  // 合并无头链接池的在线状态：无头链接已 connected 也算 reachable
-  const connectedKeys = new Set(
-    sessionList.filter((s) => s && s.status === 'connected').map((s) => hostKeyOf(s.host)).filter(Boolean),
-  );
+  const linkByKey = new Map();
   for (const l of linkList) {
-    if (l.status === 'connected' && (l.hostKey || l.hostId)) {
-      connectedKeys.add(l.hostKey || l.hostId);
-    }
+    const k = l.hostKey || l.hostId;
+    if (k) linkByKey.set(k, l);
   }
+
+  const base = resolveScopeTarget({ thread, hosts: hostList, links: linkList });
 
   const scope = base.scope;
   const scopeHosts = base.hosts;
   const count = scope.length;
-  const connectedHosts = scopeHosts.filter((h) => connectedKeys.has(hostKeyOf(h)));
+  const stateOf = (h) => {
+    const k = hostKeyOf(h);
+    const l = k ? linkByKey.get(k) : null;
+    return l ? l.status : 'idle';
+  };
+  const connectedHosts = scopeHosts.filter((h) => stateOf(h) === 'connected');
   const reachable = connectedHosts.length;
+  const connectingCount = scopeHosts.filter((h) => stateOf(h) === 'connecting').length;
+  const disconnectedCount = scopeHosts.filter((h) => stateOf(h) === 'disconnected').length;
   const execMode = threadExecMode(thread);
   const toolsCapable = isModelToolsCapable(settings?.ai);
 
@@ -184,19 +170,16 @@ export function resolveAiTarget({
     }
   }
 
-  const isConnecting = kind !== 'chat' && (
-    (thread?.pendingConnect && scope.includes(thread.pendingConnect))
-    || sessionList.some((s) => s && s.status === 'connecting' && scope.includes(hostKeyOf(s.host)))
-    || linkList.some((l) => l.status === 'connecting' && scope.includes(l.hostKey || l.hostId))
-  );
+  const isConnecting = kind !== 'chat' && connectingCount > 0;
 
-  const summary = scopeSummary(scope, combinedHosts);
+  const summary = scopeSummary(scope, hostList);
   const hostSummary = summary.label;
   const singleHost = count === 1 ? scopeHosts[0] || null : null;
   const hostKey = scope[0] || null;
   const hostLabel = count === 1 ? summary.label : null;
-  const primarySession = sessionList.find((s) => s && s.status === 'connected' && scope.includes(hostKeyOf(s.host))) || null;
+  const singleLink = count === 1 && hostKey ? linkByKey.get(hostKey) || null : null;
 
+  // tone：断链(红) > 连接中(黄脉冲) > 就绪(绿) > 未连接(红)。
   let tone = 'idle';
   let statusText = '';
   if (kind === 'chat') {
@@ -208,6 +191,9 @@ export function resolveAiTarget({
   } else if (blocked === 'deny') {
     tone = 'warn';
     statusText = count === 1 ? '主机禁止 AI' : '范围内主机禁止 AI';
+  } else if (disconnectedCount > 0) {
+    tone = 'warn';
+    statusText = count === 1 ? '已断开' : `${disconnectedCount} 台已断开`;
   } else if (isConnecting) {
     tone = 'connecting';
     statusText = '连接中…';
@@ -228,14 +214,18 @@ export function resolveAiTarget({
     hosts: scopeHosts,
     connectedHosts,
     count,
-    linkedCount: count,
+    // 已进范围且连接池里有条目（无论 connecting/connected/error）的台数：底栏「N 台」才是真实范围
+    linkedCount: scopeHosts.filter((h) => linkByKey.has(hostKeyOf(h))).length,
     reachable,
+    connectingCount,
+    disconnectedCount,
     denied: base.denied,
     execMode,
     hostKey,
     hostLabel,
     singleHost,
-    session: primarySession,
+    singleLink,
+    links: linkList,
     hostSummary,
     displayName: hostSummary,
     chatLabel: SCOPE_CHAT_LABEL,
