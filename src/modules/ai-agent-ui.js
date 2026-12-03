@@ -191,6 +191,21 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     refs.timer = 0;
   };
 
+  /// 挂出确认/密码卡时统一收口等待态。
+  /// 后端判定 needs-confirm / needs-sudo-password 后立刻 Drop 掉 RunGuard，这一轮预检的
+  /// toolRunId 已从后端 runs 表里消失：不停表就会一直假报「运行中 N 秒」，不摘按钮则点了
+  /// 必是 ai:tool-cancel → cancelled:false 的死操作。确认后由下一轮 stepRun 用新
+  /// toolRunId 重新起表、重新挂按钮。
+  const pauseStepForCard = (refs, label) => {
+    clearTicker(refs);
+    refs.stopBtn?.remove();
+    refs.stopBtn = null;
+    if (refs.runId) runs.delete(refs.runId);
+    refs.runId = null;
+    refs.root.dataset.status = 'pending';
+    stateText(refs, label);
+  };
+
   const attachCard = (refs, card, focusTarget) => {
     refs.card.replaceChildren(card);
     refs.root.dataset.status = 'pending';
@@ -223,6 +238,9 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       const root = el('div', 'ai-step');
       root.dataset.tool = step.tool;
       root.dataset.status = 'running';
+      // 头部是「容器 + 两个并列按钮」：展开/收起的 .ai-step-head 与运行中的 .ai-step-stop。
+      // 停止按钮绝不能塞进 .ai-step-head —— button 里套 button 是非法 DOM（点击/焦点语义都乱）。
+      const row = el('div', 'ai-step-row');
       const head = btn(null, 'ai-step-head');
       head.setAttribute('aria-expanded', 'false');
       const ic = el('span', 'ai-step-icon');
@@ -243,12 +261,13 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       const log = el('pre', 'ai-step-log');
       body.append(log);
       const card = el('div', 'ai-step-card');
-      root.append(head, errEl, card, body);
+      row.append(head);
+      root.append(row, errEl, card, body);
       head.addEventListener('click', () => {
         body.hidden = !body.hidden;
         head.setAttribute('aria-expanded', String(!body.hidden));
       });
-      const refs = { root, head, hostBadge, detailEl, state, errEl, body, log, card, started: Date.now(), timer: 0, onGrow };
+      const refs = { root, row, head, hostBadge, detailEl, state, errEl, body, log, card, started: Date.now(), timer: 0, onGrow };
       steps.set(step.id, refs);
       mount(root);
     },
@@ -265,18 +284,25 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       // 一次 exec 可能被重跑（确认卡、sudo 密码卡都会重发同一步），每轮都会走到
       // 这里：先摘掉上一轮的停止按钮，否则重试几次就在行尾叠出几个红按钮。
       refs.stopBtn?.remove();
+      refs.root.dataset.status = 'running';
       const stop = btn(null, 'ai-step-stop');
       stop.title = '停止这条命令';
       stop.innerHTML = icon('stop', { size: 12 });
       stop.addEventListener('click', (e) => {
         e.stopPropagation();
-        api('ai:tool-cancel', { toolRunId }).catch(() => {});
+        if (stop.disabled) return;
+        // 按下即生效：立刻禁用 + 停表 + 换文案，不能让用户觉得按钮没反应；
+        // 真正的终止仍交给后端 ai:tool-cancel（等命令退出由 stepEnd 收束）。
         stop.disabled = true;
+        clearTicker(refs);
+        stateText(refs, '正在停止…', 'muted');
+        api('ai:tool-cancel', { toolRunId }).catch(() => {});
       });
       const tick = () => stateText(refs, '运行中 ' + fmtSecs(Date.now() - refs.started));
       tick();
       refs.timer = setInterval(tick, 1000);
-      refs.state.after(stop);
+      // 停止按钮是 .ai-step-head 的兄弟节点（行尾），不进 head 内部。
+      refs.row.append(stop);
       refs.stopBtn = stop;
     },
 
@@ -526,6 +552,8 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         card.addEventListener('keydown', (e) => {
           if (e.key === 'Escape') { e.preventDefault(); done({ decision: 'skip' }, '已跳过'); }
         });
+        // 进入确认态：摘下绑在已失效预检 toolRunId 上的停止按钮与计时器。
+        pauseStepForCard(refs, '待确认');
         attachCard(refs, card, tier === 'normal' ? run : card);
         grow();
       });
@@ -731,6 +759,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
           if (e.key === 'Enter') { e.preventDefault(); submit(); }
           if (e.key === 'Escape') { e.preventDefault(); done(null, '已取消'); }
         });
+        pauseStepForCard(refs, '待输入密码');
         attachCard(refs, card, input);
       });
     },
@@ -812,6 +841,9 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         });
         actions.append(runAll, each, skip);
         card.append(head, chipWrap, cmd, actions);
+        // 批次内每一行都要收口（不只是挂卡的第一行）：否则其余主机行会继续假计时，
+        // 且行尾留下点了也无效的停止按钮。
+        for (const item of refsList) pauseStepForCard(item, '待确认');
         attachCard(refsList[0], card, runAll);
       });
     },
