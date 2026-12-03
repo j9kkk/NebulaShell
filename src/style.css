@@ -7347,11 +7347,16 @@ body.platform-darwin .tb-traffic { order: -2; }
 @container composer (max-width: 262px) {   /* 面板 < 294px · 260px 极窄档 */
   /* 按已验收原型：极窄档把模式钮降为纯图标（24px lock，title 保留档位名），
      腾出的宽度留给全站唯一的模型标识「Claude 4」—— 模型名在 260 档必须完整。 */
-  .ai-composer-tools { gap: 3px; }
+  .ai-composer-tools { gap: 2px; padding: 0 1px 2px; }
   .ai-scope-lat { display: none; }
-  .ai-scope-trigger { flex: 0 1 auto; min-width: 0; height: 24px; padding: 0 5px; gap: 3px; }
+  .ai-scope-trigger { flex: 0 1 auto; min-width: 0; height: 24px; padding: 0 4px; gap: 3px; }
   .ai-scope-name { display: none; }
-  .ai-scope-short { display: inline; max-width: 78px; }
+  /* 260 档的文字形态是「N 台 ●」/「主机名 ●」（SPEC §2.1），前置 server 图标在这里
+     只换得到 2 个字符的主机名 —— 让给名字，图标仍在 360+ 档保留。 */
+  .ai-scope-icon { display: none; }
+  /* 单机时长名收束（SPEC「<294px 收束主机名」）：给一个可读下限，
+     宽度再紧就压到 1 个字符的「w…」——那比截断更像坏了。完整名在 title 与弹框行里。 */
+  .ai-scope-short { display: inline; max-width: 78px; min-width: 34px; }
   .ai-mode-trigger {
     width: 24px; height: 24px; padding: 0; gap: 0; justify-content: center;
     background: var(--surface-inset-dim); border: 1px solid var(--border-subtle);

@@ -207,12 +207,12 @@ test('极窄 260px：会话条 ▾/计数保留、标题单行省略不撞 [＋]
   assert.ok(!/@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-scope-tag \{ display: inline-flex/.test(css),
     'SPEC §2.1：prod 徽标 <=380 让位（260 档不得又抢回宽度）');
   assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-name \{ display: none; \}/);
-  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-short \{ display: inline; max-width: 78px; \}/);
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-scope-short \{ display: inline; max-width: 78px; min-width: 34px; \}/);
   assert.match(indexHtml, /id="ai-scope-short"/, '触发钮提供紧凑摘要 span');
   assert.match(agentUi, /nameEl\.title = name/, '主机名窄宽截断时补原生 title 全名');
   // 360 档（容器 336）的宽度预算：范围钮按内容宽度显示（空态不被拉成整条），
   // 保留 server 图标；宽度不够时只让主机名 ellipsis，状态字（28ms / 已断开）不动。
-  assert.ok(!/@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-icon \{ display: none; \}/.test(css),
+  assert.ok(!/@container composer \(max-width: 380px\)[\s\S]{0,1200}\.ai-scope-icon \{ display: none; \}/.test(css),
     '360 档保留范围钮前置 server 图标（与原型一致）');
   assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-trigger \{ padding: 0 4px; flex: 0 1 auto; min-width: 0; gap: 3px; \}/,
     '360 档范围钮按内容宽度显示（不 flex-grow，空态不被拉满整行）');
