@@ -352,7 +352,7 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
 
   assert.equal(rowOf('h4').dataset.linkState, 'error');
   assert.ok(rowOf('h4').querySelector('.ai-pick-dot').classList.contains('err'), '失败红点');
-  assert.equal(rowOf('h4').querySelector('.ai-pick-host-meta').textContent, 'connection refus…', '行内只显示短原因');
+  assert.equal(rowOf('h4').querySelector('.ai-pick-host-meta').textContent, 'connection refused', '行内原因截句不截字，宽度交给 CSS ellipsis');
   assert.equal(rowOf('h4').querySelector('.ai-pick-host-meta').title, 'connection refused', '悬停看全文');
   assert.ok(rowOf('h4').querySelector('.ai-pick-host-meta').classList.contains('bad'));
   rowOf('h4').querySelector('.ai-pick-retry').click();

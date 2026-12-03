@@ -1350,7 +1350,9 @@ function fmtLinkLatency(ms) {
 /// 行内失败原因只留一句短话（悬停看全文）：IPC 的报错常常是
 /// 「Error: connect ECONNREFUSED 10.0.1.11:22 — retry 3/3 failed」，原样塞进行
 /// 会把主机名和行尾「重连」挤到看不见。
-function shortReason(text, limit = 16) {
+function shortReason(text, limit = 40) {
+  // 只在 JS 里截到「句子」级别，具体显示多宽交给 CSS（.ai-pick-host-meta 自带
+  // ellipsis，360 档 132px / 260 档 78px）；全文永远在行内 title 上。
   const one = String(text || '').replace(/^Error:\s*/i, '').split(/[\r\n]/)[0].trim();
   if (!one) return '连接失败';
   return one.length > limit ? `${one.slice(0, limit)}…` : one;
