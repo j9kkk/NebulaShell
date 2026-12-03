@@ -258,6 +258,12 @@ export function setComposerSegs(draft, el) {
     if (Array.isArray(root.children)) root.children.length = 0;
   }
   root.value = '';
+  // 重绘草稿(切线程 / 清空)时兜底清掉组合态:compositionend 若被跳帧吞掉,
+  // 只清 DOM 会让 JS 状态源 isComposing 永久卡在 true(Enter 发送与 @/斜杠补全被吞),
+  // 必须连同 DOM 标记一起复位。
+  isComposing = false;
+  if (root.dataset) delete root.dataset.composing;
+  root.removeAttribute?.('data-composing');
 
   for (const s of segs) {
     if (!s) continue;
@@ -1343,9 +1349,15 @@ export function bindComposerEvents(el, {
 
   root.addEventListener('compositionstart', () => {
     isComposing = true;
+    // 组合起手就藏占位语:IME 预编辑文本在首个 input 之前就已在编辑器里,
+    // 只靠 data-empty 切换会有一帧「预编辑文字压在提示语上」的重影。
+    if (root.dataset) root.dataset.composing = '1';
+    root.setAttribute?.('data-composing', '1');
   });
   root.addEventListener('compositionend', () => {
     isComposing = false;
+    if (root.dataset) delete root.dataset.composing;
+    root.removeAttribute?.('data-composing');
     syncComposerState(root);
     checkMention();
     onInput?.();

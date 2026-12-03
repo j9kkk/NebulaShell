@@ -491,3 +491,99 @@ test('ai-composer: 路径补全浮层标题始终带冒号', async () => {
   const hd = pop.children.find((c) => c.classList.contains('ai-mention-hd'));
   assert.equal(hd.textContent.startsWith('@edge-hk-01:/etc/nginx/'), true, hd.textContent);
 });
+
+/* =============== 空态光标 / IME 组合态 回归 =============== */
+
+test('ai-composer: IME 组合起手写 data-composing，compositionend 与重绘草稿都会清除', async () => {
+  const { composer, input } = await setupComposer();
+  composer.bindComposerEvents(input);
+  assert.equal(input.dataset.composing, undefined, '起手前无组合态标记');
+  assert.equal(input.getAttribute('data-composing'), null);
+
+  input.listeners.get('compositionstart')?.();
+  assert.equal(input.dataset.composing, '1', 'compositionstart 写入 dataset.composing');
+  assert.equal(input.getAttribute('data-composing'), '1', '同时写 data-composing 属性(CSS 选择器口径)');
+  // 组合态期间不弹 @ / 路径浮层，仍由 isComposing 反映
+  assert.equal(composer.isComposerComposing(), true);
+
+  input.listeners.get('compositionend')?.();
+  assert.equal(input.dataset.composing, undefined, 'compositionend 清掉 dataset.composing');
+  assert.equal(input.getAttribute('data-composing'), null, 'compositionend 清掉属性');
+  assert.equal(composer.isComposerComposing(), false);
+  assert.equal(input.dataset.empty, '1', '组合结束后空态占位语照常可用');
+});
+
+test('ai-composer: 切线程/清空草稿清掉残留 data-composing（compositionend 被吞也不留隐藏态）', async () => {
+  const { composer, input } = await setupComposer();
+  composer.bindComposerEvents(input);
+
+  // 模拟 compositionend 丢失：只起了手就切线程。
+  input.listeners.get('compositionstart')?.();
+  assert.equal(input.getAttribute('data-composing'), '1');
+  assert.equal(composer.isComposerComposing(), true, '起手后 JS 组合态为 true');
+  composer.setComposerSegs([{ type: 'text', text: '换线程后的草稿' }], input);
+  assert.equal(input.getAttribute('data-composing'), null, 'setComposerSegs 兜底清标记');
+  assert.equal(input.dataset.composing, undefined);
+  assert.equal(composer.isComposerComposing(), false, 'setComposerSegs 同步复位 isComposing，避免 Enter/补全被永久吞掉');
+  assert.equal(input.dataset.empty, '0', '有内容时空态标记仍按内容走');
+
+  input.listeners.get('compositionstart')?.();
+  assert.equal(composer.isComposerComposing(), true);
+  composer.clearComposer(input);
+  assert.equal(input.getAttribute('data-composing'), null, 'clearComposer 同样清标记');
+  assert.equal(composer.isComposerComposing(), false, 'clearComposer 同步复位 isComposing');
+  assert.equal(input.dataset.empty, '1', '清空后回到空态，占位语可显示');
+});
+
+test('ai-composer: 空态占位语脱流契约 —— #ai-input 定位上下文 + ::before 绝对定位对齐内边距', async () => {
+  // 背景：占位伪元素留在行内流里时，空态获焦的 caret 会被排在它之后（视觉落在
+  // 提示语末尾），窄档 `display: block` 更会把 caret 挤到第 2 行。这里把修法锁成静态契约。
+  const css = (await readFile(new URL('../src/style.css', import.meta.url), 'utf8'))
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const ruleAfter = (selector, from = 0) => {
+    const at = css.indexOf(selector, from);
+    assert.ok(at >= 0, `style.css 里找不到选择器：${selector}`);
+    const open = css.indexOf('{', at);
+    const close = css.indexOf('}', open);
+    return { at, body: css.slice(open + 1, close) };
+  };
+
+  const inputRule = ruleAfter('#ai-input {');
+  assert.match(inputRule.body, /position:\s*relative/, '#ai-input 必须是 ::before 的定位容器');
+  assert.match(inputRule.body, /padding:\s*8px 10px/, '内边距契约(base 8px 10px)保持不变');
+  assert.match(inputRule.body, /line-height:\s*20px/);
+  assert.match(inputRule.body, /min-height:\s*52px/);
+  assert.match(inputRule.body, /max-height:\s*132px/);
+
+  const gated = '#ai-input[data-empty="1"]:not([data-composing="1"])::before';
+  const beforeRule = ruleAfter(gated);
+  assert.match(beforeRule.body, /content:\s*attr\(data-placeholder\)/);
+  assert.match(beforeRule.body, /position:\s*absolute/, '占位伪元素必须脱流');
+  assert.match(beforeRule.body, /inset:\s*8px 10px auto 10px/, 'inset 与 padding 精确对齐');
+  assert.match(beforeRule.body, /pointer-events:\s*none/);
+  assert.match(beforeRule.body, /user-select:\s*none/);
+
+  // 未加组合态门控的旧选择器必须彻底消失，否则组合起手仍会看到占位语。
+  assert.equal(css.includes('#ai-input[data-empty="1"]::before'), false,
+    '旧的 #ai-input[data-empty="1"]::before 选择器不得残留');
+
+  // inset 四值与 #ai-input 的 padding 逐项对齐：上=padding-top，右=padding-right，左=padding-left。
+  const pad = inputRule.body.match(/padding:\s*([^;]+);/)[1].trim().split(/\s+/);
+  const padTop = pad[0];
+  const padRight = pad.length === 1 ? pad[0] : pad[1];
+  const padLeft = pad.length >= 4 ? pad[3] : pad[1];
+  const inset = beforeRule.body.match(/inset:\s*([^;]+);/)[1].trim().split(/\s+/);
+  assert.deepEqual(inset, [padTop, padRight, 'auto', padLeft],
+    'inset 必须由 #ai-input 的 padding 推导，不是另写一套数字');
+
+  // 窄档：只保留单行省略，不许回落到普通流（display: block 会把 caret 挤到第 2 行）。
+  const narrowAt = css.indexOf('@container composer (max-width: 322px)');
+  assert.ok(narrowAt >= 0, '找不到窄档容器查询');
+  const narrowBefore = ruleAfter(gated, narrowAt);
+  assert.doesNotMatch(narrowBefore.body, /display:\s*block/, '窄档不得设 display: block');
+  assert.match(narrowBefore.body, /white-space:\s*nowrap/);
+  assert.match(narrowBefore.body, /text-overflow:\s*ellipsis/);
+  assert.match(narrowBefore.body, /overflow:\s*hidden/);
+  assert.equal(narrowBefore.at > narrowAt, true, '窄档规则确实写在 @container 作用域内');
+});

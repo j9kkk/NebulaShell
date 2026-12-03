@@ -2683,7 +2683,10 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 #ai-input:focus, #ai-input:focus-visible { outline: none; box-shadow: none; }
 #ai-input {
   /* contenteditable 富文本输入区:融进外框,无边框透明底,支持内联 .ai-chip(F10)。
-     默认最小高度 52px(对齐原 rows=2),随内容增高至 132px 后内部滚动。 */
+     默认最小高度 52px(对齐原 rows=2),随内容增高至 132px 后内部滚动。
+     position: relative 只作占位伪元素的定位容器 —— 占位语必须脱流,否则空态获焦
+     时 caret 会被排在行内伪元素之后(落到提示语末尾)。 */
+  position: relative;
   flex: none; width: 100%; box-sizing: border-box;
   min-height: 52px; max-height: 132px;
   padding: 8px 10px; overflow-y: auto;
@@ -2691,8 +2694,13 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   color: var(--text); font: inherit; font-size: var(--fs-sm); line-height: 20px;
   white-space: pre-wrap; word-break: break-word;
 }
-#ai-input[data-empty="1"]::before {
+/* 空态占位语:绝对定位脱流,inset 与 #ai-input 的 padding(8px 10px)精确对齐 ——
+   伪元素参与行内流时,空态获焦的 caret 会排在它之后(视觉落在提示语末尾)。
+   data-composing=1(IME 组合起手)时整条隐藏,避免预编辑文本与提示语重叠。 */
+#ai-input[data-empty="1"]:not([data-composing="1"])::before {
   content: attr(data-placeholder);
+  position: absolute;
+  inset: 8px 10px auto 10px;
   color: var(--muted); pointer-events: none; user-select: none;
 }
 /* 内联 @主机 chip(F10/F13):contenteditable="false" 原子节点,18px 高,无删除叉 */
@@ -7116,9 +7124,11 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-model-trigger { min-width: 60px; }
   .ai-model-trigger .ai-model-caret { display: none; }
   .ai-context-trigger { width: 24px; flex: 0 0 24px; }
-  /* 窄档占位文案单行省略:否则「…或直接提问」会在 260px 下折出孤字 */
-  #ai-input[data-empty="1"]::before {
-    display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  /* 窄档占位文案单行省略:否则「…或直接提问」会在 260px 下折出孤字。
+     不能回落 display: block —— 伪元素一旦占普通流,窄档 caret 会被挤到第 2 行;
+     单行由 inset 的左右约束(8px 10px auto 10px)夹出的固定宽度保证。 */
+  #ai-input[data-empty="1"]:not([data-composing="1"])::before {
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   }
 }
 /* 空态引导副标题在极窄消息区单行省略,避免「机」字孤行 */
