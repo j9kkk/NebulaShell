@@ -41,9 +41,9 @@ export const DEFAULT_KEYMAP = {
   'settings.open':   { mac: 'cmd+,',           ...pc('ctrl+,'),           label: '设置' },
   // ⌘K 清屏是 macOS 终端惯例;Win/Linux 没有不与 shell 冲突的对应键,不设
   'session.clear':   { mac: 'cmd+K',                                      label: '清屏' },
-  // 面板开关(标题栏左右两个按钮)。Win/Linux 不用 Ctrl+B:readline 的后退一个字符
+  // 面板开关(左轨「主机」/「AI 助手」)。Win/Linux 不用 Ctrl+B:readline 的后退一个字符
   'panel.sidebar':   { mac: 'cmd+B',           ...pc('ctrl+shift+B'),     label: '主机侧栏' },
-  'panel.tools':     { mac: 'alt+cmd+B',       ...pc('ctrl+shift+alt+B'), label: 'AI 助手' },
+  'panel.ai':        { mac: 'alt+cmd+B',       ...pc('ctrl+shift+alt+B'), label: 'AI 助手' },
   // ⌘N 保留给 AI 对话(既有习惯),新建主机用 ⇧⌘N
   'ai.newThread':    { mac: 'cmd+N',           ...pc('ctrl+shift+N'),     label: '新建 AI 对话' },
   // ⌘⌥E / Ctrl+Shift+Alt+E:⌘T 归还 tab.new(两个动作曾同时占用 ⌘T)

@@ -358,9 +358,6 @@ export function updateRdpStatusbar(pane) {
   setBtn('#btn-disconnect', connected || busy, connected ? '断开连接' : '取消连接');
   setBtn('#btn-reconnect', pane.phase === 'down' || pane.phase === 'idle', '重新连接远程桌面');
   setBtn('#btn-session-more', true, '更多会话操作');
-  setBtn('#btn-readonly', connected, connected ? (pane.readOnly ? '关闭只读模式' : '只读模式,防止误触') : '连接后才可切换只读');
-  setBtn('#btn-clear', false, '远程桌面不支持清屏');
-  setBtn('#btn-log-toggle', false, '远程桌面不支持会话日志');
   $('#log-badge')?.classList.add('hidden');
   $('#ro-badge')?.classList.toggle('hidden', !pane.readOnly);
   $('#status-hint')?.classList.add('hidden');

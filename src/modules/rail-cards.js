@@ -1,8 +1,8 @@
 // 左轨 44px 交互收口（两个语义，互不越界）：
-//   主机           → 侧栏开关。与标题栏 #btn-sidebar-toggle / ⌘B / 把手双击走同一条
-//                   toggleSidebar 路径：展开态点=收起，收起态点=展开。左轨不再有自己的
-//                   第二语义（旧版收起态会浮一张 264px 停靠卡，同一图标两种壳）。
-//   常用命令/批量/历史/转发 → index.html data-command 直达对应全功能 Modal（消除双套实现）
+//   主机           → 侧栏开关。index.html 直绑 data-command="panel.sidebar",与 ⌘B /
+//                   把手双击走同一条 toggleSidebar 路径：展开态点=收起,收起态点=展开。
+//                   顶栏不再有同名开关,左轨也不另有第二语义(旧版收起态会浮 264px 停靠卡)。
+//   常用命令/历史/批量/转发 → index.html data-command 直达对应全功能 Modal（消除双套实现）
 //   活动会话       → 本模块仅保留轻量 Popover（#rail-pop，点击切换已连接会话）
 // 同时维护左轨激活态滑块指示器（.side-rail::before）。
 import { state, toast } from './core.js';
@@ -178,12 +178,10 @@ export function bindRailCards() {
   const sb = sidebar();
   if (!sb) return;
   bound = true;
-  // 主机按钮 = 侧栏开关，转发到标题栏那一个入口(#btn-sidebar-toggle → panel.sidebar
-  // → entry.js 的 toggleSidebar)。收起/展开的全部副作用只在 toggleSidebar 一处，
-  // 这里不复制任何显隐逻辑 —— 同一个图标永远只做"切换侧栏"这一件事。
-  document.getElementById('rail-hosts')?.addEventListener('click', () => {
-    document.getElementById('btn-sidebar-toggle')?.click();
-  });
+  // 主机按钮 = 侧栏开关:它在 index.html 里直绑 data-command="panel.sidebar",
+  // 由命令注册表统一绑定/刷新状态(不再转发到任何按钮的 click)。收起/展开的
+  // 全部副作用只在 entry.js 的 toggleSidebar 一处,这里不复制任何显隐逻辑 ——
+  // 同一个图标永远只做"切换侧栏"这一件事。
   document.getElementById('rail-session-status')?.addEventListener('click', toggleSessionPop);
 
   document.addEventListener('nebula:state-change', () => {

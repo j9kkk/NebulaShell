@@ -908,7 +908,12 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
     ? menuTop + (menu.clientTop || 0) + parent.offsetTop - (menu.scrollTop || 0)
     : pr.top;
   const subPadTop = (sub.clientTop || 0) + 6;
-  const top = Math.max(8, Math.min(parentTop - subPadTop, window.innerHeight - sr.height - 8));
+  // 下界是 #titlebar 的底边:子菜单不得侵入顶层标题栏(鼠标/键盘都在标题栏下方的
+  // 内容区里展开菜单),也不得超出视口下沿。
+  const tb = $('#titlebar');
+  const tbBottom = tb && tb.getClientRects().length ? tb.getBoundingClientRect().bottom : 0;
+  const floor = Math.max(8, tbBottom + 2);
+  const top = Math.max(floor, Math.min(parentTop - subPadTop, window.innerHeight - sr.height - 8));
   sub.style.left = `${Math.round(left)}px`;
   sub.style.top = `${Math.round(top)}px`;
   if (focus) (sub.querySelector('button:not([aria-disabled="true"])') || sub.querySelector('button'))?.focus();

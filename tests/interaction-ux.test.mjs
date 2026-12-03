@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { installEntryBindings } from './helpers/entry-wiring.mjs';
 
 class DomEvent {
   constructor(type, init = {}) {
@@ -230,8 +231,12 @@ async function setup({ platform = 'darwin', width = 800, height = 600 } = {}) {
   const window = new EventTargetAdapter();
   Object.assign(window, { innerWidth: width, innerHeight: height, nebula: { platform } });
   const timers = new Map(); let timerId = 0;
+  // 可控时钟:core.js 的「按一下收起后 300ms 内不再弹开」是墙钟语义,
+  // 用真实 performance.now() 判断会让单测在高负载下随机变红(点击比 300ms 慢就重开)。
+  let clockNow = 0;
+  const clock = { now: () => clockNow, advance: (ms) => (clockNow += ms) };
   const context = vm.createContext({
-    console, document, window, navigator: { userAgent: '' }, Event: DomEvent, performance,
+    console, document, window, navigator: { userAgent: '' }, Event: DomEvent, performance: clock,
     MutationObserver: class {
       constructor(callback) { this.callback = callback; }
       observe() { document.observers.push(this.callback); }
@@ -281,7 +286,7 @@ async function setup({ platform = 'darwin', width = 800, height = 600 } = {}) {
   core.bindModalInteractions(); trigger.focus();
   return {
     core, interaction, commands, menubar, document, window, add, timers, app, trigger, ctx,
-    confirm, cancelConfirm, okConfirm, prompt, input, cancelPrompt, okPrompt, root,
+    confirm, cancelConfirm, okConfirm, prompt, input, cancelPrompt, okPrompt, root, context, clock,
   };
 }
 
@@ -591,12 +596,14 @@ test('terminal state notifications refresh the real statusbar session button aft
   const { core, commands, document, window, add, app, confirm, root } = await setup();
   const tile = add(root, 'button', 'btn-tile-tabs'); tile.dataset.command = 'workspace.tile';
   add(tile, 'span', '', 'mm-label'); add(tile, 'span', '', 'mm-state');
-  for (const id of ['btn-newtab', 'btn-ai-toggle', 'btn-sidebar-toggle', 'btn-batch', 'btn-readonly', 'btn-log-toggle', 'btn-clear', 'btn-reconnect', 'btn-disconnect',
+  for (const id of ['btn-newtab', 'btn-reconnect', 'btn-disconnect',
     'btn-add-host', 'btn-welcome-add', 'btn-cloud-import', 'btn-welcome-cloud', 'btn-host-manage']) add(app, 'button', id);
   add(app, 'aside', 'sidebar'); add(app, 'aside', 'ai-panel', 'hidden');
-  // 分屏按钮已收进标签右键菜单(2026-11),这里改用状态栏的「会话日志」验证同一件事:
-  // 静态按钮的可用状态必须跟着 nebula:state-change 刷新,而不是只在启动时算一次。
-  const logBtn = document.querySelector('#btn-log-toggle');
+  // 状态栏的日志入口已收进「⋯ 更多会话操作」菜单(隐藏代理按钮已下线),这里用一颗
+  // data-command="session.log" 的常驻按钮验证同一件事:可用状态必须跟着
+  // nebula:state-change 刷新,而不是只在启动时算一次。
+  const logBtn = add(app, 'button', 'status-session-log');
+  logBtn.dataset.command = 'session.log';
   const session = { status: 'connecting', logActive: false, logBusy: false };
   const state = { sessions: new Map([['session', session]]), activeId: 'session', panes: new Map(), tabs: new Map([['tab', {}]]), workspace: { mode: 'single' } };
   let runs = 0;
@@ -760,13 +767,16 @@ test('every registered command has a category and keywords and is reachable from
   const ids = [...wiring.matchAll(/registerCommand\('([^']+)'/g)].map((m) => m[1]);
   const mac = new Set(menuCommandIds(specFor('mac')));
   const pc = new Set(menuCommandIds(specFor('pc')));
+  const { LOCAL_ONLY } = await import('./menu-conventions.data.mjs');
   assert.ok(ids.length >= 30, `expected the full command list, got ${ids.length}`);
   for (const chunk of wiring.split('registerCommand(').slice(1)) {
     const id = chunk.match(/^'([^']+)'/)?.[1];
     assert.match(chunk, /\bcategory: '(app|layout|panel|session|host)'/, `${id} needs a category`);
     assert.match(chunk, /\bkeywords: \[/, `${id} needs search keywords`);
-    assert.ok(mac.has(id) || pc.has(id), `${id} is missing from both menu bars`);
+    assert.ok(mac.has(id) || pc.has(id) || LOCAL_ONLY.includes(id), `${id} 既不在任何主菜单里,也不是 localOnly 微操作`);
   }
+  // 反向:localOnly 允许不在菜单里,但绝不允许出现在菜单里
+  for (const id of LOCAL_ONLY) assert.equal(mac.has(id) || pc.has(id), false, `${id} 是 localOnly,严禁进全局主菜单`);
   for (const id of new Set([...mac, ...pc])) assert.ok(ids.includes(id), `menu bar references unregistered command ${id}`);
   // 平台专属:系统预定义项只在 macOS;Windows/Linux 的复制/粘贴/全屏是窗口内菜单才有的命令
   assert.equal(JSON.stringify(specFor('pc')).includes('predefined'), false);
@@ -775,15 +785,21 @@ test('every registered command has a category and keywords and is reachable from
     assert.equal(mac.has(id), false, `${id} not in the macOS menu bar`);
   }
   assert.deepEqual(specFor('mac').map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '主机', '会话', '窗口', '帮助']);
-  assert.deepEqual(specFor('pc').map((m) => m.submenu), ['文件', '编辑', '视图', '主机', '会话', '帮助']);
-  // 过滤后不留首尾、连续的分隔线
+  // PC 是收拢树:根层 = 3 条高频直达 + 4 个领域子菜单 + 设置/关于 + 唯一退出
+  const pcTree = specFor('pc');
+  assert.deepEqual(pcTree.filter((n) => n.submenu).map((n) => n.submenu),
+    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
+  assert.deepEqual(pcTree.filter((n) => n.cmd).map((n) => n.cmd),
+    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.quit']);
+  // 过滤后不留首尾、连续的分隔线(PC 根层与两平台的每个菜单)
+  const checkSep = (items, where) => {
+    assert.notEqual(items[0], SEP, `${where} starts with a separator`);
+    assert.notEqual(items.at(-1), SEP, `${where} ends with a separator`);
+    assert.equal(items.some((it, i) => it === SEP && items[i + 1] === SEP), false, `${where} has doubled separators`);
+  };
+  checkSep(pcTree, 'pc root');
   for (const platform of ['mac', 'pc']) {
-    for (const menu of specFor(platform)) {
-      const items = menu.items;
-      assert.notEqual(items[0], SEP, `${platform} ${menu.submenu} starts with a separator`);
-      assert.notEqual(items.at(-1), SEP, `${platform} ${menu.submenu} ends with a separator`);
-      assert.equal(items.some((it, i) => it === SEP && items[i + 1] === SEP), false, `${platform} ${menu.submenu} has doubled separators`);
-    }
+    for (const node of specFor(platform)) if (node.items) checkSep(node.items, `${platform} › ${node.submenu}`);
   }
 });
 test('explicit command targets: element ctx drives state, labels and execution; menu items carry the command id', async () => {
@@ -835,10 +851,18 @@ async function menubarSetup() {
   const terminal = h.add(h.app, 'textarea', 'term-input');
   let checked = true; let blockedRuns = 0; const runs = [];
   h.commands.registerCommand('tab.new', { label: '新建标签', run: () => { runs.push('tab.new'); } });
+  h.commands.registerCommand('host.new', { label: '新建主机', run: () => { runs.push('host.new'); } });
   h.commands.registerCommand('panel.sidebar', { label: '主机侧栏', checked: () => checked, run: () => { checked = !checked; runs.push('panel.sidebar'); } });
+  h.commands.registerCommand('panel.ai', { label: 'AI 助手', checked: () => false, run: () => { runs.push('panel.ai'); } });
+  h.commands.registerCommand('pane.split', { label: '水平分屏', run: () => { runs.push('pane.split'); } });
   h.commands.registerCommand('session.search', { label: '在终端中查找', enabled: () => false, reason: '没有活动会话', run: () => { blockedRuns++; } });
+  h.commands.registerCommand('term.copy', { label: '复制', run: () => { runs.push('term.copy'); } });
+  h.commands.registerCommand('term.paste', { label: '粘贴', run: () => { runs.push('term.paste'); } });
+  h.commands.registerCommand('tools.snippets', { label: '常用命令', kind: 'dialog', run: () => { runs.push('tools.snippets'); } });
   h.commands.registerCommand('palette.open', { label: '命令面板', kind: 'dialog', run: () => { runs.push('palette.open'); } });
+  h.commands.registerCommand('settings.open', { label: '设置', kind: 'dialog', run: () => { runs.push('settings.open'); } });
   h.commands.registerCommand('app.about', { label: '关于 NebulaShell', run: () => { runs.push('app.about'); } });
+  h.commands.registerCommand('app.quit', { label: '退出 NebulaShell', run: () => { runs.push('app.quit'); } });
   assert.equal(h.menubar.buildMenubar(), true);
   const trigger = () => bar.querySelector('.menubar-trigger');
   const rootItems = () => h.ctx.querySelectorAll('.ctx-item');
@@ -855,38 +879,44 @@ async function menubarSetup() {
   return { ...h, bar, terminal, trigger, rootItems, rootParent, subEl, subItems, isOpen, isSubOpen, runs, blockedRuns: () => blockedRuns };
 }
 
-test('E4 logo menu renders a single Windows/Linux trigger with six cascading submenus and live command states', async () => {
+test('E4 logo menu renders a single Windows/Linux trigger with four domain submenus and live command states', async () => {
   const h = await menubarSetup();
   assert.equal(h.trigger().id, 'btn-app-menu');
   assert.equal(h.menubar.buildMenubar(), false, 'building twice is a no-op');
   h.trigger().click();
   assert.equal(h.isOpen(), true);
   assert.equal(h.trigger().getAttribute('aria-expanded'), 'true');
+  // 根层:3 条高频 1 击直达 → 4 个领域子菜单 → 设置/关于 → 唯一退出
   assert.deepEqual(
     h.rootItems().filter((b) => b.classList.contains('ctx-parent')).map((b) => b.querySelector('.ctx-label').textContent),
-    ['文件', '编辑', '视图', '主机', '会话', '帮助'],
+    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'],
   );
-  // 根层不再重复堆叠「命令面板 / 设置」（已在子菜单中，底部仅保留退出或分类）
-  assert.equal(h.rootItems().some((b) => b.dataset.command === 'palette.open' || b.dataset.command === 'settings.open'), false);
-  // 展开「视图」二级菜单:只列已注册命令并带勾选态
-  h.rootParent('视图').dispatchEvent(new DomEvent('mouseenter'));
+  assert.deepEqual(
+    h.rootItems().filter((b) => b.dataset.command).map((b) => b.dataset.command),
+    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.quit'],
+    '根层直达命令顺序与 SSOT 一致,退出只在末尾出现一次',
+  );
+  assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 1, '退出只有一处');
+  // 展开「视图与面板」二级菜单:只列已注册命令并带勾选态
+  h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.isSubOpen(), true);
-  assert.equal(h.rootParent('视图').getAttribute('aria-expanded'), 'true');
+  assert.equal(h.rootParent('视图与面板').getAttribute('aria-expanded'), 'true');
   const view = h.subItems();
-  assert.deepEqual(view.map((i) => i.command), ['palette.open', 'panel.sidebar']);
+  assert.deepEqual(view.map((i) => i.command), ['panel.sidebar', 'panel.ai']);
   assert.equal(view.find((i) => i.command === 'panel.sidebar').checked, 'true');
-  // 悬停切到「编辑」:前一个父项 aria-expanded 复位,禁用项保留并不可执行
-  h.rootParent('编辑').dispatchEvent(new DomEvent('mouseenter'));
-  assert.equal(h.rootParent('视图').getAttribute('aria-expanded'), 'false');
-  assert.equal(h.rootParent('编辑').getAttribute('aria-expanded'), 'true');
-  assert.deepEqual(h.subItems().map((i) => [i.label, i.disabled]), [['在终端中查找', true]], 'disabled items stay listed with their reason');
+  // 悬停切到「终端与会话」:前一个父项 aria-expanded 复位,禁用项保留并不可执行
+  h.rootParent('终端与会话').dispatchEvent(new DomEvent('mouseenter'));
+  assert.equal(h.rootParent('视图与面板').getAttribute('aria-expanded'), 'false');
+  assert.equal(h.rootParent('终端与会话').getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(h.subItems().map((i) => i.command), ['session.search', 'term.copy', 'term.paste']);
+  assert.equal(h.subItems().find((i) => i.command === 'session.search').disabled, true, 'disabled items stay listed with their reason');
   h.subEl().querySelector('.ctx-item').click();
   assert.equal(h.blockedRuns(), 0, 'an unavailable item cannot run');
-  // 展开「帮助」:命令面板按 asks 追加「…」,并带「关于」
-  h.rootParent('帮助').dispatchEvent(new DomEvent('mouseenter'));
-  assert.deepEqual(h.subItems().map((i) => i.label), ['命令面板…', '关于 NebulaShell']);
+  // 展开「主机与工具」:dialog 命令在菜单面追加「…」
+  h.rootParent('主机与工具').dispatchEvent(new DomEvent('mouseenter'));
+  assert.deepEqual(h.subItems().map((i) => i.label), ['常用命令…']);
   assert.equal(h.menubar.menubarSnapshot().mode, 'logo-dropdown');
-  assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['文件', '编辑', '视图', '主机', '会话', '帮助']);
+  assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
 });
 
 test('E4 logo menu: →/←/Esc navigate cascading submenus and restore focus to terminal', async () => {
@@ -895,26 +925,29 @@ test('E4 logo menu: →/←/Esc navigate cascading submenus and restore focus to
   h.trigger().dispatchEvent(new DomEvent('mousedown', { bubbles: true }));
   h.trigger().click();
   assert.equal(h.isOpen(), true);
-  assert.equal(h.ctx._trigger, h.trigger());
-  // 首项聚焦「文件」,→ 展开二级菜单,← 收回二级并焦点回「文件」
-  assert.equal(h.document.activeElement, h.rootParent('文件'));
-  key(h.document.activeElement, 'ArrowRight');
+  assert.ok(h.ctx._trigger === h.trigger(), '菜单记住触发按钮');
+  // 打开后焦点落在根层第一条（高频直达 tab.new）；子菜单父项在 → 时展开
+  assert.equal(h.ctx.querySelector('.ctx-item').dataset.command, 'tab.new', '第一项是根层直达命令');
+  const parent = h.rootParent('工作区与分屏');
+  parent.focus();
+  assert.ok(h.document.activeElement === parent, '焦点落在领域子菜单父项');
+  key(parent, 'ArrowRight');
   assert.equal(h.isSubOpen(), true);
-  assert.equal(h.rootParent('文件').getAttribute('aria-expanded'), 'true');
+  assert.equal(parent.getAttribute('aria-expanded'), 'true');
   key(h.document.activeElement, 'ArrowLeft');
   assert.equal(h.isSubOpen(), false);
-  assert.equal(h.document.activeElement, h.rootParent('文件'));
+  assert.ok(h.document.activeElement === parent, '← 收回二级并焦点回到父项');
   // Esc 关闭主菜单,焦点回到打开前的终端
   key(h.document.activeElement, 'Escape');
   assert.equal(h.isOpen(), false);
-  assert.equal(h.document.activeElement, h.terminal, 'focus goes back to the terminal, not to the trigger');
+  assert.ok(h.document.activeElement === h.terminal, 'focus goes back to the terminal, not to the trigger');
   assert.equal(h.trigger().getAttribute('aria-expanded'), 'false');
 });
 
 test('E4 logo menu: clicking open trigger closes it; submenu item restores focus before running; dialogs disable trigger', async () => {
   const h = await menubarSetup();
   let focusAtRun = null;
-  h.commands.registerCommand('panel.tools', { label: '右侧工具栏', run: () => { focusAtRun = h.document.activeElement; } });
+  h.commands.registerCommand('panel.ai', { label: 'AI 助手', checked: () => false, run: () => { focusAtRun = h.document.activeElement; } });
   h.terminal.focus();
   h.trigger().click();
   assert.equal(h.isOpen(), true);
@@ -934,12 +967,12 @@ test('E4 logo menu: clicking open trigger closes it; submenu item restores focus
   assert.equal(h.isOpen(), false, 'pressing the open trigger closes it');
   press(h.trigger());
   assert.equal(h.isOpen(), false, 'a click right after the closing press does not reopen');
-  await new Promise((resolve) => setTimeout(resolve, 320));
+  h.clock.advance(320); // 越过 300ms 的「刚点掉」窗口,再点必须能重新打开
   h.trigger().click();
-  h.rootParent('视图').dispatchEvent(new DomEvent('mouseenter'));
-  h.subEl().querySelectorAll('.ctx-item').find((b) => b.dataset.command === 'panel.tools').click();
+  h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
+  h.subEl().querySelectorAll('.ctx-item').find((b) => b.dataset.command === 'panel.ai').click();
   await flush();
-  assert.equal(focusAtRun, h.terminal, 'focus returns to the terminal before the submenu command runs');
+  assert.ok(focusAtRun === h.terminal, 'focus returns to the terminal before the submenu command runs');
   h.core.openModal(h.confirm);
   assert.equal(h.trigger().disabled, true, 'logo menu trigger is disabled while a dialog is open');
   h.core.closeModal(h.confirm);
@@ -955,10 +988,10 @@ test('E4 logo menu: macOS skips DOM menubar (keeps native menu bar) and hover ex
 
   const h = await menubarSetup();
   h.trigger().click();
-  h.rootParent('视图').dispatchEvent(new DomEvent('mouseenter'));
+  h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.isSubOpen(), true);
   assert.equal(h.subEl().contains(h.document.activeElement), false, 'pointer hover does not jump focus ring onto submenu first item');
-  h.rootParent('视图').focus();
+  h.rootParent('视图与面板').focus();
   key(h.document.activeElement, 'ArrowRight');
   assert.equal(h.subEl().contains(h.document.activeElement), true, 'keyboard ArrowRight moves focus into submenu');
 });
@@ -1004,6 +1037,127 @@ test('dropdown: Esc then ↓ reopens at once; Esc after focus fell to body retur
   button.click();
   assert.equal(ctx.classList.contains('hidden'), true, 'a button behind the dialog cannot open its menu even when clicked programmatically');
   core.closeModal(confirm);
+});
+
+// ---- 终端右键(G-5):复制/粘贴走命令注册表 ----
+// 用真实 entry.js 的 setupWorkspaceCommands() 注册 44 条命令,再把真实的
+// openTermCtxMenu() 取出来执行 —— 右键菜单项、禁用态与原因都是生产代码给的。
+async function termMenuSetup() {
+  const h = await setup({ platform: 'windows', width: 1000, height: 700 });
+  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
+  const wiring = installEntryBindings(h.context, entrySource, {
+    registerCommand: h.commands.registerCommand,
+    state: h.core.state,
+    activeTab: () => null,
+    focusedPaneId: () => null,
+    leafCount: () => 0,
+    paneOwner: (paneId, tabId) => {
+      const tab = h.core.state.tabs.get(tabId);
+      return tab && tab.panes.has(paneId) ? tab : null;
+    },
+    uiPrefs: () => ({ hostDensity: 'comfortable', favoriteHostIds: [], collapsedGroups: [] }),
+    $: (sel) => h.document.querySelector(sel),
+    document: h.document,
+    refreshCommandStates: h.commands.refreshCommandStates,
+    bindCommandButtons: h.commands.bindCommandButtons,
+    commandMenuItem: h.commands.commandMenuItem,
+    showCtxMenu: h.core.showCtxMenu,
+  });
+  vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, h.context);
+  const openSource = entrySource.match(/^export function openTermCtxMenu\([\s\S]*?^}/m)[0].replace(/^export /, '');
+  const openTermCtxMenu = vm.runInContext(`${openSource}\nopenTermCtxMenu`, h.context);
+  const makeSession = ({ selection = 'echo hello', status = 'connected', readOnly = false } = {}) => {
+    const id = 's-' + Math.random().toString(36).slice(2);
+    const paneId = 'p-' + id;
+    const tabId = 't-' + id;
+    const term = {
+      selection,
+      getSelection() { return this.selection; },
+      selectAll() {},
+      paste() {},
+    };
+    const session = { sessionId: id, paneId, tabId, status, readOnly, term };
+    h.core.state.sessions.set(id, session);
+    h.core.state.tabs.set(tabId, { id: tabId, panes: new Map([[paneId, { id: paneId, kind: 'term', sessionId: id }]]) });
+    return session;
+  };
+  const menuItems = () => h.ctx.querySelectorAll('button');
+  const itemOf = (command) => menuItems().find((b) => b.dataset.command === command);
+  const reasonText = () => {
+    const footer = h.ctx.querySelector('.menu-reason');
+    return footer && !footer.classList.contains('hidden') ? footer.textContent : '';
+  };
+  return { ...h, openTermCtxMenu, makeSession, menuItems, itemOf, reasonText };
+}
+
+test('G-5 终端右键:复制用打开瞬间的选区快照,空选区置 aria-disabled 并显示原因', async () => {
+  const h = await termMenuSetup();
+  const copied = [];
+  h.context.copyText = (text) => { copied.push(text); return Promise.resolve(true); };
+  h.context.toast = () => {};
+  const session = h.makeSession({ selection: 'echo hello' });
+  h.openTermCtxMenu({ clientX: 20, clientY: 30 }, session);
+  const copy = h.itemOf('term.copy');
+  assert.ok(copy, '终端右键必须包含 term.copy(来自注册表)');
+  assert.equal(copy.getAttribute('aria-disabled'), null, '有选区时复制可用');
+  assert.ok(h.itemOf('term.paste'), '终端右键必须包含 term.paste(来自注册表)');
+  assert.ok(h.itemOf('term.selectAll'), '终端右键必须包含 term.selectAll(来自注册表)');
+  // 右键之后选区被焦点变化清掉:点击时仍复制「打开菜单瞬间」的快照
+  session.term.selection = '';
+  copy.click();
+  await flush();
+  assert.deepEqual(copied, ['echo hello'], '复制必须使用 ctx.selectionText 快照,而不是点击时的 getSelection');
+  // 空选区:复制禁用 + 原因条
+  const empty = h.makeSession({ selection: '' });
+  h.openTermCtxMenu({ clientX: 20, clientY: 30 }, empty);
+  const blocked = h.itemOf('term.copy');
+  assert.equal(blocked.getAttribute('aria-disabled'), 'true', '空选区时复制必须 aria-disabled');
+  assert.equal(blocked.getAttribute('aria-description'), '没有选中的内容');
+  blocked.focus();
+  assert.equal(h.reasonText(), '没有选中的内容', '菜单底部 .menu-reason 必须显示禁用原因');
+});
+
+test('G-5 终端右键:只读/断连会话的粘贴禁用并给出对应原因', async () => {
+  const h = await termMenuSetup();
+  const cases = [
+    { status: 'connected', readOnly: true, reason: '只读会话不能粘贴' },
+    { status: 'disconnected', readOnly: false, reason: '会话未连接' },
+  ];
+  for (const { status, readOnly, reason } of cases) {
+    const session = h.makeSession({ status, readOnly });
+    h.openTermCtxMenu({ clientX: 20, clientY: 30 }, session);
+    const paste = h.itemOf('term.paste');
+    assert.equal(paste.getAttribute('aria-disabled'), 'true', `${reason} 时粘贴必须禁用`);
+    assert.equal(paste.getAttribute('aria-description'), reason);
+    paste.focus();
+    assert.equal(h.reasonText(), reason, `.menu-reason 必须显示「${reason}」`);
+  }
+});
+
+// ---- 二级菜单几何护栏(G-6)----
+test('G-6 openCtxSubmenu:子菜单不侵入标题栏,也不越过视口下沿', async () => {
+  const { core, document, window, add, ctx } = await setup({ width: 800, height: 600 });
+  const bar = add(document.body, 'header', 'titlebar');
+  bar.rect = { left: 0, top: 0, right: 800, bottom: 42, width: 800, height: 42 };
+  const parentOf = () => ctx.querySelectorAll('button')[0];
+  // 场景 1:父项贴着顶栏(自然位置会算到标题栏里面)→ 下界必须抬到 tbBottom + 2
+  core.showCtxMenu(24, 20, [{ label: 'Parent', submenu: [{ label: 'Child', run() {} }] }]);
+  parentOf().dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.ok(sub, '二级菜单必须创建 #ctx-sub');
+  const top1 = parseFloat(sub.style.top);
+  assert.ok(top1 >= bar.rect.bottom + 2, `子菜单 top=${top1} 侵入了标题栏(bottom=${bar.rect.bottom})`);
+  assert.ok(top1 + sub.getBoundingClientRect().height <= window.innerHeight,
+    `子菜单 bottom=${top1 + sub.getBoundingClientRect().height} 越过视口下沿 ${window.innerHeight}`);
+  // 场景 2:父项贴近视口底部 → 子菜单必须整体收在视口内
+  core.showCtxMenu(24, 20, [{ label: 'Parent', submenu: [{ label: 'Child', run() {} }] }]);
+  const parent = parentOf();
+  parent.rect = { left: 0, top: 580, right: 200, bottom: 610, width: 200, height: 30 };
+  parent.dispatchEvent(new DomEvent('mouseenter'));
+  const top2 = parseFloat(sub.style.top);
+  assert.ok(top2 >= bar.rect.bottom + 2, `子菜单 top=${top2} 侵入了标题栏`);
+  assert.ok(top2 + sub.getBoundingClientRect().height <= window.innerHeight,
+    `子菜单 bottom=${top2 + sub.getBoundingClientRect().height} 越过视口下沿 ${window.innerHeight}`);
 });
 
 test('ephemeral modal with dataset.removeOnClose removes itself from DOM on Esc or backdrop close', async () => {

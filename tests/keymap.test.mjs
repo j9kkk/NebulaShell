@@ -287,20 +287,20 @@ test('0.3.0 面板开关与全屏:⌘B / ⌘⌥B;Ctrl+Shift+B / Ctrl+Shift+Alt+B
   const mac = (await setup('darwin')).keymap;
   assert.equal(mac.appShortcutOf(evt('b', { metaKey: true, code: 'KeyB' })), 'panel.sidebar');
   // ⌥ 组合在 macOS 上 event.key 是变音字符(∫),按物理键位命中
-  assert.equal(mac.appShortcutOf(evt('∫', { metaKey: true, altKey: true, code: 'KeyB' })), 'panel.tools');
+  assert.equal(mac.appShortcutOf(evt('∫', { metaKey: true, altKey: true, code: 'KeyB' })), 'panel.ai');
   assert.equal(mac.appShortcutOf(evt('b', { ctrlKey: true, code: 'KeyB' })), '', 'macOS 的 Ctrl+B 属于 shell');
   assert.equal(mac.appShortcutOf(evt('F11', { code: 'F11' })), '', 'macOS 用系统的进入全屏');
   assert.equal(mac.accelOf('panel.sidebar'), '⌘B');
-  assert.equal(mac.accelOf('panel.tools'), '⌘⌥B', '修饰键按平台惯例排序(⌘ 在 ⌥ 前)');
-  assert.equal(mac.toAccelerator(mac.specOf('panel.tools')), 'Alt+CmdOrCtrl+B');
+  assert.equal(mac.accelOf('panel.ai'), '⌘⌥B', '修饰键按平台惯例排序(⌘ 在 ⌥ 前)');
+  assert.equal(mac.toAccelerator(mac.specOf('panel.ai')), 'Alt+CmdOrCtrl+B');
   for (const platform of ['windows', 'linux']) {
     const km = (await setup(platform)).keymap;
     assert.equal(km.appShortcutOf(evt('B', { ctrlKey: true, shiftKey: true, code: 'KeyB' })), 'panel.sidebar', platform);
-    assert.equal(km.appShortcutOf(evt('B', { ctrlKey: true, shiftKey: true, altKey: true, code: 'KeyB' })), 'panel.tools', platform);
+    assert.equal(km.appShortcutOf(evt('B', { ctrlKey: true, shiftKey: true, altKey: true, code: 'KeyB' })), 'panel.ai', platform);
     assert.equal(km.appShortcutOf(evt('b', { ctrlKey: true, code: 'KeyB' })), '', `${platform} 的 Ctrl+B 留给 shell(readline 后退一个字符)`);
     assert.equal(km.appShortcutOf(evt('F11', { code: 'F11' })), 'window.fullscreen', platform);
     assert.equal(km.accelOf('panel.sidebar'), 'Ctrl+Shift+B');
-    assert.equal(km.accelOf('panel.tools'), 'Ctrl+Shift+Alt+B');
+    assert.equal(km.accelOf('panel.ai'), 'Ctrl+Shift+Alt+B');
     assert.equal(km.accelOf('window.fullscreen'), 'F11');
   }
 });

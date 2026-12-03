@@ -1,7 +1,7 @@
-// Windows/Linux 的收拢式应用主菜单(E4):按 shared/menu-spec.js 的 pc 规格收进顶栏
-// Logo 点击下拉(#btn-app-menu);六个分类(文件/编辑/视图/主机/会话/帮助)作为级联子菜单
-// 复用 #ctx-menu + #ctx-sub + core.bindMenuButton(完整保留快捷键、勾选态、禁用原因与键盘导航),
-// 底部仅保留「退出」操作(命令面板与设置已在对应子菜单中，不再重复列出)。
+// Windows/Linux 的收拢式应用主菜单(E4):按 shared/menu-spec.js 的 PC 声明树收进顶栏
+// Logo 点击下拉(#btn-app-menu)。根层是 3 条高频直达命令 + 4 个领域子菜单 + 设置/关于
+// + 唯一退出,全部由声明树直接映射 —— 这里不手写任何一条菜单项,也不额外拼接 app.quit。
+// 复用 #ctx-menu + #ctx-sub + core.bindMenuButton(完整保留快捷键、勾选态、禁用原因与键盘导航)。
 // macOS 仍走原生系统菜单栏(native-menu.js),不受影响。
 //
 // 不绑定 Alt 助记键与 F10:终端里 Alt+F 是 readline 按词前移、F10 是 htop/mc 的
@@ -11,32 +11,41 @@ import { commandMenuItem } from './commands.js';
 import { icon } from '../shared/icons.js';
 import { SEP, specFor } from '../shared/menu-spec.js';
 
-const MENUS = specFor('pc');
+const PC_SPEC = specFor('pc');
 const triggerBtn = () => $('#menubar .menubar-trigger');
 
-/// 单个子菜单的条目:命令项取注册表的名称、快捷键、勾选与禁用原因;未注册的命令不显示。
-/// 名称只有注册表一处来源(菜单面按 asks 追加「…」),菜单表不再存 text 覆盖;
+/// 声明树 → showCtxMenu 的节点:命令项走注册表(名称/键位/勾选/禁用原因只有一处来源),
+/// 子菜单递归映射,分隔线原样透传。
 /// accelerator: false 仅用于平台缺键(S7),只清空键位槽不改名称。
-export function menuItems(menu) {
-  return menu.items.map((entry) => {
-    if (entry === SEP) return '-';
-    const overrides = {};
-    if (entry.accelerator === false) overrides.key = '';
-    return commandMenuItem(entry.cmd, undefined, overrides);
-  });
+export function specMenuItems(entries) {
+  const items = [];
+  for (const entry of entries) {
+    if (entry === SEP) { items.push('-'); continue; }
+    if (entry.submenu) {
+      const submenu = specMenuItems(entry.items);
+      if (submenu.some((it) => it !== '-')) items.push({ label: entry.submenu, submenu });
+      continue;
+    }
+    const overrides = entry.accelerator === false ? { key: '' } : {};
+    const item = commandMenuItem(entry.cmd, undefined, overrides);
+    if (item) items.push(item);
+  }
+  return items;
 }
 
-/// Logo 下拉顶层菜单项:六个分类级联子菜单 + 底部退出。
-/// 命令面板与设置已分别在「视图/帮助」与「文件」子菜单中，不再在根层重复列出。
+/// Logo 下拉的完整渲染树 = PC 声明树的纯映射(根层命令项 / 分隔线 / 子菜单)。
 export function rootMenuItems() {
-  const categories = MENUS.map((menu) => {
-    const sub = menuItems(menu).filter(Boolean);
-    return { label: menu.submenu, submenu: sub };
+  return specMenuItems(PC_SPEC);
+}
+
+/// 渲染树 → 可比较的纯结构(菜单项只留 id 与可见态),门禁 G-1/G-2 拿它与
+/// 声明树做 1:1 比对。
+function snapshotNodes(items) {
+  return items.map((node) => {
+    if (node === '-') return '-';
+    if (node.submenu) return { label: node.label, items: snapshotNodes(node.submenu) };
+    return { command: node.command, label: node.label, key: node.key, checked: node.checked, disabled: node.disabled };
   });
-  const quit = commandMenuItem('app.quit');
-  const items = [...categories];
-  if (quit) items.push('-', quit);
-  return items;
 }
 
 function syncDisabled() {
@@ -80,20 +89,19 @@ export function buildMenubar() {
   return true;
 }
 
-/// 测试观测:收拢式 Logo 菜单状态、分类列表与各分类当前命令项(名称、快捷键、勾选、禁用)。
+/// 测试观测:直接观测 rootMenuItems() 的真实完整渲染树(根层项 + 所有子菜单项),
+/// 不遗漏任何节点;titles 只取根层子菜单标题。
 export function menubarSnapshot() {
   const btn = triggerBtn();
   const built = !!btn;
   const expanded = btn ? btn.getAttribute('aria-expanded') : 'false';
   const disabled = btn ? btn.disabled : false;
+  const tree = built ? snapshotNodes(rootMenuItems()) : [];
   return {
     built,
     mode: 'logo-dropdown',
     trigger: btn ? { id: btn.id, text: 'NebulaShell', expanded, disabled } : null,
-    titles: built ? MENUS.map((m) => ({ text: m.submenu, expanded, disabled })) : [],
-    menus: MENUS.map((menu) => ({
-      title: menu.submenu,
-      items: menuItems(menu).map((it) => (it === '-' ? '-' : it && { command: it.command, label: it.label, key: it.key, checked: it.checked, disabled: it.disabled })),
-    })),
+    titles: tree.filter((node) => node.items).map((node) => ({ text: node.label, expanded, disabled })),
+    tree,
   };
 }
