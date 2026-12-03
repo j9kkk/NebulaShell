@@ -393,11 +393,26 @@ export async function clearThreadLinks(thread) {
   return closed;
 }
 
+/// 后端 ssh:status 的 reason 是机器码（network / timeout / closed…），
+/// 直接塞进主机行会读成英文单词；映射成用户能读懂的一句中文，未知码保留原文。
+const DROP_REASON_TEXT = {
+  network: '网络中断',
+  timeout: '连接超时',
+  closed: '连接被关闭',
+  eof: '连接被对端关闭',
+  reset: '连接被重置',
+};
+function dropReasonText(reason) {
+  const raw = String(reason || '').trim();
+  if (!raw) return '';
+  return DROP_REASON_TEXT[raw.toLowerCase()] || raw;
+}
+
 /// 后端 ssh:status 掉线：只标 disconnected，保留范围与引用（等 3 处就地重连）。
 /// 返回 true 表示这条事件属于 AI 连接池（调用方不要再当终端会话处理）。
 export function handleLinkSessionStatus({ sessionId, state: status, error } = {}) {
   if (!sessionId || !String(sessionId).startsWith(HEADLESS_PREFIX)) return false;
-  const reason = String(error || '').trim();
+  const reason = dropReasonText(error);
   let hit = false;
   for (const entry of pool().values()) {
     if (entry.sessionId !== sessionId) continue;

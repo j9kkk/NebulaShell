@@ -1275,21 +1275,17 @@ export function updateTargetBar(view) {
   }
 
   // 状态点只在「范围非空」时出现:颜色严格跟随实时连接态
-  // (已连接 → 绿 --ok-color / 连接中 → 黄 / 断连或不可达 → 红 --danger)。
-  // 早先只在 warn/connecting 时出点,正常态反而看不到"到底是连着还是断了"。
+  // (已连接 → 绿 --ok-color / 连接中 → 黄 / 断连 → 红 --danger)。
+  // 点只画点、永不写字：单机的「已断开 / 连接中… / 28ms」已经由 #ai-scope-lat
+  // 单独输出，两处都写会在 360 档把文字顶出触发钮、压住右侧模式钮。
+  // 多机的句子交给 title 与阻塞条，触发钮本身只留一个 6px 圆点。
   const status = $('#ai-scope-status');
   if (status) {
     const showDot = !isEmpty;
     status.hidden = !showDot;
-    if (showDot) {
-      status.dataset.tone = view.tone || 'idle';
-      status.textContent = (view.tone === 'warn' && view.count === 1)
-        ? (view.disconnectedCount > 0 ? '已断开' : '未连接')
-        : '';
-      status.title = view.statusText || '';
-    } else {
-      status.textContent = '';
-    }
+    status.textContent = '';
+    status.dataset.tone = view.tone || 'idle';
+    status.title = showDot ? (view.statusText || '') : '';
   }
 
   // 环境徽标：独立于实时连接状态圆点（#ai-scope-status 的 --ok-color/--danger 语义）。

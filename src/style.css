@@ -2118,6 +2118,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm);
   color: var(--text); font: inherit; font-size: var(--fs-sm);
   white-space: nowrap; cursor: pointer;
+  /* 宽度预算不足时裁在钮内：宁可截主机名，也绝不把文字画到右侧模式钮上。
+     焦点环是全站统一的 inset outline，不会被这条裁掉。 */
+  overflow: hidden;
 }
 .ai-scope-trigger:hover, .ai-scope-trigger[aria-expanded="true"] { border-color: var(--accent); }
 .ai-scope-trigger:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -2361,8 +2364,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   font-size: var(--fs-sm); color: var(--text);
 }
 .ai-pick-host-v2.is-on .ai-pick-host-name { color: var(--accent); font-weight: 600; }
-/* 断链行仍在范围内（is-on），但名字不能继续是「已连接」的蓝高亮 —— 那会读成正常态。 */
-.ai-pick-host-v2.is-on[data-link-state="disconnected"] .ai-pick-host-name { color: var(--danger); }
+/* 断链行仍在范围内（is-on），但名字不能继续是「已连接」的蓝高亮 —— 那会读成正常态。
+   颜色回到可读的 --text：红色留给状态字与行尾「重连」，名字本身仍要能读。 */
+.ai-pick-host-v2.is-on[data-link-state="disconnected"] .ai-pick-host-name { color: var(--text); }
 .ai-pick-badges { display: inline-flex; gap: 3px; flex: none; }
 .ai-pick-badge {
   padding: 0 4px; border-radius: var(--radius-xs);
@@ -2486,7 +2490,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   /* 260px 面板：主机行只留「名称 + 延迟/状态 + 动作」，IP · user 让位。
      延迟读数与断链原因/行尾按钮必须完整保留 —— 它们才是这一行的判断依据。 */
   .ai-pick-host-v2[data-link-state="idle"] .ai-pick-host-meta,
-  .ai-pick-host-v2[data-link-state="connected"] .ai-pick-host-meta { display: none; }
+  .ai-pick-host-v2[data-link-state="connected"] .ai-pick-host-meta,
+  .ai-pick-host-v2.deny .ai-pick-host-meta { display: none; }
+  /* 断链 / 失败行：260 档先截主机名，状态字（已断开 / 失败原因）与行尾
+     「重连 / ×」一个字都不能少 —— meta 取消收缩与上限，宽度全从名字里出。 */
+  .ai-pick-host-v2[data-link-state="disconnected"] .ai-pick-host-name,
+  .ai-pick-host-v2[data-link-state="error"] .ai-pick-host-name { flex: 1 1 auto; max-width: none; }
+  .ai-pick-host-v2[data-link-state="disconnected"] .ai-pick-host-meta,
+  .ai-pick-host-v2[data-link-state="error"] .ai-pick-host-meta { flex: none; max-width: none; }
 }
 
 /* 对话流中途断链提示条（.ai-notice[data-kind^="link"] / unreachable-hosts）：
@@ -7286,32 +7297,30 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-scope-trigger .ai-scope-caret { display: none; }
   .ai-scope-trigger { min-width: 93px; }
   .ai-model-trigger { min-width: 78px; }
-  /* 底栏宽度预算(360 面板 = 326px 工具行)：范围钮要完整放下「主机名 + 28ms」,
-     其余控件让位。360 档的让位顺序(信息密度从低到高):
-     ① 范围钮前置的 server 图标 —— 钮内已有状态点,图标只是重复语义;
-     ② 模式钮的图标 + 完整档位名 —— 只留「手动 / 自动 / 托管」短档位名,
-        完整名在 title(「执行模式：手动确认 …」)与下拉菜单里,档位本身没有隐藏;
-     ③ 模型钮收窄到 72px —— 名字可截,▼ 与名字主体保留。 */
-  .ai-scope-icon { display: none; }
-  /* 范围钮吃满剩余宽度(grow),名字在钮内 grow、宽度不够时 ellipsis;
-     模型钮固定不缩(它的名字在下拉里有全称),所以宽度紧张时先截主机名而不是挤掉模型/发送。 */
-  .ai-scope-trigger { padding: 0 4px; flex: 1 1 auto; min-width: 0; }
-  .ai-scope-name { flex: 0 0 auto; max-width: 96px; }
+  /* 底栏宽度预算(360 面板 = 326px 工具行)：
+     ① 范围钮按内容宽度显示（不给 flex-grow，空态不再被拉成一条输入框），
+        保留 server 图标；宽度不够时只让主机名 ellipsis，状态字（28ms / 已断开）不动；
+     ② 模式钮只留「手动 / 自动 / 托管」短档位名，完整名在 title 与下拉菜单里；
+     ③ 模型钮按内容宽度显示：「Claude 4」是底栏唯一的模型标识，一个字都不能截
+        （实测 fs-sm 下 53px 文字 + 2px gap + 12px ▾ + 6px 内距 = 73px，故保底 74px）。 */
+  .ai-scope-trigger { padding: 0 4px; flex: 0 1 auto; min-width: 0; gap: 3px; }
+  .ai-scope-name { flex: 0 1 auto; max-width: 96px; }
   /* 底栏只有一个控件组,spacer 在这里没有对齐作用,却会和范围钮抢 grow 出来的空间 */
   .ai-composer-tools .spacer { display: none; }
   /* 模式钮保留可读文字，但降级为短档位名（手动 / 自动 / 托管）——
      图标单独一个锁不说明档位，完整名仍在 title 与菜单里。 */
-  .ai-mode-trigger { padding: 0 5px; }
+  .ai-mode-trigger { padding: 0 4px; }
   .ai-mode-trigger .ai-mode-icon { display: none; }
   .ai-mode-name { display: none; }
   .ai-mode-short { display: inline; }
   .ai-context-trigger { width: 24px; }
-  .ai-model-trigger { min-width: 56px; flex: 0 1 auto; }
+  /* 模型钮：保底 74px = 完整「Claude 4」+ ▾，见上方 ③。 */
+  .ai-model-trigger { min-width: 74px; flex: 0 1 auto; padding: 0 3px; gap: 2px; }
 }
 @container composer (max-width: 322px) {   /* 面板 < 354px */
   .ai-scope-trigger { min-width: 77px; }
   .ai-scope-trigger .ai-scope-caret { display: none; }
-  .ai-model-trigger { min-width: 44px; max-width: 76px; }
+  .ai-model-trigger { min-width: 74px; max-width: none; padding: 0 3px; gap: 2px; }
   /* 模型名可截，但 ▼ 必须永远在：它是「这里有下拉」的唯一视觉线索 */
   .ai-model-trigger .ai-model-caret { display: inline-flex; }
   .ai-context-trigger { width: 24px; flex: 0 0 24px; }
@@ -7335,17 +7344,26 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-step-head { gap: 4px; padding-left: 6px; padding-right: 6px; }
   .ai-step-stop { margin-right: 6px; }
 }
-@container composer (max-width: 262px) {   /* 面板 < 294px */
-  /* 极限档：主机名 + 状态点 + prod 徽标已是上限，延迟读数退到圆点色与 title */
+@container composer (max-width: 262px) {   /* 面板 < 294px · 260px 极窄档 */
+  /* 按已验收原型：极窄档把模式钮降为纯图标（24px lock，title 保留档位名），
+     腾出的宽度留给全站唯一的模型标识「Claude 4」—— 模型名在 260 档必须完整。 */
+  .ai-composer-tools { gap: 3px; }
   .ai-scope-lat { display: none; }
-  .ai-scope-trigger { min-width: 71px; }
+  .ai-scope-trigger { flex: 0 1 auto; min-width: 0; height: 24px; padding: 0 5px; gap: 3px; }
   .ai-scope-name { display: none; }
-  .ai-scope-short { display: inline; }
-  /* 260px 仍要保住三个信息点：prod 徽标、状态点、模型下拉 ▼。
-     让位的只能是模型名（它在下拉里有全称）与主机行 IP。 */
-  .ai-scope-tag { display: inline-flex; padding: 0 3px; }
-  #ai-model-name { display: none; }
-  .ai-model-trigger { min-width: 26px; padding: 0 4px; }
+  .ai-scope-short { display: inline; max-width: 78px; }
+  .ai-mode-trigger {
+    width: 24px; height: 24px; padding: 0; gap: 0; justify-content: center;
+    background: var(--surface-inset-dim); border: 1px solid var(--border-subtle);
+  }
+  /* 380 档为了省宽度把图标藏了；纯图标模式必须把它显示回来。 */
+  .ai-mode-trigger .ai-mode-icon { display: inline-flex; }
+  .ai-mode-name, .ai-mode-short { display: none; }
+  /* 260px：prod 徽标与 380 档一致让位（SPEC §2.1「<=380px 自动隐藏」），
+     腾出的宽度留给完整「Claude 4 ▾」—— 极窄档必须保住的三件事是
+     「N 台 + 状态点」「模型名」「▾」。 */
+  .ai-context-trigger { width: 22px; height: 22px; flex: 0 0 22px; }
+  .ai-model-trigger { flex: 0 1 auto; min-width: 74px; max-width: none; height: 24px; padding: 0 3px; gap: 2px; }
   /* 占位语换短句：长句在 260px 面板里只能显示半句，半句比没有更误导 */
   #ai-input[data-empty="1"]:not([data-composing="1"])::before {
     content: attr(data-placeholder-narrow);

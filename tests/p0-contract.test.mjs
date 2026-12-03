@@ -204,29 +204,50 @@ test('极窄 260px：会话条 ▾/计数保留、标题单行省略不撞 [＋]
     '极窄档不得隐藏 ▾');
   assert.ok(!/\.ai-model-trigger \.ai-model-caret \{ display: none; \}/.test(css),
     '模型下拉 ▾ 任何档位都不隐藏');
-  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-scope-tag \{ display: inline-flex/, '260px 仍保留 prod 徽标');
+  assert.ok(!/@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-scope-tag \{ display: inline-flex/.test(css),
+    'SPEC §2.1：prod 徽标 <=380 让位（260 档不得又抢回宽度）');
   assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-name \{ display: none; \}/);
-  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-short \{ display: inline; \}/);
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,400}\.ai-scope-short \{ display: inline; max-width: 78px; \}/);
   assert.match(indexHtml, /id="ai-scope-short"/, '触发钮提供紧凑摘要 span');
   assert.match(agentUi, /nameEl\.title = name/, '主机名窄宽截断时补原生 title 全名');
-  // 360 档（容器 336）的宽度预算：主机的「28ms / 已断开」必须完整，凑不出空间的三处都是
-  // 装饰性冗余（server 图标、模式钮文字、模型钮宽度），且档位名落进 title 兜底。
-  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-icon \{ display: none; \}/,
-    '360 档去掉范围钮前置图标腾出主机名空间');
-  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-name \{ flex: 0 0 auto; max-width: 96px; \}/,
-    '360 档主机名不可缩、上限 96px，宽度让给模型钮而不是把名字砍成 web-pr…');
-  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-model-trigger \{ min-width: 56px; flex: 0 1 auto; \}/,
-    '360 档模型钮先让位（它的全名在下拉里）');
+  // 360 档（容器 336）的宽度预算：范围钮按内容宽度显示（空态不被拉成整条），
+  // 保留 server 图标；宽度不够时只让主机名 ellipsis，状态字（28ms / 已断开）不动。
+  assert.ok(!/@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-icon \{ display: none; \}/.test(css),
+    '360 档保留范围钮前置 server 图标（与原型一致）');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-trigger \{ padding: 0 4px; flex: 0 1 auto; min-width: 0; gap: 3px; \}/,
+    '360 档范围钮按内容宽度显示（不 flex-grow，空态不被拉满整行）');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-scope-name \{ flex: 0 1 auto; max-width: 96px; \}/,
+    '360 档宽度紧张时由主机名先缩（ellipsis），状态字不让位');
+  assert.match(css, /\n\.ai-scope-trigger \{[\s\S]{0,600}overflow: hidden;/,
+    '触发钮裁在自己的盒子里：状态文字绝不画到右侧模式钮上');
+  assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-model-trigger \{ min-width: 74px; flex: 0 1 auto; padding: 0 3px; gap: 2px; \}/,
+    '360 档模型钮按内容宽度保底 74px（完整 Claude 4 + ▾）');
   assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-mode-name \{ display: none; \}/,
     '360 档模式钮降为短档位名（手动/自动/托管）');
   assert.match(css, /@container composer \(max-width: 380px\)[\s\S]{0,2600}\.ai-mode-short \{ display: inline; \}/,
     '360 档模式钮仍显示短档位名，不是纯图标');
   assert.match(agentUi, /执行模式：/, '模式钮档位名落进 title（图标档也读得到当前档位）');
+  // 底栏状态点只画点、永不写字：单机「已断开」只能由 #ai-scope-lat 输出一次，
+  // 否则 360 档两串文字把触发钮撑爆、压到右侧模式钮上（第 2 轮评审 P0-1）。
+  assert.match(agentUi, /status\.textContent = '';/, '#ai-scope-status 只画圆点，不写状态字');
+  assert.ok(!/status\.textContent = [^;]*已断开/.test(agentUi), '「已断开」不得由状态点二次输出');
   assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,300}\.ai-scope-lat \{ display: none; \}/,
     '260 档状态字退到圆点色 + title，不再挤主机名');
-  // 260px 主机行：隐藏 IP · user，但延迟读数与断链状态必须留着
-  assert.match(css, /@container scope-menu \(max-width: 280px\)[\s\S]{0,900}\[data-link-state="connected"\] \.ai-pick-host-meta \{ display: none; \}/,
-    '260px 隐藏主机行 IP · user');
+  // 260px 底栏：模式钮降为纯图标（title 保留档位名），模型「Claude 4」必须完整可见。
+  assert.ok(!/#ai-model-name \{ display: none/.test(css), '任何档位都不得隐藏模型名（260 档保留 Claude 4 全文）');
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-mode-trigger \{[\s\S]{0,200}width: 24px; height: 24px;/,
+    '260 档模式钮降为 24px 纯图标');
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,900}\.ai-mode-trigger \.ai-mode-icon \{ display: inline-flex; \}/,
+    '260 档纯图标模式必须把 lock 图标显示回来');
+  assert.match(css, /@container composer \(max-width: 262px\)[\s\S]{0,1200}\.ai-model-trigger \{ flex: 0 1 auto; min-width: 74px;/,
+    '260 档模型钮保底 74px，Claude 4 ▾ 不截断');
+  // 260px 主机行：隐藏 IP · user（含 deny 行），但延迟读数与断链状态必须留着
+  assert.match(css, /@container scope-menu \(max-width: 280px\)[\s\S]{0,1200}\.ai-pick-host-v2\.deny \.ai-pick-host-meta \{ display: none; \}/,
+    '260px deny 行也隐藏 IP · user（原型里该行右侧为空）');
+  assert.match(css, /@container scope-menu \(max-width: 280px\)[\s\S]{0,1400}\[data-link-state="disconnected"\] \.ai-pick-host-meta/,
+    '260px 断链行状态字不参与收缩（先截主机名）');
+  assert.match(css, /\.ai-pick-host-v2\.is-on\[data-link-state="disconnected"\] \.ai-pick-host-name \{ color: var\(--text\); \}/,
+    '断链行主机名用可读 --text，红色只留给状态字与「重连」');
   assert.ok(!/@container scope-menu[\s\S]{0,900}\.ai-pick-latency \{ display: none/.test(css),
     '260px 不得隐藏延迟读数');
 });

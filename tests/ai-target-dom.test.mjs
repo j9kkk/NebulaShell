@@ -164,8 +164,14 @@ async function mountUi() {
   triggerName.id = 'ai-scope-name';
   const triggerShort = new MockElement('span');
   triggerShort.id = 'ai-scope-short';
+  const triggerLat = new MockElement('span');
+  triggerLat.id = 'ai-scope-lat';
+  const triggerStatus = new MockElement('span');
+  triggerStatus.id = 'ai-scope-status';
   trigger.appendChild(triggerName);
+  trigger.appendChild(triggerLat);
   trigger.appendChild(triggerShort);
+  trigger.appendChild(triggerStatus);
 
   const doc = {
     activeElement: null,
@@ -179,15 +185,19 @@ async function mountUi() {
         : id === 'ai-scope-menu-list' ? list
           : id === 'ai-scope-trigger' ? trigger
             : id === 'ai-scope-name' ? triggerName
-              : id === 'ai-scope-short' ? triggerShort : null
+              : id === 'ai-scope-lat' ? triggerLat
+                : id === 'ai-scope-status' ? triggerStatus
+                  : id === 'ai-scope-short' ? triggerShort : null
     ),
     querySelector: (sel) => (
       sel === '#ai-scope-menu' ? root
         : sel === '#ai-scope-menu-list' ? list
           : sel === '#ai-scope-trigger' ? trigger
             : sel === '#ai-scope-name' ? triggerName
-              : sel === '#ai-scope-short' ? triggerShort
-                : root.querySelector(sel)
+              : sel === '#ai-scope-lat' ? triggerLat
+                : sel === '#ai-scope-status' ? triggerStatus
+                  : sel === '#ai-scope-short' ? triggerShort
+                    : root.querySelector(sel)
     ),
   };
 
@@ -230,7 +240,7 @@ async function mountUi() {
     throw new Error('Unknown import: ' + specifier);
   });
   await uiMod.evaluate();
-  return { ui: uiMod.namespace, root, list, doc, trigger, triggerName, triggerShort };
+  return { ui: uiMod.namespace, root, list, doc, trigger, triggerName, triggerShort, triggerLat, triggerStatus };
 }
 
 function row(hostId, name, extra = {}) {
@@ -476,4 +486,44 @@ test('renderTargetMenu（v2）：0 台空态 / 搜索态 / 刚连上 1.5s 回执
   assert.equal(h1row.querySelector('.ai-pick-host-meta').textContent, '生产环境 ›', '搜索态第二行显示目录面包屑');
   root.querySelector('.ai-pick-select-results').click();
   assert.equal(root.querySelectorAll('.ai-pick-qx').length, 1, '搜索行有清空按钮');
+});
+
+test('底栏单机断链：「已断开」只输出一次（状态点只画点，绝不二次写字）', async () => {
+  const { ui, trigger, triggerName, triggerLat, triggerStatus } = await mountUi();
+  ui.updateTargetBar({
+    kind: 'single',
+    count: 1,
+    tone: 'warn',
+    disconnectedCount: 1,
+    hostSummary: 'web-prod-01',
+    hostLabel: 'web-prod-01',
+    singleHost: { name: 'web-prod-01' },
+    singleLink: { status: 'disconnected', error: 'network', latencyMs: null },
+    ariaLabel: '会话主机范围: web-prod-01',
+  });
+
+  assert.equal(triggerName.textContent, 'web-prod-01', '主机名单独一个节点（可截断）');
+  assert.equal(triggerLat.textContent, '已断开', '状态字由 #ai-scope-lat 唯一输出');
+  assert.equal(triggerStatus.textContent, '', '状态点只画圆点，不得再写「已断开」');
+  assert.equal(triggerLat.hidden, false);
+  const flat = `${triggerName.textContent}${triggerLat.textContent}${triggerStatus.textContent}`;
+  assert.equal(flat.split('已断开').length - 1, 1, '触发钮文案里「已断开」只能出现一次（否则溢出压住模式钮）');
+});
+
+test('底栏单机已连接：延迟读数进 #ai-scope-lat，状态点仍无文字', async () => {
+  const { ui, triggerName, triggerLat, triggerStatus } = await mountUi();
+  ui.updateTargetBar({
+    kind: 'single',
+    count: 1,
+    tone: 'connected',
+    hostSummary: 'web-prod-01',
+    hostLabel: 'web-prod-01',
+    singleHost: { name: 'web-prod-01' },
+    singleLink: { status: 'connected', latencyMs: 28 },
+    ariaLabel: '会话主机范围: web-prod-01',
+  });
+  assert.equal(triggerName.textContent, 'web-prod-01');
+  assert.equal(triggerLat.textContent, '28ms');
+  assert.match(triggerLat.className, /lat-ok/);
+  assert.equal(triggerStatus.textContent, '');
 });
