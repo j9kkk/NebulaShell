@@ -347,6 +347,71 @@ async fn shut_down_session(session: Arc<Session>) {
         .await;
 }
 
+/// 从会话表回收"这一代"连接:表里仍是同一个 Arc 时才移除并显式断开。
+/// 返回 false 表示已被重连替换或已被别的路径回收,调用方不要再推送断连状态。
+async fn reclaim_session(service: &SshService, session_id: &str, session: &Arc<Session>) -> bool {
+    let removed = {
+        let mut sessions = service.sessions.lock().await;
+        match sessions.get(session_id) {
+            Some(current) if Arc::ptr_eq(current, session) => sessions.remove(session_id),
+            _ => None,
+        }
+    };
+    let Some(removed) = removed else {
+        return false;
+    };
+    removed.alive.store(false, Ordering::Relaxed);
+    service.forget_sftp(session_id).await;
+    shut_down_session(removed).await;
+    true
+}
+
+/// 无 PTY 会话的断连监控(内部通道专用)。
+///
+/// 终端会话的收尾挂在数据泵的 `channel.wait()` 上:通道关闭/连接断开时由它清表
+/// 并推送 `ssh:status`。内部通道没有 shell 通道,也就没有这条收尾路径 —— 远端
+/// 踢断、网络中断、keepalive 超时(8s × 6)都只表现为 russh 会话任务结束;没人
+/// 盯着的话,会话会一直留在表里被 `exec`/`find_by_host` 命中,AiLink 也永远显示
+/// 已连接。
+///
+/// 这里轮询 `Handle::is_closed()`(russh 会话任务结束时接收端关闭),500ms 一轮。
+/// 用 try_lock:exec/转发经常正持着 Handle 开通道,监控不该和它们抢锁。
+fn watch_internal_transport<R: tauri::Runtime>(
+    service: &Arc<SshService>,
+    app: tauri::AppHandle<R>,
+    session: Arc<Session>,
+    session_id: String,
+) {
+    let service = Arc::clone(service);
+    tokio::spawn(async move {
+        loop {
+            // 主动断开/被重连替换时 alive 已置 false,那条路径自己会清表并推送
+            // 状态;这里退出,避免重复误报"网络中断"。
+            if !is_alive(&session) {
+                return;
+            }
+            let closed = session
+                .handle
+                .try_lock()
+                .map(|handle| handle.is_closed())
+                .unwrap_or(false);
+            if closed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        if !reclaim_session(&service, &session_id, &session).await {
+            return;
+        }
+        crate::commands::record_session_event(&app, &session_id, "连接已断开：网络中断");
+        crate::ai::emit_evt(
+            &app,
+            "ssh:status",
+            json!({ "sessionId": session_id, "state": "disconnected", "reason": "network" }),
+        );
+    });
+}
+
 // Dropping a setup future must close every already-open transport: russh Handle::drop
 // does not disconnect. This guard also covers errors midway through a jump chain.
 #[derive(Default)]
@@ -389,6 +454,58 @@ impl PendingConnection {
     }
 }
 
+/// 会话类型:决定一条 SSH 连接占用哪些终端资源。
+///
+/// `AiLink`(AI 多主机链接)与 `Batch`(批量执行)在远端只跑 `exec`,没有交互
+/// shell。它们与终端共用同一条建连路径,以前会白开一条 PTY + shell 通道:
+/// 服务端多一个登录 shell 进程、多一个 100x30 的 pty,客户端多一条永远不会有人
+/// 读输出的 `ssh:data` 泵。类型显式化之后,建连按它分流,端口转发按它只认终端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    Terminal,
+    AiLink,
+    Batch,
+}
+
+impl SessionKind {
+    /// 唯一的判定来源:sessionId 前缀(`ailink-` 见 `src/modules/ai-links.js`,
+    /// `batch-` 见批量执行;其余一律是终端)。
+    pub fn from_session_id(sid: &str) -> Self {
+        if sid.starts_with("ailink-") {
+            Self::AiLink
+        } else if sid.starts_with("batch-") {
+            Self::Batch
+        } else {
+            Self::Terminal
+        }
+    }
+
+    /// 内部通道:不申请 PTY/shell,不录日志、不采指标、不参与端口转发。
+    pub fn is_internal(self) -> bool {
+        matches!(self, Self::AiLink | Self::Batch)
+    }
+
+    /// `ssh:connect` 可显式声明类型(payload `"kind"`)。声明是**断言**,不是第二个
+    /// 真值来源:与前缀不一致直接拒绝连接 —— 否则会出现"按终端建连、按内部通道
+    /// 登记"的分裂状态(有 shell 泵却按内部处理,或者相反)。
+    pub fn resolve(sid: &str, declared: Option<&str>) -> Result<Self, String> {
+        let kind = Self::from_session_id(sid);
+        let Some(declared) = declared else {
+            return Ok(kind);
+        };
+        let wanted = match declared {
+            "terminal" => Self::Terminal,
+            "ailink" => Self::AiLink,
+            "batch" => Self::Batch,
+            other => return Err(format!("未知的会话类型: {}", other)),
+        };
+        if wanted != kind {
+            return Err(format!("会话类型 {} 与 sessionId 前缀不一致", declared));
+        }
+        Ok(kind)
+    }
+}
+
 pub struct Session {
     /// Handle 不可 Clone(内含 receiver),tcpip_forward 需要 &mut 而其余方法
     /// 只要 &self,故以 Arc<tokio::sync::Mutex<_>> 共享:exec/open_sftp/转发只在
@@ -398,6 +515,9 @@ pub struct Session {
     pub writer: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
     pub host: Value,
+    /// 会话类型(终端 / 内部通道)。建连时定下,存活期不变:
+    /// `find_by_host`、`write`/`resize` 都按它分流。
+    pub kind: SessionKind,
     pub jump_handles: Vec<Handle<SshHandler>>,
     /// 存活标记(代际身份)。数据泵靠它判断"自己是否仍是该会话的主人",
     /// 置 false 的时机:被新会话替换(connect)、主动断开(disconnect)、
@@ -788,6 +908,8 @@ impl SshService {
         host_full: Value,
         session_id: String,
     ) -> Result<usize, String> {
+        // 类型在建连之前定死:后续所有分流(PTY/shell、断连监控、转发)都以它为准。
+        let kind = SessionKind::from_session_id(&session_id);
         let token = Arc::new(PendingConnection::default());
         {
             let mut pending = self.pending.lock().await;
@@ -804,7 +926,7 @@ impl SshService {
         let result = tokio::select! {
             biased;
             _ = token.cancellation() => Err("连接已取消".to_string()),
-            result = self.connect_pending(app, host_full, session_id.clone(), token.clone()) => result,
+            result = self.connect_pending(app, host_full, session_id.clone(), token.clone(), kind) => result,
         };
         let mut pending = self.pending.lock().await;
         if pending
@@ -824,6 +946,7 @@ impl SshService {
         host_full: Value,
         session_id: String,
         token: Arc<PendingConnection>,
+        kind: SessionKind,
     ) -> Result<usize, String> {
         let host_addr = host_full["host"].as_str().unwrap_or("").to_string();
         let user = host_full["username"].as_str().unwrap_or("root").to_string();
@@ -886,22 +1009,29 @@ impl SshService {
             })?;
 
         setup.0.push(handle);
-        // shell 通道
-        let mut channel = setup
-            .0
-            .last()
-            .unwrap()
-            .channel_open_session()
-            .await
-            .map_err(|e| e.to_string())?;
-        channel
-            .request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
-            .await
-            .map_err(|e| e.to_string())?;
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|e| e.to_string())?;
+        // 终端会话:开 PTY + shell,之后由数据泵接管读写。
+        // 内部通道(AiLink/Batch)只在远端跑 exec:申请 PTY 会白开一个登录 shell
+        // 进程 + 100x30 的 pty,再挂一条永远没人读的 ssh:data 泵。
+        let shell = if kind.is_internal() {
+            None
+        } else {
+            let channel = setup
+                .0
+                .last()
+                .unwrap()
+                .channel_open_session()
+                .await
+                .map_err(|e| e.to_string())?;
+            channel
+                .request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            channel
+                .request_shell(true)
+                .await
+                .map_err(|e| e.to_string())?;
+            Some(channel)
+        };
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
 
@@ -929,6 +1059,7 @@ impl SshService {
             writer: writer_tx,
             resize_tx,
             host: host_full,
+            kind,
             jump_handles: std::mem::take(&mut setup.0),
             alive: AtomicBool::new(true),
             read_only: AtomicBool::new(false),
@@ -959,6 +1090,18 @@ impl SshService {
         if let Some(old) = replaced {
             tokio::spawn(shut_down_session(old));
         }
+
+        // 终端会话才有 shell 通道;内部通道到这儿就收工 —— 它没有可泵的通道,
+        // 收尾改由 transport 关闭信号监控负责(见 watch_internal_transport)。
+        let mut channel = match shell {
+            Some(channel) => channel,
+            None => {
+                drop(writer_rx);
+                drop(resize_rx);
+                watch_internal_transport(self, app.clone(), session.clone(), session_id.clone());
+                return Ok(chain_len);
+            }
+        };
 
         // 数据泵:channel → ssh:data / ssh:status 事件。
         // session.alive 标识"这一代"连接:同一 sessionId 重连时旧泵可能还在
@@ -1100,19 +1243,7 @@ impl SshService {
             // 5) 自回收:远端主动断开时,会话必须从 sessions 移除,
             //    否则连接(含跳板链)与通道会一直留在 map 里。
             //    Arc 指针不一致说明本会话已被重连替换,不能动新会话。
-            let mut sessions = pump_svc.sessions.lock().await;
-            let is_current = sessions
-                .get(&pump_sid)
-                .map(|s| Arc::ptr_eq(s, &pump_session))
-                .unwrap_or(false);
-            if is_current {
-                if let Some(s) = sessions.remove(&pump_sid) {
-                    s.alive.store(false, Ordering::Relaxed);
-                    drop(sessions);
-                    pump_svc.forget_sftp(&pump_sid).await;
-                    shut_down_session(s).await;
-                }
-            }
+            reclaim_session(&pump_svc, &pump_sid, &pump_session).await;
         });
         Ok(chain_len)
     }
@@ -1130,6 +1261,11 @@ impl SshService {
     pub async fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
         let sessions = self.sessions.lock().await;
         let session = sessions.get(session_id).ok_or("会话不存在或已断开")?;
+        if session.kind.is_internal() {
+            // 内部通道没有 shell 通道,落进来的按键没有去处:明确报错,
+            // 不要伪装成"会话已断开"。
+            return Err("内部通道会话不支持终端输入".into());
+        }
         if !is_alive(session) {
             return Err("会话已断开".into());
         }
@@ -1145,11 +1281,13 @@ impl SshService {
     pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> Result<(), String> {
         let resize_tx = {
             let sessions = self.sessions.lock().await;
-            sessions
-                .get(session_id)
-                .ok_or("会话不存在或已断开")?
-                .resize_tx
-                .clone()
+            let session = sessions.get(session_id).ok_or("会话不存在或已断开")?;
+            if session.kind.is_internal() {
+                // 内部通道没有 PTY,窗口尺寸无处安放(也无害):静默成功,
+                // 免得前端因为一条无害的 resize 弹错误。
+                return Ok(());
+            }
+            session.resize_tx.clone()
         };
         resize_tx
             .send((cols, rows))
@@ -1645,11 +1783,21 @@ impl SshService {
         None
     }
 
+    /// 按主机找**终端**会话(端口转发等按主机挂载的能力都用它)。
+    ///
+    /// 只认 `SessionKind::Terminal`:内部通道(`ailink-`/`batch-`)虽然也是到该主机
+    /// 的连接,但它们没有 shell、生命周期由 AI/批量任务单独管理,转发挂上去会
+    /// 出现"转发跟着一条隐藏 AI 链接活着"的串台,而且那条链接被回收时转发会
+    /// 静默失效 —— 所以有终端会话才返回,只存在内部通道时视为未连接。
     pub async fn find_by_host(&self, host_id: &str) -> Option<String> {
         let sessions = self.sessions.lock().await;
         sessions
             .iter()
-            .find(|(_, s)| s.host["id"].as_str() == Some(host_id))
+            .find(|(_, s)| {
+                s.kind == SessionKind::Terminal
+                    && is_alive(s)
+                    && s.host["id"].as_str() == Some(host_id)
+            })
             .map(|(k, _)| k.clone())
     }
 }
@@ -1729,6 +1877,7 @@ mod lifecycle_tests {
             writer: tokio::sync::mpsc::unbounded_channel().0,
             resize_tx: tokio::sync::mpsc::unbounded_channel().0,
             host: json!({"id": "host"}),
+            kind: SessionKind::Terminal,
             jump_handles: Vec::new(),
             alive: AtomicBool::new(true),
             read_only: AtomicBool::new(false),
@@ -1958,5 +2107,447 @@ mod lifecycle_tests {
             ),
             Some("/D:/Projects/Nebula".to_string())
         );
+    }
+}
+
+/// 会话类型与无 PTY 内部通道的回归测试。
+///
+/// 用进程内的 russh mock 服务端(127.0.0.1 随机端口)记录每条连接上收到的
+/// `pty_request` / `shell_request` / `channel_open_session`,并能主动踢断连接:
+/// 这样"内部通道不开 PTY"和"断连监控能兜住服务端踢断"都能被真正观察到,
+/// 不依赖宿主机 sshd。
+#[cfg(test)]
+mod session_kind_tests {
+    use super::*;
+    use russh::server::{Auth, Msg as ServerMsg, Session as ServerSession};
+    use russh::{Channel as ServerChannel, ChannelId, CryptoVec, Pty};
+    use std::sync::Mutex as StdMutex;
+    use tauri::Listener;
+
+    #[derive(Default)]
+    struct Observed {
+        pty: usize,
+        shell: usize,
+        channels: usize,
+        execs: Vec<String>,
+    }
+
+    struct MockSshd {
+        observed: Arc<StdMutex<Observed>>,
+        kick: Arc<StdMutex<Option<russh::server::Handle>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl russh::server::Handler for MockSshd {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: ServerChannel<ServerMsg>,
+            session: &mut ServerSession,
+        ) -> Result<bool, Self::Error> {
+            self.observed.lock().unwrap().channels += 1;
+            // 记下服务端句柄,供"服务端主动踢断"用
+            *self.kick.lock().unwrap() = Some(session.handle());
+            Ok(true)
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _modes: &[(Pty, u32)],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            self.observed.lock().unwrap().pty += 1;
+            session.channel_success(channel);
+            Ok(())
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            self.observed.lock().unwrap().shell += 1;
+            session.channel_success(channel);
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let command = String::from_utf8_lossy(data).to_string();
+            self.observed.lock().unwrap().execs.push(command.clone());
+            session.channel_success(channel);
+            session.data(channel, CryptoVec::from(format!("ok:{}\n", command)));
+            session.exit_status_request(channel, 7);
+            session.eof(channel);
+            session.close(channel);
+            Ok(())
+        }
+    }
+
+    struct MockHandle {
+        observed: Arc<StdMutex<Observed>>,
+        kick: Arc<StdMutex<Option<russh::server::Handle>>>,
+    }
+
+    impl MockHandle {
+        fn pty(&self) -> usize {
+            self.observed.lock().unwrap().pty
+        }
+        fn shell(&self) -> usize {
+            self.observed.lock().unwrap().shell
+        }
+        fn channels(&self) -> usize {
+            self.observed.lock().unwrap().channels
+        }
+        fn execs(&self) -> Vec<String> {
+            self.observed.lock().unwrap().execs.clone()
+        }
+        /// 服务端主动断开(模拟远端 sshd 关会话 / 网络中断)。
+        async fn kick(&self) {
+            let handle = self.kick.lock().unwrap().clone();
+            if let Some(handle) = handle {
+                handle
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "kicked".into(),
+                        "en".into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    async fn start_mock_sshd() -> (u16, MockHandle) {
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::key::KeyPair::generate_ed25519()],
+            auth_rejection_time: std::time::Duration::from_millis(0),
+            auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+            ..Default::default()
+        });
+        let observed: Arc<StdMutex<Observed>> = Default::default();
+        let kick: Arc<StdMutex<Option<russh::server::Handle>>> = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (obs, slot) = (observed.clone(), kick.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = MockSshd {
+                    observed: obs.clone(),
+                    kick: slot.clone(),
+                };
+                tokio::spawn(russh::server::run_stream(config.clone(), socket, handler));
+            }
+        });
+        (port, MockHandle { observed, kick })
+    }
+
+    fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap()
+            .handle()
+            .clone()
+    }
+
+    fn host_json(port: u16, id: &str) -> Value {
+        json!({
+            "id": id,
+            "name": id,
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "test",
+            // 测试夹具里的口令一律占位,不落真实凭据
+            "password": "***",
+            "authType": "password"
+        })
+    }
+
+    fn service() -> (Arc<SshService>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nb-kind-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(crate::config::Store::load_plain(dir.clone()));
+        (Arc::new(SshService::new(store, Default::default())), dir)
+    }
+
+    #[test]
+    fn session_kind_covers_every_id_shape() {
+        assert_eq!(
+            SessionKind::from_session_id("ailink-1a2b"),
+            SessionKind::AiLink
+        );
+        assert_eq!(SessionKind::from_session_id("batch-7"), SessionKind::Batch);
+        assert_eq!(
+            SessionKind::from_session_id("term-1"),
+            SessionKind::Terminal
+        );
+        assert_eq!(SessionKind::from_session_id(""), SessionKind::Terminal);
+        // 前缀必须从头开始,不能是子串命中
+        assert_eq!(
+            SessionKind::from_session_id("panel-ailink-1"),
+            SessionKind::Terminal
+        );
+        assert!(SessionKind::AiLink.is_internal());
+        assert!(SessionKind::Batch.is_internal());
+        assert!(!SessionKind::Terminal.is_internal());
+    }
+
+    #[test]
+    fn session_kind_declaration_must_match_the_id_prefix() {
+        assert_eq!(
+            SessionKind::resolve("ailink-1", None).unwrap(),
+            SessionKind::AiLink
+        );
+        assert_eq!(
+            SessionKind::resolve("ailink-1", Some("ailink")).unwrap(),
+            SessionKind::AiLink
+        );
+        assert_eq!(
+            SessionKind::resolve("term-1", None).unwrap(),
+            SessionKind::Terminal
+        );
+        assert_eq!(
+            SessionKind::resolve("term-1", Some("terminal")).unwrap(),
+            SessionKind::Terminal
+        );
+        // 声明与前缀不一致 / 未知类型:拒绝,避免"按终端建连、按内部通道登记"
+        assert!(SessionKind::resolve("ailink-1", Some("terminal")).is_err());
+        assert!(SessionKind::resolve("term-1", Some("batch")).is_err());
+        assert!(SessionKind::resolve("term-1", Some("sftp")).is_err());
+    }
+
+    #[tokio::test]
+    async fn internal_sessions_open_no_pty_but_exec_normally() {
+        for sid in ["ailink-a1", "batch-b1"] {
+            let (port, mock) = start_mock_sshd().await;
+            let (ssh, dir) = service();
+            let app = mock_app();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+            )
+            .await
+            .expect("建连超时")
+            .expect("建连失败");
+            assert_eq!(mock.pty(), 0, "{} 不应申请 PTY", sid);
+            assert_eq!(mock.shell(), 0, "{} 不应申请 shell", sid);
+            assert_eq!(mock.channels(), 0, "{} 建连不应开任何通道", sid);
+            // exec / exec_limited 照常工作
+            let (code, out) = ssh.exec(sid, "id -u").await.unwrap();
+            assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
+            let (code, out, truncated, origin) =
+                ssh.exec_limited(sid, "ls -l /tmp", 4).await.unwrap();
+            assert_eq!(code, 7);
+            assert_eq!(out, "ok:l");
+            assert!(truncated);
+            assert_eq!(origin, "ok:ls -l /tmp\n".len());
+            // 终端输入/尺寸落到内部通道:安全返回,不 panic
+            assert!(ssh.write(sid, "x").await.is_err());
+            assert!(ssh.resize(sid, 120, 40).await.is_ok());
+            // exec_open:流式通道(ai:tool-exec / 回滚预览走的路径)照常可用
+            let mut ch = ssh.exec_open(sid, "whoami", Some(b"stdin")).await.unwrap();
+            let (mut text, mut code) = (String::new(), None);
+            while let Some(ev) = ch.next().await {
+                match ev {
+                    ExecEvent::Data(d) => text.push_str(&String::from_utf8_lossy(&d)),
+                    ExecEvent::Exit(c) => code = Some(c),
+                    _ => {}
+                }
+            }
+            assert_eq!(code, Some(7));
+            assert_eq!(text, "ok:whoami\n");
+            // 全程仍未申请过 PTY/shell;exec 确实到达服务端
+            assert_eq!((mock.pty(), mock.shell()), (0, 0));
+            assert_eq!(
+                mock.execs(),
+                vec![
+                    "id -u".to_string(),
+                    "ls -l /tmp".to_string(),
+                    "whoami".to_string()
+                ]
+            );
+            ssh.disconnect(sid).await;
+            assert!(ssh.sessions.lock().await.is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn find_by_host_only_matches_terminal_sessions() {
+        let (port, _mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        for sid in ["ailink-1", "batch-1"] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+            )
+            .await
+            .expect("建连超时")
+            .expect("建连失败");
+        }
+        assert_eq!(
+            ssh.find_by_host("h1").await,
+            None,
+            "只有 AI 链接/批量通道时,主机必须视为未连接(端口转发不能串台)"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), "term-1".into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        assert_eq!(ssh.find_by_host("h1").await.as_deref(), Some("term-1"));
+        // 「还在表里但已断」的终端会话也必须视为未连接:数据泵收尾到记录回收之间、
+        // 或被新代际顶替的旧会话都会短暂处于这个状态。直接把 alive 置 false,
+        // 记录留在表里,若 find_by_host 漏掉 is_alive 判定这里就会串台。
+        {
+            let sessions = ssh.sessions.lock().await;
+            let term = sessions.get("term-1").expect("终端会话应仍在表里");
+            term.alive.store(false, Ordering::Relaxed);
+        }
+        assert!(
+            ssh.sessions.lock().await.contains_key("term-1"),
+            "本用例要验证的是 alive=false 而记录仍在表中的分支"
+        );
+        assert_eq!(
+            ssh.find_by_host("h1").await,
+            None,
+            "终端会话 alive=false 时不能算作该主机已连接"
+        );
+        // 恢复存活标记:过滤条件只该看 alive,不看别的副作用
+        {
+            let sessions = ssh.sessions.lock().await;
+            sessions
+                .get("term-1")
+                .expect("终端会话应仍在表里")
+                .alive
+                .store(true, Ordering::Relaxed);
+        }
+        assert_eq!(ssh.find_by_host("h1").await.as_deref(), Some("term-1"));
+        // 终端断开后,残留的内部通道不能把它"顶"成已连接
+        ssh.disconnect("term-1").await;
+        assert_eq!(ssh.find_by_host("h1").await, None);
+        assert_eq!(ssh.find_by_host("h2").await, None);
+        ssh.disconnect("ailink-1").await;
+        ssh.disconnect("batch-1").await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn server_side_kick_reclaims_internal_session_and_reports_disconnect() {
+        let (port, mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let events: Arc<StdMutex<Vec<Value>>> = Default::default();
+        let sink = events.clone();
+        app.listen("ssh__status", move |ev| {
+            if let Ok(payload) = serde_json::from_str::<Value>(ev.payload()) {
+                sink.lock().unwrap().push(payload);
+            }
+        });
+        let sid = "ailink-kick";
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["sessionId"] == sid && e["state"] == "connected"),
+            "内部通道建连也要推送 ssh:status connected"
+        );
+        // 跑一条 exec:内部通道没有 shell 通道,通道句柄在 exec 时才落到 mock
+        assert_eq!(ssh.exec(sid, "echo hi").await.unwrap().0, 7);
+        mock.kick().await;
+        // 没有 channel.wait() 收尾的会话,靠 transport 关闭监控回收(500ms 轮询)
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while ssh.sessions.lock().await.contains_key(sid) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("服务端踢断后内部通道会话应被回收");
+        let disconnected = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(ev) = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["sessionId"] == sid && e["state"] == "disconnected")
+                    .cloned()
+                {
+                    break ev;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("断连必须推送 ssh:status disconnected");
+        assert_eq!(disconnected["reason"], "network");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_disconnect_does_not_report_a_network_error() {
+        let (port, _mock) = start_mock_sshd().await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let events: Arc<StdMutex<Vec<Value>>> = Default::default();
+        let sink = events.clone();
+        app.listen("ssh__status", move |ev| {
+            if let Ok(payload) = serde_json::from_str::<Value>(ev.payload()) {
+                sink.lock().unwrap().push(payload);
+            }
+        });
+        let sid = "batch-manual";
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into()),
+        )
+        .await
+        .expect("建连超时")
+        .expect("建连失败");
+        assert_eq!(ssh.exec(sid, "echo hi").await.unwrap().0, 7);
+        ssh.disconnect(sid).await;
+        // 主动断开的收尾由 disconnect 自己负责;监控任务不能跟着再报一次网络中断
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(ssh.sessions.lock().await.is_empty());
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["sessionId"] == sid && e["state"] == "disconnected"),
+            "主动断开不应推送网络中断的 disconnected 状态"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
