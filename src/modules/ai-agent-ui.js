@@ -1322,10 +1322,12 @@ function createHostRow(h, { isSearch = false } = {}) {
     + (isSearch ? ' is-search' : ''));
   row.dataset.hostId = h.hostId;
   row.dataset.linkState = state;
-  row.setAttribute('role', 'checkbox');
-  row.setAttribute('aria-checked', h.checked && !deny ? 'true' : 'false');
+  // v2 主机行是「连接语义」按钮，不是复选框：单击连接/断开，双击单机快切。
+  row.setAttribute('role', 'button');
+  if (state === 'connected') row.setAttribute('aria-pressed', 'true');
   row.tabIndex = deny ? -1 : 0;
   if (deny) row.setAttribute('aria-disabled', 'true');
+  if (state === 'connected') row.setAttribute('aria-label', `${h.name || h.hostId}，已连接，回车断开`);
 
   const name = h.name || h.hostId;
   row.title = deny
@@ -1391,17 +1393,21 @@ function createHostRow(h, { isSearch = false } = {}) {
     }
   }
 
-  // 悬停主动作：仅 idle（连接）与 connected（断开）两态出现，其余状态不遮挡文字。
-  const act = btn(state === 'connected' ? '断开' : '连接', 'ai-pick-row-act');
-  act.dataset.hostAct = state === 'connected' ? 'disconnect' : 'connect';
-  act.title = state === 'connected' ? `断开 ${name} 的 AI 连接` : `为 ${name} 建立 AI 连接并加入范围`;
-  act.tabIndex = -1;
-  act.addEventListener('click', (e) => {
-    e.stopPropagation();
-    targetHandlers.onToggleHost?.(h.hostId);
-  });
+  // 悬停主动作：只有 idle（连接）与 connected（断开）两态有；connecting / disconnecting /
+  // error / disconnected / deny 一律不渲染，彻底排除「按钮压在文字上」的可能。
+  const act = (state === 'idle' || state === 'connected') ? btn(state === 'connected' ? '断开' : '连接', 'ai-pick-row-act') : null;
+  if (act) {
+    act.dataset.hostAct = state === 'connected' ? 'disconnect' : 'connect';
+    act.title = state === 'connected' ? `断开 ${name} 的 AI 连接` : `为 ${name} 建立 AI 连接并加入范围`;
+    act.tabIndex = -1;
+    act.addEventListener('click', (e) => {
+      e.stopPropagation();
+      targetHandlers.onToggleHost?.(h.hostId);
+    });
+  }
 
-  row.append(dot, nameEl, hostBadges(h), meta, lat, acts, act);
+  row.append(dot, nameEl, hostBadges(h), meta, lat, acts);
+  if (act) row.append(act);
   row.addEventListener('click', (e) => {
     if (e.target?.closest?.('.ai-pick-row-act, .ai-pick-retry, .ai-pick-row-x')) return;
     if (deny) return;

@@ -370,6 +370,10 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   assert.equal(rowOf('h7').tabIndex, -1, '禁止 AI 的行不可聚焦');
   assert.ok(rowOf('h7').querySelectorAll('.ai-pick-badge').some((b) => b.classList.contains('deny')), '保留「禁止 AI」徽标');
   assert.equal(rowOf('h7').querySelectorAll('.ai-pick-retry, .ai-pick-row-x').length, 0, 'deny 行没有行尾动作');
+  assert.equal(rowOf('h7').querySelectorAll('.ai-pick-row-act').length, 0, 'deny 行不渲染悬停动作按钮');
+  assert.equal(rowOf('h7').getAttribute('role'), 'button', '主机行是连接语义按钮，不是复选框');
+  assert.equal(rowOf('h7').getAttribute('aria-checked'), null, '不再有复选框语义');
+  assert.equal(rowOf('h1').getAttribute('role'), 'button', '可选主机行同样是按钮语义');
 
   // 目录行：展开、计数列、全连/全断、全 deny 目录用占位保住计数列对齐
   const dirRows = root.querySelectorAll('.ai-pick-dir');

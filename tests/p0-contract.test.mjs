@@ -68,6 +68,10 @@ test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 
   // 悬停主动作只在 idle / connected 两态出现（CSS 里其余状态 display:none）
   assert.match(css, /\[data-link-state="connecting"\] \.ai-pick-row-act[\s\S]{0,800}display: none !important/,
     'connecting/error/disconnecting/deny 的悬停按钮必须彻底隐藏');
+  // 结构上更彻底：这些状态根本不渲染按钮，行也不再是复选框
+  assert.match(agentUi, /\(state === 'idle' \|\| state === 'connected'\) \? btn\(/, '只有 idle/connected 才建悬停动作按钮');
+  assert.ok(!/setAttribute\('role',\s*'checkbox'\)/.test(agentUi), '主机行不再有复选框语义');
+  assert.match(agentUi, /row\.setAttribute\('role',\s*'button'\)/, '主机行是连接语义按钮');
 });
 
 test('B-0：AI 连接态只有一个事实源（ai-links 连接池），范围/目标模块不读 state.sessions', () => {
