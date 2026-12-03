@@ -498,6 +498,7 @@ fn fields_identical(local: &Value, item: &Value) -> bool {
         && same_str(local, item, "initcmd")
         && same_enum(local, item, "sessionLog", "default")
         && same_enum(local, item, "aiAccess", "default")
+        && same_str(local, item, "opsNote")
         && cloud_identity_same(local, item)
         && tags_same
 }
@@ -1214,7 +1215,7 @@ impl Store {
                         "username": input["username"].as_str().unwrap_or(default_user),
                         "domain": domain,
                         "authType": input["authType"].as_str().unwrap_or("password"),
-                        "keyPath": "", "group": "", "tags": [],
+                        "keyPath": "", "group": "", "tags": [], "opsNote": "",
                         "jumpIds": [], "initcmd": "", "sessionLog": "default",
                         "cloud": null, "createdAt": chrono::Utc::now().timestamp_millis(),
                         "password": "", "privateKey": "", "passphrase": ""
@@ -1233,6 +1234,10 @@ impl Store {
         }
         if host["domain"].is_null() {
             host["domain"] = json!("");
+        }
+        // 运维备注是可选短文本字段：没有历史兼容包袱，缺省统一成空串。
+        if host["opsNote"].is_null() {
+            host["opsNote"] = json!("");
         }
         // Track a discovered name until the user edits it. Legacy/file-imported
         // names have no baseline and are always preserved on cloud refresh.
@@ -1255,8 +1260,8 @@ impl Store {
         host["host"] = json!(host_field);
         if !preserve {
             for field in [
-                "name", "port", "username", "authType", "group", "tags", "keyPath", "jumpIds",
-                "initcmd",
+                "name", "port", "username", "authType", "group", "tags", "opsNote", "keyPath",
+                "jumpIds", "initcmd",
             ] {
                 if !input[field].is_null() {
                     host[field] = input[field].clone();
@@ -1742,6 +1747,7 @@ impl Store {
                         "port": h["port"], "username": h["username"],
                         "domain": h["domain"].as_str().unwrap_or(""),
                         "authType": h["authType"], "keyPath": key_path, "group": h["group"], "tags": h["tags"],
+                        "opsNote": h["opsNote"].as_str().unwrap_or(""),
                         "jumpIds": h["jumpIds"], "initcmd": h["initcmd"], "cloud": h["cloud"],
                         "sessionLog": h["sessionLog"].as_str().unwrap_or("default"),
                         "aiAccess": h["aiAccess"].as_str().unwrap_or("default"),
@@ -2227,6 +2233,13 @@ impl Store {
                             "初始命令 {} → {}",
                             text_or_none(&staged[i]["initcmd"]),
                             text_or_none(&item["initcmd"])
+                        ));
+                    }
+                    if !same_str(&staged[i], item, "opsNote") {
+                        diff.push(format!(
+                            "运维备注 {} → {}",
+                            text_or_none(&staged[i]["opsNote"]),
+                            text_or_none(&item["opsNote"])
                         ));
                     }
                     if item["tags"].is_array() && item["tags"] != staged[i]["tags"] {

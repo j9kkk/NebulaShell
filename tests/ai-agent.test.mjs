@@ -195,6 +195,65 @@ test('needs-confirm：跳过即拒绝回填模型，确认则带 confirmedTier �
   assertPaired(thread.history);
 });
 
+test('edit_file：stage 必须放请求顶层（preview → apply），不污染 args', async () => {
+  const confirms = [];
+  const written = [];
+  const { ctx, execs, thread } = harness({
+    tools: [{ name: 'edit_file' }],
+    rounds: [
+      { toolCalls: [call('e1', 'edit_file', { path: '/etc/nginx/nginx.conf', search: 'a', replace: 'b', host: 'web-1' })] },
+      { content: '已写入' },
+    ],
+    onExec: (req) => {
+      if (req.stage === 'preview') {
+        return {
+          status: 'needs-confirm', tool: 'edit_file', path: '/etc/nginx/nginx.conf',
+          oldSha: 'a'.repeat(64), newSha: 'b'.repeat(64),
+          backup: '/etc/nginx/nginx.conf.bak', mode: '0644', diff: [], added: 1, removed: 1,
+        };
+      }
+      return {
+        status: 'done', tool: 'edit_file', path: '/etc/nginx/nginx.conf',
+        writtenSha: 'b'.repeat(64), backup: '/etc/nginx/nginx.conf.bak', mode: '0644', output: '已写入',
+      };
+    },
+    adapter: {
+      requestDiffConfirm: async (p) => { confirms.push(p.path); return { decision: 'run' }; },
+      stepWritten: (step, res) => written.push(res.writtenSha),
+    },
+  });
+  await runAgentTurn(ctx);
+  assert.deepEqual(execs.map((e) => e.stage), ['preview', 'apply'], 'stage 必须在 payload 顶层');
+  for (const e of execs) {
+    assert.equal(e.tool, 'edit_file');
+    assert.ok(!('stage' in e.args), 'stage 不能被塞进 args（Rust 只读顶层，塞进去会永远落回 preview）');
+  }
+  assert.deepEqual(execs[1].args, { path: '/etc/nginx/nginx.conf', search: 'a', replace: 'b', host: 'web-1' }, 'args 原样透传');
+  assert.equal(execs[1].expectedOldSha, 'a'.repeat(64), 'apply 带预演时的原文件 SHA256');
+  assert.equal(execs[1].expectedNewSha, 'b'.repeat(64), 'apply 带预演时的预期写后 SHA256');
+  assert.equal(confirms.length, 1, '自动档也必须过人工确认卡');
+  assert.deepEqual(written, ['b'.repeat(64)]);
+  assertPaired(thread.history);
+});
+
+test('edit_file：模型在 args 里编了 stage 也会被剥掉再转发', async () => {
+  const { ctx, execs } = harness({
+    tools: [{ name: 'edit_file' }],
+    rounds: [
+      { toolCalls: [call('e9', 'edit_file', { path: '/etc/a.conf', search: 'a', replace: 'b', stage: 'apply' })] },
+      { content: 'ok' },
+    ],
+    onExec: (req) => (req.stage === 'preview'
+      ? { status: 'needs-confirm', path: '/etc/a.conf', oldSha: 'a'.repeat(64), newSha: 'b'.repeat(64), backup: '/etc/a.conf.bak', mode: '0644', diff: [] }
+      : { status: 'done', path: '/etc/a.conf', writtenSha: 'b'.repeat(64), backup: '/etc/a.conf.bak', mode: '0644' }),
+    adapter: { requestDiffConfirm: async () => ({ decision: 'skip' }) },
+  });
+  await runAgentTurn(ctx);
+  assert.equal(execs.length, 1);
+  assert.equal(execs[0].stage, 'preview');
+  assert.ok(!('stage' in execs[0].args), '模型编的 stage 必须被剥掉');
+});
+
 test('会话授权数据通路：确认卡拿到 allowable/allowBlocked，步骤结束拿到 whitelisted', async () => {
   const confirms = [];
   const ends = [];
@@ -618,4 +677,112 @@ test('B-4 批量卡带预检回执 + 逐台改派:sudo 密码不落旧主机的�
 
   assert.equal(cache.get('sess-2'), 'pw', '改派后按新主机的会话记密码');
   assert.equal(cache.get('sess-1'), undefined, '预检回执里的旧 sessionId 不能抢占缓存键');
+});
+
+// ---------------------------------------------------------------
+// P2 · edit_file：Diff 预览 → 人工确认 → 校验 SHA256 写入；多机禁止打包
+// ---------------------------------------------------------------
+
+test('edit_file schema：单机与多机工具集都注册，多机版带 host 参数', async () => {
+  const { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI, AI_EDIT_TOOL } = await import('../src/shared/ai-tools-schema.js');
+  assert.equal(AI_EDIT_TOOL, 'edit_file');
+  const single = AI_AGENT_TOOLS.find((t) => t.name === 'edit_file');
+  assert.ok(single, '单机工具集必须包含 edit_file');
+  assert.deepEqual(single.parameters.required, ['path']);
+  assert.ok(single.parameters.properties.search && single.parameters.properties.startLine);
+  const multi = AI_AGENT_TOOLS_MULTI.find((t) => t.name === 'edit_file');
+  assert.ok(multi?.parameters.properties.host, '多机版 edit_file 必须能带 host');
+  assert.match(multi.description, /分别调用|逐台|严禁/);
+  // exec 之外的所有主机工具都必须带 host（收口在 withHostParam）
+  assert.ok(AI_AGENT_TOOLS_MULTI.every((t) => t.name === 'exec' || t.parameters.properties.host));
+});
+
+test('buildHostSystemPrompt：注入运维备注，多机要求按主机对齐 Markdown 对比表', () => {
+  const scopeHosts = [
+    { name: 'prod-web-01', tags: ['prod'], opsNote: '生产主网关，改 nginx 先 nginx -t\n避开 19:00 流量峰' },
+    { name: 'db-01', tags: ['db'] },
+  ];
+  const p = buildHostSystemPrompt({
+    hostName: 'prod-web-01', os: 'Ubuntu 22.04', execMode: 'manual', scopeHosts,
+    linkedHosts: ['prod-web-01', 'db-01'],
+  });
+  assert.ok(p.includes('运维备注：生产主网关'), 'scope 摘要必须注入 opsNote');
+  assert.ok(p.includes('避开 19:00 流量峰'), '多行备注应压成单行注入而不是丢弃');
+  assert.ok(p.includes('硬约束'), '生产主机的运维备注必须升级为硬约束');
+  assert.ok(p.includes('Markdown 对比表'), '多机汇总默认输出对比表');
+  assert.ok(p.includes('✓ 成功') && p.includes('⚠ 跳过') && p.includes('✕ 不可达'), '状态列取值固定');
+  assert.ok(p.includes('逐台调用 edit_file'), '多机修改必须逐台独立审阅');
+  // 单机不应出现多机对比表要求
+  const single = buildHostSystemPrompt({ hostName: 'x', scopeHosts: [{ name: 'x', opsNote: '小备注' }] });
+  assert.ok(single.includes('运维备注：小备注'));
+  assert.ok(!single.includes('Markdown 对比表'));
+});
+
+test('edit_file：预览 → 确认 → 校验写入，落定后回调 onEditWritten', async () => {
+  const written = [];
+  const confirms = [];
+  const harnessResult = harness({
+    rounds: [
+      { content: '', toolCalls: [call('c1', 'edit_file', { path: '/etc/nginx/nginx.conf', search: '1024', replace: '4096' })] },
+      { content: '已改好' },
+    ],
+    onExec: (req, n) => {
+      if (req.tool !== 'edit_file') return { status: 'done', output: 'ok' };
+      // stage 只在请求顶层：args.stage 存在就是协议错位，直接失败（这才是真实 Rust 的行为）。
+      if (req.stage === 'preview') {
+        return {
+          status: 'needs-confirm', path: '/etc/nginx/nginx.conf', mode: '0644',
+          oldSha: 'oldsha', newSha: 'newsha', backup: '/etc/nginx/nginx.conf.bak',
+          added: 1, removed: 1, diff: [{ kind: 'del', ln: 4, text: '1024' }, { kind: 'add', ln: 4, text: '4096' }],
+        };
+      }
+      return {
+        status: 'done', path: '/etc/nginx/nginx.conf', writtenSha: 'newsha',
+        previousSha: 'oldsha', mode: '0644', backup: '/etc/nginx/nginx.conf.bak',
+        output: '已写入',
+      };
+    },
+    adapter: {
+      requestDiffConfirm: async (p) => {
+        confirms.push(p);
+        return { decision: 'run' };
+      },
+      stepWritten: (s, res) => written.push(res),
+    },
+  });
+  // runAgentTurn 的 ctx 需要 onEditWritten，harness 的 ...rest 透传
+  harnessResult.ctx.onEditWritten = ({ res }) => written.push(res);
+  await runAgentTurn(harnessResult.ctx);
+
+  const callsReq = harnessResult.execs.filter((e) => e.tool === 'edit_file');
+  assert.equal(callsReq.length, 2, '必须先预览再写入');
+  assert.equal(callsReq[0].stage, 'preview');
+  assert.equal(callsReq[1].stage, 'apply');
+  assert.ok(!('stage' in callsReq[0].args) && !('stage' in callsReq[1].args), 'stage 不得塞进 args');
+  assert.equal(callsReq[1].expectedOldSha, 'oldsha');
+  assert.equal(callsReq[1].expectedNewSha, 'newsha');
+  assert.equal(confirms.length, 1, '写盘前必须有且只有一张审阅卡');
+  assert.equal(written.length, 2, 'stepWritten 与 onEditWritten 都要收到落定结果');
+  const toolMsg = harnessResult.thread.history.find((m) => m.role === 'tool');
+  assert.ok(String(toolMsg.content).includes('路径 /etc/nginx/nginx.conf'));
+  assertPaired(harnessResult.thread.history);
+});
+
+test('edit_file：用户跳过则不写入，也不会自动重试', async () => {
+  const h = harness({
+    rounds: [
+      { content: '', toolCalls: [call('c1', 'edit_file', { path: '/etc/redis.conf', startLine: 3, endLine: 3, content: 'port 6380' })] },
+      { content: '好的' },
+    ],
+    onExec: (req) => (req.stage === 'preview'
+      ? { status: 'needs-confirm', path: '/etc/redis.conf', mode: '0600', oldSha: 'a', newSha: 'b', backup: '/etc/redis.conf.bak', diff: [] }
+      : { status: 'error', code: 'failed', message: '不应写入' }),
+    adapter: { requestDiffConfirm: async () => ({ decision: 'skip' }) },
+  });
+  await runAgentTurn(h.ctx);
+  const editCalls = h.execs.filter((e) => e.tool === 'edit_file');
+  assert.equal(editCalls.length, 1, '跳过之后不能再发 apply');
+  assert.equal(editCalls[0].stage, 'preview');
+  const msg = h.thread.history.find((m) => m.role === 'tool');
+  assert.match(String(msg.content), /拒绝写入/);
 });

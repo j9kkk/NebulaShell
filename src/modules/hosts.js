@@ -1065,6 +1065,9 @@ export function openHostModal(host) {
   toggleJumpMenu(false);
 
   $('#host-initcmd').value = host && host.initcmd ? host.initcmd : '';
+  if ($('#host-ops-note')) {
+    $('#host-ops-note').value = host && typeof host.opsNote === 'string' ? host.opsNote : '';
+  }
   $('#host-sessionlog').value = (host && host.sessionLog) || 'default';
   updateSessionLogHint();
 
@@ -1186,6 +1189,7 @@ export async function saveHostModal() {
     group: $('#host-group').value.trim(),
     jumpIds: [...currentJumpIds],
     initcmd: protocol === 'rdp' ? '' : $('#host-initcmd').value.trim(),
+    opsNote: ($('#host-ops-note')?.value || '').trim(),
     sessionLog: $('#host-sessionlog') ? $('#host-sessionlog').value : 'default',
     aiAccess: $('#host-aiaccess') ? $('#host-aiaccess').value : undefined,
   };

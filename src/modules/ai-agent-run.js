@@ -875,6 +875,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       address: hostAddr ? `${hostAddr} · ${user}` : user,
       // 主机标签带进系统提示词(生产标签会换来更保守的操作约束)
       tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
+      // 运维备注（可选短文本）同样注入 buildHostSystemPrompt：时间窗/验证步骤是硬约束。
+      opsNote: typeof h.opsNote === 'string' ? h.opsNote.trim() : '',
       unreachable: !!errReason || !s,
       errorText: errReason || (!s ? '未连接' : ''),
       session: s,
@@ -898,6 +900,19 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       unreachableEntries.push(entry);
     }
   }
+
+  /// 会话在回合中途被静默重连后，hostIndex 里的记录还是旧 sessionId：
+  /// 后面的回滚 / 撤销按钮拿着旧 id 只会拿到 session_gone。这里同步刷新快照。
+  const syncHostIndex = (hostKey, sessionId) => {
+    const key = String(hostKey || '').trim().toLowerCase();
+    if (!key || !sessionId) return;
+    for (const rec of hostIndex.values()) {
+      if (rec && String(rec.hostKey || '').toLowerCase() === key) {
+        rec.sessionId = sessionId;
+        rec.status = 'connected';
+      }
+    }
+  };
 
   // 多机回合：消息区顶部 1 行作用域声明（单机不占地方）。
   if (runScope.length > 1) {
@@ -1150,6 +1165,49 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       redrawTargetMenu();
       return ok;
     },
+    // edit_file 落定态的「撤销修改」：回滚 IPC 与工具调用共用同一轮 runScope / 会话白名单。
+    // 回滚成功后补一条 thread.entries，切回历史会话仍能看到「已回滚」而不是一条悬空的写入。
+    // 会话可能在写入后被静默重连（拿到新 sessionId）：每次都重新解析，并像 execTool 一样
+    // 在 session_gone 时强制重连重试一次，否则「撤销修改」在真实环境里会直接失败。
+    onRollbackEdit: async ({ step, written }) => {
+      const wantedHost = step?.hostName || step?.args?.host;
+      const target = resolveExecSession({ args: { host: wantedHost } });
+      if (target.error) return { status: 'error', message: target.error };
+      const rollback = async (sessionId) => {
+        if (sessionId && !allowedIds.includes(sessionId)) allowedIds.push(sessionId);
+        return api('ai:rollback-edit', {
+          sessionId,
+          hostKey: target.hostKey,
+          path: written.path,
+          writtenSha: written.writtenSha,
+          runScope,
+          linkedSessions: allowedIds,
+        });
+      };
+      let res = null;
+      try {
+        res = await rollback(target.sessionId);
+        if (res && (res.code === 'session_gone' || res.code === 'host_not_linked')) {
+          const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
+          if (revived?.ok && revived.sessionId) {
+            syncHostIndex(target.hostKey, revived.sessionId);
+            res = await rollback(revived.sessionId);
+          }
+        }
+      } catch (e) {
+        return { status: 'error', message: e?.message || String(e) };
+      }
+      if (res?.status === 'done') {
+        recordThreadEntry(thread, {
+          kind: 'tool',
+          name: 'edit_file',
+          command: `回滚 ${written.path}`,
+          text: `已恢复 ${written.path} 的原文件与权限（SHA256 ${String(res.restoredSha || '').slice(0, 12)}…）`,
+        });
+        refreshThreadUi();
+      }
+      return res;
+    },
   });
 
   const resolveExecSession = (req) => {
@@ -1184,8 +1242,13 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           error: `越界拒绝：主机「${cleanWanted}」不在本会话允许范围（${connectedScopeNames.join('、') || '无'}）内，已拒绝连接与执行。`,
         };
       }
+      // hostIndex 是回合开始时的快照：会话中途被静默重连后它记的还是旧 sessionId。
+      // 优先用实时链接里的当前会话，快照只作兜底（回滚/撤销按钮同样走这里）。
+      const live = connectedSessionForKey(link.hostKey);
+      const sessionId = live?.sessionId || link.sessionId;
+      if (live?.sessionId) syncHostIndex(link.hostKey, live.sessionId);
       return {
-        sessionId: link.sessionId,
+        sessionId,
         hostKey: link.hostKey,
         hostName: link.hostName,
       };
@@ -1255,6 +1318,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           if (revived?.ok && revived.sessionId && revived.sessionId !== target.sessionId) {
             target.sessionId = revived.sessionId;
             if (!allowedIds.includes(revived.sessionId)) allowedIds.push(revived.sessionId);
+            // hostIndex 快照也要跟着换：否则「撤销修改」/后续调用的会话解析还指着旧 id。
+            syncHostIndex(target.hostKey, revived.sessionId);
             res = await send(revived.sessionId);
           }
           if (res && GONE.has(res.code)) demoteHost(target.hostKey, res.message);
@@ -1269,6 +1334,15 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       },
       cancelTool: (toolRunId) => api('ai:tool-cancel', { toolRunId }),
       readTerminal: (lines) => readTerminalLines(state.sessions?.get?.(session?.sessionId) || session, lines),
+      // edit_file 写入成功后把落定结果写进 thread.entries（双轨持久化，切回历史仍可见）。
+      onEditWritten: ({ res }) => {
+        recordThreadEntry(thread, {
+          kind: 'tool',
+          name: 'edit_file',
+          command: `写入 ${res.path}`,
+          text: `已写入 ${res.path}（权限 ${res.mode || '—'}），已备份 ${res.backup}，SHA256 ${String(res.writtenSha || '').slice(0, 12)}…`,
+        });
+      },
       adapter: {
         ...baseAdapter,
         stepStart: (step) => {

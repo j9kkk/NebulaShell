@@ -330,6 +330,7 @@
                   <span id="ai-scope-name" class="ai-scope-name">未选主机</span>
                   <!-- 极窄档（面板 <294px）只留「N 台」，由容器查询切换 -->
                   <span id="ai-scope-short" class="ai-scope-short" hidden>未选主机</span>
+                  <span id="ai-scope-tag" class="ai-scope-tag" hidden></span>
                   <span id="ai-scope-status" class="ai-scope-status" hidden></span>
                   <span class="ai-scope-caret mi" data-icon="chevronDown" aria-hidden="true"></span>
                 </button>
@@ -780,6 +781,10 @@
           </div>
           <div id="host-tags-menu" class="tag-menu hidden"></div>
           <input id="host-tags" type="hidden" />
+        </div>
+        <label for="host-ops-note">运维备注</label>
+        <div class="form-row" id="row-ops-note">
+          <textarea id="host-ops-note" rows="2" maxlength="500" placeholder="可选，例如：生产主网关，修改 nginx 须先 nginx -t 并避开 19:00 流量峰"></textarea>
         </div>
       </div>
       <div class="modal-actions">

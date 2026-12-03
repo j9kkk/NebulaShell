@@ -86,6 +86,7 @@ impl ImportIssue {
             "protocol" | "sessionLog" | "aiAccess" => "E_ENUM",
             "domain" => "E_DOMAIN",
             "tags" => "E_TAGS",
+            "opsNote" => "E_NOTE",
             "password" | "privateKey" | "passphrase" => "E_CRED",
             "cloud" => "E_CLOUD",
             "id" => {
@@ -516,6 +517,22 @@ pub fn validate_items(text: &str, items: &[Value], version: u64) -> Vec<ImportIs
             }
         }
 
+        if !item["opsNote"].is_null() {
+            match item["opsNote"].as_str() {
+                None => push("opsNote", "运维备注必须是字符串".to_string()),
+                Some(n) if n.chars().count() > 500 => {
+                    push("opsNote", "运维备注过长（上限 500 个字符）".to_string())
+                }
+                Some(n)
+                    if n.chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
+                {
+                    push("opsNote", "运维备注不能包含不可见控制字符".to_string())
+                }
+                Some(_) => {}
+            }
+        }
+
         for field in ["password", "privateKey", "passphrase"] {
             if !item[field].is_null() && !item[field].is_string() {
                 push(
@@ -697,7 +714,7 @@ fn duplicate_key(item: &Value) -> Option<String> {
         names.join("\u{1f}")
     };
     Some(format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         endpoint,
         item["protocol"].as_str().unwrap_or("ssh"),
         item["domain"].as_str().unwrap_or("").trim(),
@@ -709,6 +726,7 @@ fn duplicate_key(item: &Value) -> Option<String> {
         list("tags"),
         item["sessionLog"].as_str().unwrap_or(""),
         item["aiAccess"].as_str().unwrap_or(""),
+        item["opsNote"].as_str().unwrap_or(""),
         list("jumpIds"),
         cloud_key(item).unwrap_or_default()
     ))

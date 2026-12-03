@@ -2030,6 +2030,7 @@ pub async fn nebula_invoke(
         "ai:tool-exec" => ok(crate::ai_tools::tool_exec(&app, &state, &payload).await),
         "ai:tool-cancel" => ok(crate::ai_tools::tool_cancel(&payload)),
         "ai:tool-audit" => ok(crate::ai_tools::tool_audit(&state, &payload)),
+        "ai:rollback-edit" => ok(crate::ai_tools::rollback_edit(&state, &payload).await),
         "ai:guard-classify" => ok(crate::ai_tools::guard_classify(&payload)),
 
         // ---- AI 会话历史 / 路径守卫 / 凭据脱敏 ----

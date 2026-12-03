@@ -8,7 +8,7 @@ import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 
 const TOOL_ICONS = {
   exec: 'terminal', read_terminal: 'terminal', read_file: 'file', tail_file: 'file', search_file: 'zoom',
-  list_dir: 'folder', file_size: 'info', read_journal: 'listChecks', host_info: 'info',
+  list_dir: 'folder', file_size: 'info', read_journal: 'listChecks', host_info: 'info', edit_file: 'file',
 };
 const LOG_MAX = 200_000;
 
@@ -40,8 +40,46 @@ export function stepTitle(step) {
     case 'read_journal': return ['读取系统日志', [a.unit, a.since, a.grep].filter(Boolean).join(' · ')];
     case 'host_info': return ['识别主机环境', ''];
     case 'read_terminal': return ['读取终端', a.lines ? `最近 ${a.lines} 行` : '最近输出'];
+    case 'edit_file': return ['修改配置', a.path || ''];
     default: return [step.tool, ''];
   }
+}
+
+/// 中间省略的路径渲染：目录可省略、文件名完整（.ai-step-dir 可收缩，.ai-step-file 不收缩）。
+/// 尾部一律截断会把 nginx.conf 这类关键文件名吞掉，运维看步骤头就是要认文件名。
+const PATH_TOOLS = new Set(['read_file', 'tail_file', 'search_file', 'list_dir', 'file_size', 'edit_file']);
+
+function splitPath(path) {
+  const s = String(path || '');
+  const i = s.lastIndexOf('/');
+  if (i <= 0) return { dir: '', file: s };
+  return { dir: s.slice(0, i + 1), file: s.slice(i + 1) };
+}
+
+function paintDetail(detailEl, step, detail) {
+  detailEl.title = detail || '';
+  detailEl.replaceChildren();
+  const path = String(step?.args?.path || '');
+  if (!PATH_TOOLS.has(step?.tool) || !path) {
+    if (detail) detailEl.textContent = detail;
+    return;
+  }
+  const { dir, file } = splitPath(path);
+  if (dir) detailEl.append(el('span', 'ai-step-dir', dir));
+  detailEl.append(el('span', 'ai-step-file', file));
+  const extra = detail.startsWith(path) ? detail.slice(path.length) : '';
+  if (extra) detailEl.append(el('span', 'ai-step-note', extra));
+}
+
+function shortSha(sha, keep = 12) {
+  const s = String(sha || '');
+  return s ? s.slice(0, keep) + '…' : '—';
+}
+
+function baseName(path) {
+  const s = String(path || '');
+  const i = s.lastIndexOf('/');
+  return i >= 0 ? s.slice(i + 1) : s;
 }
 
 function fmtSecs(ms) {
@@ -108,7 +146,7 @@ export function createAiNoticeElement({ kind = '', level = 'info', iconName = 'z
   return row;
 }
 
-export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunAndAuto, canAllow, onAllowAlways, audit, canUseSaved, onReconnectHost }) {
+export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunAndAuto, canAllow, onAllowAlways, audit, canUseSaved, onReconnectHost, onRollbackEdit }) {
   const steps = new Map();
 
   const stateText = (refs, text, cls = '') => {
@@ -193,7 +231,8 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       const title = el('span', 'ai-step-title');
       const hostBadge = el('span', 'ai-step-host');
       applyStepHostBadge(hostBadge, step);
-      const detailEl = el('code', 'ai-step-detail', detail);
+      const detailEl = el('code', 'ai-step-detail');
+      paintDetail(detailEl, step, detail);
       title.append(hostBadge, el('span', 'ai-step-verb', verb), detailEl);
       const state = el('span', 'ai-step-state', '进行中…');
       head.append(ic, title, state);
@@ -244,7 +283,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     stepUpdate(step) {
       const refs = steps.get(step.id);
       if (!refs) return;
-      refs.detailEl.textContent = stepTitle(step)[1];
+      paintDetail(refs.detailEl, step, stepTitle(step)[1]);
       applyStepHostBadge(refs.hostBadge, step);
     },
 
@@ -492,6 +531,158 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       });
     },
 
+    /// edit_file 的 Diff 审阅卡：带行号红删绿增 + 权限/.bak 声明 + 「确认写入 / 跳过」。
+    /// 无论执行档位（手动/自动/托管），这张卡都必须出现 —— 写盘永远要人工点头。
+    requestDiffConfirm(p) {
+      const refs = steps.get(p.step?.id);
+      if (!refs) return Promise.resolve({ decision: 'skip' });
+      return new Promise((resolve) => {
+        const card = el('div', 'ai-confirm ai-confirm-diff');
+        card.tabIndex = -1;
+        card.setAttribute('role', 'group');
+        refs.root.dataset.confirm = 'true';
+
+        const hostName = String(p.host || p.step?.hostName || p.step?.args?.host || '').replace(/^@/, '').trim();
+        const hostMeta = (Array.isArray(p.scopeHosts) ? p.scopeHosts : [])
+          .find((h) => h && String(h.name || h.hostKey || '').toLowerCase() === hostName.toLowerCase()) || {};
+        const tags = Array.isArray(hostMeta.tags) ? hostMeta.tags.map((t) => String(t).trim().toLowerCase()) : [];
+        const isProd = tags.some((t) => /^(prod|prd|production|生产|线上|正式)$/.test(t));
+        const user = String(hostMeta.username || hostMeta.host?.username || '').toLowerCase();
+
+        // 标题行严格单行（图标不收缩 + 标题省略）：260px 下图标不能孤立占首行、标题不能掉第二行。
+        // 徽标（prod/root/@host）单独一行，整行可换行但每个徽标自身不折裂。
+        const head = el('div', 'ai-confirm-head');
+        head.innerHTML = icon('file', { size: 14 });
+        head.append(el('span', 'ai-confirm-title', '配置修改 Diff 审阅'));
+        const badges = el('div', 'ai-confirm-badges');
+        if (isProd) badges.append(el('span', 'ai-step-tag danger', 'prod'));
+        if (user === 'root') badges.append(el('span', 'ai-step-tag danger', 'root'));
+        if (hostName) badges.append(el('span', 'ai-confirm-host-tag', '@' + hostName));
+
+        // 元信息按「标签 + 值」成对换行，不用独立 `·` 分隔符 —— 窄宽下不会出现孤零零一个点。
+        const metaItem = (label, value) => {
+          const it = el('span', 'ai-diff-meta-item');
+          it.append(el('span', 'ai-diff-meta-label', label), el('span', 'ai-diff-meta-value', value));
+          return it;
+        };
+        const meta = el('div', 'ai-confirm-meta');
+        meta.append(metaItem('权限', p.mode || '—'));
+        const backupItem = metaItem('自动备份', baseName(p.backup));
+        backupItem.title = `写入前自动备份到 ${p.backup || '同目录 .bak'}（回滚用）`;
+        meta.append(backupItem);
+        const shaRow = el('div', 'ai-confirm-meta ai-confirm-meta-sha');
+        shaRow.append(el('span', 'ai-diff-meta-label', 'SHA256'));
+        const shaText = el('code', 'ai-diff-meta-hash', `${shortSha(p.oldSha, 8)} → ${shortSha(p.newSha, 8)}`);
+        shaText.title = `写前 ${p.oldSha || '—'}\n写后 ${p.newSha || '—'}`;
+        shaRow.append(shaText);
+
+        const box = el('div', 'ai-diff-box');
+        for (const row of Array.isArray(p.diff) ? p.diff : []) {
+          const line = el('div', 'diff-line ' + (row.kind === 'del' ? 'del' : 'add'));
+          line.append(
+            el('span', 'diff-ln', String(row.ln ?? '')),
+            el('span', 'diff-code', (row.kind === 'del' ? '- ' : '+ ') + String(row.text ?? '')),
+          );
+          box.append(line);
+        }
+        // 长行在窄面板里只能横滚：右侧渐隐 + 滚动条一起提示「还有内容」，滚到末尾渐隐消失。
+        const wrap = el('div', 'ai-diff-wrap');
+        wrap.append(box);
+        const syncScrollHint = () => {
+          const more = box.scrollWidth - box.clientWidth - Math.round(box.scrollLeft || 0);
+          if (more > 2) wrap.classList.add('is-scrollable');
+          else wrap.classList.remove('is-scrollable');
+        };
+        box.addEventListener('scroll', syncScrollHint, { passive: true });
+
+        const actions = el('div', 'ai-confirm-actions');
+        const run = btn(null, 'btn primary');
+        run.innerHTML = icon('play', { size: 12 }) + '<span>确认写入</span>';
+        const skip = btn('跳过', 'btn ghost');
+        actions.append(run, skip);
+
+        card.append(head);
+        if (badges.children.length) card.append(badges);
+        card.append(meta, shaRow);
+        if (p.truncated) card.append(el('div', 'ai-confirm-hint', 'Diff 过长，仅展示前面的修改行'));
+        card.append(wrap, actions);
+        const onAbort = () => done(null, '已中止');
+        let ro = null;
+        function done(decision, note) {
+          p.signal?.removeEventListener?.('abort', onAbort);
+          ro?.disconnect();
+          settleCard(refs, note, decision?.decision === 'skip' ? 'muted' : '');
+          refs.root.dataset.confirm = 'false';
+          resolve(decision);
+        }
+        p.signal?.addEventListener?.('abort', onAbort, { once: true });
+        run.addEventListener('click', () => done({ decision: 'run' }, '已确认写入'));
+        skip.addEventListener('click', () => done({ decision: 'skip' }, '已跳过'));
+        card.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') { e.preventDefault(); done({ decision: 'skip' }, '已跳过'); }
+        });
+        attachCard(refs, card, run);
+        // 卡片挂上后才量得到 overflow；面板拉宽/收窄同样要重算横滚提示。
+        syncScrollHint();
+        if (typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(syncScrollHint);
+          ro.observe(wrap);
+        }
+      });
+    },
+
+    /// 写入成功：步骤切换为「已写入」落定态 + `.ai-rollback-bar` 撤销按钮。
+    stepWritten(step, res) {
+      const refs = steps.get(step.id);
+      if (!refs) return;
+      clearTicker(refs);
+      refs.stopBtn?.remove();
+      refs.root.dataset.status = 'ok';
+      refs.root.dataset.confirm = 'false';
+      stateText(refs, '已写入', 'ok');
+      setPending?.(false);
+      const bar = el('div', 'ai-rollback-bar');
+      const note = el('span', 'ai-rollback-note', `已备份 ${baseName(res.backup)} · SHA256 校验通过`);
+      note.title = `${res.path}\n备份：${res.backup}\n写入后 SHA256：${res.writtenSha || ''}`;
+      const undo = btn(null, 'btn small danger');
+      undo.innerHTML = icon('rotate', { size: 11 }) + '<span>撤销修改</span>';
+      undo.title = '从 .bak 恢复原文件内容与权限（回滚前会再次校验 SHA256）';
+      undo.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (undo.disabled) return;
+        undo.disabled = true;
+        undo.innerHTML = '<span>回滚中…</span>';
+        let out = null;
+        try {
+          out = await onRollbackEdit?.({
+            step,
+            written: { path: res.path, writtenSha: res.writtenSha, backup: res.backup, mode: res.mode },
+          });
+        } catch (err) {
+          out = { status: 'error', message: err?.message || String(err) };
+        }
+        if (out?.status === 'done') {
+          refs.root.dataset.status = 'ok';
+          stateText(refs, '已回滚', 'muted');
+          const doneBar = el('div', 'ai-rollback-bar rolled');
+          const doneNote = el('span', 'ai-rollback-note', '已恢复原文件与权限（SHA256 ');
+          doneNote.append(el('code', 'ai-rollback-sha', shortSha(out.restoredSha)), el('span', null, '）'));
+          doneNote.title = `${res.path}\n回滚后 SHA256：${out.restoredSha || ''}`;
+          doneBar.append(doneNote);
+          refs.card.replaceChildren(doneBar);
+          onGrow?.();
+          return;
+        }
+        undo.disabled = false;
+        undo.innerHTML = icon('rotate', { size: 11 }) + '<span>撤销修改</span>';
+        note.textContent = '回滚失败：' + (out?.message || '未知错误');
+        note.classList.add('bad');
+      });
+      bar.append(note, undo);
+      refs.card.replaceChildren(bar);
+      onGrow?.();
+    },
+
     requestSudoPassword(p) {
       const refs = steps.get(p.step?.id);
       if (!refs) return Promise.resolve(null);
@@ -632,7 +823,9 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       const label = (e) => {
         if (e.decision === 'skipped') return '已跳过';
         if (e.status === 'aborted') return '已中止';
-        if (e.status === 'error') return '失败';
+        if (e.decision === 'written') return '已写入';
+        if (e.status === 'error') return String(e.cmd || '').startsWith('edit_file ') ? '写入失败' : '失败';
+        if (String(e.cmd || '').startsWith('edit_file ')) return '未写入';
         return '退出码 ' + (e.exitCode ?? '—') + (e.decision === 'edited' ? '（命令已修改）' : '');
       };
       for (const e of execs) {
@@ -1032,6 +1225,19 @@ export function updateTargetBar(view) {
     } else {
       status.textContent = '';
     }
+  }
+
+  // 环境徽标：独立于实时连接状态圆点（#ai-scope-status 的 --ok-color/--danger 语义）。
+  // 范围内只要有 prod/生产标签的主机就挂一枚，绝不占用/改写状态点的颜色与文案。
+  const envTag = $('#ai-scope-tag');
+  if (envTag) {
+    const tagsOf = (h) => (Array.isArray(h?.tags) ? h.tags.map((t) => String(t).trim().toLowerCase()) : []);
+    const isProd = (Array.isArray(view.hosts) ? view.hosts : [])
+      .some((h) => tagsOf(h).some((t) => /^(prod|prd|production|生产|线上|正式)$/.test(t)));
+    const showTag = !isEmpty && isProd;
+    envTag.hidden = !showTag;
+    envTag.textContent = showTag ? 'prod' : '';
+    envTag.title = showTag ? '范围内包含生产主机（标签含生产类标记）：写操作会更保守' : '';
   }
 }
 

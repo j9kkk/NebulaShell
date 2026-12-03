@@ -1,7 +1,7 @@
 // AI 主机工具循环（纯逻辑，依赖全部注入，不碰 DOM）。
 // 一个回合 = 用户消息 → 若干轮「模型输出 → 执行工具 → 回填结果」→ 模型给出结论。
 // 历史只写线程对象本身（thread.history，中立格式），不得写 state.aiHistory/aiReq 视图。
-import { AI_AGENT_TOOLS, AI_EXEC_TOOL } from '../shared/ai-tools-schema.js';
+import { AI_AGENT_TOOLS, AI_EXEC_TOOL, AI_EDIT_TOOL } from '../shared/ai-tools-schema.js';
 import { AI_SYSTEM_PROMPT_BASE } from '../shared/ai-presets.js';
 
 const KNOWN_TOOLS = new Set(AI_AGENT_TOOLS.map((t) => t.name));
@@ -32,6 +32,7 @@ export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMod
       + (h.group ? `（目录：${h.group}）` : '')
       + (h.address ? ` [${h.address}]` : '')
       + (tagsOf(h).length ? `（标签：${tagsOf(h).join('/')}）` : '')
+      + (h.opsNote ? `（运维备注：${String(h.opsNote).replace(/\s*\n\s*/g, ' ')}）` : '')
       + (h.unreachable ? `（不可达：${h.errorText || '连接超时'}）` : '')
     )).join('；') + '。可根据用户的自然语言描述（如地区、目录、环境、角色、标签）匹配范围内的目标主机；若指令未指明目标且无法从范围唯一判定，必须先向用户反问确认，不得盲猜。严禁连接或操作上述允许范围之外的任何主机。'
     : '';
@@ -42,7 +43,8 @@ export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMod
   const prodLine = prodHosts.length
     ? `生产环境约束：${prodHosts.map((h) => h.name || h.hostId).join('、')} 属于生产（标签含生产类标记）。` +
       '对这些主机的任何写操作必须先做只读确认（现状快照、目标路径、影响面），给出可回滚方案并取得用户明确同意后才执行；' +
-      '禁止执行不可逆或影响在线的操作（重启关键服务、清空数据、改防火墙/SSH 配置、批量删除），除非用户逐条确认并接受风险。'
+      '禁止执行不可逆或影响在线的操作（重启关键服务、清空数据、改防火墙/SSH 配置、批量删除），除非用户逐条确认并接受风险。' +
+      '这些主机若带「运维备注」，备注中的时间窗、验证步骤（如 nginx -t）与发布纪律属于硬约束，必须逐条遵守并写进执行计划。'
     : '';
   const mentionLabels = Array.isArray(mentions)
     ? mentions.map((m) => {
@@ -68,6 +70,8 @@ export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMod
       ...extraLines,
       execMode === 'auto' ? `${modeLine}多主机模式下每条命令都单独确认，不能设为总是允许。` : modeLine,
       '要覆盖所有已链接主机时，对每台主机分别调用工具（带上各自的 host），逐台取结果再汇总；不要只查一台就下结论，也不要用一条命令跨主机执行。',
+      '多机排查结束后，默认用「按主机对齐」的 Markdown 对比表汇总（首列为检查项，其余每列一台主机），状态列固定写成 ✓ 成功 / ⚠ 跳过 / ✕ 不可达；任何未执行、被跳过或不可达的主机都必须在表里点名并写明原因，不能只汇报成功的主机。',
+      '修改配置文件必须逐台调用 edit_file（每次只带一台 host），严禁用一次调用或多个 path 覆盖多台；每台主机的 Diff 审阅卡、.bak 备份与 SHA256 校验相互独立，逐台由用户确认。',
       '只读工具（host_info、read_file、tail_file、search_file、list_dir、file_size、read_journal）与 exec 一样接受 host 参数，' +
         '查哪台就把 host 设成哪台；省略 host 则作用于默认主机。',
       '工作方式：先用只读方式调查清楚再动手，不要凭空猜测；大文件先用 file_size 看大小，再用 tail_file/search_file 定位，不要整份读取。',
@@ -90,6 +94,7 @@ export function buildHostSystemPrompt({ hostName, user, isRoot, os, cwd, execMod
     modeLine,
     '工作方式：先用只读工具（read_file、tail_file、search_file、read_journal、list_dir、read_terminal）调查清楚再动手，不要凭空猜测；' +
       '大文件先用 file_size 看大小，再用 tail_file/search_file 定位，不要整份读取。',
+    '修改配置优先用 edit_file：它会先给出带行号的 Diff 预览，用户确认后才写入，写入前自动备份为 <路径>.bak 并保留原权限，之后可一键回滚；不要用 sed -i、cat > 这类黑盒写法改配置文件。',
     '每次 exec 都是一个全新的 shell：cd、export 不会延续到下一次，需要时写成一条组合命令或使用 cwd 参数。一次 exec 只做一件事。',
     '用户拒绝某条命令时，不要换一种写法重试同一操作；说明原因并询问用户，或调整方案。',
     '依赖用户 shell 环境（nvm、conda、venv 等）或需要交互输入的命令无法通过 exec 执行，改为给出代码块让用户在自己的终端里运行。',
@@ -162,6 +167,10 @@ export function formatToolResult(tool, args, res) {
   if (tool === AI_EXEC_TOOL) {
     head.push(`退出码 ${r.exitCode ?? (r.signal ? '无（信号 ' + r.signal + '）' : '未知')}`);
     if (r.durationMs != null) head.push(`耗时 ${(r.durationMs / 1000).toFixed(1)} 秒`);
+  }
+  if (tool === AI_EDIT_TOOL) {
+    if (r.path) head.push(`路径 ${r.path}` + (r.mode ? ` · 权限 ${r.mode}` : '') + (r.backup ? ` · 备份 ${r.backup}` : ''));
+    if (r.writtenSha) head.push(`写入后 SHA256 ${r.writtenSha}`);
   }
   if (r.truncated) head.push(`输出过长，只保留首尾（原始 ${r.originalBytes ?? '?'} 字节）`);
   const m = r.meta || {};
@@ -345,6 +354,60 @@ export async function runAgentTurn(ctx) {
     return edited ? '实际执行：' + cmd + '\n' + content : content;
   }
 
+  /// edit_file：预演 Diff → 行内确认卡 → 校验 SHA256 写入 → 落定态（撤销按钮）。
+  /// 与 exec 的区别：无论手动/自动/托管档都必须经过人工确认卡，绝不静默写盘。
+  /// stage 必须放请求顶层（Rust 只读 payload.stage）；塞进 args 会被后端判协议错误。
+  async function runEditFile(step, args) {
+    // stage 是协议字段：模型偶尔会在参数里编一个，转发前剥掉，避免污染 args / 触发协议校验。
+    const spec = { ...args };
+    delete spec.stage;
+    let res = await exec(step, { tool: AI_EDIT_TOOL, stage: 'preview', args: spec });
+    for (let round = 0; round < 4 && !aborted(); round += 1) {
+      if (res.status !== 'needs-confirm') break;
+      const answer = await untilAbort(adapter.requestDiffConfirm?.({
+        ...res,
+        step,
+        args: spec,
+        signal,
+        ...(ctx.scopeHosts ? { scopeHosts: ctx.scopeHosts } : {}),
+      }), signal);
+      if (aborted()) break;
+      const d = answer || { decision: 'skip' };
+      if (d.decision !== 'run') {
+        finish(step, { status: 'skipped' });
+        execs.push({ cmd: `edit_file ${res.path}`, tier: 'danger', decision: 'skipped', ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}) });
+        adapter.audit?.({ cmd: `edit_file ${res.path}`, tier: 'danger', decision: 'skipped' });
+        return '用户拒绝写入这次文件修改。不要换一种写法重试同一处修改，先询问用户或调整方案。';
+      }
+      res = await exec(step, {
+        tool: AI_EDIT_TOOL,
+        stage: 'apply',
+        args: spec,
+        expectedOldSha: res.oldSha,
+        expectedNewSha: res.newSha,
+      });
+    }
+    if (aborted() && !['done', 'error', 'aborted'].includes(res.status)) res = { status: 'aborted', output: '' };
+    if (res.status === 'needs-confirm') {
+      res = { status: 'error', code: 'failed', message: '确认次数过多，文件未写入' };
+    }
+    trackScopeOutcome(step, args, res);
+    finish(step, res);
+    if (res.status === 'done') {
+      step.written = { path: res.path, writtenSha: res.writtenSha, backup: res.backup, mode: res.mode };
+      adapter.stepWritten?.(step, res);
+      ctx.onEditWritten?.({ step, args, res });
+    }
+    execs.push({
+      cmd: `edit_file ${res.path || args.path || ''}`,
+      tier: 'danger',
+      decision: res.status === 'done' ? 'written' : res.status,
+      status: res.status,
+      ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}),
+    });
+    return formatToolResult(AI_EDIT_TOOL, args, res);
+  }
+
   /// 只读工具：可在同一轮里并发（上限 5），互不依赖。
   const READ_ONLY_TOOLS = new Set(['read_file', 'tail_file', 'search_file', 'list_dir', 'file_size', 'read_journal', 'host_info']);
   const READ_CONCURRENCY = 5;
@@ -380,6 +443,7 @@ export async function runAgentTurn(ctx) {
       return formatToolResult(step.tool, args, res);
     }
     if (step.tool === AI_EXEC_TOOL) return runExec(step, args, opts);
+    if (step.tool === AI_EDIT_TOOL) return runEditFile(step, args);
     const res = await exec(step, { tool: step.tool, args });
     trackScopeOutcome(step, args, res);
     finish(step, res);
