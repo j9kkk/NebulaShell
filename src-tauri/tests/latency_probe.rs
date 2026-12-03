@@ -9,6 +9,10 @@
 // 真实 RTT = 2 × 单向延迟,是确定的;探测结果必须落在一个 RTT 附近,
 // 而不是两个。同时锁住"复用常驻通道"(第二次探测不该再开新通道),
 // 否则实现退化成每次重建通道就会重新引入那次多余的往返。
+//
+// 代理必须按**传播时延**建模(见 start_delay_proxy):SSH 包在线上本就会被
+// 拆成多段(mock 的 ssh2 在 chacha20-poly1305 下先写 4 字节加密包长、再写密文),
+// "每个读块各睡一个时延"的写法会让回程多付一个时延,把单次往返量成 3 倍。
 #![cfg(not(windows))]
 
 use nebulashell_lib::config::Store;
@@ -73,6 +77,16 @@ fn start_mock_sshd_opts(tag: &str, password: &str, cat_close_after: u32) -> Mock
 }
 
 /// 双向各延迟 ONE_WAY_MS 的 TCP 代理,把上游端口包一层"长链路"。
+///
+/// 延迟必须按**传播时延**建模,不能"读到一个块就睡一个时延、睡完再读下一个块":
+/// 后者会让块数放大端到端时延。一个 SSH 包在线上本来就常被拆成多段 ——
+/// mock 用的 ssh2 在 chacha20-poly1305 下把加密包长(4B)与密文分成两次 write,
+/// 回程因此变成两个读块,旧写法在回程付了 80ms,单次往返被量成 3 倍单向时延
+/// (实测 125ms),断言窗口(40–120ms)必然失败。这是量具缺陷,不是产品多一个往返。
+///
+/// 修法:读线程只负责把 (到达时刻, 数据) 按序塞进队列,写线程对每个块各自等到
+/// "到达时刻 + ONE_WAY_MS" 再写出。真实链路上各段并行传播、到达间隔不变,
+/// 所以分块/合并都不改变端到端时延;而"两个往返 = 2×RTT"的判别力完全保留。
 async fn start_delay_proxy(upstream: u16) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let port = listener.local_addr().unwrap().port();
@@ -84,48 +98,56 @@ async fn start_delay_proxy(upstream: u16) -> u16 {
             let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)).await else {
                 continue;
             };
-            let (mut cr, mut cw) = client.into_split();
-            let (mut sr, mut sw) = server.into_split();
-            let delay = Duration::from_millis(ONE_WAY_MS);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
-                loop {
-                    match cr.read(&mut buf).await {
-                        Ok(0) | Err(_) => {
-                            let _ = sw.shutdown().await;
-                            return;
-                        }
-                        Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            tokio::time::sleep(delay).await;
-                            if sw.write_all(&chunk).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
-                loop {
-                    match sr.read(&mut buf).await {
-                        Ok(0) | Err(_) => {
-                            let _ = cw.shutdown().await;
-                            return;
-                        }
-                        Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            tokio::time::sleep(delay).await;
-                            if cw.write_all(&chunk).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
+            // 两个方向都可能把同一个 SSH 包拆成多段写出(见上),段间隔必须只由
+            // 传播时延决定:Nagle 会把"先 4 字节、再 48 字节"的第二段压住等 ACK,
+            // 在回程凭空多出约 40ms(实测首个样本 126ms 就是这么来的)。
+            let _ = client.set_nodelay(true);
+            let _ = server.set_nodelay(true);
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            tokio::spawn(forward_with_delay(cr, sw));
+            tokio::spawn(forward_with_delay(sr, cw));
         }
     });
     port
+}
+
+/// 单方向按"到达时刻 + 固定传播时延"投递。块数不影响端到端时延,顺序由队列保证。
+async fn forward_with_delay<R, W>(mut reader: R, mut writer: W)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let delay = Duration::from_millis(ONE_WAY_MS);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(std::time::Instant, Vec<u8>)>();
+    let pump = tokio::spawn(async move {
+        while let Some((arrived, chunk)) = rx.recv().await {
+            let due = arrived + delay;
+            if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                tokio::time::sleep(wait).await;
+            }
+            if writer.write_all(&chunk).await.is_err() || writer.flush().await.is_err() {
+                return;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx
+                    .send((std::time::Instant::now(), buf[..n].to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    drop(tx);
+    let _ = pump.await;
 }
 
 fn tmp_store(tag: &str) -> Arc<Store> {
@@ -240,10 +262,10 @@ async fn probe_latency_keeps_working_across_repeated_calls() {
             .expect("探测应成功");
     }
     let total = started.elapsed();
-    // 每轮 ~1 个 RTT(复用);若每轮都重建通道则是 ~2 个 RTT 起步(实测约 4 倍,
-    // 因为建通道还要再付 channel_open + exec 确认两次往返)。
-    // 阈值取 2 倍:实测复用约 1.5 倍 RTT(代理分块的额外调度开销),
-    // 重建约 3.9 倍,两侧都有清晰间隔,不会因抖动误判。
+    // 每轮 ~1 个 RTT(复用);若每轮都重建通道,还要再付 channel_open + exec
+    // 确认两次往返(≥3 倍 RTT/轮),必然超预算。
+    // 阈值取 2 倍:实测复用 843ms(≈10.5 个往返:首轮建通道 + 每轮 1 个),
+    // 占预算(1.28s)66%,与"每轮重建"之间留有清晰间隔,不会因抖动误判。
     let budget = true_rtt * ROUNDS * 2;
     assert!(
         total < budget,
