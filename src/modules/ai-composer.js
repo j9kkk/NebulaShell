@@ -258,6 +258,10 @@ export function setComposerSegs(draft, el) {
     if (Array.isArray(root.children)) root.children.length = 0;
   }
   root.value = '';
+  // 重绘草稿(切线程 / 清空)时兜底清掉组合态标记:compositionend 若被跳帧吞掉,
+  // 残留的 data-composing 会让空态占位语永久不显示。
+  if (root.dataset) delete root.dataset.composing;
+  root.removeAttribute?.('data-composing');
 
   for (const s of segs) {
     if (!s) continue;
@@ -1343,9 +1347,15 @@ export function bindComposerEvents(el, {
 
   root.addEventListener('compositionstart', () => {
     isComposing = true;
+    // 组合起手就藏占位语:IME 预编辑文本在首个 input 之前就已在编辑器里,
+    // 只靠 data-empty 切换会有一帧「预编辑文字压在提示语上」的重影。
+    if (root.dataset) root.dataset.composing = '1';
+    root.setAttribute?.('data-composing', '1');
   });
   root.addEventListener('compositionend', () => {
     isComposing = false;
+    if (root.dataset) delete root.dataset.composing;
+    root.removeAttribute?.('data-composing');
     syncComposerState(root);
     checkMention();
     onInput?.();
