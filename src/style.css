@@ -5971,23 +5971,30 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 /* 键位被用户清空时徽章无内容:隐藏,避免渲染成空心小条 */
 .ai-reasoning-accel:empty { display: none; }
 
-.ai-reasoning-slider-wrap { position: relative; display: flex; align-items: center; --thumb-s: 22px; }
+.ai-reasoning-slider-wrap {
+  position: relative; display: flex; align-items: center;
+  --thumb-s: 22px;
+  /* 轨道相对 wrap 的左右内缩:轨道帽半径 9px 比滑块半径 11px 小 2px,
+     内缩 2px 后滑块在两端时圆心与轨道端帽圆心重合。
+     JS 只写滑块圆心相对 wrap 的 --fill 像素值,填充层宽度由这里减掉内缩,
+     避免 JS 混用 wrap/track 两套坐标基准(曾导致进度边沿比球心右移 2px)。 */
+  --track-inset: 2px;
+}
 /* 轨道本体:未走完的部分是灰色沟槽,走完的部分由 --fill 宽度的渐变层覆盖。
-   --fill 是滑块圆心位置(JS 每次同步),因此"轨道颜色随档位推进",与参考稿
-   一致:低/中/高档只见左侧绿色,最高档铺满绿→蓝渐变。
-   轨道比滑块矮,滑块略微探出轨道上下外缘。
-   左右各内缩 2px:轨道帽半径 9px 比滑块半径 11px 小 2px,内缩 2px 后滑块在
-   两端时圆心与轨道端帽圆心重合,既不露空白也不过冲。 */
+   --fill 是滑块圆心位置(JS 每次同步,相对 wrap 左缘),因此"轨道颜色随档位推进",
+   与参考稿一致:低/中/高档只见左侧绿色,最高档铺满绿→蓝渐变。
+   轨道比滑块矮,滑块略微探出轨道上下外缘。 */
 .ai-reasoning-track {
-  position: absolute; top: 0; bottom: 0; left: 2px; right: 2px;
+  position: absolute; top: 0; bottom: 0;
+  left: var(--track-inset); right: var(--track-inset);
   height: 18px; margin: auto 0;
   border-radius: var(--radius-pill);
   overflow: hidden;
   background: var(--reasoning-track-empty);
   box-shadow: var(--shadow-inset);
 }
-/* 已填充进度层:宽度 = 滑块圆心(--fill),随档位推进而变长。
-   配色按参考稿分两态:
+/* 已填充进度层:宽度 = 滑块圆心(--fill) - 轨道左内缩(--track-inset),
+   进度边沿因此逐帧贴合球心。配色按参考稿分两态:
    - 常态(低/中/高档):纯绿实体填充,右侧是灰色沟槽 —— 颜色不表达强度,
      长度表达;
    - 最高档(.is-max):整条铺满绿→青→蓝渐变,颜色本身成为"冲刺态"的信号。
@@ -5996,7 +6003,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .ai-reasoning-track::before {
   content: '';
   position: absolute; inset: 0 auto 0 0;
-  width: var(--fill, 0%);
+  width: calc(var(--fill, 0px) - var(--track-inset));
   border-radius: var(--radius-pill);
   background: var(--reasoning-color);
   transition: width var(--dur) var(--ease), background-color var(--dur) var(--ease);
@@ -6018,10 +6025,10 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .ai-reasoning-slider-wrap.is-max .ai-reasoning-max-paint { opacity: 1; }
 /* 无动画落位(菜单刚打开/切模型):进度条也别从 0 滚过去 */
 .ai-reasoning-slider-wrap.no-fill-anim .ai-reasoning-track::before { transition: none; }
-/* 最高档:整条轨道都点亮的渐变,粒子开始流动(见 .is-max) */
 /* 粒子:低档位是静止的小点(垫在渐变之上,表示刻度感);
-   只有最高档(.is-max)才让它们漂移 —— "思考在流动"是冲刺态的信号,
-   常态下动起来会喧宾夺主(参考稿只有最高档有动态)。 */
+   最高档(.is-max)只把粒子换成更亮的颜色,不启动任何动画 ——
+   已确认的原型明确要求最高档"渐变层只改变 opacity、粒子静止";
+   动起来的粒子会与轨道进度的采样竞争,制造视觉闪烁。 */
 .ai-reasoning-particle {
   position: absolute;
   left: var(--x); top: var(--y);
@@ -6033,12 +6040,6 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 }
 .ai-reasoning-slider-wrap.is-max .ai-reasoning-particle {
   background: var(--particle-strong);
-  animation: ai-particle-drift 3.4s ease-in-out infinite;
-  animation-delay: var(--delay);
-}
-@keyframes ai-particle-drift {
-  0%, 100% { transform: translate(-50%, -50%) scale(1); opacity: 0.55; }
-  50% { transform: translate(-50%, calc(-50% - 2px)) scale(1.25); opacity: 0.95; }
 }
 /* 可视 thumb:独立元素,档位切换(⌘T/点击轨道)时沿轨道平移过渡 ——
    原生 range 的 thumb 伪元素不支持 transition,只能靠它自己动。

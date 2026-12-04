@@ -486,10 +486,25 @@ test('防回归:思考强度档位标签只在模型名完整时显示,且不挤
   assert.match(fn[0], /indexOf\(effort\)\s*<=\s*0/, '关闭/最低档不应显示标签');
 
   const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
-  // 粒子动画只在最高档(.is-max)生效
+  // 粒子始终静止:最高档只换颜色,不启动任何动画(原型契约:渐变层只切 opacity)
   const partBlock = css.match(/\.ai-reasoning-particle \{[\s\S]*?\n\}/);
   assert.ok(partBlock, '找不到 .ai-reasoning-particle 规则');
-  assert.doesNotMatch(partBlock[0], /animation:/, '常态粒子不应有动画');
-  assert.match(css, /\.ai-reasoning-slider-wrap\.is-max \.ai-reasoning-particle \{[\s\S]*?animation:/,
-    '最高档(.is-max)才开启动画');
+  assert.doesNotMatch(partBlock[0], /animation:/, '粒子不应有动画');
+  const maxBlock = css.match(/\.ai-reasoning-slider-wrap\.is-max \.ai-reasoning-particle \{[\s\S]*?\n\}/);
+  if (maxBlock) assert.doesNotMatch(maxBlock[0], /animation:/, '最高档也不得给粒子启动动画');
+  assert.doesNotMatch(css, /ai-particle-drift/, '最高档粒子的漂移动画应已移除');
+});
+
+test('防回归:轨道进度填充宽度按轨道内缩换算(球心坐标不能直接当填充宽度)', async () => {
+  // 填充层是 .ai-reasoning-track 的子元素,而 --fill 是滑块圆心相对 wrap 左缘的位置;
+  // 轨道相对 wrap 左右各内缩 2px。直接把 --fill 当 width 会让进度边沿比球心右移 2px。
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  assert.match(css, /--track-inset:\s*2px/, '轨道内缩必须抽成 --track-inset 变量');
+  const trackBlock = css.match(/\.ai-reasoning-track \{[\s\S]*?\n\}/);
+  assert.ok(trackBlock, '找不到 .ai-reasoning-track 规则');
+  assert.match(trackBlock[0], /left:\s*var\(--track-inset\)/, '轨道左边必须使用 --track-inset');
+  const fillBlock = css.match(/\.ai-reasoning-track::before \{[\s\S]*?\n\}/);
+  assert.ok(fillBlock, '找不到 .ai-reasoning-track::before 规则');
+  assert.match(fillBlock[0], /width:\s*calc\(var\(--fill[^)]*\)\s*-\s*var\(--track-inset\)\)/,
+    '填充宽度必须用 calc(--fill - --track-inset),不能用 wrap 坐标直接当宽度');
 });

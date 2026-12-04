@@ -12,7 +12,8 @@
 // 3) 长中文显示名不撑开菜单,当前值区域单行省略且 title 给全文;
 // 4) 配置弹窗每档一行「只读 key + 可编辑显示名」:取消/Esc 丢弃草稿,保存才提交 labels,
 //    option.value 与 mapping 不被翻译,手动新增档位补上默认映射;
-// 5) 新增档位被选中后真的进入请求参数(ai:chat 的 ai.reasoningParams)。
+// 5) 轨道进度边沿与球心逐档贴合(≤0.5px);正常动效偏好下最高档粒子静止;
+// 6) 新增档位经保存/刷新后仍可选中,并真的进入请求参数(ai:chat 的 ai.reasoningParams)。
 //
 // 前置:npm run build:web(脚本会用 dist/,缺失时直接报错退出)
 // 用法:node e2e/reasoning-labels.browser.mjs
@@ -85,7 +86,16 @@ function mockSource(fixture, theme) {
 (function () {
   const fixture = ${JSON.stringify(fixture)};
   const calls = [];
-  let settings = {
+  // 写进 localStorage:reload 后 settings:get 能读回保存过的模型集合,
+  // 让「新增档位 → 保存 → 刷新 → 选中 → 发请求」走完整的持久化路径。
+  const STORE_KEY = '__nb_test_settings__';
+  const readStored = () => {
+    try { return JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); } catch { return null; }
+  };
+  const persist = () => {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch { /* 私隐模式忽略 */ }
+  };
+  let settings = readStored() || {
     ai: {
       provider: 'custom', protocol: 'openai', baseUrl: 'https://fake.example/v1',
       model: fixture.model, models: fixture.models, apiKeySet: true, maxThreads: 100,
@@ -102,6 +112,7 @@ function mockSource(fixture, theme) {
       if (channel === 'settings:get') return { ok: true, data: clone(settings) };
       if (channel === 'settings:save') {
         if (payload && payload.ai) settings = { ...settings, ai: { ...settings.ai, ...clone(payload.ai) } };
+        persist();
         return { ok: true, data: clone(settings) };
       }
       if (channel === 'hosts:list') return { ok: true, data: [] };
@@ -248,6 +259,14 @@ const GEO = () => {
       if (!fill) return null;
       return getComputedStyle(fill, '::before').width;
     })(),
+    fillWidthPx: (() => {
+      const fill = document.querySelector('.ai-reasoning-track');
+      return fill ? parseFloat(getComputedStyle(fill, '::before').width) : null;
+    })(),
+    particles: [...document.querySelectorAll('.ai-reasoning-particle')].map((p) => {
+      const s = getComputedStyle(p);
+      return { name: s.animationName, transform: s.transform, opacity: s.opacity };
+    }),
     trackNodes: document.querySelectorAll('.ai-reasoning-track').length,
     sliderNodes: document.querySelectorAll('#ai-reasoning-slider').length,
     trackIdentity: (() => {
@@ -399,6 +418,24 @@ async function main() {
       && samples[2].fillWidth !== samples[1].fillWidth,
       `bg-size=${gradient?.backgroundSize} bg-x=${gradient?.backgroundPositionX} opacity=${samples.map((s) => s.maxPaint.opacity).join('/')} fill=${samples.map((s) => s.fillWidth).join('/')}`);
 
+    // 进度边沿必须逐帧贴合球心:填充层相对轨道左缘绘制,球心相对 wrap 计算,
+    // 两套坐标基准差一个轨道左内缩(2px);下面按真实 rect 直接量,容差 ≤0.5px。
+    const edgeDelta = (s) => Math.abs((s.track.left + s.fillWidthPx) - (s.thumb.left + s.thumb.width / 2));
+    const switchEdges = samples.map((s) => Number(edgeDelta(s).toFixed(3)));
+    check('high↔xhigh 四次切换帧:轨道进度边沿与球心误差 ≤0.5 CSS px',
+      switchEdges.every((d) => d <= 0.5),
+      `每帧误差(px)=${switchEdges.join('/')} (trackLeft+fillRight vs thumbCenter)`);
+    const allLevelEdges = [];
+    for (const key of ['disabled', 'low', 'medium', 'high', 'xhigh']) {
+      await page.locator(`#ai-reasoning-ticks .ai-reasoning-tick[data-key="${key}"]`).click();
+      await page.waitForTimeout(90);
+      const g = await page.evaluate(GEO);
+      allLevelEdges.push({ key, value: g.value, delta: Number(edgeDelta(g).toFixed(3)) });
+    }
+    check('所有档位:轨道进度边沿与球心误差 ≤0.5 CSS px',
+      allLevelEdges.every((e) => e.delta <= 0.5),
+      JSON.stringify(allLevelEdges));
+
     // ---------- 2) 显示名 / aria / 刻度圆点 ----------
     const xhigh = samples[2];
     // 回到最高档再截图:验证「最高档渐变 + 自定义名」的稳定态
@@ -439,6 +476,50 @@ async function main() {
     await page.waitForTimeout(90);
     check('刻度键盘可操作(聚焦后回车切档)', (await page.evaluate(GEO)).value === '4');
     check('全程无脚本异常(运行时)', pageErrors.length === 0, pageErrors.join(' | '));
+
+    // 最高档粒子必须静止:这条必须在「正常动效偏好」下验证 ——
+    // 主 context 用 reducedMotion: 'reduce' 是为了几何采样稳定,但全局
+    // `animation-duration: 0.01ms !important` 会把 animationName 掩盖成
+    // ai-particle-drift 仍然存在;独立 context 用默认 no-preference 才能暴露。
+    const motionContext = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    try {
+      const motionPage = await motionContext.newPage();
+      const motionErrors = [];
+      motionPage.on('pageerror', (e) => motionErrors.push(String(e.message)));
+      await motionPage.goto(url, { waitUntil: 'load' });
+      await motionPage.waitForFunction(() => !!window.__nbTest && document.querySelector('#ai-model-trigger'));
+      await motionPage.locator('#rail-ai').click();
+      await motionPage.waitForSelector('#ai-panel:not(.hidden)');
+      await motionPage.waitForSelector('#ai-model-trigger:visible');
+      await motionPage.locator('#ai-model-trigger').click();
+      await motionPage.waitForSelector('#ai-model-menu:not(.hidden)');
+      await motionPage.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').click();
+      await motionPage.waitForTimeout(360);
+      const sampleParticles = () => motionPage.evaluate(() => {
+        const wrap = document.querySelector('#ai-reasoning-slider-wrap');
+        return {
+          isMax: !!wrap && wrap.classList.contains('is-max'),
+          maxOpacity: getComputedStyle(document.querySelector('.ai-reasoning-max-paint')).opacity,
+          particles: [...document.querySelectorAll('.ai-reasoning-particle')].map((p) => {
+            const s = getComputedStyle(p);
+            return { name: s.animationName, transform: s.transform, opacity: s.opacity };
+          }),
+        };
+      });
+      const motionA = await sampleParticles();
+      await motionPage.waitForTimeout(420);
+      const motionB = await sampleParticles();
+      check('正常动效偏好下最高档粒子完全静止(无 animation、无位移/透明度变化)',
+        motionA.isMax && motionA.maxOpacity === '1'
+        && motionA.particles.length >= 12
+        && motionA.particles.every((p) => p.name === 'none')
+        && motionA.particles.every((p, i) => p.transform === motionB.particles[i].transform
+          && p.opacity === motionB.particles[i].opacity),
+        `isMax=${motionA.isMax} maxOpacity=${motionA.maxOpacity} animationNames=${[...new Set(motionA.particles.map((p) => p.name))].join(',')}`);
+      check('正常动效偏好探针无脚本异常', motionErrors.length === 0, motionErrors.join(' | '));
+    } finally {
+      await motionContext.close().catch(() => {});
+    }
 
     // ---------- 3) 长中文名不撑开菜单 ----------
     const wideSamples = samples.concat([await page.evaluate(GEO)]);
@@ -552,6 +633,19 @@ async function main() {
       JSON.stringify(mapping));
     check('新增档位后默认档位下拉仍用内部 key', modal.options.map((o) => o.value).join(',') === 'disabled,low,medium,high,xhigh,max', JSON.stringify(modal.options.map((o) => o.value)));
 
+    // 再加一个全新 key:它会在保存并 reload 之后用于真实请求路径断言
+    await page.locator('#cfg-reasoning-input').fill('review-new');
+    await page.locator('#btn-cfg-add-level').click();
+    await page.waitForTimeout(60);
+    modal = await modalState();
+    const mappingAll = JSON.parse(modal.mapping);
+    check('再次新增 review-new 也补默认映射且不动已有条目',
+      modal.rows.length === 7 && modal.rows[6].key === 'review-new'
+      && JSON.stringify(mappingAll['review-new']) === '{"reasoning_effort":"review-new"}'
+      && JSON.stringify(mappingAll.max) === '{"reasoning_effort":"max"}'
+      && JSON.stringify(mappingAll.xhigh) === '{"reasoning_effort":"xhigh"}',
+      `rows=${modal.rows.length} mapping=${JSON.stringify(mappingAll)}`);
+
     // 保存:提交 labels
     await xhighInput.fill('  极高档  ');
     await page.locator('#btn-model-config-save').click();
@@ -575,23 +669,44 @@ async function main() {
     await page.locator('#btn-model-config-cancel').click();
     await waitHidden('#modal-model-config');
 
-    // ---------- 5) 新增档位被选中后进入请求参数 ----------
-    await page.keyboard.press('Escape'); // 关设置窗
+    // ---------- 5) 新增档位被选中后进入请求参数(保存 → reload → 选择 → ai:chat) ----------
+    // 不选预置的 xhigh:这里走「配置弹窗新增 key → 保存模型集合 → 刷新读回 → 选中 → 发请求」,
+    // 断言请求参数里是该新增 key 及其默认 mapping 值。
+    // 保存 AI 设置:模型的 reasoning.labels / levels / mapping 只有经由
+    // settings:save 才会落盘;假后端把它写进 localStorage 供 reload 读回。
+    await page.locator('#btn-ai-save').click();
     await waitHidden('#modal-settings');
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => !!window.__nbTest && document.querySelector('#ai-model-trigger'));
+    await page.locator('#rail-ai').click();
+    await page.waitForSelector('#ai-panel:not(.hidden)');
+    await page.waitForSelector('#ai-model-trigger:visible');
+    await page.waitForTimeout(150);
     await openMenu();
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').click();
-    await page.waitForTimeout(90);
+    const restored = await page.evaluate(GEO);
+    check('保存后 reload 读回新增档位与已提交的显示名',
+      restored.stops.length === 7
+      && restored.stops.some((s) => s.key === 'review-new' && s.ariaLabel === 'review-new，选择档位')
+      && restored.stops.some((s) => s.key === 'max')
+      && restored.stops.find((s) => s.key === 'xhigh')?.ariaLabel === '极高档，选择档位',
+      JSON.stringify(restored.stops.map((s) => [s.key, s.ariaLabel])));
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="review-new"]').click();
+    await page.waitForTimeout(120);
+    const picked = await page.evaluate(GEO);
+    check('新增档位 review-new 可被选中,显示名回退为内部 key',
+      picked.value === '6' && picked.labelText === 'review-new' && picked.ariaValueText === 'review-new',
+      `value=${picked.value} label=${picked.labelText} aria=${picked.ariaValueText}`);
     await closeMenu();
     await page.locator('#ai-input').fill('推理档位回归:发一条消息验证请求参数');
     await page.locator('#ai-send').click();
     await page.waitForFunction(() => (window.__NB_CALLS__ || []).some((c) => c.channel === 'ai:chat'), null, { timeout: 8000 });
     const chat = await page.evaluate(() => (window.__NB_CALLS__ || []).filter((c) => c.channel === 'ai:chat').at(-1));
-    check('xhigh 被选中后请求带上 reasoning 参数',
-      chat?.payload?.ai?.reasoningEffort === 'xhigh'
-      && JSON.stringify(chat?.payload?.ai?.reasoningParams) === '{"reasoning_effort":"xhigh"}',
+    check('新增档位 review-new 被选中后请求带上 reasoning 参数',
+      chat?.payload?.ai?.reasoningEffort === 'review-new'
+      && JSON.stringify(chat?.payload?.ai?.reasoningParams) === '{"reasoning_effort":"review-new"}',
       JSON.stringify({ effort: chat?.payload?.ai?.reasoningEffort, params: chat?.payload?.ai?.reasoningParams }));
     check('请求里没有出现显示名(参数只认内部 key)',
-      !JSON.stringify(chat?.payload?.ai || {}).includes('超高') && !JSON.stringify(chat?.payload?.ai || {}).includes('极高档'));
+      !JSON.stringify(chat?.payload?.ai || {}).includes('极高档') && !JSON.stringify(chat?.payload?.ai || {}).includes('超高'));
     check('全程无脚本异常(结束)', pageErrors.length === 0, pageErrors.join(' | '));
 
     await page.screenshot({ path: path.join(work, 'reasoning-labels.png') });

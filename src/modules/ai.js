@@ -4435,9 +4435,11 @@ function applyReasoningThumbPosition(idx, { animate = true, travel = reasoningTr
   const tx = (travel ?? 0) * pos;
   const apply = () => {
     thumb.style.translate = `${tx}px 0`;
-    // 轨道进度 = 滑块圆心位置(轨道两端各内缩 2px 使圆角对齐)
+    // 轨道进度 = 滑块圆心相对 wrap 左缘的位置;填充层是 .ai-reasoning-track 的
+    // 子元素,由 CSS 的 calc(--fill - --track-inset) 减掉轨道左内缩 2px,
+    // JS 不再混用 wrap/track 两套坐标基准(否则边沿比球心右移 2px)。
     if (travel !== null) wrap.style.setProperty('--fill', `${tx + thumb.offsetWidth / 2}px`);
-    // 最高档才开启动态粒子:冲刺态的信号,常态下静止更安静
+    // 最高档切换渐变层 opacity;粒子保持静止(原型契约,不在此启动动画)
     wrap.classList.toggle('is-max', max > 0 && clamped >= max);
   };
   if (!animate || travel === null) {
