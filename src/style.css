@@ -5998,33 +5998,39 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
    - 常态(低/中/高档):纯绿实体填充,右侧是灰色沟槽 —— 颜色不表达强度,
      长度表达;
    - 最高档(.is-max):整条铺满绿→青→蓝渐变,颜色本身成为"冲刺态"的信号。
-   渐变用 background-size 对齐整条轨道宽度,最高档才完整呈现绿到蓝。
-   overflow 裁切在父级,圆角由父级统一收口。 */
+   overflow 裁切在父级,圆角由父级统一收口。
+   宽度**不做 CSS 过渡**:位移与填充由 JS 同一个 rAF 逐帧写同一个像素值
+   (见 applyReasoningThumbPosition)。分开交给 CSS 过渡时两者永远差一帧以上,
+   拖拽时实测进度边沿落后球心 67px;而且系统 WKWebView 不保证对派生自
+   自定义属性的宽度做过渡。这里只留颜色过渡。 */
 .ai-reasoning-track::before {
   content: '';
   position: absolute; inset: 0 auto 0 0;
   width: calc(var(--fill, 0px) - var(--track-inset));
   border-radius: var(--radius-pill);
   background: var(--reasoning-color);
-  transition: width var(--dur) var(--ease), background-color var(--dur) var(--ease);
+  transition: background-color var(--dur) var(--ease);
 }
 /* 最高档渐变:常驻一层预置渐变,只切 opacity。
    以前渐变画在进度填充层上,并用 JS 每次采样写进 --track-w 当 background-size ——
    填充宽度一变,背景就被重新缩放,最高档因此"闪"。这一层尺寸与填充无关:
-   渐变跨度对齐两端的滑块圆心(等宽 22px 的行程),轨道自己缩放即可。 */
+   渐变跨度对齐两端的滑块圆心(等宽 22px 的行程),轨道自己缩放即可。
+   绘制边沿必须和绿色填充共用同一条线:右侧用 clip-path 裁到 --fill
+   (相对 wrap 的球心,减掉轨道左内缩换算成轨道内坐标)。裁切只改可视范围、
+   不改背景尺寸,所以最高档依然不会因填充变化重新缩放渐变。裁切不做过渡:
+   --fill 每帧由 JS 写一次,这里当帧就跟上,与绿色边沿严格同一条线。 */
 .ai-reasoning-max-paint {
   position: absolute; inset: 0;
   background: var(--reasoning-gradient-max);
-  background-size: calc(100% - 16px) 100%;
+  background-size: calc(100% - 18px) 100%;
   background-position-x: 9px;
   background-repeat: no-repeat;
+  clip-path: inset(0 calc(100% - var(--fill, 0px) + var(--track-inset)) 0 0);
   opacity: 0;
   transition: opacity var(--dur) var(--ease);
   pointer-events: none;
 }
 .ai-reasoning-slider-wrap.is-max .ai-reasoning-max-paint { opacity: 1; }
-/* 无动画落位(菜单刚打开/切模型):进度条也别从 0 滚过去 */
-.ai-reasoning-slider-wrap.no-fill-anim .ai-reasoning-track::before { transition: none; }
 /* 粒子:低档位是静止的小点(垫在渐变之上,表示刻度感);
    最高档(.is-max)只把粒子换成更亮的颜色,不启动任何动画 ——
    已确认的原型明确要求最高档"渐变层只改变 opacity、粒子静止";
@@ -6041,10 +6047,11 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .ai-reasoning-slider-wrap.is-max .ai-reasoning-particle {
   background: var(--particle-strong);
 }
-/* 可视 thumb:独立元素,档位切换(⌘T/点击轨道)时沿轨道平移过渡 ——
-   原生 range 的 thumb 伪元素不支持 transition,只能靠它自己动。
-   位移由 JS 直写 inline translate:不能走 CSS 变量公式 —— 系统 WKWebView
-   对 custom property 变化不触发依赖属性的 transition,滑块会瞬移。
+/* 可视 thumb:独立元素,档位切换(点击刻度/方向键)时沿轨道平移。
+   原生 range 的 thumb 伪元素读不到位移,只能靠它自己动。
+   位移由 JS 直写 inline translate,并与进度填充/渐变裁切共用同一个 rAF
+   里的同一个像素值 —— 三者任何一帧都不会错位。CSS 这里不写 transition:
+   再叠一层过渡只会让填充与球心重新分家(拖拽时旧实现落后 67px)。
    位移必须用 translate 属性而不是 transform:独立变换属性的合成顺序固定为
    translate → rotate → scale → transform,hover 的 scale 排在 transform 外层,
    若把位移写进 transform,放大时位移会被一起放大(球心横向甩出 位移×0.08,
@@ -6060,7 +6067,6 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   background: var(--knob-bg);
   /* 亮色下面板底色接近白色,纯白滑块仅靠阴影无法辨认 → --shadow-thumb 在亮色里带一圈灰描边 */
   box-shadow: var(--shadow-thumb);
-  transition: translate var(--dur) var(--ease);
   pointer-events: none;
 }
 /* 原生滑块:完全透明,只保留交互区域与键盘行为。
@@ -6081,11 +6087,8 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   background: transparent; border: none; cursor: grab;
 }
 .ai-reasoning-slider::-webkit-slider-thumb:active { cursor: grabbing; }
-/* 拖拽中:关掉可视 thumb 的位移过渡(跟手);悬停/拖拽轻微放大提示抓取
-   (scale 属性与 transform 分轴叠加,不冲突) */
-/* 拖拽中:关掉位移过渡(跟手),悬停/拖拽时球体轻微放大提示可抓取。
-   只关 translate 的过渡:scale 仍走自己的过渡,放大回弹不会生硬。 */
-.ai-reasoning-slider-wrap.dragging .ai-reasoning-thumb { transition: translate 0s; }
+/* 拖拽中/悬停:球体轻微放大提示可抓取(scale 与位移分轴,互不影响)。
+   位移与填充都在 JS 里逐帧写,不再需要按状态关过渡。 */
 .ai-reasoning-slider-wrap.dragging .ai-reasoning-thumb,
 .ai-reasoning-slider-wrap:hover .ai-reasoning-thumb { scale: 1.08; }
 /* Firefox 等价选择器(项目主用 WebKit,但别留半边坏掉) */

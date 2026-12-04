@@ -103,6 +103,14 @@ function mockSource(fixture, theme) {
     terminal: { theme: ${JSON.stringify(theme)} },
   };
   const clone = (v) => JSON.parse(JSON.stringify(v));
+  // 事件通道:ai:delta / ai:done 由 ai:chat 触发,让「响应结束后的元信息行」
+  // 这条真实显示路径在回归里跑起来(没有 done 事件,摘要行根本不会渲染)。
+  const handlers = new Map();
+  const emit = (channel, payload) => {
+    for (const cb of handlers.get(channel) || []) {
+      try { cb(clone(payload)); } catch { /* 监听方异常不影响其他通道 */ }
+    }
+  };
   window.__NB_CALLS__ = calls;
   window.nebula = {
     platform: 'linux',
@@ -117,9 +125,24 @@ function mockSource(fixture, theme) {
       }
       if (channel === 'hosts:list') return { ok: true, data: [] };
       if (channel === 'ai:threads') return { ok: true, data: { threads: [] } };
+      if (channel === 'ai:chat') {
+        const requestId = payload && payload.requestId;
+        setTimeout(() => {
+          emit('ai:delta', { requestId, text: '（回归假回复）' });
+          emit('ai:done', {
+            requestId, finishReason: 'stop',
+            usage: { promptTokens: 1200, completionTokens: 48 }, elapsedMs: 420,
+          });
+        }, 30);
+        return { ok: true, data: null };
+      }
       return { ok: true, data: null };
     },
-    on: () => () => {},
+    on: (channel, cb) => {
+      if (!handlers.has(channel)) handlers.set(channel, new Set());
+      handlers.get(channel).add(cb);
+      return () => handlers.get(channel)?.delete(cb);
+    },
     setAppearance: async () => {},
   };
 })();
@@ -516,6 +539,148 @@ async function main() {
         && motionA.particles.every((p, i) => p.transform === motionB.particles[i].transform
           && p.opacity === motionB.particles[i].opacity),
         `isMax=${motionA.isMax} maxOpacity=${motionA.maxOpacity} animationNames=${[...new Set(motionA.particles.map((p) => p.name))].join(',')}`);
+      // ---------- 正常动效下的绘制边沿:双向切档 + 真实拖拽,逐 rAF 采样 ----------
+      // 采样的是真实渲染值,不是 CSS 声明:
+      //   球心 = .ai-reasoning-thumb 的 rect 中心;
+      //   绿色边沿 = 轨道左缘 + ::before 的已用宽度;
+      //   渐变边沿 = 轨道右缘 - clip-path 的右内缩(把 calc 里的百分比按轨道
+      //   实际宽度解算成像素,得到浏览器真正使用的裁切位置)。
+      await motionPage.evaluate(() => {
+        // 按括号深度切分 inset() 的四个边:Chromium 会把 calc(...) 原样留在
+        // 计算值里(`inset(0px calc(100% - 148px + 2px) 0px 0px)`),
+        // 直接按空格切会把 calc 切碎,必须先把成对的括号当成一个 token。
+        const splitSides = (s) => {
+          const out = []; let depth = 0; let cur = '';
+          for (const ch of s) {
+            if (ch === '(') depth += 1;
+            else if (ch === ')') depth -= 1;
+            if (/\s/.test(ch) && depth === 0) {
+              if (cur) out.push(cur);
+              cur = '';
+              continue;
+            }
+            cur += ch;
+          }
+          if (cur) out.push(cur);
+          return out;
+        };
+        // 解算一条边的表达式(结果相对元素自身的包含块宽度):
+        // 首项无符号,后续项带显式 +/-;% 按元素宽度换算,px 原样。
+        const evalSide = (expr, width) => {
+          const re = /([+-]?)\s*([\d.]+)(%|px)/g;
+          let total = 0; let m;
+          while ((m = re.exec(expr))) {
+            const sign = m[1] === '-' ? -1 : 1;
+            const v = parseFloat(m[2]);
+            total += sign * (m[3] === '%' ? (width * v) / 100 : v);
+          }
+          return total;
+        };
+        window.__edge = {
+          sample() {
+            const track = document.querySelector('.ai-reasoning-track');
+            const thumb = document.querySelector('.ai-reasoning-thumb');
+            const paint = document.querySelector('.ai-reasoning-max-paint');
+            const tr = track.getBoundingClientRect();
+            const th = thumb.getBoundingClientRect();
+            const green = parseFloat(getComputedStyle(track, '::before').width) || 0;
+            const ps = getComputedStyle(paint);
+            let gradRight = null;
+            const raw = ps.clipPath || '';
+            if (raw.startsWith('inset(') && raw.endsWith(')')) {
+              // 去掉最外层的 inset(...):里面可能含 calc(...),不能按 ')' 截断
+              const sides = splitSides(raw.slice(6, -1).trim());
+              const right = sides.length >= 2 ? sides[1] : sides[0];
+              gradRight = tr.right - evalSide(right, tr.width);
+            }
+            return {
+              thumbCenter: th.left + th.width / 2,
+              greenRight: tr.left + green,
+              gradRight,
+              gradOpacity: parseFloat(ps.opacity) || 0,
+              value: document.querySelector('#ai-reasoning-slider')?.value,
+            };
+          },
+          start(ms) {
+            window.__edgeSamples = [];
+            const t0 = performance.now();
+            const tick = () => {
+              window.__edgeSamples.push(window.__edge.sample());
+              if (performance.now() - t0 < ms) requestAnimationFrame(tick);
+              else window.__edgeReady = true;
+            };
+            window.__edgeReady = false;
+            requestAnimationFrame(tick);
+          },
+        };
+      });
+      const edgeStats = (samples) => {
+        let green = 0; let grad = 0; let gradFrames = 0; let frames = 0;
+        const positions = new Set();
+        for (const s of samples) {
+          if (!(s.thumbCenter > 0) || s.greenRight == null) continue;
+          frames += 1;
+          positions.add(s.thumbCenter.toFixed(2));
+          green = Math.max(green, Math.abs(s.greenRight - s.thumbCenter));
+          if (s.gradOpacity > 0.02 && s.gradRight != null) {
+            gradFrames += 1;
+            grad = Math.max(grad, Math.abs(s.gradRight - s.thumbCenter));
+          }
+        }
+        return {
+          frames, positions: positions.size,
+          greenMax: Number(green.toFixed(3)), gradMax: Number(grad.toFixed(3)), gradFrames,
+        };
+      };
+      const runEdgeProbe = async (ms, action) => {
+        await motionPage.evaluate((d) => window.__edge.start(d), ms);
+        await action();
+        await motionPage.waitForFunction(() => window.__edgeReady === true, null, { timeout: 8000 });
+        return motionPage.evaluate(() => window.__edgeSamples);
+      };
+
+      // 方向一:xhigh → high(键盘)。渐变在淡出期仍在绘制,裁切边沿必须逐帧贴球心。
+      await motionPage.locator('#ai-reasoning-slider').focus();
+      const leftSamples = await runEdgeProbe(600, () => motionPage.keyboard.press('ArrowLeft'));
+      const leftStats = edgeStats(leftSamples);
+      await motionPage.waitForTimeout(60);
+      // 方向二:high → xhigh
+      const rightSamples = await runEdgeProbe(600, () => motionPage.keyboard.press('ArrowRight'));
+      const rightStats = edgeStats(rightSamples);
+      await motionPage.waitForTimeout(60);
+      check('正常动效 xhigh→high:逐帧绘制边沿(绿+渐变)与球心误差 ≤0.5 CSS px',
+        leftStats.frames >= 10 && leftStats.positions >= 3 && leftStats.greenMax <= 0.5
+        && leftStats.gradFrames >= 3 && leftStats.gradMax <= 0.5,
+        `帧=${leftStats.frames} 位移点=${leftStats.positions} 绿最大差=${leftStats.greenMax}px 渐变最大差=${leftStats.gradMax}px(可见${leftStats.gradFrames}帧)`);
+      check('正常动效 high→xhigh:逐帧绘制边沿(绿+渐变)与球心误差 ≤0.5 CSS px',
+        rightStats.frames >= 10 && rightStats.positions >= 3 && rightStats.greenMax <= 0.5
+        && rightStats.gradFrames >= 3 && rightStats.gradMax <= 0.5,
+        `帧=${rightStats.frames} 位移点=${rightStats.positions} 绿最大差=${rightStats.greenMax}px 渐变最大差=${rightStats.gradMax}px(可见${rightStats.gradFrames}帧)`);
+
+      // 真实拖拽:按住球心从 xhigh 向左拖两段(越过 3px 阈值后开始采样)。
+      // 旧实现此时球心跟手瞬移、填充仍按 220ms 补间,单帧偏差实测 67px。
+      const dragStart = await motionPage.evaluate(() => {
+        const t = document.querySelector('.ai-reasoning-thumb').getBoundingClientRect();
+        return { x: t.left + t.width / 2, y: t.top + t.height / 2, value: document.querySelector('#ai-reasoning-slider').value };
+      });
+      await motionPage.mouse.move(dragStart.x, dragStart.y);
+      await motionPage.mouse.down();
+      await motionPage.mouse.move(dragStart.x - 12, dragStart.y, { steps: 3 });
+      await motionPage.waitForTimeout(40);
+      const dragSamples = await runEdgeProbe(900, async () => {
+        await motionPage.mouse.move(dragStart.x - 52, dragStart.y, { steps: 8 });
+        await motionPage.waitForTimeout(160);
+        await motionPage.mouse.move(dragStart.x - 84, dragStart.y, { steps: 8 });
+        await motionPage.waitForTimeout(160);
+      });
+      await motionPage.mouse.up();
+      const dragStats = edgeStats(dragSamples);
+      const afterDrag = await motionPage.evaluate(() => document.querySelector('#ai-reasoning-slider')?.value);
+      check('正常动效真实拖拽:填充边沿逐帧跟住球心(误差 ≤0.5 CSS px)',
+        dragStats.frames >= 10 && dragStats.greenMax <= 0.5 && dragStats.gradMax <= 0.5
+        && afterDrag !== dragStart.value,
+        `帧=${dragStats.frames} 绿最大差=${dragStats.greenMax}px 渐变最大差=${dragStats.gradMax}px 档位 ${dragStart.value}→${afterDrag}`);
+
       check('正常动效偏好探针无脚本异常', motionErrors.length === 0, motionErrors.join(' | '));
     } finally {
       await motionContext.close().catch(() => {});
@@ -690,6 +855,42 @@ async function main() {
       && restored.stops.some((s) => s.key === 'max')
       && restored.stops.find((s) => s.key === 'xhigh')?.ariaLabel === '极高档，选择档位',
       JSON.stringify(restored.stops.map((s) => [s.key, s.ariaLabel])));
+    // ---------- 5b) 自定义显示名出现在请求摘要(响应元信息行)与切档 toast ----------
+    // 摘要行是「请求实际用的档位名」的展示点:先切到 high,再用快捷键循环到 xhigh,
+    // toast 应显示自定义名;随后用 xhigh 发一条消息,元信息行必须是「思考:极高档」,
+    // 而请求参数仍是内部 key。
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="high"]').click();
+    await page.waitForTimeout(120);
+    await page.keyboard.press('Control+Shift+Alt+e');
+    await page.waitForTimeout(160);
+    const toastText = await page.evaluate(() => [...document.querySelectorAll('#toasts .toast-body')].map((el) => el.textContent));
+    check('切档 toast 使用自定义显示名(不是内部 key)',
+      toastText.includes('思考强度：极高档'),
+      JSON.stringify(toastText));
+    const cycled = await page.evaluate(GEO);
+    check('快捷键循环后落到的仍是内部 key(xhigh),显示名是自定义名',
+      cycled.value === '4' && cycled.labelText === '极高档' && cycled.ariaValueText === '极高档',
+      `value=${cycled.value} label=${cycled.labelText}`);
+
+    await closeMenu();
+    await page.locator('#ai-input').fill('摘要行显示名回归:用 xhigh 发一条消息');
+    await page.locator('#ai-send').click();
+    await page.waitForFunction(() => {
+      const meta = [...document.querySelectorAll('.ai-meta-text')].pop();
+      return !!meta && meta.textContent.includes('思考:');
+    }, null, { timeout: 8000 });
+    const metaText = await page.evaluate(() => [...document.querySelectorAll('.ai-meta-text')].pop()?.textContent || '');
+    check('响应摘要行显示自定义档位名,同时带模型与 token 信息',
+      metaText.includes('思考:极高档') && metaText.includes('gpt-5') && /tokens/.test(metaText),
+      metaText);
+    const summaryChat = await page.evaluate(() => (window.__NB_CALLS__ || []).filter((c) => c.channel === 'ai:chat').at(-1));
+    check('摘要行的显示名不进入请求参数(key 仍是 xhigh)',
+      summaryChat?.payload?.ai?.reasoningEffort === 'xhigh'
+      && JSON.stringify(summaryChat?.payload?.ai?.reasoningParams) === '{"reasoning_effort":"xhigh"}'
+      && !JSON.stringify(summaryChat?.payload?.ai || {}).includes('极高档'),
+      JSON.stringify({ effort: summaryChat?.payload?.ai?.reasoningEffort, params: summaryChat?.payload?.ai?.reasoningParams }));
+
+    await openMenu();
     await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="review-new"]').click();
     await page.waitForTimeout(120);
     const picked = await page.evaluate(GEO);
@@ -707,6 +908,72 @@ async function main() {
       JSON.stringify({ effort: chat?.payload?.ai?.reasoningEffort, params: chat?.payload?.ai?.reasoningParams }));
     check('请求里没有出现显示名(参数只认内部 key)',
       !JSON.stringify(chat?.payload?.ai || {}).includes('极高档') && !JSON.stringify(chat?.payload?.ai || {}).includes('超高'));
+
+    // ---------- 6) 映射 JSON 非法 → 修正 → 保存/刷新 → ai:chat ----------
+    // 新增档位那一刻映射框还是坏 JSON 时不猜(保留草稿);用户修好后再保存,
+    // 必须给这个「本次新增」的 key 补上默认映射,否则会留下选得中却发不出
+    // reasoningParams 的档位。同时:用户手写的既有映射原样保留,旧档位不被顺带改。
+    await page.evaluate(() => window.__nbTest.openSettings('ai'));
+    await page.waitForSelector('#modal-settings:not(.hidden)');
+    await page.locator('.model-table-row[data-model-id="gpt-5"]').locator('.model-row-btn.edit').click();
+    await page.waitForSelector('#modal-model-config:not(.hidden)');
+    const originalMapping = await page.evaluate(() => document.querySelector('#cfg-reasoning-mapping').value);
+    await page.locator('#cfg-reasoning-mapping').fill('{');
+    await page.locator('#cfg-reasoning-input').fill('repair-case');
+    await page.locator('#btn-cfg-add-level').click();
+    await page.waitForTimeout(60);
+    await page.locator('#btn-model-config-save').click();
+    await page.waitForTimeout(120);
+    const badSave = await page.evaluate(() => ({
+      open: !document.querySelector('#modal-model-config').classList.contains('hidden'),
+      error: document.querySelector('#cfg-mapping-error').textContent,
+      mapping: document.querySelector('#cfg-reasoning-mapping').value,
+    }));
+    check('映射 JSON 非法时保存被拦下:弹窗不关、给出格式错误、草稿保留',
+      badSave.open && /JSON 格式错误/.test(badSave.error) && badSave.mapping.trim() === '{',
+      JSON.stringify(badSave));
+
+    await page.locator('#cfg-reasoning-mapping').fill(originalMapping);
+    await page.locator('#btn-model-config-save').click();
+    await waitHidden('#modal-model-config');
+    await page.locator('.model-table-row[data-model-id="gpt-5"]').locator('.model-row-btn.edit').click();
+    await page.waitForSelector('#modal-model-config:not(.hidden)');
+    const repairedMapping = await page.evaluate(() => JSON.parse(document.querySelector('#cfg-reasoning-mapping').value));
+    check('修正 JSON 后保存,补上本次新增档位的默认映射',
+      JSON.stringify(repairedMapping['repair-case']) === '{"reasoning_effort":"repair-case"}',
+      JSON.stringify(repairedMapping));
+    check('补映射不动用户手写的既有条目(不覆盖、不顺带改旧档位)',
+      JSON.stringify(repairedMapping.high) === '{"reasoning_effort":"high"}'
+      && JSON.stringify(repairedMapping.xhigh) === '{"reasoning_effort":"xhigh"}'
+      && JSON.stringify(repairedMapping['review-new']) === '{"reasoning_effort":"review-new"}'
+      && !Object.prototype.hasOwnProperty.call(repairedMapping, 'disabled')
+      && Object.keys(repairedMapping).sort().join(',') === 'high,low,max,medium,repair-case,review-new,xhigh',
+      JSON.stringify(Object.keys(repairedMapping)));
+    await page.locator('#btn-model-config-cancel').click();
+    await waitHidden('#modal-model-config');
+    await page.locator('#btn-ai-save').click();
+    await waitHidden('#modal-settings');
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => !!window.__nbTest && document.querySelector('#ai-model-trigger'));
+    await page.locator('#rail-ai').click();
+    await page.waitForSelector('#ai-panel:not(.hidden)');
+    await page.waitForSelector('#ai-model-trigger:visible');
+    await page.waitForTimeout(150);
+    await openMenu();
+    const repairedTicks = await page.evaluate(() => [...document.querySelectorAll('#ai-reasoning-ticks .ai-reasoning-tick')].map((t) => t.dataset.key));
+    check('刷新后修复过的新增档位仍在档位表里', repairedTicks.includes('repair-case'), JSON.stringify(repairedTicks));
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="repair-case"]').click();
+    await page.waitForTimeout(120);
+    await closeMenu();
+    await page.locator('#ai-input').fill('映射修复回归:选中修复后新增的档位发一条消息');
+    await page.locator('#ai-send').click();
+    await page.waitForFunction(() => (window.__NB_CALLS__ || []).some((c) => c.channel === 'ai:chat'), null, { timeout: 8000 });
+    const repairChat = await page.evaluate(() => (window.__NB_CALLS__ || []).filter((c) => c.channel === 'ai:chat').at(-1));
+    check('修复后新增的档位发请求时带上默认 reasoning 映射(不再缺失参数)',
+      repairChat?.payload?.ai?.reasoningEffort === 'repair-case'
+      && JSON.stringify(repairChat?.payload?.ai?.reasoningParams) === '{"reasoning_effort":"repair-case"}',
+      JSON.stringify({ effort: repairChat?.payload?.ai?.reasoningEffort, params: repairChat?.payload?.ai?.reasoningParams }));
+
     check('全程无脚本异常(结束)', pageErrors.length === 0, pageErrors.join(' | '));
 
     await page.screenshot({ path: path.join(work, 'reasoning-labels.png') });

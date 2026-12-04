@@ -4047,6 +4047,11 @@ let editingReasoningLevels = [];
 // 档位显示名的编辑草稿:key → 用户输入。只在点「保存」时由
 // commitReasoningLabels() 收成 labels 落盘;取消/Esc/关闭一律丢弃。
 let editingReasoningLabels = {};
+// 本次弹窗里**手动新增**的档位 key。保存时只给这些 key 补默认映射:
+// 新增那一刻若映射框还是非法 JSON 就不猜(保留草稿),用户修好 JSON 再保存
+// 必须补上,否则会留下「选得中但不发推理参数」的档位;旧档位不在此集合里,
+// 不会被顺带改。取消/关闭时清空。
+let editingReasoningAdded = new Set();
 
 export function openModelConfigModal(modelId) {
   const m = state.aiSelected.find((x) => x.id === modelId);
@@ -4060,6 +4065,7 @@ export function openModelConfigModal(modelId) {
 
   editingReasoningLevels = [...(m.reasoning?.levels || ['disabled'])];
   editingReasoningLabels = { ...(m.reasoning?.labels || {}) };
+  editingReasoningAdded = new Set();
   renderEditingReasoningLevels();
   updateDefaultReasoningSelect(m.reasoning?.default || 'disabled');
 
@@ -4092,6 +4098,7 @@ export function discardModelConfigDraft() {
   editingModelId = null;
   editingReasoningLevels = [];
   editingReasoningLabels = {};
+  editingReasoningAdded = new Set();
 }
 
 export function closeModelConfigModal() {
@@ -4167,6 +4174,7 @@ function renderEditingReasoningLevels() {
         e.stopPropagation();
         editingReasoningLevels = editingReasoningLevels.filter((x) => x !== key);
         delete editingReasoningLabels[key];
+        editingReasoningAdded.delete(key);
         renderEditingReasoningLevels();
         updateDefaultReasoningSelect();
       });
@@ -4219,6 +4227,8 @@ export function addEditingReasoningLevel(level) {
   if (!name) return;
   if (!editingReasoningLevels.includes(name)) {
     editingReasoningLevels.push(name);
+    // 记下「本次新增」:映射框此刻非法 JSON 时不猜,但保存时必须补映射
+    editingReasoningAdded.add(name);
     ensureEditingLevelMapping(name);
     renderEditingReasoningLevels();
     updateDefaultReasoningSelect();
@@ -4241,6 +4251,18 @@ export function saveModelConfigModal() {
       $('#cfg-mapping-error').textContent = 'JSON 格式错误：' + e.message;
       return;
     }
+  }
+  // 最后一道关:本次手动新增的档位若还没有映射(新增那一刻 JSON 非法而跳过),
+  // 在 JSON 已经合法后补齐。已有条目(含用户手写的值)原样保留,
+  // 旧档位不在此集合内,不会被顺带改动。
+  const beforeMapping = JSON.stringify(mapping);
+  for (const key of editingReasoningAdded) {
+    if (!editingReasoningLevels.includes(key)) continue;
+    mapping = ensureLevelMapping(mapping, key);
+  }
+  if (JSON.stringify(mapping) !== beforeMapping) {
+    // 把补好的映射写回输入框:保存后重开弹窗看到的必须就是真正落盘的那份
+    $('#cfg-reasoning-mapping').value = JSON.stringify(mapping, null, 2);
   }
 
   const target = state.aiSelected.find((x) => x.id === editingModelId);
@@ -4285,6 +4307,8 @@ export function resetModelConfigModal() {
     ? (upstream.effortDefault && upstream.effortLevels.includes(upstream.effortDefault) ? upstream.effortDefault : levels[0])
     : inferred.reasoning.default;
   editingReasoningLevels = levels;
+  // 档位整体换成了推荐值:本次手动新增清单随之作废
+  editingReasoningAdded = new Set();
   // 「恢复默认推荐」= 回到没有自定义显示名的状态,让内置中文名/原始 key 重新生效
   editingReasoningLabels = {};
   renderEditingReasoningLevels();
@@ -4423,6 +4447,69 @@ function observeReasoningTravel() {
   reasoningTravelObserver.observe(wrap);
 }
 
+/// 动效参数:时长与缓动都从 CSS token 读(组件层禁止写裸值,JS 也一样)。
+/// 系统开启「减弱动态效果」时直接退化为 0 时长 —— 与全站
+/// `@media (prefers-reduced-motion: reduce)` 的兜底语义一致。
+let reasoningMotionTokens = null;
+function reasoningMotionSpec() {
+  if (!reasoningMotionTokens) {
+    let duration = 220;
+    let ease = (t) => 1 - (1 - t) ** 3;
+    if (typeof getComputedStyle === 'function' && typeof document !== 'undefined') {
+      const cs = getComputedStyle(document.documentElement);
+      const rawDur = String(cs.getPropertyValue('--dur') || '').trim();
+      const num = parseFloat(rawDur);
+      if (Number.isFinite(num) && num > 0) duration = /^[-\d.]+s$/.test(rawDur) && !rawDur.endsWith('ms') ? num * 1000 : num;
+      ease = cubicBezierEase(String(cs.getPropertyValue('--ease') || '').trim()) || ease;
+    }
+    reasoningMotionTokens = { duration, ease };
+  }
+  const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return reduce ? { duration: 0, ease: (t) => t } : reasoningMotionTokens;
+}
+
+/// 把 `cubic-bezier(x1, y1, x2, y2)` 解析成 y = f(x):先牛顿迭代求参,发散时二分兜底。
+function cubicBezierEase(spec) {
+  const m = /^cubic-bezier\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)$/.exec(spec);
+  if (!m) return null;
+  const [x1, y1, x2, y2] = m.slice(1).map(Number);
+  const cx = 3 * x1; const bx = 3 * (x2 - x1) - cx; const ax = 1 - cx - bx;
+  const cy = 3 * y1; const by = 3 * (y2 - y1) - cy; const ay = 1 - cy - by;
+  const sampleX = (t) => ((ax * t + bx) * t + cx) * t;
+  const sampleY = (t) => ((ay * t + by) * t + cy) * t;
+  const slopeX = (t) => (3 * ax * t + 2 * bx) * t + cx;
+  return (x) => {
+    if (!(x > 0)) return 0;
+    if (x >= 1) return 1;
+    let t = x;
+    for (let i = 0; i < 6; i += 1) {
+      const d = slopeX(t);
+      if (Math.abs(d) < 1e-6) break;
+      t -= (sampleX(t) - x) / d;
+      if (t < 0 || t > 1) break;
+    }
+    if (!(t >= 0 && t <= 1) || Math.abs(sampleX(t) - x) > 1e-4) {
+      let lo = 0; let hi = 1;
+      t = x;
+      for (let i = 0; i < 24; i += 1) {
+        const v = sampleX(t);
+        if (Math.abs(v - x) < 1e-5) break;
+        if (v < x) lo = t; else hi = t;
+        t = (lo + hi) / 2;
+      }
+    }
+    return sampleY(t);
+  };
+}
+
+/// 滑块/进度填充/渐变裁切的**唯一动画源**。
+/// 三者共用同一个像素值:球心 = --fill,绿色填充 = --fill - 轨道左内缩,
+/// 渐变裁切 = 轨道宽 - (--fill - 轨道左内缩),都由 CSS calc 从同一个变量算。
+/// 分别交给 CSS 过渡时,任何一帧的插值差都会变成"球心到了、填充还在补间"
+/// (旧实现拖拽时实测落后 67px);rAF 逐帧写一个值则在任何引擎上都不会错位。
+let reasoningAnim = 0;
+let reasoningFillPx = 0; // 当前绘制位置(px,球心相对 wrap 左缘)
+
 /// 按缓存行程落位。translate 而不是 transform(见文件头部说明与 keymap 防回归)。
 function applyReasoningThumbPosition(idx, { animate = true, travel = reasoningTravel } = {}) {
   const wrap = $('#ai-reasoning-slider-wrap');
@@ -4432,38 +4519,48 @@ function applyReasoningThumbPosition(idx, { animate = true, travel = reasoningTr
   const max = Number(slider.max) || 0;
   const clamped = Math.max(0, Math.min(Number(idx) || 0, max));
   const pos = max > 0 ? clamped / max : 0;
-  const tx = (travel ?? 0) * pos;
-  const apply = () => {
+  const target = (travel ?? 0) * pos;
+  const half = thumb.offsetWidth / 2;
+  // 最高档只切渐变层 opacity;粒子保持静止(原型契约,不在此启动动画)
+  wrap.classList.toggle('is-max', max > 0 && clamped >= max);
+
+  const paint = (tx) => {
+    reasoningFillPx = tx;
     thumb.style.translate = `${tx}px 0`;
     // 轨道进度 = 滑块圆心相对 wrap 左缘的位置;填充层是 .ai-reasoning-track 的
     // 子元素,由 CSS 的 calc(--fill - --track-inset) 减掉轨道左内缩 2px,
-    // JS 不再混用 wrap/track 两套坐标基准(否则边沿比球心右移 2px)。
-    if (travel !== null) wrap.style.setProperty('--fill', `${tx + thumb.offsetWidth / 2}px`);
-    // 最高档切换渐变层 opacity;粒子保持静止(原型契约,不在此启动动画)
-    wrap.classList.toggle('is-max', max > 0 && clamped >= max);
+    // JS 不混用 wrap/track 两套坐标基准(否则边沿比球心右移 2px)。
+    if (travel !== null) wrap.style.setProperty('--fill', `${tx + half}px`);
   };
-  if (!animate || travel === null) {
-    // 无动画落位(或行程未知,先按估计值摆位):临时关掉 transition
-    thumb.style.transition = 'none';
-    thumb.parentElement.classList.add('no-fill-anim');
-    apply();
-    void thumb.offsetWidth;
-    thumb.style.transition = '';
-    thumb.parentElement.classList.remove('no-fill-anim');
-  } else {
-    apply();
+
+  if (reasoningAnim) { cancelAnimationFrame(reasoningAnim); reasoningAnim = 0; }
+  const { duration, ease } = reasoningMotionSpec();
+  // 拖拽中一律直落:手指在动,球心必须跟手,不能再按 220ms 补间
+  const dragging = wrap.classList.contains('dragging');
+  if (!animate || dragging || !(duration > 0) || travel === null) {
+    // 无动画落位(菜单刚打开/切模型/拖拽跟手/减弱动态效果)
+    paint(target);
+    return;
   }
+  const from = reasoningFillPx;
+  const delta = target - from;
+  const startedAt = performance.now();
+  const step = (now) => {
+    const p = Math.min(1, (now - startedAt) / duration);
+    paint(p >= 1 ? target : from + delta * ease(p));
+    reasoningAnim = p < 1 ? requestAnimationFrame(step) : 0;
+  };
+  reasoningAnim = requestAnimationFrame(step);
 }
 
 /// 可视 thumb 位置同步:idx 为档位索引,直接算出像素位移写进 inline
-/// `translate`(独立变换属性)。两条硬约束:
-/// 1) 不能走 CSS 变量公式 —— 系统 WKWebView 对 custom property 变化不触发
-///    依赖属性的 transition(Chromium 可以),滑块会瞬移;
-/// 2) 不能写进 transform —— 独立属性合成顺序是 translate → rotate → scale →
+/// `translate`(独立变换属性)。硬约束:
+/// 1) 位移不能写进 transform —— 独立属性合成顺序是 translate → rotate → scale →
 ///    transform,hover 的 scale 在 transform 外层,位移会被一起放大,球心
-///    横甩出 位移×0.08(最高档 13px)。translate 在 scale 内层,放大只作用于球体。
+///    横甩出 位移×0.08(最高档 13px)。translate 在 scale 内层,放大只作用于球体;
+/// 2) 动画不能只交给 CSS —— 进度填充/渐变裁切派生自同一个 --fill,必须同帧写。
 /// animate=false 用于菜单打开/切模型等"瞬间落位"场景;input 事件(拖拽/
-/// 点击轨道/键盘)传 animate:true 走平移过渡。拖拽中由 .dragging 关过渡跟手。
+/// 点击轨道/键盘)传 animate:true 逐帧补间。
 export function syncReasoningThumb(idx, { animate = true } = {}) {
   const wrap = $('#ai-reasoning-slider-wrap');
   const slider = $('#ai-reasoning-slider');
