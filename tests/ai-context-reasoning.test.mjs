@@ -7,7 +7,12 @@ import {
   estimateMessageTokens,
   formatCompactNumber,
   formatTokenCount,
+  builtinReasoningLabel,
   calculateThreadContextTokens,
+  commitReasoningLabels,
+  ensureLevelMapping,
+  modelReasoningLabel,
+  normalizeReasoningLabels,
   trimMessagesForContext,
   resolveReasoningParams,
   reasoningLevelLabel,
@@ -216,6 +221,97 @@ test('reasoningLevelLabel maps level keys to user-friendly Chinese labels', () =
   assert.equal(reasoningLevelLabel('high'), '高');
   assert.equal(reasoningLevelLabel('max'), '最高');
   assert.equal(reasoningLevelLabel('custom-tag'), 'custom-tag');
+});
+
+test('档位显示名解析:trim(模型级 labels[key]) || 内置中文名 || 原始 key', () => {
+  const labels = { xhigh: '  超高  ', high: '   ', low: '低档' };
+  assert.equal(reasoningLevelLabel('xhigh', labels), '超高', '自定义名裁掉首尾空白');
+  assert.equal(reasoningLevelLabel('high', labels), '高', '纯空白等于没填 → 内置中文名');
+  assert.equal(reasoningLevelLabel('low', labels), '低档');
+  assert.equal(reasoningLevelLabel('medium', labels), '中', '没自定义的档位回退内置中文名');
+  assert.equal(reasoningLevelLabel('xhigh'), 'xhigh', '未知 key 没有内置名 → 回退原始 key');
+  assert.equal(reasoningLevelLabel('xhigh', {}), 'xhigh');
+  assert.equal(reasoningLevelLabel('disabled', { disabled: '关掉思考' }), '关掉思考');
+  // 脏值不炸、也不把对象拼成 "[object Object]"
+  assert.equal(reasoningLevelLabel('low', { low: { text: 'x' } }), '低');
+  assert.equal(reasoningLevelLabel('low', { low: 42 }), '低');
+  assert.equal(reasoningLevelLabel('', {}), '');
+  // 内置名查询:占位提示用「留空时实际显示的名字」
+  assert.equal(builtinReasoningLabel('high'), '高');
+  assert.equal(builtinReasoningLabel('xhigh'), '');
+  assert.equal(modelReasoningLabel({ reasoning: { labels } }, 'xhigh'), '超高');
+  assert.equal(modelReasoningLabel(null, 'high'), '高');
+});
+
+test('normModel 往返完整保留 labels,不改 key / 档位顺序 / 默认档位 / mapping', () => {
+  const raw = {
+    id: 'x-model',
+    name: 'X 模型',
+    context: 200000,
+    reasoning: {
+      levels: ['disabled', 'low', 'high', 'xhigh'],
+      default: 'xhigh',
+      // 用户手写的映射值必须原样保留(不能被显示名或默认 mapping 覆盖)
+      mapping: { high: { reasoning_effort: 'ultra' } },
+      labels: { xhigh: ' 超高 ', low: '低档', removed: '旧档位名字', high: '' },
+    },
+    capabilitySource: 'manual',
+  };
+  const once = normModel(raw);
+  assert.deepEqual(once.reasoning.levels, ['disabled', 'low', 'high', 'xhigh']);
+  assert.equal(once.reasoning.default, 'xhigh', '默认档位仍是内部 key,不被翻译');
+  assert.deepEqual(once.reasoning.labels, { xhigh: '超高', low: '低档', removed: '旧档位名字' });
+  assert.deepEqual(once.reasoning.mapping, { high: { reasoning_effort: 'ultra' } });
+
+  // 二次规范化 / 序列化往返:labels 不丢、不重复裁、不新增字段
+  const twice = normModel(once);
+  assert.deepEqual(twice, once);
+  assert.deepEqual(normModel(JSON.parse(JSON.stringify(once))), once);
+
+  // 没有 labels 的历史配置:标签表为空,显示回退内置名或 key
+  const legacy = normModel({ id: 'deepseek-flash' });
+  assert.deepEqual(legacy.reasoning.labels, {});
+  assert.equal(reasoningLevelLabel('high', legacy.reasoning.labels), '高');
+  assert.equal(reasoningLevelLabel('xhigh', legacy.reasoning.labels), 'xhigh');
+  // 推导默认值里也带空标签表(上游档位同理)
+  assert.deepEqual(inferModelDefaults('o1-mini', null, false).reasoning.labels, {});
+  assert.deepEqual(normModel({ id: 'x', effortLevels: ['low', 'high'] }).reasoning.labels, {});
+});
+
+test('commitReasoningLabels 只提交非空草稿,并丢掉已删除的档位', () => {
+  const levels = ['disabled', 'low', 'xhigh'];
+  const draft = { low: '  低档 ', xhigh: '   ', removed: '遗留名字', '': '空 key', disabled: '关闭思考' };
+  assert.deepEqual(commitReasoningLabels(levels, draft), { low: '低档', disabled: '关闭思考' });
+  assert.deepEqual(commitReasoningLabels(levels, null), {});
+  assert.deepEqual(commitReasoningLabels([], draft), {});
+  // 规范化(保存/恢复路径)不按档位过滤:未知 key 的旧名字照样留着
+  assert.deepEqual(normalizeReasoningLabels({ xhigh: ' 超高 ', low: '   ' }), { xhigh: '超高' });
+  assert.deepEqual(normalizeReasoningLabels(null), {});
+  assert.deepEqual(normalizeReasoningLabels(['xhigh']), {});
+});
+
+test('ensureLevelMapping 手动新增档位补默认映射,已有映射不覆盖', () => {
+  assert.deepEqual(ensureLevelMapping({}, 'xhigh'), { xhigh: { reasoning_effort: 'xhigh' } });
+  assert.deepEqual(ensureLevelMapping(undefined, 'max'), { max: { reasoning_effort: 'max' } });
+  // 用户手写的映射优先:补映射不是"重置映射"
+  assert.deepEqual(
+    ensureLevelMapping({ high: { reasoning_effort: 'ultra' } }, 'high'),
+    { high: { reasoning_effort: 'ultra' } },
+  );
+  // 已有 key 的 undefined 值也算"已有",不擅自改写
+  assert.deepEqual(ensureLevelMapping({ xhigh: null }, 'xhigh'), { xhigh: null });
+  // 输入不是对象时按空表处理,不抛错
+  assert.deepEqual(ensureLevelMapping(null, 'low'), { low: { reasoning_effort: 'low' } });
+  assert.deepEqual(ensureLevelMapping('[]', ''), {});
+
+  // 新增档位被选中后真的进入请求参数
+  const model = normModel({ id: 'x-model', reasoning: { levels: ['disabled', 'xhigh'], mapping: {} } });
+  assert.equal(resolveReasoningParams(model, 'xhigh'), null, '没有映射的档位不会发参数');
+  const patched = {
+    ...model,
+    reasoning: { ...model.reasoning, mapping: ensureLevelMapping(model.reasoning.mapping, 'xhigh') },
+  };
+  assert.deepEqual(resolveReasoningParams(patched, 'xhigh'), { reasoning_effort: 'xhigh' });
 });
 
 test('formatTokenCount formats small, kilo and mega token numbers accurately', () => {

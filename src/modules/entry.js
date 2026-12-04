@@ -11,7 +11,7 @@ import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } fro
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
-import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, reasoningLevelLabel, redactComposerDraft, redactTextViaIpc, takePendingSecretSend, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, discardModelConfigDraft, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, selectAiReasoningEffort, redactComposerDraft, redactTextViaIpc, takePendingSecretSend, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
 import { referenceHostPaths, referenceMetricsForHost, referenceTerminalText } from './ai-reference.js';
 import {
   clickFromMenu, closeModeMenu, closeTargetMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown,
@@ -749,6 +749,8 @@ export function bindEvents() {
 
   // 编辑模型能力配置弹窗
   $('#btn-model-config-cancel')?.addEventListener('click', closeModelConfigModal);
+  // Esc / 点遮罩 / X 也走 closeModal:统一在 dismiss 闸门里丢弃未保存的显示名草稿
+  setModalDismissHandler('#modal-model-config', () => { discardModelConfigDraft(); return true; });
   $('#btn-model-config-save')?.addEventListener('click', saveModelConfigModal);
   $('#btn-model-config-reset')?.addEventListener('click', resetModelConfigModal);
   $('#btn-cfg-add-level')?.addEventListener('click', () => addEditingReasoningLevel());
@@ -784,14 +786,13 @@ export function bindEvents() {
     if (levels[val]) {
       const th = activeAiThread();
       if (th) th.reasoningEffort = levels[val];
-      const labelEl = $('#ai-reasoning-label');
-      if (labelEl) labelEl.textContent = reasoningLevelLabel(levels[val]);
-      e.target.setAttribute('aria-valuetext', reasoningLevelLabel(levels[val]));
+      // 显示面(当前值 / aria-valuetext / 刻度 aria-current / 滑块行程 / 徽标)
+      // 统一在 ai.js 里更新:档位名要按模型级 labels 解析,分散写就会漏掉某处。
+      selectAiReasoningEffort(levels[val]);
+      return;
     }
-    // 可视 thumb 平滑跟随(点击轨道/键盘步进/拖拽;真拖拽时 .dragging 关过渡)
+    // 档位表还没同步(极端竞态)时至少把可视滑块跟上,别让拇指原地不动
     syncReasoningThumb(val, { animate: true });
-    // 底部模型名旁的档位标签同步
-    updateModelEffortBadge();
   });
   // 只有"按下后确实移动了"才算拖拽:单击轨道/按下不动时保持过渡,值一步跨到
   // 目标档位是平滑滑过去的。pointerdown 就加 .dragging 会让单击也瞬移。

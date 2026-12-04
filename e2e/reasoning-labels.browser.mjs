@@ -1,0 +1,616 @@
+// 真实浏览器回归:推理档位显示名 + 滑轨几何稳定性
+//
+// 对象是**真实构建产物**(dist/ 的 app.js + style.css + index.html),不是原型页面:
+// 只把 window.nebula 换成假后端(与 scripts/ui-check 的假后端同一思路),
+// 其余渲染、CSS、事件绑定全都是生产代码。
+//
+// 断言:
+// 1) #ai-model-menu 定宽 220px;菜单打开后 high↔xhigh 往返两次,
+//    菜单 / .ai-reasoning-slider-wrap / .ai-reasoning-track / 刻度的 rect 变化 ≤0.5 CSS px;
+// 2) 刻度只有等间距可访问圆点(可见文本为空,aria-label/title 带显示名),
+//    轨道与滑块节点不重建,键盘仍可操作;
+// 3) 长中文显示名不撑开菜单,当前值区域单行省略且 title 给全文;
+// 4) 配置弹窗每档一行「只读 key + 可编辑显示名」:取消/Esc 丢弃草稿,保存才提交 labels,
+//    option.value 与 mapping 不被翻译,手动新增档位补上默认映射;
+// 5) 新增档位被选中后真的进入请求参数(ai:chat 的 ai.reasoningParams)。
+//
+// 前置:npm run build:web(脚本会用 dist/,缺失时直接报错退出)
+// 用法:node e2e/reasoning-labels.browser.mjs
+// 依赖:playwright + 本地 chromium(见下方 resolvePlaywright / resolveChromium 的探测顺序);
+//      缺依赖时打印 SKIP 并以退出码 2 结束 —— 那不是"通过"。
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dist = path.join(root, 'dist');
+const PASS = '\x1b[32m✔\x1b[0m';
+const FAIL = '\x1b[31m✗\x1b[0m';
+const SKIP = '\x1b[33m…\x1b[0m';
+
+const results = [];
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok: !!ok, detail });
+  console.log(`${ok ? PASS : FAIL} ${name}${detail ? ' — ' + detail : ''}`);
+};
+const skip = (name, detail = '') => {
+  console.log(`${SKIP} SKIP ${name}${detail ? ' — ' + detail : ''}`);
+};
+const near = (a, b, tol = 0.5) => Math.abs(a - b) <= tol;
+const now = () => new Date().toISOString();
+
+async function resolvePlaywright() {
+  const candidates = [];
+  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE);
+  candidates.push(path.join(root, 'node_modules/playwright/index.mjs'));
+  candidates.push(path.join(root, 'node_modules/playwright-core/index.mjs'));
+  const npx = path.join(os.homedir(), '.npm/_npx');
+  if (fs.existsSync(npx)) {
+    for (const dir of await readdir(npx)) {
+      candidates.push(path.join(npx, dir, 'node_modules/playwright/index.mjs'));
+      candidates.push(path.join(npx, dir, 'node_modules/playwright-core/index.mjs'));
+    }
+  }
+  for (const file of candidates) {
+    if (!file || !fs.existsSync(file)) continue;
+    try {
+      return await import(pathToFileURL(file).href);
+    } catch { /* 下一个候选 */ }
+  }
+  return null;
+}
+
+async function resolveChromium() {
+  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
+  const cache = path.join(os.homedir(), '.cache/ms-playwright');
+  if (!fs.existsSync(cache)) return null;
+  const dirs = (await readdir(cache)).filter((d) => d.startsWith('chromium-')).sort().reverse();
+  for (const dir of dirs) {
+    for (const rel of ['chrome-linux/chrome', 'chrome-linux/headless_shell', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium']) {
+      const file = path.join(cache, dir, rel);
+      if (fs.existsSync(file)) return file;
+    }
+  }
+  return null;
+}
+
+/// 假后端:只实现启动与 AI 模型配置相关的通道;其余返回空数据。
+/// 主题走 settings.terminal.theme(与真实启动一致),NB_THEME=light 可跑亮色。
+function mockSource(fixture, theme) {
+  return `// 假后端(仅测试用):替换 window.nebula,不联网
+(function () {
+  const fixture = ${JSON.stringify(fixture)};
+  const calls = [];
+  let settings = {
+    ai: {
+      provider: 'custom', protocol: 'openai', baseUrl: 'https://fake.example/v1',
+      model: fixture.model, models: fixture.models, apiKeySet: true, maxThreads: 100,
+    },
+    terminal: { theme: ${JSON.stringify(theme)} },
+  };
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  window.__NB_CALLS__ = calls;
+  window.nebula = {
+    platform: 'linux',
+    testMode: true,
+    invoke: async (channel, payload) => {
+      calls.push({ channel, payload: payload === undefined ? null : clone(payload) });
+      if (channel === 'settings:get') return { ok: true, data: clone(settings) };
+      if (channel === 'settings:save') {
+        if (payload && payload.ai) settings = { ...settings, ai: { ...settings.ai, ...clone(payload.ai) } };
+        return { ok: true, data: clone(settings) };
+      }
+      if (channel === 'hosts:list') return { ok: true, data: [] };
+      if (channel === 'ai:threads') return { ok: true, data: { threads: [] } };
+      return { ok: true, data: null };
+    },
+    on: () => () => {},
+    setAppearance: async () => {},
+  };
+})();
+`;
+}
+
+const FIXTURE = {
+  model: 'gpt-5',
+  models: [
+    {
+      id: 'gpt-5',
+      name: 'GPT-5',
+      context: 200000,
+      maxOutput: 100000,
+      capabilitySource: 'manual',
+      reasoning: {
+        levels: ['disabled', 'low', 'medium', 'high', 'xhigh'],
+        default: 'high',
+        labels: { xhigh: '超高' },
+        mapping: {
+          low: { reasoning_effort: 'low' },
+          medium: { reasoning_effort: 'medium' },
+          high: { reasoning_effort: 'high' },
+          xhigh: { reasoning_effort: 'xhigh' },
+        },
+      },
+    },
+    {
+      // 长中文显示名 + 长模型名:两者都不得改变菜单/滑轨几何
+      id: 'long-model',
+      name: 'GPT-5 Pro with long model identifier and suffix 2026',
+      context: 200000,
+      maxOutput: 100000,
+      capabilitySource: 'manual',
+      reasoning: {
+        levels: ['disabled', 'low', 'medium', 'high', 'xhigh'],
+        default: 'xhigh',
+        labels: { xhigh: '超高强度深度推理与多阶段交叉验证（完整中文名称）' },
+        mapping: {
+          high: { reasoning_effort: 'high' },
+          xhigh: { reasoning_effort: 'xhigh' },
+        },
+      },
+    },
+  ],
+};
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+};
+
+async function buildSite(dir, theme) {
+  await mkdir(dir, { recursive: true });
+  for (const entry of await readdir(dist, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    await copyFile(path.join(dist, entry.name), path.join(dir, entry.name));
+  }
+  const html = await readFile(path.join(dist, 'index.html'), 'utf8');
+  const marker = '<script src="./nebula-shim.js"></script>';
+  if (!html.includes(marker)) throw new Error('dist/index.html 里找不到 nebula-shim 脚本标签,构建产物结构与预期不符');
+  await writeFile(
+    path.join(dir, 'index.html'),
+    html.replace(marker, `<script src="./mock.js"></script>\n  ${marker}`),
+  );
+  await writeFile(path.join(dir, 'mock.js'), mockSource(FIXTURE, theme));
+}
+
+function serve(dir) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = decodeURIComponent((req.url || '/').split('?')[0]);
+      if (url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+      const rel = url === '/' ? 'index.html' : url.replace(/^\/+/, '');
+      const file = path.join(dir, rel);
+      if (!file.startsWith(dir)) { res.writeHead(403); res.end('forbidden'); return; }
+      const body = await readFile(file);
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+      res.end(body);
+    } catch {
+      res.writeHead(404);
+      res.end('not found');
+    }
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+/// 一次采样:菜单/滑轨/刻度的矩形 + 档位显示面状态
+const GEO = () => {
+  const box = (sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  };
+  const slider = document.querySelector('#ai-reasoning-slider');
+  const label = document.querySelector('#ai-reasoning-label');
+  const wrap = document.querySelector('#ai-reasoning-slider-wrap');
+  const ticks = [...document.querySelectorAll('#ai-reasoning-ticks .ai-reasoning-tick')];
+  const dotStyle = (el) => {
+    const s = getComputedStyle(el, '::before');
+    return { width: parseFloat(s.width), height: parseFloat(s.height), background: s.backgroundColor };
+  };
+  const wrapW = wrap ? wrap.getBoundingClientRect().width : 0;
+  const maxPaint = document.querySelector('.ai-reasoning-max-paint');
+  const mp = maxPaint ? getComputedStyle(maxPaint) : null;
+  return {
+    menu: box('#ai-model-menu'),
+    menuScrollWidth: document.querySelector('#ai-model-menu')?.scrollWidth ?? 0,
+    menuClientWidth: document.querySelector('#ai-model-menu')?.clientWidth ?? 0,
+    reasoning: box('#ai-model-reasoning'),
+    wrap: box('#ai-reasoning-slider-wrap'),
+    track: box('.ai-reasoning-track'),
+    thumb: box('.ai-reasoning-thumb'),
+    ticksBox: box('#ai-reasoning-ticks'),
+    value: slider?.value ?? null,
+    max: slider?.max ?? null,
+    ariaValueText: slider?.getAttribute('aria-valuetext') ?? null,
+    labelText: label?.textContent ?? '',
+    labelTitle: label?.title ?? '',
+    labelClipped: label ? label.scrollWidth > label.clientWidth + 1 : false,
+    badgeText: document.querySelector('#ai-model-effort:not(.hidden)')?.textContent ?? '',
+    maxPaint: mp ? {
+      opacity: mp.opacity,
+      backgroundSize: mp.backgroundSize,
+      backgroundPositionX: mp.backgroundPositionX,
+    } : null,
+    fillWidth: (() => {
+      const fill = document.querySelector('.ai-reasoning-track');
+      if (!fill) return null;
+      return getComputedStyle(fill, '::before').width;
+    })(),
+    trackNodes: document.querySelectorAll('.ai-reasoning-track').length,
+    sliderNodes: document.querySelectorAll('#ai-reasoning-slider').length,
+    trackIdentity: (() => {
+      const el = document.querySelector('.ai-reasoning-track');
+      if (!el) return null;
+      if (!window.__trackRef) window.__trackRef = el;
+      return window.__trackRef === el && el.isConnected;
+    })(),
+    wrapWidth: wrapW,
+    stops: ticks.map((t, i) => {
+      const r = t.getBoundingClientRect();
+      const s = dotStyle(t);
+      return {
+        index: i,
+        key: t.dataset.key,
+        text: t.textContent,
+        ariaLabel: t.getAttribute('aria-label'),
+        title: t.title,
+        current: t.getAttribute('aria-current'),
+        dotW: s.width,
+        dotH: s.height,
+        dotBg: s.background,
+        center: r.left + r.width / 2,
+        expectedCenter: wrapW > 0 ? wrap.getBoundingClientRect().left + 11 + (wrapW - 22) * i / (ticks.length - 1) : null,
+      };
+    }),
+  };
+};
+
+const dims = ['left', 'top', 'right', 'bottom', 'width', 'height'];
+function geometryDrift(samples) {
+  const rows = [];
+  for (const key of ['menu', 'wrap', 'track', 'ticksBox']) {
+    for (const dim of dims) {
+      const values = samples.map((s) => s[key]?.[dim]).filter((v) => typeof v === 'number');
+      if (values.length !== samples.length) continue;
+      const span = Math.max(...values) - Math.min(...values);
+      rows.push({ element: key, dim, span: Number(span.toFixed(3)), values: values.map((v) => Number(v.toFixed(2))) });
+    }
+  }
+  return rows;
+}
+
+async function main() {
+  if (!fs.existsSync(path.join(dist, 'index.html')) || !fs.existsSync(path.join(dist, 'app.js'))) {
+    console.error('缺少 dist/ 构建产物:先跑 `npm run build:web`');
+    process.exit(1);
+  }
+  const pw = await resolvePlaywright();
+  const chrome = await resolveChromium();
+  if (!pw || !pw.chromium) {
+    skip('playwright 不可用(设 PLAYWRIGHT_MODULE 或 npm i -D playwright)');
+    process.exit(2);
+  }
+  if (!chrome) {
+    skip('本地 chromium 不可用(设 CHROME_PATH 或 npx playwright install chromium)');
+    process.exit(2);
+  }
+
+  const work = await mkdtemp(path.join(os.tmpdir(), 'nb-reasoning-'));
+  const site = path.join(work, 'site');
+  // NB_THEME=light 跑亮色:配色走 token,几何断言与主题无关,两种主题都要过
+  const theme = process.env.NB_THEME === 'light' ? 'light' : 'nebula';
+  await buildSite(site, theme);
+  const server = await serve(site);
+  const url = `http://127.0.0.1:${server.address().port}/index.html`;
+
+  const browser = await pw.chromium.launch({ headless: true, executablePath: chrome, args: ['--no-sandbox'] });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (e) => pageErrors.push(String(e.message)));
+  page.on('console', (m) => { if (m.type() === 'error') pageErrors.push('console: ' + m.text()); });
+
+  const waitHidden = (sel) => page.locator(sel).waitFor({ state: 'hidden' });
+  const shotDir = process.env.SHOT_DIR ? path.resolve(process.env.SHOT_DIR) : path.join(work, 'shots');
+  await mkdir(shotDir, { recursive: true });
+  const snap = async (name) => {
+    const file = path.join(shotDir, `${name}-${theme}.png`);
+    await page.screenshot({ path: file });
+    console.log(`   [shot] ${file}`);
+    return file;
+  };
+  const openMenu = async () => {
+    if (await page.locator('#ai-model-menu').isHidden()) await page.locator('#ai-model-trigger').click();
+    await page.waitForSelector('#ai-model-menu:not(.hidden)');
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#ai-model-reasoning');
+      return el && !el.classList.contains('hidden');
+    });
+    await page.waitForTimeout(60);
+  };
+  const closeMenu = async () => {
+    if (await page.locator('#ai-model-menu').isVisible()) {
+      await page.keyboard.press('Escape');
+      await waitHidden('#ai-model-menu');
+    }
+  };
+  const stepSlider = async (key) => {
+    // 真实键盘路径:聚焦原生 range 后按方向键,验证不只鼠标能用
+    await page.locator('#ai-reasoning-slider').focus();
+    await page.keyboard.press(key);
+    await page.waitForTimeout(90);
+  };
+
+  try {
+    await page.goto(url, { waitUntil: 'load' });
+    await page.waitForFunction(() => !!window.__nbTest && document.querySelector('#ai-model-trigger'));
+    // 右侧 AI 面板默认收起:点侧栏「AI 助手」按钮打开(真实入口,不是直接改 class)
+    await page.locator('#rail-ai').click();
+    await page.waitForSelector('#ai-panel:not(.hidden)');
+    await page.waitForSelector('#ai-model-trigger:visible');
+    await page.waitForTimeout(150);
+    check('启动无脚本异常', pageErrors.length === 0, pageErrors.join(' | '));
+
+    // ---------- 1) 菜单定宽 + 档位往返几何稳定 ----------
+    await openMenu();
+    let geo = await page.evaluate(GEO);
+    check('#ai-model-menu 固定 220px', near(geo.menu.width, 220, 0.01), `实测 ${geo.menu.width.toFixed(2)}px`);
+    check('滑轨容器/轨道/滑块都在', !!geo.wrap && !!geo.track && !!geo.thumb,
+      `wrap=${geo.wrap?.width.toFixed(1)} track=${geo.track?.width.toFixed(1)}x${geo.track?.height.toFixed(1)}`);
+    check('初始档位是默认档位 high,显示名为内置中文名', geo.value === '3' && geo.labelText === '高',
+      `value=${geo.value} label=${geo.labelText} max=${geo.max}`);
+
+    // high ↔ xhigh 往返两次,每次都采样
+    const samples = [];
+    const order = ['ArrowRight', 'ArrowLeft', 'ArrowRight', 'ArrowLeft'];
+    for (const key of order) {
+      await stepSlider(key);
+      samples.push(await page.evaluate(GEO));
+    }
+    const drift = geometryDrift(samples);
+    const worst = drift.reduce((acc, r) => (r.span > acc.span ? r : acc), { span: 0, element: null, dim: null });
+    check('high↔xhigh 往返两次:菜单/滑轨容器/轨道/刻度 rect 漂移 ≤0.5 CSS px',
+      drift.length >= 20 && drift.every((r) => r.span <= 0.5),
+      `样本 ${samples.length} 组 × ${drift.length} 维,最大漂移 ${worst.element ?? '无'}.${worst.dim ?? ''}=${worst.span}px;`
+      + `菜单宽 ${samples.map((s) => s.menu.width.toFixed(2)).join('/')},容器宽 ${samples.map((s) => s.wrap.width.toFixed(2)).join('/')},`
+      + `轨道宽 ${samples.map((s) => s.track.width.toFixed(2)).join('/')}`);
+    check('两次 xhigh 采样与两次 high 采样完全一致(不累积漂移)',
+      near(samples[0].wrap.width, samples[2].wrap.width) && near(samples[1].wrap.width, samples[3].wrap.width)
+      && near(samples[0].track.width, samples[2].track.width) && near(samples[0].menu.width, samples[2].menu.width));
+    // 最高档渐变:常驻层只切 opacity,尺寸不随档位/填充长度重算(--track-w 已移除)
+    const gradient = samples[0].maxPaint;
+    check('最高档渐变只切 opacity,渐变层尺寸不随填充变化',
+      !!gradient
+      && samples.every((s) => s.maxPaint && s.maxPaint.backgroundSize === gradient.backgroundSize
+        && s.maxPaint.backgroundPositionX === gradient.backgroundPositionX)
+      && samples[2].maxPaint.opacity === '1' && samples[1].maxPaint.opacity === '0'
+      && samples[2].fillWidth !== samples[1].fillWidth,
+      `bg-size=${gradient?.backgroundSize} bg-x=${gradient?.backgroundPositionX} opacity=${samples.map((s) => s.maxPaint.opacity).join('/')} fill=${samples.map((s) => s.fillWidth).join('/')}`);
+
+    // ---------- 2) 显示名 / aria / 刻度圆点 ----------
+    const xhigh = samples[2];
+    // 回到最高档再截图:验证「最高档渐变 + 自定义名」的稳定态
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').click();
+    await page.waitForTimeout(120);
+    await snap('01-menu-xhigh-custom-label');
+    check('自定义显示名出现在当前值区域与 aria-valuetext',
+      xhigh.labelText === '超高' && xhigh.ariaValueText === '超高' && xhigh.value === '4',
+      `label=${xhigh.labelText} aria=${xhigh.ariaValueText} value=${xhigh.value}`);
+    check('最高档徽标同步显示自定义名', xhigh.badgeText === '超高', `badge=${xhigh.badgeText}`);
+    check('短自定义名在当前值区域完整显示(不被快捷键徽章挤成省略)',
+      xhigh.labelClipped === false, `clipped=${xhigh.labelClipped} text=${xhigh.labelText}`);
+    check('刻度数量 = 档位数量,全部无可见文本,只有可访问名称',
+      xhigh.stops.length === 5 && xhigh.stops.every((s) => s.text === '' && /，选择档位$/.test(s.ariaLabel || '')),
+      JSON.stringify(xhigh.stops.map((s) => [s.key, s.text, s.ariaLabel])));
+    check('刻度圆点可见且当前档位更大',
+      xhigh.stops.every((s) => s.dotW >= 6 && s.dotH >= 6)
+      && xhigh.stops.filter((s) => s.current === 'true').length === 1
+      && xhigh.stops.find((s) => s.current === 'true').dotW === 8,
+      JSON.stringify(xhigh.stops.map((s) => [s.key, s.dotW, s.current])));
+    check('刻度圆点等间距落在滑块停靠点上',
+      xhigh.stops.every((s) => near(s.center, s.expectedCenter, 0.5)),
+      JSON.stringify(xhigh.stops.map((s) => [s.key, Number((s.center - s.expectedCenter).toFixed(2))])));
+    check('xhigh 刻度的显示名来自 labels(不是原始 key)', xhigh.stops[4].ariaLabel === '超高，选择档位', xhigh.stops[4].ariaLabel);
+    check('轨道/滑块节点没被重建(不丢节点)', xhigh.trackNodes === 1 && xhigh.sliderNodes === 1 && xhigh.trackIdentity === true,
+      `trackNodes=${xhigh.trackNodes} identity=${xhigh.trackIdentity}`);
+
+    // 点刻度也能切档(鼠标路径),且键盘仍可操作
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="high"]').click();
+    await page.waitForTimeout(90);
+    const afterClick = await page.evaluate(GEO);
+    check('点刻度切档:回到 high 并保持几何不变',
+      afterClick.value === '3' && afterClick.labelText === '高'
+      && near(afterClick.wrap.width, xhigh.wrap.width) && near(afterClick.track.width, xhigh.track.width) && near(afterClick.menu.width, 220),
+      `value=${afterClick.value} wrap=${afterClick.wrap.width}`);
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').focus();
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(90);
+    check('刻度键盘可操作(聚焦后回车切档)', (await page.evaluate(GEO)).value === '4');
+    check('全程无脚本异常(运行时)', pageErrors.length === 0, pageErrors.join(' | '));
+
+    // ---------- 3) 长中文名不撑开菜单 ----------
+    const wideSamples = samples.concat([await page.evaluate(GEO)]);
+    const baseWrap = wideSamples[wideSamples.length - 1].wrap.width;
+    const baseTrack = wideSamples[wideSamples.length - 1].track.width;
+    await closeMenu();
+    await openMenu();
+    await page.locator('#ai-model-menu-list .ai-model-menu-item[data-model="long-model"]').click();
+    await page.waitForTimeout(200);
+    await openMenu();
+    const long = await page.evaluate(GEO);
+    check('长中文显示名:菜单仍 220px 且不横向溢出',
+      near(long.menu.width, 220, 0.01) && long.menuScrollWidth <= long.menuClientWidth + 1,
+      `width=${long.menu.width.toFixed(2)} scroll=${long.menuScrollWidth}/${long.menuClientWidth}`);
+    check('长中文显示名:滑轨容器与轨道宽度不变',
+      near(long.wrap.width, baseWrap) && near(long.track.width, baseTrack),
+      `wrap ${baseWrap.toFixed(2)}→${long.wrap.width.toFixed(2)} track ${baseTrack.toFixed(2)}→${long.track.width.toFixed(2)}`);
+    check('长中文显示名:当前值区域单行省略,title 给全文',
+      long.labelClipped && long.labelTitle === '超高强度深度推理与多阶段交叉验证（完整中文名称）'
+      && long.ariaValueText === long.labelTitle,
+      `clipped=${long.labelClipped} title=${long.labelTitle.slice(0, 12)}…`);
+    check('长模型名在菜单里省略而不是撑宽菜单',
+      await page.evaluate(() => {
+        const el = document.querySelector('#ai-model-menu-list .ai-model-menu-item[data-model="long-model"] .ai-model-menu-name');
+        return !!el && el.scrollWidth > el.clientWidth + 1 && el.title.includes('suffix 2026');
+      }));
+    await snap('02-menu-long-chinese-label');
+
+    // ---------- 4) 配置弹窗:key/显示名分行 + 取消/保存语义 ----------
+    // 切回短名模型:下面按「已保存的自定义名 = 超高 / 默认档 high」断言弹窗内容
+    await closeMenu();
+    await openMenu();
+    await page.locator('#ai-model-menu-list .ai-model-menu-item[data-model="gpt-5"]').click();
+    await page.waitForTimeout(220);
+    await closeMenu();
+    await page.evaluate(() => window.__nbTest.openSettings('ai'));
+    await page.waitForSelector('#modal-settings:not(.hidden)');
+    await page.locator('.model-table-row[data-model-id="gpt-5"]').locator('.model-row-btn.edit').click();
+    await page.waitForSelector('#modal-model-config:not(.hidden)');
+    await page.waitForTimeout(80);
+
+    const modalState = () => page.evaluate(() => {
+      const rows = [...document.querySelectorAll('#cfg-reasoning-chips .reasoning-level-row')];
+      const inputs = rows.map((row) => {
+        const code = row.querySelector('.reasoning-level-key');
+        const input = row.querySelector('.reasoning-label-input');
+        return {
+          key: code?.textContent ?? '',
+          keyTitle: code?.title ?? '',
+          inputKey: input?.dataset.key ?? '',
+          value: input?.value ?? null,
+          placeholder: input?.placeholder ?? '',
+          ariaLabel: input?.getAttribute('aria-label') ?? '',
+        };
+      });
+      const sel = document.querySelector('#cfg-reasoning-default');
+      return {
+        rows: inputs,
+        options: [...(sel?.options || [])].map((o) => ({ value: o.value, text: o.textContent })),
+        selected: sel?.value ?? null,
+        mapping: document.querySelector('#cfg-reasoning-mapping')?.value ?? '',
+        labelsInnerHTML: document.querySelector('#cfg-reasoning-chips')?.innerHTML ?? '',
+      };
+    });
+
+    let modal = await modalState();
+    await snap('03-config-modal-rows');
+    check('每档一行:只读等宽 key + 可编辑显示名输入框',
+      modal.rows.length === 5
+      && modal.rows.every((r) => r.key === r.inputKey && r.ariaLabel === `${r.key} 的显示名`)
+      && modal.rows.map((r) => r.key).join(',') === 'disabled,low,medium,high,xhigh',
+      JSON.stringify(modal.rows.map((r) => [r.key, r.value, r.placeholder])));
+    check('显示名输入框回填已保存的自定义名,占位符是回退名',
+      modal.rows[4].value === '超高' && modal.rows[4].placeholder === 'xhigh'
+      && modal.rows[3].value === '' && modal.rows[3].placeholder === '高',
+      `xhigh=${modal.rows[4].value}/${modal.rows[4].placeholder} high=${modal.rows[3].value}/${modal.rows[3].placeholder}`);
+    check('默认档位下拉:option.value 仍是内部 key,文本用显示名',
+      modal.options.map((o) => o.value).join(',') === 'disabled,low,medium,high,xhigh'
+      && modal.options[4].text === '超高' && modal.options[3].text === '高' && modal.selected === 'high',
+      JSON.stringify(modal.options));
+    check('显示名列表不含动态 HTML 拼接(只有文本节点与表单控件)',
+      !/@|<span|<div|<button/.test(modal.labelsInnerHTML.replace(/<button[^>]*><svg[\s\S]*?<\/svg><\/button>/g, ''))
+      || !/labels\[/.test(modal.labelsInnerHTML));
+
+    // 取消:改草稿后 Esc,重开必须回到已提交值
+    const xhighInput = page.locator('#cfg-reasoning-chips .reasoning-label-input[data-key="xhigh"]');
+    await xhighInput.fill('临时草稿名');
+    check('草稿输入实时同步到默认档位下拉(不落盘)',
+      (await page.evaluate(() => [...document.querySelector('#cfg-reasoning-default').options].find((o) => o.value === 'xhigh').textContent)) === '临时草稿名');
+    await page.keyboard.press('Escape');
+    await waitHidden('#modal-model-config');
+    await page.locator('.model-table-row[data-model-id="gpt-5"]').locator('.model-row-btn.edit').click();
+    await page.waitForSelector('#modal-model-config:not(.hidden)');
+    modal = await modalState();
+    check('Esc 不提交草稿:重开后回到已提交的显示名',
+      modal.rows[4].value === '超高' && modal.options[4].text === '超高',
+      `value=${modal.rows[4].value} option=${modal.options[4].text}`);
+
+    // 手动新增档位:默认映射自动补齐,已有映射不动
+    await page.locator('#cfg-reasoning-input').fill('max');
+    await page.locator('#btn-cfg-add-level').click();
+    await page.waitForTimeout(60);
+    modal = await modalState();
+    const mapping = JSON.parse(modal.mapping);
+    check('手动新增档位补上默认映射 { reasoning_effort: key }',
+      modal.rows.length === 6 && modal.rows[5].key === 'max'
+      && JSON.stringify(mapping.max) === '{"reasoning_effort":"max"}',
+      `rows=${modal.rows.length} max=${JSON.stringify(mapping.max)}`);
+    check('已有映射不被覆盖(high 仍是用户值)',
+      JSON.stringify(mapping.high) === '{"reasoning_effort":"high"}' && JSON.stringify(mapping.xhigh) === '{"reasoning_effort":"xhigh"}',
+      JSON.stringify(mapping));
+    check('新增档位后默认档位下拉仍用内部 key', modal.options.map((o) => o.value).join(',') === 'disabled,low,medium,high,xhigh,max', JSON.stringify(modal.options.map((o) => o.value)));
+
+    // 保存:提交 labels
+    await xhighInput.fill('  极高档  ');
+    await page.locator('#btn-model-config-save').click();
+    await waitHidden('#modal-model-config');
+    await page.locator('.model-table-row[data-model-id="gpt-5"]').locator('.model-row-btn.edit').click();
+    await page.waitForSelector('#modal-model-config:not(.hidden)');
+    modal = await modalState();
+    check('保存提交 labels(裁空白后落盘)',
+      modal.rows.find((r) => r.key === 'xhigh')?.value === '极高档',
+      `value=${modal.rows.find((r) => r.key === 'xhigh')?.value}`);
+    check('保存后 mapping 与默认档位仍是 key',
+      modal.selected === 'high' && JSON.stringify(JSON.parse(modal.mapping).high) === '{"reasoning_effort":"high"}');
+    // 取消语义的另一半:取消按钮同样不提交
+    await xhighInput.fill('再改一次');
+    await page.locator('#btn-model-config-cancel').click();
+    await waitHidden('#modal-model-config');
+    await page.locator('.model-table-row[data-model-id="gpt-5"]').locator('.model-row-btn.edit').click();
+    await page.waitForSelector('#modal-model-config:not(.hidden)');
+    modal = await modalState();
+    check('取消按钮不提交草稿', modal.rows.find((r) => r.key === 'xhigh')?.value === '极高档');
+    await page.locator('#btn-model-config-cancel').click();
+    await waitHidden('#modal-model-config');
+
+    // ---------- 5) 新增档位被选中后进入请求参数 ----------
+    await page.keyboard.press('Escape'); // 关设置窗
+    await waitHidden('#modal-settings');
+    await openMenu();
+    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').click();
+    await page.waitForTimeout(90);
+    await closeMenu();
+    await page.locator('#ai-input').fill('推理档位回归:发一条消息验证请求参数');
+    await page.locator('#ai-send').click();
+    await page.waitForFunction(() => (window.__NB_CALLS__ || []).some((c) => c.channel === 'ai:chat'), null, { timeout: 8000 });
+    const chat = await page.evaluate(() => (window.__NB_CALLS__ || []).filter((c) => c.channel === 'ai:chat').at(-1));
+    check('xhigh 被选中后请求带上 reasoning 参数',
+      chat?.payload?.ai?.reasoningEffort === 'xhigh'
+      && JSON.stringify(chat?.payload?.ai?.reasoningParams) === '{"reasoning_effort":"xhigh"}',
+      JSON.stringify({ effort: chat?.payload?.ai?.reasoningEffort, params: chat?.payload?.ai?.reasoningParams }));
+    check('请求里没有出现显示名(参数只认内部 key)',
+      !JSON.stringify(chat?.payload?.ai || {}).includes('超高') && !JSON.stringify(chat?.payload?.ai || {}).includes('极高档'));
+    check('全程无脚本异常(结束)', pageErrors.length === 0, pageErrors.join(' | '));
+
+    await page.screenshot({ path: path.join(work, 'reasoning-labels.png') });
+  } finally {
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+    if (!process.env.KEEP_BROWSER_WORK) await rm(work, { recursive: true, force: true });
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n[reasoning-labels] ${results.length - failed.length}/${results.length} 通过 · ${now()}`);
+  if (failed.length) {
+    for (const f of failed) console.log(`  ${FAIL} ${f.name}${f.detail ? ' — ' + f.detail : ''}`);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

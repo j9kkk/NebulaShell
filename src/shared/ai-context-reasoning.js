@@ -121,6 +121,8 @@ export function inferModelDefaults(modelId, rawContext, isVision) {
       levels,
       default: defaultLevel,
       mapping,
+      // 显示名是模型级覆盖(按档位 key),推导出来的永远只有内置中文名兜底
+      labels: {},
     },
     autoConfig: true,
   };
@@ -170,16 +172,20 @@ export function normModel(m) {
         // 档位名由上游给,但"哪个档位对应什么请求参数"仍按 ID 规律映射;
         // 映射里没有的档位不发额外参数(等同于模型自身默认行为)。
         mapping: inferred.reasoning.mapping,
+        labels: {},
         source: 'upstream',
       };
     } else {
-      reasoning = inferred.reasoning;
+      reasoning = { ...inferred.reasoning, labels: {} };
     }
   } else {
     reasoning = {
       levels: Array.isArray(reasoning.levels) && reasoning.levels.length ? reasoning.levels : inferred.reasoning.levels,
       default: reasoning.default || inferred.reasoning.default || 'disabled',
       mapping: reasoning.mapping && typeof reasoning.mapping === 'object' ? reasoning.mapping : inferred.reasoning.mapping,
+      // 显示名完整保留(只裁空白/丢空值):保存、恢复、二次规范化都不能丢用户改过的名字。
+      // 不按 levels 过滤 —— 暂存一份旧档位的名字不影响任何显示点。
+      labels: normalizeReasoningLabels(reasoning.labels),
     };
   }
   // 幂等:已标过「上游权威值」的配置,二次规范化后不能把来源标记洗掉
@@ -373,15 +379,73 @@ export function resolveReasoningParams(model, effort) {
   return params;
 }
 
-export function reasoningLevelLabel(level) {
-  const map = {
-    disabled: '关闭',
-    off: '关闭',
-    none: '关闭',
-    low: '低',
-    medium: '中',
-    high: '高',
-    max: '最高',
-  };
-  return map[level] || level;
+/// 内置中文名:只覆盖语义已固定的通用档位。
+/// 上游自造的档位(如 xhigh)没有出版中文名 → 回退原始 key,不编造译名。
+const REASONING_LEVEL_BUILTIN_LABELS = {
+  disabled: '关闭',
+  off: '关闭',
+  none: '关闭',
+  low: '低',
+  medium: '中',
+  high: '高',
+  max: '最高',
+};
+
+/// 内置中文名(没有则返回空串)。用于配置弹窗的占位提示 —— 让用户看到
+/// 「留空时实际显示什么」,而不是一片空白。
+export function builtinReasoningLabel(level) {
+  return REASONING_LEVEL_BUILTIN_LABELS[String(level ?? '')] || '';
+}
+
+/// 档位显示名的**唯一解析入口**:`trim(模型级 labels[key]) || 内置中文名 || key`。
+///
+/// 档位的内部 key 是协议层身份(option.value / mapping / 会话 effort 全用它),
+/// 显示名只是模型级的一层皮:自定义名优先,没填就回退内置中文名或原始 key。
+/// 任何显示点都必须走这里,否则改完名会出现「菜单是新名、徽标是旧名」的分裂。
+export function reasoningLevelLabel(level, labels) {
+  const key = String(level ?? '');
+  if (!key) return '';
+  const custom = labels && typeof labels === 'object' ? labels[key] : null;
+  const text = typeof custom === 'string' ? custom.trim() : '';
+  return text || REASONING_LEVEL_BUILTIN_LABELS[key] || key;
+}
+
+/// 直接从模型配置取显示名:显示点只需要模型对象,不必自己挖 reasoning.labels。
+export function modelReasoningLabel(model, level) {
+  return reasoningLevelLabel(level, model && model.reasoning && model.reasoning.labels);
+}
+
+/// 标签表规范化:只保留非空字符串,值裁掉首尾空白。
+/// levels 传入时丢掉已不存在的档位(保存路径用);规范化不改 key、不做翻译。
+export function normalizeReasoningLabels(labels, levels = null) {
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return {};
+  const allow = Array.isArray(levels) ? new Set(levels.map((x) => String(x))) : null;
+  const out = {};
+  for (const [key, value] of Object.entries(labels)) {
+    if (typeof value !== 'string') continue;
+    const text = value.trim();
+    // 空/纯空白等价于「没填」:回退内置中文名,而不是存一个空名字
+    if (!text) continue;
+    if (allow && !allow.has(key)) continue;
+    out[key] = text;
+  }
+  return out;
+}
+
+/// 保存路径:把弹窗里的草稿收敛成要落盘的 labels(裁空白、丢空值、丢已删除档位)。
+/// 草稿本身留在内存里 —— 取消 / Esc / 关闭弹窗不调用它,所以不会提交。
+export function commitReasoningLabels(levels, draftLabels) {
+  return normalizeReasoningLabels(draftLabels, Array.isArray(levels) ? levels : []);
+}
+
+/// 手动新增档位时必须保证请求映射存在,否则该档位「选中了却不发参数」。
+/// 已有映射原样保留(用户手写的 effort 值优先),只补缺失的 key。
+export function ensureLevelMapping(mapping, level) {
+  const base = mapping && typeof mapping === 'object' && !Array.isArray(mapping) ? mapping : {};
+  const out = { ...base };
+  const key = String(level ?? '').trim();
+  if (!key) return out;
+  if (Object.prototype.hasOwnProperty.call(out, key)) return out;
+  out[key] = { reasoning_effort: key };
+  return out;
 }

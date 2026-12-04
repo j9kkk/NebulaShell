@@ -1094,11 +1094,13 @@
           <input id="cfg-max-output" class="inp" type="number" min="256" step="256" placeholder="例如 8192" />
           <span class="unit-text">Tokens</span>
         </div>
-        <label for="cfg-reasoning-levels">推理等级</label>
-        <div class="reasoning-levels-wrap">
-          <div id="cfg-reasoning-chips" class="reasoning-chips"></div>
+        <!-- 推理等级:每档一行「只读参数值(key) + 可编辑显示名」。key 决定 option.value /
+             mapping / 请求参数,显示名只是模型级标签,留空回退内置中文名或 key。 -->
+        <span class="field-label" id="cfg-reasoning-levels-label">推理等级</span>
+        <div class="reasoning-levels-wrap" role="group" aria-labelledby="cfg-reasoning-levels-label">
+          <div id="cfg-reasoning-chips" class="reasoning-levels"></div>
           <div class="reasoning-add-row">
-            <input id="cfg-reasoning-input" class="inp small" type="text" placeholder="添加档位(如 max)" />
+            <input id="cfg-reasoning-input" class="inp small" type="text" placeholder="添加档位(如 max)" aria-label="新档位参数值" />
             <button id="btn-cfg-add-level" class="btn small" type="button">添加</button>
           </div>
         </div>
@@ -1696,6 +1698,9 @@
            可视 thumb 是独立元素 .ai-reasoning-thumb,由 JS 写 inline translate,档位切换才有平移动画。 -->
       <div id="ai-reasoning-slider-wrap" class="ai-reasoning-slider-wrap">
         <div class="ai-reasoning-track" aria-hidden="true">
+          <!-- 最高档渐变:常驻一层预置渐变,只切 opacity。不依赖每次采样的
+               --track-w 重算 background-size,进度填充变化时不会闪。 -->
+          <div class="ai-reasoning-max-paint"></div>
           <i class="ai-reasoning-particle" style="--x:4%;--y:46%;--s:3px;--delay:0s"></i>
           <i class="ai-reasoning-particle" style="--x:10%;--y:62%;--s:4px;--delay:-1.1s"></i>
           <i class="ai-reasoning-particle" style="--x:15%;--y:30%;--s:2px;--delay:-2.3s"></i>
