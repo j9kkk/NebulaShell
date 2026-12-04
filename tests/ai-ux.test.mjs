@@ -77,6 +77,11 @@ class Element {
       }
     }
   }
+  replaceChildren(...nodes) {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
   insertBefore(newNode, refNode) {
     if (!newNode) return newNode;
     if (newNode.parentNode) {

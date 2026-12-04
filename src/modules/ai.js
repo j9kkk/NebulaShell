@@ -43,9 +43,12 @@ import {
 } from '../shared/ai-target-state.js';
 import {
   calculateThreadContextTokens,
+  commitReasoningLabels,
+  ensureLevelMapping,
   estimateMessageTokens,
   formatCompactNumber,
   formatTokenCount,
+  builtinReasoningLabel,
   inferModelDefaults,
   normModel,
   reasoningLevelLabel,
@@ -2443,7 +2446,8 @@ export function cacheHitRateOf(stats, protocol = 'openai') {
 /// AI 响应结束后的元信息行:模型、输入/输出 token、耗时。
 /// 传入 null 值的项跳过;整行更新到 .ai-meta-text(时间戳扩展成完整元信息)。
 /// 只改文字节点:.ai-meta 里还有头像,整体重写 textContent 会把它抹掉。
-export function setAiMeta(bubble, { model, effort, usage, elapsedMs, trimmedCount } = {}) {
+/// effortLabels 是请求发出时的档位显示名快照(见 aiRequest),缺省走内置中文名。
+export function setAiMeta(bubble, { model, effort, effortLabels, usage, elapsedMs, trimmedCount } = {}) {
   if (!bubble) return;
   const meta = bubble.querySelector('.ai-meta-text');
   if (!meta) return;
@@ -2451,7 +2455,7 @@ export function setAiMeta(bubble, { model, effort, usage, elapsedMs, trimmedCoun
   const t = meta.textContent;
   if (t) parts.push(t);
   if (model) parts.push(model);
-  if (effort && effort !== 'disabled') parts.push(`思考:${reasoningLevelLabel(effort)}`);
+  if (effort && effort !== 'disabled') parts.push(`思考:${reasoningLevelLabel(effort, effortLabels)}`);
   if (trimmedCount) parts.push(`已裁剪${trimmedCount}条旧消息`);
   if (usage) {
     const tok = [];
@@ -2750,11 +2754,14 @@ export function aiRequest(messages, bubble, override, { thread = null, detached 
       }
     }
     const snapshot = messages.map((m) => ({ ...m }));
+    // 显示名快照:响应结束后写元信息行用。请求发出后用户可能再改显示名,
+    // 元信息应反映"这次请求实际用的档位名字",不跟着后来的编辑漂移。
+    const effortLabels = activeModel?.reasoning?.labels || null;
 
     if (detached) {
       const holder = {
         id: requestId, acc: '', bubble: null, resolve, messages: snapshot,
-        model: config.model || '', effort: resolvedEffort, trimmedCount, started: Date.now(), recordHistory: false,
+        model: config.model || '', effort: resolvedEffort, effortLabels, trimmedCount, started: Date.now(), recordHistory: false,
         threadId: null, detached: true,
       };
       detachedRequests.set(requestId, holder);
@@ -2773,7 +2780,7 @@ export function aiRequest(messages, bubble, override, { thread = null, detached 
     }
     const holder = {
       id: requestId, acc: '', bubble, resolve, messages: snapshot,
-      model: config.model || '', effort: resolvedEffort, trimmedCount, started: Date.now(), recordHistory: !!bubble && record,
+      model: config.model || '', effort: resolvedEffort, effortLabels, trimmedCount, started: Date.now(), recordHistory: !!bubble && record,
       threadId: targetThread?.id || null, detached: false,
     };
     if (targetThread) targetThread.req = holder;
@@ -2862,7 +2869,7 @@ export function aiFinishHolder(done) {
     }
     // 响应元信息(模型/token/耗时):有内容才挂,没有就不占视觉
     if (!h.failed && (done && (done.usage || done.elapsedMs != null))) {
-      setAiMeta(h.bubble, { model: h.model, effort: h.effort, usage: done.usage, elapsedMs: done.elapsedMs, trimmedCount: h.trimmedCount });
+      setAiMeta(h.bubble, { model: h.model, effort: h.effort, effortLabels: h.effortLabels, usage: done.usage, elapsedMs: done.elapsedMs, trimmedCount: h.trimmedCount });
     }
     // 收尾做了全量 DOM 重写(清等待态 + 最终正文),WebKit 滚动锚定可能把
     // 视图拽离底部:补一次贴底判定,这是"回复完成瞬间上跳"的修复点。
@@ -4037,6 +4044,14 @@ export function renderModelTable() {
 
 let editingModelId = null;
 let editingReasoningLevels = [];
+// 档位显示名的编辑草稿:key → 用户输入。只在点「保存」时由
+// commitReasoningLabels() 收成 labels 落盘;取消/Esc/关闭一律丢弃。
+let editingReasoningLabels = {};
+// 本次弹窗里**手动新增**的档位 key。保存时只给这些 key 补默认映射:
+// 新增那一刻若映射框还是非法 JSON 就不猜(保留草稿),用户修好 JSON 再保存
+// 必须补上,否则会留下「选得中但不发推理参数」的档位;旧档位不在此集合里,
+// 不会被顺带改。取消/关闭时清空。
+let editingReasoningAdded = new Set();
 
 export function openModelConfigModal(modelId) {
   const m = state.aiSelected.find((x) => x.id === modelId);
@@ -4049,7 +4064,9 @@ export function openModelConfigModal(modelId) {
   $('#cfg-max-output').value = m.maxOutput || 8192;
 
   editingReasoningLevels = [...(m.reasoning?.levels || ['disabled'])];
-  renderEditingReasoningChips();
+  editingReasoningLabels = { ...(m.reasoning?.labels || {}) };
+  editingReasoningAdded = new Set();
+  renderEditingReasoningLevels();
   updateDefaultReasoningSelect(m.reasoning?.default || 'disabled');
 
   $('#cfg-reasoning-mapping').value = JSON.stringify(m.reasoning?.mapping || {}, null, 2);
@@ -4075,34 +4092,95 @@ function renderConfigSourceNote(model) {
   }
 }
 
-export function closeModelConfigModal() {
-  closeModal('#modal-model-config');
+/// 丢弃弹窗里未保存的草稿。取消 / X / Esc / 点遮罩 都必须走这里:
+/// 关闭不是保存,重开时显示名要回到已提交的值。
+export function discardModelConfigDraft() {
   editingModelId = null;
+  editingReasoningLevels = [];
+  editingReasoningLabels = {};
+  editingReasoningAdded = new Set();
 }
 
-function renderEditingReasoningChips() {
+export function closeModelConfigModal() {
+  closeModal('#modal-model-config');
+  discardModelConfigDraft();
+}
+
+/// 推理等级编辑区:每档一行「只读等宽 key + 可编辑显示名 + 移除」。
+/// 左侧永远是内部 key(它决定 option.value / mapping / 请求参数),右侧才是显示名 ——
+/// 以前只有一颗裸 key chip,用户没有任何地方填中文名。
+function renderEditingReasoningLevels() {
   const container = $('#cfg-reasoning-chips');
   if (!container) return;
-  container.innerHTML = '';
-  for (const lvl of editingReasoningLevels) {
-    const chip = document.createElement('span');
-    chip.className = 'reasoning-chip';
-    chip.textContent = lvl;
-    if (lvl !== 'disabled') {
+  container.replaceChildren();
+  if (!editingReasoningLevels.length) {
+    const empty = document.createElement('p');
+    empty.className = 'reasoning-levels-empty';
+    empty.textContent = '暂无推理档位';
+    container.appendChild(empty);
+    return;
+  }
+
+  const head = document.createElement('div');
+  head.className = 'reasoning-level-head';
+  for (const text of ['参数值', '显示名', '']) {
+    const cell = document.createElement('span');
+    cell.textContent = text;
+    head.appendChild(cell);
+  }
+  container.appendChild(head);
+
+  for (const key of editingReasoningLevels) {
+    const row = document.createElement('div');
+    row.className = 'reasoning-level-row';
+
+    const code = document.createElement('code');
+    code.className = 'reasoning-level-key';
+    code.dataset.key = key;
+    code.textContent = key;
+    code.title = key;
+    row.appendChild(code);
+
+    const input = document.createElement('input');
+    input.className = 'inp reasoning-label-input';
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.maxLength = 120;
+    input.dataset.key = key;
+    input.setAttribute('aria-label', `${key} 的显示名`);
+    // 占位符就是「留空时实际显示的名字」:内置中文名或原始 key
+    input.placeholder = builtinReasoningLabel(key) || key;
+    input.value = editingReasoningLabels[key] || '';
+    input.title = input.value || input.placeholder;
+    input.addEventListener('input', () => {
+      // 只改内存草稿;提交发生在 saveModelConfigModal()
+      const text = input.value.trim();
+      if (text) editingReasoningLabels[key] = input.value;
+      else delete editingReasoningLabels[key];
+      input.title = input.value || input.placeholder;
+      updateDefaultReasoningSelect();
+    });
+    row.appendChild(input);
+
+    if (key !== 'disabled') {
       const del = document.createElement('button');
       del.type = 'button';
-      del.className = 'chip-del';
-      del.title = `移除档位 ${lvl}`;
+      del.className = 'reasoning-level-del';
+      del.title = `移除档位 ${key}`;
+      del.setAttribute('aria-label', `移除档位 ${key}`);
+      // icon() 只返回注册表里的静态 SVG,不掺用户文本
       del.innerHTML = icon('x', { size: 12 });
       del.addEventListener('click', (e) => {
         e.stopPropagation();
-        editingReasoningLevels = editingReasoningLevels.filter((x) => x !== lvl);
-        renderEditingReasoningChips();
+        editingReasoningLevels = editingReasoningLevels.filter((x) => x !== key);
+        delete editingReasoningLabels[key];
+        editingReasoningAdded.delete(key);
+        renderEditingReasoningLevels();
         updateDefaultReasoningSelect();
       });
-      chip.appendChild(del);
+      row.appendChild(del);
     }
-    container.appendChild(chip);
+    container.appendChild(row);
   }
 }
 
@@ -4110,11 +4188,12 @@ function updateDefaultReasoningSelect(selectedVal) {
   const sel = $('#cfg-reasoning-default');
   if (!sel) return;
   const current = selectedVal || sel.value;
-  sel.innerHTML = '';
+  sel.replaceChildren();
   for (const lvl of editingReasoningLevels) {
     const opt = document.createElement('option');
+    // value 永远是内部 key:默认档位在下拉里换了名字,存下去的仍必须是 key
     opt.value = lvl;
-    opt.textContent = lvl === 'disabled' ? 'disabled (关闭)' : lvl;
+    opt.textContent = reasoningLevelLabel(lvl, editingReasoningLabels);
     sel.appendChild(opt);
   }
   if (editingReasoningLevels.includes(current)) {
@@ -4124,12 +4203,34 @@ function updateDefaultReasoningSelect(selectedVal) {
   }
 }
 
+/// 手动新增的档位若没有请求映射,选中它等于「什么也没发生」——
+/// 补一条 { reasoning_effort: <key> } 默认映射;已有映射(用户手写)原样保留。
+/// JSON 此刻还不合法时不猜:留给保存校验报错,不擅自覆盖用户的草稿。
+function ensureEditingLevelMapping(key) {
+  const area = $('#cfg-reasoning-mapping');
+  if (!area) return;
+  const raw = String(area.value || '').trim();
+  let parsed = {};
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    } catch {
+      return;
+    }
+  }
+  area.value = JSON.stringify(ensureLevelMapping(parsed, key), null, 2);
+}
+
 export function addEditingReasoningLevel(level) {
   const name = String(level || $('#cfg-reasoning-input')?.value || '').trim().toLowerCase();
   if (!name) return;
   if (!editingReasoningLevels.includes(name)) {
     editingReasoningLevels.push(name);
-    renderEditingReasoningChips();
+    // 记下「本次新增」:映射框此刻非法 JSON 时不猜,但保存时必须补映射
+    editingReasoningAdded.add(name);
+    ensureEditingLevelMapping(name);
+    renderEditingReasoningLevels();
     updateDefaultReasoningSelect();
   }
   const input = $('#cfg-reasoning-input');
@@ -4151,6 +4252,18 @@ export function saveModelConfigModal() {
       return;
     }
   }
+  // 最后一道关:本次手动新增的档位若还没有映射(新增那一刻 JSON 非法而跳过),
+  // 在 JSON 已经合法后补齐。已有条目(含用户手写的值)原样保留,
+  // 旧档位不在此集合内,不会被顺带改动。
+  const beforeMapping = JSON.stringify(mapping);
+  for (const key of editingReasoningAdded) {
+    if (!editingReasoningLevels.includes(key)) continue;
+    mapping = ensureLevelMapping(mapping, key);
+  }
+  if (JSON.stringify(mapping) !== beforeMapping) {
+    // 把补好的映射写回输入框:保存后重开弹窗看到的必须就是真正落盘的那份
+    $('#cfg-reasoning-mapping').value = JSON.stringify(mapping, null, 2);
+  }
 
   const target = state.aiSelected.find((x) => x.id === editingModelId);
   if (target) {
@@ -4162,6 +4275,8 @@ export function saveModelConfigModal() {
       levels: editingReasoningLevels,
       default: $('#cfg-reasoning-default').value || 'disabled',
       mapping,
+      // 只有这里才把草稿提交成 labels:取消/关闭的草稿不会走到这一步
+      labels: commitReasoningLabels(editingReasoningLevels, editingReasoningLabels),
     };
     // 用户亲手改过就不再是"上游权威值":标记为手动,避免界面继续声称来自供应商。
     // 之后重新「拉取模型」会用上游值覆盖(见 fetchAiModels)。
@@ -4192,7 +4307,11 @@ export function resetModelConfigModal() {
     ? (upstream.effortDefault && upstream.effortLevels.includes(upstream.effortDefault) ? upstream.effortDefault : levels[0])
     : inferred.reasoning.default;
   editingReasoningLevels = levels;
-  renderEditingReasoningChips();
+  // 档位整体换成了推荐值:本次手动新增清单随之作废
+  editingReasoningAdded = new Set();
+  // 「恢复默认推荐」= 回到没有自定义显示名的状态,让内置中文名/原始 key 重新生效
+  editingReasoningLabels = {};
+  renderEditingReasoningLevels();
   updateDefaultReasoningSelect(defLevel);
   $('#cfg-reasoning-mapping').value = JSON.stringify(inferred.reasoning.mapping || {}, null, 2);
   $('#cfg-mapping-error').textContent = '';
@@ -4249,15 +4368,20 @@ export function updateModelEffortBadge(active) {
   if (!active || !levels.length || !effort || levels.indexOf(effort) <= 0) {
     badge.classList.add('hidden');
     badge.textContent = '';
+    badge.removeAttribute?.('title');
     return;
   }
-  badge.textContent = reasoningLevelLabel(effort);
+  // 显示名走统一解析(自定义名 > 内置中文名 > key);徽标里只放名字,内部 key 不外露
+  const label = reasoningLevelLabel(effort, active.reasoning?.labels);
+  badge.textContent = label;
+  badge.title = label;
   badge.classList.remove('hidden');
   // 加上档位后模型名是否被挤到截断:一次同步布局后就能判定。
   // 截断就整体收回 —— 不牺牲模型名。
   if (nameEl.scrollWidth > nameEl.clientWidth + 1) {
     badge.classList.add('hidden');
     badge.textContent = '';
+    badge.removeAttribute?.('title');
   }
 }
 
@@ -4266,55 +4390,184 @@ function renderModelMenu() {
   if (!list) return;
   const current = savedAi().model || '';
   const models = savedModels();
-  list.innerHTML = models.map((m) => `
-    <button class="ai-model-menu-item${m.id === current ? ' active' : ''}" type="button" role="menuitem" data-model="${escapeHtml(m.id)}">
-      <span>${escapeHtml(m.name || m.id)}</span>
-      <span class="check" aria-hidden="true">✓</span>
-    </button>`).join('');
+  const items = models.map((m) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `ai-model-menu-item${m.id === current ? ' active' : ''}`;
+    btn.setAttribute('role', 'menuitem');
+    btn.dataset.model = m.id;
+    const name = document.createElement('span');
+    name.className = 'ai-model-menu-name';
+    // 模型名是用户输入:只走 textContent,不拼 HTML;菜单定宽,长名字靠省略号
+    name.textContent = m.name || m.id;
+    name.title = m.name || m.id;
+    btn.appendChild(name);
+    const check = document.createElement('span');
+    check.className = 'check';
+    check.setAttribute('aria-hidden', 'true');
+    check.textContent = '✓';
+    btn.appendChild(check);
+    return btn;
+  });
+  list.replaceChildren(...items);
   renderModelReasoning();
 }
 
+/// 滑块行程(thumb 可移动的像素距离)缓存:只由容器 ResizeObserver 更新。
+///
+/// 每次 input 事件都去量 clientWidth,在填充过渡/布局抖动时会采到不同值,
+/// thumb 位移与轨道填充于是对不上(观感就是"闪一下");菜单 hidden 期间
+/// 量到的 0 还会把 thumb 摆回原点。行程只取决于容器宽度,交给 RO 一次算清。
+let reasoningTravel = null;
+let reasoningTravelObserver = null;
+
+function reasoningThumbEl() {
+  return $('#ai-reasoning-slider-wrap')?.querySelector('.ai-reasoning-thumb') || null;
+}
+
+function measureReasoningTravel() {
+  const wrap = $('#ai-reasoning-slider-wrap');
+  const thumb = reasoningThumbEl();
+  if (!wrap || !thumb) return null;
+  const width = wrap.clientWidth;
+  if (!(width > 0)) return null;
+  return Math.max(0, width - thumb.offsetWidth);
+}
+
+function observeReasoningTravel() {
+  if (reasoningTravelObserver || typeof ResizeObserver !== 'function') return;
+  const wrap = $('#ai-reasoning-slider-wrap');
+  if (!wrap) return;
+  reasoningTravelObserver = new ResizeObserver(() => {
+    const travel = measureReasoningTravel();
+    if (travel === null) return;
+    reasoningTravel = travel;
+    applyReasoningThumbPosition(Number($('#ai-reasoning-slider')?.value) || 0, { animate: false, travel });
+  });
+  reasoningTravelObserver.observe(wrap);
+}
+
+/// 动效参数:时长与缓动都从 CSS token 读(组件层禁止写裸值,JS 也一样)。
+/// 系统开启「减弱动态效果」时直接退化为 0 时长 —— 与全站
+/// `@media (prefers-reduced-motion: reduce)` 的兜底语义一致。
+let reasoningMotionTokens = null;
+function reasoningMotionSpec() {
+  if (!reasoningMotionTokens) {
+    let duration = 220;
+    let ease = (t) => 1 - (1 - t) ** 3;
+    if (typeof getComputedStyle === 'function' && typeof document !== 'undefined') {
+      const cs = getComputedStyle(document.documentElement);
+      const rawDur = String(cs.getPropertyValue('--dur') || '').trim();
+      const num = parseFloat(rawDur);
+      if (Number.isFinite(num) && num > 0) duration = /^[-\d.]+s$/.test(rawDur) && !rawDur.endsWith('ms') ? num * 1000 : num;
+      ease = cubicBezierEase(String(cs.getPropertyValue('--ease') || '').trim()) || ease;
+    }
+    reasoningMotionTokens = { duration, ease };
+  }
+  const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return reduce ? { duration: 0, ease: (t) => t } : reasoningMotionTokens;
+}
+
+/// 把 `cubic-bezier(x1, y1, x2, y2)` 解析成 y = f(x):先牛顿迭代求参,发散时二分兜底。
+function cubicBezierEase(spec) {
+  const m = /^cubic-bezier\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)$/.exec(spec);
+  if (!m) return null;
+  const [x1, y1, x2, y2] = m.slice(1).map(Number);
+  const cx = 3 * x1; const bx = 3 * (x2 - x1) - cx; const ax = 1 - cx - bx;
+  const cy = 3 * y1; const by = 3 * (y2 - y1) - cy; const ay = 1 - cy - by;
+  const sampleX = (t) => ((ax * t + bx) * t + cx) * t;
+  const sampleY = (t) => ((ay * t + by) * t + cy) * t;
+  const slopeX = (t) => (3 * ax * t + 2 * bx) * t + cx;
+  return (x) => {
+    if (!(x > 0)) return 0;
+    if (x >= 1) return 1;
+    let t = x;
+    for (let i = 0; i < 6; i += 1) {
+      const d = slopeX(t);
+      if (Math.abs(d) < 1e-6) break;
+      t -= (sampleX(t) - x) / d;
+      if (t < 0 || t > 1) break;
+    }
+    if (!(t >= 0 && t <= 1) || Math.abs(sampleX(t) - x) > 1e-4) {
+      let lo = 0; let hi = 1;
+      t = x;
+      for (let i = 0; i < 24; i += 1) {
+        const v = sampleX(t);
+        if (Math.abs(v - x) < 1e-5) break;
+        if (v < x) lo = t; else hi = t;
+        t = (lo + hi) / 2;
+      }
+    }
+    return sampleY(t);
+  };
+}
+
+/// 滑块/进度填充/渐变裁切的**唯一动画源**。
+/// 三者共用同一个像素值:球心 = --fill,绿色填充 = --fill - 轨道左内缩,
+/// 渐变裁切 = 轨道宽 - (--fill - 轨道左内缩),都由 CSS calc 从同一个变量算。
+/// 分别交给 CSS 过渡时,任何一帧的插值差都会变成"球心到了、填充还在补间"
+/// (旧实现拖拽时实测落后 67px);rAF 逐帧写一个值则在任何引擎上都不会错位。
+let reasoningAnim = 0;
+let reasoningFillPx = 0; // 当前绘制位置(px,球心相对 wrap 左缘)
+
+/// 按缓存行程落位。translate 而不是 transform(见文件头部说明与 keymap 防回归)。
+function applyReasoningThumbPosition(idx, { animate = true, travel = reasoningTravel } = {}) {
+  const wrap = $('#ai-reasoning-slider-wrap');
+  const slider = $('#ai-reasoning-slider');
+  const thumb = reasoningThumbEl();
+  if (!wrap || !slider || !thumb) return;
+  const max = Number(slider.max) || 0;
+  const clamped = Math.max(0, Math.min(Number(idx) || 0, max));
+  const pos = max > 0 ? clamped / max : 0;
+  const target = (travel ?? 0) * pos;
+  const half = thumb.offsetWidth / 2;
+  // 最高档只切渐变层 opacity;粒子保持静止(原型契约,不在此启动动画)
+  wrap.classList.toggle('is-max', max > 0 && clamped >= max);
+
+  const paint = (tx) => {
+    reasoningFillPx = tx;
+    thumb.style.translate = `${tx}px 0`;
+    // 轨道进度 = 滑块圆心相对 wrap 左缘的位置;填充层是 .ai-reasoning-track 的
+    // 子元素,由 CSS 的 calc(--fill - --track-inset) 减掉轨道左内缩 2px,
+    // JS 不混用 wrap/track 两套坐标基准(否则边沿比球心右移 2px)。
+    if (travel !== null) wrap.style.setProperty('--fill', `${tx + half}px`);
+  };
+
+  if (reasoningAnim) { cancelAnimationFrame(reasoningAnim); reasoningAnim = 0; }
+  const { duration, ease } = reasoningMotionSpec();
+  // 拖拽中一律直落:手指在动,球心必须跟手,不能再按 220ms 补间
+  const dragging = wrap.classList.contains('dragging');
+  if (!animate || dragging || !(duration > 0) || travel === null) {
+    // 无动画落位(菜单刚打开/切模型/拖拽跟手/减弱动态效果)
+    paint(target);
+    return;
+  }
+  const from = reasoningFillPx;
+  const delta = target - from;
+  const startedAt = performance.now();
+  const step = (now) => {
+    const p = Math.min(1, (now - startedAt) / duration);
+    paint(p >= 1 ? target : from + delta * ease(p));
+    reasoningAnim = p < 1 ? requestAnimationFrame(step) : 0;
+  };
+  reasoningAnim = requestAnimationFrame(step);
+}
+
 /// 可视 thumb 位置同步:idx 为档位索引,直接算出像素位移写进 inline
-/// `translate`(独立变换属性)。两条硬约束:
-/// 1) 不能走 CSS 变量公式 —— 系统 WKWebView 对 custom property 变化不触发
-///    依赖属性的 transition(Chromium 可以),滑块会瞬移;
-/// 2) 不能写进 transform —— 独立属性合成顺序是 translate → rotate → scale →
+/// `translate`(独立变换属性)。硬约束:
+/// 1) 位移不能写进 transform —— 独立属性合成顺序是 translate → rotate → scale →
 ///    transform,hover 的 scale 在 transform 外层,位移会被一起放大,球心
-///    横甩出 位移×0.08(最高档 13px)。translate 在 scale 内层,放大只作用于球体。
+///    横甩出 位移×0.08(最高档 13px)。translate 在 scale 内层,放大只作用于球体;
+/// 2) 动画不能只交给 CSS —— 进度填充/渐变裁切派生自同一个 --fill,必须同帧写。
 /// animate=false 用于菜单打开/切模型等"瞬间落位"场景;input 事件(拖拽/
-/// 点击轨道/键盘)传 animate:true 走平移过渡。拖拽中由 .dragging 关过渡跟手。
+/// 点击轨道/键盘)传 animate:true 逐帧补间。
 export function syncReasoningThumb(idx, { animate = true } = {}) {
   const wrap = $('#ai-reasoning-slider-wrap');
   const slider = $('#ai-reasoning-slider');
-  const thumb = wrap?.querySelector('.ai-reasoning-thumb');
-  if (!wrap || !slider || !thumb) return;
-  const max = Number(slider.max) || 0;
-  const pos = max > 0 ? (Number(idx) || 0) / max : 0;
-  // 菜单 hidden 时 clientWidth 为 0,量出的行程是假的;此时保留上次可见时
-  // 的宽度估计,只更新位移,否则菜单打开后 thumb 会全部堆在原点。
-  const travel = wrap.clientWidth > 0 ? Math.max(0, wrap.clientWidth - thumb.offsetWidth) : null;
-  const tx = (travel ?? 0) * pos;
-  const apply = () => {
-    thumb.style.translate = `${tx}px 0`;
-    // 轨道进度 = 滑块圆心位置(轨道两端各内缩 2px 使圆角对齐)
-    if (travel !== null) {
-      wrap.style.setProperty('--fill', `${tx + thumb.offsetWidth / 2}px`);
-      wrap.style.setProperty('--track-w', `${travel + thumb.offsetWidth}px`);
-    }
-    // 最高档才开启动态粒子:冲刺态的信号,常态下静止更安静
-    wrap.classList.toggle('is-max', max > 0 && Number(idx) >= max);
-  };
-  if (!animate || travel === null) {
-    // 无动画落位(或行程未知,先按估计值摆位):临时关掉 transition
-    thumb.style.transition = 'none';
-    thumb.parentElement.classList.add('no-fill-anim');
-    apply();
-    void thumb.offsetWidth;
-    thumb.style.transition = '';
-    thumb.parentElement.classList.remove('no-fill-anim');
-  } else {
-    apply();
-  }
+  if (!wrap || !slider || !reasoningThumbEl()) return;
+  observeReasoningTravel();
+  if (reasoningTravel === null) reasoningTravel = measureReasoningTravel();
+  applyReasoningThumbPosition(idx, { animate });
 }
 
 export function renderModelReasoning() {
@@ -4324,6 +4577,7 @@ export function renderModelReasoning() {
   const models = savedModels();
   const active = models.find((m) => m.id === current);
   const levels = active?.reasoning?.levels || [];
+  const labels = active?.reasoning?.labels;
 
   if (levels.length < 2) {
     section.classList.add('hidden');
@@ -4331,34 +4585,81 @@ export function renderModelReasoning() {
   }
   section.classList.remove('hidden');
 
+  renderReasoningTicks(levels, labels);
+
   const th = activeAiThread();
   let currentEffort = th?.reasoningEffort || active.reasoning?.default || levels[0];
   if (!levels.includes(currentEffort)) {
     currentEffort = levels[0];
   }
+  // 菜单刚打开/切模型后重绘:直接落位,避免从旧位置滑过去的错觉
+  const instant = renderModelReasoning._initial;
+  renderModelReasoning._initial = false;
+  applyReasoningEffortState(levels, labels, currentEffort, {
+    animate: !instant && !$('#ai-model-menu')?.classList.contains('hidden'),
+  });
+}
 
+/// 档位变化时所有显示面一起更新:当前值文字 / aria-valuetext / 刻度 aria-current / 滑块。
+function applyReasoningEffortState(levels, labels, effort, { animate = true } = {}) {
+  const label = reasoningLevelLabel(effort, labels);
   const labelEl = $('#ai-reasoning-label');
-  if (labelEl) labelEl.textContent = reasoningLevelLabel(currentEffort);
-
+  if (labelEl) {
+    labelEl.textContent = label;
+    // 长中文名不得撑开菜单:单行省略 + title 给全文;完整名另由滑块 valuetext 承担
+    labelEl.title = label;
+  }
   const slider = $('#ai-reasoning-slider');
   if (slider) {
     slider.min = '0';
     slider.max = String(levels.length - 1);
-    slider.value = String(levels.indexOf(currentEffort));
-    slider.setAttribute('aria-valuetext', reasoningLevelLabel(currentEffort));
-    // 可视 thumb 同步。_initial(菜单刚打开/切模型后重绘)直接落位,避免
-    // 从旧位置滑过去的错觉;菜单开着时的 ⌘T 切档走平移过渡。
-    syncReasoningThumb(levels.indexOf(currentEffort), { animate: !renderModelReasoning._initial && !$('#ai-model-menu')?.classList.contains('hidden') });
-    renderModelReasoning._initial = false;
+    slider.value = String(levels.indexOf(effort));
+    slider.setAttribute('aria-valuetext', label);
   }
-
   const ticks = $('#ai-reasoning-ticks');
   if (ticks) {
-    // --i/--n 供 CSS 把每个标签中心锚定到对应档位的滑块停靠点(见 .ai-reasoning-ticks)
-    ticks.innerHTML = levels
-      .map((lvl, i) => `<span style="--i:${i};--n:${levels.length - 1}">${reasoningLevelLabel(lvl)}</span>`)
-      .join('');
+    for (const tick of ticks.children) {
+      tick.setAttribute('aria-current', String(tick.dataset.key === effort));
+    }
   }
+  syncReasoningThumb(levels.indexOf(effort), { animate });
+}
+
+/// 刻度:每个档位一个等间距圆点按钮。可见文本为空,档位名只进可访问名称
+/// (aria-label/title)—— 长中文名因此撑不宽菜单,也不会把滑轨容器挤变形。
+function renderReasoningTicks(levels, labels) {
+  const ticks = $('#ai-reasoning-ticks');
+  if (!ticks) return;
+  const nodes = levels.map((lvl, i) => {
+    const text = reasoningLevelLabel(lvl, labels);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ai-reasoning-tick';
+    btn.dataset.key = lvl;
+    // --i/--n 供 CSS 把圆点中心锚定在该档位的滑块停靠点(行程 = 100% - 22px)
+    btn.style.setProperty?.('--i', String(i));
+    btn.style.setProperty?.('--n', String(levels.length - 1));
+    btn.title = text;
+    btn.setAttribute('aria-label', `${text}，选择档位`);
+    btn.addEventListener('click', () => selectAiReasoningEffort(lvl));
+    return btn;
+  });
+  ticks.replaceChildren(...nodes);
+}
+
+/// 点刻度切档:只更新显示面,不重建刻度节点 —— 重建会把刚点的按钮摘出 DOM,
+/// 键盘焦点随之丢失。
+export function selectAiReasoningEffort(level) {
+  const active = savedModels().find((m) => m.id === (savedAi().model || ''));
+  const levels = active?.reasoning?.levels || [];
+  if (!levels.includes(level)) return;
+  const th = activeAiThread();
+  if (!th) return;
+  th.reasoningEffort = level;
+  applyReasoningEffortState(levels, active.reasoning?.labels, level, {
+    animate: !$('#ai-model-menu')?.classList.contains('hidden'),
+  });
+  updateModelEffortBadge(active);
 }
 
 export function cycleAiReasoningEffort() {
@@ -4378,7 +4679,7 @@ export function cycleAiReasoningEffort() {
 
   renderModelReasoning();
   updateModelEffortBadge(active);
-  toast(`思考强度：${reasoningLevelLabel(nextEffort)}`, 'info');
+  toast(`思考强度：${reasoningLevelLabel(nextEffort, active.reasoning?.labels)}`, 'info');
 }
 
 export function openModelMenu() {
@@ -4400,8 +4701,9 @@ export function openModelMenu() {
     height: 200,
     reparent: false,
   });
-  // 菜单可见后 wrap 才有真实宽度:hidden 期间 renderModelReasoning 测不出
-  // travel(见 syncReasoningThumb),这里补一次落位,把 --travel 修正到位。
+  // 菜单可见后 wrap 才有真实宽度:hidden 期间 renderModelReasoning 量不出
+  // 行程(见 measureReasoningTravel),这里补一次落位,把 thumb 摆到正确位置;
+  // 之后行程只由容器的 ResizeObserver 更新。
   syncReasoningThumb($('#ai-reasoning-slider')?.value ?? 0, { animate: false });
 }
 

@@ -486,10 +486,58 @@ test('防回归:思考强度档位标签只在模型名完整时显示,且不挤
   assert.match(fn[0], /indexOf\(effort\)\s*<=\s*0/, '关闭/最低档不应显示标签');
 
   const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
-  // 粒子动画只在最高档(.is-max)生效
+  // 粒子始终静止:最高档只换颜色,不启动任何动画(原型契约:渐变层只切 opacity)
   const partBlock = css.match(/\.ai-reasoning-particle \{[\s\S]*?\n\}/);
   assert.ok(partBlock, '找不到 .ai-reasoning-particle 规则');
-  assert.doesNotMatch(partBlock[0], /animation:/, '常态粒子不应有动画');
-  assert.match(css, /\.ai-reasoning-slider-wrap\.is-max \.ai-reasoning-particle \{[\s\S]*?animation:/,
-    '最高档(.is-max)才开启动画');
+  assert.doesNotMatch(partBlock[0], /animation:/, '粒子不应有动画');
+  const maxBlock = css.match(/\.ai-reasoning-slider-wrap\.is-max \.ai-reasoning-particle \{[\s\S]*?\n\}/);
+  if (maxBlock) assert.doesNotMatch(maxBlock[0], /animation:/, '最高档也不得给粒子启动动画');
+  assert.doesNotMatch(css, /ai-particle-drift/, '最高档粒子的漂移动画应已移除');
+});
+
+test('防回归:轨道进度填充宽度按轨道内缩换算(球心坐标不能直接当填充宽度)', async () => {
+  // 填充层是 .ai-reasoning-track 的子元素,而 --fill 是滑块圆心相对 wrap 左缘的位置;
+  // 轨道相对 wrap 左右各内缩 2px。直接把 --fill 当 width 会让进度边沿比球心右移 2px。
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  assert.match(css, /--track-inset:\s*2px/, '轨道内缩必须抽成 --track-inset 变量');
+  const trackBlock = css.match(/\.ai-reasoning-track \{[\s\S]*?\n\}/);
+  assert.ok(trackBlock, '找不到 .ai-reasoning-track 规则');
+  assert.match(trackBlock[0], /left:\s*var\(--track-inset\)/, '轨道左边必须使用 --track-inset');
+  const fillBlock = css.match(/\.ai-reasoning-track::before \{[\s\S]*?\n\}/);
+  assert.ok(fillBlock, '找不到 .ai-reasoning-track::before 规则');
+  assert.match(fillBlock[0], /width:\s*calc\(var\(--fill[^)]*\)\s*-\s*var\(--track-inset\)\)/,
+    '填充宽度必须用 calc(--fill - --track-inset),不能用 wrap 坐标直接当宽度');
+});
+
+test('防回归:球心/绿色填充/渐变裁切由同一个 --fill 驱动,各自不叠 CSS 补间', async () => {
+  // 三者是两个元素上的三条不同属性:只要各自走 CSS 过渡,任何一帧的插值差
+  // 都会变成「球心到了、填充还在补间」(真实拖拽实测落后 67px;渐变在淡出
+  // 期间也会越过球心)。因此统一由 JS 一个 rAF 逐帧写 --fill,这里锁住契约:
+  // 1) 填充宽度与球心的位移都不再有 transition;
+  // 2) 渐变层的可视边沿由 clip-path 从 --fill 裁出来,且裁切本身不做过渡。
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const fillBlock = css.match(/\.ai-reasoning-track::before \{[\s\S]*?\n\}/);
+  assert.ok(fillBlock, '找不到 .ai-reasoning-track::before 规则');
+  assert.doesNotMatch(fillBlock[0], /transition:[^;]*\bwidth\b/,
+    '填充宽度不得再做 CSS 过渡(会与球心分家)');
+  const thumbBlock = css.match(/\.ai-reasoning-thumb \{[\s\S]*?\n\}/);
+  assert.ok(thumbBlock, '找不到 .ai-reasoning-thumb 规则');
+  assert.doesNotMatch(thumbBlock[0], /transition:\s*translate/,
+    '球心位移不得再做 CSS 过渡(会与填充分家)');
+  const maxBlock = css.match(/\.ai-reasoning-max-paint \{[\s\S]*?\n\}/);
+  assert.ok(maxBlock, '找不到 .ai-reasoning-max-paint 规则');
+  assert.match(maxBlock[0], /clip-path:\s*inset\([^;]*var\(--fill[^)]*\)[^;]*var\(--track-inset\)\)/,
+    '渐变层的绘制边沿必须裁到同一个 --fill(按轨道内缩换算)');
+  assert.doesNotMatch(maxBlock[0], /transition:[^;]*clip-path/,
+    '渐变裁切不得做 CSS 过渡(--fill 每帧同步写,过渡会落后球心)');
+  assert.doesNotMatch(maxBlock[0], /background-size:[^;]*var\(--track-w/,
+    '渐变层不得依赖每次采样写回的 --track-w(最高档会随填充尺寸重算而闪)');
+
+  const js = await readFile(new URL('../src/modules/ai.js', import.meta.url), 'utf8');
+  const pos = js.match(/function applyReasoningThumbPosition[\s\S]*?\n\}/);
+  assert.ok(pos, '找不到 applyReasoningThumbPosition');
+  assert.match(pos[0], /requestAnimationFrame/, '切档动画必须由 JS 逐帧驱动');
+  assert.match(pos[0], /--fill/, '逐帧写入的必须是 --fill(填充与裁切共用)');
+  assert.match(pos[0], /classList\.contains\('dragging'\)/, '拖拽中必须直落(不能按 220ms 补间)');
+  assert.match(pos[0], /prefers-reduced-motion|reasoningMotionSpec/, '动效时长必须走 token 且尊重减弱动态效果');
 });
