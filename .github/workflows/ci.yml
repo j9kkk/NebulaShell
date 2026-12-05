@@ -99,6 +99,10 @@ jobs:
   ui-e2e:
     name: UI 端到端测试 (macOS)
     runs-on: macos-latest
+    # 手动触发:GitHub 无 GUI runner,NEBULA_TEST 测试桥的 eval 结果无法回传,
+    # 该 job 常年挂 continue-on-error: true 且不会产出可用结论。保留定义作为
+    # 手动冒烟入口,避免 push/pull_request 上空占 macOS runner 排队位。
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
