@@ -164,7 +164,11 @@ export function aboutViewOf(snapshot = status, prog = progress) {
       const percent = clampPercent(p.percent);
       const total = Number(p.total) || 0;
       view.pill = { text: `下载中 ${percent}%`, tone: 'is-busy' };
-      view.box = { ...view.box, visible: true, icon: 'download', title: `正在下载 v${version}`, meta: pkg };
+      view.box = {
+        ...view.box, visible: true, icon: 'download', title: `正在下载 v${version}`, meta: pkg,
+        // NSIS 装完即退出:下载阶段就把「之后会自动退出」讲清楚(SPEC §2.2 帧 5)
+        note: s.installer === 'windows-nsis' ? '下载完成后将自动启动安装程序并退出' : '',
+      };
       view.progress = {
         visible: true,
         percent,
@@ -261,7 +265,10 @@ function renderBox(box) {
   const ico = $('#about-update-ico');
   if (ico) {
     ico.className = `about-update-ico${box.iconTone ? ' ' + box.iconTone : ''}`;
-    ico.innerHTML = icon(box.icon, { size: 14 });
+    // spinner 必须挂 .about-spin 才会转(SPEC §4 update-spinner:1s linear infinite)
+    ico.innerHTML = box.icon === 'spinner'
+      ? `<span class="about-spin">${icon('spinner', { size: 14 })}</span>`
+      : icon(box.icon, { size: 14 });
   }
   const title = $('#about-update-title');
   if (title) {
@@ -409,9 +416,10 @@ export function checkForUpdates({ silent = false } = {}) {
 }
 
 /// 启动静默检查的结果处理:只有「发现未忽略的新版本」才打扰用户一次。
+/// SPEC §1.3:available / manualDownload(前端降级帧)/ ready 都算「有新版本」,统一 toast + 提示点。
 function applyStartupOutcome() {
   const version = status.update?.version || '';
-  const fresh = status.state === 'available' && version && version !== status.skippedVersion;
+  const fresh = ['available', 'ready'].includes(status.state) && version && version !== status.skippedVersion;
   pendingBadge = !!fresh;
   syncBadge();
   if (!fresh) return;
@@ -449,9 +457,15 @@ export async function runDownload() {
       result = await api('updater:download', { force: true });
     }
     if (result?.blocked) return false;
-    if (result?.state === 'ready' || (!result?.state && result?.version)) {
+    // 状态推进只允许「向前」:后端在 updater:download 执行期间已通过 updater:progress
+    // 把界面推进到 downloading → installing / ready / error,Promise resolve 后绝不能倒退覆写。
+    const explicit = result?.state;
+    if (explicit === 'ready' || explicit === 'installing' || explicit === 'downloading' || explicit === 'error') {
+      status = normalizeStatus({ ...status, state: explicit });
+    } else if (!explicit && result?.version) {
+      // 老口径:只回 { blocked:false, version } 表示已安装就绪
       status = normalizeStatus({ ...status, state: 'ready', update: status.update || { version: result.version } });
-    } else {
+    } else if (!['downloading', 'installing', 'ready', 'error'].includes(status.state)) {
       status = normalizeStatus({ ...status, state: 'downloading' });
     }
     renderAbout();
@@ -516,6 +530,15 @@ export function openDownloadPage() {
 
 /* --------------------------------------------------------------- 事件与装配 */
 
+/// updater:progress 的 error 帧 → { summary, detail }。
+/// payload 里可能是 error 字符串 / error 对象 / 平铺的 summary+detail,按序取第一个非空。
+function progressErrorOf(payload) {
+  const e = payload.error;
+  const summary = (typeof e === 'string' ? e : e?.summary) || payload.summary || '';
+  const detail = (typeof e === 'object' && e ? e.detail : '') || payload.detail || '';
+  return { summary: summary || '更新失败', detail: detail || '' };
+}
+
 export function onProgress(payload) {
   if (!payload || typeof payload !== 'object') return;
   progress = { ...(progress || {}), ...payload };
@@ -532,7 +555,8 @@ export function onProgress(payload) {
       pendingBadge = false;
       break;
     case 'error':
-      status = normalizeStatus({ ...status, state: 'error', error: status.error || { summary: '更新失败', detail: '' } });
+      // 错误摘要/详情优先取事件 payload(后端最清楚失败原因),绝不沿用旧 status.error
+      status = normalizeStatus({ ...status, state: 'error', error: progressErrorOf(payload) });
       break;
     default:
       return;

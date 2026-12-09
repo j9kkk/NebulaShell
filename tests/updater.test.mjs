@@ -413,6 +413,36 @@ test('Linux AppImage:ready → 立即重启命中活跃会话 → askConfirm →
   assert.deepEqual(plain(env.calls.filter(([c]) => c === 'updater:restart').map(([, p]) => p)), [{ force: false }, { force: true }]);
 });
 
+test('runDownload:resolve 后绝不倒退覆盖已推进的 installing/ready/error 帧', async () => {
+  // 后端在 updater:download 执行期间用 updater:progress 推进界面,Promise resolve 时
+  // 只回 { blocked:false }(或带回显式 state)。resolve 后必须保持已推进的帧,不能回退到帧 5。
+  const cases = [
+    ['progress installing + resolve { blocked:false }', { phase: 'installing' }, { blocked: false }, 'installing'],
+    ['progress ready + resolve { blocked:false }', { phase: 'ready', version: '0.12.3' }, { blocked: false }, 'ready'],
+    ['progress error + resolve { blocked:false }', { phase: 'error', summary: '签名校验失败', detail: 'minisign mismatch' }, { blocked: false }, 'error'],
+    ['resolve 直接带 state:installing', null, { blocked: false, state: 'installing' }, 'installing'],
+    ['无 progress 且无 state:仍进帧 5', null, { blocked: false }, 'downloading'],
+  ];
+  for (const [name, event, reply, expected] of cases) {
+    const env = await createEnv({
+      handlers: {
+        'updater:status': () => snapshot({ state: 'available', platform: 'windows', installer: 'windows-nsis', update: update() }),
+        'updater:download': () => {
+          if (event) env.updater.onProgress(event);
+          return reply;
+        },
+      },
+    });
+    const { updater } = env;
+    await updater.ensureStatus();
+    assert.equal(await updater.runDownload(), true, name);
+    assert.equal(updater.currentStatus().state, expected, name);
+    if (expected === 'error') {
+      assert.equal(updater.currentStatus().error.summary, '签名校验失败', `${name}:错误摘要必须来自事件 payload`);
+    }
+  }
+});
+
 test('Linux AppImage:无活跃会话时 updater:download 直接返回 ready,不发确认', async () => {
   const env = await createEnv({
     handlers: {
@@ -456,6 +486,19 @@ test('启动静默检查:发现未跳过的新版本 → 带动作 toast + 提�
   action.click();
   await flush();
   assert.deepEqual(opened, ['about'], '动作必须打开关于弹窗');
+});
+
+test('启动静默检查:上次已下载就绪(ready)也按「有新版本」提示一次', async () => {
+  const env = await createEnv({
+    handlers: {
+      'updater:status': () => snapshot({ state: 'idle' }),
+      'updater:check': () => snapshot({ state: 'ready', update: update() }),
+    },
+  });
+  await env.updater.startUpdater();
+  assert.equal(env.el('toasts').children.length, 1, 'ready 属 SPEC §1.3 的「有新版本」,要提示一次');
+  assert.equal(env.el('btn-app-menu').classList.contains('has-update'), true);
+  assert.equal(env.updater.hasAvailableUpdate(), true);
 });
 
 test('启动静默检查:已是最新 / 禁用 / 失败 / 命中跳过版本 一律完全静默', async () => {
@@ -509,11 +552,69 @@ test('updater:progress 事件驱动下载中 → 就绪帧', async () => {
   assert.equal(el('about-update-pill').children[0].textContent, '下载中 48%');
   emit({ phase: 'ready', version: '0.12.3' });
   assert.equal(updater.currentStatus().state, 'ready');
-  assert.equal(el('about-update-later').classList.contains('hidden'), false, '就绪帧要露出「稍后」');
+  // 就绪帧必须把真实按钮从 hidden 里放出来(旧断言查了不存在的 ID about-update-later → 恒假绿)
+  assert.equal(el('btn-about-later').classList.contains('hidden'), false, '就绪帧要露出「稍后」');
+  assert.equal(el('btn-about-restart').classList.contains('hidden'), false, '就绪帧要露出「立即重启更新」');
+  assert.equal(el('btn-about-close').classList.contains('hidden'), true, '就绪帧不渲染「关闭」');
+  assert.equal(el('btn-about-update').classList.contains('hidden'), true, '就绪帧不渲染下载钮');
+});
+
+test('帧 6b 的 spinner 必须挂 .about-spin;帧 5 在 NSIS 下给出退出提示', async () => {
+  const env = await createEnv({
+    handlers: { 'updater:status': () => snapshot({ state: 'available', update: update() }) },
+  });
+  const { updater, el } = env;
+  await updater.ensureStatus();
+
+  updater.renderAbout(snapshot({ state: 'installing', platform: 'windows', installer: 'windows-nsis', update: update() }));
+  assert.equal(el('about-update-title').textContent, '正在启动安装程序并退出…');
+  assert.match(el('about-update-ico').innerHTML, /class="about-spin"/, '安装退出中的 14px 圆环必须带 .about-spin 才会转');
+  assert.equal(el('about-update-ico').classList.contains('hidden'), false);
+
+  // 其它帧的图标不能误挂动画类
+  updater.renderAbout(snapshot({ state: 'ready', update: update() }));
+  assert.doesNotMatch(el('about-update-ico').innerHTML, /about-spin/);
+
+  const progress = { phase: 'downloading', downloaded: 10 * 1024 * 1024, total: 25.8 * 1024 * 1024, percent: 39, bytesPerSec: 3.2 * 1024 * 1024 };
+  updater.renderAbout(snapshot({ state: 'downloading', installer: 'windows-nsis', update: update() }), progress);
+  assert.equal(el('about-update-note').textContent, '下载完成后将自动启动安装程序并退出', '帧 5 必须提前说明装完即退出');
+  assert.equal(el('about-update-note').classList.contains('hidden'), false);
+
+  updater.renderAbout(snapshot({ state: 'downloading', installer: 'linux-appimage', update: update() }), progress);
+  assert.equal(el('about-update-note').classList.contains('hidden'), true, 'AppImage 下载中不该出现退出提示');
+});
+
+test('updater:progress error:取 payload 的摘要/详情,不沿用旧 status.error', async () => {
+  const env = await createEnv({
+    handlers: {
+      'updater:status': () => snapshot({ state: 'error', update: update(), error: { summary: '旧的检查失败', detail: 'stale detail' } }),
+    },
+  });
+  const { updater, el } = env;
+  await updater.ensureStatus();
+  assert.equal(updater.currentStatus().error.summary, '旧的检查失败');
+
+  updater.onProgress({ phase: 'error', error: { summary: '下载校验失败', detail: 'sha256 mismatch' } });
+  assert.equal(updater.currentStatus().state, 'error');
+  assert.equal(updater.currentStatus().error.summary, '下载校验失败');
+  assert.equal(updater.currentStatus().error.detail, 'sha256 mismatch');
+  assert.equal(el('about-update-title').textContent, '下载校验失败');
+  assert.equal(el('about-error-raw').textContent, 'sha256 mismatch', '详情要能折叠展示原始报错');
+
+  // 平铺字段与字符串形式也认
+  updater.onProgress({ phase: 'error', summary: '网络中断', detail: 'connection reset' });
+  assert.equal(updater.currentStatus().error.summary, '网络中断');
+  assert.equal(updater.currentStatus().error.detail, 'connection reset');
+  updater.onProgress({ phase: 'error', error: '磁盘已满' });
+  assert.equal(updater.currentStatus().error.summary, '磁盘已满');
+
+  // 完全没带错误信息时给中性兜底,绝不显示上一次的旧错误
+  updater.onProgress({ phase: 'error' });
+  assert.equal(updater.currentStatus().error.summary, '更新失败');
+  assert.equal(updater.currentStatus().error.detail, '');
 });
 
 // ---------------------------------------------------------------- 4. 降级跳转
-
 test('linux-pkg / 首发 macOS 保守:发现新版本只给下载页,绝不触发 updater:download', async () => {
   for (const installer of ['linux-pkg', 'macos-app']) {
     const env = await createEnv({

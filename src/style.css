@@ -1018,7 +1018,9 @@ body.is-fullscreen .tb-traffic { display: none; }
 .tb-brand-btn {
   position: relative;
   flex: none; display: inline-flex; align-items: center; gap: 5px;
-  height: 28px; padding: 0 8px 0 6px;
+  /* 右侧 12px 内边距给 6px 提示点让位(right 5px → x=[w-11, w-5]),
+     13×13 下拉箭头才落在 x=[w-25, w-12],与提示点零重叠。 */
+  height: 28px; padding: 0 12px 0 6px;
   border: none; border-radius: var(--radius-sm); background: none;
   color: var(--text); font-family: inherit; cursor: pointer;
   transition: background var(--dur-2) var(--ease-out-expo);
