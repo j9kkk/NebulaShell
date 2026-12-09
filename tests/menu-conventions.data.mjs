@@ -7,6 +7,7 @@ export const CONVENTIONS = {
   'palette.open': ['命令面板', true],
   'settings.open': ['设置', true],
   'app.about': ['关于 NebulaShell', false],
+  'app.checkUpdate': ['检查更新', true],
   'window.close': ['关闭窗口', false],
   'app.quit': ['退出 NebulaShell', false],
   'window.fullscreen': ['全屏', false],
@@ -52,6 +53,7 @@ export const CONVENTIONS = {
 
 // 动态文案白名单(N5):canonical + 允许的变体
 export const DYNAMIC = {
+  'app.checkUpdate': ['检查更新', '检查更新 (有新版本)'],
   'pane.zoom': ['放大或还原窗格', '放大窗格', '还原窗格'],
   'workspace.close': ['关闭窗格或标签', '关闭窗格', '关闭标签'],
   'tools.broadcast': ['广播输入', '停止广播'],

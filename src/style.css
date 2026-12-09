@@ -1016,6 +1016,7 @@ body.is-fullscreen .tb-traffic { display: none; }
 /* 收拢式应用主菜单(Windows/Linux,E4):点击 Logo 展开六分类级联下拉,复用 #ctx-menu + #ctx-sub。 */
 #menubar { flex: none; display: flex; align-items: center; }
 .tb-brand-btn {
+  position: relative;
   flex: none; display: inline-flex; align-items: center; gap: 5px;
   height: 28px; padding: 0 8px 0 6px;
   border: none; border-radius: var(--radius-sm); background: none;
@@ -1034,6 +1035,13 @@ body.is-fullscreen .tb-traffic { display: none; }
 .tb-brand-btn:hover .tb-menu-caret,
 .tb-brand-btn[aria-expanded="true"] .tb-menu-caret { color: var(--text); }
 .tb-brand-btn[aria-expanded="true"] .tb-menu-caret { transform: rotate(180deg); }
+/* 有未忽略的新版本:仅在既有 Logo 菜单钮右上角叠 6px 提示点(不新增按钮/占位槽)。
+   几何:top 6px / right 5px → 完全收在 8px 圆角内,与 logo、下拉箭头零重叠。 */
+.tb-brand-btn.has-update::after {
+  content: ""; position: absolute; top: 6px; right: 5px;
+  width: 6px; height: 6px; border-radius: var(--radius-pill);
+  background: var(--accent); pointer-events: none;
+}
 
 /* 窗口控制(Windows/Linux,decorations:false):在标题栏行尾、撑满行高、无圆角,
    hover 底色块,关闭 hover 红底白字(Windows 标题栏习惯)。图标为 10px 内联 SVG,
@@ -4636,6 +4644,86 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   padding: 12px 14px; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 .about-grid span:nth-child(odd) { white-space: nowrap; }
+
+/* 自动升级:版本行右侧状态胶囊(帧 1–9 共用) */
+.about-version-cell { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.about-update-pill {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  font-size: var(--fs-xs); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.about-update-pill.is-accent,
+.about-update-pill.is-ok,
+.about-update-pill.is-danger {
+  padding: 1px 7px; border-radius: var(--radius-pill); font-weight: 600;
+}
+.about-update-pill.is-accent {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.about-update-pill.is-ok {
+  color: var(--ok-color);
+  background: color-mix(in srgb, var(--ok-color) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok-color) 28%, transparent);
+}
+.about-update-pill.is-danger {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+}
+.about-update-pill.is-busy { color: var(--accent); }
+
+/* 更新扩展区(帧 3–9):与 .about-grid 共用 --bg2 + --border + --radius-sm */
+.about-update-box {
+  margin-top: 10px; padding: 10px 12px; text-align: left;
+  display: flex; flex-direction: column; gap: 8px;
+  background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.about-update-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.about-update-title-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.about-update-ico { flex: none; display: inline-flex; color: var(--accent); }
+.about-update-ico.is-ok { color: var(--ok-color); }
+.about-update-ico.is-danger { color: var(--danger); }
+.about-update-ico.is-muted { color: var(--muted); }
+.about-update-title {
+  font-size: var(--fs-md); font-weight: 600; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.about-update-title.is-danger { color: var(--danger); }
+.about-update-meta {
+  flex: none; font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--muted);
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.about-update-note { margin: 0; font-size: var(--fs-xs); line-height: 1.5; color: var(--muted); }
+
+/* 下载进度:复用 .mon-thin-track(3px),数字全部等宽不抖动 */
+.about-update-progress { display: flex; flex-direction: column; gap: 6px; }
+.about-update-progress .mon-thin-fill { transition: width var(--dur-3) var(--ease-out-expo); }
+.about-update-telemetry {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+}
+
+/* 折叠的更新说明 / 错误详情:复用 .diag-details,限高内部滚动不撑爆 400px 卡片 */
+.about-update-details {
+  margin: 2px -12px -10px;
+  border-radius: 0 0 calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px);
+}
+.about-notes-scroll {
+  margin-top: 7px; max-height: 120px; overflow-y: auto; padding-right: 4px;
+  font-size: var(--fs-xs); line-height: 1.55; color: var(--muted);
+}
+.about-notes-scroll ul { padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
+.about-update-details .diag-raw { max-height: 120px; }
+
+/* 检查中 / 安装退出中的旋转标志(资源占用态动画;减弱动效由全站统一兜底块收拢) */
+@keyframes about-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.about-spin { display: inline-flex; animation: about-spin 1s linear infinite; }
+
+/* 400px 卡片内最宽的帧 4 三钮也必须单行:收紧按钮内距,高度仍走 --ctl-h */
+.about-card .modal-actions { gap: 8px; flex-wrap: nowrap; }
+.about-card .modal-actions .btn { flex: none; padding: 0 10px; }
+.about-card .modal-actions .btn.ghost { padding: 0 8px; }
 
 /* 云导入 */
 .cloud-tabs { display: flex; gap: 6px; margin-bottom: 14px; }

@@ -790,7 +790,7 @@ test('every registered command has a category and keywords and is reachable from
   assert.deepEqual(pcTree.filter((n) => n.submenu).map((n) => n.submenu),
     ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
   assert.deepEqual(pcTree.filter((n) => n.cmd).map((n) => n.cmd),
-    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.quit']);
+    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit']);
   // 过滤后不留首尾、连续的分隔线(PC 根层与两平台的每个菜单)
   const checkSep = (items, where) => {
     assert.notEqual(items[0], SEP, `${where} starts with a separator`);
@@ -862,6 +862,7 @@ async function menubarSetup() {
   h.commands.registerCommand('palette.open', { label: '命令面板', kind: 'dialog', run: () => { runs.push('palette.open'); } });
   h.commands.registerCommand('settings.open', { label: '设置', kind: 'dialog', run: () => { runs.push('settings.open'); } });
   h.commands.registerCommand('app.about', { label: '关于 NebulaShell', run: () => { runs.push('app.about'); } });
+  h.commands.registerCommand('app.checkUpdate', { label: '检查更新', kind: 'dialog', run: () => { runs.push('app.checkUpdate'); } });
   h.commands.registerCommand('app.quit', { label: '退出 NebulaShell', run: () => { runs.push('app.quit'); } });
   assert.equal(h.menubar.buildMenubar(), true);
   const trigger = () => bar.querySelector('.menubar-trigger');
@@ -893,7 +894,7 @@ test('E4 logo menu renders a single Windows/Linux trigger with four domain subme
   );
   assert.deepEqual(
     h.rootItems().filter((b) => b.dataset.command).map((b) => b.dataset.command),
-    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.quit'],
+    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit'],
     '根层直达命令顺序与 SSOT 一致,退出只在末尾出现一次',
   );
   assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 1, '退出只有一处');
