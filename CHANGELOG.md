@@ -7,6 +7,28 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [0.12.2] - 2026-12-09
+
+一条主线：SSH 会话通道从「靠对象析构被动释放」改为「超时/失败路径显式关闭 + 常驻探活为业务让路」，根治长连接占满远端 `sshd` `MaxSessions` 后持续报 `AdministrativelyProhibited`。
+
+### SSH 会话通道泄漏根治
+- **泄漏根因**：`russh 0.46` 的 `Channel` 没有 `Drop`，`AiLink` / SSH `exec` / `open_sftp` 在超时或出错分支提前返回时通道句柄直接被丢弃、对端会话名额永不释放；长连接累积后远端 `sshd` 的 `MaxSessions` 被占满，此后所有新会话一律 `AdministrativelyProhibited`。
+- **超时边界收口**：`PingChannel` 与 `exec_limited_timeout` / `exec_timeout` 的超时覆盖扩展到内部各阶段（`handle.lock` 获取、`channel_open_session`、`channel.exec` 与读循环），任一阶段超时即显式关闭通道。
+- **关闭路径统一**：`ExecChannel::close` 统一 1s 保护，失败路径不再依赖析构。
+
+### 常驻探活自动让路与会话级粘性降级
+- **会话级标记**：新增 `ping_disabled` 标记与 `ping_release` 闸门，探活与业务命令的配额竞争在会话内串行化。
+- **让路流程**：业务 `exec` / `exec_open` 遇 `AdministrativelyProhibited` 时先关闭常驻延迟探活，drain 等待对端 `CHANNEL_CLOSE` 释放名额，置会话级粘性降级后仅对业务命令重试一次。
+- **不再抢占**：降级后探活不会重新打开通道抢回配额；断线检测继续由传输层 keepalive 保障，不因探活退场而失守。
+
+### 可执行中文诊断与批量超时预算
+- **中文诊断**：降级/重试后仍被拒时映射为清晰中文错误，明确指出 `AdministrativelyProhibited` 与 `MaxSessions` / 策略限制根因，并给出断开重连、排查远端 `sshd` 配置的建议。
+- **超时预算修正**：`batch_exec` 的 `connect` 与 `exec_limited_timeout` 改为共享同一份 `deadline`，消除单机总超时预算翻倍。
+- **回归量具**：`ssh::session_kind_tests` 补齐 MaxSessions、超时、异步让路与诊断文案用例（17 项，含 5 条内置 `russh::server` 服务端回归）。
+
+### CI
+- **`ui-e2e` 收敛为手动触发**：`ci.yml` 中 macOS UI 端到端回归改为仅 `workflow_dispatch` 触发，push / PR 不再占用 runner（`98018bb`）。
+
 ## [0.12.1] - 2026-12-04
 
 一条主线：AI 推理档位从「内部 key 裸显示 + 球心/填充/渐变三条各自补间的绘制边沿」收敛为「按档可自定义中文显示名 + 单值逐帧驱动」。
