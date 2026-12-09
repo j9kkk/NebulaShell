@@ -145,8 +145,13 @@ pub(super) async fn get(state: &AppState, sid: &str, epoch: u64, refresh: bool) 
     if !info.os_known {
         // POSIX 探测失败（Windows OpenSSH 默认 cmd.exe 或 PowerShell 不支持 `exec sh -c`），
         // 直接走原始 SSH exec 探测 Windows 主机信息。
-        if let Ok(Ok((_, win_out))) =
-            tokio::time::timeout(Duration::from_secs(6), state.ssh.exec(sid, WIN_PROBE)).await
+        // 超时必须走 exec_timeout(超时在通道读循环内部收口并显式关通道):
+        // 外层 tokio::time::timeout 取消 exec 会把已开通道裸 drop,服务端的
+        // MaxSessions 名额就永久少一个。
+        if let Ok((_, win_out)) = state
+            .ssh
+            .exec_timeout(sid, WIN_PROBE, Duration::from_secs(6))
+            .await
         {
             let win_info = parse(&win_out);
             if win_info.os_known {

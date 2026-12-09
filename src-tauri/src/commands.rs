@@ -1034,17 +1034,18 @@ pub async fn nebula_invoke(
         "sftp:drives" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
             const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-            match tokio::time::timeout(
-                PROBE_TIMEOUT,
-                state.ssh.exec(&sid, crate::sftp::DRIVES_PROBE_CMD),
-            )
-            .await
+            // 超时走 exec_timeout:外层 timeout 取消 exec 会把已开通道裸 drop,
+            // 服务端的 MaxSessions 名额就永久少一个。
+            match state
+                .ssh
+                .exec_timeout(&sid, crate::sftp::DRIVES_PROBE_CMD, PROBE_TIMEOUT)
+                .await
             {
-                Ok(Ok((_, out))) => {
-                    ok(json!({ "drives": crate::sftp::parse_windows_drives(&out) }))
-                }
-                Ok(Err(e)) => err_msg(e),
-                Err(_) => ok(json!({ "drives": [] })),
+                Ok((_, out)) => ok(json!({ "drives": crate::sftp::parse_windows_drives(&out) })),
+                // 超时沿用旧行为:盘符列表按空处理(非 Windows 主机/慢链路都不该
+                // 让文件面板弹错)。
+                Err(e) if e == crate::ssh::EXEC_TIMEOUT_MSG => ok(json!({ "drives": [] })),
+                Err(e) => err_msg(e),
             }
         }
         "sftp:list" => {
@@ -2454,10 +2455,18 @@ fn batch_exec(
                     let _permit = semaphore.acquire_owned().await.map_err(|e| e.to_string())?;
                     if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("已取消".to_string()); }
                     let host = full?;
-                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
-                        ssh.connect(app.clone(), host, session_id.clone()).await?;
-                        ssh.exec_limited(&session_id, &command, 1024 * 1024).await
-                    }).await.map_err(|_| "连接或执行超时".to_string())?
+                    let budget = std::time::Duration::from_millis(timeout_ms);
+                    // 连接阶段用外层超时(此时还没有任何通道);
+                    // 执行阶段走 exec_limited_timeout —— 外层 timeout 取消 exec 会把
+                    // 已开通道裸 drop,服务端的 MaxSessions 名额就永久少一个。
+                    tokio::time::timeout(
+                        budget,
+                        ssh.connect(app.clone(), host, session_id.clone()),
+                    )
+                    .await
+                    .map_err(|_| "连接或执行超时".to_string())??;
+                    ssh.exec_limited_timeout(&session_id, &command, 1024 * 1024, budget)
+                        .await
                 };
                 let result = tokio::select! {
                     biased;
