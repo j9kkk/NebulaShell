@@ -386,6 +386,8 @@ pub struct AppState {
     pub test_mode: bool,
     /// AI 会话历史(独立 ai-threads.json,与主配置分开落盘)
     pub ai_threads: Arc<crate::ai_threads::AiThreads>,
+    /// 自动升级运行态(状态快照 / 缓存的待装更新 / 上次错误)
+    pub updater: crate::updater::UpdaterState,
 }
 
 impl AppState {
@@ -2169,6 +2171,16 @@ pub async fn nebula_invoke(
             match dialog.pick_folder().await {
                 Some(f) => ok(json!(f.path().to_string_lossy().to_string())),
                 None => ok(json!(null)),
+            }
+        }
+
+        // 自动升级:状态 / 检查 / 下载安装 / 会话保护重启 / 跳过版本。
+        // 业务逻辑全在 updater.rs,这里只做信封包装。
+        "updater:status" | "updater:check" | "updater:download" | "updater:restart"
+        | "updater:skip" => {
+            match crate::updater::handle(&app, state.inner(), &channel, &payload).await {
+                Ok(data) => ok(data),
+                Err(e) => err_msg(e),
             }
         }
 

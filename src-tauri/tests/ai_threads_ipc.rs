@@ -47,6 +47,7 @@ fn mock_state(tag: &str) -> (AppState, PathBuf) {
         test_results: Arc::new(Mutex::new(HashMap::new())),
         test_mode: true,
         ai_threads: Arc::new(nebulashell_lib::ai_threads::AiThreads::load(threads_dir)),
+        updater: Default::default(),
     };
     (state, dir)
 }

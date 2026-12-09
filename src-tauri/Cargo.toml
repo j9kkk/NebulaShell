@@ -12,6 +12,11 @@ tauri-build = { version = "2", features = [] }
 # 必须全平台开启并与 tauri.conf.json 的 app.macOSPrivateApi 一致:tauri-build 按目标
 # 平台合并配置后校验特性表,不一致即构建失败(该特性在 Windows/Linux 上不生效)。
 tauri = { version = "2", features = ["macos-private-api", "test"] }
+# 自动升级:严格锁 2.9.x(依赖 reqwest 0.12 + rustls,与项目现有 TLS 栈一致);
+# 2.10+ 换到 reqwest 0.13 会引入第二套 TLS 后端,故不升级。
+# 发布配置(pubkey/endpoints/createUpdaterArtifacts)只在 tauri.release.conf.json,
+# 主配置与 capabilities 保持零改动 —— 本地 build / fork PR / ci.yml 都不依赖私钥。
+tauri-plugin-updater = "~2.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -85,3 +90,7 @@ opt-level = 3
 # 上游 PR 合并发布后,删除本段与 vendor/ 副本即可回到 crates.io 版本。
 [patch.crates-io]
 russh-sftp = { path = "vendor/russh-sftp" }
+
+# 验签器(examples/verify_bundle_sig.rs)与对应单测专用:不进 release 生产二进制。
+[dev-dependencies]
+minisign-verify = "0.2"

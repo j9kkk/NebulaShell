@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/j9kkk/NebulaShell/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}
