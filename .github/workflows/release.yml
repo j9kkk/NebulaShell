@@ -1,40 +1,78 @@
 name: Release
 
-# 打 tag(如 v1.0.1)时自动在三个平台并行构建，并把产物发布到对应 Release。
-# 也可在 Actions 页面手动触发(workflow_dispatch)做一次不带 tag 的构建验证。
+# 触发与产物分层：
+#   * push tag `v*`      —— 四平台并行构建 → 全部资产先落到 **draft** Release
+#                          → finalize-draft 单次聚合 latest.json 并做结构层验签
+#                          → 人工试跑后，再用 workflow_dispatch 传 promote_tag 转正式
+#                            → 转正式后匿名退避复检公开下载链路。
+#   * workflow_dispatch no promote_tag —— 只做一次「不发布」的构建验证：
+#                          不注入 release 配置（无 createUpdaterArtifacts），因此
+#                          不需要签名私钥，也不会因缺私钥假红。
+#   * workflow_dispatch 带 promote_tag —— 跳过重建，直接复核该 draft 转正式 + 复检。
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      promote_tag:
+        description: '要转为正式版的 draft tag（如 v0.12.3）；留空 = 仅构建验证，绝不发版'
+        required: false
+        default: ''
 
 permissions:
-  contents: write # tauri-action 需要写 Release
+  contents: write # tauri-action 建 draft、gh release 上传/转正式都需要写 Release
+
+env:
+  # 相对路径以进程 CWD（仓库根）为基准，故必须是 src-tauri/ 前缀（t_5a327787 实证；
+  # tauri-action@v1 的 CWD 也是仓库根）。该配置只含 createUpdaterArtifacts + updater
+  # pubkey，深合并后主配置的 bundle.targets="all" 保持不变。
+  RELEASE_CONFIG: src-tauri/tauri.release.conf.json
+  # 打包机常缺 libfuse2：linuxdeploy 本身是 AppImage，缺 fuse 会直接
+  # `failed to run linuxdeploy`（t_5a327787 实测）。提取运行模式不依赖 fuse。
+  APPIMAGE_EXTRACT_AND_RUN: '1'
 
 jobs:
   publish:
-    name: 构建并发布 (${{ matrix.label }})
+    name: 构建并发布草稿 (${{ matrix.label }})
+    # tag：全矩阵构建 + 上传 draft；
+    # 无参数手动触发：全矩阵构建验证（不发布）；
+    # 带 promote_tag 的手动触发：跳过重建，避免为一次转正式白跑 4 个平台。
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.promote_tag == '')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # macOS Apple Silicon
+          # updater_asset 里的 VERSION 会在验签步骤替换成当前 tag 版本号；
+          # updater_dir 是 tauri 的 bundle 输出子目录（相对 target/<triple>/release 或 target/release）。
           - os: macos-latest
             label: macOS-arm64
-            args: '--target aarch64-apple-darwin'
-          # macOS Intel
+            target_triple: aarch64-apple-darwin
+            bundler_args: '--target aarch64-apple-darwin'
+            updater_dir: bundle/macos
+            updater_asset: NebulaShell_VERSION_aarch64.app.tar.gz
           - os: macos-latest
             label: macOS-x64
-            args: '--target x86_64-apple-darwin'
-          # Linux
+            target_triple: x86_64-apple-darwin
+            bundler_args: '--target x86_64-apple-darwin'
+            updater_dir: bundle/macos
+            updater_asset: NebulaShell_VERSION_x64.app.tar.gz
           - os: ubuntu-22.04
             label: linux-x64
-            args: ''
-          # Windows
+            target_triple: ''
+            # 不传 --bundles：保留主配置 targets="all" 的 appimage + deb + rpm
+            bundler_args: ''
+            updater_dir: bundle/appimage
+            updater_asset: NebulaShell_VERSION_amd64.AppImage
           - os: windows-latest
             label: windows-x64
-            args: ''
+            target_triple: ''
+            # 停发 MSI（per-machine 与 NSIS per-user 双安装会互相踩），只发 NSIS。
+            # 主配置不改，用 --bundles 在发布产线上收窄。
+            bundler_args: '--bundles nsis'
+            updater_dir: bundle/nsis
+            updater_asset: NebulaShell_VERSION_x64-setup.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -67,8 +105,8 @@ jobs:
       - name: 构建前端
         run: npm run build:web
 
-      # tag 触发时从 CHANGELOG.md 提取该版本段落,内嵌进 Release 说明;
-      # 手动触发(无 tag)时为空,releaseBody 用下面的默认文案。
+      # tag 触发时从 CHANGELOG.md 提取该版本段落，内嵌进 Release 说明；
+      # 手动触发（无 tag）时为空，releaseBody 走默认文案。
       - name: 提取本版变更说明
         if: github.ref_type == 'tag'
         id: changelog
@@ -81,30 +119,46 @@ jobs:
             echo 'CHANGELOG_EOF'
           } >> "$GITHUB_OUTPUT"
 
-      # tauri-action 负责:构建 -> 打包 -> 上传到 Release
-      # tag 触发时发布到对应 Release;手动触发时仅构建(不发布)
-      # 项目结构为 <root>/src-tauri，Tauri CLI 会从仓库根自动发现(已本地验证)，故不需 projectPath。
-      - name: 构建并发布
+      # tauri-action：构建 → 打包 → 上传到 draft Release。
+      # releaseDraft=true：校验未完成的版本绝不公开；
+      # uploadUpdaterJson=false：4 平台并发各写一份 latest.json 会互相覆盖丢 key，
+      #   统一交给 finalize-draft 单次聚合（.sig 照常随资产上传）。
+      - name: 构建并发布草稿
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # CI 无签名证书:不设 APPLE_SIGNING_IDENTITY(设空串会触发 codesign 而失败)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # CI 无签名证书：不设 APPLE_SIGNING_IDENTITY（设空串会触发 codesign 而失败）
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: ${{ github.ref_type == 'tag' && format('NebulaShell {0}', github.ref_name) || '' }}
           releaseBody: |
-            ${{ github.ref_type == 'tag' && steps.changelog.outputs.body || '手动触发构建,未发布正式版本说明。' }}
+            ${{ github.ref_type == 'tag' && steps.changelog.outputs.body || '手动触发构建，未发布正式版本说明。' }}
 
             ---
 
-            下载对应平台的安装包：
+            ### 自动更新说明
+
+            `v0.12.2` 及更早版本 **不含自动更新、也没有签名密钥**，无法在应用内升级到本版；
+            首次升级请按下表手动下载安装一次。从本版起，后续版本支持应用内自动更新
+            （macOS 首发先保守走下载页，Linux `.deb` / `.rpm` 用户继续走下载页）。
+
+            ### Windows 用户注意
+
+            旧的 `.msi` 安装包已停发。曾经装过 `.msi` 的用户请**先卸载旧版**，再安装本页的
+            NSIS 安装包 `*_x64-setup.exe`，否则 per-machine 与 per-user 两套安装会并存冲突。
+
+            ### 下载对应平台的安装包
 
             | 平台 | 文件 |
             | --- | --- |
             | macOS (Apple Silicon) | `*_aarch64.dmg` |
             | macOS (Intel) | `*_x64.dmg` |
             | Windows (64 位) | `*_x64-setup.exe` |
-            | Linux (64 位) | `*_amd64.AppImage` / `*.deb` |
+            | Linux (64 位) | `*_amd64.AppImage` / `*.deb` / `*.rpm` |
+
+            自动更新用清单见 Release 资产里的 `latest.json`。
 
             完整变更历史见 [CHANGELOG.md](https://github.com/j9kkk/NebulaShell/blob/main/CHANGELOG.md)。
 
@@ -112,6 +166,221 @@ jobs:
             macOS 提示"已损坏，无法打开"时，把 .app 拖进「应用程序」后执行
             `sudo xattr -rd com.apple.quarantine /Applications/NebulaShell.app` 再打开；
             Windows 在 SmartScreen 提示中选「仍要运行」；Linux AppImage 需先 `chmod +x`。
-          releaseDraft: false
+          releaseDraft: true
+          uploadUpdaterJson: false
           prerelease: false
-          args: ${{ matrix.args }}
+          args: >-
+            ${{ matrix.bundler_args }}
+            ${{ github.ref_type == 'tag' && '--config src-tauri/tauri.release.conf.json' || '' }}
+
+      # 双层验签 · 第 1 层（密码学层，构建当场判红）：
+      # 密钥带空行、密码错配、包体被篡改都在这里失败。
+      # 严禁 ls target/.../bundle/** 按 mtime 猜最新文件：按当前 tag 版本号
+      # + 本平台精确资产名定位唯一 bundle 与其 .sig。
+      - name: 双层验签 · 第 1 层（密码学）
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -n "${{ matrix.target_triple }}" ]; then
+            BUNDLE_DIR="src-tauri/target/${{ matrix.target_triple }}/release/${{ matrix.updater_dir }}"
+          else
+            BUNDLE_DIR="src-tauri/target/release/${{ matrix.updater_dir }}"
+          fi
+          ASSET="${{ matrix.updater_asset }}"
+          ASSET="${ASSET//VERSION/$VER}"
+          BUNDLE="$BUNDLE_DIR/$ASSET"
+          SIG="$BUNDLE.sig"
+          echo "验签目标：$BUNDLE"
+          for f in "$BUNDLE" "$SIG"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::缺少 $f（期望按 tag $VER 精确命名，禁止通配兜底）"
+              exit 1
+            fi
+            echo "  $(wc -c <"$f") bytes  $f"
+          done
+          # 验签器在宿主架构上编译运行（只读产物字节，与产物目标架构无关），
+          # 因此不传 --target，避免为交叉目标再编一份不可执行的二进制。
+          cargo run --manifest-path src-tauri/Cargo.toml --example verify_bundle_sig -- \
+            "$BUNDLE" "$SIG" \
+            --config "$RELEASE_CONFIG" \
+            --expected-version "$VER"
+
+  finalize-draft:
+    name: 聚合 latest.json（结构层验签）
+    needs: publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 版本数值严格递增门禁
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 当前 releases/latest（没有正式版时 gh 非零退出，按首版处理）
+          LATEST_TAG="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          LATEST_JSON_MISSING=""
+          if [ -n "$LATEST_TAG" ]; then
+            # 上游最新正式版若还没有 latest.json（自动更新上线前的旧版本），
+            # 就没有版本基准可言，按「首版」显式放行（避免首个带更新的版本被卡死）。
+            if ! gh release view "$LATEST_TAG" --json assets --jq '.assets[].name' | grep -qx 'latest.json'; then
+              LATEST_JSON_MISSING="1"
+            fi
+            echo "当前最新正式版：$LATEST_TAG ${LATEST_JSON_MISSING:+（无 latest.json，按首版放行）}"
+          else
+            echo "当前没有任何已发布的正式 Release：按首版放行"
+          fi
+          python3 scripts/release-latest-json.py gate \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            ${LATEST_TAG:+--latest-tag "$LATEST_TAG"} \
+            ${LATEST_JSON_MISSING:+--latest-json-missing}
+          {
+            echo "latest_tag=$LATEST_TAG"
+            echo "latest_json_missing=$LATEST_JSON_MISSING"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 核对 draft 资产并下载 4 份 .sig
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # draft 期间匿名访问一律 404，必须走带 token 的 API
+          gh release view "$TAG" --json assets > release-assets.json
+          rm -rf release-sigs && mkdir -p release-sigs
+          gh release download "$TAG" --dir release-sigs --pattern '*.sig' --clobber
+          ls -l release-sigs
+
+      - name: 结构层验签 + 生成 latest.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          LATEST_TAG: ${{ steps.gate.outputs.latest_tag }}
+          LATEST_JSON_MISSING: ${{ steps.gate.outputs.latest_json_missing }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-latest-json.py build \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            --assets-json release-assets.json \
+            --sigs-dir release-sigs \
+            --changelog CHANGELOG.md \
+            --out latest.json \
+            --min-sig-timestamp "$(date -u -d '2 days ago' +%s)" \
+            ${LATEST_TAG:+--latest-tag "$LATEST_TAG"} \
+            ${LATEST_JSON_MISSING:+--latest-json-missing}
+          cat latest.json
+
+      - name: 幂等上传 latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 重跑幂等：草稿上已存在上一轮 latest.json 时覆盖
+          gh release upload "$TAG" latest.json --clobber
+
+      - name: 复核草稿资产与 latest.json 一致性
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets > release-assets-final.json
+          python3 scripts/release-latest-json.py verify \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            --assets-json release-assets-final.json \
+            --latest-json latest.json \
+            --sigs-dir release-sigs
+
+      # 草稿闸门：客户端只升不降，转正式后无法用低版本回滚，
+      # 所以这里只出清单、保持 draft=true，等人工试跑后再 promote。
+      - name: 草稿人工试跑闸门
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## 草稿已就绪：${TAG}（仍为 draft，未公开）"
+            echo
+            echo "已自动完成：4 组精确资产核对、双层验签（构建期密码学 + 结构层强绑定）、"
+            echo "版本递增门禁、latest.json 幂等上传与一致性复核。"
+            echo
+            echo "转正式前必须人工完成（客户端只升不降，转正式后无法回滚）："
+            echo
+            echo "1. 下载草稿里的 Windows \`NebulaShell_${TAG#v}_x64-setup.exe\`，在干净 Windows 机器安装并启动。"
+            echo "2. 下载草稿里的 Linux \`NebulaShell_${TAG#v}_amd64.AppImage\`，\`chmod +x\` 后启动。"
+            echo "3. 确认 \`latest.json\` 的 4 个平台 url 指向本 tag 的资产、signature 非空。"
+            echo "4. 到 Actions 手动触发本工作流，输入 \`promote_tag: ${TAG}\` 转正式；"
+            echo "   该 job 会再复核一次资产与 latest.json，然后执行匿名退避复检（6×10s）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-release:
+    name: 人工闸门转正式 + 匿名退避复检
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_tag != ''
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 预检 promote_tag
+        env:
+          TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::promote_tag 必须是 vX.Y.Z 形式的 tag：$TAG"; exit 1 ;;
+          esac
+
+      - name: 复核该 draft 的 4 组资产与 latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json isDraft,assets > release-assets.json
+          echo "draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+          rm -rf release-sigs && mkdir -p release-sigs
+          gh release download "$TAG" --dir release-sigs --pattern '*.sig' --pattern 'latest.json' --clobber
+          python3 scripts/release-latest-json.py verify \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            --assets-json release-assets.json \
+            --latest-json release-sigs/latest.json \
+            --sigs-dir release-sigs
+
+      - name: 幂等转正式
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json isDraft,tagName,url
+
+      # 发布后复检：严格匿名（不带 Authorization），先 tag 路由再 latest 路由，
+      # 401/403 立刻判死，404/5xx 按 6 × 10s 退避。
+      - name: 匿名退避复检公开下载链路
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-public-probe.py --repo "$GH_REPO" --tag "$TAG" --attempts 6 --delay 10
