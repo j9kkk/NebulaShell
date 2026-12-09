@@ -115,6 +115,7 @@ fn make_state(tag: &str) -> AppState {
         test_results: Arc::new(Mutex::new(HashMap::new())),
         test_mode: true,
         ai_threads: Arc::new(nebulashell_lib::ai_threads::AiThreads::load(dir3)),
+        updater: Default::default(),
     }
 }
 

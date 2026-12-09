@@ -20,6 +20,7 @@ mod term_text;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
 pub mod transfer;
+pub mod updater;
 mod win32;
 
 #[cfg(test)]
@@ -121,9 +122,20 @@ pub fn run() {
         test_results: test_results.clone(),
         test_mode,
         ai_threads: ai_threads.clone(),
+        updater: updater::UpdaterState::default(),
     };
 
-    tauri::Builder::default()
+    // 自动升级插件只在编译期配置带有效 pubkey 时注册:主配置里没有 plugins.updater,
+    // 而插件初始化会反序列化自己的配置(Config.pubkey 必填),无条件注册会让本地
+    // build / tauri dev 直接起不来。发布构建由 `--config src-tauri/tauri.release.conf.json`
+    // 经 TAURI_CONFIG 合并进 Context,这里读到的就是同一份合并结果。
+    let context = tauri::generate_context!();
+    let mut builder = tauri::Builder::default();
+    if updater::enabled_for(context.config()) {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    builder
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             nebula_invoke,
@@ -218,7 +230,7 @@ pub fn run() {
                 webview.eval("window.__NB_E2E__ = true; 0").ok();
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, event| match event {
             // 退出前把未落盘的配置写回,避免去抖窗口内的最后一次变更丢失
@@ -247,7 +259,7 @@ pub fn run() {
 }
 
 /// 停止全部会话日志并等待写线程排空队列。可重复调用:日志表取空后再调用为空操作。
-fn stop_session_logs(state: &AppState) {
+pub(crate) fn stop_session_logs(state: &AppState) {
     let logs: Vec<_> = state
         .logs
         .lock()
@@ -263,7 +275,7 @@ fn stop_session_logs(state: &AppState) {
 }
 
 /// 未结束的传输任务数(终态之外的都算进行中)。
-fn active_transfer_count(list: &[serde_json::Value]) -> usize {
+pub(crate) fn active_transfer_count(list: &[serde_json::Value]) -> usize {
     list.iter()
         .filter(|t| {
             !matches!(
@@ -276,7 +288,12 @@ fn active_transfer_count(list: &[serde_json::Value]) -> usize {
 
 /// 关闭是否需要先确认:用户已确认退出(force_exit)时放行;否则有进行中的
 /// 传输,或有已建立的会话(sessions 为 None 表示读不到,按有会话处理)就拦截。
-fn should_block_close(force_exit: bool, transfers: usize, sessions: Option<usize>) -> bool {
+/// 自动升级的下载(Windows)与重启复用同一函数 —— 只有一套"不能静默退出"的语义。
+pub(crate) fn should_block_close(
+    force_exit: bool,
+    transfers: usize,
+    sessions: Option<usize>,
+) -> bool {
     let has_sessions = match sessions {
         Some(n) => n > 0,
         None => true,
