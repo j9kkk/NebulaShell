@@ -382,13 +382,9 @@ impl AppState {
                 // exec 确认"两次往返,量出来正好是真实延迟的两倍。
                 // 探测失败(通道僵死/连接抖动)只代表这一轮没测到:保持上一轮读数、
                 // 循环继续 —— 延迟探测失败不该拆掉整个监控。
-                let latency_ms = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    ssh.probe_latency(&sid),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok());
+                // probe_latency 自带单轮超时(AI_LINK_LATENCY_TIMEOUT),这里不再套
+                // 外层 timeout:取消已开的回显通道会泄漏服务端的 session 名额。
+                let latency_ms = ssh.probe_latency(&sid).await.ok();
                 if let Some(ms) = latency_ms {
                     last_latency = Some(ms);
                 }
@@ -399,24 +395,20 @@ impl AppState {
                 } else {
                     monitor::PROBE
                 };
-                let r = match tokio::time::timeout(
-                    std::time::Duration::from_secs(6),
-                    ssh.exec(&sid, probe_cmd),
-                )
-                .await
+                let r = match ssh
+                    .exec_timeout(&sid, probe_cmd, std::time::Duration::from_secs(6))
+                    .await
                 {
-                    Ok(Ok((_, out))) => out,
+                    Ok((_, out)) => out,
                     _ => break,
                 };
                 last_probe = std::time::Instant::now();
                 let mut parsed = monitor::parse_proc(&r, prev.as_ref(), interval_sec);
                 if parsed["supported"] == json!(false) && !use_win_probe {
                     // POSIX 探针未识别出 Linux/Darwin，尝试 Windows PowerShell CIM 探针
-                    if let Ok(Ok((_, win_out))) = tokio::time::timeout(
-                        std::time::Duration::from_secs(6),
-                        ssh.exec(&sid, monitor::WIN_PROBE),
-                    )
-                    .await
+                    if let Ok((_, win_out)) = ssh
+                        .exec_timeout(&sid, monitor::WIN_PROBE, std::time::Duration::from_secs(6))
+                        .await
                     {
                         let win_parsed = monitor::parse_proc(&win_out, prev.as_ref(), interval_sec);
                         if win_parsed["supported"] == json!(true) {

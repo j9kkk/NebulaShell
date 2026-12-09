@@ -542,7 +542,71 @@ pub struct Session {
     /// 放在 Session 内部而不是 SshService 表里 —— 会话被替换/回收时随 Arc 一起
     /// 销毁,russh 的连接断开即关闭其下全部通道,无需额外清理路径。
     ping: tokio::sync::Mutex<Option<PingChannel>>,
+    /// 会话级「探活让路」降级开关(建连时 false)。
+    ///
+    /// 远端 sshd 的 `MaxSessions` 是**按连接**算的:常驻探活通道和业务 exec 通道
+    /// 抢同一份额度。一旦服务端回 `AdministrativelyProhibited`(原因码 1),说明
+    /// 配额已经打满,此时最该让路的就是这条纯粹为了显示延迟而存在的通道 ——
+    /// 置 true 后:探活循环立即退出、按需探测直接拒绝,业务通道再重试一次。
+    /// 粘性(不自动恢复):配额是否真的宽松下来无法从客户端可靠判断,而每 15s
+    /// 重试一次探活就是每 15s 抢占一次业务配额,得不偿失;重连会带新会话复位。
+    ping_disabled: AtomicBool,
+    /// 「正在关闭探活通道」的串行闸门。
+    ///
+    /// `russh` 的 `Channel::close()` 只把 `CHANNEL_CLOSE` 塞进本地发送队列就返回:
+    /// 服务端真正归还 `MaxSessions` 名额要等它关掉 session 进程、`SIGCHLD` 收割
+    /// 之后才回发 `CHANNEL_CLOSE`。让路路径必须等到那一步(或短超时)再发起唯一
+    /// 一次业务重试,否则重试会抢在名额归还之前撞上 `AdministrativelyProhibited`。
+    /// 而关闭动作本身不能在 `ping` 锁内做网络收尾(会阻塞探活/让路),所以用这个
+    /// 独立闸门串行化「摘槽位之后的关闭」:让路方在闸门上等在途关闭完成,
+    /// 看到槽位为空不再等于「已经释放」。
+    /// 锁序固定 `ping` → `ping_release`,两者都不与 `handle` 锁交叉持有。
+    ping_release: tokio::sync::Mutex<()>,
     generation: Arc<PendingConnection>,
+}
+
+impl Session {
+    /// 等 `ping_release` 闸门 + 关闭动作全流程的上限:要覆盖
+    /// `PingChannel::shutdown` 自带的 eof/close/drain 三段短超时,再加排队余量。
+    const PING_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// 关闭一条**已从 `ping` 槽位移出**的探活通道,整个过程持有 `ping_release`
+    /// 闸门。
+    ///
+    /// 调用方必须先把通道摘出槽位再调用(不许持 `ping` 锁进来):闸门存在的意义
+    /// 只是让并发的「让路」等到这次关闭真正落地,而不是保护槽位本身。
+    async fn release_ping(&self, stale: Option<PingChannel>) {
+        // 等闸门也要有界:正常情况毫秒级就能拿到(每个关闭动作自带短超时),
+        // 拿不到说明链路已经僵死,此时宁可继续 —— 通道已从槽位移除,不会再用。
+        let _gate = tokio::time::timeout(Self::PING_RELEASE_WAIT, self.ping_release.lock()).await;
+        if let Some(mut p) = stale {
+            p.shutdown().await;
+        }
+    }
+
+    /// 通道配额打满时让路:取出并**显式关闭**常驻探活通道,并置会话级降级。
+    ///
+    /// 返回 true 表示这次真的让了路(此前探活仍启用),调用方据此重试一次业务命令。
+    ///
+    /// 锁序:只取 `ping` 锁,绝不取 `handle` 锁 —— 调用方(业务 exec)此时刚放掉
+    /// `handle` 锁;持 `handle` 锁等 `ping` 锁会与「探活持 ping 锁去开通道」形成环。
+    /// `slot.take()` 之后立刻放锁,网络收尾(eof/close/等对端 CHANNEL_CLOSE)全在
+    /// 锁外做,避免持锁等网络。
+    async fn yield_ping_quota(&self) -> bool {
+        // 已经降级:探活本来就没占配额,重试没有意义(避免业务命令反复重试)。
+        if self.ping_disabled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let stale = {
+            let mut slot = self.ping.lock().await;
+            slot.take()
+        };
+        // 槽位为空**不代表**服务端已经归还名额:探活线程可能刚在锁外摘走通道、
+        // 正在 shutdown。闸门上等到那次关闭完成(或短超时)再返回,唯一一次业务
+        // 重试才有意义 —— 真实 sshd 上提前撞墙就是在这里丢的。
+        self.release_ping(stale).await;
+        true
+    }
 }
 
 /// 常驻回显通道:写什么 stdout 回什么。
@@ -553,6 +617,31 @@ pub struct PingChannel {
     seq: u64,
     /// 跨多次 `wait()` 的残余字节:回显和上一次的尾巴可能粘在同一个消息里。
     buf: Vec<u8>,
+}
+
+impl PingChannel {
+    /// 丢弃这条回显通道前的收尾:停远端回显进程 → 发 `CHANNEL_CLOSE` →
+    /// **等服务端确认关闭**,各步都带短超时、错误吞掉。
+    ///
+    /// 裸 drop 等于在服务端泄漏一个 `MaxSessions` 名额(见 `CHANNEL_CLOSE_TIMEOUT`),
+    /// 所以每条"不再复用"的路径都必须走这里。
+    ///
+    /// 最后一步 drain 到 `wait()` 返回 `None` 是让路正确性的关键:`russh` 的
+    /// `Channel::close()` 只把 `CHANNEL_CLOSE` 放进本地发送队列就返回;真实
+    /// OpenSSH sshd 还要关掉 session 进程、`SIGCHLD` 收割后才回发
+    /// `CHANNEL_CLOSE` 并归还 `MaxSessions` 名额。客户端要等到对端
+    /// `CHANNEL_CLOSE`(此时通道才从本地表移除、`wait()` 返回 `None`)再重试
+    /// 业务命令,否则那条唯一的重试会抢在名额归还之前再次被拒。
+    async fn shutdown(&mut self) {
+        // 先让远端回显进程读到 stdin 结束;僵死连接上可能立刻报错,靠短超时兜底。
+        let _ = tokio::time::timeout(CHANNEL_EOF_TIMEOUT, self.channel.eof()).await;
+        close_channel_quietly(&self.channel).await;
+        // 等服务端回 CHANNEL_CLOSE;服务端不回(异常链路)时短超时兜底,不挂死调用方。
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+            while self.channel.wait().await.is_some() {}
+        })
+        .await;
+    }
 }
 
 /// 跨平台常驻 stdin→stdout 回显命令：
@@ -567,6 +656,102 @@ static EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_epoch() -> u64 {
     EPOCH_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 关闭一条已开通道的短超时。
+///
+/// `russh 0.46` 的 `Channel` 没有 `Drop` 实现:直接丢弃**不会**给服务端发
+/// `CHANNEL_CLOSE`,远端 sshd 会一直认为这条 session 通道还活着,永久占掉一个
+/// `MaxSessions`(默认 10)名额 —— 攒够就再也开不出新通道,业务 exec 全部报
+/// `AdministrativelyProhibited`(服务端日志 `error: no more sessions`)。
+/// 所以任何失败/超时路径都必须显式 `close()`;而僵死连接上的 `close()` 会一直
+/// 等发送队列,故统一套 1s 上限,超时即放弃(连接本身已经不可用了)。
+const CHANNEL_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// 关闭通道前先发 `CHANNEL_EOF` 的上限。
+///
+/// 远端回显进程(`cat`)/ 命令进程读到 stdin 结束才会退出,而 EOF 只是往发送
+/// 队列塞一条消息,正常毫秒级返回;僵死链路上快速失败即可,把余下时间留给
+/// `close` 与等服务端确认关闭。
+const CHANNEL_EOF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 打开 session 通道超时的统一错误文本(等 `handle` 锁或等服务端确认阶段)。
+pub const OPEN_CHANNEL_TIMEOUT_MSG: &str = "远端打开会话通道超时";
+
+/// `exec_limited_timeout` / `exec_timeout` 超时时的统一错误文本。
+pub const EXEC_TIMEOUT_MSG: &str = "远端命令超时";
+
+/// 是否被服务端以「行政原因」拒绝打开通道(SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+/// 原因码 1)。sshd 在单连接通道数打满 `MaxSessions` 时回的就是这个码
+/// (日志 `error: no more sessions`),`ForceCommand` / `PermitOpen` / 堡垒机规则
+/// 同样回它。
+///
+/// 核心分支认类型不看文案;末尾的字符串兜底只用于把已被 `format!` 包过的错误
+/// (跳板链、上层 `map_err`)重新归到同一条诊断上。
+fn is_admin_prohibited(err: &russh::Error) -> bool {
+    matches!(
+        err,
+        russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited)
+    ) || err.to_string().contains("AdministrativelyProhibited")
+}
+
+/// 通道被拒时的用户可见错误。
+///
+/// `AdministrativelyProhibited` 极易被读成「没有权限执行命令」,而真实原因通常
+/// 是通道配额打满:这里直接给出中文根因与可执行的排查方向。
+const ADMIN_PROHIBITED_MSG: &str = "远端 sshd 拒绝打开新的会话通道(原因码 AdministrativelyProhibited)。\
+常见原因:这条连接上同时打开的通道数已达到 sshd 的 MaxSessions 上限(默认 10,服务端日志 error: no more sessions),\
+或服务端策略限制(ForceCommand / PermitOpen / 堡垒机规则)。\
+建议断开后重连,或排查服务端 sshd 的 MaxSessions 与相关策略配置。";
+
+/// 打开通道失败时的错误文本:行政拒绝给中文诊断,其余原样透出。
+fn channel_open_error(err: &russh::Error) -> String {
+    if is_admin_prohibited(err) {
+        ADMIN_PROHIBITED_MSG.to_string()
+    } else {
+        err.to_string()
+    }
+}
+
+/// 显式关闭通道(吞掉 dead transport 上的错误)。
+async fn close_channel_quietly(channel: &russh::Channel<russh::client::Msg>) {
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+}
+
+/// 半开/异常通道的收尾:eof + close 都带短超时,错误一律吞掉。
+async fn shut_down_channel(channel: &russh::Channel<russh::client::Msg>) {
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.eof()).await;
+    close_channel_quietly(channel).await;
+}
+
+/// 有 deadline 时有界等待(deadline 为 `None` 表示调用方自己负责中止)。
+///
+/// 超时只表示"这一轮不等了":调用方必须自己把已经拿到的资源(通道)显式收尾,
+/// 不能指望 future 被取消时替它发 `CHANNEL_CLOSE`(`russh::Channel` 没有 `Drop`)。
+async fn bounded<F: std::future::Future>(
+    deadline: Option<tokio::time::Instant>,
+    fut: F,
+) -> Result<F::Output, ()> {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, fut).await.map_err(|_| ()),
+        None => Ok(fut.await),
+    }
+}
+
+/// 打开 session 通道的失败原因:超时(等锁 / 等待服务端确认)或服务端拒绝。
+enum OpenChannelError {
+    Timeout,
+    Failed(russh::Error),
+}
+
+impl OpenChannelError {
+    /// 转成用户可见文案:超时给统一文案,行政拒绝给中文诊断,其余原样透出。
+    fn message(self) -> String {
+        match self {
+            OpenChannelError::Timeout => OPEN_CHANNEL_TIMEOUT_MSG.to_string(),
+            OpenChannelError::Failed(e) => channel_open_error(&e),
+        }
+    }
 }
 
 /// A remote registration owns the exact transport that accepted it. Session IDs
@@ -1040,15 +1225,20 @@ impl SshService {
                 .unwrap()
                 .channel_open_session()
                 .await
-                .map_err(|e| e.to_string())?;
-            channel
+                .map_err(|e| channel_open_error(&e))?;
+            // 开通道成功之后每一步失败都要显式关掉:裸 drop 会在服务端留下一个
+            // 永远收不到 CHANNEL_CLOSE 的 session 通道(MaxSessions 名额泄漏)。
+            if let Err(e) = channel
                 .request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
                 .await
-                .map_err(|e| e.to_string())?;
-            channel
-                .request_shell(true)
-                .await
-                .map_err(|e| e.to_string())?;
+            {
+                shut_down_channel(&channel).await;
+                return Err(format!("申请 PTY 失败: {}", e));
+            }
+            if let Err(e) = channel.request_shell(true).await {
+                shut_down_channel(&channel).await;
+                return Err(format!("申请 shell 失败: {}", e));
+            }
             Some(channel)
         };
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1084,6 +1274,8 @@ impl SshService {
             read_only: AtomicBool::new(false),
             epoch: next_epoch(),
             ping: tokio::sync::Mutex::new(None),
+            ping_disabled: AtomicBool::new(false),
+            ping_release: tokio::sync::Mutex::new(()),
             generation: token.clone(),
         });
         let replaced = {
@@ -1328,6 +1520,23 @@ impl SshService {
             .map(|(code, output, _, _)| (code, output))
     }
 
+    /// 带超时的 exec:超时收口在通道读循环**内部**,超时后显式关闭通道再返回。
+    ///
+    /// 外层 `tokio::time::timeout(..., ssh.exec(..))` 会在超时时取消整条 future,
+    /// 已开的通道随之裸 drop —— 服务端那一侧的 session 通道永远不会收到
+    /// `CHANNEL_CLOSE`,等于每条超时命令泄漏一个 `MaxSessions` 名额。短探测命令
+    /// (cwd / 主机信息 / 资源监控)必须走这条,不能用外层 timeout 包 `exec`。
+    pub async fn exec_timeout(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(i64, String), String> {
+        self.exec_limited_timeout(session_id, command, usize::MAX, timeout)
+            .await
+            .map(|(code, output, _, _)| (code, output))
+    }
+
     /// Keep at most max_bytes of output while draining the entire channel. Returns
     /// (exit code, UTF-8 prefix, truncated, original byte count), including stderr.
     pub async fn exec_limited(
@@ -1336,29 +1545,71 @@ impl SshService {
         command: &str,
         max_bytes: usize,
     ) -> Result<(i64, String, bool, usize), String> {
+        self.exec_limited_inner(session_id, command, max_bytes, None)
+            .await
+    }
+
+    /// `exec_limited` 的带超时变体:超时在通道读循环内部收口,超时前显式关通道。
+    pub async fn exec_limited_timeout(
+        &self,
+        session_id: &str,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<(i64, String, bool, usize), String> {
+        self.exec_limited_inner(
+            session_id,
+            command,
+            max_bytes,
+            Some(tokio::time::Instant::now() + timeout),
+        )
+        .await
+    }
+
+    async fn exec_limited_inner(
+        &self,
+        session_id: &str,
+        command: &str,
+        max_bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(i64, String, bool, usize), String> {
         // exec 的执行期(开通道 + 远端跑完 + 读到 Close)在高 RTT 链路上可达
         // 数秒,旧实现全程持有全局会话锁,期间所有会话的输入/输出一并冻结。
-        // 这里只克隆句柄指针,通道打开即放锁,读输出期间不占任何锁。
-        let handle = {
-            let sessions = self.sessions.lock().await;
-            sessions
-                .get(session_id)
-                .ok_or("会话不存在或已断开")?
-                .handle
-                .clone()
-        };
-        let mut channel = {
-            let mut h = handle.lock().await;
-            h.channel_open_session().await.map_err(|e| e.to_string())?
-        };
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|e| e.to_string())?;
+        // 这里只克隆会话指针,通道打开即放锁,读输出期间不占任何锁。
+        let session = self.session_arc(session_id).await?;
+        let mut channel = Self::open_exec_channel(&session, deadline).await?;
+        // `russh 0.46` 的 `Channel::exec` 只是把请求塞进本地无界发送队列(不在这里
+        // 等 `CHANNEL_SUCCESS`,确认消息由下面的读循环消费),所以真正会挂住的是
+        // 「开通道确认」与「读循环」;这里仍套一层 deadline 兜住发送队列异常阻塞,
+        // 与读循环内的 deadline 形成双保险。
+        match bounded(deadline, channel.exec(true, command)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // 开通道成功但 exec 请求发不出去:显式关掉,别让它占着配额。
+                shut_down_channel(&channel).await;
+                return Err(format!("发送命令失败: {}", e));
+            }
+            Err(()) => {
+                // 确认请求超时:通道已经开着,同样必须显式关掉再返回。
+                shut_down_channel(&channel).await;
+                return Err(EXEC_TIMEOUT_MSG.into());
+            }
+        }
         let mut output = BoundedOutput::new(max_bytes);
         let mut code: i64 = 0;
         loop {
-            match channel.wait().await {
+            let msg = match deadline {
+                Some(d) => match tokio::time::timeout_at(d, channel.wait()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        // 超时:必须显式关通道(裸 drop 会泄漏服务端 session 名额)。
+                        shut_down_channel(&channel).await;
+                        return Err(EXEC_TIMEOUT_MSG.into());
+                    }
+                },
+                None => channel.wait().await,
+            };
+            match msg {
                 Some(russh::ChannelMsg::Data { ref data })
                 | Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
                     output.push(data);
@@ -1372,6 +1623,61 @@ impl SshService {
         Ok((code, text, truncated, original_bytes))
     }
 
+    /// 取会话指针(热路径只克隆 Arc,不长期占会话表)。
+    async fn session_arc(&self, session_id: &str) -> Result<Arc<Session>, String> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| "会话不存在或已断开".to_string())
+    }
+
+    /// 打开一条 session 通道(只做 open,失败原样返回类型化错误)。
+    ///
+    /// 等 `handle` 锁与 `channel_open_session()` 都可能无界:另一条探测/业务命令
+    /// 正持锁做往返,或远端 sshd 卡在开通道确认阶段。调用方给了 `deadline` 时
+    /// 两段都有界,超期返回 `Timeout` —— 否则 `probe_cwd` / `batch_exec` /
+    /// 资源监控的超时参数会被这一步吃掉。
+    async fn try_open_session_channel(
+        session: &Session,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<russh::Channel<russh::client::Msg>, OpenChannelError> {
+        let mut h = bounded(deadline, session.handle.lock())
+            .await
+            .map_err(|_| OpenChannelError::Timeout)?;
+        bounded(deadline, h.channel_open_session())
+            .await
+            .map_err(|_| OpenChannelError::Timeout)?
+            .map_err(OpenChannelError::Failed)
+    }
+
+    /// 开一条业务通道,配额打满时先让路再重试一次。
+    ///
+    /// 服务端回 `AdministrativelyProhibited`(原因码 1)通常意味着这条连接上的
+    /// 通道数已达 `MaxSessions`。此时唯一还能让出来的是常驻探活通道:显式关闭它、
+    /// 置会话级降级(`ping_disabled`),然后**只重试一次**业务命令 —— 断线检测仍由
+    /// 传输层 keepalive(8s × 6)保障,不需要靠反复开通道来探活。
+    /// 第二次仍被拒(真策略限制:ForceCommand/PermitOpen/堡垒机)就带着中文诊断
+    /// 返回,绝不进入重试循环。
+    async fn open_exec_channel(
+        session: &Session,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<russh::Channel<russh::client::Msg>, String> {
+        match Self::try_open_session_channel(session, deadline).await {
+            Ok(channel) => Ok(channel),
+            Err(OpenChannelError::Timeout) => Err(OPEN_CHANNEL_TIMEOUT_MSG.into()),
+            Err(OpenChannelError::Failed(e)) if is_admin_prohibited(&e) => {
+                if !session.yield_ping_quota().await {
+                    return Err(channel_open_error(&e));
+                }
+                Self::try_open_session_channel(session, deadline)
+                    .await
+                    .map_err(OpenChannelError::message)
+            }
+            Err(OpenChannelError::Failed(e)) => Err(channel_open_error(&e)),
+        }
+    }
+
     /// 开一条 exec 通道并交给调用方逐事件读取（AI 工具：流式输出、可中止）。
     ///
     /// 不分配 PTY；stdin 写完（或没有）立即发 EOF，等待交互输入的命令会读到
@@ -1383,26 +1689,27 @@ impl SshService {
         command: &str,
         stdin: Option<&[u8]>,
     ) -> Result<ExecChannel, String> {
-        let handle = {
-            let sessions = self.sessions.lock().await;
-            let s = sessions.get(session_id).ok_or("会话不存在或已断开")?;
-            if !s.alive.load(Ordering::Relaxed) {
-                return Err("会话不存在或已断开".to_string());
-            }
-            s.handle.clone()
-        };
-        let channel = {
-            let h = handle.lock().await;
-            h.channel_open_session().await.map_err(|e| e.to_string())?
-        };
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(bytes) = stdin {
-            channel.data(bytes).await.map_err(|e| e.to_string())?;
+        let session = self.session_arc(session_id).await?;
+        if !session.alive.load(Ordering::Relaxed) {
+            return Err("会话不存在或已断开".to_string());
         }
-        channel.eof().await.map_err(|e| e.to_string())?;
+        let channel = Self::open_exec_channel(&session, None).await?;
+        // 开通道之后的每一步失败都必须显式关通道:裸 drop 会把一个 session
+        // 名额永久留在服务端(MaxSessions 打满的直接成因)。
+        if let Err(e) = channel.exec(true, command).await {
+            shut_down_channel(&channel).await;
+            return Err(format!("发送命令失败: {}", e));
+        }
+        if let Some(bytes) = stdin {
+            if let Err(e) = channel.data(bytes).await {
+                shut_down_channel(&channel).await;
+                return Err(format!("发送 stdin 失败: {}", e));
+            }
+        }
+        if let Err(e) = channel.eof().await {
+            shut_down_channel(&channel).await;
+            return Err(format!("关闭 stdin 失败: {}", e));
+        }
         Ok(ExecChannel { channel })
     }
 }
@@ -1438,7 +1745,9 @@ impl ExecChannel {
     }
 
     pub async fn close(self) {
-        let _ = self.channel.close().await;
+        // 收尾统一 1s 上限:连接僵死时 close 会一直等发送队列,不能卡住工具调用。
+        // 超时即放弃 —— 连接已经不可用,服务端通道随之作废。
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, self.channel.close()).await;
     }
 }
 
@@ -1484,24 +1793,26 @@ impl SshService {
         // 通道协商(channel_open + 子系统 + SFTP 握手)在高 RTT 下要好几个往返,
         // 与 exec 同理:取 Handle 副本后立刻放锁,不阻塞终端输入/输出。
         // epoch 必须在取 Handle 的同一临界区内捕获,后续校验才有意义。
-        let (handle, epoch) = {
+        let (session, epoch) = {
             let sessions = self.sessions.lock().await;
             let s = sessions.get(session_id).ok_or("会话不存在或已断开")?;
             if !s.alive.load(Ordering::Relaxed) {
                 return Err("会话不存在或已断开".into());
             }
-            (s.handle.clone(), s.epoch)
+            (s.clone(), s.epoch)
         };
         let sftp = {
-            let channel = {
-                let mut h = handle.lock().await;
-                h.channel_open_session().await.map_err(|e| e.to_string())?
-            };
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|e| format!("请求 sftp 子系统失败: {}", e))?;
+            // 与业务 exec 同一条开通道路径:配额打满时让路(关掉常驻探活)再试一次。
+            let channel = Self::open_exec_channel(&session, None).await?;
+            if let Err(e) = channel.request_subsystem(true, "sftp").await {
+                // 通道已开成功,子系统被拒:显式关掉,别把名额留在服务端。
+                shut_down_channel(&channel).await;
+                return Err(format!("请求 sftp 子系统失败: {}", e));
+            }
             let stream: BoxStream = Box::new(channel.into_stream());
+            // 握手阶段通道已经交给 stream 持有,失败时无法再单独 close(见
+            // Channel::into_stream 消费语义);SFTP 握手失败极少见,且调用方会
+            // 重连重建会话。
             Arc::new(
                 russh_sftp::client::SftpSession::new(stream)
                     .await
@@ -1640,59 +1951,83 @@ impl SshService {
             }
             s.clone()
         };
-        Self::probe_session_latency(&session).await
+        Self::probe_session_latency(&session, Self::AI_LINK_LATENCY_TIMEOUT).await
     }
 
     /// 直接探测这一代会话(调用方已自持 Arc),不回表重新查。
     ///
     /// 周期探活必须走这条:重连顶替的窗口里 `probe_latency(session_id)` 会查到
     /// 新代际、去抢它的回显通道,读数与事件就串到别人身上了。
-    async fn probe_session_latency(session: &Session) -> Result<u64, String> {
+    ///
+    /// 超时(`budget`)**收口在这里**:开通道、exec、等回显各自都带同一个截止时刻。
+    /// 绝不能让外层 `tokio::time::timeout` 取消本函数 —— 取消点可能落在"通道已
+    /// 打开、还没来得及显式关闭"之间,那条通道就被裸 drop 了,服务端的
+    /// `MaxSessions` 名额永久少一个。
+    async fn probe_session_latency(
+        session: &Session,
+        budget: std::time::Duration,
+    ) -> Result<u64, String> {
         if !is_alive(session) {
             return Err("会话不存在或已断开".into());
         }
+        // 已降级(配额打满过):不再开任何通道,直接告诉调用方探活不可用。
+        if session.ping_disabled.load(Ordering::SeqCst) {
+            return Err(Self::PING_DISABLED_MSG.into());
+        }
+        let deadline = tokio::time::Instant::now() + budget;
         // 串行化本会话的探测:两条探测并发写同一个通道会互相读到对方的标记。
-        let mut slot = session.ping.lock().await;
+        // 取锁也要有界:按需探测(IPC)可能正持锁等网络,这里不能无限等。
+        let mut slot = match tokio::time::timeout_at(deadline, session.ping.lock()).await {
+            Ok(slot) => slot,
+            Err(_) => return Err("延迟探测超时".into()),
+        };
+        // 拿锁之后必须复查:业务命令可能刚刚触发「让路」(置 ping_disabled 并摘走
+        // 槽位),此时再打一轮只会拖住那条唯一的业务重试。残留通道(若还在)走
+        // release_ping 显式关闭并等闸门。
+        if session.ping_disabled.load(Ordering::SeqCst) {
+            let dead = slot.take();
+            drop(slot);
+            session.release_ping(dead).await;
+            return Err(Self::PING_DISABLED_MSG.into());
+        }
         let mut fresh = false;
         if slot.is_none() {
-            *slot = Some(Self::open_ping(session).await?);
-            // 开通道本身是一个往返,不能计入延迟:紧接着的这一轮只是把通道
-            // 拉到"已就绪"状态,报出去的数值从第二轮起才是真实的单次往返。
-            fresh = true;
-        }
-        let seq = {
-            let p = slot.as_mut().unwrap();
-            p.seq += 1;
-            p.seq
-        };
-        let started = std::time::Instant::now();
-        let probe = {
-            let p = slot.as_mut().unwrap();
-            Self::round_trip(p, seq).await
-        };
-        match probe {
-            Ok(()) if fresh => {
-                // 刚建的通道:本次读数含建通道开销,丢弃并补测一次纯往返。
-                let seq = {
-                    let p = slot.as_mut().unwrap();
-                    p.seq += 1;
-                    p.seq
-                };
-                let started = std::time::Instant::now();
-                let r = Self::round_trip(slot.as_mut().unwrap(), seq).await;
-                match r {
-                    Ok(()) => Ok(started.elapsed().as_millis() as u64),
-                    Err(e) => {
-                        *slot = None;
-                        Err(e)
-                    }
+            match Self::open_ping(session, deadline).await {
+                Ok(p) => {
+                    *slot = Some(p);
+                    // 开通道本身是一个往返,不能计入延迟:紧接着的这一轮只是把通道
+                    // 拉到"已就绪"状态,报出去的数值从第二轮起才是真实的单次往返。
+                    fresh = true;
                 }
+                Err(e) => return Err(e),
             }
-            Ok(()) => Ok(started.elapsed().as_millis() as u64),
-            Err(e) => {
-                // 通道已僵死(远端 cat 退出/连接抖动):丢弃,下轮重建。
-                *slot = None;
-                Err(e)
+        }
+        // 刚建的通道要补测一次:第一轮读数含建通道开销,丢弃。
+        let mut rounds = if fresh { 2 } else { 1 };
+        loop {
+            rounds -= 1;
+            let seq = {
+                let p = slot.as_mut().unwrap();
+                p.seq += 1;
+                p.seq
+            };
+            let started = std::time::Instant::now();
+            let probe = {
+                let p = slot.as_mut().unwrap();
+                Self::round_trip(p, seq, deadline).await
+            };
+            match probe {
+                Ok(()) if rounds > 0 => continue,
+                Ok(()) => return Ok(started.elapsed().as_millis() as u64),
+                Err(e) => {
+                    // 通道已僵死(远端 cat 退出/连接抖动/回显超时):锁内只摘槽位,
+                    // 锁外显式 eof+close 并**等闸门**(让路方要在闸门上等到这次关闭
+                    // 真正落地才重试);裸 drop 会泄漏一个 session 名额。
+                    let dead = slot.take();
+                    drop(slot);
+                    session.release_ping(dead).await;
+                    return Err(e);
+                }
             }
         }
     }
@@ -1702,6 +2037,10 @@ impl SshService {
     /// 单轮探测上限:远端 `cat` 卡死或链路黑洞时不能让它占着会话的探测锁
     /// 拖到下一轮(前端弹框触发的按需探测同样用这个上限)。
     pub const AI_LINK_LATENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+    /// 会话已因通道配额让路而降级时的统一错误文本(探活不再开通道)。
+    pub const PING_DISABLED_MSG: &'static str =
+        "该会话已停止延迟探活:远端 sshd 曾拒绝打开新通道(通道数达 MaxSessions 上限),\
+         为给业务命令让路已停用探活;断开重连可恢复";
 
     /// 按需探测(IPC `ssh:probeLatency`):一次带超时的 RTT 测量,成功后推送
     /// `ssh:latency` 并把读数返回给调用方。
@@ -1727,15 +2066,12 @@ impl SshService {
             }
             s.clone()
         };
-        let ms = match tokio::time::timeout(
-            Self::AI_LINK_LATENCY_TIMEOUT,
-            Self::probe_session_latency(&session),
-        )
-        .await
-        {
-            Ok(r) => r?,
-            Err(_) => return Err("延迟探测超时".into()),
-        };
+        // 已降级:连一条通道都不再开(前端按需探测不能把业务配额抢回来)。
+        if session.ping_disabled.load(Ordering::SeqCst) {
+            return Err(Self::PING_DISABLED_MSG.into());
+        }
+        // 超时收口在 probe_session_latency 内部:外层 timeout 会取消已开的通道。
+        let ms = Self::probe_session_latency(&session, Self::AI_LINK_LATENCY_TIMEOUT).await?;
         // 探测在途期间会话可能已经断开/被顶替:此时读数已经属于过去那一代,
         // 推出去前端会把它显示在新连接上。
         if !is_alive(&session) {
@@ -1826,17 +2162,19 @@ impl SshService {
                 if !is_alive(&session) {
                     return;
                 }
+                // 已让路降级:本轮起彻底退出,别再用 15s 的节奏去抢业务通道的
+                // MaxSessions 配额(降级是粘性的,重连才复位)。
+                if session.ping_disabled.load(Ordering::SeqCst) {
+                    return;
+                }
                 // 探测失败/超时只代表这一轮没测到:不推数值、不前移任何状态,
                 // 睡眠后重试;连接若已断,下一轮 is_alive 就把它收掉。
                 // 直接测自持的这一代会话:不回表按 id 查,免得重连顶替后
                 // 摸到新代际的 ping 锁。
-                let ms = tokio::time::timeout(
-                    Self::AI_LINK_LATENCY_TIMEOUT,
-                    Self::probe_session_latency(&session),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok());
+                // 超时收口在 probe_session_latency 内部(外层 timeout 取消会漏通道)。
+                let ms = Self::probe_session_latency(&session, Self::AI_LINK_LATENCY_TIMEOUT)
+                    .await
+                    .ok();
                 // 探测在途期间可能已被断开/顶替:这一代不再是当前会话,
                 // 读数绝不能推出去(前端按 sessionId 归属,会显示到新连接上)。
                 if !is_alive(&session) {
@@ -1873,33 +2211,81 @@ impl SshService {
     }
 
     /// 为会话建立常驻回显通道。
-    async fn open_ping(session: &Session) -> Result<PingChannel, String> {
-        let channel = {
-            let handle = session.handle.lock().await;
-            handle
-                .channel_open_session()
-                .await
-                .map_err(|e| e.to_string())?
+    ///
+    /// 超时(`deadline`)**收口在这里**:开通道、发 exec 各自有界,任何一步失败/
+    /// 超时都先把通道显式关掉再返回 —— 已开通道裸 drop 等于在服务端泄漏一个
+    /// `MaxSessions` 名额(见 `CHANNEL_CLOSE_TIMEOUT`)。
+    async fn open_ping(
+        session: &Session,
+        deadline: tokio::time::Instant,
+    ) -> Result<PingChannel, String> {
+        if session.ping_disabled.load(Ordering::SeqCst) {
+            return Err(Self::PING_DISABLED_MSG.into());
+        }
+        let opened = {
+            // 等 handle 锁也要受 deadline 约束:另一条探测/业务命令可能正持锁做
+            // 往返。这里还没开通道,超时不影响配额,不必降级。
+            let handle = match bounded(Some(deadline), session.handle.lock()).await {
+                Ok(handle) => handle,
+                Err(()) => return Err("延迟探测超时".into()),
+            };
+            tokio::time::timeout_at(deadline, handle.channel_open_session()).await
         };
-        channel
-            .exec(true, PING_ECHO_CMD)
-            .await
-            .map_err(|e| e.to_string())?;
-        // 读 stdin 直到 EOF,不需要写 EOF/close:通道随会话一起结束。
-        Ok(PingChannel {
-            channel,
-            seq: 0,
-            buf: Vec::new(),
-        })
+        let channel = match opened {
+            Ok(Ok(channel)) => channel,
+            Ok(Err(e)) => {
+                if is_admin_prohibited(&e) {
+                    // 服务端连探活通道都不给:配额已经打满,探活不重试,永久让路。
+                    session.ping_disabled.store(true, Ordering::SeqCst);
+                    return Err(ADMIN_PROHIBITED_MSG.to_string());
+                }
+                return Err(e.to_string());
+            }
+            Err(_) => {
+                // 打开请求在途被取消:服务端可能已经把通道建好了,客户端却拿不到
+                // 句柄去关闭它。这种状态下继续探活只会继续抢占配额,直接降级。
+                session.ping_disabled.store(true, Ordering::SeqCst);
+                return Err("延迟探测超时".into());
+            }
+        };
+        match tokio::time::timeout_at(deadline, channel.exec(true, PING_ECHO_CMD)).await {
+            Ok(Ok(())) => {
+                // 读 stdin 直到 EOF,不需要写 EOF/close:通道随会话一起结束。
+                Ok(PingChannel {
+                    channel,
+                    seq: 0,
+                    buf: Vec::new(),
+                })
+            }
+            Ok(Err(e)) => {
+                close_channel_quietly(&channel).await;
+                if is_admin_prohibited(&e) {
+                    session.ping_disabled.store(true, Ordering::SeqCst);
+                    return Err(ADMIN_PROHIBITED_MSG.to_string());
+                }
+                Err(e.to_string())
+            }
+            Err(_) => {
+                close_channel_quietly(&channel).await;
+                Err("延迟探测超时".into())
+            }
+        }
     }
 
     /// 写一行标记并等到同一行原样返回。成功即代表完成一个往返。
     ///
-    /// 自带超时:远端 cat 卡住(负载高/链路黑洞)时不能让探测永久占着会话的
-    /// 探测锁 —— 那样后续每轮探测都会排在它后面,延迟仪彻底冻结。
-    async fn round_trip(p: &mut PingChannel, seq: u64) -> Result<(), String> {
+    /// 自带超时(受同一个 `deadline` 约束):远端 cat 卡住(负载高/链路黑洞)时
+    /// 不能让探测永久占着会话的探测锁 —— 那样后续每轮探测都会排在它后面,延迟仪
+    /// 彻底冻结。超时由调用方负责把通道显式关掉。
+    async fn round_trip(
+        p: &mut PingChannel,
+        seq: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
         const ROUND_TRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-        match tokio::time::timeout(ROUND_TRIP_TIMEOUT, Self::round_trip_inner(p, seq)).await {
+        let now = tokio::time::Instant::now();
+        let at = deadline.min(now + ROUND_TRIP_TIMEOUT);
+        match tokio::time::timeout_at(at, Self::round_trip_inner(p, seq)).await {
             Ok(r) => r,
             Err(_) => Err("回显超时".into()),
         }
@@ -1956,20 +2342,28 @@ impl SshService {
         // 探针在服务器上跑 ps/lsof,负载高的机器上 lsof 可达秒级甚至卡死,
         // 而 exec_limited 等 Close 无限期 —— 不加超时,文件面板首开会跟着挂起。
         // 超时按探测失败处理,兜底链路(pwd → cd → None)不变。
+        //
+        // 超时必须走 exec_limited_timeout(超时在通道读循环内部收口并显式关通道):
+        // 外层 tokio::time::timeout 包 exec 会在超时时取消 future,把已开通道裸 drop,
+        // 服务端就永久少一个 MaxSessions 名额 —— 反复探测最终会把配额耗尽。
         const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-        if let Ok(Ok((_, out))) =
-            tokio::time::timeout(PROBE_TIMEOUT, self.exec(session_id, Self::CWD_PROBE)).await
+        if let Ok((_, out, _, _)) = self
+            .exec_limited_timeout(session_id, Self::CWD_PROBE, usize::MAX, PROBE_TIMEOUT)
+            .await
         {
             if let Some(p) = Self::extract_probed_cwd(&out, true) {
                 return Ok(Some(p));
             }
         }
         // 兜底:exec 通道里 pwd (POSIX/PowerShell) 或 cd (Windows cmd.exe) = 登录家目录
-        if let Ok(Ok((code, out))) = tokio::time::timeout(
-            PROBE_TIMEOUT,
-            self.exec(session_id, "pwd 2>/dev/null || cd"),
-        )
-        .await
+        if let Ok((code, out, _, _)) = self
+            .exec_limited_timeout(
+                session_id,
+                "pwd 2>/dev/null || cd",
+                usize::MAX,
+                PROBE_TIMEOUT,
+            )
+            .await
         {
             if code == 0 {
                 if let Some(p) = Self::extract_probed_cwd(&out, false) {
@@ -2105,6 +2499,8 @@ mod lifecycle_tests {
             read_only: AtomicBool::new(false),
             epoch: next_epoch(),
             ping: tokio::sync::Mutex::new(None),
+            ping_disabled: AtomicBool::new(false),
+            ping_release: tokio::sync::Mutex::new(()),
             generation: Arc::new(PendingConnection::default()),
         })
     }
@@ -2354,11 +2750,43 @@ mod session_kind_tests {
         execs: Vec<String>,
         /// 进入回显模式(exec `cat ...`)的通道:数据原样写回,模拟常驻 ping 通道。
         echo_channels: Vec<ChannelId>,
+        /// 当前仍占着配额的 session 通道数:只有收到 CHANNEL_CLOSE 才减。
+        /// 客户端把通道裸 drop(不发 CHANNEL_CLOSE)时这个数不会回落 ——
+        /// 正是线上 `MaxSessions` 被泄漏打满的机制。
+        active: usize,
+        /// `channel_open_session` 请求总数(含被拒的):用来断言「不重试死循环」。
+        opens: usize,
+    }
+
+    /// mock sshd 的策略开关。默认值等价于「宽松的真 sshd」:不限通道数、
+    /// 回显通道真回显、命令立即返回。
+    #[derive(Clone, Default)]
+    struct MockOpts {
+        /// 单连接同时存活的 session 通道上限(0 = 不限),语义对齐 sshd 的 MaxSessions:
+        /// 打满后新的 `channel_open_session` 回 SSH_OPEN_ADMINISTRATIVELY_PROHIBITED。
+        max_sessions: usize,
+        /// 永远拒绝打开通道(模拟 ForceCommand / PermitOpen / 堡垒机规则)。
+        reject_all: bool,
+        /// 回显通道是否真的回显;关掉即可制造「探活超时」。
+        echo: bool,
+        /// 命中该前缀的命令永不回应(制造 exec 超时)。
+        hang_prefix: Option<&'static str>,
+        /// 命中该前缀的命令连 `CHANNEL_SUCCESS` 都不回(制造「exec 确认阶段挂起」
+        /// 的超时:通道已开,客户端的 exec 请求永远等不到确认)。
+        stall_exec_prefix: Option<&'static str>,
+        /// 收到客户端 `CHANNEL_CLOSE` 后延迟多久才归还配额并回发 `CHANNEL_CLOSE`。
+        /// 真实 OpenSSH sshd 要等 session 进程退出、`SIGCHLD` 收割之后才
+        /// `session_close`(回发 CLOSE + 释放 MaxSessions 名额),这段窗口里新
+        /// 通道仍会被拒。
+        close_delay: Option<std::time::Duration>,
     }
 
     struct MockSshd {
         observed: Arc<StdMutex<Observed>>,
         kick: Arc<StdMutex<Option<russh::server::Handle>>>,
+        opts: MockOpts,
+        /// 本连接上已授予的通道:只有它们占用配额。
+        granted: std::collections::HashSet<ChannelId>,
     }
 
     #[async_trait::async_trait]
@@ -2375,13 +2803,65 @@ mod session_kind_tests {
 
         async fn channel_open_session(
             &mut self,
-            _channel: ServerChannel<ServerMsg>,
+            channel: ServerChannel<ServerMsg>,
             session: &mut ServerSession,
         ) -> Result<bool, Self::Error> {
-            self.observed.lock().unwrap().channels += 1;
             // 记下服务端句柄,供"服务端主动踢断"用
             *self.kick.lock().unwrap() = Some(session.handle());
+            let mut observed = self.observed.lock().unwrap();
+            observed.opens += 1;
+            // 配额打满 → Ok(false),russh 会回 SSH_OPEN_ADMINISTRATIVELY_PROHIBITED
+            // (原因码 1),与真实 sshd 的 `error: no more sessions` 完全一致。
+            if self.opts.reject_all
+                || (self.opts.max_sessions > 0 && observed.active >= self.opts.max_sessions)
+            {
+                return Ok(false);
+            }
+            observed.active += 1;
+            observed.channels += 1;
+            drop(observed);
+            self.granted.insert(channel.id());
             Ok(true)
+        }
+
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            // 只有真正收到 CHANNEL_CLOSE 才归还名额:客户端裸 drop 通道时这里
+            // 不会被调用,名额就一直被占着。
+            if !self.granted.remove(&channel) {
+                return Ok(());
+            }
+            let observed = self.observed.clone();
+            let handle = session.handle();
+            match self.opts.close_delay {
+                // 真实 sshd 的窗口期:session 进程还没退出,新通道照样被拒。
+                // 用延迟任务模拟 —— 读循环照常处理后续 CHANNEL_OPEN(会撞上
+                // 尚未释放的配额),配额与回发的 CLOSE 一起延后到进程退出的那一刻。
+                Some(delay) => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        // 锁只在同步块内持有:guard 不能跨 await(不是 Send)。
+                        {
+                            let mut obs = observed.lock().unwrap();
+                            obs.active = obs.active.saturating_sub(1);
+                        }
+                        let _ = handle.close(channel).await;
+                    });
+                }
+                None => {
+                    {
+                        let mut observed = observed.lock().unwrap();
+                        observed.active = observed.active.saturating_sub(1);
+                    }
+                    // 与真实 sshd 一致:收到 CLOSE 就回发 CLOSE(客户端 `wait()`
+                    // 收到它才会把通道从本地表移除,并认为名额已归还)。
+                    let _ = session.close(channel);
+                }
+            }
+            Ok(())
         }
 
         async fn pty_request(
@@ -2418,7 +2898,24 @@ mod session_kind_tests {
         ) -> Result<(), Self::Error> {
             let command = String::from_utf8_lossy(data).to_string();
             self.observed.lock().unwrap().execs.push(command.clone());
+            // 停在 exec 确认阶段(不回 CHANNEL_SUCCESS):通道已开,客户端会卡在
+            // `channel.exec(true, ..)` 里 —— 模拟 sshd / 中转层挂起。
+            if self
+                .opts
+                .stall_exec_prefix
+                .is_some_and(|p| !p.is_empty() && command.starts_with(p))
+            {
+                return Ok(());
+            }
             session.channel_success(channel);
+            // 永不回应的命令(制造 exec 超时):通道既不回数据也不关。
+            if self
+                .opts
+                .hang_prefix
+                .is_some_and(|p| !p.is_empty() && command.starts_with(p))
+            {
+                return Ok(());
+            }
             // 常驻回显通道(延迟探测的 `cat`):不退出、不回显固定串,等客户端
             // 写什么就回什么;通道随会话一起结束。
             if command == PING_ECHO_CMD {
@@ -2438,12 +2935,13 @@ mod session_kind_tests {
             data: &[u8],
             session: &mut ServerSession,
         ) -> Result<(), Self::Error> {
-            let echo = self
-                .observed
-                .lock()
-                .unwrap()
-                .echo_channels
-                .contains(&channel);
+            let echo = self.opts.echo
+                && self
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .echo_channels
+                    .contains(&channel);
             if echo {
                 session.data(channel, CryptoVec::from_slice(data));
             }
@@ -2469,6 +2967,14 @@ mod session_kind_tests {
         fn execs(&self) -> Vec<String> {
             self.observed.lock().unwrap().execs.clone()
         }
+        /// 当前仍占着配额的通道数(未收到 CHANNEL_CLOSE 就不会回落)。
+        fn active(&self) -> usize {
+            self.observed.lock().unwrap().active
+        }
+        /// `channel_open_session` 请求总数(含被拒的)。
+        fn opens(&self) -> usize {
+            self.observed.lock().unwrap().opens
+        }
         /// 服务端主动断开(模拟远端 sshd 关会话 / 网络中断)。
         async fn kick(&self) {
             let handle = self.kick.lock().unwrap().clone();
@@ -2486,6 +2992,14 @@ mod session_kind_tests {
     }
 
     async fn start_mock_sshd() -> (u16, MockHandle) {
+        start_mock_sshd_opts(MockOpts {
+            echo: true,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn start_mock_sshd_opts(opts: MockOpts) -> (u16, MockHandle) {
         let config = Arc::new(russh::server::Config {
             keys: vec![russh::keys::key::KeyPair::generate_ed25519()],
             auth_rejection_time: std::time::Duration::from_millis(0),
@@ -2505,6 +3019,8 @@ mod session_kind_tests {
                 let handler = MockSshd {
                     observed: obs.clone(),
                     kick: slot.clone(),
+                    opts: opts.clone(),
+                    granted: Default::default(),
                 };
                 tokio::spawn(russh::server::run_stream(config.clone(), socket, handler));
             }
@@ -3154,5 +3670,363 @@ mod session_kind_tests {
             "回收后不得再向旧代际推送 ssh:latency"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------- MaxSessions(通道配额)回归 ----------
+    //
+    // 线上故障:长连接下 AiLink 的常驻探活通道 + 超时的业务 exec 通道被裸 drop
+    // (russh 0.46 的 Channel 没有 Drop 实现,不会发 CHANNEL_CLOSE),远端 sshd
+    // 认为这些 session 通道还活着,`MaxSessions`(默认 10)被占满后所有新通道都被
+    // 拒成 AdministrativelyProhibited(服务端日志 `error: no more sessions`)。
+    // 下面三个用例用内置 russh mock sshd 强制 MaxSessions,直接观察服务端侧的
+    // 活跃通道数,而不是靠客户端自述。
+
+    /// 等 mock sshd 的活跃通道数落到期望值:关闭是异步到达服务端的,不能立即断言。
+    async fn wait_active(mock: &MockHandle, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if mock.active() == want {
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "服务端活跃通道数未回落到 {}:当前 {}(通道泄漏)",
+                    want,
+                    mock.active()
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 核心回归:探活超时 / exec 超时之后,服务端通道数必须回落,后续业务命令
+    /// 持续成功。服务端强制 MaxSessions = 3,并让回显通道不回显(制造探活超时)、
+    /// 让 `sleep-hang` 命令永不回应(制造 exec 超时)。
+    ///
+    /// 旧实现:探活超时把 `PingChannel` 置 None(裸 drop)、exec 超时由外层
+    /// `tokio::time::timeout` 取消 —— 服务端各留一条永不关闭的通道,第 4 次探测
+    /// 起就撞上 `AdministrativelyProhibited`,本用例的断言全部失败。
+    #[tokio::test]
+    async fn timed_out_probes_and_execs_release_their_server_channels() {
+        let (port, mock) = start_mock_sshd_opts(MockOpts {
+            max_sessions: 3,
+            reject_all: false,
+            echo: false,
+            hang_prefix: Some("sleep-hang"),
+            ..Default::default()
+        })
+        .await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        // Batch 会话没有常驻探活循环:探测由用例显式驱动,时序确定。
+        let sid = "batch-quota";
+        ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+            .await
+            .expect("建连失败");
+        let session = ssh.sessions.lock().await.get(sid).cloned().unwrap();
+        assert_eq!(mock.active(), 0, "Batch 建连不应占通道");
+
+        // 1) 多次探活超时(回显通道不回显 → round_trip 到 deadline 超时)
+        for round in 0..4 {
+            let err =
+                SshService::probe_session_latency(&session, std::time::Duration::from_millis(300))
+                    .await
+                    .expect_err("回显通道不回显时探测必须超时");
+            assert!(
+                !err.contains("AdministrativelyProhibited"),
+                "第 {} 轮探测不该撞上配额拒绝(说明上一轮通道没释放): {}",
+                round,
+                err
+            );
+            // 超时后通道必须被显式关闭:服务端活跃通道数回落。
+            wait_active(&mock, 0).await;
+        }
+
+        // 2) 多次 exec 超时(命令永不回应)
+        for round in 0..4 {
+            let err = ssh
+                .exec_timeout(sid, "sleep-hang", std::time::Duration::from_millis(200))
+                .await
+                .expect_err("永不回应的命令必须超时");
+            assert_eq!(err, crate::ssh::EXEC_TIMEOUT_MSG, "第 {} 轮超时文案", round);
+            wait_active(&mock, 0).await;
+        }
+
+        // 3) 配额(3)远小于上面制造的失败次数:后续业务命令必须持续成功
+        for round in 0..6 {
+            let (code, out) = ssh.exec(sid, "id -u").await.unwrap_or_else(|e| {
+                panic!("第 {} 条业务命令失败(通道配额已被泄漏打满): {}", round, e)
+            });
+            assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
+            wait_active(&mock, 0).await;
+        }
+        assert_eq!(mock.active(), 0, "全部命令结束后不该有残留通道");
+        ssh.disconnect(sid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 让路与粘性降级:服务端 MaxSessions = 1,常驻探活先占住唯一名额,业务 exec
+    /// 被拒 → 释放探活通道 + 置 `ping_disabled` → 业务重试一次成功 → 探活循环
+    /// 不再重开通道。
+    #[tokio::test]
+    async fn ailink_business_exec_yields_the_ping_channel_and_stays_degraded() {
+        let (port, mock) = start_mock_sshd_opts(MockOpts {
+            max_sessions: 1,
+            reject_all: false,
+            echo: true,
+            hang_prefix: None,
+            ..Default::default()
+        })
+        .await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let sid = "ailink-quota";
+        ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+            .await
+            .expect("建连失败");
+        // 建连即测:常驻回显通道占掉唯一的名额。
+        wait_active(&mock, 1).await;
+        let session = ssh.sessions.lock().await.get(sid).cloned().unwrap();
+        assert!(
+            !session.ping_disabled.load(Ordering::SeqCst),
+            "初始不应降级"
+        );
+
+        // 换成 120ms 节奏的探活循环:降级后若还去重开通道,下面的 opens 计数会变。
+        ssh.stop_latency_probe(sid);
+        let loop_handle = SshService::spawn_latency_loop(
+            app.clone(),
+            sid.to_string(),
+            session.clone(),
+            std::time::Duration::from_millis(120),
+        );
+
+        // 业务命令:第一次被拒(唯一名额被探活占着)→ 让路 → 重试成功。
+        let (code, out) = ssh
+            .exec(sid, "id -u")
+            .await
+            .expect("让路后业务命令必须成功");
+        assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
+        assert!(
+            session.ping_disabled.load(Ordering::SeqCst),
+            "撞上通道配额拒绝后必须会话级降级(探活让路)"
+        );
+        assert!(
+            session.ping.lock().await.is_none(),
+            "让路必须把常驻回显通道摘下来并显式关闭"
+        );
+        wait_active(&mock, 0).await;
+
+        // 探活循环必须自己退出,且不再开新通道。
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !loop_handle.inner().is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("降级后探活循环必须退出");
+        let opens = mock.opens();
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(opens, mock.opens(), "降级后探活不得再重开通道抢占配额");
+        assert_eq!(mock.active(), 0, "探活让路后不该残留通道");
+
+        // 降级是粘性的:按需探测也直接拒绝,不再尝试开通道。
+        let err = ssh.probe_latency_and_emit(&app, sid).await.unwrap_err();
+        assert!(
+            err.contains("已停止延迟探活"),
+            "降级后按需探测应直接拒绝,实际: {}",
+            err
+        );
+        assert_eq!(opens, mock.opens(), "按需探测在降级后不得再开通道");
+
+        ssh.disconnect(sid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 真策略拒绝(不是配额问题)的诊断回归:服务端始终拒绝 `channel_open_session`
+    /// → 业务命令只重试一次、不死循环,返回含中文根因与排查建议的错误文本,
+    /// 且明确带 `AdministrativelyProhibited` 便于检索。
+    #[tokio::test]
+    async fn administrative_channel_rejection_reports_actionable_diagnosis() {
+        let (port, mock) = start_mock_sshd_opts(MockOpts {
+            max_sessions: 0,
+            reject_all: true,
+            echo: true,
+            hang_prefix: None,
+            ..Default::default()
+        })
+        .await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let sid = "batch-reject";
+        ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+            .await
+            .expect("建连失败");
+
+        let err = ssh.exec(sid, "id -u").await.expect_err("通道被拒必须报错");
+        assert!(
+            err.contains("AdministrativelyProhibited"),
+            "错误文本必须带上原因码便于检索,实际: {}",
+            err
+        );
+        assert!(
+            err.contains("MaxSessions"),
+            "必须点出 MaxSessions 上限: {}",
+            err
+        );
+        assert!(err.contains("sshd"), "必须点出是远端 sshd 拒绝: {}", err);
+        assert!(
+            err.contains("断开") && err.contains("排查"),
+            "必须给出可执行的排查建议,实际: {}",
+            err
+        );
+        assert!(
+            !err.contains("权限"),
+            "不能被误读成「没有权限执行命令」,实际: {}",
+            err
+        );
+        // 只重试一次(首次 + 让路后重试),绝不进入重试循环。
+        assert_eq!(
+            mock.opens(),
+            2,
+            "业务命令只允许在让路后重试一次,实际开了 {} 次",
+            mock.opens()
+        );
+
+        // AiLink 的常驻探活遇到同样的拒绝:置降级、不重试,循环退出。
+        let sid = "ailink-reject";
+        ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+            .await
+            .expect("建连失败");
+        let session = ssh.sessions.lock().await.get(sid).cloned().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.ping_disabled.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("探活通道被拒后必须立即降级");
+        let opens = mock.opens();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(opens, mock.opens(), "探活被拒后不得重试");
+        assert_eq!(mock.active(), 0, "被拒的通道不该占用配额");
+
+        ssh.disconnect("batch-reject").await;
+        ssh.disconnect(sid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `exec` 确认阶段挂起(通道已开、服务端既不回 `CHANNEL_SUCCESS` 也不回数据)
+    /// 时,deadline 必须生效:超时显式关通道、服务端活跃通道数回落,后续业务命令
+    /// 还能在 MaxSessions = 1 下成功。
+    ///
+    /// `russh 0.46` 客户端不在 `channel.exec()` 里等确认(只看读循环),所以这里
+    /// 断言的正是「确认阶段挂起后超时收口 + 通道显式关闭」这条端到端行为:旧实现
+    /// 若在读循环超时时不关通道,服务端名额会一直被占着,后面的业务命令直接撞
+    /// `AdministrativelyProhibited`。
+    #[tokio::test]
+    async fn stalled_exec_confirmation_times_out_and_releases_the_channel() {
+        let (port, mock) = start_mock_sshd_opts(MockOpts {
+            max_sessions: 1,
+            stall_exec_prefix: Some("exec-stall"),
+            ..Default::default()
+        })
+        .await;
+        let (ssh, dir) = service();
+        let app = mock_app();
+        let sid = "batch-exec-stall";
+        ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+            .await
+            .expect("建连失败");
+
+        let started = std::time::Instant::now();
+        let err = ssh
+            .exec_timeout(sid, "exec-stall", std::time::Duration::from_millis(400))
+            .await
+            .expect_err("exec 确认阶段挂起必须超时");
+        assert_eq!(err, crate::ssh::EXEC_TIMEOUT_MSG);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "超时必须收口在 deadline 上,实际耗时 {:?}",
+            started.elapsed()
+        );
+        // 通道已开成功但确认没回来:超时后必须显式关闭,服务端名额回落。
+        wait_active(&mock, 0).await;
+        // MaxSessions = 1:上一条通道只要没真关掉,这条业务命令立刻撞墙。
+        let (code, out) = ssh
+            .exec(sid, "id -u")
+            .await
+            .expect("超时通道释放后业务命令必须成功");
+        assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
+        wait_active(&mock, 0).await;
+        assert_eq!(mock.active(), 0, "全部命令结束后不该有残留通道");
+        ssh.disconnect(sid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 真实 sshd 收到 `CHANNEL_CLOSE` 后还要关掉 session 进程,之后才归还
+    /// `MaxSessions` 名额并回发 `CHANNEL_CLOSE`。让路必须等到那一步,否则唯一
+    /// 一次业务重试会抢在名额归还之前再次被拒。`exec` 与 `exec_open` 两条业务
+    /// 路径都要覆盖。
+    ///
+    /// 判别力:mock 收到 CLOSE 后延迟 60ms 才释放配额并回 CLOSE —— 客户端若不
+    /// drain 到对端 CLOSE 就重试,重试必然再撞 `AdministrativelyProhibited`。
+    #[tokio::test]
+    async fn yielding_waits_for_the_server_close_before_retrying() {
+        for use_exec_open in [false, true] {
+            let (port, mock) = start_mock_sshd_opts(MockOpts {
+                max_sessions: 1,
+                echo: true,
+                close_delay: Some(std::time::Duration::from_millis(60)),
+                ..Default::default()
+            })
+            .await;
+            let (ssh, dir) = service();
+            let app = mock_app();
+            let sid = "ailink-slow-release";
+            ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+                .await
+                .expect("建连失败");
+            // 建连即测的常驻回显通道先占掉唯一名额。
+            wait_active(&mock, 1).await;
+
+            if use_exec_open {
+                let mut ch = ssh
+                    .exec_open(sid, "id -u", None)
+                    .await
+                    .expect("让路后 exec_open 必须成功");
+                let mut out = String::new();
+                let mut code = None;
+                while let Some(ev) = ch.next().await {
+                    match ev {
+                        ExecEvent::Data(d) => out.push_str(&String::from_utf8_lossy(&d)),
+                        ExecEvent::Exit(c) => code = Some(c),
+                        ExecEvent::Signal(_) => {}
+                    }
+                }
+                ch.close().await;
+                assert_eq!(code, Some(7), "exec_open 应读到退出码");
+                assert_eq!(out, "ok:id -u\n");
+            } else {
+                let (code, out) = ssh
+                    .exec(sid, "id -u")
+                    .await
+                    .expect("让路后业务 exec 必须成功");
+                assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
+            }
+
+            let session = ssh.sessions.lock().await.get(sid).cloned().unwrap();
+            assert!(
+                session.ping_disabled.load(Ordering::SeqCst),
+                "撞上配额拒绝后必须会话级降级(用例:exec_open={})",
+                use_exec_open
+            );
+            assert!(
+                session.ping.lock().await.is_none(),
+                "让路必须把常驻回显通道摘下来并显式关闭"
+            );
+            ssh.disconnect(sid).await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
