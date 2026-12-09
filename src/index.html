@@ -1322,14 +1322,51 @@
       <h3 class="about-name">NebulaShell 星云终端</h3>
       <p class="about-tag muted">跨平台 SSH 客户端 · 内置 AI 助手 · 云主机自动发现</p>
       <div class="about-grid">
-        <span class="muted">版本</span><span id="about-version" class="mono">–</span>
+        <span class="muted">版本</span>
+        <div id="about-version-cell" class="about-version-cell">
+          <span id="about-version" class="mono">–</span>
+          <span id="about-update-pill" class="about-update-pill"></span>
+        </div>
         <span class="muted">运行平台</span><span id="about-platform" class="mono">–</span>
         <span class="muted">技术栈</span><span class="mono">Tauri 2 · Rust · xterm.js</span>
       </div>
+      <!-- 自动升级扩展区:帧 3–9 显示;默认/检查中保持隐藏,卡片仍为紧凑 400px -->
+      <section id="about-update-box" class="about-update-box hidden" aria-live="polite">
+        <div class="about-update-head">
+          <span class="about-update-title-wrap">
+            <span id="about-update-ico" class="about-update-ico" aria-hidden="true"></span>
+            <span id="about-update-title" class="about-update-title"></span>
+          </span>
+          <span id="about-update-meta" class="about-update-meta"></span>
+        </div>
+        <div id="about-update-progress" class="about-update-progress hidden">
+          <div id="about-update-track" class="mon-thin-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="about-update-fill" class="mon-thin-fill" style="width: 0%"></div>
+          </div>
+          <div id="about-update-telemetry" class="about-update-telemetry"><span></span><span></span></div>
+        </div>
+        <p id="about-update-note" class="about-update-note hidden"></p>
+        <details id="about-update-details" class="diag-details about-update-details hidden">
+          <summary class="diag-summary-toggle">
+            <span id="about-details-label">更新说明</span>
+            <span class="diag-chev" aria-hidden="true"><span class="mi" data-icon="chevronDown"></span></span>
+          </summary>
+          <div id="about-notes-body" class="about-notes-scroll hidden"><ul id="about-notes-list"></ul></div>
+          <pre id="about-error-raw" class="diag-raw hidden"></pre>
+        </details>
+      </section>
       <p class="muted small-note">主机凭据仅加密保存在本机，不会上传到任何第三方服务器。</p>
       <div class="modal-actions">
+        <button id="btn-about-check" class="btn hidden" type="button">检查更新</button>
+        <button id="btn-about-skip" class="btn ghost hidden" type="button">忽略此版本</button>
+        <button id="btn-about-download-page-sec" class="btn hidden" type="button">前往下载页</button>
         <span class="spacer"></span>
-        <button id="btn-about-close" class="btn">关闭</button>
+        <button id="btn-about-later" class="btn hidden" type="button">稍后</button>
+        <button id="btn-about-close" class="btn" type="button">关闭</button>
+        <button id="btn-about-update" class="btn primary hidden" type="button">下载并更新</button>
+        <button id="btn-about-restart" class="btn primary hidden" type="button">立即重启更新</button>
+        <button id="btn-about-download-page" class="btn primary hidden" type="button">前往下载页</button>
+        <button id="btn-about-retry" class="btn primary hidden" type="button">重试</button>
       </div>
     </div>
   </div>

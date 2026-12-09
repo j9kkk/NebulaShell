@@ -10,8 +10,8 @@
 ///
 /// 两条互斥口径(架构门禁 G-1):
 ///   · PC_MENU_SPEC 是一棵「收拢式」树:根层只放 3 条高频直达命令 + 4 个领域
-///     子菜单 + 设置/关于 + 唯一退出,共 41 条唯一命令,整棵树零重复;
-///   · MAC_MENU_SPEC 是 8 栏 Apple HIG 菜单栏,共 38 条唯一命令,整棵树零重复。
+///     子菜单 + 设置/关于/检查更新 + 唯一退出,共 42 条唯一命令,整棵树零重复;
+///   · MAC_MENU_SPEC 是 8 栏 Apple HIG 菜单栏,共 39 条唯一命令,整棵树零重复。
 ///     系统预定义项(Copy/Paste/全屏)已覆盖的动作不再重复声明同名命令。
 /// 纯数据 + 纯函数,不 import 任何模块。
 
@@ -45,8 +45,8 @@ export const PC_MENU_SPEC = [
     cmd('window.fullscreen'),
   ] },
   SEP,
-  // 根层底区:应用级低频入口
-  cmd('settings.open'), cmd('app.about'),
+  // 根层底区:应用级低频入口(检查更新紧贴关于,菜单树只在这里出现各一次)
+  cmd('settings.open'), cmd('app.about'), cmd('app.checkUpdate'),
   SEP,
   // 根层末区:整棵树的唯一退出
   cmd('app.quit'),
@@ -56,7 +56,7 @@ export const PC_MENU_SPEC = [
 /// 命令面板只保留「帮助」一处,AI 面板内的微操作不进原生菜单。
 export const MAC_MENU_SPEC = [
   { submenu: 'NebulaShell', items: [
-    cmd('app.about'), SEP,
+    cmd('app.about'), cmd('app.checkUpdate'), SEP,
     cmd('settings.open'), SEP,
     pre('Services', '服务'), SEP,
     pre('Hide', '隐藏 NebulaShell'), pre('HideOthers', '隐藏其他'), pre('ShowAll', '全部显示'), SEP,

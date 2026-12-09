@@ -42,6 +42,7 @@ import { buildNativeMenu, nativeMenuSnapshot } from './native-menu.js';
 import { bindWindowControls, toggleFullscreen } from './window-controls.js';
 import { buildMenubar, menubarSnapshot } from './menubar.js';
 import { hydrateIcons } from '../shared/icons.js';
+import { bindUpdaterUi, hasAvailableUpdate, openUpdaterSection, setAboutOpener, startUpdater } from './updater.js';
 import { installUiContract } from './ui-contract.js';
 
 export function termFromEvent(e) {
@@ -234,8 +235,10 @@ export function bindFileDrop() {
   });
 }
 
-/// 关于弹窗:版本号的正式归宿(此前挤在侧边栏左下角,只能读不能看)
-export async function openAbout() {
+/// 关于弹窗:版本号的正式归宿(此前挤在侧边栏左下角,只能读不能看)。
+/// 自动升级区(检查/下载/就绪/降级/失败)由 updater.js 渲染 —— 这里只负责
+/// 版本号与平台行,以及「打开即刷新状态;菜单进来就顺手检查一次」。
+export async function openAbout({ checkUpdate = false } = {}) {
   const set = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
   try {
     const info = await api('app:info');
@@ -246,6 +249,7 @@ export async function openAbout() {
     set('#about-platform', PLATFORM_LABEL[PLATFORM] || PLATFORM);
   }
   openModal('#modal-about');
+  await openUpdaterSection({ checkUpdate });
 }
 
 /// 平台显示名。两个来源的平台串不一致,都要认:
@@ -387,6 +391,14 @@ function setupWorkspaceCommands() {
     keywords: ['settings', 'preferences', 'font', 'theme', 'ai settings', 'model', 'api key', 'llm', 'keyboard shortcuts', 'sz', 'shezhi', '终端设置', 'zdsz', 'AI 配置', 'aipz', 'peizhi', '快捷键', 'kjj'],
     run: () => openSettings('terminal') });
   registerCommand('app.about', { label: '关于 NebulaShell', category: 'app', keywords: ['about', 'version', 'gy', 'guanyu', 'banben'], run: openAbout });
+  // 检查更新:菜单面自动补「…」(kind: dialog);有新版本时名称带后缀,
+  // 提示点与名称共用 hasAvailableUpdate() 这一条判定(启动静默检查发现新版时点亮)。
+  registerCommand('app.checkUpdate', {
+    label: () => (hasAvailableUpdate() ? '检查更新 (有新版本)' : '检查更新'),
+    category: 'app', kind: 'dialog',
+    keywords: ['update', 'check update', 'upgrade', 'gx', 'gengxin', 'jcgx'],
+    run: () => openAbout({ checkUpdate: true }),
+  });
   registerCommand('window.close', { label: '关闭窗口', category: 'app', allowInModal: true, keywords: ['close window', 'gbck', 'chuangkou'], run: requestWindowClose });
   registerCommand('app.quit', { label: '退出 NebulaShell', category: 'app', allowInModal: true, keywords: ['quit', 'exit', 'tc', 'tuichu'], run: requestWindowClose });
   // 全屏:Windows/Linux 的 F11 与菜单栏「视图 › 全屏」;macOS 菜单栏用系统的「进入全屏」
@@ -1549,6 +1561,8 @@ export async function boot() {
   setupResizers();
   bindContextMenu();
   bindWindowControls();
+  bindUpdaterUi();
+  setAboutOpener(openAbout);
   // 发送钮初始图标:HTML 里不放 SVG,统一由 setAiBusy 渲染(否则首帧按钮为空,
   // 要等第一次发送才有图标)
   setAiBusy(false);
@@ -1572,6 +1586,9 @@ export async function boot() {
   const openedHasContent = !!opened && ((opened.history?.length || 0) > 0 || (opened.entries?.length || 0) > 0);
   if (!openedHasContent) renderAiMessage('assistant', '你好，我是 NebulaShell 内置 AI 助手');
   updateAiContextIndicator();
+  // 自动升级:启动静默检查(不阻塞启动、无 Tauri/测试桥时自行跳过)。
+  // 只有「发现未忽略的新版本」才弹一次带动作的 toast 并点亮 #btn-app-menu 提示点。
+  startUpdater();
 }
 
 boot();
