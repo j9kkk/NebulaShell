@@ -24,8 +24,18 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 /// 一律引导到下载页手动安装。真机确认不拦后把这里改成 `true` 即可放开。
 pub const MACOS_HOT_UPDATE_ENABLED: bool = false;
 
-/// 下载页(所有降级路径与状态快照共用)。
+/// 仓库发布页根(具体 tag 链接由 `release_tag_url` 拼接)。
+pub const RELEASE_PAGE_URL: &str = "https://github.com/j9kkk/NebulaShell/releases";
+
+/// 「最新版本」下载页(status.releaseUrl;不支持应用内更新时的降级入口)。
 pub const RELEASE_LATEST_URL: &str = "https://github.com/j9kkk/NebulaShell/releases/latest";
+
+/// 某个版本的 release 页:契约固定 `.../releases/tag/v<X.Y.Z>`。
+/// 版本号可能带 `v` 前缀(清单/用户输入都可能),统一归一化后再拼。
+pub fn release_tag_url(version: &str) -> String {
+    let version = version.trim().trim_start_matches('v');
+    format!("{RELEASE_PAGE_URL}/tag/v{version}")
+}
 
 /// 不支持应用内更新时的统一文案(前端原样展示)。
 pub const MANUAL_INSTALL_HINT: &str = "当前安装包不支持应用内自动更新，请前往下载页手动安装";
@@ -206,7 +216,7 @@ impl UpdateInfo {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| update.date.map(|date| date.to_string())),
-            release_url: format!("{RELEASE_LATEST_URL}/tag/v{}", update.version),
+            release_url: release_tag_url(&update.version),
         }
     }
 
@@ -257,11 +267,18 @@ impl UpdaterState {
         f(&mut inner)
     }
 
-    fn begin_check(&self) {
-        self.with(|inner| {
-            inner.phase = Phase::Checking;
-            inner.error = None;
-        });
+    /// 检查前占位:检查中/下载中/安装中一律不重入。
+    /// 否则 `updater:check` 会把进行中的 `phase` 与 `pending` 覆写成新的检查结果,
+    /// 下载线程与状态快照就会各说各话。返回 false 表示这次调用应当直接回当前快照。
+    fn begin_check_if_idle(&self) -> bool {
+        self.with(|inner| match inner.phase {
+            Phase::Checking | Phase::Downloading | Phase::Installing => false,
+            _ => {
+                inner.phase = Phase::Checking;
+                inner.error = None;
+                true
+            }
+        })
     }
 
     fn settle_available(&self, update: Update) {
@@ -451,12 +468,18 @@ fn describe(error: &tauri_plugin_updater::Error) -> (String, String) {
 }
 
 /// Windows 安装器拉起前的最后落盘。`on_before_exit` 是同步钩子,只能做不 await 的收尾:
-/// 日志排空 + 配置/会话历史写盘。RDP 断开是异步的,留在 `cleanup_before_exit`。
+/// 日志排空 + 配置/会话历史写盘。
+///
+/// 插件在 `updater_builder()` 里默认注册的就是 `app.cleanup_before_exit()`,而
+/// `.on_before_exit(..)` 是 **replace** 语义,所以覆盖默认钩子后必须自己补回
+/// `cleanup_before_exit()`,否则窗口/webview/资源表不会被清理(Windows 下还包括隐藏窗口)。
 pub fn flush_before_plugin_exit(app: &tauri::AppHandle) {
-    let state = app.state::<AppState>();
-    crate::stop_session_logs(&state);
-    state.store.flush_now();
-    state.ai_threads.flush_now();
+    if let Some(state) = app.try_state::<AppState>() {
+        crate::stop_session_logs(&state);
+        state.store.flush_now();
+        state.ai_threads.flush_now();
+    }
+    app.cleanup_before_exit();
 }
 
 fn build_updater(
@@ -513,7 +536,10 @@ async fn check(app: &tauri::AppHandle, state: &AppState, payload: &Value) -> Res
     if !enabled_for(app.config()) {
         return Ok(snapshot(app, state));
     }
-    state.updater.begin_check();
+    // 检查中/下载中/安装中不重入:直接回当前快照,绝不覆写进行中的 phase 与 pending
+    if !state.updater.begin_check_if_idle() {
+        return Ok(snapshot(app, state));
+    }
     let updater = match build_updater(app, payload["proxy"].as_str()) {
         Ok(updater) => updater,
         Err(detail) => {
@@ -719,6 +745,66 @@ mod tests {
         assert_eq!(value["blocked"], json!(true));
         assert_eq!(value["sessions"], json!(2));
         assert_eq!(value["transfers"], json!(1));
+    }
+
+    #[test]
+    fn release_tag_url_matches_the_contract() {
+        // 契约:update.releaseUrl = .../releases/tag/v<X.Y.Z>(不能是 /latest/tag/...)
+        assert_eq!(
+            release_tag_url("0.12.3"),
+            "https://github.com/j9kkk/NebulaShell/releases/tag/v0.12.3"
+        );
+        // 清单里带 v 前缀时不能拼出 /tag/vv0.12.3
+        assert_eq!(
+            release_tag_url("v0.12.3"),
+            "https://github.com/j9kkk/NebulaShell/releases/tag/v0.12.3"
+        );
+        assert_eq!(
+            release_tag_url("  0.12.3  "),
+            "https://github.com/j9kkk/NebulaShell/releases/tag/v0.12.3"
+        );
+        // 状态快照里的降级入口仍是 /latest
+        assert_eq!(
+            RELEASE_LATEST_URL,
+            "https://github.com/j9kkk/NebulaShell/releases/latest"
+        );
+    }
+
+    #[test]
+    fn check_never_overwrites_an_in_flight_download() {
+        let updater = UpdaterState::default();
+        // 空闲时可占位,并进入 checking
+        assert!(updater.begin_check_if_idle());
+        assert_eq!(updater.with(|inner| inner.phase), Phase::Checking);
+        // 检查中重入必须被拒,状态保持 checking
+        assert!(!updater.begin_check_if_idle());
+        assert_eq!(updater.with(|inner| inner.phase), Phase::Checking);
+
+        for busy in [Phase::Downloading, Phase::Installing] {
+            updater.with(|inner| inner.phase = busy);
+            assert!(
+                !updater.begin_check_if_idle(),
+                "{busy:?} 期间不得重入 check"
+            );
+            assert_eq!(
+                updater.with(|inner| inner.phase),
+                busy,
+                "进行中的 {busy:?} 不能被 check 覆写成 checking"
+            );
+        }
+
+        // 终态(以及 idle)之后允许重新检查
+        for settled in [
+            Phase::Idle,
+            Phase::Available,
+            Phase::UpToDate,
+            Phase::Ready,
+            Phase::Error,
+        ] {
+            updater.with(|inner| inner.phase = settled);
+            assert!(updater.begin_check_if_idle(), "{settled:?} 之后应允许检查");
+            assert_eq!(updater.with(|inner| inner.phase), Phase::Checking);
+        }
     }
 
     #[test]

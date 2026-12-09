@@ -273,6 +273,142 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// 端到端夹具(只含公钥与签名,**不含任何私钥**;私钥在生成夹具后即销毁):
+    /// `tauri signer sign --app-version 0.12.3` 对下面这 58 字节样例包的真实签名,
+    /// trusted comment = `timestamp:1796828964\tfile:NebulaShell_0.12.3_amd64.AppImage\tversion:0.12.3`。
+    /// 有了它,`cargo test --all-targets` 就能在无人值守下证明:
+    /// 正常样例通过、同名原地篡改 1 字节失败、换错公钥失败 —— 而不是只测结构解析。
+    const FIXTURE_BUNDLE: &[u8] = b"NebulaShell updater fixture\nversion 0.12.3\npayload-line-3\n";
+    const FIXTURE_BUNDLE_NAME: &str = "NebulaShell_0.12.3_amd64.AppImage";
+    const FIXTURE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU1NjczMUI3ODMwMjY2QkEKUldTNlpnS0R0ekZuNVpUSm5YQnJ1cUIrVTFpZHFyZlJGb2NqSHZCMWdFNlQ4WkN6SUVtcmVOakcK";
+    const FIXTURE_SIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNlpnS0R0ekZuNVpXbjM0V3lmc3V5THhuTFF1aDB5cW41ZXJwTDAzVmNjdi9weXpsbXZNRTFWOGE4aVZEbjRDUlVqY3F0cGUvODR4L3FlN25hTnRxNlZ4aUc2OUt0U3dNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODI4OTY0CWZpbGU6TmVidWxhU2hlbGxfMC4xMi4zX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xMi4zCmFlczdINWlZZi9UUHk2cXNMdUlBSmhNUlUzVHIyV09iOEpqVmI4NmdPeVJKY1pPQnpGaGdCQVo2WWVlVkhXOVUwY2Y5MkV3b1FLUVRlSHN6aHRaT0R3PT0K";
+    /// 另一把**合法** minisign 公钥(不是签名者):证明校验走的是密码学,不是结构比对。
+    const OTHER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0MTdBQUFFNEFGMTlDN0EKUldSNm5QRktycW9YRkdOTG5mekMxTTNXdzI4T2dGQm94TXVRR2cvTG9LVkkrTm95SEJIb2NPSWwK";
+
+    /// 一次性的临时目录夹具:bundle 用固定文件名(trusted comment 绑定的是 basename)、
+    /// 发布配置里只放公钥、签名文件按 tauri 产物命名 `<bundle>.sig`。
+    struct Fixture {
+        dir: PathBuf,
+        bundle: PathBuf,
+        sig: PathBuf,
+        config: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str, pubkey: &str, bundle_bytes: &[u8], sig: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nebula-verify-sig-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bundle = dir.join(FIXTURE_BUNDLE_NAME);
+            std::fs::write(&bundle, bundle_bytes).unwrap();
+            let sig_path = dir.join(format!("{FIXTURE_BUNDLE_NAME}.sig"));
+            std::fs::write(&sig_path, sig).unwrap();
+            let config = dir.join("tauri.release.conf.json");
+            std::fs::write(
+                &config,
+                serde_json::json!({
+                    "plugins": { "updater": { "pubkey": pubkey, "endpoints": [] } }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            Self {
+                dir,
+                bundle,
+                sig: sig_path,
+                config,
+            }
+        }
+
+        fn args(&self) -> Args {
+            Args {
+                bundle: self.bundle.clone(),
+                sig: self.sig.clone(),
+                config: self.config.clone(),
+                expected_version: Some("0.12.3".to_string()),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn fixture_signature_is_a_real_three_field_minisign_signature() {
+        let sig_text = base64_to_text(FIXTURE_SIG).unwrap();
+        let comment = parse_trusted_comment(&sig_text).unwrap();
+        assert_eq!(comment.file.as_deref(), Some(FIXTURE_BUNDLE_NAME));
+        assert_eq!(comment.version.as_deref(), Some("0.12.3"));
+        assert_eq!(comment.timestamp, Some(1796828964));
+        // 公钥也必须能按运行时同一路径解码
+        let pub_text = base64_to_text(FIXTURE_PUBKEY).unwrap();
+        assert!(PublicKey::decode(&pub_text).is_ok());
+        assert!(PublicKey::decode(&base64_to_text(OTHER_PUBKEY).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn verifies_a_real_signed_bundle_end_to_end() {
+        let fixture = Fixture::new("pass", FIXTURE_PUBKEY, FIXTURE_BUNDLE, FIXTURE_SIG);
+        let verdict = verify(&fixture.args()).expect("真实夹具必须验签通过");
+        assert!(verdict.starts_with("VERDICT=PASS"), "{verdict}");
+        assert!(verdict.contains("version=0.12.3"), "{verdict}");
+        assert!(
+            verdict.contains(&format!("bytes={}", FIXTURE_BUNDLE.len())),
+            "{verdict}"
+        );
+        // 不传 --expected-version 时仍要验密码学 + 文件名绑定
+        let mut args = fixture.args();
+        args.expected_version = None;
+        assert!(verify(&args).is_ok());
+    }
+
+    #[test]
+    fn one_byte_tamper_in_place_fails_the_signature() {
+        // 同名原地篡改 1 字节:file 绑定仍然成立,所以被挡下的只能是密码学校验
+        let mut tampered = FIXTURE_BUNDLE.to_vec();
+        tampered[10] ^= 0xFF;
+        assert_ne!(tampered.as_slice(), FIXTURE_BUNDLE);
+        let fixture = Fixture::new("tamper", FIXTURE_PUBKEY, &tampered, FIXTURE_SIG);
+        let error = verify(&fixture.args()).expect_err("篡改 1 字节必须验签失败");
+        assert!(
+            error.contains("签名校验失败"),
+            "必须命中密码学校验,实际: {error}"
+        );
+        assert!(
+            !error.contains("文件名") && !error.contains("version"),
+            "不能是靠结构层挡下的: {error}"
+        );
+    }
+
+    #[test]
+    fn wrong_public_key_fails_the_signature() {
+        // 公钥合法但不是签名者:结构层全过,密码学必须失败
+        let fixture = Fixture::new("wrongkey", OTHER_PUBKEY, FIXTURE_BUNDLE, FIXTURE_SIG);
+        let error = verify(&fixture.args()).expect_err("换错公钥必须验签失败");
+        assert!(
+            error.contains("签名校验失败"),
+            "必须命中密码学校验,实际: {error}"
+        );
+    }
+
+    #[test]
+    fn wrong_expected_version_is_rejected_before_crypto() {
+        let fixture = Fixture::new("wrongver", FIXTURE_PUBKEY, FIXTURE_BUNDLE, FIXTURE_SIG);
+        let mut args = fixture.args();
+        args.expected_version = Some("0.12.2".to_string());
+        let error = verify(&args).expect_err("版本不一致必须失败");
+        assert!(error.contains("0.12.2"), "{error}");
+    }
+
     /// 造一份「解码后」的 .sig 文本:真实签名段是占位 base64,这里只测结构层。
     fn sig_text(trusted: &str) -> String {
         format!(
