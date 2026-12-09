@@ -9,6 +9,10 @@ name: Release
 #                          不注入 release 配置（无 createUpdaterArtifacts），因此
 #                          不需要签名私钥，也不会因缺私钥假红。
 #   * workflow_dispatch 带 promote_tag —— 跳过重建，直接复核该 draft 转正式 + 复检。
+#
+# 所有「发布态」判断都必须写成 `github.event_name == 'push' && github.ref_type == 'tag'`：
+# 以 tag 为 ref 手动触发 workflow_dispatch 时 github.ref_type 同样是 'tag'，
+# 只判 ref_type 会让 publish / finalize-draft / promote-release 并发误发。
 on:
   push:
     tags:
@@ -35,28 +39,44 @@ env:
 jobs:
   publish:
     name: 构建并发布草稿 (${{ matrix.label }})
-    # tag：全矩阵构建 + 上传 draft；
-    # 无参数手动触发：全矩阵构建验证（不发布）；
+    # tag（push 触发）：全矩阵构建 + 上传 draft；
+    # 无参数手动触发：全矩阵构建验证（不发布、不注入 release 配置）；
     # 带 promote_tag 的手动触发：跳过重建，避免为一次转正式白跑 4 个平台。
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.promote_tag == '')
+    #
+    # 注意必须同时判 event_name：在 Actions UI 以某个 tag 作为 ref 手动触发
+    # workflow_dispatch 时 `github.ref_type` 也是 'tag'，只判 ref_type 会让
+    # publish / finalize-draft / promote-release 三个 job 并发（一边重建覆盖
+    # draft，一边把该 draft 转正式）。因此所有「发布态」条件一律收紧为
+    # `github.event_name == 'push' && github.ref_type == 'tag'`。
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.promote_tag == '')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # updater_asset 里的 VERSION 会在验签步骤替换成当前 tag 版本号；
+          # updater_asset = GitHub Release 上的远端资产名（tauri-action 上传时重命名，
+          #   资产名里的 VERSION 会在验签步骤替换成当前 tag 版本号）；
+          # local_asset  = runner 磁盘上的真实产物名，第 1 层验签按它精确定位
+          #   （仍零通配、零 ls/mtime）。两者只在 macOS 不同。
           # updater_dir 是 tauri 的 bundle 输出子目录（相对 target/<triple>/release 或 target/release）。
+          #
+          # macOS：tauri-bundler 本地产出与签名恒为 bundle/macos/NebulaShell.app.tar.gz
+          #   （不含版本号与架构），tauri-action@v1 上传时才重命名为
+          #   NebulaShell_<ver>_<arch>.app.tar.gz 且不重新签名 → 磁盘上按
+          #   NebulaShell.app.tar.gz 定位（.sig 内 file: 同样是这个名字）。
           - os: macos-latest
             label: macOS-arm64
             target_triple: aarch64-apple-darwin
             bundler_args: '--target aarch64-apple-darwin'
             updater_dir: bundle/macos
+            local_asset: NebulaShell.app.tar.gz
             updater_asset: NebulaShell_VERSION_aarch64.app.tar.gz
           - os: macos-latest
             label: macOS-x64
             target_triple: x86_64-apple-darwin
             bundler_args: '--target x86_64-apple-darwin'
             updater_dir: bundle/macos
+            local_asset: NebulaShell.app.tar.gz
             updater_asset: NebulaShell_VERSION_x64.app.tar.gz
           - os: ubuntu-22.04
             label: linux-x64
@@ -64,6 +84,7 @@ jobs:
             # 不传 --bundles：保留主配置 targets="all" 的 appimage + deb + rpm
             bundler_args: ''
             updater_dir: bundle/appimage
+            local_asset: NebulaShell_VERSION_amd64.AppImage
             updater_asset: NebulaShell_VERSION_amd64.AppImage
           - os: windows-latest
             label: windows-x64
@@ -72,6 +93,7 @@ jobs:
             # 主配置不改，用 --bundles 在发布产线上收窄。
             bundler_args: '--bundles nsis'
             updater_dir: bundle/nsis
+            local_asset: NebulaShell_VERSION_x64-setup.exe
             updater_asset: NebulaShell_VERSION_x64-setup.exe
 
     steps:
@@ -108,7 +130,7 @@ jobs:
       # tag 触发时从 CHANGELOG.md 提取该版本段落，内嵌进 Release 说明；
       # 手动触发（无 tag）时为空，releaseBody 走默认文案。
       - name: 提取本版变更说明
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         id: changelog
         shell: bash
         run: |
@@ -131,10 +153,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # CI 无签名证书：不设 APPLE_SIGNING_IDENTITY（设空串会触发 codesign 而失败）
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          releaseName: ${{ github.ref_type == 'tag' && format('NebulaShell {0}', github.ref_name) || '' }}
+          tagName: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: ${{ github.event_name == 'push' && github.ref_type == 'tag' && format('NebulaShell {0}', github.ref_name) || '' }}
           releaseBody: |
-            ${{ github.ref_type == 'tag' && steps.changelog.outputs.body || '手动触发构建，未发布正式版本说明。' }}
+            ${{ github.event_name == 'push' && github.ref_type == 'tag' && steps.changelog.outputs.body || '手动触发构建，未发布正式版本说明。' }}
 
             ---
 
@@ -171,14 +193,17 @@ jobs:
           prerelease: false
           args: >-
             ${{ matrix.bundler_args }}
-            ${{ github.ref_type == 'tag' && '--config src-tauri/tauri.release.conf.json' || '' }}
+            ${{ github.event_name == 'push' && github.ref_type == 'tag' && '--config src-tauri/tauri.release.conf.json' || '' }}
 
       # 双层验签 · 第 1 层（密码学层，构建当场判红）：
       # 密钥带空行、密码错配、包体被篡改都在这里失败。
       # 严禁 ls target/.../bundle/** 按 mtime 猜最新文件：按当前 tag 版本号
-      # + 本平台精确资产名定位唯一 bundle 与其 .sig。
+      # + 本平台**磁盘上的精确产物名**（matrix.local_asset）定位唯一 bundle 与其 .sig。
+      # macOS 磁盘名恒为 NebulaShell.app.tar.gz（不含版本/架构），Release 上的
+      # NebulaShell_<ver>_<arch>.app.tar.gz 是 tauri-action 上传时重命名的，
+      # 两者不能混用；verify_bundle_sig 断言 .sig 内 file: == 传入 bundle 的 basename。
       - name: 双层验签 · 第 1 层（密码学）
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
@@ -188,14 +213,15 @@ jobs:
           else
             BUNDLE_DIR="src-tauri/target/release/${{ matrix.updater_dir }}"
           fi
-          ASSET="${{ matrix.updater_asset }}"
+          ASSET="${{ matrix.local_asset }}"
           ASSET="${ASSET//VERSION/$VER}"
           BUNDLE="$BUNDLE_DIR/$ASSET"
           SIG="$BUNDLE.sig"
           echo "验签目标：$BUNDLE"
+          echo "Release 资产名：${{ matrix.updater_asset }}（上传时重命名，磁盘上不存在）"
           for f in "$BUNDLE" "$SIG"; do
             if [ ! -s "$f" ]; then
-              echo "::error::缺少 $f（期望按 tag $VER 精确命名，禁止通配兜底）"
+              echo "::error::缺少 $f（期望本平台磁盘上的精确产物名 $ASSET，禁止通配兜底）"
               exit 1
             fi
             echo "  $(wc -c <"$f") bytes  $f"
@@ -210,7 +236,8 @@ jobs:
   finalize-draft:
     name: 聚合 latest.json（结构层验签）
     needs: publish
-    if: github.ref_type == 'tag'
+    # 只有 push tag 才聚合；workflow_dispatch（含以 tag 为 ref 的手动触发）一律不碰 draft。
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -225,18 +252,40 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # 当前 releases/latest（没有正式版时 gh 非零退出，按首版处理）
-          LATEST_TAG="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          # 查询当前 releases/latest。必须区分两种「查不到」，否则防回滚门禁会被静默绕过：
+          #   * HTTP 404  —— 仓库确实还没有已发布的正式 Release（首版，显式放行）；
+          #   * 其它错误  —— 网络抖动 / 限流 / 鉴权异常，必须 fail-closed 中止。
+          # 严禁 `2>/dev/null || true` 或 `! gh … | grep` 这类写法：pipefail 下
+          # gh 非 0 退出会被 `!` 取反成真，从而把故障当成「无正式版」放行。
+          LATEST_TAG=""
+          API_ERR_FILE="$(mktemp)"
+          set +e
+          LATEST_TAG="$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>"$API_ERR_FILE")"
+          API_RC=$?
+          set -e
+          if [ "$API_RC" -ne 0 ]; then
+            API_ERR="$(cat "$API_ERR_FILE")"
+            LATEST_TAG=""
+            if printf '%s' "$API_ERR" | grep -q 'HTTP 404'; then
+              echo "仓库尚无已发布的正式 Release（releases/latest → HTTP 404）：按首版放行"
+            else
+              echo "::error::查询 releases/latest 失败（非 404，拒绝降级为首版放行）：$API_ERR"
+              exit 1
+            fi
+          fi
+          rm -f "$API_ERR_FILE"
+
           LATEST_JSON_MISSING=""
           if [ -n "$LATEST_TAG" ]; then
-            # 上游最新正式版若还没有 latest.json（自动更新上线前的旧版本），
-            # 就没有版本基准可言，按「首版」显式放行（避免首个带更新的版本被卡死）。
-            if ! gh release view "$LATEST_TAG" --json assets --jq '.assets[].name' | grep -qx 'latest.json'; then
+            # gh 失败直接中止 job（set -e），不得把 API 故障当成「上游没有 latest.json」。
+            ASSETS="$(gh release view "$LATEST_TAG" --json assets --jq '.assets[].name')"
+            if printf '%s\n' "$ASSETS" | grep -qx 'latest.json'; then
+              echo "当前最新正式版：$LATEST_TAG（含 latest.json，按数值递增门禁）"
+            else
+              # 自动更新上线前的旧版本没有 latest.json，无版本基准可比 → 首版显式放行。
               LATEST_JSON_MISSING="1"
+              echo "当前最新正式版：$LATEST_TAG（无 latest.json，按首版放行）"
             fi
-            echo "当前最新正式版：$LATEST_TAG ${LATEST_JSON_MISSING:+（无 latest.json，按首版放行）}"
-          else
-            echo "当前没有任何已发布的正式 Release：按首版放行"
           fi
           python3 scripts/release-latest-json.py gate \
             --repo "$GH_REPO" \
@@ -342,10 +391,13 @@ jobs:
           TAG: ${{ inputs.promote_tag }}
         run: |
           set -euo pipefail
-          case "$TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "::error::promote_tag 必须是 vX.Y.Z 形式的 tag：$TAG"; exit 1 ;;
-          esac
+          # 严格锚定三段整数：`case v[0-9]*.[0-9]*.[0-9]*` 会放行
+          # `v0.12.3-rc1`、`v0foo.12bar.3baz` 这类非法 tag。
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::promote_tag 必须是严格的 vX.Y.Z 形式（不接受 -rc1 等后缀）：$TAG"
+            exit 1
+          fi
+          echo "promote_tag 预检通过：$TAG"
 
       - name: 复核该 draft 的 4 组资产与 latest.json
         env:

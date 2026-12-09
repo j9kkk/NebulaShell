@@ -55,10 +55,25 @@ TAG = "v0.12.3"
 TS = 1796823612
 
 
-def make_sig(asset, version=VERSION, timestamp=TS, sep="\t", first_line="untrusted comment: signature from minisign secret key"):
-    """构造与 `tauri build` 实测格式一致的 .sig（单行 base64，无结尾换行）。"""
-    body = "RWS6yY000000000000000000000000000000000000000000000000000000000000"
-    global_sig = "AAAA0000"
+def make_sig(
+    asset,
+    version=VERSION,
+    timestamp=TS,
+    sep="\t",
+    first_line="untrusted comment: signature from minisign secret key",
+    nonce="",
+):
+    """构造与 `tauri build` 实测格式一致的 .sig（单行 base64，无结尾换行）。
+
+    `asset` 是 `.sig` 里 `file:` 的取值，即**本地打包名**（macOS 恒为
+    `NebulaShell.app.tar.gz`）。签名体随 asset / nonce 变化，保证不同包体的
+    `.sig` 互不相同 —— 真实场景两个 macOS 架构的 `.sig` 文件名相同但签名体不同，
+    `nonce` 就是用来复刻这一点的。
+    """
+    body = base64.b64encode(
+        f"sig-body::{asset}::{version}::{nonce}".encode("utf-8")
+    ).decode("ascii")
+    global_sig = base64.b64encode(f"global-sig::{asset}::{nonce}".encode("utf-8")).decode("ascii")
     trusted = f"trusted comment: timestamp:{timestamp}{sep}file:{asset}{sep}version:{version}"
     text = f"{first_line}\n{body}\n{trusted}\n{global_sig}\n"
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
@@ -82,14 +97,17 @@ class TempDirMixin(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="nb-release-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def write_sigs(self, version=VERSION, sig_factory=None, subdir="sigs", only=None):
+    def write_sigs(self, version=VERSION, subdir="sigs", only=None):
+        """在磁盘上生成 4 份 `.sig`（文件名 = Release 资产名 + .sig，内容里
+        `file:` = 本地打包名，macOS 为 `NebulaShell.app.tar.gz`；
+        用 key 作 nonce，让两个 macOS 键的签名体互不相同）。"""
         sig_dir = os.path.join(self.tmp, subdir)
         os.makedirs(sig_dir, exist_ok=True)
         for key, _ in AGG.PLATFORM_ASSETS:
             if only is not None and key not in only:
                 continue
             name = AGG.asset_name(key, version) + ".sig"
-            text = (sig_factory or (lambda bundle: make_sig(bundle)))(AGG.asset_name(key, version))
+            text = make_sig(AGG.sig_file_name(key, version), nonce=key)
             with open(os.path.join(sig_dir, name), "w", encoding="utf-8") as handle:
                 handle.write(text)
         return sig_dir
@@ -161,6 +179,49 @@ class AssetWhitelistTests(unittest.TestCase):
     def test_unknown_platform_key(self):
         with self.assertRaises(KeyError):
             AGG.asset_name("windows-x86_64-nsis", VERSION)
+
+    def test_sig_file_names_split_release_asset_vs_local_name(self):
+        # Release 资产名（latest.json url 用）与 .sig 内 file:（本地打包名）是两套：
+        # macOS 本地恒为 NebulaShell.app.tar.gz，Windows/Linux 与资产名一致。
+        self.assertEqual(AGG.sig_file_name("darwin-aarch64", VERSION), "NebulaShell.app.tar.gz")
+        self.assertEqual(AGG.sig_file_name("darwin-x86_64", VERSION), "NebulaShell.app.tar.gz")
+        self.assertEqual(
+            AGG.sig_file_name("windows-x86_64", VERSION), "NebulaShell_0.12.3_x64-setup.exe"
+        )
+        self.assertEqual(
+            AGG.sig_file_name("linux-x86_64", VERSION), "NebulaShell_0.12.3_amd64.AppImage"
+        )
+
+    def test_macos_sig_binding_uses_local_file_name(self):
+        # 真实 macOS .sig：file: 是未重命名的 NebulaShell.app.tar.gz，
+        # 而 latest.json 的 url 仍是上传时重命名后的资产名（两个键各自一套）。
+        for key in ("darwin-aarch64", "darwin-x86_64"):
+            url = AGG.release_url(AGG.DEFAULT_REPO, VERSION, AGG.asset_name(key, VERSION))
+            fields = AGG.validate_sig_binding(key, VERSION, make_sig("NebulaShell.app.tar.gz"), url)
+            self.assertEqual(fields["file"], "NebulaShell.app.tar.gz")
+            self.assertTrue(url.endswith(AGG.asset_name(key, VERSION)))
+
+    def test_macos_sig_with_renamed_release_asset_rejected(self):
+        # 把「上传后重命名」的资产名当成 .sig 内 file: 是错误假设，必须判红
+        url = AGG.release_url(AGG.DEFAULT_REPO, VERSION, "NebulaShell_0.12.3_aarch64.app.tar.gz")
+        with self.assertRaises(AGG.SigBindingError):
+            AGG.validate_sig_binding(
+                "darwin-aarch64", VERSION, make_sig("NebulaShell_0.12.3_aarch64.app.tar.gz"), url
+            )
+
+    def test_windows_sig_rejected_for_macos(self):
+        url = AGG.release_url(AGG.DEFAULT_REPO, VERSION, "NebulaShell_0.12.3_aarch64.app.tar.gz")
+        with self.assertRaises(AGG.SigBindingError):
+            AGG.validate_sig_binding(
+                "darwin-aarch64", VERSION, make_sig("NebulaShell_0.12.3_x64-setup.exe"), url
+            )
+
+    def test_macos_sig_rejected_for_linux(self):
+        url = AGG.release_url(AGG.DEFAULT_REPO, VERSION, "NebulaShell_0.12.3_amd64.AppImage")
+        with self.assertRaises(AGG.SigBindingError):
+            AGG.validate_sig_binding(
+                "linux-x86_64", VERSION, make_sig("NebulaShell.app.tar.gz"), url
+            )
 
     def test_cross_platform_sig_rejected(self):
         # macOS 的 .app.tar.gz.sig 塞给 Windows：完整文件名不同，必须失败
@@ -299,8 +360,9 @@ class SigStructureTests(unittest.TestCase):
 
 class LatestJsonTests(unittest.TestCase):
     def signatures(self, version=VERSION):
+        # 用 key 作 nonce：两个 macOS 键 file: 相同但签名体不同（与真实产物一致）
         return {
-            key: make_sig(AGG.asset_name(key, version))
+            key: make_sig(AGG.sig_file_name(key, version), nonce=key)
             for key, _ in AGG.PLATFORM_ASSETS
         }
 
@@ -359,6 +421,45 @@ class LatestJsonTests(unittest.TestCase):
     def test_pub_date_must_be_utc_iso(self):
         payload = AGG.build_latest_json(VERSION, "notes", "2026-12-09 12:00:00", self.signatures())
         with self.assertRaises(AGG.AssetError):
+            AGG.validate_latest_json(payload, VERSION)
+
+    def test_validate_rejects_stale_version_signature(self):
+        # 评审复现：把 0.12.2 的 .sig 塞进 0.12.3 的 latest.json，转正式前必须拦下
+        payload = AGG.build_latest_json(VERSION, "notes", "2026-12-09T12:00:00Z", self.signatures())
+        payload["platforms"]["windows-x86_64"]["signature"] = make_sig(
+            "NebulaShell_0.12.2_x64-setup.exe", version="0.12.2"
+        )
+        with self.assertRaises(AGG.AssetError) as ctx:
+            AGG.validate_latest_json(payload, VERSION)
+        self.assertIn("windows-x86_64", str(ctx.exception))
+
+    def test_validate_rejects_cross_platform_signature(self):
+        payload = AGG.build_latest_json(VERSION, "notes", "2026-12-09T12:00:00Z", self.signatures())
+        # macOS 的 .sig 塞给 Windows 键
+        payload["platforms"]["windows-x86_64"]["signature"] = make_sig(
+            "NebulaShell.app.tar.gz", nonce="darwin-aarch64"
+        )
+        with self.assertRaises(AGG.AssetError):
+            AGG.validate_latest_json(payload, VERSION)
+        # Windows 的 .sig 塞给 macOS 键
+        payload = AGG.build_latest_json(VERSION, "notes", "2026-12-09T12:00:00Z", self.signatures())
+        payload["platforms"]["darwin-x86_64"]["signature"] = make_sig(
+            "NebulaShell_0.12.3_x64-setup.exe"
+        )
+        with self.assertRaises(AGG.AssetError):
+            AGG.validate_latest_json(payload, VERSION)
+
+    def test_validate_rejects_identical_macos_signatures(self):
+        # 同一份 macOS 包被写进两个键 → Intel 用户会装到 arm64 包
+        signatures = self.signatures()
+        signatures["darwin-x86_64"] = signatures["darwin-aarch64"]
+        with self.assertRaises(AGG.SigBindingError):
+            AGG.build_latest_json(VERSION, "notes", "2026-12-09T12:00:00Z", signatures)
+        payload = AGG.build_latest_json(VERSION, "notes", "2026-12-09T12:00:00Z", self.signatures())
+        payload["platforms"]["darwin-x86_64"]["signature"] = payload["platforms"]["darwin-aarch64"][
+            "signature"
+        ]
+        with self.assertRaises(AGG.SigBindingError):
             AGG.validate_latest_json(payload, VERSION)
 
     def test_changelog_section_extracted(self):
@@ -427,6 +528,27 @@ class FinalizeFlowTests(TempDirMixin):
         )
         assets = assets_json()
         assets["assets"].append({"name": "latest.json", "size": 900})
+        with self.assertRaises(AGG.AssetError):
+            AGG.verify_release(TAG, assets, payload, sigs)
+
+    def test_verify_release_rejects_cross_platform_and_stale_sigs(self):
+        # 评审 #148 复现：latest.json 结构上自洽，但签名是别的平台 / 旧版本的 →
+        # promote-release 的 verify 必须判红（原实现只调 decode_sig，会放行）。
+        sigs = self.write_sigs()
+        payload = AGG.build_from_release(TAG, assets_json(), sigs, "")
+        assets = assets_json()
+        assets["assets"].append({"name": "latest.json", "size": 900})
+
+        payload["platforms"]["windows-x86_64"]["signature"] = make_sig(
+            "NebulaShell_0.12.2_x64-setup.exe", version="0.12.2"
+        )
+        with self.assertRaises(AGG.AssetError):
+            AGG.verify_release(TAG, assets, payload, sigs)
+
+        payload = AGG.build_from_release(TAG, assets_json(), sigs, "")
+        payload["platforms"]["darwin-aarch64"]["signature"] = make_sig(
+            "NebulaShell_0.12.3_x64-setup.exe"
+        )
         with self.assertRaises(AGG.AssetError):
             AGG.verify_release(TAG, assets, payload, sigs)
 
@@ -650,10 +772,29 @@ class PublicProbeTests(unittest.TestCase):
             self.assertNotIn("authorization", {key.lower() for key in call["headers"]})
 
     def test_probe_cli_returns_nonzero_on_failure(self):
-        self.server.routes["/releases/download/v0.12.3/latest.json"] = [(403, {}, b"")]
-        argv = ["--tag", TAG, "--repo", "j9kkk/NebulaShell", "--base-url", self.server.base, "--attempts", "1"]
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(PROBE.main(argv), 1)
+        # 路由必须带仓库前缀：真实 URL 是 /<owner>/<repo>/releases/download/<tag>/<asset>。
+        # 原来漏了 /j9kkk/NebulaShell，请求落到默认 404，测的根本不是 403 分支。
+        route = "/j9kkk/NebulaShell/releases/download/v0.12.3/latest.json"
+        self.server.routes[route] = [(403, {}, b"")]
+        argv = [
+            "--tag",
+            TAG,
+            "--repo",
+            "j9kkk/NebulaShell",
+            "--base-url",
+            self.server.base,
+            "--attempts",
+            "6",
+            "--delay",
+            "0",
+        ]
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = PROBE.main(argv)
+        self.assertEqual(rc, 1)
+        # 403 立刻判死：只发一次请求、不 sleep、错误信息里带 403
+        self.assertEqual([call["path"] for call in self.server.calls], [route])
+        self.assertIn("403", err.getvalue())
 
     def test_probe_cli_returns_zero_on_success(self):
         urls = PROBE.build_urls(TAG, "j9kkk/NebulaShell", self.server.base)
@@ -755,6 +896,7 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertEqual(by_label["windows-x64"]["bundler_args"], "--bundles nsis")
         self.assertEqual(by_label["macOS-arm64"]["target_triple"], "aarch64-apple-darwin")
         self.assertEqual(by_label["macOS-x64"]["target_triple"], "x86_64-apple-darwin")
+        # updater_asset = GitHub Release 上的资产名（tauri-action 上传时重命名）
         self.assertEqual(
             {entry["updater_asset"] for entry in matrix},
             {
@@ -764,11 +906,19 @@ class WorkflowYamlTests(unittest.TestCase):
                 "NebulaShell_VERSION_amd64.AppImage",
             },
         )
+        # local_asset = runner 磁盘上的真实产物名：macOS 恒为未重命名的
+        # NebulaShell.app.tar.gz（tauri-bundler 产出，不含版本号与架构）
+        self.assertEqual(by_label["macOS-arm64"]["local_asset"], "NebulaShell.app.tar.gz")
+        self.assertEqual(by_label["macOS-x64"]["local_asset"], "NebulaShell.app.tar.gz")
+        self.assertEqual(
+            by_label["linux-x64"]["local_asset"], "NebulaShell_VERSION_amd64.AppImage"
+        )
+        self.assertEqual(by_label["windows-x64"]["local_asset"], "NebulaShell_VERSION_x64-setup.exe")
         self.assertNotIn("msi", json.dumps(matrix, ensure_ascii=False).lower())
 
     def test_publish_job_guard_covers_both_modes(self):
         condition = self.jobs["publish"]["if"]
-        self.assertIn("github.ref_type == 'tag'", condition)
+        self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", condition)
         self.assertIn("inputs.promote_tag == ''", condition)
 
     def test_appimage_extract_and_run_env_present(self):
@@ -786,8 +936,13 @@ class WorkflowYamlTests(unittest.TestCase):
             secrets["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"],
         )
         self.assertIn("secrets.GITHUB_TOKEN", secrets["GITHUB_TOKEN"])
-        self.assertIn("--config src-tauri/tauri.release.conf.json", str(step["with"]["args"]))
-        self.assertIn("github.ref_type == 'tag'", str(step["with"]["args"]))
+        args = str(step["with"]["args"])
+        self.assertIn("--config src-tauri/tauri.release.conf.json", args)
+        self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", args)
+        # tagName 也必须是 push tag，否则以 tag 为 ref 的手动触发会误建 draft
+        self.assertIn(
+            "github.event_name == 'push' && github.ref_type == 'tag'", str(step["with"]["tagName"])
+        )
 
     def test_release_body_msi_guidance(self):
         body = str(self.step_by_name("publish", "构建并发布草稿")["with"]["releaseBody"])
@@ -802,12 +957,15 @@ class WorkflowYamlTests(unittest.TestCase):
 
     def test_layer1_signature_step(self):
         step = self.step_by_name("publish", "第 1 层")
-        self.assertEqual(step["if"], "github.ref_type == 'tag'")
+        self.assertEqual(step["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
         run = str(step["run"])
         self.assertIn("verify_bundle_sig", run)
         self.assertIn("--config", run)
         self.assertIn("--expected-version", run)
         self.assertIn("${GITHUB_REF_NAME#v}", run)
+        # 第 1 层按磁盘真实产物名（local_asset）定位；macOS 磁盘上没有重命名后的资产名
+        self.assertIn("matrix.local_asset", run)
+        self.assertNotIn("ASSET=\"${{ matrix.updater_asset }}\"", run)
         # 禁止按 mtime 猜最新产物
         self.assertNotIn("ls target", run)
         self.assertNotIn("| tail", run)
@@ -815,9 +973,47 @@ class WorkflowYamlTests(unittest.TestCase):
     def test_finalize_job_shape(self):
         job = self.jobs["finalize-draft"]
         self.assertEqual(job["needs"], "publish")
-        self.assertEqual(job["if"], "github.ref_type == 'tag'")
+        self.assertEqual(job["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
         self.assertEqual(job["runs-on"], "ubuntu-22.04")
         self.assertEqual(job["permissions"]["contents"], "write")
+
+    def test_all_tag_guards_require_push_event(self):
+        """任何判 ref_type == 'tag' 的条件都必须同时判 event_name == 'push'。
+
+        以 tag 为 ref 手动触发 workflow_dispatch 时 ref_type 也是 'tag'，
+        只判 ref_type 会让 publish / finalize-draft / promote-release 并发误发。
+        """
+        checked = 0
+        for job_id, job in self.jobs.items():
+            candidates = [("job", job.get("if"))]
+            for step in self.steps(job_id):
+                candidates.append((f"step:{step.get('name', step.get('uses'))}", step.get("if")))
+                for value in (step.get("with") or {}).values():
+                    candidates.append((f"with:{step.get('name')}", str(value)))
+            for where, value in candidates:
+                if not value or "ref_type == 'tag'" not in str(value):
+                    continue
+                checked += 1
+                self.assertIn(
+                    "github.event_name == 'push' && github.ref_type == 'tag'",
+                    str(value),
+                    f"{job_id}/{where} 的 tag 条件缺少 event_name == 'push' 前置：{value}",
+                )
+        self.assertGreater(checked, 0)
+
+    def test_finalize_gate_is_fail_closed(self):
+        run = self.run_text("finalize-draft")
+        # 必须区分「确实没有正式 Release（HTTP 404）」与「API/鉴权故障」
+        self.assertIn("releases/latest", run)
+        self.assertIn("HTTP 404", run)
+        self.assertIn("exit 1", run)
+        # 禁止把 gh 故障静默降级成「首版放行」：只看可执行行，注释里说明「不要这么写」不算
+        code = "\n".join(
+            line for line in run.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("2>/dev/null", code)
+        self.assertNotIn("|| true", code)
+        self.assertNotIn("! gh ", code)
 
     def test_finalize_steps_enforce_all_gates(self):
         run = self.run_text("finalize-draft")
@@ -849,6 +1045,12 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertIn("--attempts 6", run)
         self.assertIn("--delay 10", run)
         self.assertIn("release-latest-json.py verify", run)
+
+    def test_promote_tag_preflight_is_strict(self):
+        run = self.run_text("promote-release")
+        # 严格锚定三段整数：case 的 glob 会放行 v0.12.3-rc1 / v0foo.12bar.3baz
+        self.assertIn(r"^v[0-9]+\.[0-9]+\.[0-9]+$", run)
+        self.assertNotIn('case "$TAG"', run)
 
     def test_no_mtime_based_bundle_discovery_anywhere(self):
         for job in self.jobs:

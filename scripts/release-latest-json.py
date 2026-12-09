@@ -12,9 +12,13 @@
 3. **结构层验签（双层验签第 2 层）**：`.sig` 先 base64 解码为 UTF-8 明文，
    断言 `untrusted comment:` 开头且含 `trusted comment:`；`trusted comment:`
    的字段以 **真实 Tab 0x09** 分隔（实测 `t_5a327787`：3 份 bundler 产物均为
-   `timestamp:<u64>\tfile:<basename>\tversion:<X.Y.Z>`）。强绑定：
-   `url` basename == `file:`、`version:` == tag（无 v）、`timestamp:` 为正整数
-   且不早于可配置基准。
+   `timestamp:<u64>\tfile:<basename>\tversion:<X.Y.Z>`）。强绑定分两步：
+   `url` basename == **Release 资产名**（`NebulaShell_<ver>_<arch>…`），
+   `.sig` 的 `file:` == **本地打包名**（Windows/Linux 同前者；macOS 恒为
+   `NebulaShell.app.tar.gz`，因为 `tauri-action@v1` 只在远端正名、不重签名），
+   `version:` == tag（无 v）、`timestamp:` 为正整数且不早于可配置基准。
+   `validate_latest_json` / `verify_release` 与 `build_from_release` 走同一套断言，
+   转正式前无法放行旧版本或跨平台错配的 `.sig`。
 4. **单次生成 latest.json**：4 平台一次性写全，禁用 tauri-action 的
    `uploadUpdaterJson`（4 平台并发写同一文件会丢 key），上传由工作流用
    `gh release upload --clobber` 幂等覆盖。
@@ -63,6 +67,25 @@ PLATFORM_ASSETS: tuple[tuple[str, str], ...] = (
 
 SIGNATURE_SUFFIX = ".sig"
 LATEST_JSON_ASSET = "latest.json"
+
+#: `.sig` 内 `trusted comment` 的 `file:` 期望值（**本地打包名**，不是 Release 资产名）。
+#:
+#: Windows / Linux 的本地打包名与 Release 资产名一致（都含版本号与架构）；
+#: macOS 由 `tauri-bundler` 产出并签名的本地文件**恒为**
+#: `src-tauri/target/<triple>/release/bundle/macos/NebulaShell.app.tar.gz`
+#: （不含版本号与架构），`tauri-action@v1` 只在**上传**时把它重命名为
+#: `NebulaShell_<ver>_{aarch64,x64}.app.tar.gz`，且**不会重新签名** ——
+#: 所以 macOS 的 `.sig` 里 `file:` 永远是 `NebulaShell.app.tar.gz`。
+#:
+#: 因此本层分两步断言：`url` basename == Release 资产名（见 `asset_name`），
+#: `.sig` 的 `file:` == 本地打包名（见本表）。跨平台错配（macOS 的 `.sig`
+#: 塞给 Windows/Linux 或反之）依然 100% 判败；两个 macOS 键之间的包体区分
+#: 由第 1 层构建期密码学验签负责（结构层无法从 `file:` 区分 aarch64 / x64），
+#: 这里另用 `assert_distinct_signatures` 兜底「同一份 .sig 被写进两个键」。
+SIG_FILE_NAMES: dict[str, str] = {
+    "darwin-aarch64": "NebulaShell.app.tar.gz",
+    "darwin-x86_64": "NebulaShell.app.tar.gz",
+}
 
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
@@ -160,6 +183,13 @@ def expected_assets(version: str) -> dict[str, str]:
     return {key: asset_name(key, version) for key, _ in PLATFORM_ASSETS}
 
 
+def sig_file_name(platform_key: str, version: str) -> str:
+    """`.sig` 内 `trusted comment` 的 `file:` 期望值（本地打包名，见 `SIG_FILE_NAMES`）。"""
+    if platform_key in SIG_FILE_NAMES:
+        return SIG_FILE_NAMES[platform_key]
+    return asset_name(platform_key, version)
+
+
 def sig_name(bundle_asset: str) -> str:
     return bundle_asset + SIGNATURE_SUFFIX
 
@@ -234,20 +264,24 @@ def validate_sig_binding(
     url: str,
     min_timestamp: int = 0,
 ) -> dict[str, str]:
-    """强绑定断言：url basename == file:、version: == tag、timestamp 合理。"""
+    """强绑定断言：url basename == Release 资产名、.sig 的 file: == 本地打包名、
+    version: == tag、timestamp 合理。"""
     ver = normalize_version(version)
     fields = decode_sig(sig_b64)
-    expected = asset_name(platform_key, ver)
+    expected_release_asset = asset_name(platform_key, ver)
+    expected_sig_file = sig_file_name(platform_key, ver)
 
-    if fields["file"] != expected:
-        raise SigBindingError(
-            f"[{platform_key}] .sig 的 file: 与平台精确资产名不符："
-            f"sig={fields['file']} 期望={expected}"
-        )
     basename = url.rsplit("/", 1)[-1]
-    if basename != fields["file"]:
+    if basename != expected_release_asset:
         raise SigBindingError(
-            f"[{platform_key}] url basename 与 .sig 的 file: 不符：url={basename} sig={fields['file']}"
+            f"[{platform_key}] url basename 与平台精确 Release 资产名不符："
+            f"url={basename} 期望={expected_release_asset}"
+        )
+    if fields["file"] != expected_sig_file:
+        raise SigBindingError(
+            f"[{platform_key}] .sig 的 file: 与该平台本地打包名不符："
+            f"sig={fields['file']} 期望={expected_sig_file}"
+            f"（Windows/Linux 与 Release 资产名一致；macOS 恒为 NebulaShell.app.tar.gz）"
         )
     if fields["version"] != ver:
         raise SigBindingError(
@@ -258,6 +292,22 @@ def validate_sig_binding(
             f"[{platform_key}] .sig timestamp 早于允许窗口：{fields['timestamp']} < {int(min_timestamp)}"
         )
     return fields
+
+
+def assert_distinct_signatures(signatures: dict[str, str]) -> None:
+    """两个 macOS 键的 `.sig` 必须互不相同。
+
+    macOS 本地打包名不含架构，结构层无法从 `file:` 区分 aarch64 / x64；
+    若同一条 `.sig` 被同时写进两个键（上传环节把两份包弄成同一份），
+    Intel 机器会装到 arm64 包。这里用「签名体必须不同」做最后兜底。
+    """
+    aarch64 = signatures.get("darwin-aarch64")
+    x86_64 = signatures.get("darwin-x86_64")
+    if aarch64 and x86_64 and aarch64.strip() == x86_64.strip():
+        raise SigBindingError(
+            "darwin-aarch64 与 darwin-x86_64 的 signature 完全相同："
+            "疑似同一份 macOS 包被复用到两个键（Intel 用户会装到 arm64 包）"
+        )
 
 
 def iso_utc(timestamp: int) -> str:
@@ -283,6 +333,7 @@ def build_latest_json(
     missing = [key for key, _ in PLATFORM_ASSETS if key not in signatures]
     if missing:
         raise AssetError(f"latest.json 缺少平台签名：{missing}")
+    assert_distinct_signatures(signatures)
     platforms: dict[str, dict[str, str]] = {}
     for key, _ in PLATFORM_ASSETS:
         asset = asset_name(key, ver)
@@ -330,12 +381,19 @@ def validate_latest_json(obj: dict, version: str, repo: str = DEFAULT_REPO) -> N
         sig = entry.get("signature")
         if not isinstance(sig, str) or not sig.strip():
             raise AssetError(f"platforms[{key}].signature 缺失")
-        decode_sig(sig)  # signature 必须是 .sig 原文（单行 base64）
         expected_url = release_url(repo, ver, asset_name(key, ver))
         if entry.get("url") != expected_url:
             raise AssetError(
                 f"platforms[{key}].url 必须精确为 {expected_url}，实际 {entry.get('url')!r}"
             )
+        # signature 必须是 .sig 原文（单行 base64），且与平台 / 当前 tag 强绑定：
+        # 只做 decode_sig 会让「旧版本 .sig」或「跨平台错配 .sig」在转正式前蒙混过关。
+        try:
+            validate_sig_binding(key, ver, sig, expected_url)
+        except SigBindingError as exc:
+            raise AssetError(f"latest.json 结构校验失败：{exc}") from exc
+
+    assert_distinct_signatures({key: platforms[key]["signature"] for key in expected_keys})
 
 
 def extract_changelog_section(changelog: str, version: str) -> str:
