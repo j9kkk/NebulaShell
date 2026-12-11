@@ -971,7 +971,7 @@ test('#4 悬停吸附:准星 / 高亮点 / 浮层按最近采样点刷新(CPU、
   cpuWrap.listeners.get('pointermove')({ clientX: 140 });
   assert.equal(cpuWrap.dataset.hover, 'true');
   assert.equal(getEl('rp-mon-cpu-hdot').dataset.visible, 'true');
-  // 准星 x = padX + 1/(n-1) * plotW = 5 + 125 = 130 → 50%
+  // 准星 x = padX + 1/(n-1) * plotW = 8 + 122 = 130 → 50%
   assert.equal(getEl('rp-mon-cpu-cross').style.left, '50.000%');
   const cpuTt = getEl('rp-mon-cpu-tt');
   assert.equal(cpuTt.getAttribute('aria-hidden'), 'false');
@@ -1040,8 +1040,8 @@ test('#4 3s 新采样到达时悬停保活:同一同步栈内重算吸附点,不
   const afterLeft = getEl('rp-mon-cpu-cross').style.left;
   assert.notEqual(afterHtml, beforeHtml, '浮层内容必须同帧刷新');
   assert.ok(afterHtml.includes('30.0%'), '同一 clientX 吸附到左移后的新采样点');
-  // 4 点窗口 idx=round((130-5)/250*3)=2 → x=5+2/3*250=171.7 → 66.038%
-  assert.equal(afterLeft, '66.038%');
+  // 4 点窗口 idx=round((130-8)/244*3)=2 → x=round1(8+2/3*244)=170.7 → 65.654%
+  assert.equal(afterLeft, '65.654%');
   assert.notEqual(afterLeft, beforeLeft, '准星跟随新吸附点移动');
 });
 
@@ -1093,4 +1093,168 @@ test('#4 旧数据(无 ts / 无 memUsedMB)安全降级:不伪造时间也不伪�
   const noMemHtml = noMemCtx.getEl('rp-mon-mem-tt').innerHTML;
   assert.ok(noMemHtml.includes('50.0%'));
   assert.ok(!noMemHtml.includes('已用'), '缺当帧已用内存时降级,绝不拿比例伪造 GB');
+});
+
+test('#4 旧 Array 队列升级后各图按自己的点数对齐 ts / memUsedMB(不错位)', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  // 旧格式只存 CPU:升级成对象后 cpu 会被补齐到 3 帧,mem / net 只有新采的那 1 帧
+  state.metricHistory.set('sess-1', [10, 20]);
+  state.sessions.set('sess-1', { sessionId: 'sess-1', status: 'connected', host: hostOf('h-l', 'legacy-01', '10.0.1.51') });
+  const now = chartTs(2);
+  mod.recordSessionMetrics('sess-1', {
+    cpuPct: 30, memPct: 55, rxBps: 20480, txBps: 4096, memUsedMB: 8960, memTotalMB: 16384, ts: now,
+  });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: 30, memPct: 55, memUsedMB: 8960, memTotalMB: 16384,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: 20480, txBps: 4096, latencyMs: 20,
+  });
+  mod.renderMonitorDrawer();
+
+  const hist = state.metricHistory.get('sess-1');
+  assert.deepEqual([...hist.cpu], [10, 20, 30], 'cpu 保留旧 2 帧 + 新 1 帧');
+  assert.deepEqual([...hist.mem], [55], 'mem 只有新采的那 1 帧');
+  assert.deepEqual([...hist.ts], [null, null, now], 'ts 按 cpu 长度补 null 对齐');
+
+  // 每张图的刻度必须配自己的点数:mem / net 只有 1 点 → single 且显示「这一帧」的时间,
+  // 不能拿全局 tsHist[0](=null)去当它们的起点。
+  assert.equal(getEl('rp-mon-mem-axis').dataset.axis, 'single', 'mem 只有 1 点 → single');
+  assert.equal(getEl('rp-mon-mem-axis-end').textContent, mod.fmtTimeHMS(now), 'mem 右端是本帧时间');
+  assert.equal(getEl('rp-mon-net-axis').dataset.axis, 'single', 'net 只有 1 点 → single');
+  assert.equal(getEl('rp-mon-net-axis-end').textContent, mod.fmtTimeHMS(now), 'net 右端是本帧时间');
+
+  // 悬停 mem:必须读得出本帧时间与已用/可用 GB(旧实现这里读到 ts[0]=null、memUsedMB[0]=null)
+  getEl('rp-mon-mem-wrap').listeners.get('pointermove')({ clientX: 180 });
+  const memHtml = getEl('rp-mon-mem-tt').innerHTML;
+  assert.ok(memHtml.includes(mod.fmtTimeHMS(now)), 'mem 浮层显示本帧时间');
+  assert.ok(memHtml.includes('55.0%'));
+  assert.ok(memHtml.includes('已用 8.8GB'), 'mem 浮层按本帧 memUsedMB 换算已用');
+  assert.ok(memHtml.includes('可用 7.3GB'), 'mem 浮层按本帧总量换算可用');
+
+  // 悬停 net:同样读得出本帧时间与速率
+  getEl('rp-mon-net-wrap').listeners.get('pointermove')({ clientX: 180 });
+  const netHtml = getEl('rp-mon-net-tt').innerHTML;
+  assert.ok(netHtml.includes(mod.fmtTimeHMS(now)), 'net 浮层显示本帧时间');
+  assert.ok(netHtml.includes('20KB/s') && netHtml.includes('4KB/s'));
+});
+
+test('#4 单侧网络历史:两条曲线等长对齐可悬停,缺的一侧高亮点收起', async () => {
+  // 1) 只有 ↑ 历史:↓ 侧补同长度 0 画线,但明细里给「–」而不是伪造成 0 B/s
+  let ctx = await createMonitorModule();
+  let { mod, state, getEl } = ctx;
+  state.sessions.set('sess-1', { sessionId: 'sess-1', status: 'connected', host: hostOf('h-n', 'net-01', '10.0.1.61') });
+  state.metricHistory.set('sess-1', {
+    cpu: [10, 20, 30], mem: [40, 45, 50], rx: [], tx: [1024, 2048, 3072],
+    ts: [chartTs(0), chartTs(1), chartTs(2)], memUsedMB: [null, null, null], memTotalMB: null,
+  });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: 30, memPct: 50, memUsedMB: null, memTotalMB: null,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: 0, txBps: 3072, latencyMs: 20,
+  });
+  mod.renderMonitorDrawer();
+
+  assert.equal(getEl('rp-mon-net-axis').dataset.axis, 'three', 'net 历史 3 帧 → 起/中/终');
+  assert.equal(getEl('rp-mon-net-axis-end').textContent, mod.fmtTimeHMS(chartTs(2)));
+
+  // clientX=140 → idx=1:能吸附到中间那一帧,不会锁死在 idx=0
+  const netWrap = getEl('rp-mon-net-wrap');
+  netWrap.listeners.get('pointermove')({ clientX: 140 });
+  const netHtml = getEl('rp-mon-net-tt').innerHTML;
+  assert.ok(netHtml.includes(mod.fmtTimeHMS(chartTs(1))), '吸附到第 2 帧的时间');
+  assert.ok(netHtml.includes('2KB/s'), '↑ 读到 tx[1]=2048');
+  assert.ok(netHtml.includes('–'), '↓ 侧整段没历史 → 显示「–」,不伪造 0 B/s');
+  assert.equal(getEl('rp-mon-net-hdot-tx').dataset.visible, 'true');
+  assert.equal(getEl('rp-mon-net-hdot-rx').dataset.visible, 'false', '↓ 这一帧没有真实数据 → 不画高亮点');
+
+  // 2) 换成只有 ↓ 历史:上一次留下来的 ↑ 高亮点必须被显式收起
+  ctx = await createMonitorModule();
+  mod = ctx.mod; state = ctx.state; getEl = ctx.getEl;
+  state.sessions.set('sess-1', { sessionId: 'sess-1', status: 'connected', host: hostOf('h-n', 'net-01', '10.0.1.61') });
+  state.metricHistory.set('sess-1', {
+    cpu: [10, 20, 30], mem: [40, 45, 50], rx: [1024, 2048, 3072], tx: [],
+    ts: [chartTs(0), chartTs(1), chartTs(2)], memUsedMB: [null, null, null], memTotalMB: null,
+  });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: 30, memPct: 50, memUsedMB: null, memTotalMB: null,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: 3072, txBps: 0, latencyMs: 20,
+  });
+  ctx.mod.renderMonitorDrawer();
+  ctx.getEl('rp-mon-net-wrap').listeners.get('pointermove')({ clientX: 140 });
+  assert.equal(ctx.getEl('rp-mon-net-hdot-tx').dataset.visible, 'false', '没有 ↑ 点就不得留 visible=true');
+  assert.ok(ctx.getEl('rp-mon-net-tt').innerHTML.includes('2KB/s'), '↓ 值照常可读');
+});
+
+test('#4 容器不可见 / 数据清空时彻底清掉悬停态,新采样不会把它复活', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  seedChartHost(ctx, { n: 3 });
+  mod.renderMonitorDrawer();
+
+  const cpuWrap = getEl('rp-mon-cpu-wrap');
+  cpuWrap.listeners.get('pointermove')({ clientX: 140 });
+  assert.equal(cpuWrap.dataset.hover, 'true');
+
+  // 面板收起 / 切到 AI 页签:图区宽度量到 0,浏览器不派发 pointerleave
+  cpuWrap.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 });
+  let hoverTrueWrites = 0;
+  const rawDataset = cpuWrap.dataset;
+  cpuWrap.dataset = new Proxy(rawDataset, {
+    set(t, k, v) { if (k === 'hover' && v === 'true') hoverTrueWrites += 1; t[k] = v; return true; },
+    get(t, k) { return t[k]; },
+  });
+  // 隐藏期间来一帧新采样
+  mod.recordSessionMetrics('sess-1', {
+    cpuPct: 40, memPct: 70, rxBps: 40 * 1024, txBps: 6 * 1024, memUsedMB: 8600, memTotalMB: 16384, ts: chartTs(3),
+  });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: 40, memPct: 70, memUsedMB: 8600, memTotalMB: 16384,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: 40 * 1024, txBps: 6 * 1024, latencyMs: 20,
+  });
+  mod.renderMonitorDrawer();
+
+  assert.equal(hoverTrueWrites, 0, '容器不可见时绝不许写 data-hover="true"(幽灵浮层)');
+  assert.equal(cpuWrap.dataset.hover, 'false');
+  assert.equal(getEl('rp-mon-cpu-hdot').dataset.visible, 'false');
+  assert.equal(getEl('rp-mon-cpu-tt').getAttribute('aria-hidden'), 'true');
+
+  // 恢复尺寸后也不会凭空的 clientX 自己复活(悬停态已被删除,必须重新 pointerenter)
+  cpuWrap.getBoundingClientRect = () => ({ left: 100, top: 200, width: 80, height: 24, right: 180, bottom: 224 });
+  mod.renderMonitorDrawer();
+  assert.equal(cpuWrap.dataset.hover, 'false', '恢复尺寸后不得凭空复活悬停');
+
+  // 数据清空(主机断连/历史被清)同样要删掉悬停态:再来新采样也不复活
+  cpuWrap.listeners.get('pointermove')({ clientX: 140 });
+  assert.equal(cpuWrap.dataset.hover, 'true');
+  state.metricHistory.set('sess-1', { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [], memTotalMB: null });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: null, memPct: null, memUsedMB: null, memTotalMB: null,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: null, txBps: null, latencyMs: 20,
+  });
+  mod.renderMonitorDrawer();
+  assert.equal(cpuWrap.dataset.hover, 'false', '数据清空后悬停浮层必须收起');
+
+  // 数据回来了但没有指针:仍然保持收起
+  mod.recordSessionMetrics('sess-1', { cpuPct: 20, memPct: 30, rxBps: 1024, txBps: 512, memUsedMB: 100, memTotalMB: 1000, ts: chartTs(4) });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: 20, memPct: 30, memUsedMB: 100, memTotalMB: 1000,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: 1024, txBps: 512, latencyMs: 20,
+  });
+  mod.renderMonitorDrawer();
+  assert.equal(cpuWrap.dataset.hover, 'false', '新采样不得让已失效的悬停态自动复活');
+});
+
+test('#4 隐藏态浮层归位到图区左上角(不再撑宽卡组)', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, getEl } = ctx;
+  seedChartHost(ctx, { n: 3 });
+  mod.renderMonitorDrawer();
+  const tt = getEl('rp-mon-cpu-tt');
+  tt.offsetWidth = 120; tt.offsetHeight = 40;
+  getEl('rp-mon-cpu-wrap').listeners.get('pointermove')({ clientX: 180 });
+  assert.notEqual(tt.style.left, '0px', '悬停时浮层有真实定位');
+
+  getEl('rp-mon-cpu-wrap').listeners.get('pointerleave')();
+  assert.equal(tt.style.left, '0px', '收起时 left 必须归位(否则变窄后 stale 盒撑宽卡组)');
+  assert.equal(tt.style.top, '0px', '收起时 top 必须归位');
+  assert.equal(tt.getAttribute('aria-hidden'), 'true');
 });

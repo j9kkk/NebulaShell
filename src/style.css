@@ -2072,7 +2072,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   font-variant-numeric: tabular-nums;
 }
 /* 波形区:溢出必须裁掉 —— 空态下端点圆点曾靠负坐标隐藏,overflow:visible 时
-   会漏到卡片左边框外并被打扁成横椭圆。plot 的 padX=5 / padY=6 都大于最大半径 3,
+   会漏到卡片左边框外并被打扁成横椭圆。plot 的 padX=8 / padY=6 都大于最大半径 3,
    所以裁切不会伤到正常态的端点和曲线。 */
 .rp-mon-svg {
   width: 100%; height: 64px; display: block; overflow: hidden;
@@ -2098,13 +2098,13 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
    3s 采样只原位改 d / textContent / 位置,不重建 DOM,悬停才不会闪。 */
 .rp-mon-chart-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 /* 图区外壳与 .rp-mon-svg 等高等宽:明细卡的双向钳制就以它为边界,
-   上不遮卡头、下不压时间刻度行。overflow:hidden 兜住一切越界绘制 ——
-   包括「面板变窄后停在旧位置的隐藏浮层」,否则它的 stale 盒宽会把卡组的
-   scrollWidth 撑过 clientWidth。 */
+   上不遮卡头、下不压时间刻度行。
+   overflow 保持 visible —— 高亮圆点带 1px 外环,260px 极窄档下左右两个端点离
+   容器边只有 ~4px,交给这里裁就会被削平一个角;隐藏态浮层的撑宽问题改由
+   hideChartHover 归位(左/上回 0)解决,不靠裁切掩盖。 */
 .rp-mon-chart-wrap {
   position: relative; width: 100%; height: 64px;
   border-radius: var(--radius-xs);
-  overflow: hidden;
   touch-action: none; user-select: none;
 }
 .rp-mon-chart-wrap[data-has-data="true"] { cursor: crosshair; }

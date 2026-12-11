@@ -302,10 +302,13 @@ function fmtMemSize(mb, totalMB) {
 /// 折线绘制:空数据时把端点圆显式收起(不能只靠 cx=-10 —— overflow 可见时会
 /// 漏到卡片外并被 preserveAspectRatio=none 拉成横椭圆)。
 /// 返回真实样本点在 viewBox(260×64) 中的坐标,供悬停吸附的坐标快照复用。
+/// padX=8:viewBox 是固定 260,而图区宽度最小只有 210px(面板 260px 档),
+/// 折算后左/右端点距容器边 8/260*210 = 6.46px —— 必须 ≥ 高亮点半宽 4px + 1px
+/// 外环 = 5px,否则极窄档端点的高亮圆环会被削平(padX=5 时只有 4.04px)。
 function plotDrawerSeries(vals, maxVal, lineEl, areaEl, ptEl) {
   const W = 260;
   const H = 64;
-  const padX = 5;
+  const padX = 8;
   const padY = 6;
   const plotW = W - padX * 2;
   const plotH = H - padY * 2;
@@ -843,7 +846,8 @@ const CHART_DOM = {
 const CHART_KEYS = Object.keys(CHART_DOM);
 const CHART_VIEW_W = 260;
 const CHART_VIEW_H = 64;
-const CHART_PAD_X = 5;
+// 与 plotDrawerSeries 的 padX 必须一致:悬停吸附索引按同一套坐标换算。
+const CHART_PAD_X = 8;
 const CHART_PLOT_W = CHART_VIEW_W - CHART_PAD_X * 2;
 
 // 每张图的坐标快照:{ count, ts, coords }(+ 内存当帧读数 / 网络双系列 rx,tx)
@@ -863,7 +867,27 @@ function hideChartHover(key) {
     if (el) el.dataset.visible = 'false';
   }
   const tt = $(dom.tt);
-  if (tt) tt.setAttribute('aria-hidden', 'true');
+  if (tt) {
+    // 归位到图区左上角:隐藏态浮层不能沿用上一次的 left/top —— 面板从 360px
+    // 拖窄到 260px 时,停在旧右侧位置的 stale 盒会把 #rp-mon-cards 的
+    // scrollWidth 撑过 clientWidth(图区因此不再需要 overflow:hidden,
+    // 高亮圆点的 1px 外环也就能完整画出来)。
+    tt.style.left = '0px';
+    tt.style.top = '0px';
+    if (tt.dataset) tt.dataset.side = '';
+    tt.setAttribute('aria-hidden', 'true');
+  }
+}
+
+/// 把一条历史队列末尾对齐到 len:源比目标长取末尾 len 项,源比目标短头部补 fill。
+/// ts / memUsedMB 必须配「这张图自己画了多少点」——旧 Array 队列升级后 cpu 被补齐到
+/// 3 帧而 mem 只有 1 帧,直接塞全局 tsHist 会让时间与取值整体错位一格。
+function tailAlign(arr, len, fill = null) {
+  if (!(len > 0)) return [];
+  const src = Array.isArray(arr) ? arr : [];
+  if (src.length >= len) return src.slice(src.length - len);
+  const head = new Array(len - src.length).fill(fill);
+  return [...head, ...src];
 }
 
 /// X 轴三档自适应:n=0 或无 ts → empty(隐藏,不伪造时间);n=1 只右端显示当前
@@ -913,17 +937,21 @@ function applyChartHover(key) {
   if (!wrap) return;
   const snap = seriesSnapshots.get(key);
   const hs = chartHoverState.get(key);
-  if (!hs || !hs.active || !snap || !snap.count) {
+  const rect = typeof wrap.getBoundingClientRect === 'function'
+    ? wrap.getBoundingClientRect()
+    : { left: 0, top: 0, width: 0, height: 0 };
+  // 无悬停态 / 无样本点 / 容器不可见(面板收起、切到 AI 页签)一律彻底清态。
+  // 容器宽 0 时若继续往下写,会在隐藏容器里留下 data-hover="true" 的幽灵浮层,
+  // 而且 chartHoverState 还活着 —— 来一次新采样就自动「复活」。
+  if (!hs || !hs.active || !snap || !snap.count || !(rect.width > 0)) {
+    chartHoverState.delete(key);
     hideChartHover(key);
     return;
   }
 
-  const rect = typeof wrap.getBoundingClientRect === 'function'
-    ? wrap.getBoundingClientRect()
-    : { left: 0, top: 0, width: 0, height: 0 };
   const n = snap.count;
   let idx = 0;
-  if (n > 1 && rect.width > 0) {
+  if (n > 1) {
     const u = Math.max(0, Math.min(1, (hs.clientX - rect.left) / rect.width));
     const svgX = u * CHART_VIEW_W;
     idx = Math.max(0, Math.min(n - 1, Math.round(((svgX - CHART_PAD_X) / CHART_PLOT_W) * (n - 1))));
@@ -931,7 +959,11 @@ function applyChartHover(key) {
 
   const primaryCoords = key === 'net' ? snap.rxCoords : snap.coords;
   const primaryPt = primaryCoords && primaryCoords[idx] ? primaryCoords[idx] : null;
-  if (!primaryPt) { hideChartHover(key); return; }
+  if (!primaryPt) {
+    chartHoverState.delete(key);
+    hideChartHover(key);
+    return;
+  }
 
   const xSvg = primaryPt[0];
   const ySvg = primaryPt[1];
@@ -940,24 +972,37 @@ function applyChartHover(key) {
   if (cross) cross.style.left = `${xPct.toFixed(3)}%`;
 
   const dotPrimary = dom.dot ? $(dom.dot) : null;
-  const dotSecondary = dom.dot2 ? $(dom.dot2) : null;
+  const dotSecondaryEl = dom.dot2 ? $(dom.dot2) : null;
   let anchorYSvg = ySvg;
+  let primaryVisible = true;
 
   if (key === 'net') {
-    const txPt = snap.txCoords && snap.txCoords[idx] ? snap.txCoords[idx] : null;
-    if (txPt) {
-      anchorYSvg = (ySvg + txPt[1]) / 2;
-      if (dotSecondary) {
-        dotSecondary.style.left = `${xPct.toFixed(3)}%`;
-        dotSecondary.style.top = `${((txPt[1] / CHART_VIEW_H) * 100).toFixed(3)}%`;
-        dotSecondary.dataset.visible = 'true';
+    // 单侧历史时两条曲线仍按等长对齐(缺的一侧补 0 才画得出),但「这一帧是否真有
+    // 这个方向的数据」由明细数组判定:没有就收起对应高亮点,不留幽灵点、也不伪造 0 B/s。
+    const rxHas = Array.isArray(snap.rx) && snap.rx[idx] != null;
+    const txHas = Array.isArray(snap.tx) && snap.tx[idx] != null;
+    const txPt = txHas && snap.txCoords && snap.txCoords[idx] ? snap.txCoords[idx] : null;
+    primaryVisible = rxHas;
+    if (rxHas && txPt) anchorYSvg = (ySvg + txPt[1]) / 2;
+    else if (!rxHas && txPt) anchorYSvg = txPt[1];
+    if (dotSecondaryEl) {
+      if (txPt) {
+        dotSecondaryEl.style.left = `${xPct.toFixed(3)}%`;
+        dotSecondaryEl.style.top = `${((txPt[1] / CHART_VIEW_H) * 100).toFixed(3)}%`;
+        dotSecondaryEl.dataset.visible = 'true';
+      } else {
+        dotSecondaryEl.dataset.visible = 'false';
       }
     }
   }
   if (dotPrimary) {
-    dotPrimary.style.left = `${xPct.toFixed(3)}%`;
-    dotPrimary.style.top = `${((ySvg / CHART_VIEW_H) * 100).toFixed(3)}%`;
-    dotPrimary.dataset.visible = 'true';
+    if (primaryVisible) {
+      dotPrimary.style.left = `${xPct.toFixed(3)}%`;
+      dotPrimary.style.top = `${((ySvg / CHART_VIEW_H) * 100).toFixed(3)}%`;
+      dotPrimary.dataset.visible = 'true';
+    } else {
+      dotPrimary.dataset.visible = 'false';
+    }
   }
 
   const tt = $(dom.tt);
@@ -985,11 +1030,10 @@ function applyChartHover(key) {
 
   // 必须先写内容再量尺寸:浮层高度随行数变(CPU 2 行 / 内存 3 行 / 网络 3 行),
   // 量早了会让翻转与钳制点整体偏移一行。
-  const wrapW = rect.width || 0;
+  const wrapW = rect.width;
   const wrapH = rect.height || CHART_VIEW_H;
   const tw = Number(tt.offsetWidth) || 0;
   const th = Number(tt.offsetHeight) || 0;
-  if (!wrapW) return;
   const GAP = 8;
   const PAD = 2;
   const anchorXPx = (xSvg / CHART_VIEW_W) * wrapW;
@@ -1073,7 +1117,9 @@ function renderTrendCharts(host) {
     setText('#rp-mon-cpu-avg', '–');
   }
   const cpuCoords = plotDrawerSeries(cpuData, 100, $('#rp-mon-cpu-line'), $('#rp-mon-cpu-area'), $('#rp-mon-cpu-pt'));
-  seriesSnapshots.set('cpu', { count: cpuData.length, vals: cpuData, ts: tsHist, coords: cpuCoords });
+  seriesSnapshots.set('cpu', {
+    count: cpuData.length, vals: cpuData, ts: tailAlign(tsHist, cpuData.length), coords: cpuCoords,
+  });
 
   // 内存卡
   setText('#rp-mon-mem-val', m ? fmtDrawerPct(m.memPct) : '–');
@@ -1093,7 +1139,8 @@ function renderTrendCharts(host) {
   }
   const memCoords = plotDrawerSeries(memData, 100, $('#rp-mon-mem-line'), $('#rp-mon-mem-area'), $('#rp-mon-mem-pt'));
   seriesSnapshots.set('mem', {
-    count: memData.length, vals: memData, ts: tsHist, memUsedMB: memUsedHist, memTotalMB, coords: memCoords,
+    count: memData.length, vals: memData, coords: memCoords,
+    ts: tailAlign(tsHist, memData.length), memUsedMB: tailAlign(memUsedHist, memData.length), memTotalMB,
   });
 
   // 磁盘卡
@@ -1122,6 +1169,11 @@ function renderTrendCharts(host) {
   let txCoords = [];
   let rxData = [];
   let txData = [];
+  // 明细卡用的对齐数组:整侧没有历史时补 null(显示「–」),不把补位的 0 当成
+  // 「这一帧其实是 0 B/s」。
+  let rxSeries = [];
+  let txSeries = [];
+  let netLen = 0;
   if (hasNet) {
     const maxRx = rxHist.length ? Math.max(...rxHist) : (m.rxBps || 0);
     const maxTx = txHist.length ? Math.max(...txHist) : (m.txBps || 0);
@@ -1129,8 +1181,13 @@ function renderTrendCharts(host) {
     setText('#rp-mon-net-max-rx', fmtBytes(maxRx));
     setText('#rp-mon-net-max-tx', fmtBytes(maxTx));
     setText('#rp-mon-net-scale', `标尺 ${fmtBytes(ceiling)}`);
-    rxData = rxHist.length ? rxHist : [0];
-    txData = txHist.length ? txHist : [0];
+    // ↓/↑ 两条历史长度可能不等(旧队列升级、只采到单侧字段):末尾对齐到长的一侧,
+    // 否则坐标数组长度被短的一侧锁死,悬停只能吸到第一个点、其余历史不可查。
+    netLen = Math.max(rxHist.length, txHist.length);
+    rxData = tailAlign(rxHist, netLen, 0);
+    txData = tailAlign(txHist, netLen, 0);
+    rxSeries = tailAlign(rxHist, netLen, null);
+    txSeries = tailAlign(txHist, netLen, null);
     rxCoords = plotDrawerSeries(rxData, ceiling, $('#rp-mon-net-rx-line'), $('#rp-mon-net-rx-area'), $('#rp-mon-net-rx-pt'));
     txCoords = plotDrawerSeries(txData, ceiling, $('#rp-mon-net-tx-line'), null, $('#rp-mon-net-tx-pt'));
   } else {
@@ -1141,7 +1198,7 @@ function renderTrendCharts(host) {
     plotDrawerSeries([], 10240, $('#rp-mon-net-tx-line'), null, $('#rp-mon-net-tx-pt'));
   }
   seriesSnapshots.set('net', {
-    count: rxCoords.length, rx: rxData, tx: txData, ts: tsHist, rxCoords, txCoords,
+    count: netLen, rx: rxSeries, tx: txSeries, ts: tailAlign(tsHist, netLen), rxCoords, txCoords,
   });
 
   // 时间轴与可悬停标记跟着「这张图到底有没有样本点」走:空态隐藏时间刻度,
@@ -1150,7 +1207,9 @@ function renderTrendCharts(host) {
     const snap = seriesSnapshots.get(key);
     const wrap = $(CHART_DOM[key].wrap);
     if (wrap) wrap.dataset.hasData = String(!!(snap && snap.count));
-    applyChartAxis(key, snap && snap.count ? tsHist : []);
+    // 时间刻度必须配这张图自己的末尾对齐 ts:旧 Array 队列升级后 cpu 3 帧而
+    // mem 只有 1 帧,塞全局 tsHist 会让刻度与曲线错位。
+    applyChartAxis(key, snap && snap.count ? snap.ts : []);
   }
 
   // 3s 新采样:曲线与快照刚更新完,就在同一同步调用栈里按保存的 clientX 重算
