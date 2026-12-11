@@ -4271,6 +4271,60 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   border-top: 1px solid var(--border-subtle);
 }
 
+/* 常用命令变量填参:一行一个参数(名称右对齐 + 输入框),下方只读预览。
+   卡片宽度与填充/提示类弹窗同族;颜色、圆角、焦点环全部走 token 与全局规则。 */
+.modal-card.snippet-vars-card {
+  width: 560px;
+  max-width: calc(100vw - 48px);
+}
+.snippet-vars-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.snippet-var-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.snippet-var-field .snippet-var-name {
+  flex: none;
+  width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  text-align: right;
+}
+.snippet-var-field .inp {
+  flex: 1;
+  min-width: 0;
+}
+.snippet-vars-preview {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.snippet-vars-preview-head {
+  margin-bottom: 4px;
+}
+.snippet-vars-preview-cmd {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+/* 还有必填项没填:预览是半成品,用次要色声明它还不是最终命令 */
+.snippet-vars-preview.is-incomplete .snippet-vars-preview-cmd {
+  color: var(--muted);
+}
+
 /* 设置窗口:左侧分区导航 + 右侧分区内容。分区高度不同,给内容区定一个
    最小高度,切换分区时卡片不上下跳。外层卡片严格 overflow:hidden,滚动只发生在分区内部 */
 .modal-card.settings-card { width: 680px; overflow: hidden; }
@@ -5191,6 +5245,9 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 .snippet-row .s-edit:hover { background: var(--muted-hover-bg); }
 .snippet-row .s-exec { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent); cursor: pointer; }
 .snippet-row .s-exec:hover { background: var(--hover-bg); }
+/* 含 {{变量}} 的常用命令:行尾只挂一枚轻量角标(参数个数,参数名进 title),
+   操作位仍是 ▶/✏/🗑 三格 —— 参数编辑发生在执行时的填参弹窗里,不堆第二个执行入口。 */
+.snippet-row .s-var-badge { flex: none; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--hover-bg); color: var(--muted); font-size: var(--fs-2xs); white-space: nowrap; }
 /* 行内编辑态:输入框原地替换名称/命令文本,单行、与展示行同构(行高不变);
    保存/取消在行尾。input 走 flex 槽位,不依赖 UA 默认 width。 */
 .snippet-row.editing { align-items: center; }

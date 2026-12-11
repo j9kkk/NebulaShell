@@ -5,6 +5,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as format from '../src/shared/format.js';
+import * as snippetVars from '../src/shared/snippet-vars.js';
 
 class Element {
   constructor() {
@@ -173,6 +174,8 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     },
     // 显示格式是纯函数,用真实实现
     '../shared/format.js': { ...format },
+    // 常用命令 {{变量}} 解析器同样是纯函数,单测用真实实现
+    '../shared/snippet-vars.js': { ...snippetVars },
     // SVG 图标注册表:sftp.js/file-transfer.js 动态拼图标,单测只要 svg 串存在
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>` },
     // sftp.js 右键菜单标签用 accelOf 渲染快捷键提示;单测断言不涉及具体键位

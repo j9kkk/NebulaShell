@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+// 变量模板解析器是纯函数,单测用真实实现(与浏览器同一份代码)
+import * as snippetVars from '../src/shared/snippet-vars.js';
 
 class Element {
   constructor() {
@@ -65,6 +67,7 @@ async function createMonitorModule({ nullDom = false } = {}) {
     askPrompt: async () => null,
     closeModal: () => {},
     openModal: () => {},
+    setModalDismissHandler: () => {},
     state,
     toast: () => {},
   };
@@ -134,6 +137,7 @@ async function createMonitorModule({ nullDom = false } = {}) {
     if (specifier === './terminal.js') return new vm.SyntheticModule(Object.keys(terminal), function() { for (const [k, v] of Object.entries(terminal)) this.setExport(k, v); }, { context });
     if (specifier === './overlay-manager.js') return new vm.SyntheticModule(Object.keys(overlay), function() { for (const [k, v] of Object.entries(overlay)) this.setExport(k, v); }, { context });
     if (specifier === '../shared/icons.js') return new vm.SyntheticModule(Object.keys(icons), function() { for (const [k, v] of Object.entries(icons)) this.setExport(k, v); }, { context });
+    if (specifier === '../shared/snippet-vars.js') return new vm.SyntheticModule(Object.keys(snippetVars), function() { for (const [k, v] of Object.entries(snippetVars)) this.setExport(k, v); }, { context });
     throw new Error(`Unmapped import: ${specifier}`);
   });
   await mod.evaluate();
