@@ -2088,9 +2088,6 @@ test('工具回合收口:中间步骤与本轮命令清单收进默认收起的�
     ai.appendToThreadView(th, node);
     return node;
   };
-  const skeleton = doc.createElement('div');
-  skeleton.className = 'ai-turn-card ai-turn-summary';
-  ai.appendToThreadView(th, skeleton);
   step();
   step();
   // 中间轮次只调用工具：气泡没有正文
@@ -2105,7 +2102,8 @@ test('工具回合收口:中间步骤与本轮命令清单收进默认收起的�
   assert.equal(fold.querySelector('.ai-turn-fold-head').getAttribute('aria-expanded'), 'false');
   assert.equal(fold.querySelector('.ai-turn-fold-body').hidden, true, '默认收起');
   assert.equal(fold.querySelectorAll('.ai-step').length, 2, '步骤行收进折叠块');
-  assert.ok(fold.querySelector('.ai-turn-summary'), '执行记录命令清单收进折叠块');
+  assert.ok(fold.querySelector('.ai-turn-summary-row'), '汇总行收进折叠块');
+  assert.equal(fold.querySelector('.ai-step-item'), null, '合成节点不是原子行（真实步骤行才带 ai-step-item）');
   assert.ok(!fold.contains(conclusion), '最终结论留在信息流');
   assert.ok(th.containerEl.children.includes(conclusion), '结论仍是消息列表的直接子节点');
   assert.equal(th.containerEl.children.filter((c) => c.className === 'ai-step').length, 0, '步骤行不再散落在信息流里');
@@ -2136,6 +2134,70 @@ test('工具回合收口:模型直接作答（无步骤行）与失败轮都不�
   assert.equal(th.containerEl.children.filter((c) => c.className === 'ai-turn-fold').length, 0);
   assert.ok(th.containerEl.children.includes(failed));
   assert.ok(th.containerEl.children.includes(step));
+});
+
+test('工具回合 entries:false 时不写粗粒度 entries：带输出的步骤由 agent 统一落库', async () => {
+  const { ai, doc } = await setup();
+  const th = ai.ensureDefaultAiThread();
+  const bubble = doc.createElement('div');
+  bubble.className = 'ai-msg assistant';
+  bubble.dataset.role = 'assistant';
+  const col = doc.createElement('div');
+  col.className = 'ai-col';
+  const body = doc.createElement('div');
+  body.className = 'ai-body';
+  col.appendChild(body);
+  bubble.appendChild(col);
+  const p = ai.aiRequest([{ role: 'user', content: '看端口' }], bubble, undefined, { thread: th, record: false, entries: false });
+  const req = th.req;
+  req.thinking = '先确认 443 有没有监听';
+  ai.aiFinishHolder({
+    requestId: req.id,
+    finishReason: 'stop',
+    toolCalls: [{ name: 'exec', arguments: '{"cmd":"ss -lntp"}' }],
+  });
+  await p;
+  const entries = th.entries || [];
+  assert.equal(entries.filter((e) => e.kind === 'thinking').length, 0, '思考由 agent 侧带耗时落库');
+  assert.equal(entries.filter((e) => e.kind === 'tool').length, 0, '工具步骤由 agent 侧带退出码/输出落库');
+});
+
+test('只调用工具且有思考的轮次保留气泡，回合收口时展平成思考原子行并丢弃空气泡', async () => {
+  const { ai, doc } = await setup();
+  const th = ai.createAiThread({ title: '思考展平' });
+  const bubble = ai.renderAiMessage('assistant', '', { thread: th });
+  const p = ai.aiRequest([{ role: 'user', content: '看端口' }], bubble, undefined, { thread: th, record: false, entries: false });
+  const req = th.req;
+  req.thinking = '先确认 443 有没有监听';
+  req.thinkStartedAt = Date.now() - 3200;
+  ai.aiFinishHolder({
+    requestId: req.id,
+    finishReason: 'stop',
+    toolCalls: [{ name: 'exec', arguments: '{"cmd":"ss -lntp"}' }],
+  });
+  await p;
+  assert.ok(th.containerEl.contains(bubble), '有思考时气泡先留着，等收口展平');
+
+  const token = ai.beginAiTurn(th);
+  const step = doc.createElement('div');
+  step.className = 'ai-step';
+  step.dataset.tool = 'exec';
+  step.dataset.status = 'ok';
+  ai.appendToThreadView(th, step);
+  bubble.__turn = token;
+  step.__turn = token;
+  const conclusion = ai.renderAiMessage('assistant', '结论：443 没监听');
+  conclusion.__turn = token;
+  ai.endAiTurn(th, token);
+
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  assert.ok(fold, '本轮过程收进折叠块');
+  assert.equal(th.containerEl.contains(bubble), false, '只调用工具的中间气泡不留在信息流里');
+  const thinking = fold.querySelector('.ai-step-item[data-tool="thinking"]');
+  assert.ok(thinking, '思考被展平成原子行');
+  assert.match(thinking.querySelector('.ai-step-preview-text').textContent, /443/);
+  assert.match(thinking.querySelector('.ai-step-detail-meta-left').textContent, /^思考片段 · \d+(\.\d)? 秒$/);
+  assert.equal(fold.querySelectorAll('.ai-avatar').length, 0, '折叠区零头像');
 });
 
 test('tokenRateOf only reports a rate when generation time is measurable', async () => {
@@ -2842,7 +2904,7 @@ test('评审#4 多机回合折叠头:主机数 + 步数 + 失败步数', async (
     step.dataset.status = status;
     step.__turn = token;
     const badge = doc.createElement('span');
-    badge.className = 'ai-step-host';
+    badge.className = 'ai-step-host-prefix';
     badge.textContent = '@' + host;
     step.appendChild(badge);
     th.containerEl.appendChild(step);
@@ -2857,7 +2919,13 @@ test('评审#4 多机回合折叠头:主机数 + 步数 + 失败步数', async (
   const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
   assert.ok(fold, '本轮过程收进折叠块');
   const head = fold.children.find((c) => String(c.className).includes('ai-turn-fold-head'));
-  assert.equal(head.children[0].textContent, '执行过程 · 3 台主机 · 4 步（1 失败）');
+  assert.match(head.children[0].textContent, /^工作了 \d+ 秒$/, '一级折叠头是中文耗时文案');
+  assert.equal(head.querySelector('.ai-turn-fold-fail').textContent, ' · 1 失败', '失败数用 danger 色单独成段');
+  const summary = fold.querySelector('.ai-turn-summary-row');
+  const summaryText = summary.querySelector('.ai-turn-summary-text');
+  assert.equal(summaryText.children[0].textContent, '3 台主机 · 4 条命令',
+    '汇总行点出主机数与命令数');
+  assert.equal(summaryText.children[1].textContent, ' · 1 失败', '失败数用 danger 色跟在命令数后');
   assert.equal(th.containerEl.children.filter((c) => String(c.className).includes('ai-step')).length, 0,
     '步骤行已收进折叠体');
 });
@@ -2879,7 +2947,7 @@ test('评审#4 折叠头主机数取「作用域声明台数」与「实际跑�
   step.dataset.status = 'ok';
   step.__turn = token;
   const badge = doc.createElement('span');
-  badge.className = 'ai-step-host';
+  badge.className = 'ai-step-host-prefix';
   badge.textContent = '@dev-1';
   step.appendChild(badge);
   th.containerEl.appendChild(step);
@@ -2889,7 +2957,9 @@ test('评审#4 折叠头主机数取「作用域声明台数」与「实际跑�
 
   const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
   const head = fold.children.find((c) => String(c.className).includes('ai-turn-fold-head'));
-  assert.equal(head.children[0].textContent, '执行过程 · 3 台主机 · 1 步',
+  assert.match(head.children[0].textContent, /^工作了 \d+ 秒$/);
+  const summary = fold.querySelector('.ai-turn-summary-row');
+  assert.equal(summary.querySelector('.ai-turn-summary-text').children[0].textContent, '3 台主机 · 1 条命令',
     '不可达主机也要计入台数，靠作用域声明条兜底');
 });
 
@@ -3002,12 +3072,22 @@ test('切回历史会话按 entries 懒渲染：消息 + 折叠思考 + 工具�
   th.containerEl.__entriesRendered = false;
   ai.ensureDefaultAiThread();
   const container = th.containerEl;
-  const thinking = container.querySelector('.ai-thinking');
-  assert.ok(thinking, '折叠思考胶囊被还原');
-  assert.match(thinking.querySelector('.ai-thinking-text').textContent, /upstream/);
-  const tool = container.querySelector('.ai-step-history');
-  assert.ok(tool, '工具步骤摘要被还原');
-  assert.match(tool.querySelector('.ai-step-detail').textContent, /ss -lntp/);
+  // 思考与工具步骤不再散落进气泡，而是收进与流式收口同构的折叠块
+  const fold = container.children.find((c) => c.className === 'ai-turn-fold');
+  assert.ok(fold, '历史回放生成 .ai-turn-fold');
+  assert.equal(fold.querySelector('.ai-turn-fold-head').getAttribute('aria-expanded'), 'false');
+  assert.equal(fold.querySelector('.ai-turn-fold-body').hidden, true, '历史回放默认收起');
+  // 旧记录没有 turnDurationMs：一级折叠头优雅回退成「已执行 N 步」
+  assert.equal(fold.querySelector('.ai-turn-fold-head').children[0].textContent, '已执行 2 步');
+  const items = fold.querySelectorAll('.ai-step-item');
+  assert.equal(items.length, 2, '思考 + 工具两条原子行');
+  assert.equal(items[0].dataset.tool, 'thinking');
+  assert.match(items[0].querySelector('.ai-step-preview-text').textContent, /upstream/);
+  assert.equal(items[1].dataset.tool, 'exec');
+  assert.match(items[1].querySelector('.ai-step-preview-text').textContent, /ss -lntp/);
+  const panel = items[1].querySelector('.ai-step-detail-panel');
+  assert.equal(panel.hidden, true, '二级详情默认收起');
+  assert.match(panel.querySelector('.ai-step-detail-pre').textContent, /ss -lntp/);
   const refs = container.querySelector('.ai-msg-refs');
   assert.ok(refs, 'chip 元信息被还原');
   assert.ok(refs.children.some((c) => c.classList.contains('ai-chip-file')), '文件引用 chip 可见');
@@ -3023,6 +3103,8 @@ test('切回历史会话按 entries 懒渲染：消息 + 折叠思考 + 工具�
   const assistant = container.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant');
   assert.equal(assistant.length, 1);
   assert.match(assistant[0].querySelector('.ai-body').textContent, /upstream/);
+  // 过程在上、结论在下：折叠块紧跟结论气泡之前
+  assert.ok(container.children.indexOf(fold) < container.children.indexOf(assistant[0]));
 });
 
 test('会话上限淘汰保护置顶会话', async () => {

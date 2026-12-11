@@ -363,21 +363,336 @@ function markTurnNode(thread, el) {
   if (thread?.turnToken && el) el.__turn = thread.turnToken;
 }
 
-/// 工具回合开始：换新 token 并返回它（endAiTurn 用它认本轮节点）。
+// ── 两级渐进披露折叠块（T3 Code 风格）─────────────────────────────────────
+// 一级：`工作了 1 分 42 秒 · 1 失败 ›` —— 无底色无边框的一行，紧贴结论上方。
+// 二级：`.ai-turn-summary-row`（汇总 + 只读时间戳）+ 原子步骤单行，单行点开原地
+// 展开 `.ai-step-detail-panel`。
+//
+// 唯一 DOM 工厂：流式收口（endAiTurn，拿现成的节点）与磁盘历史回放
+// （renderThreadEntries，拿 entries 数据）都只走 buildTurnFoldFragment /
+// createTurnFold，杜绝「实时一套、回放另一套」的 DOM 分叉。
+const STEP_ICON_OF = {
+  thinking: 'brain',
+  exec: 'terminal',
+  read_terminal: 'terminal',
+  read_file: 'file',
+  tail_file: 'file',
+  edit_file: 'file',
+  search_file: 'search',
+  list_dir: 'folder',
+  file_size: 'info',
+  read_journal: 'listChecks',
+  host_info: 'info',
+};
+
+/// 中间省略的路径渲染：目录可省略、文件名完整。步骤行的文件类工具都走这条。
+const STEP_PATH_TOOLS = new Set(['read_file', 'tail_file', 'search_file', 'list_dir', 'file_size', 'edit_file']);
+
+export function stepIconName(tool) {
+  return STEP_ICON_OF[String(tool || '')] || 'file';
+}
+
+/// 过程区时间统一中文：`6.3 秒`（≥10s 取整）。空值不渲染。
+export function fmtStepDuration(ms) {
+  const v = Number(ms);
+  if (ms == null || !Number.isFinite(v) || v < 0) return '';
+  return v >= 10_000 ? `${Math.round(v / 1000)} 秒` : `${(v / 1000).toFixed(1)} 秒`;
+}
+
+/// 一级折叠头的中文耗时：`工作了 23 秒` / `工作了 1 分 42 秒`。
+export function fmtWorkDuration(ms) {
+  const totalSec = Math.max(1, Math.round(Math.max(0, Number(ms) || 0) / 1000));
+  if (totalSec < 60) return `工作了 ${totalSec} 秒`;
+  return `工作了 ${Math.floor(totalSec / 60)} 分 ${totalSec % 60} 秒`;
+}
+
+/// 汇总行右侧的只读时间戳 HH:MM。
+export function fmtClock(at) {
+  const d = new Date(Number(at) || Date.now());
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function splitStepPath(path) {
+  const s = String(path || '');
+  const i = s.lastIndexOf('/');
+  if (i <= 0) return { dir: '', file: s };
+  return { dir: s.slice(0, i + 1), file: s.slice(i + 1) };
+}
+
+function mkEl(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+/// 步骤行预览内容：文件类拆「目录 + 文件名」（中间省略且不产生拼接空格），
+/// 命令走等宽单行，其它工具用一句说明。
+function fillStepPreview(preview, step, tool) {
+  const host = String(step.host || '').replace(/^@/, '').trim();
+  if (host) preview.append(mkEl('span', 'ai-step-host-prefix', '@' + host));
+  const raw = String(step.command ?? step.text ?? '').trim();
+  if (STEP_PATH_TOOLS.has(tool) && raw) {
+    const { dir, file } = splitStepPath(raw);
+    // dir 与 file 必须是兄弟节点且之间不插空白：目录省略后路径不能多出一个空格。
+    if (dir) preview.append(mkEl('span', 'ai-step-dir', dir));
+    preview.append(mkEl('span', 'ai-step-file', file));
+    return;
+  }
+  const label = tool === 'thinking'
+    ? firstThinkingLine(raw)
+    : (step.preview || raw || String(step.name || tool));
+  preview.append(mkEl('span', 'ai-step-preview-text', label));
+}
+
+/// 思考行只露第一句（完整推理进二级面板）。
+function firstThinkingLine(text) {
+  const line = String(text || '').split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean)[0] || '';
+  const chars = Array.from(line);
+  return chars.length > 90 ? chars.slice(0, 90).join('') + '…' : line;
+}
+
+/// 等宽输出是否需要横向滚动：展开时量一次，只有真的溢出才给右侧淡出提示
+/// （常驻 mask 会把不溢出的短输出右缘也磨掉）。
+export function markPreScrollable(pre) {
+  if (!pre) return;
+  pre.dataset.scrollable = (pre.scrollWidth || 0) > (pre.clientWidth || 0) + 1 ? '1' : '0';
+}
+
+/// 二级详情面板：顶栏（状态前置 + 复制）与正文（思考段落 / 命令输出）。
+function buildStepDetailPanel(step, tool, status) {
+  const panel = mkEl('div', 'ai-step-detail-panel');
+  panel.hidden = true;
+  const isError = status === 'error';
+  const meta = mkEl('div', 'ai-step-detail-meta');
+  const left = mkEl('span', 'ai-step-detail-meta-left' + (isError ? ' is-error' : ''));
+  if (tool === 'thinking') {
+    const dur = fmtStepDuration(step.durationMs);
+    left.textContent = '思考片段' + (dur ? ` · ${dur}` : '');
+  } else {
+    const exitLabel = tool === 'exec'
+      ? `退出码 ${step.exitCode ?? (isError ? 1 : 0)}`
+      : (step.label || '完成');
+    const host = String(step.host || '').replace(/^@/, '').trim();
+    const dur = fmtStepDuration(step.durationMs);
+    left.textContent = [exitLabel, host ? `@${host}` : '', dur].filter(Boolean).join(' · ');
+  }
+  const copyPayload = tool === 'thinking'
+    ? String(step.text || '')
+    : [`$ ${String(step.command || '').trim()}`.trim(), String(step.output || '')].filter(Boolean).join('\n');
+  const copy = mkEl('button', 'ai-step-copy-btn');
+  copy.type = 'button';
+  copy.innerHTML = `${icon('copy', { size: 11 })}<span>复制</span>`;
+  copy.addEventListener('click', (e) => {
+    e.stopPropagation();
+    Promise.resolve(copyText(copyPayload)).catch(() => {});
+    copy.classList.add('copied');
+    copy.innerHTML = `${icon('check', { size: 11 })}<span>已复制</span>`;
+    setTimeout(() => {
+      if (!copy.isConnected) return;
+      copy.classList.remove('copied');
+      copy.innerHTML = `${icon('copy', { size: 11 })}<span>复制</span>`;
+    }, 1500);
+  });
+  meta.append(left, copy);
+  panel.append(meta);
+  if (tool === 'thinking') {
+    panel.append(mkEl('div', 'ai-step-detail-prose', String(step.text || '')));
+  } else {
+    const pre = mkEl('pre', 'ai-step-detail-pre' + (isError ? ' is-wrap' : ''));
+    const out = String(step.output || '').trim() || '（历史记录未保留完整输出）';
+    const cmd = String(step.command || '').trim();
+    pre.textContent = cmd ? `$ ${cmd}\n${out}` : out;
+    panel.append(pre);
+  }
+  return panel;
+}
+
+/// 一级折叠头 + 二级展开区（返回两段节点，调用方决定包在哪个容器里）。
+/// `steps` 走数据（历史回放），`nodes` 走现成节点（流式收口），两条路同构。
+export function buildTurnFoldFragment({
+  durationMs = null,
+  time = '',
+  steps = null,
+  nodes = null,
+  countNodes = null,
+  hostCount = 1,
+  onToggle = null,
+} = {}) {
+  const counts = foldCounts({ steps, nodes: nodes || countNodes });
+  const failCount = counts.failCount;
+
+  const head = mkEl('button', 'ai-turn-fold-head');
+  head.type = 'button';
+  head.setAttribute('aria-expanded', 'false');
+  const label = mkEl('span', 'ai-turn-fold-label');
+  // 老历史没有回合耗时：优雅回退成「已执行 N 步」，不留一个空头。
+  label.textContent = durationMs == null ? `已执行 ${counts.stepCount} 步` : fmtWorkDuration(durationMs);
+  head.append(label);
+  if (failCount) head.append(mkEl('span', 'ai-turn-fold-fail', ` · ${failCount} 失败`));
+  const chev = mkEl('span', 'ai-turn-fold-chev');
+  chev.innerHTML = icon('chevronRight', { size: 12 });
+  head.append(chev);
+
+  const body = mkEl('div', 'ai-turn-fold-body');
+  body.hidden = true;
+
+  // 汇总行：`[hammer] 已执行 13 条命令，1 项环境识别` + 右对齐只读时间戳。
+  const row = mkEl('div', 'ai-turn-summary-row');
+  const sumIcon = mkEl('span', 'ai-turn-summary-icon');
+  sumIcon.innerHTML = icon('hammer', { size: 16 });
+  const sumText = mkEl('span', 'ai-turn-summary-text');
+  sumText.append(mkEl('span', null, turnSummaryLabel({ ...counts, hostCount })));
+  if (failCount) {
+    sumText.append(mkEl('span', 'is-fail-txt', hostCount > 1 ? ` · ${failCount} 失败` : `，${failCount} 项失败`));
+  }
+  const sumTime = mkEl('span', 'ai-turn-summary-time', time || '');
+  if (!time) sumTime.hidden = true;
+  row.append(sumIcon, sumText, sumTime);
+  body.append(row);
+
+  const list = steps
+    ? steps.map((s) => (s && s.kind === 'thinking' ? createThinkingItem(s) : createStepItem(s))).filter(Boolean)
+    : (nodes || []);
+  for (const node of list) body.append(node);
+
+  head.addEventListener('click', () => {
+    body.hidden = !body.hidden;
+    head.setAttribute('aria-expanded', String(!body.hidden));
+    onToggle?.(!body.hidden);
+  });
+  return { head, body };
+}
+
+/// 折叠块本体：一级头 + 展开区，两条路径统一从这里出。
+export function createTurnFold(opts = {}) {
+  const fold = mkEl('div', 'ai-turn-fold');
+  const { head, body } = buildTurnFoldFragment(opts);
+  fold.append(head, body);
+  fold.__body = body;
+  return fold;
+}
+
+/// 折叠区的统计口径：命令行数 / 环境识别 / 失败数 / 步骤数。
+/// 传节点时按 `.ai-step`（含后代）数，传数据时按 kind 数 —— 同一个口径。
+function foldCounts({ steps, nodes } = {}) {
+  let stepCount = 0;
+  let cmdCount = 0;
+  let envCount = 0;
+  let failCount = 0;
+  if (Array.isArray(steps)) {
+    for (const s of steps) {
+      if (!s) continue;
+      stepCount += 1;
+      if (s.kind === 'thinking') continue;
+      const tool = String(s.tool || s.name || '');
+      if (tool === 'exec') cmdCount += 1;
+      if (tool === 'host_info') envCount += 1;
+      if (s.status === 'error') failCount += 1;
+    }
+    return { stepCount, cmdCount, envCount, failCount };
+  }
+  for (const n of nodes || []) {
+    const list = n?.matches?.('.ai-step') ? [n] : [...(n?.querySelectorAll?.('.ai-step') || [])];
+    for (const item of list) {
+      stepCount += 1;
+      const tool = String(item.dataset?.tool || '');
+      if (tool === 'exec') cmdCount += 1;
+      if (tool === 'host_info') envCount += 1;
+      if (item.dataset?.status === 'error') failCount += 1;
+    }
+  }
+  return { stepCount, cmdCount, envCount, failCount };
+}
+
+/// 汇总行文案：单机 `已执行 13 条命令，1 项环境识别`；
+/// 多机 `3 台主机 · 4 条命令`（主机数已占前缀，命令数不再叠「已执行」，否则 360px 放不下）。
+export function turnSummaryLabel({ hostCount = 1, cmdCount = 0, envCount = 0, stepCount = 0 } = {}) {
+  const cmds = cmdCount ? `${cmdCount} 条命令` : `${stepCount} 步`;
+  if (hostCount > 1) {
+    return [`${hostCount} 台主机`, cmds, envCount ? `${envCount} 项环境识别` : ''].filter(Boolean).join(' · ');
+  }
+  const parts = [cmdCount ? `已执行 ${cmdCount} 条命令` : `已执行 ${stepCount} 步`];
+  if (envCount) parts.push(`${envCount} 项环境识别`);
+  return parts.join('，');
+}
+
+/// 只读原子步骤行（历史回放 / 折叠区里的普通工具步骤）。
+export function createStepItem(step = {}) {
+  const tool = String(step.tool || step.name || 'tool');
+  const status = step.status === 'error' ? 'error' : (step.status || 'ok');
+  const item = mkEl('div', 'ai-step ai-step-item');
+  item.dataset.tool = tool;
+  item.dataset.status = status;
+  if (step.at) item.dataset.at = String(step.at);
+  const row = mkEl('div', 'ai-step-row');
+  const head = mkEl('button', 'ai-step-head');
+  head.type = 'button';
+  head.setAttribute('aria-expanded', 'false');
+  const ic = mkEl('span', 'ai-step-icon');
+  ic.innerHTML = icon(stepIconName(tool), { size: 16 });
+  const preview = mkEl('span', 'ai-step-preview'
+    + (tool === 'exec' ? ' is-mono' : '')
+    + (STEP_PATH_TOOLS.has(tool) ? ' is-path' : ''));
+  fillStepPreview(preview, step, tool);
+  const statusEl = mkEl('span', 'ai-step-status ' + (status === 'error' ? 'ai-step-status-error' : 'ai-step-status-muted'));
+  if (status === 'error') {
+    statusEl.textContent = tool === 'exec' ? `退出码 ${step.exitCode ?? 1}` : '失败';
+  } else {
+    statusEl.textContent = fmtStepDuration(step.durationMs);
+    // 纯耗时单独打标：260px 窄档只隐藏它，不能连「待确认 / 已跳过」一起收掉。
+    if (statusEl.textContent) statusEl.classList.add('ai-step-status-dur');
+  }
+  const chev = mkEl('span', 'ai-step-chev');
+  chev.innerHTML = icon('chevronRight', { size: 12 });
+  head.append(ic, preview, statusEl, chev);
+  row.append(head);
+  const panel = buildStepDetailPanel(step, tool, status);
+  head.addEventListener('click', () => {
+    panel.hidden = !panel.hidden;
+    head.setAttribute('aria-expanded', String(!panel.hidden));
+    if (!panel.hidden) markPreScrollable(panel.querySelector('.ai-step-detail-pre'));
+  });
+  item.append(row, panel);
+  return item;
+}
+
+/// 只读思考片段行：一级只露首句，二级给完整推理 + 复制。
+export function createThinkingItem({ text = '', durationMs = null, at = null } = {}) {
+  const item = createStepItem({
+    tool: 'thinking',
+    status: 'ok',
+    text: String(text || ''),
+    durationMs,
+    at,
+  });
+  item.dataset.tool = 'thinking';
+  return item;
+}
+
+/// 工具回合开始：换新 token 并记录回合起点（endAiTurn 用它们认本轮节点、算耗时）。
 export function beginAiTurn(thread) {
   const token = {};
-  if (thread) thread.turnToken = token;
+  if (thread) {
+    thread.turnToken = token;
+    thread.turnStartedAt = Date.now();
+  }
   return token;
 }
 
-/// 回合结束收口：本轮的最后一条助手正文（结论）留在原位，其余中间过程——
-/// 步骤行、确认卡、只调用工具的中间气泡、末尾的「执行记录」命令清单——
-/// 一起收进默认收起的「执行过程」折叠块。一轮跑几十条命令时，信息流只剩
-/// 结论与一行摘要，需要回溯再展开。
+/// 回合收口：本轮的最后一条助手正文（结论）留在原位，其余中间过程一起收进
+/// 默认收起的「两级折叠块」——
+///   一级：`工作了 X 分 Y 秒 · N 失败 ›`（无底色无边框，紧贴结论上方）
+///   二级：汇总行 + 原子步骤单行（思考片段 / 命令 / 工具），点开原地看详情
+/// 折叠区内不再有头像、不再铺模型/token 元信息行：辅助过程退居低噪背景。
 export function endAiTurn(thread, token) {
   if (thread && thread.turnToken === token) thread.turnToken = null;
   const container = thread?.containerEl || $('#ai-messages');
   if (!container || !token) return;
+  const endedAt = Date.now();
+  const startedAt = Number(thread?.turnStartedAt) || 0;
+  if (thread) thread.turnStartedAt = 0;
   const nodes = [...container.children].filter((n) => n.__turn === token);
   // 结论 = 最后一条有正文的助手气泡。没有结论（被中止且无输出）时保留原样：
   // 全收起来会让这一轮看起来凭空消失。
@@ -391,8 +706,7 @@ export function endAiTurn(thread, token) {
   // 失败的一轮保持原样：错误气泡的「重发」要靠相邻用户气泡定位，收进折叠
   // 会让它找不到来源；失败现场也应当直接可见。
   if (keep.dataset.responseState === 'failed') return;
-  // 没有真正的结论（只剩「已停止生成」这类占位）时也不折叠：把执行过程一起
-  // 收起来，这一轮就只剩一句提示，用户看不出到底跑到哪一步。
+  // 没有真正的结论（只剩「已停止生成」这类占位）时也不折叠。
   const conclusion = (keep.querySelector('.ai-body')?.textContent || '').trim();
   if (/^（(已停止生成|AI 未返回内容)）$/.test(conclusion)) return;
   // 状态注记（作用域声明、「已移出主机范围」这类）不进折叠块：它们是这一轮
@@ -404,45 +718,49 @@ export function endAiTurn(thread, token) {
   const stepCount = countIn('.ai-step');
   // 没有工具步骤（模型直接作答）不折叠：一轮只有一条回复时，折叠块只是噪音。
   if (!stepCount) return;
-  const execCount = countIn('.ai-step[data-tool="exec"]');
-  const failedCount = countIn('.ai-step[data-status="error"]');
-  // 多机回合：折叠头要点出「几台机器、几步、几步失败」（SPEC §7.2 #4）。
-  // 主机数取步骤行上的 @主机 徽标去重——每步都带自己那台，单机自然只有 1 个。
-  // 作用域声明条（`作用域：@a、@b（2 台·手动确认）`）声明的台数取二者较大值：
-  // 有主机一步都没跑成（不可达）时，徽标只能数到跑过的那几台。
+  // 多机回合：主机数取步骤行上的 @主机 前缀去重，作用域声明条声明了几台取较大值
+  // （有主机一步都没跑成时，前缀只能数到跑过的那些）。
   const observedHosts = new Set(
-    collectIn('.ai-step-host')
+    collectIn('.ai-step-host-prefix')
       .map((b) => String(b.textContent || '').replace(/^@/, '').trim().toLowerCase())
       .filter(Boolean),
   ).size;
   const scopeBar = collectIn('.ai-scope-bar')[0];
   const declaredHosts = Number((/(\d+)\s*台/.exec(scopeBar?.textContent || '') || [])[1] || 0);
   const hostCount = Math.max(observedHosts, declaredHosts);
-  const fold = document.createElement('div');
-  fold.className = 'ai-turn-fold';
-  const head = document.createElement('button');
-  head.type = 'button';
-  head.className = 'ai-turn-fold-head';
-  head.setAttribute('aria-expanded', 'false');
-  head.innerHTML = icon('chevronDown', { size: 12 });
-  const label = document.createElement('span');
-  // 多机：`执行过程 · 3 台主机 · 9 步（1 失败）`；单机：`执行过程 · N 步，M 条命令`。
-  // 多机已经有「主机数 + 步数 + 失败数」三个维度，再叠命令数会把 260px 宽度撑爆。
-  const hostsPart = hostCount > 1 ? `${hostCount} 台主机 · ` : '';
-  const cmdPart = hostCount > 1 || !execCount ? '' : `，${execCount} 条命令`;
-  const failPart = failedCount ? `（${failedCount} 失败）` : '';
-  label.textContent = `执行过程 · ${hostsPart}${stepCount} 步${failPart}${cmdPart}`;
-  head.appendChild(label);
-  const body = document.createElement('div');
-  body.className = 'ai-turn-fold-body';
-  body.hidden = true;
-  head.addEventListener('click', () => {
-    body.hidden = !body.hidden;
-    head.setAttribute('aria-expanded', String(!body.hidden));
-    if (thread?.id === state.activeThreadId) aiStickScroll();
-  });
-  fold.appendChild(head);
-  fold.appendChild(body);
+
+  // 展平：中间助手气泡只保留它的思考（转成原子思考行）与正文；空气泡直接丢弃。
+  // 折叠区内零头像、零重复元信息行 —— 头像与模型/token 行只在最终结论上出现一次。
+  // 锚点就是结论气泡：展平过程会把其它节点摘走或挪进折叠区，
+// 折叠块始终落在这条结论之前（过程在上、结论在下）。
+  const anchor = keep;
+  const flat = [];
+  for (const n of others) {
+    if (n.classList?.contains('ai-msg') && n.dataset?.role === 'assistant') {
+      const think = n.querySelector('.ai-thinking');
+      const thinkText = (think?.querySelector('.ai-thinking-text')?.textContent || '').trim();
+      if (thinkText) {
+        flat.push(createThinkingItem({
+          text: thinkText,
+          durationMs: think.__startedAt ? Math.max(0, endedAt - think.__startedAt) : null,
+        }));
+        think.remove?.();
+      }
+      const bodyText = (n.querySelector('.ai-body')?.textContent || '').trim();
+      if (!bodyText) {
+        // 只调用工具的中间气泡：思考已展平为原子行，空气泡本身不进折叠区、也不留在信息流里。
+        n.remove?.();
+        continue;
+      }
+      n.querySelector('.ai-meta')?.remove?.();
+      n.querySelector('.ai-avatar')?.remove?.();
+      flat.push(n);
+      continue;
+    }
+    flat.push(n);
+  }
+  if (!flat.length) return;
+
   // 收起会从信息流里抽掉一截高度。用户正往上翻阅读时，被抽掉的若是视口上方
   // 的内容，就得按实际高度补偿 scrollTop，否则正在读的段落会整体跳走。
   const box = $('#ai-messages');
@@ -455,9 +773,19 @@ export function endAiTurn(thread, token) {
       if (r && r.bottom <= viewTop) shrinkAbove += r.height;
     }
   }
-  // 折叠块落在第一个被收起的节点处，保持「过程在上、结论在下」的时间顺序。
-  container.insertBefore(fold, others[0]);
-  for (const n of others) body.append(n);
+  const fold = createTurnFold({
+    durationMs: startedAt ? Math.max(0, endedAt - startedAt) : null,
+    time: fmtClock(endedAt),
+    hostCount,
+    // 节点此时还挂在信息流里（折叠块必须先插到锚点之前才能移动它们），
+    // 所以统计走 countNodes，追加在插入之后。
+    countNodes: flat,
+    onToggle: () => { if (active) aiStickScroll(); },
+  });
+  // 折叠块落在结论气泡之前，保持「过程在上、结论在下」的时间顺序。
+  container.insertBefore(fold, anchor);
+  const body = fold.__body;
+  for (const n of flat) body.append(n);
   // 注记留在折叠块之上、按原顺序紧贴折叠块，保证始终可见。
   for (const n of pinned) container.insertBefore(n, fold);
   if (active) {
@@ -636,9 +964,10 @@ export function messageEntryOf(text, { role = 'user', mentions = [], chips = [],
 }
 
 /// 历史会话切回时按 entries 懒渲染（容器首次创建时才跑；不触发生成、不建连）。
-/// entries 是完整 UI 时间线：消息气泡 + 折叠思考胶囊 + 工具步骤摘要 + chip 元信息，
-/// 逐条按原顺序还原。思考/工具条目挂在紧随其后的助手气泡上（agent 模式一轮可能
-/// 有多次思考与工具调用），末尾没有后续消息时单独挂一个助手气泡，绝不丢条目。
+/// entries 是完整 UI 时间线：消息气泡 + 思考片段 + 工具步骤 + chip 元信息，逐条按原
+/// 顺序还原。思考/工具条目不再散落进气泡 `.ai-col`，而是按「轮」收进与流式收口
+/// **同构**的两级折叠块，挂在对应结论气泡之前；一轮没有结论（末尾只剩过程）时补一个
+/// 空助手气泡承接，绝不丢条目。
 function renderThreadEntries(thread) {
   const container = thread?.containerEl;
   if (!container || container.__entriesRendered) return;
@@ -647,16 +976,21 @@ function renderThreadEntries(thread) {
   if (container.children?.length) return;
   const entries = threadEntriesOf(thread);
   if (!entries.length) return;
-  const pending = [];
-  const attachPending = (bubble) => {
-    if (!pending.length || !bubble) return;
-    const col = bubble.querySelector('.ai-col');
-    const body = aiBodyOf(bubble);
-    if (!col || !body) return;
-    for (const item of pending.splice(0)) {
-      const node = item.kind === 'thinking' ? historyThinkingNode(item.text) : historyToolNode(item);
-      if (node) col.insertBefore(node, body);
-    }
+  let pending = [];
+  const foldFor = (bubble, durationMs, time) => {
+    if (!pending.length) return;
+    const steps = pending;
+    pending = [];
+    const hosts = new Set(steps.map((s) => String(s.host || '').replace(/^@/, '').trim().toLowerCase()).filter(Boolean));
+    const fold = createTurnFold({
+      durationMs: Number.isFinite(Number(durationMs)) && durationMs != null ? Number(durationMs) : null,
+      time: time || '',
+      steps,
+      hostCount: hosts.size,
+    });
+    // 过程在上、结论在下：折叠块挂在结论气泡之前。
+    if (bubble && bubble.parentNode === container) container.insertBefore(fold, bubble);
+    else container.appendChild(fold);
   };
   for (const entry of entries) {
     if (entry.kind === 'thinking' || entry.kind === 'tool') {
@@ -673,73 +1007,18 @@ function renderThreadEntries(thread) {
     });
     if (!el) continue;
     el.classList.add('ai-msg-history');
-    if (role === 'assistant') attachPending(el);
+    if (role === 'assistant') foldFor(el, entry.turnDurationMs, entry.at ? fmtClock(entry.at) : '');
     else attachHistoryChips(el, entry.chips);
   }
   if (pending.length) {
     const tail = renderAiMessage('assistant', '', { thread, silent: true });
     if (tail) {
       tail.classList.add('ai-msg-history');
-      attachPending(tail);
+      foldFor(tail, null, '');
     }
   }
   const box = $('#ai-messages');
   if (box && thread.id === state.activeThreadId) restoreThreadScroll(thread);
-}
-
-/// 历史里的折叠思考胶囊：结构与流式态一致，默认收起，点开可复盘。
-function historyThinkingNode(text) {
-  if (!text) return null;
-  const box = document.createElement('div');
-  box.className = 'ai-thinking';
-  const head = document.createElement('button');
-  head.type = 'button';
-  head.className = 'ai-thinking-head';
-  head.setAttribute('aria-expanded', 'false');
-  const label = document.createElement('span');
-  label.className = 'ai-thinking-label';
-  label.textContent = '已深度思考';
-  const chev = document.createElement('span');
-  chev.className = 'ai-chev';
-  chev.innerHTML = icon('chevronRight', { size: 12 });
-  head.append(label, chev);
-  head.addEventListener('click', () => {
-    const open = box.classList.toggle('open');
-    head.setAttribute('aria-expanded', String(open));
-  });
-  const pre = document.createElement('div');
-  pre.className = 'ai-thinking-text';
-  pre.textContent = String(text);
-  box.append(head, pre);
-  return box;
-}
-
-/// 历史里的工具步骤摘要：只读一行（工具名 + 命令/路径），不提供重跑与停止。
-function historyToolNode(entry) {
-  if (!entry) return null;
-  const root = document.createElement('div');
-  root.className = 'ai-step ai-step-history';
-  root.dataset.tool = entry.name || 'tool';
-  const head = document.createElement('div');
-  head.className = 'ai-step-head';
-  const ic = document.createElement('span');
-  ic.className = 'ai-step-icon';
-  ic.innerHTML = icon('zap', { size: 14 });
-  const title = document.createElement('span');
-  title.className = 'ai-step-title';
-  const verb = document.createElement('span');
-  verb.className = 'ai-step-verb';
-  verb.textContent = entry.name || '工具调用';
-  title.appendChild(verb);
-  if (entry.command) {
-    const detail = document.createElement('code');
-    detail.className = 'ai-step-detail';
-    detail.textContent = String(entry.command);
-    title.appendChild(detail);
-  }
-  head.append(ic, title);
-  root.appendChild(head);
-  return root;
 }
 
 /// 用户消息里的轻量引用 chip（文件/目录/终端选区/指标快照）在历史回看时也要可见。
@@ -2731,7 +3010,7 @@ export function stopAiGeneration() {
 }
 
 // record=false:工具回合的历史由 ai-agent 按中立格式自己写;tools 随请求下发。
-export function aiRequest(messages, bubble, override, { thread = null, detached = false, record = true, tools = null } = {}) {
+export function aiRequest(messages, bubble, override, { thread = null, detached = false, record = true, tools = null, entries = true } = {}) {
   return new Promise((resolve) => {
     const requestId = crypto.randomUUID();
     const s = savedAi();
@@ -2789,6 +3068,9 @@ export function aiRequest(messages, bubble, override, { thread = null, detached 
       id: requestId, acc: '', bubble, resolve, messages: snapshot,
       model: config.model || '', effort: resolvedEffort, effortLabels, trimmedCount, started: Date.now(), recordHistory: !!bubble && record,
       threadId: targetThread?.id || null, detached: false,
+      // entries=false：工具回合自己按统一结构（含耗时/退出码/输出）写 UI 时间线，
+      // 这里的粗粒度记录会让同一步落两份，历史回放出现重复行。
+      skipEntries: !entries,
     };
     if (targetThread) targetThread.req = holder;
 
@@ -2870,7 +3152,10 @@ export function aiFinishHolder(done) {
     refreshAiCodeActions(h.bubble);
     if (!h.acc && !h.failed && done?.toolCalls?.length) {
       // 只调用工具、没有正文的一轮:步骤行就是它的内容,不留空气泡。
-      h.bubble.remove();
+      // 但思考片段要留到回合收口时展平成折叠区的原子行,所以有思考就先留着气泡,
+      // 由 endAiTurn 抽走思考、丢弃空气泡。
+      const thinkText = (h.bubble.querySelector('.ai-thinking-text')?.textContent || '').trim();
+      if (!thinkText) h.bubble.remove();
     } else if (!h.acc && !h.failed && !aiBodyOf(h.bubble).textContent) {
       aiBodyOf(h.bubble).textContent = done?.finishReason === 'aborted' ? '（已停止生成）' : '（AI 未返回内容）';
     }
@@ -2892,7 +3177,8 @@ export function aiFinishHolder(done) {
     }
   }
   // 双轨：UI 时间线单独记（压缩 history 时 entries 不受影响，切回历史会话仍能完整回看）。
-  if (thread && !h.detached) {
+  // 工具回合（entries:false）按统一结构自己写：思考带耗时、工具带退出码/输出/耗时。
+  if (thread && !h.detached && !h.skipEntries) {
     if (h.thinking) recordThreadEntry(thread, { kind: 'thinking', text: h.thinking });
     if (Array.isArray(done?.toolCalls)) {
       for (const call of done.toolCalls) {
@@ -2909,6 +3195,7 @@ export function aiFinishHolder(done) {
   }
   // 记录本轮统计供上下文弹窗展示(生成速率 / 缓存命中率)。
   // 失败或中止也记录 usage,但速率要求有首个 token 时刻,否则宁可不显示。
+  if (thread && !h.detached && h.skipEntries) scheduleThreadPersist(thread);
   if (thread && !h.detached) recordThreadStats(thread, h, done);
   // ai:error 置入的 h.failed 必须带回给调用方:否则"测试连接"会把失败当成功
   h.resolve(h.failed
@@ -2917,6 +3204,9 @@ export function aiFinishHolder(done) {
       ok: true, text: h.acc, aborted: h.cancelled || done?.finishReason === 'aborted', usage: done && done.usage,
       elapsedMs: done && done.elapsedMs, finishReason: done?.finishReason,
       toolCalls: done?.toolCalls, reasoning: done?.reasoning, thinkingBlocks: done?.thinkingBlocks,
+      // 工具回合自己写 entries 时要用的思考全文与思考耗时（流式阶段累积的那份）。
+      thinking: h.thinking || done?.reasoning || '',
+      thinkingMs: h.thinkStartedAt ? Math.max(0, h.endedAt - h.thinkStartedAt) : null,
     });
 }
 

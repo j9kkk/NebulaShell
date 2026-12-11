@@ -135,9 +135,10 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const persistCalls = [];
   const context = vm.createContext({ console, Date, performance, setTimeout, clearTimeout });
 
-  const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm'], function () {
+  const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm', 'copyText'], function () {
     this.setExport('$', () => null);
     this.setExport('api', async (_channel, payload) => ({ requestId: payload?.requestId }));
+    this.setExport('copyText', async () => true);
     this.setExport('state', state);
     this.setExport('toast', (message, type) => toasts.push({ message, type }));
     this.setExport('askConfirm', async () => true);

@@ -1039,8 +1039,8 @@ async function aiHostToolRegressions() {
     await clickButton(`${view} .ai-confirm.tier-normal`, '执行');
     await waitEval(lastBubble, 'STORY-DONE', 30000);
     const story = await evalJs(lastBubble);
-    const summary = await evalJs(`return document.querySelector('${view} .ai-turn-summary')?.textContent || ''`);
-    check('T95b 确认后 exec 在终端当前目录执行,日志与命令输出回到模型,回合末给出执行记录',
+    const summary = await evalJs(`return [...document.querySelectorAll('${view} .ai-turn-fold')].pop()?.textContent || ''`);
+    check('T95b 确认后 exec 在终端当前目录执行,日志与命令输出回到模型,回合末收进折叠块可回溯',
       story.includes('EXEC-SEEN') && story.includes('LOG-SEEN') && story.includes('CWD-SEEN') && summary.includes('echo NB-EXEC-OK'),
       JSON.stringify({ story, summary }));
 
@@ -1053,14 +1053,16 @@ async function aiHostToolRegressions() {
       return JSON.stringify({
         hasFold: !!f, expanded: head?.getAttribute('aria-expanded'), hidden: body?.hidden,
         steps: body?.querySelectorAll('.ai-step').length || 0,
-        summary: !!body?.querySelector('.ai-turn-summary'),
+        summary: !!body?.querySelector('.ai-turn-summary-row'),
+        summaryText: body?.querySelector('.ai-turn-summary-text')?.textContent || '',
+        headText: head?.textContent || '',
         directSteps,
         lastInFold: !!(f && last && f.contains(last)),
         foldBeforeConclusion: !!(f && last && (f.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0),
       })`));
-    check('T95k 回合结束:中间步骤与执行记录收进默认收起的「执行过程」折叠块,最终结论留在信息流',
+    check('T95k 回合结束:中间步骤收进默认收起的两级折叠块(一级头=中文耗时),最终结论留在信息流',
       folded.hasFold && folded.expanded === 'false' && folded.hidden === true
-      && folded.steps >= 3 && folded.summary === true
+      && folded.steps >= 3 && folded.summary === true && /^工作了 .+秒/.test(folded.headText)
       && folded.directSteps === 0 && !folded.lastInFold && folded.foldBeforeConclusion === true,
       JSON.stringify(folded));
     // 展开后仍能看到本轮全部命令清单与各步骤行(可回溯)。
@@ -1070,7 +1072,7 @@ async function aiHostToolRegressions() {
         expanded: f?.querySelector('.ai-turn-fold-head')?.getAttribute('aria-expanded'),
         steps: f?.querySelectorAll('.ai-step').length || 0,
         text: !!f?.textContent.includes('echo NB-EXEC-OK') })`));
-    check('T95l 展开折叠块:步骤行与本轮命令清单完整可回溯',
+    check('T95l 展开折叠块:原子步骤行完整可回溯',
       reopened.hidden === false && reopened.expanded === 'true' && reopened.steps >= 3 && reopened.text,
       JSON.stringify(reopened));
     const auditFile = path.join(userData, 'session-logs', 'ai-audit.log');
@@ -1099,7 +1101,7 @@ async function aiHostToolRegressions() {
     await waitIdle();
     await setBase('/tools/stop');
     await send('跑个长任务');
-    await waitEval(`return [...document.querySelectorAll('${view} .ai-step[data-tool="exec"]')].pop()?.querySelector('.ai-step-state')?.textContent || ''`, '运行中', 30000);
+    await waitEval(`return [...document.querySelectorAll('${view} .ai-step[data-tool="exec"]')].pop()?.querySelector('.ai-step-status')?.textContent || ''`, '运行中', 30000);
     await sleep(800);
     await evalJs(`document.querySelector('#ai-send').click(); return 1`);
     await waitEval(`return [...document.querySelectorAll('${view} .ai-step[data-tool="exec"]')].pop()?.dataset.status`, 'aborted', 15000);

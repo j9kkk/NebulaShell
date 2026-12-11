@@ -762,7 +762,7 @@ function appendClarifyHostPicks(bubble, thread, scopeHosts, replyText) {
 async function agentChat(thread, { messages, tools, scopeHosts, isMultiTurn }) {
   const bubble = renderAiMessage('assistant', '', { thread });
   markBubblePending(bubble);
-  const r = await aiRequest(messages, bubble, undefined, { thread, record: false, tools });
+  const r = await aiRequest(messages, bubble, undefined, { thread, record: false, entries: false, tools });
   clearBubbleState(bubble);
   if (r?.error) {
     if (r.code === 'tools_unsupported') {
@@ -773,9 +773,23 @@ async function agentChat(thread, { messages, tools, scopeHosts, isMultiTurn }) {
     throw new Error(r.error);
   }
   const hasCalls = Array.isArray(r?.toolCalls) && r.toolCalls.some((c) => c && c.name);
-  // 双轨：agent 模式走 record:false（history 由 agent 自己维护），若不在这里补写，
-  // 最终助手回复就只会留在 DOM 里，切走再切回来整段消失。
-  if (r?.text) recordThreadEntry(thread, messageEntryOf(r.text, { role: 'assistant' }));
+  // 双轨：agent 模式走 record:false + entries:false（history 由 agent 自己维护），
+  // UI 时间线在这里按统一结构补写 —— 思考带耗时、最终结论带整轮耗时，
+  // 否则切走再切回来整段消失，历史回放也拼不出「工作了 X 分 Y 秒」。
+  const thinking = String(r?.thinking || '').trim();
+  if (thinking) {
+    recordThreadEntry(thread, {
+      kind: 'thinking',
+      text: thinking,
+      ...(r.thinkingMs != null ? { durationMs: r.thinkingMs } : {}),
+      at: Date.now(),
+    });
+  }
+  if (r?.text) {
+    const entry = messageEntryOf(r.text, { role: 'assistant' });
+    if (!hasCalls && thread.turnStartedAt) entry.turnDurationMs = Math.max(0, Date.now() - thread.turnStartedAt);
+    recordThreadEntry(thread, entry);
+  }
   if (isMultiTurn && !hasCalls && r?.text) {
     appendClarifyHostPicks(bubble, thread, scopeHosts, r.text);
   }
@@ -1111,7 +1125,34 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     redrawTargetMenu();
   };
 
+  // 一步只落一次（确认卡重发 / sudo 重试会让同一步多次 stepEnd）。
+  const recordedSteps = new Set();
+
+  /// 工具步骤 → entries：字段与 SPEC §5 对齐，历史回放能重建同一个原子行。
+  function recordToolStep(step, res) {
+    if (!step?.id || recordedSteps.has(step.id)) return;
+    recordedSteps.add(step.id);
+    const args = step.args || {};
+    const command = String(args.cmd || args.path || '');
+    const host = String(step.hostName || args.host || '').replace(/^@/, '').trim();
+    const output = String(res?.output ?? '').slice(0, 4000);
+    recordThreadEntry(thread, {
+      kind: 'tool',
+      name: step.tool,
+      command,
+      ...(host ? { host } : {}),
+      status: res?.status === 'done' ? 'ok' : (res?.status || 'error'),
+      ...(res?.exitCode != null ? { exitCode: res.exitCode } : {}),
+      ...(res?.durationMs != null ? { durationMs: res.durationMs } : {}),
+      ...(output ? { output } : {}),
+      ...(res?.status !== 'done' && res?.message ? { note: String(res.message) } : {}),
+      at: Date.now(),
+    });
+  }
+
   const baseAdapter = createAgentAdapter({
+    // 步骤行只在多机回合前置轻量 @主机 前缀：单机每一行都画一遍主机名是纯噪音。
+    hostCount: () => (isMultiTurn ? Math.max(1, scopeEntries.length) : 1),
     mount: (node) => {
       if (thread.agentRun && !thread.agentRun.firstStepEl && node?.classList?.contains?.('ai-step')) {
         thread.agentRun.firstStepEl = node;
@@ -1353,6 +1394,12 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
             step.hostKey = primaryEntry.hostKey;
           }
           baseAdapter.stepStart(step);
+        },
+        // 工具步骤的落盘结构（历史回放与流式折叠区同构）：
+        // 退出码 / 耗时 / 输出都进 entries，旧记录缺这些字段时回放那头优雅回退。
+        stepEnd: (step, res) => {
+          baseAdapter.stepEnd(step, res);
+          recordToolStep(step, res);
         },
         onOutOfScope: ({ args, count, max }) => {
           const wantedHost = String(args?.host || '').replace(/^@/, '').trim() || '未知主机';

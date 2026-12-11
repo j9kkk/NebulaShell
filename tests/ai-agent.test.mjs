@@ -380,18 +380,19 @@ test('没有步数上限：一个回合里连续执行多少条命令都不打�
   assertPaired(thread.history);
 });
 
-test('非法参数与未知工具：报错回填，循环继续；变更清单只含 exec', async () => {
-  const summaries = [];
-  const { ctx, chats } = harness({
+test('非法参数与未知工具：报错回填，循环继续', async () => {
+  const ended = [];
+  const { ctx, chats, execs } = harness({
     rounds: [{ toolCalls: [{ id: 'x', name: 'exec', arguments: '{bad' }, call('y', 'format_disk', {}), call('z', 'exec', { cmd: 'uptime' })] }, { content: 'ok' }],
-    adapter: { turnSummary: (s) => summaries.push(s) },
+    adapter: { stepEnd: (step, res) => ended.push({ tool: step.tool, status: res.status }) },
   });
   await runAgentTurn(ctx);
   const results = chats[1].messages.filter((m) => m.role === 'tool').map((m) => m.content);
   assert.match(results[0], /不是合法 JSON/);
   assert.match(results[1], /未知工具：format_disk/);
-  assert.equal(summaries.length, 1);
-  assert.deepEqual(summaries[0].execs.map((e) => e.cmd), ['uptime']);
+  // 三步都各自收口（错误行由 stepEnd 就地渲染），只有合法的那条真正下发到后端
+  assert.deepEqual(ended.map((e) => e.tool), ['exec', 'format_disk', 'exec']);
+  assert.deepEqual(execs.map((e) => e.args.cmd), ['uptime']);
 });
 
 test('P6 buildHostSystemPrompt：注入范围内主机元数据与本条消息 @ 引用线索（F16/F17/L4）', () => {
@@ -441,7 +442,6 @@ test('P6 越界硬拦截：第 1 次触发 onOutOfScope 告警回填，连续第
 
 test('P6 确认卡临时改派目标主机：在确认卡将主机从 web-prod-01 改派为 db-prod-02 后按新主机执行（B1/F15）', async () => {
   const stepUpdates = [];
-  const summaries = [];
   const { ctx, execs } = harness({
     rounds: [
       { toolCalls: [call('c1', 'exec', { cmd: 'systemctl restart nginx', host: 'web-prod-01' })] },
@@ -457,7 +457,6 @@ test('P6 确认卡临时改派目标主机：在确认卡将主机从 web-prod-0
         host: 'db-prod-02',
         hostKey: 'h-db-02',
       }),
-      turnSummary: (s) => summaries.push(s),
     },
   });
   ctx.scopeHosts = [
@@ -469,7 +468,6 @@ test('P6 确认卡临时改派目标主机：在确认卡将主机从 web-prod-0
   assert.equal(execs[0].args.host, 'web-prod-01');
   assert.equal(execs[1].args.host, 'db-prod-02');
   assert.ok(stepUpdates.some((u) => u.hostName === 'db-prod-02' && u.hostKey === 'h-db-02'));
-  assert.equal(summaries[0].execs[0].host, 'db-prod-02');
 });
 
 // ---------------------------------------------------------------

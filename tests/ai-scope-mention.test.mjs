@@ -30,9 +30,10 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
   await toolsSchema.link(() => {});
   await toolsSchema.evaluate();
 
-  const core = new vm.SyntheticModule(['$', 'api', 'askConfirm', 'state', 'toast'], function () {
+  const core = new vm.SyntheticModule(['$', 'api', 'askConfirm', 'state', 'toast', 'copyText'], function () {
     this.setExport('$', () => null);
     this.setExport('api', async () => ({}));
+    this.setExport('copyText', async () => true);
     this.setExport('askConfirm', async () => true);
     this.setExport('state', state);
     this.setExport('toast', () => {});
