@@ -490,20 +490,32 @@
                     <span class="rp-mon-card-title">CPU 使用率</span>
                     <span id="rp-mon-cpu-val" class="rp-mon-card-val">–</span>
                   </div>
-                  <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
-                    <defs>
-                      <linearGradient id="rp-cpu-grad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34" />
-                        <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
-                      </linearGradient>
-                    </defs>
-                    <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
-                    <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
-                    <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
-                    <path id="rp-mon-cpu-area" fill="url(#rp-cpu-grad)" d="" />
-                    <path id="rp-mon-cpu-line" class="rp-mon-line rp-mon-line-cpu" d="" />
-                    <circle id="rp-mon-cpu-pt" class="rp-mon-pt rp-mon-pt-cpu" cx="-10" cy="-10" r="3" visibility="hidden" />
-                  </svg>
+                  <div class="rp-mon-chart-block">
+                    <div id="rp-mon-cpu-wrap" class="rp-mon-chart-wrap" data-chart="cpu" data-has-data="false" data-hover="false">
+                      <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="rp-cpu-grad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34" />
+                            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
+                          </linearGradient>
+                        </defs>
+                        <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
+                        <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
+                        <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
+                        <path id="rp-mon-cpu-area" fill="url(#rp-cpu-grad)" d="" />
+                        <path id="rp-mon-cpu-line" class="rp-mon-line rp-mon-line-cpu" d="" />
+                        <circle id="rp-mon-cpu-pt" class="rp-mon-pt rp-mon-pt-cpu" cx="-10" cy="-10" r="3" visibility="hidden" />
+                      </svg>
+                      <div id="rp-mon-cpu-cross" class="rp-mon-crosshair" aria-hidden="true"></div>
+                      <span id="rp-mon-cpu-hdot" class="rp-mon-hover-dot is-cpu" data-visible="false" aria-hidden="true"></span>
+                      <div id="rp-mon-cpu-tt" class="rp-mon-tooltip" aria-hidden="true"></div>
+                    </div>
+                    <div id="rp-mon-cpu-axis" class="rp-mon-axis" data-axis="empty" data-axis-for="cpu">
+                      <span id="rp-mon-cpu-axis-start" class="rp-mon-axis-start"></span>
+                      <span id="rp-mon-cpu-axis-mid" class="rp-mon-axis-mid"></span>
+                      <span id="rp-mon-cpu-axis-end" class="rp-mon-axis-end"></span>
+                    </div>
+                  </div>
                   <div class="rp-mon-card-foot">
                     <span>峰值 <strong id="rp-mon-cpu-max">–</strong></span>
                     <span>均值 <strong id="rp-mon-cpu-avg">–</strong></span>
@@ -519,20 +531,32 @@
                       <span id="rp-mon-mem-det" class="rp-mon-card-det"></span>
                     </span>
                   </div>
-                  <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
-                    <defs>
-                      <linearGradient id="rp-mem-grad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stop-color="var(--mem-color)" stop-opacity="0.32" />
-                        <stop offset="100%" stop-color="var(--mem-color)" stop-opacity="0.02" />
-                      </linearGradient>
-                    </defs>
-                    <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
-                    <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
-                    <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
-                    <path id="rp-mon-mem-area" fill="url(#rp-mem-grad)" d="" />
-                    <path id="rp-mon-mem-line" class="rp-mon-line rp-mon-line-mem" d="" />
-                    <circle id="rp-mon-mem-pt" class="rp-mon-pt rp-mon-pt-mem" cx="-10" cy="-10" r="3" visibility="hidden" />
-                  </svg>
+                  <div class="rp-mon-chart-block">
+                    <div id="rp-mon-mem-wrap" class="rp-mon-chart-wrap" data-chart="mem" data-has-data="false" data-hover="false">
+                      <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="rp-mem-grad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stop-color="var(--mem-color)" stop-opacity="0.32" />
+                            <stop offset="100%" stop-color="var(--mem-color)" stop-opacity="0.02" />
+                          </linearGradient>
+                        </defs>
+                        <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
+                        <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
+                        <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
+                        <path id="rp-mon-mem-area" fill="url(#rp-mem-grad)" d="" />
+                        <path id="rp-mon-mem-line" class="rp-mon-line rp-mon-line-mem" d="" />
+                        <circle id="rp-mon-mem-pt" class="rp-mon-pt rp-mon-pt-mem" cx="-10" cy="-10" r="3" visibility="hidden" />
+                      </svg>
+                      <div id="rp-mon-mem-cross" class="rp-mon-crosshair" aria-hidden="true"></div>
+                      <span id="rp-mon-mem-hdot" class="rp-mon-hover-dot is-mem" data-visible="false" aria-hidden="true"></span>
+                      <div id="rp-mon-mem-tt" class="rp-mon-tooltip" aria-hidden="true"></div>
+                    </div>
+                    <div id="rp-mon-mem-axis" class="rp-mon-axis" data-axis="empty" data-axis-for="mem">
+                      <span id="rp-mon-mem-axis-start" class="rp-mon-axis-start"></span>
+                      <span id="rp-mon-mem-axis-mid" class="rp-mon-axis-mid"></span>
+                      <span id="rp-mon-mem-axis-end" class="rp-mon-axis-end"></span>
+                    </div>
+                  </div>
                   <div class="rp-mon-card-foot">
                     <span>峰值 <strong id="rp-mon-mem-max">–</strong></span>
                     <span>可用 <strong id="rp-mon-mem-avail">–</strong></span>
@@ -566,25 +590,38 @@
                       <span class="rp-net-tx">↑ <strong id="rp-mon-net-tx">–</strong></span>
                     </span>
                   </div>
-                  <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
-                    <defs>
-                      <linearGradient id="rp-net-grad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stop-color="var(--net-rx-color)" stop-opacity="0.30" />
-                        <stop offset="100%" stop-color="var(--net-rx-color)" stop-opacity="0.02" />
-                      </linearGradient>
-                    </defs>
-                    <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
-                    <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
-                    <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
-                    <path id="rp-mon-net-rx-area" fill="url(#rp-net-grad)" d="" />
-                    <path id="rp-mon-net-rx-line" class="rp-mon-line rp-mon-line-rx" d="" />
-                    <circle id="rp-mon-net-rx-pt" class="rp-mon-pt rp-mon-pt-rx" cx="-10" cy="-10" r="2.8" visibility="hidden" />
-                    <path id="rp-mon-net-tx-line" class="rp-mon-line rp-mon-line-tx" d="" />
-                    <circle id="rp-mon-net-tx-pt" class="rp-mon-pt rp-mon-pt-tx" cx="-10" cy="-10" r="2.5" visibility="hidden" />
-                  </svg>
-                  <div class="rp-mon-card-foot">
+                  <div class="rp-mon-chart-block">
+                    <div id="rp-mon-net-wrap" class="rp-mon-chart-wrap" data-chart="net" data-has-data="false" data-hover="false">
+                      <svg class="rp-mon-svg" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="rp-net-grad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stop-color="var(--net-rx-color)" stop-opacity="0.30" />
+                            <stop offset="100%" stop-color="var(--net-rx-color)" stop-opacity="0.02" />
+                          </linearGradient>
+                        </defs>
+                        <line class="mon-grid-line" x1="0" y1="16" x2="260" y2="16" />
+                        <line class="mon-grid-line" x1="0" y1="32" x2="260" y2="32" />
+                        <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
+                        <path id="rp-mon-net-rx-area" fill="url(#rp-net-grad)" d="" />
+                        <path id="rp-mon-net-rx-line" class="rp-mon-line rp-mon-line-rx" d="" />
+                        <circle id="rp-mon-net-rx-pt" class="rp-mon-pt rp-mon-pt-rx" cx="-10" cy="-10" r="2.8" visibility="hidden" />
+                        <path id="rp-mon-net-tx-line" class="rp-mon-line rp-mon-line-tx" d="" />
+                        <circle id="rp-mon-net-tx-pt" class="rp-mon-pt rp-mon-pt-tx" cx="-10" cy="-10" r="2.5" visibility="hidden" />
+                      </svg>
+                      <div id="rp-mon-net-cross" class="rp-mon-crosshair" aria-hidden="true"></div>
+                      <span id="rp-mon-net-hdot-rx" class="rp-mon-hover-dot is-rx" data-visible="false" aria-hidden="true"></span>
+                      <span id="rp-mon-net-hdot-tx" class="rp-mon-hover-dot is-tx" data-visible="false" aria-hidden="true"></span>
+                      <div id="rp-mon-net-tt" class="rp-mon-tooltip" aria-hidden="true"></div>
+                    </div>
+                    <div id="rp-mon-net-axis" class="rp-mon-axis" data-axis="empty" data-axis-for="net">
+                      <span id="rp-mon-net-axis-start" class="rp-mon-axis-start"></span>
+                      <span id="rp-mon-net-axis-mid" class="rp-mon-axis-mid"></span>
+                      <span id="rp-mon-net-axis-end" class="rp-mon-axis-end"></span>
+                    </div>
+                  </div>
+                  <div class="rp-mon-card-foot rp-mon-net-foot">
                     <span>峰值 <span class="rp-net-rx">↓</span> <strong id="rp-mon-net-max-rx">–</strong> · <span class="rp-net-tx">↑</span> <strong id="rp-mon-net-max-tx">–</strong></span>
-                    <span id="rp-mon-net-scale">标尺 –</span>
+                    <span id="rp-mon-net-scale" class="rp-mon-net-scale">标尺 –</span>
                   </div>
                 </section>
               </div>
