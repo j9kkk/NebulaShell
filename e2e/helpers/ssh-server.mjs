@@ -46,9 +46,13 @@ function memFsResolve(base, p) {
 }
 
 function memFsAttrs(node) {
-  const mode = node.type === 'dir' ? 0o040755 : node.type === 'symlink' ? 0o120777 : 0o100644;
+  const typeBits = node.type === 'dir' ? 0o040000 : node.type === 'symlink' ? 0o120000 : 0o100000;
+  // node.mode = 权限位(SETSTAT 写入);未设置时按真实 sftp-server 的默认位给
+  const perm = typeof node.mode === 'number'
+    ? node.mode & 0o7777
+    : node.type === 'dir' ? 0o755 : node.type === 'symlink' ? 0o777 : 0o644;
   return {
-    mode,
+    mode: typeBits | perm,
     uid: 0, gid: 0,
     size: node.data ? node.data.length : 0,
     atime: node.mtime, mtime: node.mtime,
@@ -132,7 +136,9 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
       if (wantWrite) {
         if (node && node.type === 'dir') return fail(reqId, null);
         const data = node ? (trunc ? Buffer.alloc(0) : Buffer.from(node.data || '')) : Buffer.alloc(0);
-        tree.set(rp, { type: 'file', data, mtime: Math.floor(Date.now() / 1000) });
+        // 保留原有节点的 mode/权限:真实 sftp-server 截断写不会改权限(0600 的
+        // 配置不该因为一次写入变成 umask 的 0644)
+        tree.set(rp, { ...(node || {}), type: 'file', data, mtime: Math.floor(Date.now() / 1000) });
       }
       const cur = tree.get(rp);
       sftp.handle(reqId, newHandle({ type: 'file', path: rp, buf: Buffer.from(cur.data || ''), write: wantWrite }));
@@ -163,7 +169,9 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
     sftp.on('CLOSE', (reqId, h) => {
       const info = getHandle(h);
       if (info && info.write) {
-        tree.set(info.path, { type: 'file', data: info.buf, mtime: Math.floor(Date.now() / 1000) });
+        // 同 OPEN:保留原有 mode,写入只更新内容/时间
+        const prev = tree.get(info.path) || {};
+        tree.set(info.path, { ...prev, type: 'file', data: info.buf, mtime: Math.floor(Date.now() / 1000) });
       }
       handles.delete(h.toString());
       sftp.status(reqId, SFTP_STATUS_CODE.OK);
@@ -202,6 +210,16 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
       const node = tree.get(rp);
       if (!node) return fail(reqId, { code: 2 });
       sftp.attrs(reqId, memFsAttrs(node));
+    });
+    // SETSTAT = chmod/utimes 语义。编辑器保存前用它把临时文件设成原文件权限,
+    // 没有这个 handler 时后端只能回退原位覆写,「权限不漂移」永远走不到主路径。
+    sftp.on('SETSTAT', (reqId, p, attrs) => {
+      const rp = memFsResolve('/home/user', String(p));
+      const node = tree.get(rp);
+      if (!node) return fail(reqId, { code: 2 });
+      if (attrs && typeof attrs.mode === 'number') node.mode = attrs.mode & 0o7777;
+      if (attrs && typeof attrs.mtime === 'number') node.mtime = attrs.mtime;
+      sftp.status(reqId, SFTP_STATUS_CODE.OK);
     });
     // RENAME:协议级语义 —— 目标已存在即失败(OpenSSH 对 SSH_FXP_RENAME
     // 目标存在一律拒绝)。原子替换必须走 posix-rename@openssh.com 扩展,
