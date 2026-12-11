@@ -7761,10 +7761,11 @@ body.platform-darwin .tb-traffic { order: -2; }
   flex-direction: column;
   overflow: hidden;
 }
-/* 路径是这扇窗的唯一身份:占满剩余宽度、单行省略,脏态点紧跟其后不被挤走 */
+/* 路径是这扇窗的唯一身份:宽度跟内容走(上限仍受父级约束),脏态点紧贴其后 ——
+   旧写法 flex:1 会和后面的 .spacer 平分剩余空间,把 ● 漂到标题栏中央。 */
 .re-head { margin-bottom: 10px; }
 .re-path {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   margin: 0;
   font-family: var(--font-mono);
@@ -7773,6 +7774,15 @@ body.platform-darwin .tb-traffic { order: -2; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 顶栏/底栏的行内元信息:绝不能带 .small-note 的 margin-top(会把文字压沉 12px,
+   与同一行里的控件中轴错位) */
+.re-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .re-dirty {
   flex: none;
@@ -7846,6 +7856,39 @@ body.platform-darwin .tb-traffic { order: -2; }
   white-space: pre;
   overflow: auto;
   tab-size: 2;
+  /* 高亮层绝对定位在下方;textarea 也取 relative 且在后 —— 同一层叠上下文里
+     后出现的定位元素覆盖先出现的,正文永远压在高亮之上 */
+  position: relative;
+}
+/* 正文 + 高亮层:两者必须同宽同内边距,滚动逐像素同步 */
+.re-edit {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+/* 查找命中高亮层:textarea 失焦时浏览器不画自己的选区,命中的可见性只能靠这一层
+   —— 文字全透明,只露出 mark 背景,盖在 textarea 之下 */
+.re-highlight {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: transparent;
+  white-space: pre;
+  tab-size: 2;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  padding: 8px 10px;
+}
+.re-highlight mark.re-hit {
+  color: transparent;
+  background: var(--focus-halo);
+  border-radius: var(--radius-xs);
+}
+.re-highlight mark.re-hit-current {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 /* 编辑区是一个组合控件(行号 + 正文):焦点环挂在容器上,内层 textarea 的全局
    focus 描边/柔光被清掉 —— 否则会出现「容器一圈 + 正文一圈」的双框。几何仍用

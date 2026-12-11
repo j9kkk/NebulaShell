@@ -274,5 +274,55 @@ async fn sftp_editor_read_write_contract() {
         .expect_err("缺哈希必须拒绝");
     assert!(e.contains("expectedSha256"), "{e}");
 
+    // 11) 非默认权限保留:0600 的配置写回后不得被 umask 放宽成 0644。
+    //     主路径是「临时文件 setstat 成原权限 → posix-rename 原子替换」,这里
+    //     顺带覆盖了临时文件路径(setstat + posix-rename),不再是回退分支。
+    let secret_path = seed(&chan, &handle, "nb-secret.conf", b"token=1\n").await;
+    let mut attrs = russh_sftp::protocol::FileAttributes::default();
+    attrs.permissions = Some(0o600);
+    chan.set_metadata(secret_path.as_str(), attrs)
+        .await
+        .expect("夹具 chmod 0600");
+    let sec = sftp::read_text(&chan, &secret_path, None)
+        .await
+        .unwrap();
+    assert_eq!(sec["mode"], 0o600, "夹具权限应为 0600");
+    let w = sftp::write_text(
+        &chan,
+        &secret_path,
+        "token=2\n",
+        sec["sha256"].as_str(),
+        Some("lf"),
+        false,
+    )
+    .await
+    .expect("保存 0600 文件");
+    assert_eq!(w["saved"], true);
+    let after = chan.metadata(secret_path.as_str()).await.expect("stat");
+    assert_eq!(
+        after.permissions.map(|p| p & 0o7777),
+        Some(0o600),
+        "写回后权限必须仍是 0600"
+    );
+
+    // 12) force 覆盖超过硬上限(4 MiB)的文件:强制覆盖不做逐字节比对,
+    //     不能被「读全量 → E_TOO_LARGE」拦死。
+    let big = vec![b'a'; (sftp::EDIT_MAX_LIMIT_BYTES + 1024) as usize];
+    let big_path = seed(&chan, &handle, "nb-big.conf", &big).await;
+    let e = sftp::read_text(&chan, &big_path, None)
+        .await
+        .expect_err("超上限读应拒绝");
+    assert_eq!(sftp::editor_error_code(&e), Some(sftp::E_TOO_LARGE), "{e}");
+    let tiny = "tiny\n";
+    let forced = sftp::write_text(&chan, &big_path, tiny, None, Some("lf"), true)
+        .await
+        .expect("force 覆盖超限文件");
+    assert_eq!(forced["saved"], true);
+    assert_eq!(
+        remote_bytes(chan.clone(), &handle, &big_path).await,
+        tiny.as_bytes(),
+        "强制覆盖应把超限文件替换成新内容"
+    );
+
     ssh.disconnect(sid).await;
 }

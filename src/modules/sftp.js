@@ -813,12 +813,13 @@ export async function openRemoteOrEdit(en, pane) {
   const full = remoteEntryPath(target.cwd, en.name);
   setFilePaneStatus(target, `打开 ${en.name}:读取远端内容…`);
   const r = await openRemoteEditor({ sessionId: target.sessionId, remotePath: full, name: en.name });
+  if (r.status === 'stale') return; // 弹窗已被关掉/换了文件,迟到的响应不再回写分屏状态
   if (r.status === 'opened') {
     setFilePaneStatus(target, `在线编辑 ${en.name}${r.message ? `(加载失败:${r.message})` : ''}`);
     return;
   }
   if (r.status === 'unsupported') {
-    // 二进制/超大/非普通文件:编辑器不适用,问一句再退回临时副本路径
+    // 只有二进制/超大文件退回临时副本;E_NOT_FILE(已删除/变成目录)走下面的直接报错
     const ok = await askConfirm(`${r.message}\n\n改用系统程序打开(下载临时副本,改完不会回传远端)?`, {
       title: '无法在线编辑',
       okText: '用系统程序打开',

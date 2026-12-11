@@ -116,3 +116,157 @@ test('fmtBytes: B/KiB/MiB 边界', () => {
   assert.equal(ed.fmtBytes(1024), '1.0 KiB');
   assert.equal(ed.fmtBytes(2 * 1024 * 1024), '2.0 MiB');
 });
+
+test('isDirty: 只把回写换行风格从 LF 切到 CRLF 也算脏(否则保存按钮永远 disabled)', () => {
+  ed.ed.baseline = 'a\n';
+  ed.ed.baselineEol = 'lf';
+  ed.ed.eol = 'crlf';
+  assert.equal(ed.isDirty('a\n'), true, 'EOL 变化同样是未保存改动');
+  ed.ed.eol = 'lf';
+  assert.equal(ed.isDirty('a\n'), false);
+  ed.ed.baseline = '';
+});
+
+/* ---------- 状态机:冲突三分支 / 正文编辑不抢光标 ----------
+ * saveRemoteEditor 的冲突处理是唯一把「用户选择」变成二次写/重载的地方,
+ * 光测纯函数测不到接线错误;这里给 document + window.nebula 打最小桩,
+ * 跑真实的分支代码(按钮 onchange/onclick 都来自模块自己)。 */
+
+function fakeEl(id = '') {
+  const cls = new Set();
+  const listeners = {};
+  const el = {
+    id, tagName: 'DIV', value: '', textContent: '', innerHTML: '', className: '',
+    disabled: false, placeholder: '', title: '', inert: false, tabIndex: 0,
+    scrollTop: 0, scrollLeft: 0, clientHeight: 400, offsetHeight: 400,
+    selectionStart: 0, selectionEnd: 0, style: {}, dataset: {}, children: [],
+    _on: listeners,
+    classList: {
+      add: (...c) => c.forEach((x) => cls.add(x)),
+      remove: (...c) => c.forEach((x) => cls.delete(x)),
+      contains: (c) => cls.has(c),
+      toggle: (c, on) => { const want = on === undefined ? !cls.has(c) : !!on; want ? cls.add(c) : cls.delete(c); return want; },
+    },
+    setAttribute() {}, removeAttribute() {}, getAttribute() { return null; }, hasAttribute() { return false; },
+    querySelector: () => null, querySelectorAll: () => [], closest: () => null,
+    contains: () => true, getClientRects: () => [], focus() {}, select() {},
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener() {},
+    setSelectionRange(s, t) { el.selectionStart = s; el.selectionEnd = t; },
+    appendChild() {}, append() {}, remove() {}, isConnected: true,
+  };
+  return el;
+}
+
+const elements = new Map();
+const doc = {
+  querySelector(sel) {
+    if (!elements.has(sel)) elements.set(sel, fakeEl(String(sel).replace(/^#/, '')));
+    return elements.get(sel);
+  },
+  querySelectorAll: () => [],
+  createElement: () => fakeEl(),
+  createTextNode: (t) => ({ nodeValue: t }),
+  addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+  get activeElement() { return null; }, body: fakeEl('body'), documentElement: fakeEl('html'),
+};
+globalThis.document = doc;
+globalThis.getComputedStyle ??= () => ({ lineHeight: '20px' });
+
+const writeQueue = [];
+const apiCalls = [];
+globalThis.nebula = {
+  invoke: async (channel, payload) => {
+    apiCalls.push({ channel, payload });
+    if (channel === 'sftp:readText') {
+      return { ok: true, data: { path: payload.remotePath, content: 'remote\n', sha256: 'b'.repeat(64), size: 7, mtime: 1, mode: 0o644, eol: 'lf' } };
+    }
+    return writeQueue.shift() || { ok: false, error: 'no queued response' };
+  },
+};
+
+const bodyEl = () => doc.querySelector('#remote-editor-input');
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+function seedDirty(local = 'local\n') {
+  elements.clear();
+  writeQueue.length = 0;
+  apiCalls.length = 0;
+  ed.ed.sessionId = 's1';
+  ed.ed.path = '/home/user/x.conf';
+  ed.ed.baseline = 'remote\n';
+  ed.ed.baselineEol = 'lf';
+  ed.ed.eol = 'lf';
+  ed.ed.sha256 = 'a'.repeat(64);
+  ed.ed.dirty = true;
+  ed.ed.saving = false;
+  ed.ed.loading = false;
+  bodyEl().value = local;
+  bodyEl().selectionStart = local.length;
+  bodyEl().selectionEnd = local.length;
+}
+
+const conflictResp = { ok: true, data: { saved: false, conflict: true, currentSha256: 'c'.repeat(64), message: '远端文件已被修改' } };
+const writeCount = () => apiCalls.filter((c) => c.channel === 'sftp:writeText').length;
+
+test('冲突 → 取消:只写一次,保留脏态与本地内容', async () => {
+  seedDirty();
+  writeQueue.push(conflictResp);
+  const p = ed.saveRemoteEditor();
+  await tick();
+  elements.get('#btn-re-conflict-cancel').onclick();
+  const r = await p;
+  assert.equal(r.conflict, true);
+  assert.equal(r.saved, false);
+  assert.equal(writeCount(), 1, '取消不能再发一次写');
+  assert.equal(ed.ed.dirty, true, '取消后仍是脏态');
+  assert.equal(bodyEl().value, 'local\n');
+});
+
+test('冲突 → 强制覆盖:第二次写带 force:true,成功后清脏态', async () => {
+  seedDirty();
+  writeQueue.push(conflictResp);
+  writeQueue.push({ ok: true, data: { saved: true, conflict: false, sha256: 'd'.repeat(64), size: 6, mtime: 2 } });
+  const p = ed.saveRemoteEditor();
+  await tick();
+  elements.get('#btn-re-conflict-force').onclick();
+  const r = await p;
+  assert.equal(r.saved, true);
+  const writes = apiCalls.filter((c) => c.channel === 'sftp:writeText');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].payload.force, true, '强制覆盖必须带 force');
+  assert.equal(ed.ed.dirty, false);
+  assert.equal(ed.ed.baseline, 'local\n', '基线跟到刚写回的内容');
+  assert.equal(ed.ed.sha256, 'd'.repeat(64));
+});
+
+test('冲突 → 重新加载:按远端内容重置,不写远端', async () => {
+  seedDirty();
+  writeQueue.push(conflictResp);
+  const p = ed.saveRemoteEditor();
+  await tick();
+  elements.get('#btn-re-conflict-reload').onclick();
+  const r = await p;
+  assert.equal(r.reloaded, true);
+  assert.equal(writeCount(), 1, '重新加载不能回写远端');
+  assert.ok(apiCalls.some((c) => c.channel === 'sftp:readText'));
+  assert.equal(ed.ed.baseline, 'remote\n');
+  assert.equal(bodyEl().value, 'remote\n');
+  assert.equal(ed.ed.dirty, false);
+  assert.equal(ed.ed.sha256, 'b'.repeat(64));
+});
+
+test('正文编辑:只刷新命中计数,不抢光标/不改选区(P0 覆写回归)', () => {
+  elements.clear();
+  seedDirty('aXaXa');
+  ed.ed.find = { query: 'a', hits: [0, 2, 4], index: 0, offset: 0, anchor: 0 };
+  ed.bindRemoteEditor();
+  const el = bodyEl();
+  el.selectionStart = 1;
+  el.selectionEnd = 1;
+  for (const fn of el._on.input || []) fn({ target: el, preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual([el.selectionStart, el.selectionEnd], [1, 1], '编辑正文绝不能重设选区');
+  assert.deepEqual(ed.ed.find.hits, [0, 2, 4], '命中集合要跟着新内容刷新');
+  assert.equal(doc.querySelector('#remote-editor-find-hits').textContent, '1/3');
+});
+

@@ -19,6 +19,7 @@ export const ed = {
   sessionId: '',
   path: '',
   baseline: '',
+  baselineEol: 'lf', // 加载时的换行风格:切 LF/CRLF 同样算未保存改动
   sha256: '',
   eol: 'lf',
   mode: 0,
@@ -27,7 +28,10 @@ export const ed = {
   dirty: false,
   saving: false,
   loading: false,
-  find: { query: '', hits: [], index: -1 },
+  // offset = 当前命中的字符偏移(index 只给 x/N 计数用);seq = 加载代次,
+  // 用来丢弃「关窗/换文件之后才回来」的迟到响应
+  find: { query: '', hits: [], index: -1, offset: -1, anchor: 0 },
+  seq: 0,
   lines: 0,
 };
 
@@ -57,8 +61,10 @@ export function lineCount(text) {
   return Math.max(1, text.split('\n').length);
 }
 
-export function isDirty(content) {
-  return content !== ed.baseline;
+/// 脏态 = 内容或回写换行风格与加载态不同。EOL 也是要写回远端的决策,
+/// 只切 LF/CRLF 同样是一次未保存改动 —— 否则保存按钮永远 disabled。
+export function isDirty(content, eol = ed.eol) {
+  return content !== ed.baseline || (eol === 'crlf' ? 'crlf' : 'lf') !== ed.baselineEol;
 }
 
 /// Tab / Shift+Tab:多行选区整体缩进或反缩进,单光标插入两个空格。
@@ -208,7 +214,58 @@ function renderFindHits() {
   const el = $('#remote-editor-find-hits');
   if (!el) return;
   const { query, hits, index } = ed.find;
-  el.textContent = !query ? '' : hits.length ? `${index + 1}/${hits.length}` : '无匹配';
+  el.textContent = !query ? '' : !hits.length ? '无匹配' : `${index + 1}/${hits.length}`;
+}
+
+/// 正文编辑时只刷新命中集合与高亮层,绝不重设选区/抢焦点:否则每敲一个字
+/// 光标都会跳到下一个命中并选中它,下一个字符直接覆写原文(实地破坏编辑)。
+function refreshFindHits() {
+  const { query } = ed.find;
+  if (!query) return;
+  const el = input();
+  const hits = findAll(el.value, query);
+  let idx = hitOrdinal(hits, el.selectionStart);
+  if (idx < 0) idx = hitOrdinal(hits, ed.find.offset); // 光标不在命中里就保留当前那处
+  ed.find.hits = hits;
+  ed.find.index = idx;
+  if (idx >= 0) ed.find.offset = hits[idx];
+  renderFindHits();
+  renderHighlight();
+}
+
+/// 正文高亮层:textarea 失焦时浏览器不渲染自己的选区,所以查找命中的可见性
+/// 必须由这一层提供。它盖在 textarea 之下(文字全透明,只有 mark 背景可见),
+/// 字号/行高/内边距与 .re-input 同源,滚动逐像素同步。
+function renderHighlight() {
+  const layer = $('#remote-editor-highlight');
+  if (!layer) return;
+  const el = input();
+  const { query, hits, index } = ed.find;
+  layer.textContent = '';
+  if (query && hits.length) {
+    const slice = [];
+    const current = index >= 0 ? hits[index] : -1;
+    let pos = 0;
+    for (const start of hits) {
+      if (start > pos) slice.push(document.createTextNode(el.value.slice(pos, start)));
+      const mark = document.createElement('mark');
+      mark.className = start === current ? 're-hit re-hit-current' : 're-hit';
+      mark.textContent = el.value.slice(start, start + query.length);
+      slice.push(mark);
+      pos = start + query.length;
+    }
+    if (pos < el.value.length) slice.push(document.createTextNode(el.value.slice(pos)));
+    layer.append(...slice);
+  }
+  syncHighlightScroll();
+}
+
+function syncHighlightScroll() {
+  const layer = $('#remote-editor-highlight');
+  const el = input();
+  if (!layer || !el) return;
+  layer.scrollTop = el.scrollTop;
+  layer.scrollLeft = el.scrollLeft;
 }
 
 function syncDirty() {
@@ -216,37 +273,60 @@ function syncDirty() {
   if (next === ed.dirty) return;
   ed.dirty = next;
   renderMeta();
+  // 底栏文案必须跟着脏态走:保存后再改一行,底栏不能还挂着「已保存 · 12:30」
+  if (next) setStatus('有未保存的修改');
+  else if (ed.sha256) setStatus('已恢复到已保存的内容');
 }
 
-function jumpToHit(i, stealFocus = false) {
+/// 定位到字符偏移 i(命中起点)。index 存「命中序号」给 x/N 计数,i 是字符
+/// 偏移给选区/滚动用,别混用;零命中也要走到 renderFindHits,否则计数卡旧值。
+function jumpToHit(i) {
   const el = input();
   const q = ed.find.query;
-  if (i < 0 || !q) return;
-  // index 存「命中序号」(给 x/N 计数用),i 是字符偏移(给选区/滚动用),别混用
+  if (!q || i < 0) {
+    ed.find.index = -1;
+    renderFindHits();
+    renderHighlight();
+    return;
+  }
   ed.find.index = hitOrdinal(ed.find.hits, i);
-  if (stealFocus) el.focus();
+  ed.find.offset = i;
   el.setSelectionRange(i, i + q.length);
   // 选区滚动:行号 = 命中前的换行数,按行高折算,避免整份内容重排
   const line = cursorAt(el.value, i).line;
   const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 20;
   el.scrollTop = Math.max(0, (line - 1) * lineHeight - el.clientHeight / 2 + lineHeight);
+  syncHighlightScroll();
   gutter().scrollTop = el.scrollTop;
   renderCursor();
   renderFindHits();
+  renderHighlight();
 }
 
+/// 打开/收起查找条。收起时清理查找态(查询词/命中/高亮一起清):否则残余
+/// query 会让后续正文输入继续按旧查询跑查找逻辑。
 function openFind(show = true) {
   const bar = $('#remote-editor-find');
   if (!bar) return;
-  bar.classList.toggle('hidden', !show);
-  if (show) {
-    // 新一次查找以「打开查找条时的光标」为锚点:之后每敲一个字符都从这个锚点
-    // 重新起算,选区才是完整命中;否则连续输入会一路从上一处命中往后缩。
-    ed.find.anchor = input()?.selectionStart ?? 0;
-    const field = $('#remote-editor-find-input');
-    field.focus();
-    field.select();
-    if (field.value) runFind(false);
+  const field = $('#remote-editor-find-input');
+  if (!show) {
+    bar.classList.add('hidden');
+    if (field) field.value = '';
+    ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: ed.find.anchor };
+    renderFindHits();
+    renderHighlight();
+    return;
+  }
+  bar.classList.remove('hidden');
+  // 新一次查找以「打开查找条时的光标」为锚点:之后每敲一个字符都从这个锚点
+  // 重新起算,选区才是完整命中;否则连续输入会一路从上一处命中往后缩。
+  ed.find.anchor = input()?.selectionStart ?? 0;
+  field.focus();
+  field.select();
+  if (field.value) runFind(false);
+  else {
+    renderFindHits();
+    renderHighlight();
   }
 }
 
@@ -255,8 +335,9 @@ function runFind(back = false) {
   const query = field?.value || '';
   const el = input();
   if (!query) {
-    ed.find = { ...ed.find, query: '', hits: [], index: -1 };
+    ed.find = { ...ed.find, query: '', hits: [], index: -1, offset: -1 };
     renderFindHits();
+    renderHighlight();
     return;
   }
   const hits = findAll(el.value, query);
@@ -265,13 +346,14 @@ function runFind(back = false) {
     ? Math.max(0, el.selectionStart - 1)
     : sameQuery ? el.selectionEnd : (ed.find.anchor ?? el.selectionStart);
   ed.find = { ...ed.find, query, hits, index: -1 };
-  jumpToHit(stepHit(hits, anchor, back ? -1 : 1), !document.activeElement || document.activeElement.id !== 'remote-editor-find-input');
+  jumpToHit(stepHit(hits, anchor, back ? -1 : 1));
 }
 
 /* ---------------- 生命周期 ---------------- */
 
 function reset() {
   ed.baseline = '';
+  ed.baselineEol = 'lf';
   ed.sha256 = '';
   ed.eol = 'lf';
   ed.mode = 0;
@@ -281,7 +363,7 @@ function reset() {
   ed.saving = false;
   ed.loading = false;
   ed.lines = 0;
-  ed.find = { query: '', hits: [], index: -1 };
+  ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: 0 };
   const el = input();
   if (el) {
     el.value = '';
@@ -292,6 +374,7 @@ function reset() {
   const field = $('#remote-editor-find-input');
   if (field) field.value = '';
   renderFindHits();
+  renderHighlight();
   renderMeta();
   renderGutter();
   renderCursor();
@@ -300,19 +383,28 @@ function reset() {
 function applyLoaded(r) {
   ed.path = r.path || ed.path;
   ed.baseline = r.content ?? '';
+  ed.baselineEol = r.eol === 'crlf' ? 'crlf' : 'lf';
   ed.sha256 = r.sha256 || '';
-  ed.eol = r.eol === 'crlf' ? 'crlf' : 'lf';
+  ed.eol = ed.baselineEol;
   ed.mode = Number(r.mode) || 0;
   ed.size = Number(r.size) || 0;
   ed.mtime = Number(r.mtime) || 0;
   ed.loading = false;
   ed.dirty = false;
   ed.lines = 0; // 强制重绘行号
+  // 重新加载/重开都清掉旧的查找态:search 命中是旧内容的偏移,不清会指错位置
+  ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: 0 };
+  const bar = $('#remote-editor-find');
+  if (bar) bar.classList.add('hidden');
+  const field = $('#remote-editor-find-input');
+  if (field) field.value = '';
   const el = input();
   el.value = ed.baseline;
   el.disabled = false;
   el.scrollTop = 0;
   el.setSelectionRange(0, 0);
+  renderFindHits();
+  renderHighlight();
   renderMeta();
   renderGutter();
   renderCursor();
@@ -322,6 +414,10 @@ function applyLoaded(r) {
 
 /// 脏态/保存中的关闭守卫:返回 false 拦住这次关闭(Esc / ✕ / 遮罩同路径)。
 function guardClose() {
+  if (ed.loading) {
+    toast('正在加载远端内容,请稍候', 'error');
+    return false;
+  }
   if (ed.saving) {
     toast('正在保存,请稍候', 'error');
     return false;
@@ -351,14 +447,18 @@ export function isEditorOpen() {
 }
 
 /// 打开内置编辑器。返回 { status, message, code }:
-///   opened      — 弹窗已打开(加载失败时 status 仍是 opened,错误显示在弹窗内)
-///   unsupported — 二进制/超大/非文件:调用方应询问是否改用系统程序打开
-///   failed      — 其它错误(已 toast)
+///   opened      — 弹窗已打开(普通加载失败时 status 仍是 opened,错误显示在弹窗内)
+///   unsupported — 二进制/超大:调用方应询问是否改用系统程序打开(临时副本)
+///   failed      — 缺少参数 / E_NOT_FILE(文件已删除或变成目录):直接报错,不再问系统打开
+///   stale       — 响应回来前弹窗已关闭或已切换文件,调用方不应回写任何状态
 export async function openRemoteEditor({ sessionId, remotePath, name } = {}, { maxBytes } = {}) {
   if (!sessionId || !remotePath) return { status: 'failed', message: '缺少会话或路径' };
   ed.sessionId = sessionId;
   ed.path = remotePath;
   reset();
+  // 代次:关窗/切文件之后才回来的迟到响应一律丢弃(否则会把旧文件内容
+  // 灌进新会话,或把已关的弹窗重新点亮)
+  const seq = ++ed.seq;
   ed.loading = true;
   openModal(MODAL_ID);
   setModalDismissHandler(MODAL_ID, guardClose);
@@ -370,17 +470,26 @@ export async function openRemoteEditor({ sessionId, remotePath, name } = {}, { m
     const payload = { sessionId, remotePath };
     if (maxBytes) payload.maxBytes = maxBytes;
     const r = await api('sftp:readText', payload);
+    if (seq !== ed.seq || !isEditorOpen()) return { status: 'stale' };
     applyLoaded(r);
     return { status: 'opened' };
   } catch (e) {
+    if (seq !== ed.seq || !isEditorOpen()) return { status: 'stale' };
     const code = errorCode(e.message);
     ed.loading = false;
-    if (code) {
-      // 二进制/超大/目录:编辑器对这类目标没有意义,关窗让调用方走系统程序
+    if (code === 'E_BINARY' || code === 'E_TOO_LARGE') {
+      // 只有二进制/超大才值得退回「用系统程序打开(临时副本)」
       forceClose();
       return { status: 'unsupported', code, message: errorText(e.message) };
     }
+    if (code === 'E_NOT_FILE') {
+      // 文件已删除/变成目录:临时副本路线没有意义,直接报错(不进 unsupported)
+      forceClose();
+      toast(`无法在线编辑:${errorText(e.message)}`, 'error');
+      return { status: 'failed', code, message: errorText(e.message) };
+    }
     el.disabled = true;
+    renderMeta();
     setStatus(`加载失败:${errorText(e.message)}`, 'error');
     toast('读取远端文件失败:' + errorText(e.message), 'error');
     return { status: 'opened', message: e.message };
@@ -415,6 +524,7 @@ export async function saveRemoteEditor({ force = false } = {}) {
       return { saved: false, conflict: true };
     }
     ed.baseline = el.value = content;
+    ed.baselineEol = ed.eol;
     ed.sha256 = r.sha256 || '';
     ed.size = Number(r.size) || content.length;
     ed.mtime = Number(r.mtime) || ed.mtime;
@@ -439,8 +549,8 @@ function askConflictChoice() {
     const modal = $(CONFLICT_ID);
     if (!modal) return resolve('cancel');
     const done = (val) => {
-      setModalDismissHandler(modal, null);
-      closeModal(modal);
+      setModalDismissHandler(CONFLICT_ID, null);
+      closeModal(CONFLICT_ID);
       resolve(val);
     };
     const onForce = () => done('force');
@@ -455,17 +565,37 @@ function askConflictChoice() {
   });
 }
 
-/// 冲突后「重新加载远端最新内容」:丢弃本地编辑,按远端当前内容重置基线。
-export async function reloadRemoteEditor() {
-  if (!ed.path) return { saved: false };
+/// 「重新加载远端最新内容」:按远端当前内容重置基线并丢弃本地编辑。
+/// confirmDirty=true 时(用户主动点按钮)脏态必须先二次确认;冲突弹窗里
+/// 用户已经选过「重新加载」,那条路径不再问一遍。
+export async function reloadRemoteEditor({ confirmDirty = false } = {}) {
+  if (!ed.path) return { reloaded: false };
+  // 防重入:保存中/加载中再点会并发读同一路径,后到的响应覆盖先到的状态
+  if (ed.saving || ed.loading) return { reloaded: false, busy: true };
+  if (confirmDirty && ed.dirty) {
+    const ok = await askConfirm('重新加载会丢弃本地未保存的修改。确定继续?', {
+      title: '重新加载远端内容',
+      okText: '丢弃修改并重载',
+      cancelText: '继续编辑',
+      danger: true,
+    });
+    if (!ok) return { reloaded: false, cancelled: true };
+  }
+  const seq = ++ed.seq;
+  ed.loading = true;
+  renderMeta();
   setStatus('重新加载远端内容…');
   try {
     const r = await api('sftp:readText', { sessionId: ed.sessionId, remotePath: ed.path });
+    if (seq !== ed.seq || !isEditorOpen()) return { reloaded: false, stale: true };
     applyLoaded(r);
     setStatus('已重新加载远端最新内容', 'success');
     toast('已重新加载远端最新内容', 'success');
     return { reloaded: true };
   } catch (e) {
+    if (seq !== ed.seq || !isEditorOpen()) return { reloaded: false, stale: true };
+    ed.loading = false;
+    renderMeta();
     setStatus(`重新加载失败:${errorText(e.message)}`, 'error');
     toast('重新加载失败:' + errorText(e.message), 'error');
     return { reloaded: false };
@@ -488,9 +618,15 @@ export function bindRemoteEditor() {
       syncDirty();
       renderGutter();
       renderCursor();
-      if (ed.find.query) runFind(false);
+      // 正文编辑只刷新命中计数/高亮层,**绝不重设选区或抢焦点**:否则每敲一个
+      // 字符光标都会被拉去选中下一个命中,下一个字符直接覆写原文。
+      refreshFindHits();
     });
-    el.addEventListener('scroll', () => { gutter().scrollTop = el.scrollTop; });
+    el.addEventListener('scroll', () => {
+      const g = gutter();
+      if (g) g.scrollTop = el.scrollTop;
+      syncHighlightScroll();
+    });
     el.addEventListener('click', renderCursor);
     el.addEventListener('keyup', renderCursor);
     el.addEventListener('select', renderCursor);
@@ -505,29 +641,40 @@ export function bindRemoteEditor() {
           el.setSelectionRange(r.start, r.end);
           syncDirty();
           renderGutter();
+          refreshFindHits();
         } else {
           el.setSelectionRange(r.start, r.end);
         }
         renderCursor();
-        return;
       }
-      // Cmd/Ctrl+S 保存、Cmd/Ctrl+F 查找:keydown 在 modal 层拦截也够,但焦点在
-      // textarea 时事件不会冒泡到 window 快捷键表,必须在这里就地处理。
+      // Cmd/Ctrl+S / Cmd/Ctrl+F 统一由 modal 层的 keydown 处理(焦点在查找框、
+      // 按钮、正文任意子节点都能生效),这里不再各自拦截。
+    });
+    // 快捷键绑在弹窗层而不是 textarea:F 在查找框里、S 在按钮上同样要生效
+    modal.addEventListener('keydown', (e) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && !e.altKey && (e.key === 's' || e.key === 'S')) {
+      if (!mod || e.altKey) return;
+      const key = String(e.key || '').toLowerCase();
+      if (key === 's') {
         e.preventDefault();
         e.stopPropagation();
         saveRemoteEditor();
-      } else if (mod && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-        e.preventDefault();
-        e.stopPropagation();
+        return;
+      }
+      if (key !== 'f') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const bar = $('#remote-editor-find');
+      if (bar && !bar.classList.contains('hidden')) {
+        const field = $('#remote-editor-find-input');
+        field.focus();
+        field.select();
+      } else {
         openFind(true);
       }
-      // Enter / Esc 在查找框内由 core 的 Esc 分层(setModalEscapeHandler)与
-      // #remote-editor-find-input 自己的 keydown 处理,这里不再转发。
     });
     $('#btn-re-save').addEventListener('click', () => saveRemoteEditor());
-    $('#btn-re-reload').addEventListener('click', () => reloadRemoteEditor());
+    $('#btn-re-reload').addEventListener('click', () => reloadRemoteEditor({ confirmDirty: true }));
     $('#btn-re-find').addEventListener('click', () => {
       openFind($('#remote-editor-find').classList.contains('hidden'));
     });
@@ -539,10 +686,8 @@ export function bindRemoteEditor() {
       if (e.key === 'Enter') {
         e.preventDefault();
         runFind(e.shiftKey);
-      } else if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-        e.preventDefault();
-        e.target.select();
       }
+      // Cmd/Ctrl+F 由 modal 层处理(查找框已开时把焦点留在框内并全选)
     });
     // Esc 分层:查找条打开时先收查找条(焦点回到正文),再按一次才是脏态守卫。
     setModalEscapeHandler(MODAL_ID, () => {
@@ -554,8 +699,10 @@ export function bindRemoteEditor() {
     });
     $('#remote-editor-eol').addEventListener('change', (e) => {
       ed.eol = e.target.value === 'crlf' ? 'crlf' : 'lf';
-      // 换行风格只影响回写,内容不变;此处不改脏态
-      setStatus(`保存时按 ${ed.eol === 'crlf' ? 'CRLF' : 'LF'} 写回`);
+      // 换行风格也是要写回远端的决策:切了就进入脏态(否则保存按钮永远 disabled)
+      syncDirty();
+      renderMeta();
+      if (!ed.dirty) setStatus(`保存时按 ${ed.eol === 'crlf' ? 'CRLF' : 'LF'} 写回`);
     });
     const closeBtn = $('#btn-re-close');
     if (closeBtn) closeBtn.setAttribute('data-modal-close', ''); // 头部 ✕ 走全局 closeModal(内含脏态闸门)

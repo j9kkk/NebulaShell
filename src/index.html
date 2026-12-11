@@ -1505,7 +1505,7 @@
         <span id="remote-editor-dirty" class="re-dirty hidden" title="有未保存的修改" aria-label="有未保存的修改">●</span>
         <span class="spacer"></span>
         <span class="re-meta">
-          <span id="remote-editor-size" class="muted small-note">—</span>
+          <span id="remote-editor-size" class="re-note">—</span>
           <span id="remote-editor-mode" class="re-mode"></span>
           <select id="remote-editor-eol" class="inp re-eol" aria-label="保存时的换行风格" title="保存时的换行风格">
             <option value="lf">LF</option>
@@ -1528,12 +1528,15 @@
       </div>
       <div class="re-body">
         <div id="remote-editor-gutter" class="re-gutter" aria-hidden="true"></div>
-        <textarea id="remote-editor-input" class="re-input" spellcheck="false" wrap="off" aria-label="远端文件内容" autocomplete="off"></textarea>
+        <div class="re-edit">
+          <div id="remote-editor-highlight" class="re-highlight" aria-hidden="true"></div>
+          <textarea id="remote-editor-input" class="re-input" spellcheck="false" wrap="off" aria-label="远端文件内容" autocomplete="off"></textarea>
+        </div>
       </div>
       <div class="modal-actions modal-foot re-foot">
         <span id="remote-editor-status" class="re-status">就绪</span>
         <span class="spacer"></span>
-        <span id="remote-editor-cursor" class="re-cursor muted small-note">行 1,列 1</span>
+        <span id="remote-editor-cursor" class="re-cursor re-note">行 1,列 1</span>
       </div>
     </div>
   </div>

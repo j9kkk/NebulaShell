@@ -969,9 +969,7 @@ pub async fn write_text(
     if remote_path.trim().is_empty() {
         return Err(editor_err(E_NOT_FILE, "缺少远端路径"));
     }
-    let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("缺少 expectedSha256:保存必须带读出时的文件哈希".into());
-    };
+    let expected = expected_sha256.map(str::trim).filter(|s| !s.is_empty());
     let meta = sftp
         .metadata(remote_path)
         .await
@@ -980,36 +978,43 @@ pub async fn write_text(
         return Err(editor_err(E_NOT_FILE, "目录不支持在线编辑"));
     }
     let mode = meta.permissions.unwrap_or(0o644) & 0o7777;
-    // 并发校验用原始字节哈希(与 readText 返回的 sha256 同源)
-    let mut file = sftp
-        .open(remote_path)
-        .await
-        .map_err(|e| editor_err(E_NOT_FILE, format!("打开远端文件失败: {e}")))?;
-    let mut current: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut chunk)
+    // 并发校验用原始字节哈希(与 readText 返回的 sha256 同源)。force 直接跳过
+    // 这次读取:远端可能已被别人扩成 >硬上限,读全量既白花内存,又会把「强制
+    // 覆盖」拦成 E_TOO_LARGE —— 而 force 的语义本来就不需要比对当前内容。
+    if !force {
+        let Some(expected) = expected else {
+            return Err("缺少 expectedSha256:保存必须带读出时的文件哈希".into());
+        };
+        let mut file = sftp
+            .open(remote_path)
             .await
-            .map_err(|e| format!("读取远端文件失败: {e}"))?;
-        if n == 0 {
-            break;
+            .map_err(|e| editor_err(E_NOT_FILE, format!("打开远端文件失败: {e}")))?;
+        let mut current: Vec<u8> = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("读取远端文件失败: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if current.len() as u64 + n as u64 > EDIT_MAX_LIMIT_BYTES {
+                return Err(editor_err(
+                    E_TOO_LARGE,
+                    format!("文件超过在线编辑上限 {}", fmt_mib(EDIT_MAX_LIMIT_BYTES)),
+                ));
+            }
+            current.extend_from_slice(&chunk[..n]);
         }
-        if current.len() as u64 + n as u64 > EDIT_MAX_LIMIT_BYTES {
-            return Err(editor_err(
-                E_TOO_LARGE,
-                format!("文件超过在线编辑上限 {}", fmt_mib(EDIT_MAX_LIMIT_BYTES)),
-            ));
+        drop(file);
+        let current_sha = sha256_of(&current);
+        if current_sha != expected.to_ascii_lowercase() {
+            return Ok(json!({
+                "saved": false, "conflict": true, "currentSha256": current_sha,
+                "message": "远端文件已被修改",
+            }));
         }
-        current.extend_from_slice(&chunk[..n]);
-    }
-    drop(file);
-    let current_sha = sha256_of(&current);
-    if !force && current_sha != expected.to_ascii_lowercase() {
-        return Ok(json!({
-            "saved": false, "conflict": true, "currentSha256": current_sha,
-            "message": "远端文件已被修改",
-        }));
     }
     // 前端内容恒为 \n;先规范化再还原,粘贴进别的换行风格也不会叠成 \r\r\n
     let payload = restore_newlines(&normalize_newlines(content), eol.unwrap_or("lf"));
