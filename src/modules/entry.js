@@ -11,7 +11,7 @@ import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } fro
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
-import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, compactThread, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, discardModelConfigDraft, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, selectAiReasoningEffort, redactComposerDraft, redactTextViaIpc, takePendingSecretSend, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
+import { addManualAiModel, aiDiagnose, aiFinishHolder, aiMarkNewContent, aiSend, aiSealThinking, aiShowThinking, aiStickScroll, aiTestConnection, aiTouchRequest, appendToThreadView, bindAiCodeActions, bindAiScroll, clearBubbleState, closeAiDrawer, closeContextPopover, closeModelConfigModal, closeModelMenu, closeModelPicker, confirmModelPicker, cycleAiReasoningEffort, delayCloseContextPopover, discardModelConfigDraft, ensureDefaultAiThread, fetchAiModels, fillPreset, filterModelPicker, findRequestHolder, flushThinking, hideAiChipWarn, isAiDrawerOpen, loadAiThreadsFromDisk, markBubbleStreaming, movePickerSelection, newAiThread, onAiApiKeyInput, onAiEndpointChange, openAiBubbleMenu, openContextPopover, openDrawerMoreMenu, openDrawerFilterMenu, openModelMenu, pickerSelectAll, selectAiReasoningEffort, redactComposerDraft, redactTextViaIpc, runManualCompact, takePendingSecretSend, refreshAiModels, refreshSecretGuard, refreshThreadUi, renderAiDrawer, renderAiMessage, renderModelReasoning, renderModelSwitch, requestBatchDelete, requestClearAiThread, requestDeleteAiThread, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, setAiBody, setAiBusy, setAiDrawerFilter, setBatchMode, stopAiGeneration, switchAiThread, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleAiDrawer, toggleContextPopover, togglePickerFocus, updateAiContextIndicator, updateModelEffortBadge } from './ai.js';
 import { referenceHostPaths, referenceMetricsForHost, referenceTerminalText } from './ai-reference.js';
 import {
   clickFromMenu, closeModeMenu, closeTargetMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown,
@@ -948,14 +948,8 @@ export function bindEvents() {
   });
   ctxPopover?.addEventListener('mouseenter', () => openContextPopover());
   ctxPopover?.addEventListener('mouseleave', () => delayCloseContextPopover(200));
-  // 浮层底部的「立即压缩较早对话」:空闲态才可点(按钮 disabled 由 updateAiContextIndicator 同步)
-  $('#ai-ctx-compact')?.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    const th = activeAiThread();
-    if (!th || threadBusy(th)) return;
-    const ok = await compactThread(th);
-    if (!ok) toast('当前对话还没有可压缩的较早轮次', 'info');
-  });
+  // 浮层底部的「立即压缩较早对话」旧入口已下线:压缩走 `/compact` 斜杠指令
+  // (浮层选中即执行,或在输入框直接输入 /compact),这里不再挂任何按钮监听。
 
   // 发送/停止同钮:空闲时发送,流式期间点击中止当前生成。
   $('#ai-send').addEventListener('click', () => (state.aiReq || threadBusy(activeAiThread()) ? stopAiGeneration() : aiSend()));
@@ -968,6 +962,10 @@ export function bindEvents() {
     },
     getScopeHosts: () => getScopeMentionHosts(),
     onOpenScope: () => $('#ai-scope-trigger')?.click(),
+    // 动作型斜杠指令:选中即执行(清掉 `/...` 片段),不往输入框填模板。
+    onSlashAction: (cmd) => {
+      if (cmd?.id === 'compact') runManualCompact();
+    },
     // D2-1 入口 3：`@主机:/路径` 二段补全。`@主机` 后敲 `:` 即自动吞空格并拉 sftp:list。
     getHostByLabel: (label) => {
       const key = String(label || '').trim();

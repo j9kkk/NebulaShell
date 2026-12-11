@@ -40,17 +40,64 @@ function claudeSpec(mid) {
   return { context: 200000, output: thinking ? 64000 : 8192, thinking };
 }
 
-const EFFORT_4 = {
+/// 通用 `reasoning_effort` 映射表:覆盖 Codex / Claude Code 里常见的全部档位。
+/// 只作为「没有供应商映射」时的兜底 —— 上游给了自定义 key 就以键名直接下发。
+const EFFORT_MAPPING = {
+  minimal: { reasoning_effort: 'minimal' },
   low: { reasoning_effort: 'low' },
   medium: { reasoning_effort: 'medium' },
   high: { reasoning_effort: 'high' },
+  xhigh: { reasoning_effort: 'xhigh' },
+  max: { reasoning_effort: 'max' },
+  ultra: { reasoning_effort: 'ultra' },
 };
 
+/// Anthropic Claude 的思考预算表(thinking.budget_tokens)。
+/// 数值取自 Claude Code / Codex 的档位习惯:低 2K → 极致 64K。
 const THINKING_BUDGETS = {
   low: { thinking: { type: 'enabled', budget_tokens: 2048 } },
   medium: { thinking: { type: 'enabled', budget_tokens: 8192 } },
   high: { thinking: { type: 'enabled', budget_tokens: 16384 } },
+  xhigh: { thinking: { type: 'enabled', budget_tokens: 24576 } },
+  max: { thinking: { type: 'enabled', budget_tokens: 32768 } },
+  ultra: { thinking: { type: 'enabled', budget_tokens: 65536 } },
 };
+
+/// 「关闭思考」的档位键:这些档位本来就不发任何参数,不需要(也不该有)映射。
+const OFF_LEVELS = new Set(['disabled', 'off', 'none']);
+
+/// 判断某个协议/模型族是否走 Anthropic 的 thinking 预算参数。
+/// 参数既可以是协议名(`anthropic`)也可以是模型 ID(`claude-opus-5-5`)。
+function usesThinkingBudget(protocol) {
+  return /anthropic|claude/i.test(String(protocol ?? ''));
+}
+
+/// 从已有映射反推协议族:用 thinking 预算的映射只可能来自 Anthropic 家族。
+function protocolOfMapping(mapping) {
+  if (!mapping || typeof mapping !== 'object') return '';
+  for (const value of Object.values(mapping)) {
+    if (value && typeof value === 'object' && value.thinking) return 'anthropic';
+  }
+  return 'openai';
+}
+
+/// 补映射时该走哪套默认值。优先级:
+/// 1. 已有映射显式含 `thinking` → 一定是 Anthropic 家族(手写映射是权威的);
+/// 2. 调用方给了协议名/模型 ID → 按它判定(`claude-*` 未命中版本正则时也能走预算表);
+/// 3. 都没有 → 从映射自身反推。
+function protocolForMapping(mapping, protocol = '') {
+  if (protocolOfMapping(mapping) === 'anthropic') return 'anthropic';
+  return protocol || protocolOfMapping(mapping);
+}
+
+/// 单档位的默认请求参数。Anthropic 家族走 thinking 预算表;表外的自造档位
+/// 没有可查的预算,按中档补齐 —— 给 Anthropic 发 `reasoning_effort` 只会被拒。
+function defaultParamsFor(level, protocol) {
+  const key = String(level ?? '').trim();
+  if (!key || OFF_LEVELS.has(key.toLowerCase())) return null;
+  if (usesThinkingBudget(protocol)) return THINKING_BUDGETS[key] || THINKING_BUDGETS.medium;
+  return { reasoning_effort: key };
+}
 
 export function inferModelDefaults(modelId, rawContext, isVision) {
   const mid = String(modelId || '').toLowerCase();
@@ -77,13 +124,13 @@ export function inferModelDefaults(modelId, rawContext, isVision) {
     maxOutput = 384000;
     levels = ['disabled', 'low', 'medium', 'high'];
     defaultLevel = 'medium';
-    mapping = EFFORT_4;
+    mapping = EFFORT_MAPPING;
   } else if (glm) {
     contextWindow = rawContext ? Number(rawContext) : glm.context;
     maxOutput = glm.output;
     levels = ['disabled', 'low', 'medium', 'high'];
     defaultLevel = 'disabled';
-    mapping = EFFORT_4;
+    mapping = EFFORT_MAPPING;
   } else if (claude) {
     contextWindow = rawContext ? Number(rawContext) : claude.context;
     maxOutput = claude.output;
@@ -97,7 +144,7 @@ export function inferModelDefaults(modelId, rawContext, isVision) {
     maxOutput = 100000;
     levels = ['disabled', 'low', 'medium', 'high'];
     defaultLevel = 'medium';
-    mapping = EFFORT_4;
+    mapping = EFFORT_MAPPING;
   } else if (mid.includes('qwen') && (mid.includes('plus') || mid.includes('max') || mid.includes('turbo'))) {
     contextWindow = rawContext ? Number(rawContext) : 131072;
     maxOutput = 8192;
@@ -161,6 +208,9 @@ export function normModel(m) {
   const upstreamDefault = m.effortDefault ? String(m.effortDefault) : '';
 
   let reasoning = m.reasoning;
+  // 补映射时用的协议/模型族:上游条目可能带 protocol(端点协议),
+  // 没带就按模型 ID 判 —— 否则 claude-* 未命中版本正则时会被误填 reasoning_effort。
+  const mappingProtocol = m.protocol || id;
   if (!reasoning || typeof reasoning !== 'object') {
     // 没有用户自定义:上游有档位就用上游的,否则用按 ID 推导的。
     if (upstreamLevels.length) {
@@ -170,13 +220,19 @@ export function normModel(m) {
           ? upstreamDefault
           : upstreamLevels[0],
         // 档位名由上游给,但"哪个档位对应什么请求参数"仍按 ID 规律映射;
-        // 映射里没有的档位不发额外参数(等同于模型自身默认行为)。
-        mapping: inferred.reasoning.mapping,
+        // 上游新增的档位(minimal / xhigh / max / ultra)也要补齐,否则选中后
+        // 「什么参数都不发」= 档位形同虚设。已有映射项原样保留。
+        mapping: ensureLevelsMapping(inferred.reasoning.mapping, upstreamLevels, mappingProtocol),
         labels: {},
         source: 'upstream',
       };
     } else {
-      reasoning = { ...inferred.reasoning, labels: {} };
+      // 推导出来的档位同理兜一层:表里每一档都必须能真的发出参数。
+      reasoning = {
+        ...inferred.reasoning,
+        mapping: ensureLevelsMapping(inferred.reasoning.mapping, inferred.reasoning.levels, mappingProtocol),
+        labels: {},
+      };
     }
   } else {
     reasoning = {
@@ -379,16 +435,19 @@ export function resolveReasoningParams(model, effort) {
   return params;
 }
 
-/// 内置中文名:只覆盖语义已固定的通用档位。
-/// 上游自造的档位(如 xhigh)没有出版中文名 → 回退原始 key,不编造译名。
+/// 内置中文名:覆盖 Codex / Claude Code 体系里语义已固定的通用档位。
+/// 只认这些键;真正自定义的档位(如 `smart`)仍回退原始 key,不编造译名。
 const REASONING_LEVEL_BUILTIN_LABELS = {
   disabled: '关闭',
   off: '关闭',
   none: '关闭',
+  minimal: '极低',
   low: '低',
   medium: '中',
   high: '高',
+  xhigh: '超高',
   max: '最高',
+  ultra: '极致',
 };
 
 /// 内置中文名(没有则返回空串)。用于配置弹窗的占位提示 —— 让用户看到
@@ -440,12 +499,30 @@ export function commitReasoningLabels(levels, draftLabels) {
 
 /// 手动新增档位时必须保证请求映射存在,否则该档位「选中了却不发参数」。
 /// 已有映射原样保留(用户手写的 effort 值优先),只补缺失的 key。
-export function ensureLevelMapping(mapping, level) {
+///
+/// `protocol` 可传协议名(`anthropic` / `openai`)或模型 ID(`claude-opus-5-5`):
+/// Anthropic 家族按 thinking 预算表补齐,其余按 `{ reasoning_effort: key }`。
+/// 双参调用保持兼容(按非 Anthropic 处理);「关闭」类档位不发参数,不补映射。
+export function ensureLevelMapping(mapping, level, protocol = '') {
   const base = mapping && typeof mapping === 'object' && !Array.isArray(mapping) ? mapping : {};
   const out = { ...base };
   const key = String(level ?? '').trim();
   if (!key) return out;
   if (Object.prototype.hasOwnProperty.call(out, key)) return out;
-  out[key] = { reasoning_effort: key };
+  const params = defaultParamsFor(key, protocol);
+  if (!params) return out;
+  out[key] = params;
+  return out;
+}
+
+/// 整份档位表补齐:上游给了 `effortLevels`(如 `['low','medium','xhigh']`)或
+/// 按 ID 推导时,表里每个档位都要能真的发出参数 —— 少一条映射就等于该档位
+/// 选中后什么也不发生。已有映射(含用户手写值)原样保留。
+export function ensureLevelsMapping(mapping, levels, protocol = '') {
+  let out = mapping && typeof mapping === 'object' && !Array.isArray(mapping) ? { ...mapping } : {};
+  const proto = protocolForMapping(out, protocol);
+  for (const level of Array.isArray(levels) ? levels : []) {
+    out = ensureLevelMapping(out, level, proto);
+  }
   return out;
 }

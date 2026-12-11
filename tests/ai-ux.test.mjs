@@ -729,6 +729,71 @@ test('model discovery response from a previous endpoint cannot overwrite new dra
   assert.ok(!state.aiModels.some((m) => m.id === 'closed-model'));
 });
 
+test('model fetch button enters a loading state and always leaves it', async () => {
+  const pending = [deferred(), deferred(), deferred()];
+  let fetchCount = 0;
+  const { ai, $ } = await setup((channel) => channel === 'ai:models' ? pending[fetchCount++].promise : null);
+  const btn = $('#btn-ai-fetch-models');
+  ai.openAiSettings();
+
+  // 1) 请求发出即进入执行态
+  const first = ai.fetchAiModels();
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.classList.contains('is-loading'), true);
+  assert.equal(btn.getAttribute('aria-busy'), 'true');
+  pending[0].resolve([{ id: 'model-a' }]);
+  await first;
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+
+  // 2) 在途切端点:立刻复位,旧请求返回后不得把旋转态带回来
+  const second = ai.fetchAiModels();
+  assert.equal(btn.classList.contains('is-loading'), true);
+  $('#ai-baseurl').value = 'https://other.example/v1';
+  ai.onAiEndpointChange();
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+  pending[1].resolve([{ id: 'stale-model' }]);
+  await second;
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+
+  // 3) 在途关弹窗:同样立刻复位且不被旧请求回写
+  $('#ai-apikey').value = 'fresh-key';
+  const third = ai.fetchAiModels();
+  assert.equal(btn.classList.contains('is-loading'), true);
+  ai.closeAiSettings();
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+  pending[2].resolve([{ id: 'closed-model' }]);
+  await third;
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+});
+
+test('model config modal fills mappings from the unsaved protocol draft', async () => {
+  const { ai, $, state } = await setup();
+  state.settings.ai = {
+    provider: 'custom', protocol: 'openai', baseUrl: 'https://saved.example/v1',
+    model: 'my-sonnet-4', models: ['my-sonnet-4'], apiKeySet: true,
+  };
+  ai.openAiSettings();
+  // 协议下拉已切到 anthropic,但用户还没点保存:补映射必须按草稿走 thinking 预算
+  $('#ai-protocol').value = 'anthropic';
+  ai.openModelConfigModal('my-sonnet-4');
+  ai.addEditingReasoningLevel('xhigh');
+  ai.saveModelConfigModal();
+  const saved = state.aiSelected.find((m) => m.id === 'my-sonnet-4');
+  assert.ok(saved, '模型应已落盘');
+  // vm 内创建的对象跨 realm,比较前先转成同 realm 的纯数据
+  const mapped = JSON.parse(JSON.stringify(saved.reasoning.mapping.xhigh));
+  assert.deepEqual(mapped, { thinking: { type: 'enabled', budget_tokens: 24576 } });
+  assert.equal(mapped.reasoning_effort, undefined);
+});
+
 test('terminal noise and untrusted Markdown rendering remain unchanged', async () => {
   const { ai } = await setup();
   assert.equal(ai.stripTerminalNoise('\x1b[31merror\x1b[0m\x1b]0;title\x07\nnext'), 'error\nnext');
@@ -2540,20 +2605,45 @@ test('P1 双轨持久化：用户/助手消息进 entries，脏会话走 ai:thre
   assert.equal(state.aiThreads.has(th.id), false);
 });
 
-test('D1-6 上下文浮层手动压缩按钮:流式运行中禁用,空闲恢复', async () => {
-  const { ai, $, state } = await setup();
-  const th = ai.createAiThread({ title: '压缩' });
-  state.activeThreadId = th.id;
-  const btn = $('#ai-ctx-compact');
+test('D1-6 压缩改走 `/compact` 斜杠指令:旧浮层按钮已移除,直接输入被拦成命令', async () => {
+  // 静态契约:上下文浮层底部那枚「立即压缩较早对话」按钮已随斜杠指令上线删除
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.ok(!html.includes('ai-ctx-compact'), '旧手动压缩按钮已从 index.html 移除');
 
-  ai.updateAiContextIndicator();
-  assert.equal(btn.disabled, false, '空闲态可点');
+  const { ai, $, state, calls, composer, toasts } = await setup();
+  const th = ai.ensureDefaultAiThread();
 
+  // 1. 历史还不够长:只给提示,绝不把指令当消息发给模型
+  th.history.push({ role: 'user', content: 'only one' });
+  composer.setComposerText('  /COMPACT  ', $('#ai-input'));
+  await ai.aiSend();
+  assert.equal(composer.getComposerText($('#ai-input')), '', '指令被消费后输入框清空(大小写/空格都认)');
+  assert.equal(calls.filter((c) => c.channel === 'ai:chat').length, 0, '`/compact` 不会被当成普通消息发出');
+  assert.ok(toasts.some((t) => /还没有可压缩的较早轮次/.test(t.message)), '给出「没得压缩」的提示');
+
+  // 2. 忙碌态不硬压:提示生成结束后再压
   th.req = { id: 'busy' };
-  ai.updateAiContextIndicator();
-  assert.equal(btn.disabled, true, '流式运行中禁用');
-  assert.match(btn.title, /生成结束/);
+  composer.setComposerText('/compact', $('#ai-input'));
+  await ai.aiSend();
+  assert.ok(toasts.some((t) => /生成结束后才能压缩较早对话/.test(t.message)), '忙碌态给出可执行提示');
+  assert.equal(calls.filter((c) => c.channel === 'ai:chat').length, 0, '忙碌态也不会外发指令');
   th.req = null;
+
+  // 3. 有可压缩轮次:指令直接触发压缩,历史被摘要替换
+  th.history = [];
+  fillHistory(ai, th, { turns: 6 });
+  const before = th.history.length;
+  composer.setComposerText('/compact', $('#ai-input'));
+  const sent = ai.aiSend();
+  const summaryReq = state.aiReq;
+  assert.ok(summaryReq, '压缩请求占住会话');
+  summaryReq.acc = '用户排查了磁盘,发现 /var 占用 90%。';
+  ai.aiFinishHolder({ requestId: summaryReq.id, finishReason: 'stop' });
+  await sent;
+  assert.ok(th.history.length < before, '较早轮次被摘要替换');
+  assert.match(th.history[0].content, /此前对话摘要/);
+  assert.equal(calls.filter((c) => c.channel === 'ai:chat').length, 1, '只有摘要请求,没有把 /compact 发出去');
+  assert.match(calls.filter((c) => c.channel === 'ai:chat')[0].payload.messages[0].content, /对话压缩器/);
 });
 
 test('#rp-diag-ai:诊断请求携带 #rp-diag-raw 原始错误快照', async () => {

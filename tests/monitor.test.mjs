@@ -331,6 +331,33 @@ test('renderMonitorDrawer 在无活动会话时显示空态并隐藏指标卡与
   assert.equal(getEl('rp-mon-dot').classList.contains('hidden'), true);
 });
 
+test('renderMonitorDrawer 无采样数据时端点圆点按可见性隐藏(不靠负坐标溢出卡片)', async () => {
+  const { mod, state, getEl } = await createMonitorModule();
+  // 连着但还没采到数据:四张指标卡都在,曲线与端点都是空的 ——
+  // 旧实现把端点画在 (-10,-10) 靠 overflow:visible 漏到卡片左边框外,
+  // 还被 preserveAspectRatio=none 拉成横椭圆。空态必须显式隐藏。
+  state.sessions.set('sess-1', {
+    sessionId: 'sess-1',
+    status: 'connected',
+    host: { name: 'web-prod-01', username: 'root', host: '10.0.1.11', port: 22 },
+  });
+  state.metricHistory.set('sess-1', { cpu: [], mem: [], rx: [], tx: [] });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-empty').classList.contains('hidden'), true, '已连接不是空态');
+  assert.equal(getEl('rp-mon-cards').classList.contains('hidden'), false);
+  assert.equal(getEl('rp-mon-cpu-line').getAttribute('d'), '', '无数据时曲线为空');
+  for (const id of ['rp-mon-cpu-pt', 'rp-mon-mem-pt', 'rp-mon-net-rx-pt', 'rp-mon-net-tx-pt']) {
+    assert.equal(getEl(id).getAttribute('visibility'), 'hidden', `${id} 无数据时必须隐藏`);
+    assert.equal(getEl(id).getAttribute('cx'), '-10', `${id} 坐标同时清回原点`);
+  }
+  // 初始 HTML 也必须是「不可见」而不是靠负坐标:首帧还没跑 plot 时也不能漏点
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  for (const id of ['rp-mon-cpu-pt', 'rp-mon-mem-pt', 'rp-mon-net-rx-pt', 'rp-mon-net-tx-pt']) {
+    const tag = html.match(new RegExp(`<circle id="${id}"[^>]*>`))?.[0] || '';
+    assert.match(tag, /visibility="hidden"/, `${id} 初始标记必须带 visibility="hidden"`);
+  }
+});
+
 test('renderMonitorDrawer 在已连接采样下渲染四张指标卡、磁盘可用量与防裁切曲线端点', async () => {
   const { mod, state, getEl } = await createMonitorModule();
   state.sessions.set('sess-1', {
@@ -376,6 +403,10 @@ test('renderMonitorDrawer 在已连接采样下渲染四张指标卡、磁盘可
   assert.ok(getEl('rp-mon-cpu-line').getAttribute('d').startsWith('M '));
   const cpuDotX = Number(getEl('rp-mon-cpu-pt').getAttribute('cx'));
   assert.ok(cpuDotX > 0 && cpuDotX <= 255, `实时端点 cx(${cpuDotX}) 应留出右侧内边距防裁切`);
+  // 有数据后端点必须重新可见:隐藏只属于空态,不能把正常态的端点也吃掉
+  for (const id of ['rp-mon-cpu-pt', 'rp-mon-mem-pt', 'rp-mon-net-rx-pt', 'rp-mon-net-tx-pt']) {
+    assert.equal(getEl(id).getAttribute('visibility'), 'visible', `${id} 有数据时必须可见`);
+  }
 });
 
 test('renderMonitorDrawer 在断开态呈现双层诊断卡并同步页签红点', async () => {

@@ -257,7 +257,7 @@
               <span class="ai-thread-dot" aria-hidden="true"></span>
             </button>
             <span class="spacer"></span>
-            <button id="ai-thread-new" class="ai-subbar-new" type="button" title="新建 AI 对话" data-title="新建 AI 对话(%1)" data-accel="ai.newThread" aria-label="新建 AI 对话"><span class="mi" data-icon="plus"></span></button>
+            <button id="ai-thread-new" class="ai-subbar-new" type="button" title="新建 AI 对话" data-title="新建 AI 对话(%1)" data-accel="ai.newThread" aria-label="新建 AI 对话"><span class="mi" data-icon="squarePen"></span></button>
           </div>
           <!-- 会话管理抽屉:唯一的对话切换与管理入口（已合并原顶部独立下拉条，释放消息阅读高度）
                顶栏只留 2 钮：左侧「← 返回对话」+ 右侧「⋯ 更多管理」，新建走上面的会话标题条 -->
@@ -502,7 +502,7 @@
                     <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
                     <path id="rp-mon-cpu-area" fill="url(#rp-cpu-grad)" d="" />
                     <path id="rp-mon-cpu-line" class="rp-mon-line rp-mon-line-cpu" d="" />
-                    <circle id="rp-mon-cpu-pt" class="rp-mon-pt rp-mon-pt-cpu" cx="-10" cy="-10" r="3" />
+                    <circle id="rp-mon-cpu-pt" class="rp-mon-pt rp-mon-pt-cpu" cx="-10" cy="-10" r="3" visibility="hidden" />
                   </svg>
                   <div class="rp-mon-card-foot">
                     <span>峰值 <strong id="rp-mon-cpu-max">–</strong></span>
@@ -531,7 +531,7 @@
                     <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
                     <path id="rp-mon-mem-area" fill="url(#rp-mem-grad)" d="" />
                     <path id="rp-mon-mem-line" class="rp-mon-line rp-mon-line-mem" d="" />
-                    <circle id="rp-mon-mem-pt" class="rp-mon-pt rp-mon-pt-mem" cx="-10" cy="-10" r="3" />
+                    <circle id="rp-mon-mem-pt" class="rp-mon-pt rp-mon-pt-mem" cx="-10" cy="-10" r="3" visibility="hidden" />
                   </svg>
                   <div class="rp-mon-card-foot">
                     <span>峰值 <strong id="rp-mon-mem-max">–</strong></span>
@@ -578,9 +578,9 @@
                     <line class="mon-grid-line" x1="0" y1="48" x2="260" y2="48" />
                     <path id="rp-mon-net-rx-area" fill="url(#rp-net-grad)" d="" />
                     <path id="rp-mon-net-rx-line" class="rp-mon-line rp-mon-line-rx" d="" />
-                    <circle id="rp-mon-net-rx-pt" class="rp-mon-pt rp-mon-pt-rx" cx="-10" cy="-10" r="2.8" />
+                    <circle id="rp-mon-net-rx-pt" class="rp-mon-pt rp-mon-pt-rx" cx="-10" cy="-10" r="2.8" visibility="hidden" />
                     <path id="rp-mon-net-tx-line" class="rp-mon-line rp-mon-line-tx" d="" />
-                    <circle id="rp-mon-net-tx-pt" class="rp-mon-pt rp-mon-pt-tx" cx="-10" cy="-10" r="2.5" />
+                    <circle id="rp-mon-net-tx-pt" class="rp-mon-pt rp-mon-pt-tx" cx="-10" cy="-10" r="2.5" visibility="hidden" />
                   </svg>
                   <div class="rp-mon-card-foot">
                     <span>峰值 <span class="rp-net-rx">↓</span> <strong id="rp-mon-net-max-rx">–</strong> · <span class="rp-net-tx">↑</span> <strong id="rp-mon-net-max-tx">–</strong></span>
@@ -899,10 +899,10 @@
               <span id="ai-model-chips-list" class="model-chips-list hidden"></span>
               <input id="ai-model-inline" class="model-chips-input" type="text" placeholder="输入模型 ID 回车添加" title="输入模型 ID 后回车添加" autocomplete="off" spellcheck="false" />
             </div>
-            <button id="btn-ai-fetch-models" class="btn small" type="button" title="拉取模型列表" aria-label="拉取模型列表"><span class="mi" data-icon="plus"></span><span>拉取模型</span></button>
+            <button id="btn-ai-fetch-models" class="btn small" type="button" title="拉取模型列表" aria-label="拉取模型列表"><span class="mi" data-icon="refresh"></span></button>
           </div>
           <div id="ai-model-table-wrap" class="model-table-wrap">
-            <div id="ai-model-table-empty" class="model-table-empty muted hidden">尚未启用任何模型，可输入 ID 回车添加或点击「拉取模型」</div>
+            <div id="ai-model-table-empty" class="model-table-empty muted hidden">尚未启用任何模型，可输入 ID 回车添加，或点右侧刷新按钮拉取模型列表</div>
             <div id="ai-model-table" class="model-table" role="list"></div>
           </div>
         </div>
@@ -922,7 +922,6 @@
         <!-- 默认模型:由"模型"一栏里点选的芯片决定,不再直接编辑 -->
         <input id="ai-model" type="hidden" />
       </div>
-      <p class="muted small-note">支持 OpenAI / DeepSeek / 智谱 / Kimi / Claude / Ollama 等主流厂商，任意 OpenAI 兼容或 Anthropic 协议的自定义供应商。密钥加密存储在本地。响应超时：多久收不到任何数据就判定失败，默认 180 秒；推理型模型首字慢时可调大。</p>
       <div class="modal-actions">
         <button id="btn-ai-cancel" class="btn">取消</button>
         <button id="btn-ai-test" class="btn">测试连接</button>
@@ -1028,7 +1027,7 @@
           </div>
           <p class="muted small-note">点「快捷键」一列开始录制，按下新组合即绑定；<kbd>Esc</kbd> 取消本次录制，<kbd>Backspace</kbd> 恢复该项默认。冲突的键位不会被保存。</p>
           <div class="modal-actions">
-            <button id="btn-keys-reset-all" class="btn ghost" type="button">恢复全部默认</button>
+            <button id="btn-keys-reset-all" class="btn danger" type="button">恢复全部默认</button>
             <span class="spacer"></span>
             <button id="btn-keys-close" class="btn" type="button">取消</button>
             <button id="btn-keys-save" class="btn primary" type="button" disabled>保存</button>
@@ -1100,7 +1099,7 @@
         <div class="reasoning-levels-wrap" role="group" aria-labelledby="cfg-reasoning-levels-label">
           <div id="cfg-reasoning-chips" class="reasoning-levels"></div>
           <div class="reasoning-add-row">
-            <input id="cfg-reasoning-input" class="inp small" type="text" placeholder="添加档位(如 max)" aria-label="新档位参数值" />
+            <input id="cfg-reasoning-input" class="inp small" type="text" placeholder="添加档位(如 xhigh / max / ultra)" aria-label="新档位参数值" />
             <button id="btn-cfg-add-level" class="btn small" type="button">添加</button>
           </div>
         </div>
@@ -1821,8 +1820,7 @@
       </div>
     </div>
     <div id="ai-ctx-pop-trimmed" class="ai-ctx-pop-trimmed hidden">已自动裁剪最旧消息以维持窗口可用</div>
-    <!-- 手动压缩入口:空闲态才可点,流式期间禁用(压缩本身要发请求) -->
-    <button id="ai-ctx-compact" class="ai-ctx-compact-btn" type="button"><span class="mi" data-icon="refresh"></span><span>立即压缩较早对话</span></button>
+    <!-- 手动压缩入口已并入 `/compact` 斜杠指令(输入框行首 `/` 唤起) -->
   </div>
   <div id="ctx-menu" class="hidden"></div>
   <!-- 任务中心浮层:点击状态栏 ⇅ 向上弹出(见 file-transfer.js renderTaskCenter)。

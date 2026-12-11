@@ -293,7 +293,13 @@ function plotDrawerSeries(vals, maxVal, lineEl, areaEl, ptEl) {
   if (!vals || !vals.length) {
     if (lineEl) lineEl.setAttribute('d', '');
     if (areaEl) areaEl.setAttribute('d', '');
-    if (ptEl) { ptEl.setAttribute('cx', '-10'); ptEl.setAttribute('cy', '-10'); }
+    // 没有数据就没有端点:靠负坐标「画到画布外」在 overflow 可见时会漏到卡片外
+    // (还会被 preserveAspectRatio=none 拉成横椭圆),所以按可见性收起。
+    if (ptEl) {
+      ptEl.setAttribute('visibility', 'hidden');
+      ptEl.setAttribute('cx', '-10');
+      ptEl.setAttribute('cy', '-10');
+    }
     return;
   }
   const pts = vals.length === 1 ? [vals[0], vals[0]] : vals;
@@ -312,6 +318,7 @@ function plotDrawerSeries(vals, maxVal, lineEl, areaEl, ptEl) {
   if (areaEl) areaEl.setAttribute('d', dArea);
   if (ptEl) {
     const last = coords[coords.length - 1];
+    ptEl.setAttribute('visibility', 'visible');
     ptEl.setAttribute('cx', String(last[0]));
     ptEl.setAttribute('cy', String(last[1]));
   }

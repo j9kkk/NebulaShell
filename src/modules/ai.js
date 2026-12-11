@@ -164,7 +164,14 @@ const FETCH_BTN_TITLE_BUSY = '正在拉取模型列表…';
 
 function resetModelFetchButton() {
   const btn = $('#btn-ai-fetch-models');
-  if (btn) { btn.__aiFetchSeq = 0; btn.disabled = false; btn.title = FETCH_BTN_TITLE; }
+  if (!btn) return;
+  btn.__aiFetchSeq = 0;
+  btn.disabled = false;
+  btn.title = FETCH_BTN_TITLE;
+  // 在途请求被换端点/关弹窗打断后,旧请求的 finally 因 seq 不匹配不再清理,
+  // 这里必须把执行态一起复位,否则图标会永久卡在旋转态。
+  btn.classList.remove('is-loading');
+  btn.removeAttribute('aria-busy');
 }
 
 export function onAiEndpointChange() {
@@ -3000,6 +3007,40 @@ export async function compactThread(thread, { notice = true } = {}) {
   return true;
 }
 
+/// `/compact` 的唯一执行路径:斜杠浮层选中与「直接输入 /compact」都走这里。
+/// 忙碌态不硬压(压缩自己也要发请求),给一句可执行的提示后返回 false。
+export async function runManualCompact(thread = null) {
+  const th = thread || activeAiThread();
+  if (!th) return false;
+  if (threadBusy(th)) {
+    toast('生成结束后才能压缩较早对话', 'info');
+    return false;
+  }
+  const ok = await compactThread(th);
+  if (!ok) toast('当前对话还没有可压缩的较早轮次', 'info');
+  return ok;
+}
+
+/// 输入框里是不是只写了 `/compact` 这一条指令(忽略大小写与首尾空白,且没有引用 chip)。
+/// 命中时 aiSend 会把它当命令执行,绝不会当消息发给模型。
+export function isCompactCommandDraft(input = null) {
+  const el = input || $('#ai-input');
+  if (!el) return false;
+  const chips = typeof getComposerChips === 'function' ? getComposerChips(el) : [];
+  if (Array.isArray(chips) && chips.length) return false;
+  return String(getComposerText(el) || '').trim().toLowerCase() === '/compact';
+}
+
+/// 调用方显式传进来的正文(重发 / 解释选区 / 诊断 / 带 mentions 的草稿)。
+/// 有它时 aiSend 不看输入框内容,`/compact` 拦截自然也不该生效。
+function explicitTextOf(rawText) {
+  if (rawText && typeof rawText === 'object' && !Array.isArray(rawText)) {
+    return !!String(rawText.text ?? '').trim()
+      || (Array.isArray(rawText.mentions) && rawText.mentions.length > 0);
+  }
+  return !!String(rawText ?? '').trim();
+}
+
 /// 发送前判断是否需要压缩。同步、无副作用:调用方据此决定是否要 await 压缩。
 /// 只在会话空闲时判断:压缩期间用请求占住 thread.req,
 /// 用户此时按 Enter 会被"正在处理中"挡住,不会出现两个请求并发改 history。
@@ -3178,6 +3219,19 @@ export async function aiSend(rawText, mode, opts) {
 
   ensureDefaultAiThread();
   const thread = activeAiThread();
+
+  // `/compact` 是斜杠指令,不是消息:命中就清空输入框、直接压缩,绝不发给模型。
+  // 放在忙碌检查之前 —— 忙碌态要提示「生成结束后才能压缩」,而不是笼统的「正在处理中」。
+  // 只拦「直接输入」这一路:显式传入正文(重发 / 解释选区 / 诊断)时输入框内容无关。
+  if (isCompactCommandDraft() && !explicitTextOf(rawText)) {
+    const input = $('#ai-input');
+    if (input) clearComposer(input);
+    if (thread) thread.draft = '';
+    syncComposerScopeCheck();
+    await runManualCompact(thread);
+    return;
+  }
+
   if (threadBusy(thread)) return toast('AI 正在处理中，请稍候或先停止', 'error');
 
   // F21：支持直接传入 { text, mentions } 对象，草稿 / sendBlocked / 重发均不丢 mentions
@@ -3623,6 +3677,8 @@ export async function fetchAiModels() {  const btn = $('#btn-ai-fetch-models');
   const isCurrent = () => aiDraft === draft && seq === modelsFetchSeq && endpoint === aiEndpointIdentity(draftEndpoint());
   btn.__aiFetchSeq = seq;
   btn.disabled = true;
+  btn.classList.add('is-loading');
+  btn.setAttribute('aria-busy', 'true');
   btn.title = FETCH_BTN_TITLE_BUSY;
   try {
     const list = await api('ai:models', config);
@@ -3649,6 +3705,8 @@ export async function fetchAiModels() {  const btn = $('#btn-ai-fetch-models');
     // 新端点的 fetch 不得被旧 fetch 的 finally 提前解锁。
     if (btn.__aiFetchSeq === seq) {
       btn.disabled = false;
+      btn.classList.remove('is-loading');
+      btn.removeAttribute('aria-busy');
       btn.title = FETCH_BTN_TITLE;
     }
   }
@@ -4203,8 +4261,20 @@ function updateDefaultReasoningSelect(selectedVal) {
   }
 }
 
+/// 当前正在配置的模型属于哪个参数族:Claude 家族走 thinking 预算,其余走 reasoning_effort。
+/// 端点协议说明「怎么发」,模型 ID 说明「发给谁」—— 两边都看一眼(中转站的协议与模型族可能不同名)。
+function editingReasoningProtocol() {
+  // 设置页草稿优先:用户可能刚把协议下拉切到 anthropic 还没点保存,
+  // 此刻弹窗补的映射必须按「即将保存的协议」走,否则会落成 reasoning_effort。
+  const protocol = String($('#ai-protocol')?.value || savedAi().protocol || '');
+  const modelId = String(editingModelId || '');
+  if (/anthropic|claude/i.test(protocol) || /claude/i.test(modelId)) return 'anthropic';
+  return protocol || 'openai';
+}
+
 /// 手动新增的档位若没有请求映射,选中它等于「什么也没发生」——
-/// 补一条 { reasoning_effort: <key> } 默认映射;已有映射(用户手写)原样保留。
+/// 按当前模型族补一条默认映射(Anthropic: thinking 预算;其余: reasoning_effort);
+/// 已有映射(用户手写)原样保留。
 /// JSON 此刻还不合法时不猜:留给保存校验报错,不擅自覆盖用户的草稿。
 function ensureEditingLevelMapping(key) {
   const area = $('#cfg-reasoning-mapping');
@@ -4219,7 +4289,7 @@ function ensureEditingLevelMapping(key) {
       return;
     }
   }
-  area.value = JSON.stringify(ensureLevelMapping(parsed, key), null, 2);
+  area.value = JSON.stringify(ensureLevelMapping(parsed, key, editingReasoningProtocol()), null, 2);
 }
 
 export function addEditingReasoningLevel(level) {
@@ -4258,7 +4328,7 @@ export function saveModelConfigModal() {
   const beforeMapping = JSON.stringify(mapping);
   for (const key of editingReasoningAdded) {
     if (!editingReasoningLevels.includes(key)) continue;
-    mapping = ensureLevelMapping(mapping, key);
+    mapping = ensureLevelMapping(mapping, key, editingReasoningProtocol());
   }
   if (JSON.stringify(mapping) !== beforeMapping) {
     // 把补好的映射写回输入框:保存后重开弹窗看到的必须就是真正落盘的那份
@@ -4736,13 +4806,6 @@ export function updateAiContextIndicator() {
 
   trigger.dataset.status = ctx.status;
   trigger.title = `当前会话上下文: ${formatTokenCount(ctx.totalTokens)} / ${formatTokenCount(ctx.contextLimit)} (${ctx.percent}%)`;
-  // 手动压缩入口:流式/工具回合进行中禁用(压缩自己也要发请求)。
-  const compactBtn = $('#ai-ctx-compact');
-  if (compactBtn) {
-    const busy = threadBusy(th);
-    compactBtn.disabled = busy;
-    compactBtn.title = busy ? '生成结束后才能压缩较早对话' : '让模型把较早的轮次摘要成一段，释放上下文空间';
-  }
 
   const labelEl = $('#ai-context-label');
   if (labelEl) {

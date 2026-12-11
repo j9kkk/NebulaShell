@@ -304,7 +304,7 @@
 /* AI 上下文环的底槽:同一个 .mon-ring-bg 在监控里要跟 --progress-track 走,
    在触发钮里要跟 --ring-track 走,两条规则同特异性、后者位置更靠后 —— 
    所以亮色下必须显式压一次(暗色两值相同,压不压都一样)。 */
-[data-theme="light"] .ai-context-ring .mon-ring-bg { stroke: var(--ring-track); }
+[data-theme="light"] .ai-context-trigger .ai-context-ring .mon-ring-bg { stroke: var(--ring-track); }
 
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -2071,8 +2071,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+/* 波形区:溢出必须裁掉 —— 空态下端点圆点曾靠负坐标隐藏,overflow:visible 时
+   会漏到卡片左边框外并被打扁成横椭圆。plot 的 padX=5 / padY=6 都大于最大半径 3,
+   所以裁切不会伤到正常态的端点和曲线。 */
 .rp-mon-svg {
-  width: 100%; height: 64px; display: block; overflow: visible;
+  width: 100%; height: 64px; display: block; overflow: hidden;
   border-radius: var(--radius-xs);
 }
 .rp-mon-line { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -3547,7 +3550,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 /* ---- AI 上下文窗口指示器 (极简微型环状仪表，无外围胶囊背景) ---- */
 .ai-context-trigger {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 26px; height: 26px; padding: 0; flex: 0 0 26px;
+  width: 22px; height: 22px; padding: 0; flex: 0 0 22px;
   background: none; border: none; border-radius: var(--radius-sm);
   color: var(--muted); cursor: pointer; user-select: none;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
@@ -3556,21 +3559,27 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   background: var(--surface-hover-weak); color: var(--text);
 }
 .ai-context-trigger:disabled { opacity: 0.5; cursor: not-allowed; }
+/* 上下文环与右侧模型钮同属一组读数列:环只是「一眼占用率」,不该按 26px 的
+   独立按钮占位。收紧到 22px + 与模型钮 -3px 贴合,读数列才连成一串。 */
+.ai-context-trigger + .ai-model-trigger { margin-left: -3px; }
 
-.ai-context-ring {
-  width: 14px; height: 14px; flex: 0 0 14px;
+/* 同一个 .mon-ring 在监控条里是 18px,在这里必须更小:12px 已足够读出占用率。
+   .mon-ring 的尺寸规则在本文件更靠后,所以这里用 .ai-context-trigger 前缀压住它
+   (这不是组件级变体,只是把「同一个微型环」在两处的尺寸分开)。 */
+.ai-context-trigger .ai-context-ring {
+  width: 12px; height: 12px; flex: 0 0 12px;
   display: inline-flex; align-items: center; justify-content: center;
 }
-.ai-context-ring svg {
-  width: 14px; height: 14px;
+.ai-context-trigger .ai-context-ring svg {
+  width: 12px; height: 12px;
   transform: rotate(-90deg);
   overflow: visible;
 }
-.ai-context-ring .mon-ring-bg {
+.ai-context-trigger .ai-context-ring .mon-ring-bg {
   fill: none;
   stroke-width: 2.4;
 }
-.ai-context-ring .mon-ring-fg {
+.ai-context-trigger .ai-context-ring .mon-ring-fg {
   fill: none;
   stroke: var(--accent);
   stroke-width: 2.4;
@@ -3678,18 +3687,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   padding-top: 8px; border-top: 1px solid var(--border);
 }
 .ai-ctx-pop-trimmed.hidden { display: none; }
-/* 手动压缩入口(D1-6):浮层底部一行文字按钮,空闲态可点,流式运行中禁用。
-   浮层本身锚定在 .ai-composer 上方,不会遮挡输入框与引用 chip。 */
-.ai-ctx-compact-btn {
-  display: flex; align-items: center; gap: 6px; width: 100%;
-  margin-top: 8px; padding: 8px 0 0;
-  border: none; border-top: 1px solid var(--border-subtle); background: none;
-  color: var(--accent); font-family: inherit; font-size: var(--fs-xs);
-  text-align: left; cursor: pointer;
-}
-.ai-ctx-compact-btn:hover:not(:disabled) { text-decoration: underline; }
-.ai-ctx-compact-btn:disabled { color: var(--muted); opacity: 0.6; cursor: not-allowed; }
-.ai-ctx-compact-btn svg { width: 12px; height: 12px; flex: none; }
+/* 手动压缩入口已下线(改走 `/compact` 斜杠指令),此处不再保留浮层底部按钮样式。 */
 
 /* 模型触发钮:无边框纯文字样式(当前模型名 + 下箭头),与参考稿一致。
    宽度:弹性收缩但有保底(91px,窄档在 .ai-composer 的容器查询里逐档下调)——
@@ -4935,7 +4933,8 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 .mon-note:empty { display: none; }
 .mon-hidden-slots[hidden] { display: none; }
 
-/* 微型环状仪表(18×18px SVG 圆环;会话底条里缩到 15px,AI 上下文环沿用 18px) */
+/* 微型环状仪表(18×18px SVG 圆环;会话底条里缩到 15px,AI 上下文环在自己的
+   规则块里压成 12px —— 见 .ai-context-trigger .ai-context-ring) */
 .mon-ring {
   display: inline-flex; align-items: center; justify-content: center;
   width: 18px; height: 18px; flex: 0 0 18px;
@@ -5260,6 +5259,10 @@ body.file-dragging { user-select: none; cursor: grabbing; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: var(--radius-xs); }
 ::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
 ::-webkit-scrollbar-track { background: transparent; }
+/* 双轴滚动容器与可拖拽 textarea 的右下角:WebView 默认画一块不跟主题的纯白方块,
+   暗色下像贴了张纸。角落与拖拽柄都必须透明,走全局规则(不做单组件特例)。 */
+::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-resizer { background: transparent; }
 
 /* 全局:可滚行列表的底部渐隐 ----------------------------------------------------
    容器高是定值(如导入预览 272px),行高却是 34 / 61px 两种,静止时最后一行
@@ -5898,6 +5901,14 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .model-config-toolbar {
   display: flex; gap: 8px; align-items: center; width: 100%;
 }
+/* 工具栏右侧「拉取模型」:纯图标按钮 —— 文案进 title / aria-label,不占一行文字;
+   尺寸固定 32px,与左侧 .model-chips-quick 的 height:32px 精确等高对齐。 */
+.model-config-toolbar #btn-ai-fetch-models {
+  width: 32px; height: 32px; flex: none; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+/* 执行态:圆环原地转(复用已有的 ai-spin keyframes,reduced-motion 由全局块兜底) */
+.model-config-toolbar #btn-ai-fetch-models.is-loading svg { animation: ai-spin 0.9s linear infinite; }
 .model-chips-quick {
   flex: 1; min-width: 0;
   display: flex; align-items: center;
@@ -6018,6 +6029,8 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .mapping-editor-wrap textarea {
   font-family: var(--font-mono, monospace) !important; font-size: var(--fs-sm);
   tab-size: 2; line-height: 1.4;
+  /* 只允许竖向拖拽:横向拖会把参数映射框拉出表单网格,右侧压住「保存」行 */
+  resize: vertical;
 }
 .cfg-error { font-size: var(--fs-xs); color: var(--danger); min-height: 16px; }
 
@@ -7477,7 +7490,6 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-mode-trigger .ai-mode-icon { display: none; }
   .ai-mode-name { display: none; }
   .ai-mode-short { display: inline; }
-  .ai-context-trigger { width: 24px; }
   /* 模型钮：保底 74px = 完整「Claude 4」+ ▾，见上方 ③。 */
   .ai-model-trigger { min-width: 74px; flex: 0 1 auto; padding: 0 3px; gap: 2px; }
 }
@@ -7487,7 +7499,6 @@ body.platform-darwin .tb-traffic { order: -2; }
   .ai-model-trigger { min-width: 74px; max-width: none; padding: 0 3px; gap: 2px; }
   /* 模型名可截，但 ▼ 必须永远在：它是「这里有下拉」的唯一视觉线索 */
   .ai-model-trigger .ai-model-caret { display: inline-flex; }
-  .ai-context-trigger { width: 24px; flex: 0 0 24px; }
   /* 窄档占位文案单行省略:否则「…或直接提问」会在 260px 下折出孤字。
      不能回落 display: block —— 伪元素一旦占普通流,窄档 caret 会被挤到第 2 行;
      单行由 inset 的左右约束(8px 10px auto 10px)夹出的固定宽度保证。 */
@@ -7531,7 +7542,7 @@ body.platform-darwin .tb-traffic { order: -2; }
   /* 260px：prod 徽标与 380 档一致让位（SPEC §2.1「<=380px 自动隐藏」），
      腾出的宽度留给完整「Claude 4 ▾」—— 极窄档必须保住的三件事是
      「N 台 + 状态点」「模型名」「▾」。 */
-  .ai-context-trigger { width: 22px; height: 22px; flex: 0 0 22px; }
+  .ai-context-trigger { width: 20px; height: 20px; flex: 0 0 20px; }
   .ai-model-trigger { flex: 0 1 auto; min-width: 74px; max-width: none; height: 24px; padding: 0 3px; gap: 2px; }
   /* 占位语换短句：长句在 260px 面板里只能显示半句，半句比没有更误导 */
   #ai-input[data-empty="1"]:not([data-composing="1"])::before {

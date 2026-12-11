@@ -713,6 +713,18 @@ export function applySlashTemplate(cmd, el, hitOverride = null) {
   return true;
 }
 
+/// 选中动作型斜杠指令：清掉行首 `/...` 片段、收起浮层，交给调用方执行动作。
+/// 不往输入框填任何文本 —— 动作指令没有可编辑的参数（如 `/compact`）。
+export function applySlashAction(cmd, el, hitOverride = null) {
+  const root = composerEl(el);
+  if (!root || !cmd) return false;
+  const hit = hitOverride || mentionState.slashHit || detectSlashAtCursor(root);
+  if (hit) replaceTriggerWithText(hit, '', root);
+  closeMentionPop();
+  syncComposerState(root);
+  return true;
+}
+
 /// 在当前 `@query` 位置替换为 `.ai-chip` 原子节点 + 尾随空格，并把光标放到空格后（F9 / F10）。
 export function insertChipAtMention(host, el, hitOverride = null) {
   const root = composerEl(el);
@@ -1113,7 +1125,7 @@ export function renderSlashPop({ query = '', onPick = null, hit = null } = {}) {
 
   const hd = doc.createElement('div');
   hd.className = 'ai-mention-hd';
-  hd.textContent = '运维指令模板（↑↓ 选择 · Enter 填入 · Esc 关闭）';
+  hd.textContent = '斜杠指令（↑↓ 选择 · Enter 执行/填入 · Esc 关闭）';
   pop.appendChild(hd);
 
   list.forEach((cmd, idx) => {
@@ -1123,6 +1135,7 @@ export function renderSlashPop({ query = '', onPick = null, hit = null } = {}) {
     row.setAttribute('role', 'option');
     row.setAttribute('aria-selected', idx === mentionState.activeIndex ? 'true' : 'false');
     row.dataset.slash = cmd.id;
+    row.dataset.kind = cmd.kind === 'action' ? 'action' : 'template';
     const nm = doc.createElement('span');
     nm.className = 'nm';
     nm.textContent = cmd.name;
@@ -1248,6 +1261,7 @@ function updateMentionActiveRow() {
 export function bindComposerEvents(el, {
   onInput, getScopeHosts, onOpenScope,
   getHostByLabel, loadPathRows, pickPathEntry, addScopeForHost,
+  onSlashAction,
 } = {}) {
   const root = composerEl(el);
   if (!root || root._composerBound) return;
@@ -1310,6 +1324,13 @@ export function bindComposerEvents(el, {
         query: slashHit.query,
         hit: slashHit,
         onPick: (cmd, ctx) => {
+          // 动作型指令(如 /compact)选中即执行:清掉 `/...` 片段,不填模板。
+          if (cmd?.kind === 'action') {
+            applySlashAction(cmd, root, ctx?.hit || slashHit);
+            onInput?.();
+            onSlashAction?.(cmd);
+            return;
+          }
           applySlashTemplate(cmd, root, ctx?.hit || slashHit);
           onInput?.();
         },
