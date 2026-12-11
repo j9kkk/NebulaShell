@@ -942,7 +942,48 @@ pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
         })
         .collect();
     let common = common_dir(&xsh_dirs);
+    // 单文件或同目录多选:取直接父目录名(排除 Sessions/Desktop/tmp 等顶层目录);
+    // 跨目录多选:取相对公共父目录的层级路径。
+    let mut distinct_xsh_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for d in xsh_dirs.iter().filter(|d| !d.as_os_str().is_empty()) {
+        if !distinct_xsh_dirs.contains(d) {
+            distinct_xsh_dirs.push(d.clone());
+        }
+    }
+    let single_xsh_dir = distinct_xsh_dirs.len() <= 1;
     let mut any_xsh = false;
+
+    // 多选 OpenSSH 配置时先把所有文件的 alias → importSourceId 汇总,这样
+    // ProxyJump 的跳板引用可以跨文件接上(单文件时就是本文件的映射)。
+    let mut ssh_global_ids: HashMap<String, String> = HashMap::new();
+    let mut ssh_pre: HashMap<
+        usize,
+        (
+            Vec<SshBlock>,
+            Vec<String>,
+            Vec<String>,
+            HashMap<String, String>,
+        ),
+    > = HashMap::new();
+    for (idx, (path, src)) in sources.iter().enumerate() {
+        if import_format_of(path, &src.text) != ImportFormat::SshConfig {
+            continue;
+        }
+        let id_prefix = if prefix_ids {
+            format!("f{}-", idx + 1)
+        } else {
+            String::new()
+        };
+        let (blocks, parse_w) = parse_ssh_blocks(&src.text);
+        let aliases = collect_ssh_aliases(&blocks);
+        let id_of = assign_ssh_ids(&aliases, &id_prefix);
+        for (alias, id) in &id_of {
+            ssh_global_ids
+                .entry(alias.clone())
+                .or_insert_with(|| id.clone());
+        }
+        ssh_pre.insert(idx, (blocks, parse_w, aliases, id_of));
+    }
 
     for (idx, (path, src)) in sources.iter().enumerate() {
         let fmt = import_format_of(path, &src.text);
@@ -954,7 +995,12 @@ pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
         match fmt {
             ImportFormat::Nebula => unreachable!("Nebula 备份已在上面单独处理"),
             ImportFormat::SshConfig => {
-                let (mut got, mut w) = ssh_config_hosts(&src.text, &id_prefix);
+                let (blocks, parse_w, aliases, id_of) =
+                    ssh_pre.remove(&idx).expect("SshConfig 已在预计算阶段解析");
+                let (mut got, gen_w) =
+                    ssh_blocks_to_hosts(&blocks, &aliases, &id_of, &ssh_global_ids);
+                let mut w = parse_w;
+                w.extend(gen_w);
                 if got.is_empty() {
                     w.push(format!(
                         "「{}」里没有可直接导入的主机(只含通配符/空块),已跳过",
@@ -970,7 +1016,11 @@ pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
                     .parent()
                     .map(|d| d.to_path_buf())
                     .unwrap_or_default();
-                let group = group_of(&dir, common.as_deref());
+                let group = if single_xsh_dir {
+                    dir_group_name(&dir)
+                } else {
+                    group_of(&dir, common.as_deref())
+                };
                 let (mut got, w) = xsh_hosts(path, &src.text, group.as_deref(), &id_prefix);
                 items.append(&mut got);
                 push_warn(w, &mut warnings);
@@ -1041,6 +1091,19 @@ fn group_of(dir: &std::path::Path, common: Option<&std::path::Path>) -> Option<S
         None
     } else {
         Some(text)
+    }
+}
+
+/// 单文件/同目录多选 Xshell 导入时的分组:取直接父目录名,
+/// 但 Sessions/Desktop/Downloads/tmp 这类顶层/临时/盘根目录不算分组。
+fn dir_group_name(dir: &std::path::Path) -> Option<String> {
+    let name = dir.file_name()?.to_string_lossy().to_string();
+    let lower = name.to_ascii_lowercase();
+    const EXCLUDED: &[&str] = &["sessions", "desktop", "downloads", "tmp", "temp"];
+    if name.is_empty() || EXCLUDED.contains(&lower.as_str()) {
+        None
+    } else {
+        Some(name)
     }
 }
 
@@ -1142,14 +1205,11 @@ struct SshBlock {
     opts: Vec<(String, String)>,
 }
 
-/// OpenSSH config → 标准主机记录。
-///
-/// 规则:
-/// - 具体别名一别名一台主机;同一别名出现多次按 OpenSSH 语义「先到先得」合并。
-/// - 通配符块(`Host *`、`*.prod`)不生成主机(记一条非阻塞提示),只在具体主机
-///   未指定 User/Port/IdentityFile 时作为默认值继承(按文件顺序第一个匹配的块胜出)。
-/// - `ProxyJump` 的跳板别名在本文件里存在时转成 `jumpIds` 链,缺失则提示手动补选。
-pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>) {
+/// 私钥文件超过这个大小就不内联读入(正常私钥只有几 KB)。
+const MAX_KEY_BYTES: u64 = 64 * 1024;
+
+/// 解析 OpenSSH config 文本成块(不生成主机)。
+fn parse_ssh_blocks(text: &str) -> (Vec<SshBlock>, Vec<String>) {
     let mut warnings: Vec<String> = Vec::new();
     let mut blocks: Vec<SshBlock> = Vec::new();
     let mut current: Option<SshBlock> = None;
@@ -1203,31 +1263,24 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
     if let Some(b) = current.take() {
         blocks.push(b);
     }
+    (blocks, warnings)
+}
 
-    for block in &blocks {
-        for pattern in block.patterns.iter().filter(|p| is_pattern(p)) {
-            warnings.push(format!(
-                "通配符块 Host {} 不会作为独立主机导入(其中的 User/Port/IdentityFile 会在匹配主机未指定时继承)",
-                pattern
-            ));
-        }
-    }
-
-    // 别名顺序 + 每个别名自己的指令(同一别名多次定义按先到先得合并)。
+/// 按出现顺序收集具体别名(通配符/否定块不算),用于分配 id。
+fn collect_ssh_aliases(blocks: &[SshBlock]) -> Vec<String> {
     let mut aliases: Vec<String> = Vec::new();
-    let mut own: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for block in &blocks {
+    for block in blocks {
         for alias in block.patterns.iter().filter(|p| !is_pattern(p)) {
-            if !own.contains_key(alias) {
+            if !aliases.iter().any(|a| a == alias) {
                 aliases.push(alias.clone());
-                own.insert(alias.clone(), Vec::new());
             }
-            own.get_mut(alias)
-                .unwrap()
-                .extend(block.opts.iter().cloned());
         }
     }
+    aliases
+}
 
+/// 给别名分配稳定 id(`id_prefix` 在多文件时区分来源)。
+fn assign_ssh_ids(aliases: &[String], id_prefix: &str) -> HashMap<String, String> {
     let mut id_of: HashMap<String, String> = HashMap::new();
     for (i, alias) in aliases.iter().enumerate() {
         let slug: String = alias
@@ -1255,25 +1308,79 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
         }
         id_of.insert(alias.clone(), id);
     }
+    id_of
+}
 
+/// 通配符块被跳过时的非阻塞提示(每个含 `*`/`?` 的模式一条;`!pat` 不算通配符主机)。
+fn ssh_block_warnings(blocks: &[SshBlock]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for block in blocks {
+        for pattern in block
+            .patterns
+            .iter()
+            .filter(|p| p.contains('*') || p.contains('?'))
+        {
+            warnings.push(format!(
+                "通配符块 Host {} 不会作为独立主机导入(其中的 User/Port/IdentityFile 会在匹配主机未指定时继承)",
+                pattern
+            ));
+        }
+    }
+    warnings
+}
+
+/// 单个通配符块是否套用到某个具体别名:任一 `!pat` 命中即整块不匹配,
+/// 否则任一正向模式命中即匹配(OpenSSH 语义:first-match-wins 由外层顺序保证)。
+fn block_applies(block: &SshBlock, alias: &str) -> bool {
+    let mut positive = false;
+    for pattern in &block.patterns {
+        if let Some(neg) = pattern.strip_prefix('!') {
+            if glob_match(neg, alias) {
+                return false;
+            }
+        } else if is_pattern(pattern) && glob_match(pattern, alias) {
+            positive = true;
+        }
+    }
+    positive
+}
+
+/// 把已解析的块转成标准主机记录。
+///
+/// `jump_ids` 是本次导入里所有别名的 `alias → id` 汇总表:单文件时就是本文件映射,
+/// 多选 OpenSSH 配置时是跨文件全集,因此 `ProxyJump` 的跳板引用可以跨文件接上。
+fn ssh_blocks_to_hosts(
+    blocks: &[SshBlock],
+    aliases: &[String],
+    id_of: &HashMap<String, String>,
+    jump_ids: &HashMap<String, String>,
+) -> (Vec<Value>, Vec<String>) {
+    let mut warnings = ssh_block_warnings(blocks);
+
+    // 别名 → 它自己的指令(同一别名多次定义按先到先得合并)。
+    let mut own: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for block in blocks {
+        for alias in block.patterns.iter().filter(|p| !is_pattern(p)) {
+            own.entry(alias.clone())
+                .or_default()
+                .extend(block.opts.iter().cloned());
+        }
+    }
+
+    let empty: Vec<(String, String)> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
-    for alias in &aliases {
-        let opts = &own[alias];
+    for alias in aliases {
+        let opts = own.get(alias).unwrap_or(&empty);
         let get = |name: &str| -> Option<String> {
             if let Some((_, v)) = opts.iter().find(|(k, _)| k == name) {
                 return Some(v.clone());
             }
             // 通配符块按文件顺序第一个命中的生效(OpenSSH 的 first-match-wins)。
-            for block in &blocks {
+            for block in blocks {
                 if !block.patterns.iter().any(|p| is_pattern(p)) {
                     continue;
                 }
-                let matched = block
-                    .patterns
-                    .iter()
-                    .filter(|p| is_pattern(p) && !p.starts_with('!'))
-                    .any(|p| glob_match(p, alias));
-                if !matched {
+                if !block_applies(block, alias) {
                     continue;
                 }
                 if let Some((_, v)) = block.opts.iter().find(|(k, _)| k == name) {
@@ -1308,6 +1415,9 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
             .map(|v| unquote(&v))
             .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
 
+        // OpenSSH 的认证只认 `privateKey`(见 ssh.rs 的 auth),不按 keyPath 读盘;
+        // 因此导入期把本地私钥安全内联进来,`keyPath` 仍保留作为备用定位。
+        let mut private_key: Option<String> = None;
         if let Some(kp) = key_path.as_deref() {
             if kp.contains('%') {
                 // %d/%h/%r 之类的 token 只有 OpenSSH 自己能展开。
@@ -1315,15 +1425,45 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
                     "主机 {} 的私钥路径 {} 含 OpenSSH 展开标记(%…),导入后请改成绝对路径",
                     alias, kp
                 ));
-            } else if !std::path::Path::new(&expand_home(kp)).exists() {
-                warnings.push(format!(
-                    "主机 {} 的私钥 {} 在本机不存在,导入后请确认路径",
-                    alias, kp
-                ));
+            } else {
+                let resolved = expand_home(kp);
+                match std::fs::metadata(&resolved) {
+                    Ok(meta) if !meta.is_file() => warnings.push(format!(
+                        "主机 {} 的私钥 {} 不是一个文件,导入后请确认路径并补填私钥",
+                        alias, kp
+                    )),
+                    Ok(meta) if meta.len() > MAX_KEY_BYTES => warnings.push(format!(
+                        "主机 {} 的私钥 {} 超过 {} KiB,已跳过内联导入,请导入后手动补填私钥内容",
+                        alias,
+                        kp,
+                        MAX_KEY_BYTES / 1024
+                    )),
+                    Ok(_) => match std::fs::read(&resolved) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(pem) if !pem.trim().is_empty() => private_key = Some(pem),
+                            Ok(_) => warnings.push(format!(
+                                "主机 {} 的私钥 {} 是空文件,导入后请补填私钥内容",
+                                alias, kp
+                            )),
+                            Err(_) => warnings.push(format!(
+                                "主机 {} 的私钥 {} 不是 UTF-8 文本,导入后请补填私钥内容",
+                                alias, kp
+                            )),
+                        },
+                        Err(e) => warnings.push(format!(
+                            "主机 {} 的私钥 {} 读取失败({}),导入后请补填私钥内容",
+                            alias, kp, e
+                        )),
+                    },
+                    Err(_) => warnings.push(format!(
+                        "主机 {} 的私钥 {} 在本机不存在,导入后请确认路径并补填私钥内容",
+                        alias, kp
+                    )),
+                }
             }
         }
 
-        let mut jump_ids: Vec<Value> = Vec::new();
+        let mut item_jumps: Vec<Value> = Vec::new();
         if let Some(raw_jump) = get("proxyjump") {
             let raw_jump = unquote(&raw_jump);
             if !raw_jump.eq_ignore_ascii_case("none") {
@@ -1342,10 +1482,10 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
                     } else {
                         host_part.split(':').next().unwrap_or(host_part)
                     };
-                    match id_of.get(alias_part) {
-                        Some(id) if alias_part != alias => jump_ids.push(json!(id)),
+                    match jump_ids.get(alias_part) {
+                        Some(id) if alias_part != alias => item_jumps.push(json!(id)),
                         _ => warnings.push(format!(
-                            "主机 {} 的 ProxyJump 跳板「{}」不在该配置文件中,导入后请手动补选跳板",
+                            "主机 {} 的 ProxyJump 跳板「{}」不在已选配置文件里,导入后请手动补选跳板",
                             alias, hop
                         )),
                     }
@@ -1369,14 +1509,33 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
             item["keyPath"] = json!(kp);
             item["authType"] = json!("key");
         }
-        if !jump_ids.is_empty() {
-            item["jumpIds"] = json!(jump_ids);
+        if let Some(pem) = private_key {
+            item["privateKey"] = json!(pem);
+        }
+        if !item_jumps.is_empty() {
+            item["jumpIds"] = json!(item_jumps);
         }
         items.push(item);
     }
     (items, warnings)
 }
 
+/// OpenSSH config → 标准主机记录。
+///
+/// 规则:
+/// - 具体别名一别名一台主机;同一别名出现多次按 OpenSSH 语义「先到先得」合并。
+/// - 通配符块(`Host *`、`*.prod`)不生成主机(记一条非阻塞提示),只在具体主机
+///   未指定 User/Port/IdentityFile 时作为默认值继承(按文件顺序第一个匹配的块胜出)。
+/// - `Host * !bastion` 这类否定模式命中时整块不套用。
+/// - `ProxyJump` 的跳板别名在已选文件里存在时转成 `jumpIds` 链,缺失则提示手动补选。
+pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>) {
+    let (blocks, mut warnings) = parse_ssh_blocks(text);
+    let aliases = collect_ssh_aliases(&blocks);
+    let id_of = assign_ssh_ids(&aliases, id_prefix);
+    let (items, gen_warnings) = ssh_blocks_to_hosts(&blocks, &aliases, &id_of, &id_of);
+    warnings.extend(gen_warnings);
+    (items, warnings)
+}
 fn ini_value(map: &HashMap<String, String>, key: &str) -> Option<String> {
     map.get(&key.to_ascii_lowercase())
         .map(|v| unquote(v))

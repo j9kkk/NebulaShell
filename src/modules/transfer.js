@@ -507,9 +507,15 @@ function renderImport() {
     else li.removeAttribute('aria-current');
   });
 
-  // 路径框只读展示;只在用户没在拖动选择时重写
+  // 路径框只读展示;多文件时给出数量 + 首个文件摘要,避免只显示一个路径造成误解
   const pathInput = $('#io-import-path-input');
-  if (pathInput && pathInput.value !== im.path) pathInput.value = im.path;
+  if (pathInput) {
+    const display =
+      im.paths && im.paths.length > 1
+        ? `${im.paths.length} 个文件 · ${im.paths[0]} 等`
+        : im.path;
+    if (pathInput.value !== display) pathInput.value = display;
+  }
   pathInput?.classList.toggle('invalid', !!im.error);
   pathInput?.setAttribute('aria-invalid', im.error ? 'true' : 'false');
 
@@ -824,7 +830,7 @@ function renderConflictSegment() {
   $('#io-import-overwrite-scope')?.classList.toggle('hidden', im.decision !== 'overwrite');
 }
 
-async function inspect(path) {
+async function inspect(path, pathsArr) {
   const seq = ++inspectSeq;
   clearTimeout(passTimer);
   im.checking = true;
@@ -836,11 +842,14 @@ async function inspect(path) {
   try {
     // 来源决定后端怎么读:json = 系统文件框选 .json;ssh_config = 直接读本机配置;
     // file = 多选 OpenSSH config / Xshell .xsh(可一次导入多个)。
+    // 批量路径(拖入多文件或「重新校验」整批)直接透传,后端按整批算指纹。
+    const batch = Array.isArray(pathsArr) ? pathsArr.filter(Boolean) : [];
     res = await api('hosts:importInspect', {
-      path: path || '',
+      path: batch.length ? '' : path || '',
+      paths: batch.length ? batch : undefined,
       passphrase: im.passphrase || '',
       source: im.source === 'ssh_config' ? 'ssh_config' : '',
-      multi: im.source === 'file' && !path,
+      multi: im.source === 'file' && !path && !batch.length,
     });
   } catch (e) {
     if (seq !== inspectSeq) return;
@@ -853,6 +862,9 @@ async function inspect(path) {
     im.digest = '';
     im.invalid = [];
     im.partial = false;
+    im.warnings = [];
+    im.paths = [];
+    im.showAllWarnings = false;
     if (!im.passphrase) im.encrypted = false;
     im.done = null;
     im.step = 1;
@@ -896,11 +908,13 @@ function schedulePassCheck() {
   clearTimeout(passTimer);
   if (!im.path || !im.passphrase) return;
   passTimer = setTimeout(() => {
-    if (im.path && im.passphrase) inspect(im.path);
+    if (im.path && im.passphrase)
+      inspect(im.path, im.paths && im.paths.length > 1 ? im.paths : undefined);
   }, PASS_DEBOUNCE);
 }
 
-/** .json 拖放:导入卡开着 → 预检该文件;主机库开着 → 打开导入卡并预检(设计 §1)。
+/** 配置文件拖放:导入卡开着 → 预检该批文件;主机库开着 → 打开导入卡并预检(设计 §1)。
+ *  支持 .json / OpenSSH config / Xshell .xsh,可一次拖入多个第三方配置文件。
  *  其它情况不碰,交给 entry.js 的文件面板上传。 */
 function bindDrop() {
   if (dropBound) return;
@@ -908,29 +922,18 @@ function bindDrop() {
   const win = window.__TAURI__?.webviewWindow?.getCurrentWebviewWindow?.();
   win?.onDragDropEvent?.(({ payload }) => {
     if (payload?.type !== 'drop') return;
-    const paths = payload.paths || [];
+    const paths = (payload.paths || []).filter(Boolean);
     if (!paths.length) return;
-    const json = paths.filter((p) => /\.json$/i.test(p));
     const importOpen = !document.getElementById('modal-import')?.classList.contains('hidden');
     const libraryOpen = !document.getElementById('modal-host-library')?.classList.contains('hidden');
     if (!importOpen && !libraryOpen) return;
-    if (!json.length) {
-      if (importOpen) {
-        im.error = '只支持 .json 文件';
-        renderImport();
-      }
-      return;
-    }
-    if (json.length > 1) {
-      if (importOpen) {
-        im.error = '一次只能导入一个文件';
-        renderImport();
-      }
-      return;
-    }
     if (!importOpen) openImportDialog();
+    // 全是 .json 走 Nebula 来源;否则当作第三方配置文件(OpenSSH / Xshell)批处理。
+    const allJson = paths.every((p) => /\.json$/i.test(p));
+    im.source = allJson ? 'json' : 'file';
     im.step = 1;
-    inspect(json[0]);
+    if (paths.length > 1) inspect('', paths);
+    else inspect(paths[0]);
   });
 }
 
@@ -1236,7 +1239,7 @@ export function setupTransfer() {
   // 文件被改后的一键重校:用保留的路径再读一次,不弹系统文件框
   $('#io-import-recheck')?.addEventListener('click', () => {
     if (im.busy || im.checking || !im.path) return;
-    inspect(im.path);
+    inspect(im.path, im.paths && im.paths.length > 1 ? im.paths : undefined);
   });
   $('#io-import-back')?.addEventListener('click', () => {
     if (im.busy) return;
@@ -1340,7 +1343,7 @@ export function setupTransfer() {
     if (e.key === 'Enter') {
       e.preventDefault();
       clearTimeout(passTimer);
-      if (im.path && im.passphrase) inspect(im.path);
+      if (im.path && im.passphrase) inspect(im.path, im.paths && im.paths.length > 1 ? im.paths : undefined);
     }
   });
   $('#btn-reveal-import-pass')?.addEventListener('click', () => {

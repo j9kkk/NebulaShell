@@ -752,3 +752,198 @@ fn adapt_paths_ssh_config_round_trips_through_import_pipeline() {
         .clone();
     assert_eq!(jump[0], bastion_id);
 }
+
+// -------- 第 2 轮返修:IdentityFile → privateKey 内联(P0-1) --------
+
+#[test]
+fn ssh_config_inlines_identity_file_into_private_key() {
+    let dir = tmp_dir("ssh-key-inline");
+    let key = dir.join("id_test");
+    let pem =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nfakekeymaterial\n-----END OPENSSH PRIVATE KEY-----\n";
+    std::fs::write(&key, pem).unwrap();
+    let cfg = format!(
+        "Host prod\n  HostName 10.0.0.1\n  IdentityFile {}\n",
+        key.to_string_lossy()
+    );
+    let (items, warnings) = super::host_io::ssh_config_hosts(&cfg, "");
+    assert_eq!(items.len(), 1);
+    let prod = &items[0];
+    assert_eq!(prod["authType"], json!("key"));
+    assert_eq!(
+        prod["keyPath"],
+        json!(key.to_string_lossy().to_string()),
+        "keyPath 仍要保留作为备用定位"
+    );
+    assert_eq!(
+        prod["privateKey"],
+        json!(pem),
+        "私钥内容需内联,ssh.rs 只认 privateKey"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.contains("补填私钥")),
+        "能读到私钥时不该再提示补填:{:?}",
+        warnings
+    );
+}
+
+#[test]
+fn ssh_config_missing_identity_file_warns_and_keeps_keypath() {
+    let cfg = "Host prod\n  HostName 10.0.0.1\n  IdentityFile /nonexistent/xyz/id_ed25519\n";
+    let (items, warnings) = super::host_io::ssh_config_hosts(cfg, "");
+    let prod = &items[0];
+    assert!(prod["privateKey"].is_null(), "读不到私钥时不能凭空造内容");
+    assert_eq!(prod["keyPath"], json!("/nonexistent/xyz/id_ed25519"));
+    assert_eq!(prod["authType"], json!("key"));
+    assert!(
+        warnings.iter().any(|w| w.contains("在本机不存在")),
+        "缺失私钥必须以非阻塞提示说明:{:?}",
+        warnings
+    );
+}
+
+// -------- 第 2 轮返修:否定模式 !pat(P0-2a) --------
+
+#[test]
+fn ssh_config_negated_pattern_excludes_matching_host_from_block() {
+    let cfg = r#"
+Host * !bastion
+    User ops
+    Port 2200
+
+Host web
+    HostName 10.0.0.2
+
+Host bastion
+    HostName 10.0.0.9
+    User root
+"#;
+    let (items, _) = super::host_io::ssh_config_hosts(cfg, "");
+    let web = items.iter().find(|i| i["name"] == json!("web")).unwrap();
+    assert_eq!(
+        web["username"],
+        json!("ops"),
+        "未命中否定模式的主机应正常继承该块"
+    );
+    assert_eq!(web["port"], json!(2200));
+    let bastion = items
+        .iter()
+        .find(|i| i["name"] == json!("bastion"))
+        .unwrap();
+    assert_eq!(
+        bastion["username"],
+        json!("root"),
+        "命中 !bastion 的主机整块不套用,必须用自己的 User"
+    );
+    assert!(
+        bastion["port"].is_null(),
+        "命中否定模式的主机不能继承该块的 Port"
+    );
+}
+
+// -------- 第 2 轮返修:跨文件 ProxyJump(P0-2b) --------
+
+#[test]
+fn adapt_paths_ssh_config_links_proxyjump_across_files() {
+    let root = tmp_dir("sshcfg-crossjump");
+    let f1 = root.join("a_config");
+    std::fs::write(
+        &f1,
+        "Host target\n  HostName 10.5.5.5\n  ProxyJump bastion\n",
+    )
+    .unwrap();
+    let f2 = root.join("b_config");
+    std::fs::write(&f2, "Host bastion\n  HostName 10.5.5.1\n").unwrap();
+    let paths = vec![
+        f1.to_string_lossy().to_string(),
+        f2.to_string_lossy().to_string(),
+    ];
+    let adapted = super::host_io::adapt_paths(&paths).unwrap();
+    assert_eq!(adapted.format, super::host_io::ImportFormat::SshConfig);
+    let doc: Value = serde_json::from_str(&adapted.text).unwrap();
+    let hosts = doc["hosts"].as_array().unwrap();
+    let target = hosts.iter().find(|h| h["name"] == json!("target")).unwrap();
+    let bastion = hosts
+        .iter()
+        .find(|h| h["name"] == json!("bastion"))
+        .unwrap();
+    let jump = target["jumpIds"]
+        .as_array()
+        .expect("跨文件 ProxyJump 必须接上跳板 id");
+    assert_eq!(
+        jump[0], bastion["id"],
+        "同一批导入里的跳板别名必须解析到另一文件的 importSourceId"
+    );
+    assert!(
+        !adapted
+            .warnings
+            .iter()
+            .any(|w| w.contains("不在已选配置文件里")),
+        "跨文件跳板能找到时不该提示缺失:{:?}",
+        adapted.warnings
+    );
+}
+
+// -------- 第 2 轮返修:Xshell 单文件/同目录分组规则(P1-4) --------
+
+#[test]
+fn adapt_paths_single_xsh_uses_parent_dir_but_skips_top_dirs() {
+    let root = tmp_dir("xsh-single-group");
+    let folder = root.join("MyFolder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let f = folder.join("one.xsh");
+    std::fs::write(&f, xsh_text("10.6.6.1", "22", "SSH", "Password")).unwrap();
+    let adapted = super::host_io::adapt_paths(&[f.to_string_lossy().to_string()]).unwrap();
+    let doc: Value = serde_json::from_str(&adapted.text).unwrap();
+    assert_eq!(
+        doc["hosts"][0]["group"],
+        json!("MyFolder"),
+        "单文件取直接父目录名作分组"
+    );
+
+    let top = root.join("tmp");
+    std::fs::create_dir_all(&top).unwrap();
+    let g = top.join("two.xsh");
+    std::fs::write(&g, xsh_text("10.6.6.2", "22", "SSH", "Password")).unwrap();
+    let adapted2 = super::host_io::adapt_paths(&[g.to_string_lossy().to_string()]).unwrap();
+    let doc2: Value = serde_json::from_str(&adapted2.text).unwrap();
+    assert!(
+        doc2["hosts"][0]["group"].is_null(),
+        "Sessions/Desktop/tmp 这类顶层或临时目录名不作分组"
+    );
+}
+
+#[test]
+fn imported_private_key_reaches_store_for_ssh_auth() {
+    let dir = tmp_dir("ssh-key-store");
+    let key = dir.join("id_store");
+    let pem = "[REDACTED PRIVATE KEY]\n";
+    std::fs::write(&key, pem).unwrap();
+    let cfg = dir.join("config");
+    std::fs::write(
+        &cfg,
+        format!(
+            "Host db\n  HostName 10.7.7.7\n  User admin\n  IdentityFile {}\n",
+            key.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let store = Store::load_plain(dir.join("store"));
+    let path = cfg.to_string_lossy().to_string();
+
+    let inspect = super::commands::import_inspect_path(&store, &path, None).unwrap();
+    let digest = inspect["digest"].as_str().unwrap().to_string();
+    let applied =
+        super::commands::import_apply_path(&store, &path, None, &json!({}), false, Some(&digest))
+            .unwrap();
+    assert_eq!(applied["result"]["added"], json!(1));
+
+    let hosts = store.list_hosts();
+    let full = store.host_full(hosts[0]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(full["authType"], json!("key"));
+    assert_eq!(
+        full["privateKey"],
+        json!(pem),
+        "导入落库后 ssh.rs 直接读 privateKey,不能为空"
+    );
+}
