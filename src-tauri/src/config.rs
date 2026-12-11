@@ -2890,8 +2890,10 @@ impl Store {
         if let Some(v) = sl.get("format") {
             if !v.is_null() {
                 match v.as_str() {
-                    Some("text") | Some("raw") => out.insert("format".to_string(), v.clone()),
-                    _ => return Err("内容格式只支持 text（纯文本）或 raw（原始终端流）".into()),
+                    Some("text") | Some("raw") | Some("cast") => {
+                        out.insert("format".to_string(), v.clone())
+                    }
+                    _ => return Err("内容格式只支持 text（纯文本）、raw（原始终端流）或 cast（Asciicast 录像）".into()),
                 };
             }
         }

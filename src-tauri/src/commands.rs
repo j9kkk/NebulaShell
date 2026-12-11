@@ -91,12 +91,14 @@ fn open_log_file_checked(
     dir: &Path,
     label: &str,
     stamp: &str,
+    ext: &str,
 ) -> Result<(PathBuf, std::fs::File), String> {
-    crate::session_log::open_log_file(dir, label, stamp).map_err(|e| {
+    crate::session_log::open_log_file_ext(dir, label, stamp, ext).map_err(|e| {
         format!(
-            "无法创建日志文件 {}_{}.log：{}",
+            "无法创建日志文件 {}_{}.{}：{}",
             label,
             stamp,
+            ext,
             crate::session_log::friendly_io_error(&e)
         )
     })
@@ -188,6 +190,22 @@ pub fn record_session_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &st
                 }
             }
         }
+    }
+}
+
+/// 终端尺寸变化写入会话日志(cast 录像需要 `r` 事件;其余格式写线程内忽略)。
+pub fn record_session_resize<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sid: &str,
+    cols: u32,
+    rows: u32,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    if let Some(entry) = entry {
+        entry.record_resize(cols, rows);
     }
 }
 
@@ -297,7 +315,7 @@ async fn start_auto_log<R: tauri::Runtime>(
     })?;
     let label = crate::session_log::sanitize_label(&meta.name);
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let (file, handle) = open_log_file_checked(&dir, &label, &stamp)?;
+    let (file, handle) = open_log_file_checked(&dir, &label, &stamp, format.extension())?;
     let file_str = file.to_string_lossy().to_string();
     let app_log = app.clone();
     let sid_log = sid.to_string();
@@ -323,7 +341,7 @@ async fn start_auto_log<R: tauri::Runtime>(
             }
         },
     )?;
-    entry.push_header(&meta.name, &meta.userhost);
+    entry.push_header(&meta.name, &meta.userhost, 80, 24);
     let previous = state.logs.lock().unwrap().insert(sid.to_string(), entry);
     if let Some(previous) = previous {
         let previous_file = previous.file.clone();
@@ -992,18 +1010,18 @@ pub async fn nebula_invoke(
                 Err(e) => err_msg(e),
             }
         }
-        "ssh:resize" => match state
-            .ssh
-            .resize(
-                payload["sessionId"].as_str().unwrap_or(""),
-                payload["cols"].as_u64().unwrap_or(100) as u32,
-                payload["rows"].as_u64().unwrap_or(30) as u32,
-            )
-            .await
-        {
-            Ok(_) => ok(json!(null)),
-            Err(e) => err_msg(e),
-        },
+        "ssh:resize" => {
+            let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
+            let cols = payload["cols"].as_u64().unwrap_or(100) as u32;
+            let rows = payload["rows"].as_u64().unwrap_or(30) as u32;
+            match state.ssh.resize(&sid, cols, rows).await {
+                Ok(_) => {
+                    record_session_resize(&app, &sid, cols, rows);
+                    ok(json!(null))
+                }
+                Err(e) => err_msg(e),
+            }
+        }
         "ssh:disconnect" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
             // 日志跟会话走,断开不停录(前端显示"已暂停",重连后继续写同一个文件);
@@ -1679,6 +1697,7 @@ pub async fn nebula_invoke(
                 &dir,
                 &crate::session_log::sanitize_label(&meta.name),
                 &stamp,
+                format.extension(),
             )?;
             let file_str = file.to_string_lossy().to_string();
             let alt_screen = payload["altScreen"].as_bool().unwrap_or(false);
@@ -1709,8 +1728,10 @@ pub async fn nebula_invoke(
                 Ok(entry) => entry,
                 Err(error) => return err_msg(error),
             };
+            let cols = payload["cols"].as_u64().unwrap_or(80) as u32;
+            let rows = payload["rows"].as_u64().unwrap_or(24) as u32;
             // 文件头必须先于一切数据入队:先发 Header/Preamble,再插入会话表
-            entry.push_header(&meta.name, &meta.userhost);
+            entry.push_header(&meta.name, &meta.userhost, cols, rows);
             if include_screen && !alt_screen {
                 let lines: Vec<String> = payload["preamble"]
                     .as_array()
@@ -1826,6 +1847,35 @@ pub async fn nebula_invoke(
             ok(json!({
                 "dir": dir.to_string_lossy(),
             }))
+        }
+        // 列出日志目录内的 .cast 录像(按修改时间倒序,只读头尾估时长)
+        "sessionLog:list" => {
+            let dir = default_log_dir(state.test_mode);
+            let items: Vec<serde_json::Value> = crate::session_log::scan_cast_dir(&dir)
+                .iter()
+                .map(|info| info.to_json())
+                .collect();
+            ok(json!({ "dir": dir.to_string_lossy(), "items": items }))
+        }
+        // 读取指定 .cast 录像(日志目录内路径,或文件选择器选中的 .cast)
+        "sessionLog:readCast" => {
+            let raw = payload["path"].as_str().unwrap_or("");
+            if raw.is_empty() {
+                return err_msg("缺少录像路径".to_string());
+            }
+            let path = Path::new(raw);
+            let ext_ok = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("cast"))
+                .unwrap_or(false);
+            if !ext_ok {
+                return err_msg("只能打开 .cast 录像文件".to_string());
+            }
+            match crate::session_log::read_cast(path) {
+                Ok(v) => ok(v),
+                Err(e) => err_msg(e),
+            }
         }
 
         "plugins:info" => ok(json!({
@@ -2151,6 +2201,23 @@ pub async fn nebula_invoke(
                     .iter()
                     .map(|f| f.path().to_string_lossy().to_string())
                     .collect::<Vec<_>>())),
+                None => ok(json!(null)),
+            }
+        }
+        // 选择单个 .cast 录像文件(回放器「打开本地文件」用)
+        "dialog:pickCast" => {
+            if state.test_mode {
+                if let Ok(p) = std::env::var("NEBULA_TEST_PICK_CAST") {
+                    return ok(json!(p));
+                }
+            }
+            match rfd::AsyncFileDialog::new()
+                .set_title("选择 .cast 录像文件")
+                .add_filter("Asciicast 录像", &["cast"])
+                .pick_file()
+                .await
+            {
+                Some(f) => ok(json!(f.path().to_string_lossy().to_string())),
                 None => ok(json!(null)),
             }
         }

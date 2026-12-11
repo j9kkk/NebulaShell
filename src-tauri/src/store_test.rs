@@ -882,6 +882,11 @@ fn session_log_settings_validate_and_persist() {
     assert_eq!(s["sessionLog"]["timestamps"], json!(false));
     assert_eq!(s["sessionLog"]["includeScreen"], json!(false));
     assert!(s["sessionLog"]["dir"].as_str().unwrap().ends_with("/logs"));
+    // cast 格式被接受并持久化
+    let s = store
+        .save_settings(&json!({ "sessionLog": { "format": "cast" } }))
+        .unwrap();
+    assert_eq!(s["sessionLog"]["format"], json!("cast"));
 }
 
 #[test]

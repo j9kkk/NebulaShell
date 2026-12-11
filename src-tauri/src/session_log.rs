@@ -68,17 +68,22 @@ pub fn sanitize_label(raw: &str) -> String {
 /// 在 dir 下找第一个不存在的 `{label}_{stamp}[_N].log`,不覆盖已有文件。
 /// 并发场景由调用方的 create_new 兜底:仍撞名则继续顺延。
 pub fn next_log_file(dir: &Path, label: &str, stamp: &str) -> PathBuf {
-    let base = dir.join(format!("{}_{}.log", label, stamp));
+    next_log_file_ext(dir, label, stamp, "log")
+}
+
+/// 同 `next_log_file`,但可指定扩展名(`.log` / `.cast`)。asccicast 录像用 `.cast`。
+pub fn next_log_file_ext(dir: &Path, label: &str, stamp: &str, ext: &str) -> PathBuf {
+    let base = dir.join(format!("{}_{}.{}", label, stamp, ext));
     if !base.exists() {
         return base;
     }
     for n in 2..1000 {
-        let p = dir.join(format!("{}_{}_{}.log", label, stamp, n));
+        let p = dir.join(format!("{}_{}_{}.{}", label, stamp, n, ext));
         if !p.exists() {
             return p;
         }
     }
-    dir.join(format!("{}_{}_{}.log", label, stamp, uuid::Uuid::new_v4()))
+    dir.join(format!("{}_{}_{}.{}", label, stamp, uuid::Uuid::new_v4(), ext))
 }
 
 /// 常见文件系统错误转成用户能懂的说法;其余保留系统原文。
@@ -99,7 +104,17 @@ pub fn open_log_file(
     label: &str,
     stamp: &str,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let mut candidate = next_log_file(dir, label, stamp);
+    open_log_file_ext(dir, label, stamp, "log")
+}
+
+/// 同 `open_log_file`,可指定扩展名。撞名按 `_2`、`_3` 顺延,绝不覆盖。
+pub fn open_log_file_ext(
+    dir: &Path,
+    label: &str,
+    stamp: &str,
+    ext: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut candidate = next_log_file_ext(dir, label, stamp, ext);
     loop {
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
@@ -111,7 +126,7 @@ pub fn open_log_file(
         match options.open(&candidate) {
             Ok(handle) => return Ok((candidate, handle)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                candidate = next_log_file(&candidate.parent().unwrap_or(dir), label, stamp);
+                candidate = next_log_file_ext(&candidate.parent().unwrap_or(dir), label, stamp, ext);
             }
             Err(error) => return Err(error),
         }
@@ -124,13 +139,23 @@ pub fn open_log_file(
 pub enum LogFormat {
     Text,
     Raw,
+    Cast,
 }
 
 impl LogFormat {
     pub fn parse(value: &str) -> Self {
         match value {
             "raw" => Self::Raw,
+            "cast" => Self::Cast,
             _ => Self::Text,
+        }
+    }
+
+    /// 日志文件扩展名:cast 录像为 `.cast`,其余仍是 `.log`。
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::Cast => "cast",
+            _ => "log",
         }
     }
 }
@@ -142,12 +167,23 @@ pub enum LogEvent {
 }
 
 pub enum LogMsg {
-    /// 文件头(主机信息),必须是发往该日志的第一条消息。
-    Header { name: String, userhost: String },
+    /// 文件头(主机信息 + 初始终端尺寸),必须是发往该日志的第一条消息。
+    Header {
+        name: String,
+        userhost: String,
+        cols: u32,
+        rows: u32,
+    },
     /// 开始记录前屏幕上已有的内容(无时间戳,前后带分隔标记)。
     Preamble { lines: Vec<String> },
     /// 数据泵收到的一块输出,带接收时刻。
     Data { at: DateTime<Local>, text: String },
+    /// 终端尺寸变化(cast 录像写 `r` 事件,其余格式忽略)。
+    Resize {
+        at: DateTime<Local>,
+        cols: u32,
+        rows: u32,
+    },
     Event {
         at: DateTime<Local>,
         event: LogEvent,
@@ -157,9 +193,12 @@ pub enum LogMsg {
 impl LogMsg {
     fn wire_len(&self) -> usize {
         match self {
-            LogMsg::Header { name, userhost } => name.len() + userhost.len() + 160,
+            LogMsg::Header {
+                name, userhost, ..
+            } => name.len() + userhost.len() + 160,
             LogMsg::Preamble { lines } => lines.iter().map(|l| l.len() + 1).sum::<usize>() + 120,
             LogMsg::Data { text, .. } => text.len(),
+            LogMsg::Resize { .. } => 80,
             LogMsg::Event { event, .. } => match event {
                 LogEvent::Marker { text } => text.len() + 40,
                 LogEvent::Stopped { reason } => reason.len() + 80,
@@ -645,11 +684,99 @@ impl TextFormatter {
     }
 }
 
+// ===== Asciicast v2 录制 =====
+
+/// Asciicast v2 录制状态:首行 header,之后逐条 JSONL `[elapsed, code, data]`。
+/// elapsed 为相对 header 时刻的秒数(浮点保留 6 位小数);`o`=输出,`r`=resize,
+/// 断开/重连/停止以 `#` 注释行记录(Asciicast v2 合法解析会跳过注释行)。
+pub struct CastWriter {
+    started: Option<DateTime<Local>>,
+    width: u32,
+    height: u32,
+    last_size: Option<(u32, u32)>,
+}
+
+impl CastWriter {
+    fn new() -> Self {
+        Self {
+            started: None,
+            width: 80,
+            height: 24,
+            last_size: None,
+        }
+    }
+
+    fn ensure_started(&mut self, at: DateTime<Local>) {
+        if self.started.is_none() {
+            self.started = Some(at);
+        }
+    }
+
+    fn elapsed(&self, at: DateTime<Local>) -> f64 {
+        let start = self.started.unwrap_or(at);
+        let ms = (at - start).num_milliseconds().max(0);
+        ms as f64 / 1000.0
+    }
+
+    /// 写 Asciicast v2 header 行(必须是文件第一行)。
+    fn write_header(
+        &mut self,
+        name: &str,
+        cols: u32,
+        rows: u32,
+        at: DateTime<Local>,
+        out: &mut String,
+    ) {
+        self.ensure_started(at);
+        self.width = if cols == 0 { 80 } else { cols };
+        self.height = if rows == 0 { 24 } else { rows };
+        self.last_size = Some((self.width, self.height));
+        let header = serde_json::json!({
+            "version": 2,
+            "width": self.width,
+            "height": self.height,
+            "timestamp": at.timestamp(),
+            "title": name,
+        });
+        out.push_str(&serde_json::to_string(&header).unwrap_or_default());
+        out.push('\n');
+    }
+
+    fn output(&mut self, at: DateTime<Local>, text: &str, out: &mut String) {
+        self.ensure_started(at);
+        let secs = self.elapsed(at);
+        out.push_str(&format!(
+            "[{:.6}, \"o\", {}]\n",
+            secs,
+            serde_json::to_string(text).unwrap_or_default()
+        ));
+    }
+
+    fn resize(&mut self, at: DateTime<Local>, cols: u32, rows: u32, out: &mut String) {
+        self.ensure_started(at);
+        let cols = if cols == 0 { 80 } else { cols };
+        let rows = if rows == 0 { 24 } else { rows };
+        // 尺寸未变不重复写,避免 fit 抖动把录像撑大。
+        if self.last_size == Some((cols, rows)) {
+            return;
+        }
+        self.last_size = Some((cols, rows));
+        let secs = self.elapsed(at);
+        out.push_str(&format!("[{:.6}, \"r\", \"{}x{}\"]\n", secs, cols, rows));
+    }
+
+    fn comment(&mut self, at: DateTime<Local>, text: &str, out: &mut String) {
+        self.ensure_started(at);
+        out.push_str(&format!("# {} {}\n", at.format("%Y-%m-%d %H:%M:%S"), text));
+    }
+}
+
 // ===== 写入线程 =====
 
 enum LogFormatState {
     Text(TextFormatter),
     Raw,
+    Cast(CastWriter),
 }
 
 struct Worker {
@@ -672,9 +799,15 @@ impl Worker {
     fn process(&mut self, msg: LogMsg) {
         let len = msg.wire_len();
         match &msg {
-            LogMsg::Header { name, userhost } => self.header(name, userhost),
+            LogMsg::Header {
+                name,
+                userhost,
+                cols,
+                rows,
+            } => self.header(name, userhost, *cols, *rows),
             LogMsg::Preamble { lines } => self.preamble(lines),
             LogMsg::Data { at, text } => self.data(*at, text),
+            LogMsg::Resize { at, cols, rows } => self.resize(*at, *cols, *rows),
             LogMsg::Event { at, event } => self.event(*at, event),
         }
         self.queued.fetch_sub(len as u64, Ordering::Relaxed);
@@ -704,8 +837,18 @@ impl Worker {
         }
     }
 
-    fn header(&mut self, name: &str, userhost: &str) {
+    fn header(&mut self, name: &str, userhost: &str, cols: u32, rows: u32) {
         let now = Local::now();
+        // cast 模式:首行是 Asciicast v2 JSON header,不写人类可读横幅。
+        if matches!(self.state, LogFormatState::Cast(_)) {
+            let mut out = String::new();
+            if let LogFormatState::Cast(cast) = &mut self.state {
+                cast.write_header(name, cols, rows, now, &mut out);
+            }
+            self.write_str(&out);
+            self.flush();
+            return;
+        }
         let head = format!(
             "===== NebulaShell 会话日志 =====\n主机：{name}（{userhost}）\n开始：{stamp}（UTC{offset}）\n{format_line}\n================================\n",
             name = name,
@@ -716,6 +859,7 @@ impl Worker {
                 (LogFormat::Text, true) => "格式：纯文本；行首时间为该行结束的时间".to_string(),
                 (LogFormat::Text, false) => "格式：纯文本（无时间戳）".to_string(),
                 (LogFormat::Raw, _) => "格式：原始终端流；可用 cat / less -R 回放，不加时间戳".to_string(),
+                (LogFormat::Cast, _) => "格式：Asciicast v2 录像（.cast）".to_string(),
             },
         );
         self.write_str(&head);
@@ -726,10 +870,26 @@ impl Worker {
         match &self.state {
             LogFormatState::Text(f) => f.timestamps,
             LogFormatState::Raw => false,
+            LogFormatState::Cast(_) => false,
         }
     }
 
     fn preamble(&mut self, lines: &[String]) {
+        // cast:把已有屏幕内容作为一条 0 时刻输出,回放时先铺屏。
+        if matches!(self.state, LogFormatState::Cast(_)) {
+            let now = Local::now();
+            let mut out = String::new();
+            let joined = lines.join("\r\n");
+            if let LogFormatState::Cast(cast) = &mut self.state {
+                if !joined.is_empty() {
+                    cast.output(now, &format!("{}\r\n", joined), &mut out);
+                }
+            }
+            self.write_str(&out);
+            self.flush();
+            self.has_content.store(true, Ordering::Relaxed);
+            return;
+        }
         self.write_str(&format!(
             "----- 以下为开始记录前屏幕上已有的内容（共 {} 行）-----\n",
             lines.len()
@@ -743,6 +903,16 @@ impl Worker {
         self.has_content.store(true, Ordering::Relaxed);
     }
 
+    fn resize(&mut self, at: DateTime<Local>, cols: u32, rows: u32) {
+        if matches!(self.state, LogFormatState::Cast(_)) {
+            let mut out = String::new();
+            if let LogFormatState::Cast(cast) = &mut self.state {
+                cast.resize(at, cols, rows, &mut out);
+            }
+            self.write_str(&out);
+        }
+    }
+
     fn data(&mut self, at: DateTime<Local>, text: &str) {
         match &mut self.state {
             LogFormatState::Text(formatter) => {
@@ -753,6 +923,11 @@ impl Worker {
             LogFormatState::Raw => {
                 let mut out = String::new();
                 self.raw_filter.feed(text, &mut out);
+                self.write_str(&out);
+            }
+            LogFormatState::Cast(cast) => {
+                let mut out = String::new();
+                cast.output(at, text, &mut out);
                 self.write_str(&out);
             }
         }
@@ -797,6 +972,16 @@ impl Worker {
                     human_size(self.written),
                 ));
             }
+            (LogFormatState::Cast(cast), LogEvent::Marker { text }) => {
+                let mut out = String::new();
+                cast.comment(at, text, &mut out);
+                self.write_str(&out);
+            }
+            (LogFormatState::Cast(cast), LogEvent::Stopped { reason }) => {
+                let mut out = String::new();
+                cast.comment(at, &format!("记录结束（{}）", reason), &mut out);
+                self.write_str(&out);
+            }
         }
         self.flush();
     }
@@ -805,10 +990,23 @@ impl Worker {
     fn note_dropped(&mut self) {
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
-            self.write_str(&format!(
-                "----- 此处丢失约 {} 输出（磁盘写入跟不上）-----\n",
-                human_size(dropped)
-            ));
+            if matches!(self.state, LogFormatState::Cast(_)) {
+                let now = Local::now();
+                let mut out = String::new();
+                if let LogFormatState::Cast(cast) = &mut self.state {
+                    cast.comment(
+                        now,
+                        &format!("此处丢失约 {} 输出（磁盘写入跟不上）", human_size(dropped)),
+                        &mut out,
+                    );
+                }
+                self.write_str(&out);
+            } else {
+                self.write_str(&format!(
+                    "----- 此处丢失约 {} 输出（磁盘写入跟不上）-----\n",
+                    human_size(dropped)
+                ));
+            }
         }
     }
 }
@@ -861,10 +1059,10 @@ impl LogEntry {
         let dropped = Arc::new(AtomicU64::new(0));
         let has_content = Arc::new(AtomicBool::new(false));
         let bytes = Arc::new(AtomicU64::new(0));
-        let state = if format == LogFormat::Text {
-            LogFormatState::Text(TextFormatter::new(timestamps, alt_screen))
-        } else {
-            LogFormatState::Raw
+        let state = match format {
+            LogFormat::Text => LogFormatState::Text(TextFormatter::new(timestamps, alt_screen)),
+            LogFormat::Raw => LogFormatState::Raw,
+            LogFormat::Cast => LogFormatState::Cast(CastWriter::new()),
         };
         let mut worker = Worker {
             writer: BufWriter::new(handle),
@@ -1000,11 +1198,23 @@ impl LogEntry {
     }
 
     /// 文件头:必须是发往该日志的第一条消息(在插入会话表之前发送)。
-    pub fn push_header(&self, name: &str, userhost: &str) {
+    pub fn push_header(&self, name: &str, userhost: &str, cols: u32, rows: u32) {
         let _ = self.send(LogMsg::Header {
             name: name.to_string(),
             userhost: userhost.to_string(),
+            cols,
+            rows,
         });
+    }
+
+    /// 终端尺寸变化(cast 录像写 `r` 事件;其余格式写线程内忽略)。
+    pub fn record_resize(&self, cols: u32, rows: u32) {
+        let _ = self.send(LogMsg::Resize {
+            at: Local::now(),
+            cols,
+            rows,
+        });
+        self.bytes.fetch_add(20, Ordering::Relaxed);
     }
 
     /// 开始记录前屏幕上已有的内容。
@@ -1045,6 +1255,155 @@ impl Drop for LogEntry {
             let _ = worker.join();
         }
     }
+}
+
+// ===== Asciicast 录像读取(sessionLog:list / sessionLog:readCast) =====
+
+/// cast 文件大小上限:超过拒绝加载,避免大文件全读入内存。
+pub const MAX_CAST_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CastFileInfo {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub duration_sec: f64,
+    pub title: String,
+}
+
+impl CastFileInfo {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "path": self.path,
+            "size": self.size,
+            "mtime": self.mtime,
+            "durationSec": self.duration_sec,
+            "title": self.title,
+        })
+    }
+}
+
+/// 扫描目录下的 `.cast` 文件,按修改时间倒序;只读头/尾估算时长,不全读。
+pub fn scan_cast_dir(dir: &Path) -> Vec<CastFileInfo> {
+    let mut out: Vec<CastFileInfo> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("cast") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (title, duration_sec) = peek_cast(&path, meta.len());
+        out.push(CastFileInfo {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            path: path.to_string_lossy().to_string(),
+            size: meta.len(),
+            mtime,
+            duration_sec,
+            title,
+        });
+    }
+    out.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+    out
+}
+
+/// 只读首个 header 行拿 title,再读文件尾部若干字节解析最后一条事件的秒数估算时长。
+fn peek_cast(path: &Path, size: u64) -> (String, f64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return (String::new(), 0.0),
+    };
+    let head_len = 1024usize.min(size as usize);
+    let mut head = vec![0u8; head_len];
+    let mut title = String::new();
+    if head_len > 0 && file.read_exact(&mut head).is_ok() {
+        let text = String::from_utf8_lossy(&head);
+        let first = text.lines().next().unwrap_or("");
+        title = serde_json::from_str::<serde_json::Value>(first)
+            .ok()
+            .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(str::to_string))
+            .unwrap_or_default();
+    }
+    let tail_len = 8192u64.min(size);
+    let mut duration_sec = 0.0f64;
+    if tail_len > 0 && file.seek(SeekFrom::Start(size - tail_len)).is_ok() {
+        let mut tail = String::new();
+        if file.read_to_string(&mut tail).is_ok() {
+            for line in tail.lines().rev() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(secs) = v.get(0).and_then(|x| x.as_f64()) {
+                        duration_sec = secs;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (title, duration_sec)
+}
+
+/// 读取并解析 cast 录像:校验大小上限与首行 `version === 2`,返回 {header, events, durationSec}。
+pub fn read_cast(path: &Path) -> Result<serde_json::Value, String> {
+    let meta = std::fs::metadata(path).map_err(|e| friendly_io_error(&e))?;
+    if meta.len() > MAX_CAST_BYTES {
+        return Err(format!(
+            "录像文件过大（{}），上限 16 MiB",
+            human_size(meta.len())
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| friendly_io_error(&e))?;
+    let mut lines = text.lines();
+    let header_line = lines.next().ok_or_else(|| "录像文件为空".to_string())?;
+    let header: serde_json::Value =
+        serde_json::from_str(header_line).map_err(|_| "首行不是合法的 Asciicast header".to_string())?;
+    if header.get("version").and_then(|v| v.as_i64()) != Some(2) {
+        return Err("不是 Asciicast v2 录像（version != 2）".to_string());
+    }
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let mut duration_sec = 0.0f64;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(secs) = v.get(0).and_then(|x| x.as_f64()) {
+            if secs > duration_sec {
+                duration_sec = secs;
+            }
+        }
+        events.push(v);
+    }
+    Ok(serde_json::json!({
+        "header": header,
+        "events": events,
+        "durationSec": duration_sec,
+    }))
 }
 
 #[cfg(test)]
@@ -1284,7 +1643,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        entry.push_header("web-01", "root@10.0.0.1:22");
+        entry.push_header("web-01", "root@10.0.0.1:22", 100, 30);
         entry.set_preamble(vec!["old line".into()]);
         entry.record(at(5), "hello\r\n").unwrap();
         entry.stop("会话已关闭").unwrap();
@@ -1313,7 +1672,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        entry.push_header("web-01", "root@10.0.0.1:22");
+        entry.push_header("web-01", "root@10.0.0.1:22", 100, 30);
         entry.record(at(5), "\x1b[31mraw\x1b[0m\r\n").unwrap();
         entry.event_marker("连接已断开：网络中断").unwrap();
         entry.stop("手动停止").unwrap();
@@ -1553,6 +1912,175 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .ends_with("_2.log"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- Asciicast v2 (.cast) ----
+
+    fn temp_cast_path() -> PathBuf {
+        std::env::temp_dir().join(format!("nebula-cast-{}.cast", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn cast_files_use_cast_extension() {
+        let dir = std::env::temp_dir().join(format!("nebula-castdir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = next_log_file_ext(&dir, "web", "2026-10-11_10-00-00", "cast");
+        assert_eq!(p.file_name().unwrap(), "web_2026-10-11_10-00-00.cast");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cast_mode_writes_v2_header_and_jsonl_events() {
+        let path = temp_cast_path();
+        let entry = LogEntry::new(
+            path.clone(),
+            std::fs::File::create(&path).unwrap(),
+            LogFormat::Cast,
+            false,
+            false,
+            false,
+            |_| {},
+        )
+        .unwrap();
+        entry.push_header("web-01", "root@10.0.0.1:22", 120, 40);
+        entry.set_preamble(vec!["old line".into()]);
+        entry.record(at(1), "hello\r\n").unwrap();
+        entry.record_resize(132, 43);
+        entry.record(at(3), "world\r\n").unwrap();
+        entry.stop("会话已关闭").unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut lines = content.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["width"], 120);
+        assert_eq!(header["height"], 40);
+        assert_eq!(header["title"], "web-01");
+        assert!(header["timestamp"].as_i64().unwrap() > 0);
+
+        let mut prev = -1.0f64;
+        let (mut o, mut r) = (0, 0);
+        for line in lines {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let arr = v.as_array().unwrap();
+            let secs = arr[0].as_f64().unwrap();
+            assert!(secs >= prev, "时间戳必须单调不减");
+            prev = secs;
+            match arr[1].as_str().unwrap() {
+                "o" => {
+                    o += 1;
+                    assert!(arr[2].is_string());
+                }
+                "r" => {
+                    r += 1;
+                    assert_eq!(arr[2].as_str().unwrap(), "132x43");
+                }
+                other => panic!("未知事件类型 {}", other),
+            }
+        }
+        assert!(o >= 2, "至少两条 o 事件(含 preamble)");
+        assert_eq!(r, 1, "仅一次 resize");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cast_writer_emits_monotonic_elapsed_and_dedups_resize() {
+        let mut w = CastWriter::new();
+        let mut out = String::new();
+        let t0 = Local.with_ymd_and_hms(2026, 10, 11, 14, 0, 0).unwrap();
+        w.write_header("web-01", 80, 24, t0, &mut out);
+        w.output(t0 + std::time::Duration::from_secs(1), "a", &mut out);
+        w.resize(t0 + std::time::Duration::from_secs(2), 100, 30, &mut out);
+        w.resize(t0 + std::time::Duration::from_secs(3), 100, 30, &mut out); // 同尺寸忽略
+        w.output(t0 + std::time::Duration::from_secs(4), "b", &mut out);
+
+        let mut lines = out.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["version"], 2);
+        let mut stamps: Vec<f64> = Vec::new();
+        let mut r = 0;
+        for line in lines {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let arr = v.as_array().unwrap();
+            stamps.push(arr[0].as_f64().unwrap());
+            if arr[1].as_str() == Some("r") {
+                r += 1;
+            }
+        }
+        assert_eq!(r, 1, "重复尺寸不应重复写 r");
+        assert_eq!(stamps.len(), 3);
+        for pair in stamps.windows(2) {
+            assert!(pair[1] > pair[0], "elapsed 必须严格递增");
+        }
+        assert!((stamps[0] - 1.0).abs() < 1e-6);
+        assert!((stamps[1] - 2.0).abs() < 1e-6);
+        assert!((stamps[2] - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn read_cast_parses_header_events_and_duration() {
+        let path = temp_cast_path();
+        let body = concat!(
+            "{\"version\":2,\"width\":90,\"height\":30,\"timestamp\":1700000000,\"title\":\"box\"}\n",
+            "[0.5, \"o\", \"hi\"]\n",
+            "# 注释行应被跳过\n",
+            "[1.25, \"r\", \"100x40\"]\n",
+            "[3.5, \"o\", \"bye\"]\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let parsed = read_cast(&path).unwrap();
+        assert_eq!(parsed["header"]["version"], 2);
+        assert_eq!(parsed["header"]["title"], "box");
+        assert_eq!(parsed["events"].as_array().unwrap().len(), 3);
+        assert!((parsed["durationSec"].as_f64().unwrap() - 3.5).abs() < 1e-6);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn read_cast_rejects_wrong_version_and_oversize() {
+        let path = temp_cast_path();
+        std::fs::write(&path, "{\"version\":1,\"width\":80,\"height\":24}\n").unwrap();
+        let err = read_cast(&path).unwrap_err();
+        assert!(err.contains("version"), "错误信息应指出 version: {}", err);
+        std::fs::remove_file(&path).unwrap();
+
+        let big = temp_cast_path();
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_CAST_BYTES + 1).unwrap();
+        drop(f);
+        let err = read_cast(&big).unwrap_err();
+        assert!(err.contains("过大"), "错误信息应指出过大: {}", err);
+        std::fs::remove_file(big).unwrap();
+    }
+
+    #[test]
+    fn scan_cast_dir_lists_only_cast_sorted_with_meta() {
+        let dir = std::env::temp_dir().join(format!("nebula-castscan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.cast"),
+            "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1,\"title\":\"web\"}\n[1.5,\"o\",\"x\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("c.cast"),
+            "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":2,\"title\":\"db\"}\n[3.25,\"o\",\"y\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.log"), "not a cast").unwrap();
+        let list = scan_cast_dir(&dir);
+        assert_eq!(list.len(), 2, "只应列出 .cast");
+        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"a.cast") && names.contains(&"c.cast"));
+        let a = list.iter().find(|c| c.name == "a.cast").unwrap();
+        assert_eq!(a.title, "web");
+        assert!((a.duration_sec - 1.5).abs() < 1e-6);
+        assert!(a.size > 0 && a.mtime > 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
