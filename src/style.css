@@ -2072,7 +2072,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   font-variant-numeric: tabular-nums;
 }
 /* 波形区:溢出必须裁掉 —— 空态下端点圆点曾靠负坐标隐藏,overflow:visible 时
-   会漏到卡片左边框外并被打扁成横椭圆。plot 的 padX=5 / padY=6 都大于最大半径 3,
+   会漏到卡片左边框外并被打扁成横椭圆。plot 的 padX=8 / padY=6 都大于最大半径 3,
    所以裁切不会伤到正常态的端点和曲线。 */
 .rp-mon-svg {
   width: 100%; height: 64px; display: block; overflow: hidden;
@@ -2092,6 +2092,115 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   font-size: var(--fs-2xs); color: var(--muted); font-variant-numeric: tabular-nums;
 }
 .rp-mon-card-foot strong { font-family: var(--font-mono); font-weight: 600; color: var(--text); }
+
+/* ── #4 折线图时间轴 + 悬停明细 ────────────────────────────────────────────
+   曲线、准星、高亮点、明细卡、时间刻度都是 index.html 铺好的静态节点:
+   3s 采样只原位改 d / textContent / 位置,不重建 DOM,悬停才不会闪。 */
+.rp-mon-chart-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* 图区外壳与 .rp-mon-svg 等高等宽:明细卡的双向钳制就以它为边界,
+   上不遮卡头、下不压时间刻度行。
+   overflow 保持 visible —— 高亮圆点带 1px 外环,260px 极窄档下左右两个端点离
+   容器边只有 ~4px,交给这里裁就会被削平一个角;隐藏态浮层的撑宽问题改由
+   hideChartHover 归位(左/上回 0)解决,不靠裁切掩盖。 */
+.rp-mon-chart-wrap {
+  position: relative; width: 100%; height: 64px;
+  border-radius: var(--radius-xs);
+  touch-action: none; user-select: none;
+}
+.rp-mon-chart-wrap[data-has-data="true"] { cursor: crosshair; }
+/* 悬停时端点圆退成背景,读数焦点让给高亮圆点 */
+.rp-mon-chart-wrap[data-hover="true"] .rp-mon-pt { opacity: 0.42; }
+
+/* 垂直引导准星:用 HTML 绝对定位的 1px 实体线,避免 SVG 被
+   preserveAspectRatio=none 横向拉成粗条 */
+.rp-mon-crosshair {
+  position: absolute; top: 2px; bottom: 2px; width: 1px;
+  background: color-mix(in srgb, var(--text) 28%, transparent);
+  opacity: 0; pointer-events: none;
+  transform: translateX(-0.5px);
+  z-index: var(--z-raised);
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-chart-wrap[data-hover="true"] .rp-mon-crosshair { opacity: 1; }
+
+/* 高亮指示圆点:纯 CSS 正圆(不被非等比拉伸成椭圆),描边用卡片底色做隔离环 */
+.rp-mon-hover-dot {
+  position: absolute; width: 8px; height: 8px;
+  border: 2px solid var(--bg2); border-radius: var(--radius-pill);
+  transform: translate(-50%, -50%);
+  opacity: 0; pointer-events: none;
+  z-index: var(--z-indicator);
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-chart-wrap[data-hover="true"] .rp-mon-hover-dot[data-visible="true"] { opacity: 1; }
+.rp-mon-hover-dot.is-cpu { background: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent); }
+.rp-mon-hover-dot.is-mem { background: var(--mem-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--mem-color) 48%, transparent); }
+.rp-mon-hover-dot.is-rx { background: var(--net-rx-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--net-rx-color) 48%, transparent); }
+.rp-mon-hover-dot.is-tx { background: var(--net-tx-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--net-tx-color) 48%, transparent); }
+
+/* 明细卡:位置由 JS 按「右侧优先 → 左翻 → 钳进绘图区」写入 left/top。
+   底色用实心 --panel(常驻面板禁止 backdrop-filter),不透明才压得住曲线。 */
+.rp-mon-tooltip {
+  position: absolute; left: 0; top: 0;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 4px 7px;
+  max-width: calc(100% - 8px);
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xs);
+  box-shadow: var(--shadow-pop); color: var(--text);
+  font-variant-numeric: tabular-nums;
+  opacity: 0; pointer-events: none;
+  z-index: var(--z-local);
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-chart-wrap[data-hover="true"] .rp-mon-tooltip { opacity: 1; }
+.rp-mon-tt-time {
+  font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
+  color: var(--muted); white-space: nowrap;
+}
+.rp-mon-tt-row {
+  display: flex; align-items: center; gap: 5px;
+  font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.25;
+  white-space: nowrap;
+}
+.rp-mon-tt-dot { width: 6px; height: 6px; border-radius: var(--radius-pill); flex: none; }
+.rp-mon-tt-dot.is-cpu { background: var(--accent); }
+.rp-mon-tt-dot.is-mem { background: var(--mem-color); }
+.rp-mon-tt-arrow { font-weight: 700; font-size: var(--fs-2xs); line-height: 1; flex: none; }
+.rp-mon-tt-arrow.is-rx { color: var(--net-rx-color); }
+.rp-mon-tt-arrow.is-tx { color: var(--net-tx-color); }
+.rp-mon-tt-val { font-weight: 700; color: var(--text); }
+.rp-mon-tt-sub {
+  font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
+  color: var(--muted); white-space: nowrap;
+}
+
+/* X 轴时间刻度:直接用 --muted(不再叠 opacity —— 暗色下叠了对比度就掉出可读线),
+   等宽字体 + tabular-nums 保证三张卡的同一列字符不左右跳 */
+.rp-mon-axis {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-height: 12px;
+  font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
+  color: var(--muted); font-variant-numeric: tabular-nums; user-select: none;
+}
+.rp-mon-axis[data-axis="empty"] { display: none; }
+.rp-mon-axis[data-axis="single"] { justify-content: flex-end; }
+.rp-mon-axis[data-axis="single"] .rp-mon-axis-start,
+.rp-mon-axis[data-axis="single"] .rp-mon-axis-mid { display: none; }
+.rp-mon-axis[data-axis="two"] .rp-mon-axis-mid { display: none; }
+.rp-mon-axis-start, .rp-mon-axis-mid, .rp-mon-axis-end { white-space: nowrap; }
+.rp-mon-axis-mid { text-align: center; }
+.rp-mon-axis-end { text-align: right; }
+/* 260px 最窄档:时间刻度收敛成起/止两档(中点会与两端挤撞重叠);
+   卡头副标题与网络「标尺」不许被压成两行 —— 拆行会把卡高顶起来。
+   网络卡脚在窄档改成两行堆叠:峰值行长度随速率位数变化("4.2KB/s" → "42.1KB/s"),
+   单行时会在某几个取值上折成两行,卡高随之跳动;堆叠后行数与高度恒定。 */
+@container monpanel (max-width: 300px) {
+  .rp-mon-axis-mid { display: none; }
+  .rp-mon-sub-lbl { white-space: nowrap; flex-shrink: 0; }
+  .rp-mon-net-scale { white-space: nowrap; flex-shrink: 0; }
+  .rp-mon-net-foot { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .rp-mon-net-foot > span { white-space: nowrap; }
+}
 .rp-mon-bar-track {
   height: 6px; border-radius: var(--radius-pill);
   background: var(--progress-track); overflow: hidden;

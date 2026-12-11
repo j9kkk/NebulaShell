@@ -47,7 +47,10 @@ export const state = {
   aiThreads: new Map(),  // threadId -> { id, title, hostId, sessionId, history: [], containerEl, req, createdAt }
   activeThreadId: null,
   metrics: new Map(), // sessionId -> 最近一次 ssh:metrics
-  metricHistory: new Map(), // sessionId -> { cpu: [], mem: [], rx: [], tx: [] } 迷你趋势历史队列
+  // sessionId -> { cpu, mem, rx, tx, ts, memUsedMB, memTotalMB } 迷你趋势历史队列
+  // (等长对齐;ts 为每帧采样的 Unix 毫秒时间戳,memUsedMB 为每帧已用内存,
+  //  memTotalMB 为主机总内存 —— 供 X 轴时间刻度与悬停明细卡读取当帧读数)
+  metricHistory: new Map(),
   // 监控面板的纯内存 UI 状态:与 state.activeId(主终端焦点)无关。
   // L1 总览看哪台、L2 看哪台,都不改变主区活动终端,只有显式「切到终端」才切。
   monitorView: 'auto',        // 'auto' | 'l1' | 'l2';auto 按主机数自适应路由
