@@ -500,7 +500,12 @@ export async function openRemoteEditor({ sessionId, remotePath, name } = {}, { m
 export async function saveRemoteEditor({ force = false } = {}) {
   if (ed.saving || ed.loading || !ed.path) return { saved: false, conflict: false };
   const el = input();
-  const content = normalizeForSave(el.value);
+  // 快照:这次请求**实际写出去的**正文与换行风格。textarea 在 await 期间仍可
+  // 编辑,所以成功回包只能把基线推进到这份快照 —— 直接 `el.value = content`
+  // 会吞掉「请求在途时」用户继续输入的字符(数据丢失),且底栏误报已保存。
+  const snapshot = normalizeForSave(el.value);
+  const snapshotEol = ed.eol === 'crlf' ? 'crlf' : 'lf';
+  const seq = ed.seq; // 保存代次:回包时编辑器已关闭或已换文件就丢弃这次结果
   ed.saving = true;
   renderMeta();
   setStatus('保存中…');
@@ -508,11 +513,15 @@ export async function saveRemoteEditor({ force = false } = {}) {
     const r = await api('sftp:writeText', {
       sessionId: ed.sessionId,
       remotePath: ed.path,
-      content,
+      content: snapshot,
       expectedSha256: ed.sha256,
-      eol: ed.eol,
+      eol: snapshotEol,
       force: !!force,
     });
+    if (seq !== ed.seq || !isEditorOpen()) {
+      ed.saving = false;
+      return { saved: false, stale: true };
+    }
     if (r?.conflict) {
       ed.saving = false;
       renderMeta();
@@ -523,16 +532,21 @@ export async function saveRemoteEditor({ force = false } = {}) {
       setStatus('已取消保存(远端内容未变)');
       return { saved: false, conflict: true };
     }
-    ed.baseline = el.value = content;
-    ed.baselineEol = ed.eol;
+    ed.baseline = snapshot;
+    ed.baselineEol = snapshotEol;
     ed.sha256 = r.sha256 || '';
-    ed.size = Number(r.size) || content.length;
+    ed.size = Number(r.size) || snapshot.length;
     ed.mtime = Number(r.mtime) || ed.mtime;
-    ed.dirty = false;
     ed.saving = false;
+    // 晚于请求的输入(以及保存期间切过的 EOL)继续算脏态:脏点/保存按钮/底栏
+    // 全部按当前 textarea 重新计算,第二次保存才能把晚输入写出去。
+    syncDirty();
     renderMeta();
     renderGutter();
-    setStatus(`已保存 · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, 'success');
+    renderCursor();
+    const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (ed.dirty) setStatus(`已保存 · ${stamp} · 保存期间的新修改尚未写入`);
+    else setStatus(`已保存 · ${stamp}`, 'success');
     // 成功不弹 toast:底栏已就地反馈,连续保存两次会叠两层浮层盖住编辑器底部
     return r;
   } catch (e) {

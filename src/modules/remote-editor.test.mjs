@@ -181,7 +181,9 @@ globalThis.nebula = {
     if (channel === 'sftp:readText') {
       return { ok: true, data: { path: payload.remotePath, content: 'remote\n', sha256: 'b'.repeat(64), size: 7, mtime: 1, mode: 0o644, eol: 'lf' } };
     }
-    return writeQueue.shift() || { ok: false, error: 'no queued response' };
+    // 队列项可以是普通响应对象,也可以是返回 Promise 的函数(延迟回包用)
+    const next = writeQueue.shift() || { ok: false, error: 'no queued response' };
+    return typeof next === 'function' ? next() : next;
   },
 };
 
@@ -268,5 +270,70 @@ test('正文编辑:只刷新命中计数,不抢光标/不改选区(P0 覆写回�
   assert.deepEqual([el.selectionStart, el.selectionEnd], [1, 1], '编辑正文绝不能重设选区');
   assert.deepEqual(ed.ed.find.hits, [0, 2, 4], '命中集合要跟着新内容刷新');
   assert.equal(doc.querySelector('#remote-editor-find-hits').textContent, '1/3');
+});
+
+/* ---------- 保存期间的并发编辑:成功回包不能覆盖晚输入(P0 数据丢失回归) ----------
+ * 真实时序:点保存 → IPC pending(数百 ms) → 用户继续敲字 → 首个写回包成功。
+ * 旧实现成功分支 `ed.baseline = el.value = content` 会把晚输入直接抹掉并报「已保存;
+ * 这里用可控 deferred 回包把 IPC pending 窗口显式拉长,跑真实 saveRemoteEditor。 */
+
+function deferredResponse() {
+  let release;
+  const promise = new Promise((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+test('保存期间继续输入:成功回包只前移基线到请求快照,晚输入保留为脏态', async () => {
+  seedDirty('local\n');
+  const d = deferredResponse();
+  writeQueue.push(() => d.promise);
+  const el = bodyEl();
+  const p = ed.saveRemoteEditor();
+  await tick();
+  assert.equal(ed.ed.saving, true, '回包前处于保存中');
+  // IPC pending 期间用户继续输入(第二个写请求尚未发出)
+  el.value = 'local\nlate';
+  el.selectionStart = el.selectionEnd = el.value.length;
+  d.release({ ok: true, data: { saved: true, conflict: false, sha256: 'd'.repeat(64), size: 14, mtime: 2 } });
+  const r = await p;
+  assert.equal(r.saved, true);
+  assert.equal(el.value, 'local\nlate', '晚于请求的输入必须原样保留');
+  assert.equal(ed.ed.baseline, 'local\n', '基线只能前移到请求写出的快照');
+  assert.equal(ed.ed.sha256, 'd'.repeat(64), '并发校验基线跟到新远端哈希');
+  assert.equal(ed.ed.dirty, true, '晚输入仍是未保存修改');
+  assert.equal(elements.get('#btn-re-save').disabled, false, '保存按钮必须重新可用');
+  assert.equal(elements.get('#remote-editor-dirty').classList.contains('hidden'), false, '脏点仍亮');
+  const status = elements.get('#remote-editor-status').textContent;
+  assert.match(status, /已保存/);
+  assert.match(status, /尚未写入/, '底栏不能只报已保存(与脏点矛盾)');
+  assert.equal(ed.ed.saving, false);
+
+  // 第二次保存必须写出晚输入,并以第一次回包的 sha256 做并发校验
+  writeQueue.push({ ok: true, data: { saved: true, conflict: false, sha256: 'e'.repeat(64), size: 14, mtime: 3 } });
+  await ed.saveRemoteEditor();
+  const writes = apiCalls.filter((c) => c.channel === 'sftp:writeText');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].payload.content, 'local\n');
+  assert.equal(writes[1].payload.content, 'local\nlate', '晚输入必须被第二次保存写出去');
+  assert.equal(writes[1].payload.expectedSha256, 'd'.repeat(64));
+  assert.equal(ed.ed.baseline, 'local\nlate');
+  assert.equal(ed.ed.dirty, false, '两次保存后回到干净态');
+});
+
+test('保存期间切 LF/CRLF:晚于请求的换行决策同样保留为脏态', async () => {
+  seedDirty('local\n');
+  const d = deferredResponse();
+  writeQueue.push(() => d.promise);
+  const p = ed.saveRemoteEditor();
+  await tick();
+  // 回包前把写回风格切到 CRLF:第一次请求写出的是 LF,不能把它算成已保存的决策
+  ed.ed.eol = 'crlf';
+  d.release({ ok: true, data: { saved: true, conflict: false, sha256: 'd'.repeat(64), size: 6, mtime: 2 } });
+  await p;
+  assert.equal(ed.ed.baselineEol, 'lf', '基线换行风格是请求快照');
+  assert.equal(ed.ed.dirty, true, '切到 CRLF 后仍是脏态');
+  assert.equal(ed.ed.eol, 'crlf', '用户的换行选择不能被回包改回');
 });
 
