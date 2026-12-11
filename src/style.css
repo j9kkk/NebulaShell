@@ -7977,3 +7977,195 @@ body.platform-darwin .tb-traffic { order: -2; }
 .re-status.is-error { color: var(--danger); }
 .re-status.is-success { color: var(--muted); }
 .re-cursor { flex: none; font-family: var(--font-mono); }
+
+/* ==================== Asciicast 会话录像回放器(#modal-cast-player) ====================
+   复用全局 .modal / .modal-card / .inp / .btn / .switch 与 --radius / --border /
+   --fs-* / --dur-* 等 token;焦点环、边框、圆角全部走全局规则,组件段不做变体。 */
+.cast-player-card {
+  width: 860px;
+  max-width: calc(100vw - 48px);
+  height: 620px;
+  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+}
+.cast-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cast-player-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+}
+/* 左:紧凑录像选择器 */
+.cast-list-wrap {
+  flex: none;
+  width: 210px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 8px;
+  box-sizing: border-box;
+}
+.cast-list-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+}
+.cast-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cast-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-2) var(--ease-out-expo);
+}
+.cast-item:hover {
+  background: var(--row-hover);
+}
+.cast-item.selected {
+  background: var(--row-active);
+}
+.cast-item-name {
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cast-item-meta {
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.cast-list-empty {
+  padding: 10px 4px;
+}
+/* 右:终端舞台 */
+.cast-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+}
+.cast-term {
+  position: absolute;
+  inset: 0;
+  padding: 8px;
+  box-sizing: border-box;
+}
+.cast-term .xterm {
+  height: 100%;
+}
+.cast-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-size: var(--fs-md);
+}
+/* 底:播放控制条 */
+.cast-controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.cast-time {
+  flex: none;
+  min-width: 44px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.cast-seek {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.cast-seek::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(to right, var(--accent) var(--cast-fill, 0%), var(--border) var(--cast-fill, 0%));
+}
+.cast-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.cast-seek::-moz-range-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+.cast-seek::-moz-range-progress {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.cast-seek::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.cast-speed {
+  flex: none;
+  width: 78px;
+}
+.cast-idle {
+  flex: none;
+}
+/* 设置 → 会话日志:回放按钮行(作为 form-grid 的值单元格) */
+.cast-replay-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}

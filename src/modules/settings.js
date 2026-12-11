@@ -7,6 +7,7 @@ import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
 import { listCommands } from './commands.js';
 import { DEFAULT_KEYMAP, bindingSignature, defaultSpecsOf, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
 import { applyTheme, fitAllVisible, scheduleResizeSync, visibleSessions } from './terminal.js';
+import { openCastPlayer } from './cast-player.js';
 
 export const SETTINGS_SECTIONS = ['terminal', 'ai', 'cloud', 'log', 'keys'];
 
@@ -51,7 +52,7 @@ function fillLogSettings() {
   const def = state.settings && state.settings.sessionLogDefaultDir;
   dir.value = sl.dir || def || '';
   dir.placeholder = '';
-  const format = sl.format === 'raw' ? 'raw' : 'text';
+  const format = ['raw', 'cast'].includes(sl.format) ? sl.format : 'text';
   document.querySelector(`input[name="setlog-format"][value="${format}"]`).checked = true;
   $('#setlog-timestamps').checked = sl.timestamps !== false;
   $('#setlog-screen').checked = sl.includeScreen !== false;
@@ -333,6 +334,7 @@ export function bindSettings() {
   $('#btn-term-save').addEventListener('click', saveTermSettings);
   $('#btn-log-cancel').addEventListener('click', dismissSettings);
   $('#btn-log-save').addEventListener('click', saveLogSettings);
+  $('#btn-cast-replay').addEventListener('click', () => { openCastPlayer(); });
   $('#setlog-pick').addEventListener('click', async () => {
     try {
       const current = $('#setlog-dir').value.trim();

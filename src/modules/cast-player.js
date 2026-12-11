@@ -1,0 +1,392 @@
+// Asciicast v2 (.cast) 会话录像时间轴回放器。
+//
+// 纯函数(compressTimeline / eventsUpTo / advanceTime / formatTime / parseResize)
+// 不依赖 DOM 与 xterm，供单测直接 import；浏览器部分只在 openCastPlayer() 里
+// 按需动态加载 xterm 与 core，避免 node 单测环境被浏览器依赖拖垮。
+//
+// 回放策略：把原始事件(绝对秒)按 idleTimeLimit 裁剪成展示时间轴，渲染/拖动跳转
+// 时 term.reset() 后按目标时间点重放前面的 o 事件、应用 r 事件调整尺寸；播放时
+// 用 requestAnimationFrame 按倍速推进，只增量喂入新跨越的事件。
+
+/** 把原始事件裁剪成"展示时间轴"。idleTimeLimit>0 时把相邻事件间隔夹到该秒数。 */
+export function compressTimeline(events, idleTimeLimit = 2) {
+  const items = [];
+  let display = 0;
+  let lastRaw = 0;
+  let started = false;
+  for (const ev of events || []) {
+    const raw = Number(ev && ev.t) || 0;
+    let delta = started ? Math.max(0, raw - lastRaw) : 0;
+    if (idleTimeLimit > 0 && started) delta = Math.min(delta, idleTimeLimit);
+    display += delta;
+    lastRaw = raw;
+    started = true;
+    items.push({ at: display, rawAt: raw, code: ev.code, data: ev.data });
+  }
+  return { items, duration: display };
+}
+
+/** 已展示到第几个事件：返回 at <= t 的事件数量(用于 seek 后重放前 N 条)。 */
+export function eventsUpTo(timeline, t) {
+  const items = Array.isArray(timeline) ? timeline : (timeline && timeline.items) || [];
+  let n = 0;
+  for (const it of items) {
+    if (it.at <= t + 1e-9) n += 1;
+    else break;
+  }
+  return n;
+}
+
+/** 倍速推进：cur 前进 dtMs 毫秒 * speed，夹在 [0, duration]。 */
+export function advanceTime(cur, dtMs, speed, duration) {
+  const next = cur + (dtMs / 1000) * speed;
+  return Math.max(0, Math.min(duration, next));
+}
+
+/** 秒 -> m:ss（超过 1 小时为 h:mm:ss）。 */
+export function formatTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+  return h > 0 ? `${h}:${mm}:${String(ss).padStart(2, '0')}` : `${mm}:${String(ss).padStart(2, '0')}`;
+}
+
+/** 解析 `"120x40"` 尺寸事件。 */
+export function parseResize(str) {
+  const m = /^(\d+)x(\d+)$/.exec(String(str || ''));
+  return m ? { cols: Number(m[1]), rows: Number(m[2]) } : null;
+}
+
+const IDLE_LIMIT = 2;
+
+const P = {
+  term: null,
+  fit: null,
+  items: [],
+  duration: 0,
+  cur: 0,
+  idx: 0,
+  playing: false,
+  speed: 1,
+  idle: true,
+  raf: 0,
+  lastTs: 0,
+  loaded: false,
+  header: null,
+  fileName: '',
+  // 运行期注入
+  Terminal: null,
+  FitAddon: null,
+  api: null,
+  core: null,
+  termTheme: null,
+};
+
+let bound = false;
+
+function el(id) {
+  return document.getElementById(id);
+}
+
+export async function openCastPlayer() {
+  const [core, xterm, fitmod, theme] = await Promise.all([
+    import('./core.js'),
+    import('@xterm/xterm'),
+    import('@xterm/addon-fit'),
+    import('./theme.js'),
+  ]);
+  P.core = core;
+  P.api = core.api;
+  P.Terminal = xterm.Terminal;
+  P.FitAddon = fitmod.FitAddon;
+  P.termTheme = theme.termTheme;
+
+  const modal = el('modal-cast-player');
+  if (!modal) return;
+  if (!bound) {
+    bindPlayerUi();
+    bound = true;
+  }
+  applyTheme();
+  await refreshList();
+  core.openModal('#modal-cast-player');
+  core.setModalDismissHandler('#modal-cast-player', () => stop());
+  // 打开时把焦点从进度滑杆移到弹窗容器(tabindex=-1,不画焦点环),避免默认聚焦滑杆
+  // 触发全局 2px 焦点描边;键盘 Tab 仍会进入列表/控制条。
+  el('modal-cast-player').focus();
+}
+
+function applyTheme() {
+  if (P.term && P.termTheme) {
+    try {
+      P.term.options.theme = P.termTheme();
+    } catch (_) { /* 主题读取失败不阻塞回放 */ }
+  }
+}
+
+function ensureTerm() {
+  if (P.term) return;
+  P.term = new P.Terminal({
+    disableStdin: true,
+    cursorBlink: false,
+    fontSize: 13,
+    fontFamily: '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
+    scrollback: 5000,
+    theme: P.termTheme ? P.termTheme() : undefined,
+  });
+  P.fit = new P.FitAddon();
+  P.term.loadAddon(P.fit);
+  const host = el('cast-term');
+  P.term.open(host);
+  try { P.fit.fit(); } catch (_) { /* 尺寸为 0 时忽略 */ }
+}
+
+function feed(it) {
+  if (!P.term) return;
+  if (it.code === 'o') {
+    P.term.write(it.data);
+  } else if (it.code === 'r') {
+    const d = parseResize(it.data);
+    if (d) {
+      P.term.resize(d.cols, d.rows);
+      // 录制的原始列数可能大于回放窗口:立即按容器宽度重新 fit,避免终端横向越界被截断。
+      try { P.fit && P.fit.fit(); } catch (_) { /* 容器尺寸为 0 时忽略 */ }
+    }
+  }
+}
+
+function renderTo(t) {
+  if (!P.term) return;
+  P.term.reset();
+  const n = eventsUpTo(P.items, t);
+  for (let i = 0; i < n; i += 1) feed(P.items[i]);
+  P.cur = Math.max(0, Math.min(P.duration, t));
+  P.idx = n;
+  updateProgress();
+}
+
+function feedUntil(limit) {
+  while (P.idx < P.items.length && P.items[P.idx].at <= limit + 1e-9) {
+    feed(P.items[P.idx]);
+    P.idx += 1;
+  }
+}
+
+function tick(ts) {
+  if (!P.playing) return;
+  if (!P.lastTs) P.lastTs = ts;
+  const dt = ts - P.lastTs;
+  P.lastTs = ts;
+  P.cur = advanceTime(P.cur, dt, P.speed, P.duration);
+  feedUntil(P.cur);
+  updateProgress();
+  if (P.cur >= P.duration - 1e-6) {
+    P.cur = P.duration;
+    updateProgress();
+    pause();
+    return;
+  }
+  P.raf = requestAnimationFrame(tick);
+}
+
+function play() {
+  if (!P.loaded || P.playing) return;
+  if (P.cur >= P.duration - 1e-6) renderTo(0);
+  P.playing = true;
+  P.idx = eventsUpTo(P.items, P.cur);
+  P.lastTs = 0;
+  updatePlayBtn();
+  P.raf = requestAnimationFrame(tick);
+}
+
+function pause() {
+  P.playing = false;
+  if (P.raf) cancelAnimationFrame(P.raf);
+  P.raf = 0;
+  updatePlayBtn();
+}
+
+function stop() {
+  pause();
+  P.cur = 0;
+}
+
+function toggle() {
+  if (P.playing) pause();
+  else play();
+}
+
+function seekTo(t) {
+  if (!P.loaded) return;
+  const wasPlaying = P.playing;
+  if (wasPlaying) pause();
+  renderTo(t);
+  if (wasPlaying) play();
+}
+
+function updatePlayBtn() {
+  const btn = el('btn-cast-play');
+  if (!btn) return;
+  const icon = btn.querySelector('.mi');
+  if (icon) icon.setAttribute('data-icon', P.playing ? 'pause' : 'play');
+  btn.setAttribute('aria-label', P.playing ? '暂停' : '播放');
+}
+
+function updateProgress() {
+  const seek = el('cast-seek');
+  const cur = el('cast-cur');
+  const total = el('cast-total');
+  if (seek) {
+    const max = 1000;
+    const v = P.duration > 0 ? Math.round((P.cur / P.duration) * max) : 0;
+    seek.value = String(Math.max(0, Math.min(max, v)));
+    seek.style.setProperty('--cast-fill', `${(Math.max(0, Math.min(max, v)) / max) * 100}%`);
+  }
+  if (cur) cur.textContent = formatTime(P.cur);
+  if (total) total.textContent = formatTime(P.duration);
+}
+
+function recompress() {
+  const { items, duration } = compressTimeline(P.events || [], P.idle ? IDLE_LIMIT : 0);
+  P.items = items;
+  P.duration = duration;
+  const seek = el('cast-seek');
+  if (seek) seek.max = '1000';
+  updateProgress();
+}
+
+function loadRecording(data, displayName) {
+  const header = (data && data.header) || {};
+  const rawEvents = (data && data.events) || [];
+  P.header = header;
+  P.events = rawEvents.map((e) => ({ t: Number(e && e[0]) || 0, code: e && e[1], data: e && e[2] }));
+  P.fileName = displayName || '';
+  P.loaded = true;
+  recompress();
+  ensureTerm();
+  if (header.width && header.height && P.term) {
+    try { P.term.resize(Number(header.width) || 80, Number(header.height) || 24); } catch (_) { /* ignore */ }
+    try { P.fit && P.fit.fit(); } catch (_) { /* ignore */ }
+  }
+  renderTo(0);
+  const stage = el('cast-stage-empty');
+  if (stage) stage.classList.add('hidden');
+  const tag = el('cast-player-file');
+  if (tag) tag.textContent = P.fileName;
+  pause();
+}
+
+async function loadPath(path, displayName) {
+  try {
+    const data = await P.api('sessionLog:readCast', { path });
+    if (!data) return;
+    loadRecording(data, displayName || path.split(/[\\/]/).pop());
+  } catch (e) {
+    P.core.toast(`无法读取录像：${e && e.message ? e.message : e}`, 'error');
+  }
+}
+
+async function refreshList() {
+  const list = el('cast-list');
+  const empty = el('cast-list-empty');
+  if (!list) return;
+  let items = [];
+  try {
+    const res = await P.api('sessionLog:list');
+    items = (res && res.items) || [];
+  } catch (_) {
+    items = [];
+  }
+  list.textContent = '';
+  if (!items.length) {
+    if (empty) empty.classList.remove('hidden');
+    return;
+  }
+  if (empty) empty.classList.add('hidden');
+  for (const item of items) {
+    const li = document.createElement('li');
+    li.className = 'cast-item';
+    li.dataset.path = item.path;
+    li.setAttribute('role', 'option');
+    li.tabIndex = 0;
+    const name = document.createElement('span');
+    name.className = 'cast-item-name';
+    name.textContent = item.name || '';
+    name.title = item.path || '';
+    const meta = document.createElement('span');
+    meta.className = 'cast-item-meta muted';
+    const secs = Number(item.durationSec) || 0;
+    meta.textContent = `${formatTime(secs)} · ${formatSize(item.size)}`;
+    li.append(name, meta);
+    const open = () => {
+      list.querySelectorAll('.cast-item.selected').forEach((n) => n.classList.remove('selected'));
+      li.classList.add('selected');
+      loadPath(item.path, item.name);
+    };
+    li.addEventListener('click', open);
+    li.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+    });
+    list.append(li);
+  }
+}
+
+function formatSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function pickLocal() {
+  try {
+    const path = await P.api('dialog:pickCast');
+    if (!path) return;
+    await loadPath(path);
+  } catch (e) {
+    P.core.toast(`打开文件失败：${e && e.message ? e.message : e}`, 'error');
+  }
+}
+
+function bindPlayerUi() {
+  el('btn-cast-close')?.addEventListener('click', () => P.core.closeModal('#modal-cast-player'));
+  el('btn-cast-open')?.addEventListener('click', () => pickLocal());
+  el('btn-cast-play')?.addEventListener('click', () => toggle());
+  el('cast-speed')?.addEventListener('change', (e) => { P.speed = Number(e.target.value) || 1; });
+  el('cast-idle')?.addEventListener('change', (e) => {
+    P.idle = !!e.target.checked;
+    const at = P.cur;
+    const wasPlaying = P.playing;
+    if (wasPlaying) pause();
+    // idle 开关改变的是展示时间轴，按原始时间比例重算后回到相近位置
+    const ratio = P.duration > 0 ? P.cur / P.duration : 0;
+    recompress();
+    renderTo(ratio * P.duration);
+    if (wasPlaying) play();
+    void at;
+  });
+  const seek = el('cast-seek');
+  if (seek) {
+    seek.addEventListener('input', (e) => {
+      if (!P.loaded) return;
+      const t = (Number(e.target.value) / 1000) * P.duration;
+      seekTo(t);
+    });
+  }
+  const modal = el('modal-cast-player');
+  if (modal) {
+    modal.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        P.core.closeModal('#modal-cast-player');
+        return;
+      }
+      if (e.code === 'Space' && !e.target.closest('input, select, textarea, button, .btn')) {
+        e.preventDefault();
+        toggle();
+      }
+    });
+  }
+}

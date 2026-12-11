@@ -34,6 +34,7 @@ import {
 } from './sftp.js';
 import { bindTransferUi, confirmTransferInterrupt, lastDownloadLocation, revealLastDownload } from './file-transfer.js';
 import { bindSettings, dismissSettings, openSettings, settingsOpen, settingsSection } from './settings.js';
+import { openCastPlayer } from './cast-player.js';
 import { bindRemoteEditor, ed as remoteEditorState, isEditorOpen, openRemoteEditor, saveRemoteEditor } from './remote-editor.js';
 import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightTab } from './right-panel.js';
 import { bindBatchUi, bindHistoryPage, openBatchModal, openForwardModal, openHistoryModal, saveForwardRule } from './tools.js';
@@ -526,6 +527,7 @@ function setupWorkspaceCommands() {
     reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; return '会话未连接'; },
     checked: (ctx) => !!session(ctx)?.logActive, run: (ctx) => toggleSessionLog(session(ctx).sessionId) });
   registerCommand('session.log.folder', { label: '打开日志文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi'], run: () => openLogFolder() });
+  registerCommand('session.replay', { label: '回放录像', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
   registerCommand('session.diagnose', { label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
   // 广播:只有"开始(选会话)/停止"两个动作 —— 退出广播看横幅,成员中途不可改
   // (2026-11 明确:要改范围就停止再重选)。逐格加入/退出已从菜单移除,
