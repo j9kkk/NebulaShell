@@ -164,7 +164,14 @@ const FETCH_BTN_TITLE_BUSY = '正在拉取模型列表…';
 
 function resetModelFetchButton() {
   const btn = $('#btn-ai-fetch-models');
-  if (btn) { btn.__aiFetchSeq = 0; btn.disabled = false; btn.title = FETCH_BTN_TITLE; }
+  if (!btn) return;
+  btn.__aiFetchSeq = 0;
+  btn.disabled = false;
+  btn.title = FETCH_BTN_TITLE;
+  // 在途请求被换端点/关弹窗打断后,旧请求的 finally 因 seq 不匹配不再清理,
+  // 这里必须把执行态一起复位,否则图标会永久卡在旋转态。
+  btn.classList.remove('is-loading');
+  btn.removeAttribute('aria-busy');
 }
 
 export function onAiEndpointChange() {
@@ -4257,7 +4264,9 @@ function updateDefaultReasoningSelect(selectedVal) {
 /// 当前正在配置的模型属于哪个参数族:Claude 家族走 thinking 预算,其余走 reasoning_effort。
 /// 端点协议说明「怎么发」,模型 ID 说明「发给谁」—— 两边都看一眼(中转站的协议与模型族可能不同名)。
 function editingReasoningProtocol() {
-  const protocol = String(savedAi().protocol || '');
+  // 设置页草稿优先:用户可能刚把协议下拉切到 anthropic 还没点保存,
+  // 此刻弹窗补的映射必须按「即将保存的协议」走,否则会落成 reasoning_effort。
+  const protocol = String($('#ai-protocol')?.value || savedAi().protocol || '');
   const modelId = String(editingModelId || '');
   if (/anthropic|claude/i.test(protocol) || /claude/i.test(modelId)) return 'anthropic';
   return protocol || 'openai';

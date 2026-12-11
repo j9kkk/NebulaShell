@@ -565,3 +565,26 @@ test('ensureLevelsMapping 整表补齐且不覆盖用户手写映射', () => {
   ensureLevelsMapping(original, ['low', 'max']);
   assert.deepEqual(original, { low: { reasoning_effort: 'low' } });
 });
+
+test('normModel 对带上游档位的 claude 模型按协议/模型族补 thinking 预算', () => {
+  // 未命中固定版本正则的新代 Claude 模型(claude-6-opus):推导映射是空的,
+  // 但补映射必须仍按 anthropic 走 thinking 预算 —— 发 reasoning_effort 会被拒。
+  const m = normModel({ id: 'claude-6-opus', effortLevels: ['disabled', 'low', 'high', 'xhigh', 'max', 'ultra'] });
+  assert.deepEqual(resolveReasoningParams(m, 'low'), { thinking: { type: 'enabled', budget_tokens: 2048 } });
+  assert.deepEqual(resolveReasoningParams(m, 'xhigh'), { thinking: { type: 'enabled', budget_tokens: 24576 } });
+  assert.deepEqual(resolveReasoningParams(m, 'max'), { thinking: { type: 'enabled', budget_tokens: 32768 } });
+  assert.deepEqual(resolveReasoningParams(m, 'ultra'), { thinking: { type: 'enabled', budget_tokens: 65536 } });
+  assert.equal('disabled' in m.reasoning.mapping, false, '关闭档不需要映射');
+
+  // 上游条目自带 protocol 时同理:中转站别名模型 ID 不含 claude 字样也能认出来
+  const viaProtocol = normModel({ id: 'my-sonnet-4', protocol: 'anthropic', effortLevels: ['low', 'xhigh'] });
+  assert.deepEqual(resolveReasoningParams(viaProtocol, 'xhigh'), { thinking: { type: 'enabled', budget_tokens: 24576 } });
+
+  // 已有手写 thinking 映射(没有协议信息)仍保持 anthropic 家族
+  const handWritten = ensureLevelsMapping({ low: { thinking: { type: 'enabled', budget_tokens: 1024 } } }, ['low', 'high']);
+  assert.deepEqual(handWritten.high, { thinking: { type: 'enabled', budget_tokens: 16384 } });
+
+  // 非 Anthropic 家族不受影响:仍然按 reasoning_effort 补齐
+  const ds = normModel({ id: 'deepseek-flash', effortLevels: ['minimal', 'low', 'xhigh', 'ultra'] });
+  assert.deepEqual(resolveReasoningParams(ds, 'ultra'), { reasoning_effort: 'ultra' });
+});

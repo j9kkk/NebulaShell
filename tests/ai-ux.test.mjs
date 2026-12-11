@@ -729,6 +729,71 @@ test('model discovery response from a previous endpoint cannot overwrite new dra
   assert.ok(!state.aiModels.some((m) => m.id === 'closed-model'));
 });
 
+test('model fetch button enters a loading state and always leaves it', async () => {
+  const pending = [deferred(), deferred(), deferred()];
+  let fetchCount = 0;
+  const { ai, $ } = await setup((channel) => channel === 'ai:models' ? pending[fetchCount++].promise : null);
+  const btn = $('#btn-ai-fetch-models');
+  ai.openAiSettings();
+
+  // 1) 请求发出即进入执行态
+  const first = ai.fetchAiModels();
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.classList.contains('is-loading'), true);
+  assert.equal(btn.getAttribute('aria-busy'), 'true');
+  pending[0].resolve([{ id: 'model-a' }]);
+  await first;
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+
+  // 2) 在途切端点:立刻复位,旧请求返回后不得把旋转态带回来
+  const second = ai.fetchAiModels();
+  assert.equal(btn.classList.contains('is-loading'), true);
+  $('#ai-baseurl').value = 'https://other.example/v1';
+  ai.onAiEndpointChange();
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+  pending[1].resolve([{ id: 'stale-model' }]);
+  await second;
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+
+  // 3) 在途关弹窗:同样立刻复位且不被旧请求回写
+  $('#ai-apikey').value = 'fresh-key';
+  const third = ai.fetchAiModels();
+  assert.equal(btn.classList.contains('is-loading'), true);
+  ai.closeAiSettings();
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+  pending[2].resolve([{ id: 'closed-model' }]);
+  await third;
+  assert.equal(btn.classList.contains('is-loading'), false);
+  assert.equal(btn.getAttribute('aria-busy'), null);
+});
+
+test('model config modal fills mappings from the unsaved protocol draft', async () => {
+  const { ai, $, state } = await setup();
+  state.settings.ai = {
+    provider: 'custom', protocol: 'openai', baseUrl: 'https://saved.example/v1',
+    model: 'my-sonnet-4', models: ['my-sonnet-4'], apiKeySet: true,
+  };
+  ai.openAiSettings();
+  // 协议下拉已切到 anthropic,但用户还没点保存:补映射必须按草稿走 thinking 预算
+  $('#ai-protocol').value = 'anthropic';
+  ai.openModelConfigModal('my-sonnet-4');
+  ai.addEditingReasoningLevel('xhigh');
+  ai.saveModelConfigModal();
+  const saved = state.aiSelected.find((m) => m.id === 'my-sonnet-4');
+  assert.ok(saved, '模型应已落盘');
+  // vm 内创建的对象跨 realm,比较前先转成同 realm 的纯数据
+  const mapped = JSON.parse(JSON.stringify(saved.reasoning.mapping.xhigh));
+  assert.deepEqual(mapped, { thinking: { type: 'enabled', budget_tokens: 24576 } });
+  assert.equal(mapped.reasoning_effort, undefined);
+});
+
 test('terminal noise and untrusted Markdown rendering remain unchanged', async () => {
   const { ai } = await setup();
   assert.equal(ai.stripTerminalNoise('\x1b[31merror\x1b[0m\x1b]0;title\x07\nnext'), 'error\nnext');

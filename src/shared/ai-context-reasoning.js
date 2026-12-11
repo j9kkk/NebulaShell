@@ -81,6 +81,15 @@ function protocolOfMapping(mapping) {
   return 'openai';
 }
 
+/// 补映射时该走哪套默认值。优先级:
+/// 1. 已有映射显式含 `thinking` → 一定是 Anthropic 家族(手写映射是权威的);
+/// 2. 调用方给了协议名/模型 ID → 按它判定(`claude-*` 未命中版本正则时也能走预算表);
+/// 3. 都没有 → 从映射自身反推。
+function protocolForMapping(mapping, protocol = '') {
+  if (protocolOfMapping(mapping) === 'anthropic') return 'anthropic';
+  return protocol || protocolOfMapping(mapping);
+}
+
 /// 单档位的默认请求参数。Anthropic 家族走 thinking 预算表;表外的自造档位
 /// 没有可查的预算,按中档补齐 —— 给 Anthropic 发 `reasoning_effort` 只会被拒。
 function defaultParamsFor(level, protocol) {
@@ -199,6 +208,9 @@ export function normModel(m) {
   const upstreamDefault = m.effortDefault ? String(m.effortDefault) : '';
 
   let reasoning = m.reasoning;
+  // 补映射时用的协议/模型族:上游条目可能带 protocol(端点协议),
+  // 没带就按模型 ID 判 —— 否则 claude-* 未命中版本正则时会被误填 reasoning_effort。
+  const mappingProtocol = m.protocol || id;
   if (!reasoning || typeof reasoning !== 'object') {
     // 没有用户自定义:上游有档位就用上游的,否则用按 ID 推导的。
     if (upstreamLevels.length) {
@@ -210,7 +222,7 @@ export function normModel(m) {
         // 档位名由上游给,但"哪个档位对应什么请求参数"仍按 ID 规律映射;
         // 上游新增的档位(minimal / xhigh / max / ultra)也要补齐,否则选中后
         // 「什么参数都不发」= 档位形同虚设。已有映射项原样保留。
-        mapping: ensureLevelsMapping(inferred.reasoning.mapping, upstreamLevels),
+        mapping: ensureLevelsMapping(inferred.reasoning.mapping, upstreamLevels, mappingProtocol),
         labels: {},
         source: 'upstream',
       };
@@ -218,7 +230,7 @@ export function normModel(m) {
       // 推导出来的档位同理兜一层:表里每一档都必须能真的发出参数。
       reasoning = {
         ...inferred.reasoning,
-        mapping: ensureLevelsMapping(inferred.reasoning.mapping, inferred.reasoning.levels),
+        mapping: ensureLevelsMapping(inferred.reasoning.mapping, inferred.reasoning.levels, mappingProtocol),
         labels: {},
       };
     }
@@ -508,7 +520,7 @@ export function ensureLevelMapping(mapping, level, protocol = '') {
 /// 选中后什么也不发生。已有映射(含用户手写值)原样保留。
 export function ensureLevelsMapping(mapping, levels, protocol = '') {
   let out = mapping && typeof mapping === 'object' && !Array.isArray(mapping) ? { ...mapping } : {};
-  const proto = protocol || protocolOfMapping(out);
+  const proto = protocolForMapping(out, protocol);
   for (const level of Array.isArray(levels) ? levels : []) {
     out = ensureLevelMapping(out, level, proto);
   }
