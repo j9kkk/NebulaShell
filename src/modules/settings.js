@@ -334,7 +334,12 @@ export function bindSettings() {
   $('#btn-term-save').addEventListener('click', saveTermSettings);
   $('#btn-log-cancel').addEventListener('click', dismissSettings);
   $('#btn-log-save').addEventListener('click', saveLogSettings);
-  $('#btn-cast-replay').addEventListener('click', () => { openCastPlayer(); });
+  // 回放录像:先收起设置窗再开回放器,避免 #modal-settings 与 #modal-cast-player
+  // 两层同色遮罩叠加(回放器是顶层工作窗口,不应叠在设置窗之上)。
+  $('#btn-cast-replay').addEventListener('click', () => {
+    closeModal('#modal-settings');
+    openCastPlayer();
+  });
   $('#setlog-pick').addEventListener('click', async () => {
     try {
       const current = $('#setlog-dir').value.trim();

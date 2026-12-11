@@ -59,6 +59,24 @@ export function parseResize(str) {
   return m ? { cols: Number(m[1]), rows: Number(m[2]) } : null;
 }
 
+/**
+ * 弹窗级空格快捷键的豁免选择器:命中这些可交互元素(输入框/下拉/按钮,以及录像列表项
+ * `.cast-item` / `[role="option"]`)时,空格由该元素自己处理,不回退成播放/暂停切换。
+ * 否则在左侧列表按空格打开录像时,keydown 冒泡到弹窗会立刻触发 toggle() 抢跑。
+ * 抽成常量 + 纯函数,便于单测断言豁免集合与判定逻辑。
+ */
+export const SPACE_EXEMPT_SELECTOR =
+  'input, select, textarea, button, .btn, .cast-item, [role="option"]';
+
+/** 判断一次 keydown 是否应由弹窗接管为播放/暂停。target.closest 由真实 DOM 提供。 */
+export function shouldToggleOnSpace(code, target) {
+  if (code !== 'Space') return false;
+  if (target && typeof target.closest === 'function' && target.closest(SPACE_EXEMPT_SELECTOR)) {
+    return false;
+  }
+  return true;
+}
+
 const IDLE_LIMIT = 2;
 
 const P = {
@@ -327,7 +345,13 @@ async function refreshList() {
     };
     li.addEventListener('click', open);
     li.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        // 阻断冒泡:否则空格打开录像后事件继续冒到 #modal-cast-player,
+        // 触发弹窗级 Space → toggle() 立刻把刚加载的录像又切了播放态(抢跑)。
+        e.stopPropagation();
+        open();
+      }
     });
     list.append(li);
   }
@@ -357,7 +381,6 @@ function bindPlayerUi() {
   el('cast-speed')?.addEventListener('change', (e) => { P.speed = Number(e.target.value) || 1; });
   el('cast-idle')?.addEventListener('change', (e) => {
     P.idle = !!e.target.checked;
-    const at = P.cur;
     const wasPlaying = P.playing;
     if (wasPlaying) pause();
     // idle 开关改变的是展示时间轴，按原始时间比例重算后回到相近位置
@@ -365,7 +388,6 @@ function bindPlayerUi() {
     recompress();
     renderTo(ratio * P.duration);
     if (wasPlaying) play();
-    void at;
   });
   const seek = el('cast-seek');
   if (seek) {
@@ -383,7 +405,7 @@ function bindPlayerUi() {
         P.core.closeModal('#modal-cast-player');
         return;
       }
-      if (e.code === 'Space' && !e.target.closest('input, select, textarea, button, .btn')) {
+      if (shouldToggleOnSpace(e.code, e.target)) {
         e.preventDefault();
         toggle();
       }

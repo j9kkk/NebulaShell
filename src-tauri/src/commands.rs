@@ -87,6 +87,37 @@ pub(crate) fn default_log_dir(test_mode: bool) -> PathBuf {
         .join("NebulaShell-logs")
 }
 
+/// 会话日志目录解析的纯函数:非测试模式下 `settings.sessionLog.dir` 非空即用它,
+/// 为空则回退默认目录;测试模式始终隔离到 `default_log_dir`(不读用户设置,保证 e2e)。
+/// 抽成纯函数便于单测;运行时由 `resolve_log_dir(&state)` 读已保存设置调用它。
+pub(crate) fn log_dir_from_setting(dir_setting: &str, test_mode: bool) -> PathBuf {
+    if !test_mode {
+        let dir = dir_setting.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    default_log_dir(test_mode)
+}
+
+/// 统一日志目录源:读取当前已保存的 `settings.sessionLog.dir` 后按 `log_dir_from_setting`
+/// 解析。`sessionLog:list` / `log:dir` / `log:start` / `start_auto_log` 全部经由此函数,
+/// 避免录制路径与扫描路径各走一套目录、用户改目录后录像列表扫不到的问题。
+pub(crate) fn resolve_log_dir(state: &AppState) -> PathBuf {
+    let dir = state
+        .store
+        .data
+        .lock()
+        .unwrap()
+        .get("settings")
+        .and_then(|s| s.get("sessionLog"))
+        .and_then(|sl| sl.get("dir"))
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    log_dir_from_setting(&dir, state.test_mode)
+}
+
 fn open_log_file_checked(
     dir: &Path,
     label: &str,
@@ -305,7 +336,7 @@ async fn start_auto_log<R: tauri::Runtime>(
             sl["timestamps"].as_bool().unwrap_or(true),
         )
     };
-    let dir = default_log_dir(state.test_mode);
+    let dir = resolve_log_dir(state);
     std::fs::create_dir_all(&dir).map_err(|e| {
         format!(
             "无法创建日志目录 {}：{}",
@@ -1666,7 +1697,7 @@ pub async fn nebula_invoke(
 
         "log:start" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
-            let dir = default_log_dir(state.test_mode);
+            let dir = resolve_log_dir(state.inner());
             std::fs::create_dir_all(&dir).map_err(|e| {
                 format!(
                     "无法创建日志目录 {}：{}",
@@ -1836,7 +1867,7 @@ pub async fn nebula_invoke(
         }
         // 解析日志目录(不存在则创建):「打开日志文件夹」与设置页共用
         "log:dir" => {
-            let dir = default_log_dir(state.test_mode);
+            let dir = resolve_log_dir(state.inner());
             std::fs::create_dir_all(&dir).map_err(|e| {
                 format!(
                     "无法创建日志目录 {}：{}",
@@ -1850,7 +1881,7 @@ pub async fn nebula_invoke(
         }
         // 列出日志目录内的 .cast 录像(按修改时间倒序,只读头尾估时长)
         "sessionLog:list" => {
-            let dir = default_log_dir(state.test_mode);
+            let dir = resolve_log_dir(state.inner());
             let items: Vec<serde_json::Value> = crate::session_log::scan_cast_dir(&dir)
                 .iter()
                 .map(|info| info.to_json())

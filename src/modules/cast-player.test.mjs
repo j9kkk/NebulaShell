@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize } from './cast-player.js';
+import { compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize, shouldToggleOnSpace, SPACE_EXEMPT_SELECTOR } from './cast-player.js';
 
 test('compressTimeline: idleTimeLimit 把大间隔夹到上限', () => {
   const events = [
@@ -78,4 +78,30 @@ test('parseResize: 合法尺寸与非法输入', () => {
   assert.deepEqual(parseResize('120x40'), { cols: 120, rows: 40 });
   assert.equal(parseResize('bad'), null);
   assert.equal(parseResize(''), null);
+});
+
+test('SPACE_EXEMPT_SELECTOR: 空格豁免集合含录像列表项与可交互控件', () => {
+  // 列表项(.cast-item / role=option)必须在豁免集合内,否则空格打开录像后
+  // 事件冒泡到弹窗会立刻切播放态(评审 P0 抢跑缺陷)。
+  assert.ok(SPACE_EXEMPT_SELECTOR.includes('.cast-item'));
+  assert.ok(SPACE_EXEMPT_SELECTOR.includes('[role="option"]'));
+  for (const s of ['input', 'select', 'textarea', 'button', '.btn']) {
+    assert.ok(SPACE_EXEMPT_SELECTOR.includes(s), `应豁免 ${s}`);
+  }
+});
+
+test('shouldToggleOnSpace: 仅当焦点不在可交互元素/列表项时才接管播放', () => {
+  // 焦点在裸区域(如弹窗容器/终端) → 空格接管为播放/暂停
+  const bare = { closest: () => null };
+  assert.equal(shouldToggleOnSpace('Space', bare), true);
+  // 焦点在录像列表项 → 空格应留给列表项(不接管,防抢跑)
+  const li = { closest: (sel) => (sel.includes('.cast-item') ? li : null) };
+  assert.equal(shouldToggleOnSpace('Space', li), false);
+  // 焦点在按钮/输入框 → 不接管
+  const btn = { closest: (sel) => (sel.includes('button') ? btn : null) };
+  assert.equal(shouldToggleOnSpace('Space', btn), false);
+  // 非空格键永不接管
+  assert.equal(shouldToggleOnSpace('Enter', bare), false);
+  // 没有 closest(target 为空)时安全回退为接管
+  assert.equal(shouldToggleOnSpace('Space', null), true);
 });

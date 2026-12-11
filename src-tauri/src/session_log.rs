@@ -1345,18 +1345,30 @@ fn peek_cast(path: &Path, size: u64) -> (String, f64) {
     }
     let tail_len = 8192u64.min(size);
     let mut duration_sec = 0.0f64;
-    if tail_len > 0 && file.seek(SeekFrom::Start(size - tail_len)).is_ok() {
-        let mut tail = String::new();
-        if file.read_to_string(&mut tail).is_ok() {
-            for line in tail.lines().rev() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
+    if tail_len > 0 {
+        let start = size - tail_len;
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            // 按字节读取再用 from_utf8_lossy 解码:直接 read_to_string 在 8 KiB 边界
+            // 恰好切断多字节 UTF-8 字符(如中文终端输出)时会返回 InvalidData 错,
+            // 从而整段尾部解析失败、时长静默回退 0.0(列表全显 0:00)。
+            let mut buf = Vec::new();
+            if file.read_to_end(&mut buf).is_ok() {
+                let tail = String::from_utf8_lossy(&buf);
+                let mut lines: Vec<&str> = tail.lines().collect();
+                // 从文件中间起读时首行必然残缺(还可能被多字节切断),丢弃它再解析。
+                if start > 0 && !lines.is_empty() {
+                    lines.remove(0);
                 }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    if let Some(secs) = v.get(0).and_then(|x| x.as_f64()) {
-                        duration_sec = secs;
-                        break;
+                for line in lines.iter().rev() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let Some(secs) = v.get(0).and_then(|x| x.as_f64()) {
+                            duration_sec = secs;
+                            break;
+                        }
                     }
                 }
             }
@@ -2081,6 +2093,45 @@ mod tests {
         assert_eq!(a.title, "web");
         assert!((a.duration_sec - 1.5).abs() < 1e-6);
         assert!(a.size > 0 && a.mtime > 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peek_cast_tail_boundary_split_multibyte_utf8_keeps_duration() {
+        // 回归:尾部 8 KiB 边界恰好切断多字节 UTF-8 字符(如中文输出)时,
+        // 旧实现 read_to_string 返回 InvalidData → 时长静默归零(列表显 0:00)。
+        // 新实现按字节读 + from_utf8_lossy + 丢弃残缺首行,应仍解析出最后一条事件的秒数。
+        let dir = std::env::temp_dir().join(format!("nebula-castutf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let header = "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1,\"title\":\"中文\"}\n";
+        let final_line = "[7.500000, \"o\", \"END\"]\n";
+        // 构造:让 "中" 的 3 字节恰好横跨 8 KiB 尾部边界(边界落在其第 2 个字节)。
+        // 推导见下:total 尾长固定 8192,使 size - 8192 == 字符起始 + 1。
+        let tail_fixed = 3usize; // 大事件行尾 `"]\n`? 实为 `"` `]` `\n` 共 3 字节
+        let m = 8192usize + 1 - 3 - tail_fixed - final_line.len();
+        let data = format!("{}{}{}", "a".repeat(10), "中", "a".repeat(m));
+        let body = format!("{}[0.000000, \"o\", \"{}\"]\n{}", header, data, final_line);
+        let path = dir.join("cn.cast");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        // 断言构造确实把边界切在多字节字符中间(否则本回归测不到目标路径)。
+        let bytes = std::fs::read(&path).unwrap();
+        let size = bytes.len();
+        let boundary = size - 8192;
+        assert!(
+            boundary > 0 && (bytes[boundary] & 0xC0) == 0x80,
+            "构造应让 8KiB 边界落在多字节字符的续字节上(实际 byte=0x{:02X})",
+            bytes[boundary]
+        );
+
+        let list = scan_cast_dir(&dir);
+        let item = list.iter().find(|c| c.name == "cn.cast").expect("应扫描到该录像");
+        assert!(
+            (item.duration_sec - 7.5).abs() < 1e-6,
+            "边界切断多字节字符时时长仍应为 7.5,实际 {}",
+            item.duration_sec
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
