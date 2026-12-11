@@ -1486,12 +1486,34 @@
       <div id="snippet-list" class="rp-list modal-snippet-list"></div>
       <div class="modal-snippet-add">
         <input id="snippet-name" type="text" placeholder="名称，例如：磁盘占用" aria-label="命令名称" />
-        <input id="snippet-cmd" type="text" placeholder="命令内容，例如：df -h" aria-label="命令内容" />
+        <input id="snippet-cmd" type="text" placeholder="命令内容，支持 {{变量:默认值}}，例如：df -h" aria-label="命令内容" />
         <button id="btn-snippet-add" class="btn small primary" type="button">＋ 添加</button>
       </div>
       <div class="modal-actions modal-foot">
-        <span class="muted small-note">提示：点击 ▶ 在当前终端直接执行 · 点击 ✏ 编辑名称或命令 · Esc 关闭</span>
+        <span class="muted small-note">提示：点击 ▶ 在当前终端直接执行 · 点击 ✏ 编辑名称或命令 · 命令里的 {{变量:默认值}} 会在执行前询问参数 · Esc 关闭</span>
         <span class="spacer"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 常用命令变量填参:含 {{变量}} 的命令在触发时弹出,填一项预览一次。
+       复用全局 .modal / .modal-card / .inp / .btn,焦点环/边框/圆角全走全局规则。 -->
+  <div id="modal-snippet-vars" class="modal hidden">
+    <div class="modal-card snippet-vars-card">
+      <div class="modal-head">
+        <h3 id="snippet-vars-title">填入参数</h3>
+        <span class="spacer"></span>
+        <button class="btn icon ghost" type="button" data-modal-close title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
+      </div>
+      <div id="snippet-vars-fields" class="snippet-vars-fields"></div>
+      <div class="snippet-vars-preview">
+        <div class="snippet-vars-preview-head muted small-note">展开后的命令</div>
+        <pre id="snippet-vars-preview" class="snippet-vars-preview-cmd"></pre>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-snippet-vars-cancel" class="btn" type="button">取消</button>
+        <button id="btn-snippet-vars-fill" class="btn" type="button" title="展开后填入终端,不回车">填入终端</button>
+        <button id="btn-snippet-vars-run" class="btn primary" type="button">执行</button>
       </div>
     </div>
   </div>

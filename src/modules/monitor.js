@@ -1,8 +1,9 @@
 // 资源监控:指标采集与监控条
-import { $, api, askPrompt, closeModal, openModal, state, toast } from './core.js';
+import { $, api, askPrompt, closeModal, openModal, setModalDismissHandler, state, toast } from './core.js';
 import { closeOverlay, isOverlayOpen, openOverlay } from './overlay-manager.js';
 import { feedTrusted } from './terminal.js';
 import { icon } from '../shared/icons.js';
+import { hasSnippetVars, parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared/snippet-vars.js';
 
 // 状态栏数值一律定长展示:最多 1 位小数、去掉无意义的尾 .0(100.0→100)。
 // 多位小数既挤占槽位也让数字难以速读,这里统一收口。
@@ -50,9 +51,13 @@ export function fmtLat(ms) {
   return Math.round(ms / 1000) + 's';
 }
 
-/// 常用命令是右侧工具栏的一个页签(见 right-panel.js)。行内三按钮:
+/// 常用命令(独立弹窗 #modal-snippets)。行内三按钮:
 /// ▶ 执行(主操作) / ✏ 编辑 / 🗑 删除,三者常显。整行点击不执行 ——
-/// 避免在远程主机上误触;执行只认 ▶。编辑在行内原地把名称/命令文本换成
+/// 避免在远程主机上误触;执行只认 ▶。命令里的 {{变量:默认值}} 交给 snippet-vars.js
+/// 解析:含变量的条目点 ▶ 先弹填参弹窗(#modal-snippet-vars),展开后的命令再走同一条
+/// 发送(带回车)/ 填入(不回车)路径,静态命令的体验完全不变;行尾只挂一枚
+/// 「含 N 个参数」角标,不新增第二个操作入口。
+/// 编辑在行内原地把名称/命令文本换成
 /// 输入框(单行,与展示行同构),同一时间只允许一行处于编辑态:
 /// inputs 只存在于 DOM,开始另一行的编辑即丢弃未保存的修改。
 let editingSnippet = null;
@@ -136,8 +141,14 @@ export function renderSnippets() {
       row.className = 'snippet-row editing';
       renderSnippetEditor(row, s);
     } else {
+      const vars = parseSnippetVars(s.cmd);
       row.className = 'snippet-row';
-      row.innerHTML = `<span class="s-name"></span><span class="s-cmd"></span>`
+      // 含变量的条目只挂一个轻量角标(参数个数 + 名字进 title),不堆第二个执行按钮 ——
+      // 行内操作位仍是 ▶/✏/🗑 三格,参数编辑发生在执行时的填参弹窗里。
+      const badge = vars.length
+        ? `<span class="s-var-badge" title="含 ${vars.length} 个参数：${vars.map((v) => v.name).join('、')}">含 ${vars.length} 个参数</span>`
+        : '';
+      row.innerHTML = `<span class="s-name"></span><span class="s-cmd"></span>${badge}`
         + `<button class="s-exec" type="button" title="在当前终端执行" aria-label="在当前终端执行">${icon('play', { size: 14 })}</button>`
         + `<button class="s-edit" type="button" title="编辑" aria-label="编辑">${icon('pencil', { size: 14 })}</button>`
         + `<button class="s-del" type="button" title="删除" aria-label="删除">${icon('trash', { size: 14 })}</button>`;
@@ -149,8 +160,7 @@ export function renderSnippets() {
         if ($('#modal-snippets') && !$('#modal-snippets').classList.contains('hidden')) {
           closeModal('#modal-snippets');
         }
-        const r = await feedTrusted(s.cmd, { execute: true });
-        if (!r.ok) toast(r.reason, 'error');
+        await runSnippetCommand(s, { execute: true });
       });
       row.querySelector('.s-edit').addEventListener('click', () => {
         editingSnippet = s;
@@ -172,7 +182,7 @@ export function renderSnippets() {
 /// Enter 保存、Esc 取消(preventDefault 挡住右侧栏根节点的 Esc 处理器)。
 function renderSnippetEditor(row, s) {
   row.innerHTML = `<input class="s-edit-name" type="text" maxlength="50" placeholder="请输入名称" aria-label="命令名称" />`
-    + `<input class="s-edit-cmd" type="text" maxlength="2000" placeholder="请输入命令" aria-label="命令内容" />`
+    + `<input class="s-edit-cmd" type="text" maxlength="2000" placeholder="命令内容，支持 {{变量:默认值}}" aria-label="命令内容" />`
     + `<button class="s-save" type="button" title="保存" aria-label="保存">${icon('check', { size: 14 })}</button>`
     + `<button class="s-cancel" type="button" title="取消" aria-label="取消">${icon('x', { size: 14 })}</button>`;
   const nameInput = row.querySelector('.s-edit-name');
@@ -218,6 +228,189 @@ export async function addSnippet() {
   $('#snippet-cmd').value = '';
   await saveSnippets();
 }
+
+/* ---------------- 常用命令的变量填参 ---------------- */
+
+/// 最近填值的记忆:localStorage 里按「命令原文」记一份 { name: value }。
+/// 用命令原文而不是名称做 key —— 名字可以改、可以重名,命令才是这条模板的身份。
+/// 纯本机 UI 偏好,坏了(私密模式/配额满/手改脏数据)只能丢记忆,绝不能让填参开不出来。
+const VAR_CACHE_KEY = 'nebula.snippetVarCache.v1';
+const VAR_CACHE_MAX = 40;      // 记忆条目上限(按最近使用淘汰,不进设置、不参与同步)
+const VAR_VALUE_MAX = 300;     // 单个参数值长度上限:命令行不存长文
+
+function readVarCache() {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(VAR_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [key, values] of Object.entries(parsed)) {
+      if (!values || typeof values !== 'object' || Array.isArray(values)) continue;
+      const clean = {};
+      for (const [name, value] of Object.entries(values)) {
+        if (typeof value === 'string' && value) clean[name] = value.slice(0, VAR_VALUE_MAX);
+      }
+      if (Object.keys(clean).length) out[key] = clean;
+    }
+    return out;
+  } catch { return {}; }
+}
+
+function rememberVarValues(cmd, values) {
+  const key = String(cmd || '');
+  const clean = {};
+  for (const [name, value] of Object.entries(values || {})) {
+    const v = String(value ?? '').trim();
+    if (v) clean[name] = v.slice(0, VAR_VALUE_MAX);
+  }
+  if (!key || !Object.keys(clean).length) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const cache = readVarCache();
+    delete cache[key];            // 重新插入到末尾 = 刷新「最近使用」顺序
+    cache[key] = clean;
+    const keys = Object.keys(cache);
+    for (const stale of keys.slice(0, Math.max(0, keys.length - VAR_CACHE_MAX))) delete cache[stale];
+    localStorage.setItem(VAR_CACHE_KEY, JSON.stringify(cache));
+  } catch { /* 记忆失败不影响本次填参 */ }
+}
+
+/// 同一时刻只允许一个填参弹窗:双击 ▶ 时第二个 Promise 不能挂着等一个已经易主的 DOM。
+let varDialogSettle = null;
+
+/// 弹出填参弹窗。返回 Promise<{ values, execute } | null>(null = 取消/Esc/关窗)。
+/// 复用全局 .modal / .modal-card / .inp / .btn —— 焦点环、边框、圆角全部走全局规则,
+/// 这里不写任何组件级变体。
+function askSnippetVars(snippet) {
+  const cmd = String(snippet?.cmd || '');
+  const vars = parseSnippetVars(cmd);
+  const cached = readVarCache()[cmd] || {};
+  return new Promise((resolve) => {
+    const modal = $('#modal-snippet-vars');
+    const fields = $('#snippet-vars-fields');
+    const preview = $('#snippet-vars-preview');
+    const title = $('#snippet-vars-title');
+    const runBtn = $('#btn-snippet-vars-run');
+    const fillBtn = $('#btn-snippet-vars-fill');
+    const cancelBtn = $('#btn-snippet-vars-cancel');
+    if (!modal || !fields || !preview) { resolve(null); return; }
+    // 上一个弹窗的 Promise 先收尾,避免连点时两次点击各自挂一个没人认领的 Promise
+    if (varDialogSettle) varDialogSettle(null);
+
+    title.textContent = snippet?.name ? `填入参数 · ${snippet.name}` : '填入参数';
+    fields.innerHTML = '';
+    const inputs = new Map();
+    for (const v of vars) {
+      const label = document.createElement('label');
+      label.className = 'snippet-var-field';
+      const name = document.createElement('span');
+      name.className = 'snippet-var-name';
+      name.textContent = v.name;
+      const input = document.createElement('input');
+      input.className = 'inp';
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.maxLength = VAR_VALUE_MAX;
+      input.dataset.varName = v.name;
+      // 上次填过的值优先,其次模板默认值;两者都没有就是必填空框
+      const remembered = cached[v.name];
+      input.value = typeof remembered === 'string' && remembered ? remembered : v.defaultValue;
+      input.placeholder = v.defaultValue ? `默认：${v.defaultValue}` : '必填';
+      input.setAttribute('aria-label', `参数 ${v.name}`);
+      label.append(name, input);
+      fields.appendChild(label);
+      inputs.set(v.name, input);
+    }
+
+    const collect = () => {
+      const out = {};
+      for (const [name, input] of inputs) out[name] = input.value;
+      return out;
+    };
+    const refresh = () => {
+      const { text, complete } = previewSnippetCmd(cmd, collect());
+      preview.textContent = text;
+      // 还差必填项时预览只是「半成品」:用次要色声明它还不是最终命令
+      preview.parentElement?.classList.toggle('is-incomplete', !complete);
+    };
+    const focusFirstEmptyRequired = () => {
+      for (const v of vars) {
+        const input = inputs.get(v.name);
+        if (input && !input.value.trim() && !v.defaultValue) { input.focus(); return; }
+      }
+    };
+
+    let settled = false;
+    const done = (payload) => {
+      if (settled) return;
+      settled = true;
+      varDialogSettle = null;
+      setModalDismissHandler(modal, null);
+      runBtn.removeEventListener('click', onRun);
+      fillBtn.removeEventListener('click', onFill);
+      cancelBtn.removeEventListener('click', onCancel);
+      for (const input of inputs.values()) {
+        input.removeEventListener('input', refresh);
+        input.removeEventListener('keydown', onKey);
+      }
+      closeModal(modal);
+      resolve(payload);
+    };
+    const submit = (execute) => {
+      let expanded;
+      const values = collect();
+      try {
+        expanded = renderSnippetCmd(cmd, values);
+      } catch (e) {
+        toast(e.message, 'error');
+        focusFirstEmptyRequired();
+        return;
+      }
+      rememberVarValues(cmd, values);
+      done({ values, expanded, execute });
+    };
+    const onRun = () => submit(true);
+    const onFill = () => submit(false);
+    const onCancel = () => done(null);
+    const onKey = (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); submit(true); }
+    };
+    runBtn.addEventListener('click', onRun);
+    fillBtn.addEventListener('click', onFill);
+    cancelBtn.addEventListener('click', onCancel);
+    for (const input of inputs.values()) {
+      input.addEventListener('input', refresh);
+      input.addEventListener('keydown', onKey);
+    }
+    setModalDismissHandler(modal, onCancel);
+    varDialogSettle = done;
+    refresh();
+    openModal(modal);
+    // openModal 已把焦点放在第一个输入框;全选让直接输入即覆盖上次的值
+    const first = inputs.values().next().value;
+    if (first) first.select?.();
+  });
+}
+
+/// 触发一条常用命令:无变量走原来的一键发送/填入,含变量先填参再送。
+/// execute=true → 回车执行;false → 只填入不回车(填参弹窗的「填入终端」)。
+async function runSnippetCommand(snippet, { execute = true } = {}) {
+  const cmd = String(snippet?.cmd || '');
+  if (!hasSnippetVars(cmd)) {
+    const r = await feedTrusted(cmd, { execute });
+    if (!r.ok) toast(r.reason, 'error');
+    return r;
+  }
+  const picked = await askSnippetVars(snippet);
+  if (!picked) return { ok: false, canceled: true };  // 取消:不发送、不改动终端
+  const r = await feedTrusted(picked.expanded, { execute: picked.execute });
+  if (!r.ok) toast(r.reason, 'error');
+  return r;
+}
+
 
 /* ---------------- SFTP 文件面板 ---------------- */
 
