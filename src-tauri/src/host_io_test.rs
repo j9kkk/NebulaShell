@@ -482,11 +482,8 @@ fn concurrent_import_of_same_file_creates_no_duplicates() {
 // ===== 第三方配置适配器:OpenSSH config 与 Xshell .xsh =====
 
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "nebula-adapt-test-{}-{}",
-        tag,
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("nebula-adapt-test-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -543,7 +540,11 @@ Host bastion
     HostName 10.0.0.9
 "#;
     let (items, warnings) = super::host_io::ssh_config_hosts(cfg, "");
-    assert_eq!(names(&items), vec!["web1.prod", "bastion"], "通配符块不能变成主机");
+    assert_eq!(
+        names(&items),
+        vec!["web1.prod", "bastion"],
+        "通配符块不能变成主机"
+    );
     let web = &items[0];
     assert_eq!(
         web["username"],
@@ -649,7 +650,10 @@ fn xsh_utf16_without_bom_is_detected() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     let decoded = decode_import_bytes("/tmp/no-bom.xsh", &bytes).unwrap();
-    assert!(decoded.contains("Host=10.3.3.3"), "无 BOM 的 UTF-16LE 也要能读");
+    assert!(
+        decoded.contains("Host=10.3.3.3"),
+        "无 BOM 的 UTF-16LE 也要能读"
+    );
 }
 
 #[test]

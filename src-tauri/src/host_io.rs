@@ -980,9 +980,7 @@ pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
 
     if any_xsh {
         // 需求里点名要有的提示:离线解不开 Xshell 的加密口令。
-        warnings.push(
-            "Xshell 加密密码与私钥口令无法离线解密，导入后请补填凭据".to_string(),
-        );
+        warnings.push("Xshell 加密密码与私钥口令无法离线解密，导入后请补填凭据".to_string());
     }
     if items.is_empty() {
         let detail = if warnings.is_empty() {
@@ -1224,7 +1222,9 @@ pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>
                 aliases.push(alias.clone());
                 own.insert(alias.clone(), Vec::new());
             }
-            own.get_mut(alias).unwrap().extend(block.opts.iter().cloned());
+            own.get_mut(alias)
+                .unwrap()
+                .extend(block.opts.iter().cloned());
         }
     }
 
@@ -1505,7 +1505,10 @@ pub fn xsh_hosts(
         let clean: String = note.chars().filter(|c| !c.is_control()).take(500).collect();
         let clean = clean.trim().to_string();
         if note.chars().count() > 500 {
-            warnings.push(format!("「{}」的会话描述超过 500 字,已截断写入运维备注", stem));
+            warnings.push(format!(
+                "「{}」的会话描述超过 500 字,已截断写入运维备注",
+                stem
+            ));
         }
         if !clean.is_empty() {
             item["opsNote"] = json!(clean);
