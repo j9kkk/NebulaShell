@@ -10,8 +10,8 @@
 ///
 /// 两条互斥口径(架构门禁 G-1):
 ///   · PC_MENU_SPEC 是一棵「收拢式」树:根层只放 3 条高频直达命令 + 4 个领域
-///     子菜单 + 设置/关于/检查更新 + 唯一退出,共 42 条唯一命令,整棵树零重复;
-///   · MAC_MENU_SPEC 是 8 栏 Apple HIG 菜单栏,共 39 条唯一命令,整棵树零重复。
+///     子菜单 + 设置/关于/检查更新 + 唯一退出,共 43 条唯一命令,整棵树零重复;
+///   · MAC_MENU_SPEC 是 8 栏 Apple HIG 菜单栏,共 40 条唯一命令,整棵树零重复。
 ///     系统预定义项(Copy/Paste/全屏)已覆盖的动作不再重复声明同名命令。
 /// 纯数据 + 纯函数,不 import 任何模块。
 
@@ -32,7 +32,7 @@ export const PC_MENU_SPEC = [
   ] },
   { submenu: '终端与会话', items: [
     cmd('session.search'), cmd('term.copy'), cmd('term.paste'), cmd('term.selectAll'), cmd('session.clear'), SEP,
-    cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), SEP,
+    cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), SEP,
     cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
   { submenu: '主机与工具', items: [
@@ -87,7 +87,7 @@ export const MAC_MENU_SPEC = [
   ] },
   { submenu: '会话', items: [
     cmd('session.reconnect'), cmd('session.disconnect'), SEP,
-    cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), SEP,
+    cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), SEP,
     cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
   { submenu: '窗口', role: 'window', items: [

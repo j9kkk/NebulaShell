@@ -7,6 +7,7 @@ import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
 import { listCommands } from './commands.js';
 import { DEFAULT_KEYMAP, bindingSignature, defaultSpecsOf, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
 import { applyTheme, fitAllVisible, scheduleResizeSync, visibleSessions } from './terminal.js';
+import { openCastPlayer } from './cast-player.js';
 
 export const SETTINGS_SECTIONS = ['terminal', 'ai', 'cloud', 'log', 'keys'];
 
@@ -51,7 +52,7 @@ function fillLogSettings() {
   const def = state.settings && state.settings.sessionLogDefaultDir;
   dir.value = sl.dir || def || '';
   dir.placeholder = '';
-  const format = sl.format === 'raw' ? 'raw' : 'text';
+  const format = ['raw', 'cast'].includes(sl.format) ? sl.format : 'text';
   document.querySelector(`input[name="setlog-format"][value="${format}"]`).checked = true;
   $('#setlog-timestamps').checked = sl.timestamps !== false;
   $('#setlog-screen').checked = sl.includeScreen !== false;
@@ -333,6 +334,12 @@ export function bindSettings() {
   $('#btn-term-save').addEventListener('click', saveTermSettings);
   $('#btn-log-cancel').addEventListener('click', dismissSettings);
   $('#btn-log-save').addEventListener('click', saveLogSettings);
+  // 回放录像:先收起设置窗再开回放器,避免 #modal-settings 与 #modal-cast-player
+  // 两层同色遮罩叠加(回放器是顶层工作窗口,不应叠在设置窗之上)。
+  $('#btn-cast-replay').addEventListener('click', () => {
+    closeModal('#modal-settings');
+    openCastPlayer();
+  });
   $('#setlog-pick').addEventListener('click', async () => {
     try {
       const current = $('#setlog-dir').value.trim();

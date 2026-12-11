@@ -882,6 +882,11 @@ fn session_log_settings_validate_and_persist() {
     assert_eq!(s["sessionLog"]["timestamps"], json!(false));
     assert_eq!(s["sessionLog"]["includeScreen"], json!(false));
     assert!(s["sessionLog"]["dir"].as_str().unwrap().ends_with("/logs"));
+    // cast 格式被接受并持久化
+    let s = store
+        .save_settings(&json!({ "sessionLog": { "format": "cast" } }))
+        .unwrap();
+    assert_eq!(s["sessionLog"]["format"], json!("cast"));
 }
 
 #[test]
@@ -1561,4 +1566,45 @@ fn import_diff_covers_every_field_overwrite_would_change() {
         );
     }
     let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
+fn session_log_custom_dir_resolution_and_scan_consistency() {
+    // 用户改过日志目录后,录制/扫描必须走同一目录源(评审 P1)。
+    // 这里验证:非测试模式下非空 settings.sessionLog.dir 被解析采用,空则回退默认,
+    // 测试模式恒隔离;并在解析出的自定义目录写入录像后,扫描能发现它。
+    use crate::commands::log_dir_from_setting;
+    use crate::session_log::scan_cast_dir;
+
+    let custom = std::env::temp_dir().join(format!("nebula-castcustom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&custom);
+    std::fs::create_dir_all(&custom).unwrap();
+
+    let resolved = log_dir_from_setting(custom.to_string_lossy().as_ref(), false);
+    assert_eq!(resolved, custom, "非测试模式应采用已保存的自定义目录");
+
+    assert!(
+        log_dir_from_setting("", false).ends_with("NebulaShell-logs"),
+        "空目录应回退默认主目录"
+    );
+    assert_ne!(
+        log_dir_from_setting(custom.to_string_lossy().as_ref(), true),
+        custom,
+        "测试模式不应读取用户自定义目录(隔离)"
+    );
+
+    let cast = custom.join("rec.cast");
+    std::fs::write(
+        &cast,
+        "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1,\"title\":\"t\"}\n[2.0,\"o\",\"hi\"]\n",
+    )
+    .unwrap();
+    let list = scan_cast_dir(&resolved);
+    assert_eq!(
+        list.iter().filter(|c| c.name == "rec.cast").count(),
+        1,
+        "自定义目录下的录像应被扫描到(录制目录与扫描目录一致)"
+    );
+
+    std::fs::remove_dir_all(&custom).unwrap();
 }

@@ -1037,6 +1037,7 @@
             <span class="setlog-radios">
               <label class="form-radio" for="setlog-format-text"><input id="setlog-format-text" type="radio" name="setlog-format" value="text" checked /> <span>纯文本（推荐，可直接阅读和搜索）</span></label>
               <label class="form-radio" for="setlog-format-raw"><input id="setlog-format-raw" type="radio" name="setlog-format" value="raw" /> <span>原始终端流（保留颜色，可用 cat / less -R 回放）</span></label>
+              <label class="form-radio" for="setlog-format-cast"><input id="setlog-format-cast" type="radio" name="setlog-format" value="cast" /> <span>Asciicast 录像 (.cast)（带时间轴，可在回放器里暂停 / 倍速 / 跳转）</span></label>
             </span>
             <label for="setlog-timestamps">时间戳</label>
             <label class="switch" for="setlog-timestamps">
@@ -1050,6 +1051,11 @@
               <span class="switch-slider"></span>
               <span class="switch-label">手动开始记录时，先写入屏幕上已有的内容</span>
             </label>
+            <label>录像回放</label>
+            <div class="cast-replay-row">
+              <button id="btn-cast-replay" class="btn" type="button"><span class="mi" data-icon="play"></span> 回放录像</button>
+              <span class="muted small-note">在回放器中查看日志目录内的 .cast 录像，或打开本地 .cast 文件</span>
+            </div>
           </div>
           <p class="muted small-note">日志记录屏幕上显示的内容，包括输入后回显出来的命令；密码等不回显的输入不会被记录。单台主机可在「编辑主机」里单独设置自动记录。修改对之后开始的日志生效。</p>
           <div class="modal-actions">
@@ -1475,6 +1481,49 @@
         <span class="muted small-note">提示：点击行将命令填入当前活动终端（不回车执行） · 点击 ★ 收藏为常用命令 · Esc 关闭</span>
         <span class="spacer"></span>
         <button id="hist-clear" class="btn small ghost danger" type="button" title="清空全部命令历史" aria-label="清空全部命令历史"><span class="mi" data-icon="trash"></span><span>清空历史</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Asciicast (.cast) 会话录像时间轴回放器 -->
+  <div id="modal-cast-player" class="modal hidden">
+    <div class="modal-card wide cast-player-card" role="dialog" aria-modal="true" aria-labelledby="cast-player-title">
+      <div class="modal-head">
+        <h3 id="cast-player-title">会话回放</h3>
+        <span id="cast-player-file" class="cast-file-name muted small-note"></span>
+        <span class="spacer"></span>
+        <button id="btn-cast-close" class="btn icon" type="button" title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
+      </div>
+      <div class="cast-player-body">
+        <aside class="cast-list-wrap">
+          <div class="cast-list-head">
+            <span class="small-note muted">录像</span>
+            <button id="btn-cast-open" class="btn small" type="button" title="打开本地 .cast 文件">打开本地…</button>
+          </div>
+          <ul id="cast-list" class="cast-list" role="listbox" aria-label="录像列表"></ul>
+          <div id="cast-list-empty" class="cast-list-empty muted small-note hidden">日志目录内暂无 .cast 录像</div>
+        </aside>
+        <div class="cast-stage-wrap">
+          <div id="cast-term" class="cast-term"></div>
+          <div id="cast-stage-empty" class="cast-empty muted">从左侧选择一段录像开始回放</div>
+        </div>
+      </div>
+      <div class="cast-controls">
+        <button id="btn-cast-play" class="btn icon" type="button" title="播放 / 暂停（空格）" aria-label="播放或暂停"><span class="mi" data-icon="play"></span></button>
+        <span id="cast-cur" class="cast-time">0:00</span>
+        <input id="cast-seek" class="cast-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="播放进度" />
+        <span id="cast-total" class="cast-time">0:00</span>
+        <select id="cast-speed" class="cast-speed inp" title="倍速" aria-label="播放倍速">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="4">4x</option>
+        </select>
+        <label class="cast-idle switch" for="cast-idle" title="超过 2 秒的空闲时间自动跳过">
+          <input id="cast-idle" type="checkbox" checked />
+          <span class="switch-slider"></span>
+          <span class="switch-label">跳过空闲</span>
+        </label>
       </div>
     </div>
   </div>

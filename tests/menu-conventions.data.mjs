@@ -37,6 +37,7 @@ export const CONVENTIONS = {
   'session.readonly': ['只读模式', false],
   'session.log': ['会话日志', false],
   'session.log.folder': ['打开日志文件夹', false],
+  'session.replay': ['回放录像', true],
   'session.diagnose': ['用 AI 诊断报错', false],
   'tools.broadcast': ['广播输入', true],
   'tools.batch': ['批量执行', true],
