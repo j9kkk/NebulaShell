@@ -302,11 +302,50 @@ test('ai-composer: 行首 `/` 填模板（不自动发送），↑↓ 只动候�
   input.listeners.get('input')?.();
   assert.equal(composer.mentionPopMode(), 'slash');
   const rows = pop.querySelectorAll('.ai-mention-row');
-  assert.equal(rows.length, 5, '5 个运维斜杠指令');
+  assert.equal(rows.length, 6, '5 个模板指令 + 1 个动作指令(/compact)');
+  assert.equal(rows.at(-1).dataset.kind, 'action');
+  assert.equal(rows[0].dataset.kind, 'template');
+  assert.match(pop.children.find((c) => c.classList.contains('ai-mention-hd'))?.textContent ?? '', /斜杠指令（↑↓ 选择 · Enter 执行\/填入 · Esc 关闭）/);
   composer.handleComposerKeydown({ key: 'ArrowDown', preventDefault() {} }, input);
   composer.handleComposerKeydown({ key: 'Enter', shiftKey: false, preventDefault() {} }, input);
   const text = composer.getComposerText(input);
   assert.match(text, /^请分析以下日志/, '回车填入 /log 模板而不是发送');
+  assert.equal(composer.isMentionPopOpen(), false);
+});
+
+test('ai-composer: 选中动作型 `/compact` 清空片段并触发 onSlashAction，不填模板', async () => {
+  const { composer, input, pop } = await setupComposer();
+  const fired = [];
+  composer.bindComposerEvents(input, {
+    getScopeHosts: () => [],
+    onSlashAction: (cmd) => fired.push(cmd.id),
+  });
+  composer.setComposerText('/com', input);
+  input.listeners.get('input')?.();
+  assert.equal(composer.mentionPopMode(), 'slash');
+  const rows = pop.querySelectorAll('.ai-mention-row');
+  assert.equal(rows.length, 1, '前缀 /com 只命中 /compact');
+  assert.equal(rows[0].dataset.slash, 'compact');
+
+  rows[0].listeners.get('click')?.({ stopPropagation() {} });
+  assert.deepEqual([...fired], ['compact'], '点击触发 onSlashAction');
+  assert.equal(composer.getComposerText(input), '', '行首 `/com` 片段被清掉,不填模板');
+  assert.equal(composer.isMentionPopOpen(), false, '浮层收起');
+});
+
+test('ai-composer: 键盘选中等价于点击动作指令（Enter 执行 /compact）', async () => {
+  const { composer, input } = await setupComposer();
+  const fired = [];
+  composer.bindComposerEvents(input, {
+    getScopeHosts: () => [],
+    onSlashAction: (cmd) => fired.push(cmd.id),
+  });
+  composer.setComposerText('/compact', input);
+  input.listeners.get('input')?.();
+  assert.equal(composer.mentionPopMode(), 'slash');
+  composer.handleComposerKeydown({ key: 'Enter', shiftKey: false, preventDefault() {} }, input);
+  assert.deepEqual([...fired], ['compact']);
+  assert.equal(composer.getComposerText(input), '');
   assert.equal(composer.isMentionPopOpen(), false);
 });
 

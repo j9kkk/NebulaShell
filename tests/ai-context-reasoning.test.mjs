@@ -11,6 +11,7 @@ import {
   calculateThreadContextTokens,
   commitReasoningLabels,
   ensureLevelMapping,
+  ensureLevelsMapping,
   modelReasoningLabel,
   normalizeReasoningLabels,
   trimMessagesForContext,
@@ -216,10 +217,13 @@ test('resolveReasoningParams resolves parameters per level mapping and returns n
 
 test('reasoningLevelLabel maps level keys to user-friendly Chinese labels', () => {
   assert.equal(reasoningLevelLabel('disabled'), '关闭');
+  assert.equal(reasoningLevelLabel('minimal'), '极低');
   assert.equal(reasoningLevelLabel('low'), '低');
   assert.equal(reasoningLevelLabel('medium'), '中');
   assert.equal(reasoningLevelLabel('high'), '高');
+  assert.equal(reasoningLevelLabel('xhigh'), '超高');
   assert.equal(reasoningLevelLabel('max'), '最高');
+  assert.equal(reasoningLevelLabel('ultra'), '极致');
   assert.equal(reasoningLevelLabel('custom-tag'), 'custom-tag');
 });
 
@@ -229,8 +233,8 @@ test('档位显示名解析:trim(模型级 labels[key]) || 内置中文名 || �
   assert.equal(reasoningLevelLabel('high', labels), '高', '纯空白等于没填 → 内置中文名');
   assert.equal(reasoningLevelLabel('low', labels), '低档');
   assert.equal(reasoningLevelLabel('medium', labels), '中', '没自定义的档位回退内置中文名');
-  assert.equal(reasoningLevelLabel('xhigh'), 'xhigh', '未知 key 没有内置名 → 回退原始 key');
-  assert.equal(reasoningLevelLabel('xhigh', {}), 'xhigh');
+  assert.equal(reasoningLevelLabel('xhigh'), '超高', '内置中文名覆盖到 xhigh');
+  assert.equal(reasoningLevelLabel('xhigh', {}), '超高');
   assert.equal(reasoningLevelLabel('disabled', { disabled: '关掉思考' }), '关掉思考');
   // 脏值不炸、也不把对象拼成 "[object Object]"
   assert.equal(reasoningLevelLabel('low', { low: { text: 'x' } }), '低');
@@ -238,7 +242,11 @@ test('档位显示名解析:trim(模型级 labels[key]) || 内置中文名 || �
   assert.equal(reasoningLevelLabel('', {}), '');
   // 内置名查询:占位提示用「留空时实际显示的名字」
   assert.equal(builtinReasoningLabel('high'), '高');
-  assert.equal(builtinReasoningLabel('xhigh'), '');
+  assert.equal(builtinReasoningLabel('minimal'), '极低');
+  assert.equal(builtinReasoningLabel('xhigh'), '超高');
+  assert.equal(builtinReasoningLabel('max'), '最高');
+  assert.equal(builtinReasoningLabel('ultra'), '极致');
+  assert.equal(builtinReasoningLabel('smart'), '', '自造档位没有内置译名');
   assert.equal(modelReasoningLabel({ reasoning: { labels } }, 'xhigh'), '超高');
   assert.equal(modelReasoningLabel(null, 'high'), '高');
 });
@@ -272,7 +280,7 @@ test('normModel 往返完整保留 labels,不改 key / 档位顺序 / 默认档�
   const legacy = normModel({ id: 'deepseek-flash' });
   assert.deepEqual(legacy.reasoning.labels, {});
   assert.equal(reasoningLevelLabel('high', legacy.reasoning.labels), '高');
-  assert.equal(reasoningLevelLabel('xhigh', legacy.reasoning.labels), 'xhigh');
+  assert.equal(reasoningLevelLabel('xhigh', legacy.reasoning.labels), '超高');
   // 推导默认值里也带空标签表(上游档位同理)
   assert.deepEqual(inferModelDefaults('o1-mini', null, false).reasoning.labels, {});
   assert.deepEqual(normModel({ id: 'x', effortLevels: ['low', 'high'] }).reasoning.labels, {});
@@ -476,4 +484,84 @@ test('formatCompactNumber uses 万/亿 with one decimal and drops trailing .0', 
   assert.equal(formatCompactNumber(null), '0');
   assert.equal(formatCompactNumber(NaN), '0');
   assert.equal(formatCompactNumber(-441000), '-44.1万');
+});
+
+test('内置映射覆盖 minimal / xhigh / max / ultra:通用族走 reasoning_effort,Claude 走 thinking 预算', () => {
+  const ds = inferModelDefaults('deepseek-flash', null, false);
+  for (const level of ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
+    assert.deepEqual(ds.reasoning.mapping[level], { reasoning_effort: level }, `通用族 ${level}`);
+  }
+  // 关闭档不发任何参数,也就不该有映射项
+  assert.equal('disabled' in ds.reasoning.mapping, false);
+
+  const claude = inferModelDefaults('claude-opus-5-5', null, false);
+  const budgets = { low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768, ultra: 65536 };
+  for (const [level, tokens] of Object.entries(budgets)) {
+    assert.deepEqual(
+      claude.reasoning.mapping[level],
+      { thinking: { type: 'enabled', budget_tokens: tokens } },
+      `Claude ${level}`,
+    );
+  }
+});
+
+test('normModel 给上游新增档位补齐映射:选中 xhigh / max / ultra 时真的会发参数', () => {
+  // DeepSeek 上游声明了 xhigh,本地按 ID 推出来的映射必须跟着补齐
+  const ds = normModel({
+    id: 'deepseek-flash',
+    effortLevels: ['disabled', 'low', 'medium', 'high', 'xhigh'],
+    effortDefault: 'medium',
+  });
+  assert.deepEqual(ds.reasoning.levels, ['disabled', 'low', 'medium', 'high', 'xhigh']);
+  for (const level of ['low', 'medium', 'high', 'xhigh']) {
+    assert.deepEqual(resolveReasoningParams(ds, level), { reasoning_effort: level }, `上游档位 ${level} 有映射`);
+  }
+  assert.equal(resolveReasoningParams(ds, 'disabled'), null, '关闭档不发参数');
+
+  // Claude:上游给的高档位同样有映射,而且是 thinking 预算(不是 reasoning_effort)
+  const cl = normModel({ id: 'claude-opus-5-5', effortLevels: ['low', 'xhigh', 'ultra'] });
+  assert.deepEqual(resolveReasoningParams(cl, 'low'), { thinking: { type: 'enabled', budget_tokens: 2048 } });
+  assert.deepEqual(resolveReasoningParams(cl, 'xhigh'), { thinking: { type: 'enabled', budget_tokens: 24576 } });
+  assert.deepEqual(resolveReasoningParams(cl, 'ultra'), { thinking: { type: 'enabled', budget_tokens: 65536 } });
+
+  // 幂等:补齐过的映射在二次规范化后原样保留
+  assert.deepEqual(normModel(ds), ds);
+  assert.deepEqual(normModel(cl), cl);
+});
+
+test('ensureLevelMapping 按协议/模型族补默认参数,双参调用保持向后兼容', () => {
+  // 双参(旧调用点):通用 reasoning_effort
+  assert.deepEqual(ensureLevelMapping({}, 'ultra'), { ultra: { reasoning_effort: 'ultra' } });
+  // 协议名 anthropic:走 thinking 预算表
+  assert.deepEqual(
+    ensureLevelMapping({}, 'xhigh', 'anthropic'),
+    { xhigh: { thinking: { type: 'enabled', budget_tokens: 24576 } } },
+  );
+  // 模型 ID 里带 claude 同样识别为 Anthropic 家族
+  assert.deepEqual(
+    ensureLevelMapping({}, 'ultra', 'claude-opus-5-5'),
+    { ultra: { thinking: { type: 'enabled', budget_tokens: 65536 } } },
+  );
+  // 表外自造档位:按中档预算补齐,不给 Anthropic 发它不认识的 reasoning_effort
+  assert.deepEqual(
+    ensureLevelMapping({}, 'paranoid', 'anthropic'),
+    { paranoid: { thinking: { type: 'enabled', budget_tokens: 8192 } } },
+  );
+  // 「关闭」类档位本来就不发参数,不补映射
+  assert.deepEqual(ensureLevelMapping({}, 'disabled', 'anthropic'), {});
+  assert.deepEqual(ensureLevelMapping({}, 'off'), {});
+  // 已有键(哪怕是 null)不覆盖
+  assert.deepEqual(ensureLevelMapping({ xhigh: null }, 'xhigh', 'anthropic'), { xhigh: null });
+});
+
+test('ensureLevelsMapping 整表补齐且不覆盖用户手写映射', () => {
+  const filled = ensureLevelsMapping({ high: { reasoning_effort: 'ultra' } }, ['disabled', 'low', 'high', 'xhigh']);
+  assert.deepEqual(filled.high, { reasoning_effort: 'ultra' }, '用户手写值优先');
+  assert.deepEqual(filled.low, { reasoning_effort: 'low' });
+  assert.deepEqual(filled.xhigh, { reasoning_effort: 'xhigh' });
+  assert.equal('disabled' in filled, false, '关闭档不需要映射');
+  // 传入的映射对象不被就地改写(纯函数)
+  const original = { low: { reasoning_effort: 'low' } };
+  ensureLevelsMapping(original, ['low', 'max']);
+  assert.deepEqual(original, { low: { reasoning_effort: 'low' } });
 });
