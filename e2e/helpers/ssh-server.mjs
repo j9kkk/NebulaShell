@@ -46,7 +46,7 @@ function memFsResolve(base, p) {
 }
 
 function memFsAttrs(node) {
-  const mode = node.type === 'dir' ? 0o040755 : node.type === 'symlink' ? 0o120777 : 0o100644;
+  const mode = node.mode ?? (node.type === 'dir' ? 0o040755 : node.type === 'symlink' ? 0o120777 : 0o100644);
   return {
     mode,
     uid: 0, gid: 0,
@@ -195,6 +195,15 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
       const node = memFsStat(tree, rp);
       if (!node) return fail(reqId, { code: 2 });
       sftp.attrs(reqId, memFsAttrs(node));
+    });
+    // SETSTAT:只实现权限同步(在线编辑回写要在 rename 前把原 mode 复制到临时文件)。
+    // 真实 OpenSSH 支持全字段;测试床只需要 mode,别的属性忽略。
+    sftp.on('SETSTAT', (reqId, p, attrs) => {
+      const rp = memFsResolve('/home/user', String(p));
+      const node = tree.get(rp);
+      if (!node) return fail(reqId, { code: 2 });
+      if (attrs && typeof attrs.mode === 'number') node.mode = attrs.mode;
+      sftp.status(reqId, SFTP_STATUS_CODE.OK);
     });
     // LSTAT 不跟随符号链接:传输引擎用它区分链接/普通文件
     sftp.on('LSTAT', (reqId, p) => {

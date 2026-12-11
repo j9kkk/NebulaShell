@@ -177,6 +177,10 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>` },
     // sftp.js 右键菜单标签用 accelOf 渲染快捷键提示;单测断言不涉及具体键位
     './keymap.js': { accelOf: () => '⌘A', matchAction: () => false, accelSpec: (s) => s },
+    // sftp.js 引 remote-editor.js(双击优先内置编辑器);测试只关心 sftp 侧路由
+    './remote-editor.js': {
+      openRemoteEditor: async () => ({ status: 'opened' }),
+    },
     // file-transfer.js 引 sftp.js 的窗格查找;任务中心单测用不到,给空实现
     './sftp.js': {
       findFilePane: () => null, filePaneFromEl: () => null,

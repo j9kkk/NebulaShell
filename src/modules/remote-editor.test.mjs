@@ -1,0 +1,109 @@
+// 远程在线编辑器的纯逻辑单测:脏态判定、行列计算、缩进、查找命中、冲突/错误分流。
+// 这些函数是编辑器与后端契约之间唯一会"算错"的地方(其余是 DOM 绑定)。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+// core.js 在模块顶层读 PLATFORM/location,给最小桩后再动态 import
+globalThis.navigator ??= { userAgent: 'node' };
+globalThis.document ??= { querySelector: () => null, addEventListener() {}, querySelectorAll: () => [] };
+globalThis.window ??= globalThis;
+const ed = await import('./remote-editor.js');
+
+test('cursorAt: 行列从 1 起,换行即换行', () => {
+  const text = 'abc\ndef\n';
+  assert.deepEqual(ed.cursorAt(text, 0), { line: 1, col: 1 });
+  assert.deepEqual(ed.cursorAt(text, 3), { line: 1, col: 4 }); // 行尾
+  assert.deepEqual(ed.cursorAt(text, 4), { line: 2, col: 1 }); // 第二行开头
+  assert.deepEqual(ed.cursorAt(text, 7), { line: 2, col: 4 });
+  assert.deepEqual(ed.cursorAt(text, text.length), { line: 3, col: 1 });
+  // 越界位置被钳住,不抛错(失焦/程序化 setSelectionRange 后可能越界)
+  assert.deepEqual(ed.cursorAt(text, 999), { line: 3, col: 1 });
+  assert.deepEqual(ed.cursorAt(text, -5), { line: 1, col: 1 });
+});
+
+test('lineCount: 空内容也算 1 行,行号栏不会塌成 0', () => {
+  assert.equal(ed.lineCount(''), 1);
+  assert.equal(ed.lineCount('a'), 1);
+  assert.equal(ed.lineCount('a\nb'), 2);
+  assert.equal(ed.lineCount('a\nb\n'), 3); // 末尾换行 = 有第 3 个空行(与 textarea 一致)
+});
+
+test('isDirty: 与基线逐字比较,换行风格差异也算脏', () => {
+  ed.ed.baseline = 'a\nb\n';
+  assert.equal(ed.isDirty('a\nb\n'), false);
+  assert.equal(ed.isDirty('a\nb\n\n'), true);
+  assert.equal(ed.isDirty('a\nB\n'), true);
+  ed.ed.baseline = '';
+});
+
+test('indentSelection: 单光标插入两空格并移动光标', () => {
+  const r = ed.indentSelection('ab', 1, 1);
+  assert.equal(r.text, 'a  b');
+  assert.deepEqual([r.start, r.end], [3, 3]);
+});
+
+test('indentSelection: 单光标 Shift+Tab 吃掉左侧一个缩进单位', () => {
+  const r = ed.indentSelection('a  b', 3, 3, true);
+  assert.equal(r.text, 'ab');
+  assert.deepEqual([r.start, r.end], [1, 1]);
+  // 左侧没有缩进时原样返回(不吞字符)
+  const same = ed.indentSelection('ab', 1, 1, true);
+  assert.equal(same.text, 'ab');
+  assert.deepEqual([same.start, same.end], [1, 1]);
+});
+
+test('indentSelection: 多行选区整体缩进/反缩进,选区随之平移', () => {
+  const text = 'a\nb\nc';
+  const ind = ed.indentSelection(text, 0, 5); // 选中 3 行
+  assert.equal(ind.text, '  a\n  b\n  c');
+  assert.equal(ind.end, 5 + 3 * 2, '每行加 2 空格,选区末端 +6');
+  const back = ed.indentSelection(ind.text, ind.start, ind.end, true);
+  assert.equal(back.text, text, '反缩进回到原文');
+});
+
+test('indentSelection: 反缩进遇到 Tab 缩进也能吃掉一个字符', () => {
+  const r = ed.indentSelection('\ta\n\tb', 0, 4, true);
+  assert.equal(r.text, 'a\nb');
+});
+
+test('findAll: 字面量、大小写不敏感、不重叠、命中上限', () => {
+  assert.deepEqual(ed.findAll('aXaXa', 'a'), [0, 2, 4]);
+  assert.deepEqual(ed.findAll('ABCabc', 'abc'), [0, 3]);
+  assert.deepEqual(ed.findAll('aaaa', 'aa'), [0, 2], '命中不重叠');
+  assert.deepEqual(ed.findAll('abc', ''), []);
+  assert.deepEqual(ed.findAll('abc', 'zzz'), []);
+  assert.equal(ed.findAll('a'.repeat(6000), 'a').length, 5000, '上限 5000');
+});
+
+test('stepHit: 循环前进/后退,零命中返回 -1', () => {
+  const hits = [2, 8, 14];
+  assert.equal(ed.stepHit(hits, 0), 2);
+  assert.equal(ed.stepHit(hits, 5), 8);
+  assert.equal(ed.stepHit(hits, 20), 2, '末尾回到首个');
+  assert.equal(ed.stepHit(hits, 9, -1), 8);
+  assert.equal(ed.stepHit(hits, 2, -1), 14, '首个回退到末尾');
+  assert.equal(ed.stepHit([], 0), -1);
+});
+
+test('normalizeForSave: CRLF/孤立 CR 一律归一成 \\n(与后端顺序一致,避免 \\r\\r\\n)', () => {
+  assert.equal(ed.normalizeForSave('a\r\nb'), 'a\nb');
+  assert.equal(ed.normalizeForSave('a\rb'), 'a\nb');
+  assert.equal(ed.normalizeForSave('a\nb'), 'a\nb');
+});
+
+test('errorCode/errorText: 按码分流,中文提示去掉前缀', () => {
+  assert.equal(ed.errorCode('E_BINARY: 二进制文件不支持在线编辑'), 'E_BINARY');
+  assert.equal(ed.errorCode('E_TOO_LARGE: 文件 3.0 MiB 超限'), 'E_TOO_LARGE');
+  assert.equal(ed.errorCode('E_NOT_FILE: 目录不支持'), 'E_NOT_FILE');
+  assert.equal(ed.errorCode('连接已断开'), '');
+  assert.equal(ed.errorCode(''), '');
+  assert.equal(ed.errorText('E_BINARY: 二进制文件不支持在线编辑'), '二进制文件不支持在线编辑');
+  assert.equal(ed.errorText('连接已断开'), '连接已断开');
+});
+
+test('fmtBytes: B/KiB/MiB 边界', () => {
+  assert.equal(ed.fmtBytes(0), '0 B');
+  assert.equal(ed.fmtBytes(1023), '1023 B');
+  assert.equal(ed.fmtBytes(1024), '1.0 KiB');
+  assert.equal(ed.fmtBytes(2 * 1024 * 1024), '2.0 MiB');
+});

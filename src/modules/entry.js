@@ -34,6 +34,7 @@ import {
 } from './sftp.js';
 import { bindTransferUi, confirmTransferInterrupt, lastDownloadLocation, revealLastDownload } from './file-transfer.js';
 import { bindSettings, dismissSettings, openSettings, settingsOpen, settingsSection } from './settings.js';
+import { bindRemoteEditor } from './remote-editor.js';
 import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightTab } from './right-panel.js';
 import { bindBatchUi, bindHistoryPage, openBatchModal, openForwardModal, openHistoryModal, saveForwardRule } from './tools.js';
 import { accelSpec, appShortcutOf, digitOf, invalidateKeymapCache, matchAction } from './keymap.js';
@@ -1547,6 +1548,7 @@ export async function boot() {
   hydrateIcons(document);
   bindOverlayManager();
   bindModalInteractions();
+  bindRemoteEditor();
   bindExternalLinks();
   bindAiCodeActions();
   bindAiScroll();

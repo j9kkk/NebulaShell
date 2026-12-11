@@ -16,6 +16,7 @@ import { icon } from '../shared/icons.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../shared/format.js';
 import { accelOf } from './keymap.js';
 import { escapeHtml } from './hosts.js';
+import { openRemoteEditor } from './remote-editor.js';
 import { openLocalPath, registerUploadTask, registerDownloadTask, registerTreeDownloadTask, revealLocalPath, taskProgressFromEvent, wasRecentDrag, submitCopyTask } from './file-transfer.js';
 
 export function fileParent(p) {
@@ -448,7 +449,7 @@ function renderFileList(pane) {
     row.addEventListener('dblclick', () => {
       if (wasRecentDrag()) return;
       if (en.dir) loadFileDir(pane, (cwd === '/' ? '' : cwd) + '/' + en.name);
-      else openRemoteEntry(en, pane);
+      else openRemoteOrEdit(en, pane);
     });
     row.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -624,8 +625,13 @@ export function openFileCtxMenu(x, y, en, pane) {
     : null;
   const batchLabel = group ? `(${group.length} 项)` : '';
   showCtxMenu(x, y, [
-    // 文件「打开(临时副本)」已移除:打开统一走双击
-    ...(en.dir ? [{ label: '打开目录', disabled: !connected, run: guarded((p) => loadFileDir(p, full)) }] : []),
+    // 单文件的「打开」:在线编辑是首选(改完回传远端),系统程序打开降为次级项
+    ...(en.dir
+      ? [{ label: '打开目录', disabled: !connected, run: guarded((p) => loadFileDir(p, full)) }]
+      : [
+        { label: '在线编辑', disabled: !connected || !!group, run: guarded((p) => openRemoteOrEdit(en, p)) },
+        { label: '用系统程序打开', disabled: !connected || !!group, run: guarded((p) => openRemoteEntry(en, p)) },
+      ]),
     { label: group ? `下载${batchLabel}…` : '下载…', disabled: !connected, run: guarded((p) => downloadEntry(en, p, group)) },
     '-',
     { label: group ? `复制到${batchLabel}…` : '复制到…', disabled: !connected, run: guarded((p) => copyEntriesToHost(group || [en], p)) },
@@ -794,6 +800,36 @@ export async function downloadSelectionToFolder(sel, target) {
     setFilePaneStatus(target, '下载失败:' + e.message);
     toast('下载失败:' + e.message, 'error');
   }
+}
+
+/// 双击/右键「在线编辑」:优先内置编辑器;二进制/超大退回系统程序打开(临时副本)。
+export async function openRemoteOrEdit(en, pane) {
+  if (!pane) return toast('请先连接主机', 'error');
+  if (!en) en = pane.entries.find((x) => x.name === pane.selected);
+  if (!en) return toast('请先选择要编辑的文件', 'error');
+  if (en.dir) return toast('目录请双击进入,不支持直接编辑', 'error');
+  const target = paneSnapshot(pane);
+  if (!target) return toast('请先连接并打开目录', 'error');
+  const full = remoteEntryPath(target.cwd, en.name);
+  setFilePaneStatus(target, `打开 ${en.name}:读取远端内容…`);
+  const r = await openRemoteEditor({ sessionId: target.sessionId, remotePath: full, name: en.name });
+  if (r.status === 'opened') {
+    setFilePaneStatus(target, `在线编辑 ${en.name}${r.message ? `(加载失败:${r.message})` : ''}`);
+    return;
+  }
+  if (r.status === 'unsupported') {
+    // 二进制/超大/非普通文件:编辑器不适用,问一句再退回临时副本路径
+    const ok = await askConfirm(`${r.message}\n\n改用系统程序打开(下载临时副本,改完不会回传远端)?`, {
+      title: '无法在线编辑',
+      okText: '用系统程序打开',
+      cancelText: '取消',
+      danger: false,
+      defaultFocus: 'ok',
+    });
+    setFilePaneStatus(target, ok ? `打开 ${en.name}:下载临时副本…` : `未打开 ${en.name}`);
+    return ok ? openRemoteEntry(en, pane) : undefined;
+  }
+  setFilePaneStatus(target, `打开失败:${r.message || '未知错误'}`);
 }
 
 export async function openRemoteEntry(en, pane) {
