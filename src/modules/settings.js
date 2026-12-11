@@ -34,6 +34,8 @@ function fillTermSettings() {
   $('#term-fontsize').value = t.fontSize || 13;
   $('#term-theme').value = t.theme || 'nebula';
   $('#term-scrollback').value = t.scrollback || 2000;
+  const suggest = $('#term-inlinesuggest');
+  if (suggest) suggest.checked = t.inlineSuggest !== false; // 缺省开
   const tempdir = $('#term-open-tempdir');
   // 真实可选可改可复制的路径直接显示;未配置时初始展示默认路径
   const def = state.settings && state.settings.openTempDirDefaultDir;
@@ -406,6 +408,7 @@ export async function saveTermSettings() {
       fontSize: Number($('#term-fontsize').value) || 13,
       theme: $('#term-theme').value,
       scrollback: Number($('#term-scrollback').value) || 2000,
+      inlineSuggest: !!($('#term-inlinesuggest') && $('#term-inlinesuggest').checked),
     },
     openTempDir: $('#term-open-tempdir').value.trim(),
   };
@@ -431,6 +434,8 @@ export async function saveTermSettings() {
   }
   scheduleResizeSync();
   fitAllVisible();
+  // 行内补全开关即时生效:终端模块自己决定重画还是收起已显示的灰字
+  window.dispatchEvent(new CustomEvent('nb:inline-suggest'));
   toast('终端设置已应用', 'success');
 }
 

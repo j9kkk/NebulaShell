@@ -1069,6 +1069,22 @@ body.is-fullscreen #win-controls { display: none; }
 /* FitAddon measures its immediate parent without subtracting that parent's padding. */
 .term-surface { position: absolute; inset: 6px 2px 2px 8px; min-width: 0; min-height: 0; }
 .term-surface .xterm { height: 100%; }
+/* 行内 Ghost Text 补全:叠在光标格上的只读提示文字。位置/字号/行高由 terminal.js
+   按 xterm 的字符网格算好写成行内样式,这里只管观感与不打扰输入(pointer-events:none
+   不挡选区与鼠标事件;z-index 低于分屏聚焦遮罩,非聚焦窗格里的灰字自然被压暗)。 */
+.term-ghost {
+  position: absolute;
+  right: 0;
+  z-index: var(--z-local);
+  overflow: hidden;
+  pointer-events: none;
+  white-space: pre;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  user-select: none;
+  opacity: 0.75;
+}
 
 #welcome {
   position: absolute; inset: 0;

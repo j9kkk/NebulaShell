@@ -9,6 +9,7 @@ import * as layout from './terminal-layout.js';
 import { parseFpError, stripFpMark } from './core.js';
 import * as cmdline from '../shared/cmdline.js';
 import * as termText from '../shared/term-text.js';
+import * as termSuggest from '../shared/term-suggest.js';
 import * as fmt from '../shared/format.js';
 import * as theme from './theme.js';
 import xtermPkg from '@xterm/xterm';
@@ -34,8 +35,11 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
   state.tabs.set(tab.id, tab);
   const paneElement = () => {
     const children = [];
-    const el = { children, isConnected: true, dataset: {}, innerHTML: '', title: '', className: '', textContent: '', _parent: null,
-      classList: { toggle() {} }, addEventListener() {},
+    const classes = new Set();
+    const el = { children, isConnected: true, dataset: {}, innerHTML: '', title: '', className: '', textContent: '', _parent: null, style: {},
+      // Ghost Text 层要读写 class/style/属性:按 DOM 语义给出最小实现
+      classList: { add: (n) => classes.add(n), remove: (n) => classes.delete(n), contains: (n) => classes.has(n), toggle() {} },
+      setAttribute() {}, removeAttribute() {}, addEventListener() {},
       appendChild(c) { children.push(c); if (c && typeof c === 'object') c._parent = el; return c; },
       append(...cs) { for (const c of cs) el.appendChild(c); },
       replaceChildren(...cs) { children.length = 0; children.push(...cs); for (const c of cs) if (c && typeof c === 'object') c._parent = el; },
@@ -60,19 +64,34 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
       // 真实 xterm 有的私有通路:terminal.js 用它区分"用户输入 / 终端自动应答"。
       // 这里保留同样的形状,供自动应答用例驱动 triggerDataEvent。
       this._core = { coreService: { triggerDataEvent: (data) => { if (this.data) this.data(data); } } };
+      // Ghost Text 需要的终端形状:缓冲区/几何/字体/事件订阅(不含 buffer.normal,
+      // canVerify 仍为假 —— 这些用例不测屏幕采集的那条验证链路)。
+      this.cols = 80; this.rows = 24;
+      this.options = { fontSize: 13, fontFamily: 'ghost-mono', cursorStyle: 'block' };
+      this.buffer = { active: { type: 'normal', cursorX: 0, cursorY: 0, viewportY: 0, baseY: 0 }, onBufferChange() {} };
+      this.writeParsedHandlers = []; this.scrollHandlers = []; this.keyHandler = null;
     }
     /// 模拟 xterm 的能力查询应答:wasUserInput 为假
     autoReply(data) { this._core.coreService.triggerDataEvent(data, false); }
     /// 模拟真实按键:wasUserInput 为真
     userInput(data) { this._core.coreService.triggerDataEvent(data, true); }
-    loadAddon() {} open() {} onData(fn) { this.data = fn; } attachCustomKeyEventHandler() {}
+    loadAddon() {} open() {} onData(fn) { this.data = fn; }
+    attachCustomKeyEventHandler(fn) { this.keyHandler = fn; }
+    onWriteParsed(fn) { this.writeParsedHandlers.push(fn); }
+    onLineFeed() {}
+    onScroll(fn) { this.scrollHandlers.push(fn); }
+    registerMarker() { return null; }
+    /// 回显落地后 xterm 会触发 onWriteParsed
+    fireWriteParsed() { for (const fn of this.writeParsedHandlers) fn(); }
+    fireScroll() { for (const fn of this.scrollHandlers) fn(); }
+    setCursor(cursorX, cursorY = 0) { Object.assign(this.buffer.active, { cursorX, cursorY }); }
     focus() { this.focusCount++; } dispose() {}
     paste() { throw new Error('command blocks must not use paste'); }
     input() { throw new Error('command blocks must not use input'); }
   }
   class Addon { fit() {} onContextLoss() {} }
   const context = vm.createContext({
-    ...layout, ...cmdline, feedLine: cmdline.feed, ...termText, ...fmt, ...theme,
+    ...layout, ...cmdline, feedLine: cmdline.feed, ...termText, ...termSuggest, ...fmt, ...theme,
     termTheme: (k) => theme.termTheme(k, state),
     applyTheme: (k) => theme.applyTheme(k, state),
     state, crypto: webcrypto, console, Terminal: terminal || Terminal,
@@ -113,6 +132,11 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     updateWelcome = () => {};
     closeCtxMenu = () => {};
     closeSnippetMenu = () => {};
+    // 键盘/只读路径依赖的跨模块函数:这些用例只走 Ghost Text 的相关分支。
+    appShortcutOf = () => false;
+    matchAction = () => false;
+    activeRdpPane = () => null;
+    setRdpReadOnly = () => {};
     followFilePanel = () => {};
     dropSessionView = () => {};
     syncActiveSessionView = () => {};
@@ -132,7 +156,8 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
       syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
       getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
       activateSession, activatePane, setActiveTabId, closeSession, createInputSession,
-      consumeCommandKeys, setAltScreen, toggleSessionLog, stopSessionLog, openLogFolder};
+      consumeCommandKeys, setAltScreen, toggleSessionLog, stopSessionLog, openLogFolder,
+      toggleReadonly, clearActiveTerm, refreshInlineSuggest};
   `, Object.assign(context, { closedTabs, addSession, paneElement }));
   function addSession(host = { id: 'host-a', host: 'example.invalid', username: 'root', port: 22 }) {
     const s = {
@@ -148,7 +173,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     tab.layout = tab.layout ? { type: 'h', a: tab.layout, b: leaf } : leaf;
     return s;
   }
-  return { ...context.subject, state, tab, calls, timers, notices, closedTabs, confirmations, elements, reveals, addSession,
+  return { ...context.subject, state, tab, calls, timers, notices, closedTabs, confirmations, elements, reveals, addSession, paneElement,
     drawerRenders,
     __buildFilePaneCalls: context.__buildFilePaneCalls,
     setModal: (value) => modal = value, setPassword: (value) => password = value,
@@ -1374,4 +1399,166 @@ test('session log: includeScreen=false skips preamble', async () => {
   await h.toggleSessionLog(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), '[]');
+});
+
+/* ---------------- 行内 Ghost Text(补全提示) ----------------
+   定位的真相来自 xterm buffer 光标,绘制层用替身给出固定几何:
+   窗格 (100,100)、.xterm-screen 起点 (108,106)、80×24 格、每格 10×17 ——
+   于是「第 c 格」= left 8 + c*10,数字可以逐格核对。 */
+
+const GHOST_PROMPT = PROMPT;
+
+function ghostHarness({ terminal = HeadlessTerminal, history = [], snippets = null } = {}) {
+  let historyCalls = 0;
+  const h = harness({ terminal });
+  h.setAPI(async (name) => {
+    if (name === 'history:list') { historyCalls++; return history; }
+    if (name === 'ssh:setReadonly') return {};
+    return {};
+  });
+  const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
+  s.status = 'connected'; h.state.activeId = s.sessionId;
+  if (snippets) h.state.settings = { terminal: { inlineSuggest: true }, snippets };
+  const screen = h.paneElement();
+  screen.className = 'xterm-screen';
+  screen.getBoundingClientRect = () => ({ left: 108, top: 106, width: 800, height: 408 });
+  s.pane.appendChild(screen);
+  s.pane.clientLeft = 0; s.pane.clientTop = 0;
+  s.pane.getBoundingClientRect = () => ({ left: 100, top: 100, width: 816, height: 428 });
+  const out = (data) => (terminal ? new Promise((resolve) => s.term.write(data, resolve)) : Promise.resolve());
+  const keys = (data) => (terminal ? s.term.input(data) : s.term.userInput(data));
+  const settle = () => new Promise(setImmediate); // 让 history:list 的异步回包落地
+  return { h, s, out, keys, settle, historyCalls: () => historyCalls };
+}
+
+const ghostShown = (s) => !!(s.ghostEl && !s.ghostEl.classList.contains('hidden'));
+const ghostText = (s) => (s.ghostEl ? s.ghostEl.textContent : null);
+
+test('Ghost:定位取自行模型(回显未到也不左偏)、块光标让出一格、字体跟随终端', async () => {
+  const { s, out, settle } = ghostHarness({ history: [{ hostId: 'host-a', cmd: 'git status --short', at: 2 }] });
+  await out(GHOST_PROMPT);
+  s.term.input('git st');
+  await settle();
+  assert.equal(ghostText(s), 'atus --short');
+  assert.equal(s.ghostSuggestion.source, 'history');
+  // 提示符 10 格 + 'git st' 6 格 → 输入末尾在第 16 格;实心块光标占着这一格,
+  // 灰字从第 17 格起排 → left = 8 + 17*10 = 178。若按尚未回显的 buffer.cursorX(=10)
+  // 摆就是 108 —— 正好压在 'git st' 上(叠字)+ 首字母落在光标块里(吞字)。
+  assert.equal(s.ghostEl.style.left, '178px');
+  assert.equal(s.ghostEl.style.top, '6px');
+  assert.equal(s.ghostEl.style.fontFamily, s.term.options.fontFamily, '灰字必须与终端同字体');
+  // 回显落地(onWriteParsed)后按真实光标校正:光标 = 16,位置仍是 178
+  await out('git st');
+  assert.equal(s.term.buffer.active.cursorX, 16);
+  assert.equal(s.ghostEl.style.left, '178px');
+  assert.equal(ghostShown(s), true);
+});
+
+test('Ghost:ArrowRight 只写尾巴(不发 \\x1b[C),Tab 不劫持', async () => {
+  const { h, s, keys, settle } = ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
+  keys('git st');
+  await settle();
+  assert.equal(ghostShown(s), true);
+  const handler = s.term.keyHandler;
+  assert.equal(typeof handler, 'function');
+  const key = (name) => ({ type: 'keydown', key: name, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+    preventDefault() { this.prevented = true; } });
+
+  const tab = key('Tab');
+  assert.equal(handler(tab), true, 'Tab 留给远端 Shell 的补全');
+  assert.equal(tab.prevented, undefined);
+
+  const right = key('ArrowRight');
+  assert.equal(handler(right), false);
+  assert.equal(right.prevented, true);
+  await settle();
+  assert.equal(ghostShown(s), false);
+  const sent = h.calls.filter((c) => c.name === 'ssh:write');
+  assert.deepEqual(sent.map((c) => c.payload.data), ['git st', 'atus --short'], '只写尾巴,不把光标右移序列发给 shell');
+  assert.equal(s.histBuf, 'git status --short');
+});
+
+test('Ghost:Esc 只收起提示(不透传 \\x1b、不污染行模型)', async () => {
+  const { h, s, keys, settle } = ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
+  keys('git st');
+  await settle();
+  assert.equal(ghostShown(s), true);
+  const ev = { type: 'keydown', key: 'Escape', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+    preventDefault() { this.prevented = true; } };
+  assert.equal(s.term.keyHandler(ev), false);
+  assert.equal(ev.prevented, true);
+  assert.equal(ghostShown(s), false);
+  assert.equal(s.cmdLine.dirty, false, '行模型不能被残留转义标脏');
+  assert.equal(s.histBuf, 'git st');
+  const sentEsc = h.calls.filter((c) => c.name === 'ssh:write');
+  assert.deepEqual(sentEsc.map((c) => c.payload.data), ['git st'], '\\x1b 不能发给 shell');
+});
+
+test('Ghost:回显后重定位、滚出底部收起、清屏/只读/清空终端立即收起', async () => {
+  // 这里用终端替身:光标位置可手动设置(模拟回显顺序),真实 xterm 的用例在上两条。
+  const { h, s, keys, settle } = ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
+  const show = async () => { keys('\x03'); keys('git st'); await settle(); };
+  await show();
+  assert.equal(ghostShown(s), true);
+  assert.equal(s.ghostEl.style.left, '18px', 'onData 时 buffer 光标还在第 0 格');
+
+  // 回显落地 → 按真实光标重定位
+  s.term.setCursor(16);
+  s.term.fireWriteParsed();
+  assert.equal(s.ghostEl.style.left, '178px');
+
+  // 回滚到历史(viewportY !== baseY):屏幕上的行不是当前输入行,收起
+  Object.assign(s.term.buffer.active, { viewportY: 3, baseY: 9 });
+  s.term.fireScroll();
+  assert.equal(ghostShown(s), false);
+  Object.assign(s.term.buffer.active, { viewportY: 9, baseY: 9 });
+
+  // 清屏 CSI 2J / 3J 收起;其他 J(擦到行尾等)不动灰字
+  await show();
+  const eraseDisplay = s.term.parser.csi.filter(([id]) => id && id.final === 'J').map(([, fn]) => fn);
+  assert.equal(eraseDisplay.length, 1);
+  eraseDisplay[0]([0]);
+  assert.equal(ghostShown(s), true, 'CSI 0J 只是擦到行尾,提示仍然有效');
+  eraseDisplay[0]([2]);
+  assert.equal(ghostShown(s), false);
+  await show();
+  eraseDisplay[0]([3]);
+  assert.equal(ghostShown(s), false);
+
+  // 切只读:输入被丢弃,提示无意义
+  await show();
+  assert.equal(ghostShown(s), true);
+  await h.toggleReadonly(s.sessionId);
+  assert.equal(s.readOnly, true);
+  assert.equal(ghostShown(s), false);
+
+  // 清空终端
+  s.readOnly = false;
+  await show();
+  assert.equal(ghostShown(s), true);
+  h.clearActiveTerm(s.sessionId);
+  assert.equal(ghostShown(s), false);
+});
+
+test('Ghost:刚执行的命令立即进缓存(不等 30s TTL,不重新拉历史)', async () => {
+  const { s, h, keys, out, settle, historyCalls } = ghostHarness({ history: [{ cmd: 'ls -la', at: 1 }] });
+  await out(GHOST_PROMPT);
+  keys('ls');
+  await settle();
+  assert.equal(historyCalls(), 1, '缓存是异步拉的,只拉一次');
+  assert.equal(ghostText(s), ' -la');
+
+  // 放弃当前行,执行一条新命令并等回显判定入库
+  keys('\x03');
+  keys('git status --short');
+  await out('git status --short');
+  keys('\r');
+  await out('\r\n' + GHOST_PROMPT);
+  assert.deepEqual(h.calls.filter((c) => c.name === 'history:add').map((c) => c.payload.cmd), ['git status --short']);
+
+  // 前缀立刻能补上:靠 addCommandHistory 前插缓存,而不是等 TTL 过期重拉
+  keys('git st');
+  await settle();
+  assert.equal(ghostText(s), 'atus --short');
+  assert.equal(historyCalls(), 1, '命中本机缓存,不该再拉一次 history:list');
 });

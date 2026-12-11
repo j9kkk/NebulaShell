@@ -907,6 +907,12 @@
               <option value="light">日蚀亮</option>
             </select>
             <label for="term-scrollback">回滚行数</label><input id="term-scrollback" type="number" min="1000" max="20000" step="1000" value="2000" />
+            <label for="term-inlinesuggest">行内补全</label>
+            <label class="switch" for="term-inlinesuggest">
+              <input id="term-inlinesuggest" type="checkbox" checked />
+              <span class="switch-slider"></span>
+              <span class="switch-label">按当前主机历史与常用命令显示灰字提示（→ 采纳，Esc 取消）</span>
+            </label>
             <label for="term-open-tempdir">缓存目录</label>
             <div class="dir-field">
               <input id="term-open-tempdir" type="text" class="dir-path" placeholder="" spellcheck="false" autocomplete="off" />
@@ -1455,6 +1461,10 @@
         <button id="btn-hist-close" class="btn icon" type="button" title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
       </div>
       <div class="modal-toolbar">
+        <div id="hist-scope" class="io-seg-row" role="radiogroup" aria-label="命令历史范围">
+          <button id="hist-scope-host" class="io-seg on" type="button" role="radio" aria-checked="true" title="只看当前活动终端的主机">当前主机</button>
+          <button id="hist-scope-all" class="io-seg" type="button" role="radio" aria-checked="false" title="显示所有主机的命令历史">全部</button>
+        </div>
         <div class="search-field">
           <input id="hist-search" class="inp" type="text" placeholder="过滤命令历史（模糊匹配命令内容与主机名）…" aria-label="过滤命令历史" autocomplete="off" spellcheck="false" />
           <button id="hist-search-clear" class="search-clear-btn" type="button" title="清空过滤词" aria-label="清空过滤词"><span class="mi" data-icon="x"></span></button>

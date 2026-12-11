@@ -1489,22 +1489,18 @@ pub async fn nebula_invoke(
             ok(json!(null))
         }
         "history:list" => {
+            // hostId 非空 = 只看该主机(命令历史按主机隔离);limit 默认 200,上限 500。
             let kw = payload["kw"].as_str().unwrap_or("").to_lowercase();
-            let data = state.store.data.lock().unwrap();
-            let mut list: Vec<Value> = data["history"].as_array().cloned().unwrap_or_default();
-            list.reverse();
-            if !kw.is_empty() {
-                list.retain(|h| h["cmd"].as_str().unwrap_or("").to_lowercase().contains(&kw));
-            }
-            list.truncate(200);
+            let host_id = payload["hostId"].as_str().unwrap_or("");
+            let limit = payload["limit"].as_u64().unwrap_or(200).clamp(1, 500) as usize;
+            let list = state.store.history_list(host_id, &kw, limit);
             ok(json!(list))
         }
         "history:clear" => {
-            {
-                let mut data = state.store.data.lock().unwrap();
-                data["history"] = json!([]);
-            }
-            state.store.save().ok();
+            // hostId 非空时只清该主机;缺省清空全部。
+            state
+                .store
+                .history_clear(payload["hostId"].as_str().unwrap_or(""));
             ok(json!(null))
         }
 
