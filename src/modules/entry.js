@@ -34,7 +34,7 @@ import {
 } from './sftp.js';
 import { bindTransferUi, confirmTransferInterrupt, lastDownloadLocation, revealLastDownload } from './file-transfer.js';
 import { bindSettings, dismissSettings, openSettings, settingsOpen, settingsSection } from './settings.js';
-import { bindRemoteEditor } from './remote-editor.js';
+import { bindRemoteEditor, ed as remoteEditorState, isEditorOpen, openRemoteEditor, saveRemoteEditor } from './remote-editor.js';
 import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightTab } from './right-panel.js';
 import { bindBatchUi, bindHistoryPage, openBatchModal, openForwardModal, openHistoryModal, saveForwardRule } from './tools.js';
 import { accelSpec, appShortcutOf, digitOf, invalidateKeymapCache, matchAction } from './keymap.js';
@@ -1661,6 +1661,25 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
   });
   window.__nbTest = {
     workspaceState,
+    // 远程在线编辑器:真实入口(openRemoteEditor/saveRemoteEditor),供 Playwright 取证
+    remoteEditor: {
+      open: (opts) => openRemoteEditor(opts || {}),
+      save: (opts) => saveRemoteEditor(opts || {}),
+      isOpen: () => isEditorOpen(),
+      state: () => ({
+        path: remoteEditorState.path, dirty: remoteEditorState.dirty, saving: remoteEditorState.saving,
+        loading: remoteEditorState.loading, eol: remoteEditorState.eol, mode: remoteEditorState.mode,
+        size: remoteEditorState.size, sha: remoteEditorState.sha256.slice(0, 8), lines: remoteEditorState.lines,
+      }),
+      setValue: (v) => {
+        const el = document.querySelector('#remote-editor-input');
+        el.value = v;
+        el.dispatchEvent(new Event('input'));
+        return el.value.length;
+      },
+      conflictOpen: () => !document.querySelector('#modal-re-conflict').classList.contains('hidden'),
+      conflictClick: (which) => document.querySelector(`#btn-re-conflict-${which}`)?.click(),
+    },
     // P1 轻量引用取证：直接调用真实入口函数（不是伪造 DOM），供 Playwright 稳定态截图。
     aiReferenceTerminal: (text) => !!referenceTerminalText(text, { focus: true }),
     aiReferenceMetrics: (host) => !!referenceMetricsForHost(host),

@@ -85,6 +85,15 @@ test('stepHit: 循环前进/后退,零命中返回 -1', () => {
   assert.equal(ed.stepHit([], 0), -1);
 });
 
+test('hitOrdinal: x/N 计数用序号(偏移不能当下标,否则渲染 180/2)', () => {
+  const hits = [2, 8, 14];
+  assert.equal(ed.hitOrdinal(hits, 2), 0);
+  assert.equal(ed.hitOrdinal(hits, 8), 1);
+  assert.equal(ed.hitOrdinal(hits, 14), 2);
+  assert.equal(ed.hitOrdinal(hits, 9), -1, '不是命中偏移就没有序号');
+  assert.equal(`${ed.hitOrdinal(hits, 8) + 1}/${hits.length}`, '2/3');
+});
+
 test('normalizeForSave: CRLF/孤立 CR 一律归一成 \\n(与后端顺序一致,避免 \\r\\r\\n)', () => {
   assert.equal(ed.normalizeForSave('a\r\nb'), 'a\nb');
   assert.equal(ed.normalizeForSave('a\rb'), 'a\nb');

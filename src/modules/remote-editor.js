@@ -9,7 +9,7 @@
 // 本模块只做:读 → 编辑(行号/缩进/查找) → 保存(冲突三分支) → 脏态守卫。
 // 交互壳(弹窗、焦点、Esc)复用 core.js 的全局实现,不自定义焦点环/边框/圆角。
 
-import { $, api, askConfirm, closeModal, openModal, setModalDismissHandler, toast } from './core.js';
+import { $, api, askConfirm, closeModal, openModal, setModalDismissHandler, setModalEscapeHandler, toast } from './core.js';
 
 export const MODAL_ID = '#modal-remote-editor';
 export const CONFLICT_ID = '#modal-re-conflict';
@@ -133,6 +133,12 @@ export function stepHit(hits, from, dir = 1) {
   return before.length ? before[before.length - 1] : hits[hits.length - 1];
 }
 
+/// x/N 计数用的命中序号。offset 是字符偏移,hits 里存的是偏移数组;
+/// 把偏移当成下标就会渲染出「180/2」这种越界计数(偏移 179 + 1)。
+export function hitOrdinal(hits, offset) {
+  return hits.indexOf(offset);
+}
+
 /// 交给后端的 content:eol 已经是独立字段,内容保持 textarea 的 `\n` 原样。
 /// 这里只做一件事 —— 去掉尾部粘贴进来的孤立 `\r`(它们会被后端当成 \n 再
 /// 还原成 \r\r\n),即把 CRLF 先归一,与后端 normalize_newlines 顺序一致。
@@ -212,12 +218,13 @@ function syncDirty() {
   renderMeta();
 }
 
-function jumpToHit(i) {
+function jumpToHit(i, stealFocus = false) {
   const el = input();
   const q = ed.find.query;
   if (i < 0 || !q) return;
-  ed.find.index = i;
-  el.focus();
+  // index 存「命中序号」(给 x/N 计数用),i 是字符偏移(给选区/滚动用),别混用
+  ed.find.index = hitOrdinal(ed.find.hits, i);
+  if (stealFocus) el.focus();
   el.setSelectionRange(i, i + q.length);
   // 选区滚动:行号 = 命中前的换行数,按行高折算,避免整份内容重排
   const line = cursorAt(el.value, i).line;
@@ -233,9 +240,13 @@ function openFind(show = true) {
   if (!bar) return;
   bar.classList.toggle('hidden', !show);
   if (show) {
+    // 新一次查找以「打开查找条时的光标」为锚点:之后每敲一个字符都从这个锚点
+    // 重新起算,选区才是完整命中;否则连续输入会一路从上一处命中往后缩。
+    ed.find.anchor = input()?.selectionStart ?? 0;
     const field = $('#remote-editor-find-input');
     field.focus();
     field.select();
+    if (field.value) runFind(false);
   }
 }
 
@@ -244,15 +255,17 @@ function runFind(back = false) {
   const query = field?.value || '';
   const el = input();
   if (!query) {
-    ed.find = { query: '', hits: [], index: -1 };
+    ed.find = { ...ed.find, query: '', hits: [], index: -1 };
     renderFindHits();
     return;
   }
-  const anchor = back ? Math.max(0, el.selectionStart - 1) : el.selectionEnd;
   const hits = findAll(el.value, query);
-  ed.find = { query, hits, index: -1 };
-  const target = stepHit(hits, anchor, back ? -1 : 1);
-  jumpToHit(target);
+  const sameQuery = query === ed.find.query;
+  const anchor = back
+    ? Math.max(0, el.selectionStart - 1)
+    : sameQuery ? el.selectionEnd : (ed.find.anchor ?? el.selectionStart);
+  ed.find = { ...ed.find, query, hits, index: -1 };
+  jumpToHit(stepHit(hits, anchor, back ? -1 : 1), !document.activeElement || document.activeElement.id !== 'remote-editor-find-input');
 }
 
 /* ---------------- 生命周期 ---------------- */
@@ -410,7 +423,7 @@ export async function saveRemoteEditor({ force = false } = {}) {
     renderMeta();
     renderGutter();
     setStatus(`已保存 · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, 'success');
-    toast('已保存到远端', 'success');
+    // 成功不弹 toast:底栏已就地反馈,连续保存两次会叠两层浮层盖住编辑器底部
     return r;
   } catch (e) {
     ed.saving = false;
@@ -509,15 +522,9 @@ export function bindRemoteEditor() {
         e.preventDefault();
         e.stopPropagation();
         openFind(true);
-      } else if (e.key === 'Escape' && !$('#remote-editor-find').classList.contains('hidden')) {
-        e.preventDefault();
-        e.stopPropagation();
-        openFind(false);
-        el.focus();
-      } else if (e.key === 'Enter' && e.target.id === 'remote-editor-find-input') {
-        e.preventDefault();
-        runFind(e.shiftKey);
       }
+      // Enter / Esc 在查找框内由 core 的 Esc 分层(setModalEscapeHandler)与
+      // #remote-editor-find-input 自己的 keydown 处理,这里不再转发。
     });
     $('#btn-re-save').addEventListener('click', () => saveRemoteEditor());
     $('#btn-re-reload').addEventListener('click', () => reloadRemoteEditor());
@@ -526,7 +533,25 @@ export function bindRemoteEditor() {
     });
     $('#btn-re-find-next').addEventListener('click', () => runFind(false));
     $('#btn-re-find-prev').addEventListener('click', () => runFind(true));
-    $('#remote-editor-find-input').addEventListener('input', () => runFind(false));
+    const findField = $('#remote-editor-find-input');
+    findField.addEventListener('input', () => runFind(false));
+    findField.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runFind(e.shiftKey);
+      } else if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        e.target.select();
+      }
+    });
+    // Esc 分层:查找条打开时先收查找条(焦点回到正文),再按一次才是脏态守卫。
+    setModalEscapeHandler(MODAL_ID, () => {
+      const bar = $('#remote-editor-find');
+      if (!bar || bar.classList.contains('hidden')) return false;
+      openFind(false);
+      input()?.focus();
+      return true;
+    });
     $('#remote-editor-eol').addEventListener('change', (e) => {
       ed.eol = e.target.value === 'crlf' ? 'crlf' : 'lf';
       // 换行风格只影响回写,内容不变;此处不改脏态

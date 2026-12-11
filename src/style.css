@@ -7777,7 +7777,7 @@ body.platform-darwin .tb-traffic { order: -2; }
 .re-dirty {
   flex: none;
   line-height: 1;
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   color: var(--warn);
 }
 .re-meta {
@@ -7828,7 +7828,6 @@ body.platform-darwin .tb-traffic { order: -2; }
   text-align: right;
   padding-right: 8px;
   color: var(--muted);
-  opacity: 0.7;
   user-select: none;
   border-right: 1px solid var(--border-subtle);
   font-variant-numeric: tabular-nums;
@@ -7848,9 +7847,15 @@ body.platform-darwin .tb-traffic { order: -2; }
   overflow: auto;
   tab-size: 2;
 }
-/* 编辑区自身已在 .re-body 的 1px 边框里,再画一层内边框会变成双框 */
+/* 编辑区是一个组合控件(行号 + 正文):焦点环挂在容器上,内层 textarea 的全局
+   focus 描边/柔光被清掉 —— 否则会出现「容器一圈 + 正文一圈」的双框。几何仍用
+   全局那一套(1px accent 边框 + 3px halo),只是落点从单控件换成组合控件。 */
+.re-body:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
 .re-input:focus,
-.re-input:focus-visible { border: 0; }
+.re-input:focus-visible { border: 0; box-shadow: none; }
 .re-foot { flex: none; display: flex; align-items: center; gap: 10px; }
 .re-status { font-size: var(--fs-sm); color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .re-status.is-error { color: var(--danger); }
