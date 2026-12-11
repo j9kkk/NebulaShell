@@ -971,7 +971,7 @@ pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
                     .map(|d| d.to_path_buf())
                     .unwrap_or_default();
                 let group = group_of(&dir, common.as_deref());
-                let (mut got, mut w) = xsh_hosts(path, &src.text, group.as_deref(), &id_prefix);
+                let (mut got, w) = xsh_hosts(path, &src.text, group.as_deref(), &id_prefix);
                 items.append(&mut got);
                 push_warn(w, &mut warnings);
             }

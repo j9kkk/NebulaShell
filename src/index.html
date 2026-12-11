@@ -1253,7 +1253,7 @@
           <button id="hl-search-clear" class="search-clear-btn" type="button" title="清空搜索" aria-label="清空搜索"><span class="mi" data-icon="x"></span></button>
         </div>
         <span class="spacer"></span>
-        <button id="hl-import" class="btn small" type="button" title="从导出的 JSON 文件导入主机">导入主机</button>
+        <button id="hl-import" class="btn small" type="button" title="导入主机(JSON 备份 / OpenSSH config / Xshell .xsh)">导入主机</button>
         <button id="hl-export" class="btn small" type="button" title="导出主机到 JSON 文件">导出主机</button>
         <button id="hl-new-host" class="btn small primary" type="button">新建主机</button>
       </div>
@@ -1737,7 +1737,7 @@
           <!-- 来源切换(不新增顶栏按钮):Nebula 备份 / 本机 OpenSSH 配置 / 任意配置或 .xsh 文件 -->
           <span class="io-label" id="io-import-source-label">来源</span>
           <div class="io-cell">
-            <div id="io-import-source" class="io-source-seg" role="radiogroup" aria-labelledby="io-import-source-label">
+            <div id="io-import-source" class="io-seg-row" role="radiogroup" aria-labelledby="io-import-source-label">
               <button class="io-seg io-source-opt on" type="button" role="radio" aria-checked="true" data-source="json">Nebula JSON</button>
               <button class="io-seg io-source-opt" type="button" role="radio" aria-checked="false" data-source="ssh_config">本机 ~/.ssh/config</button>
               <button class="io-seg io-source-opt" type="button" role="radio" aria-checked="false" data-source="file">OpenSSH / Xshell 文件</button>

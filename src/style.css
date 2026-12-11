@@ -7436,17 +7436,15 @@ body.platform-darwin .tb-traffic { order: -2; }
   cursor: pointer;
 }
 .io-seg.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); font-weight: 600; }
-/* 导入来源切换:容器只管排布;按钮本身复用 .io-seg(圆角/焦点环走全局规则) */
-.io-source-seg { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 /* 第三方配置提示区:警告色但不拦截,和「无法导入」块在视觉上区分开 */
 .io-warnbox {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 9px 10px;
-  border: 1px solid color-mix(in srgb, var(--warn-text) 35%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn-text) 45%, transparent);
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--warn-text) 7%, transparent);
+  background: color-mix(in srgb, var(--warn-text) 9%, transparent);
 }
 .io-warnbox-head { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-xs); }
 .io-warnbox-head b { color: var(--warn-text); font-weight: 600; }
