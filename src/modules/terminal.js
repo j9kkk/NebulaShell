@@ -1682,6 +1682,8 @@ export function fitAllVisible() {
         api('ssh:resize', { sessionId: s.sessionId, cols: s.term.cols, rows: s.term.rows }).catch(() => {});
       }
     } catch { /* ignore */ }
+    // 格宽/行列变了,已画的灰字要按新几何重摆(否则缩放后停在旧格坐标)
+    syncGhostPosition(s);
   }
   updateMonitorAutoHide();
 }
@@ -1996,6 +1998,13 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
     // Ctrl+3..7 被转成控制字符。返回 false 时 xterm 不处理也不取消事件,
     // 它照常冒泡到 entry.js 的全局分发。
     if (appShortcutOf(ev)) return false;
+    // 画着灰字时 Esc = 只收起提示:既不透传 \x1b(远端 Shell 里那是进 vi 模式),
+    // 也不让它进行模型 —— feedLine 收到的是没回显的按键,残留转义会让整行永久标脏。
+    if (ev.key === 'Escape' && session.ghostSuggestion) {
+      ev.preventDefault();
+      hideGhost(session);
+      return false;
+    }
     // 画着 Ghost Text 时 ArrowRight / Alt+ArrowRight = 采纳:这是补全的通用手感。
     // 只在真的有建议时接管,平时仍是纯光标移动;Tab 永远不劫持(远端 Shell 的补全),
     // Shift/Ctrl/⌘+方向键属于选区与程序快捷键,也不接管。
@@ -2076,9 +2085,22 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
   // 由缓冲区切换事件兜底备用屏幕状态。
   try {
     term.onLineFeed?.(() => drainCommands(session));
-    term.onWriteParsed?.(() => drainCommands(session));
+    // 每批输出解析完:除了补采集,灰字也要按真实光标重新摆一下 —— onData 那一刻
+    // buffer 光标还停在上一格,回显落地后才是真位置。
+    term.onWriteParsed?.(() => { drainCommands(session); syncGhostPosition(session); });
+    // 视口滚动(xterm 的 onScroll 是 IEvent,可多订阅):离底看历史时收起灰字
+    term.onScroll?.(() => syncGhostPosition(session));
     term.buffer?.onBufferChange?.((buf) => setAltScreen(session, buf.type === 'alternate'));
   } catch { /* 老版本 xterm:只靠 CSI 钩子与超时 */ }
+  // 清屏(CSI 2J / 3J):整屏内容连同灰字一起没了,立即收起,否则清空后的屏幕上
+  // 会留一行没有来源的灰字。返回 false 不吞事件,xterm 自己还要擦屏。
+  try {
+    term.parser.registerCsiHandler({ final: 'J' }, (params) => {
+      const mode = Array.isArray(params[0]) ? params[0][0] : params[0];
+      if (mode === 2 || mode === 3) hideGhost(session);
+      return false;
+    });
+  } catch { /* 老版本 xterm 无 parser API:跳过 */ }
   state.sessions.set(sessionId, session);
   // e2e 钩子:WebGL 渲染下终端文本不再出现在 .xterm-rows 的 DOM 里,
   // 测试统一从这里读(基于 buffer API,渲染无关)。
@@ -2619,7 +2641,21 @@ function beginCommandCollection(session, cmd) {
 }
 
 function addCommandHistory(session, cmd) {
-  if (cmd) api('history:add', { hostId: session.host.id, host: `${session.host.username}@${session.host.host}`, cmd }).catch(() => {});
+  if (!cmd) return;
+  api('history:add', { hostId: session.host.id, host: `${session.host.username}@${session.host.host}`, cmd }).catch(() => {});
+  rememberGhostHistory(session, cmd);
+}
+
+/// 刚执行的命令立刻前插进本机补全缓存:缓存是异步拉的、TTL 30s,不等它过期的话
+/// 刚跑过的命令在 30 秒内反而补不出来(偏偏这是最想补的那条)。
+function rememberGhostHistory(session, cmd) {
+  const key = ghostHostKey(session);
+  const hit = ghostHistory.get(key);
+  if (!hit) return; // 还没缓存过:下一次查询直接从后端取,天然含这条
+  const same = (it) => (typeof it === 'string' ? it : it && it.cmd) === cmd;
+  const entry = { hostId: session.host && session.host.id, host: `${session.host.username}@${session.host.host}`, cmd, at: Date.now() };
+  // 不刷新 hit.at:缓存仍按 TTL 过期后重新对齐后端
+  ghostHistory.set(key, { at: hit.at, list: [entry, ...(hit.list || []).filter((it) => !same(it))].slice(0, GHOST_LIST_LIMIT) });
 }
 
 // —— 行内 Ghost Text 补全 ——
@@ -2720,7 +2756,28 @@ function ensureGhostEl(s) {
   return el;
 }
 
-/// 把灰字摆到光标格上:位置与格宽都取自 xterm 的 .xterm-screen(它正好是
+/// 灰字该从哪一格开始。行模型(提示符结束列 + 已键入字符数)才是可信来源:
+/// term.onData 里读到的 buffer.cursorX 还没收到远端回显,落后一格 —— 按它摆会把
+/// 灰字画到刚敲的字符上(叠字)。回显到达后 onWriteParsed 调 syncGhostPosition 用
+/// 真实光标再摆一次;行模型还原不了的(chained 行 / 补全等脏行)退回 buffer 光标。
+function ghostCell(s) {
+  const buffer = s.term.buffer.active;
+  const cursorX = Number(buffer.cursorX) || 0;
+  const line = s.cmdLine;
+  const anchor = line && line.anchor;
+  if (anchor && !anchor.chained && Number.isFinite(anchor.startCol) && line.started && !line.dirty) {
+    return Math.max(anchor.startCol + Array.from(line.text || '').length, cursorX);
+  }
+  return cursorX;
+}
+
+/// 实心块光标正好占着输入末尾那一格:灰字从下一格起排,首字符才不会被光标块盖住
+/// (看起来像吞字)。竖线/下划线光标不挡字,精确对齐即可。
+function ghostCursorGap(term) {
+  return String((term.options && term.options.cursorStyle) || 'block') === 'block' ? 1 : 0;
+}
+
+/// 把灰字摆到光标格之后:位置与格宽都取自 xterm 的 .xterm-screen(它正好是
 /// rows×cols 的绘制区),按格数换算,不依赖字体度量。窗格被折叠(width=0)时放弃。
 function placeGhost(s, el) {
   const host = s.pane;
@@ -2734,12 +2791,28 @@ function placeGhost(s, el) {
   const buffer = term.buffer.active;
   const cellW = box.width / term.cols;
   const cellH = box.height / term.rows;
+  const cell = ghostCell(s) + ghostCursorGap(term);
+  // 折行到下一行 / 顶到最后一列时单行浮层画不出来:宁可不提示,也不画半截错位
+  if (cell + Array.from(el.textContent || '').length > term.cols) return false;
   // left/top 相对窗格的内边距框(position:absolute 的包含块),要扣掉边框与内边距
-  el.style.left = `${(box.left - outer.left - host.clientLeft) + (buffer.cursorX || 0) * cellW}px`;
+  el.style.left = `${(box.left - outer.left - host.clientLeft) + cell * cellW}px`;
   el.style.top = `${(box.top - outer.top - host.clientTop) + (buffer.cursorY || 0) * cellH}px`;
   el.style.lineHeight = `${cellH}px`;
   el.style.fontSize = `${Number(term.options && term.options.fontSize) || 13}px`;
+  // 与终端同字体(xterm 的 fontFamily 可被设置页改成任意字体,不能靠 CSS 变量)
+  el.style.fontFamily = (term.options && term.options.fontFamily) || '';
   return true;
+}
+
+/// 回显/缩放/滚动之后按真实光标重定位。onData 那一刻只用行模型预判位置,远端回显
+/// 写入 buffer 后必须再校正一次;回滚到历史(视口离底)时屏幕上的行不是当前输入行,
+/// 灰字没有可对齐的位置 —— 直接收起。
+function syncGhostPosition(s) {
+  if (!s.ghostSuggestion || !s.ghostEl) return;
+  const term = s.term;
+  const buffer = term && term.buffer && term.buffer.active;
+  if (!buffer || buffer.type !== 'normal' || buffer.viewportY !== buffer.baseY) { hideGhost(s); return; }
+  if (!placeGhost(s, s.ghostEl)) hideGhost(s);
 }
 
 function refreshGhost(s) {
@@ -3459,6 +3532,8 @@ export async function toggleReadonly(sessionId = state.activeId) {
   if (!s || s.status !== 'connected') return;
   const previous = s.readOnly;
   s.readOnly = !previous;
+  // 只读后输入被丢弃,灰字不可能被采纳,留在屏上只会误导
+  if (s.readOnly) hideGhost(s);
   refreshBroadcast();
   try { await api('ssh:setReadonly', { sessionId: s.sessionId, readOnly: s.readOnly }); }
   catch { s.readOnly = previous; refreshBroadcast(); return toast('切换只读失败', 'error'); }
@@ -3469,6 +3544,8 @@ export async function toggleReadonly(sessionId = state.activeId) {
 export function clearActiveTerm(sessionId = state.activeId) {
   const s = state.sessions.get(sessionId);
   if (!s) return;
+  // 屏幕被清空后灰字没有来源,立刻收起(清屏不经过终端解析器,收不到 CSI 钩子)
+  hideGhost(s);
   try { s.term.clear(); s.term.write('\x1b[2J\x1b[H'); } catch { /* ignore */ }
   // 清屏的各入口(底栏按钮/⌘K/命令面板/右键菜单)都会把焦点留在按钮或菜单上,
   // 用户还得再点一下终端才能敲命令。这里把焦点还给刚清的那个终端,后台标签
