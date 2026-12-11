@@ -7804,3 +7804,160 @@ body.platform-darwin .tb-traffic { order: -2; }
     content: attr(data-placeholder-narrow);
   }
 }
+
+/* ---------------- 远程文件在线编辑器 (#modal-remote-editor) ----------------
+   卡片吃满可用高度、编辑区内部滚动;不写任何组件级焦点环/边框/圆角变体 ——
+   textarea 的焦点态由全局「文本输入类」规则(1px accent 描边 + 3px 柔光)提供。 */
+.modal-card.modal-remote-editor-card {
+  width: 1000px;
+  max-width: calc(100vw - 48px);
+  height: 680px;
+  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* 路径是这扇窗的唯一身份:宽度跟内容走(上限仍受父级约束),脏态点紧贴其后 ——
+   旧写法 flex:1 会和后面的 .spacer 平分剩余空间,把 ● 漂到标题栏中央。 */
+.re-head { margin-bottom: 10px; }
+.re-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 顶栏/底栏的行内元信息:绝不能带 .small-note 的 margin-top(会把文字压沉 12px,
+   与同一行里的控件中轴错位) */
+.re-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.re-dirty {
+  flex: none;
+  line-height: 1;
+  font-size: var(--fs-2xs);
+  color: var(--warn);
+}
+.re-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.re-meta .re-mode { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--muted); }
+.re-eol {
+  --ctl-h: 26px;
+  height: var(--ctl-h);
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.re-toolbar { margin-bottom: 8px; }
+/* 查找条与编辑区同宽,浮在编辑区上方一行(不遮挡内容:它占布局高度) */
+.re-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.re-find .inp { flex: 1; min-width: 0; height: 26px; font-size: var(--fs-sm); }
+.re-find-hits { flex: none; font-family: var(--font-mono); font-size: var(--fs-xs); min-width: 42px; text-align: right; }
+.re-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  overflow: hidden;
+}
+/* 行号列与编辑区字号/行高必须同源,否则滚动同步后行号会逐行漂移 */
+.re-gutter,
+.re-input {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  padding: 8px 0;
+}
+.re-gutter {
+  flex: none;
+  width: 46px;
+  overflow: hidden;
+  text-align: right;
+  padding-right: 8px;
+  color: var(--muted);
+  user-select: none;
+  border-right: 1px solid var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.re-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  padding-left: 10px;
+  padding-right: 10px;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+  /* 高亮层绝对定位在下方;textarea 也取 relative 且在后 —— 同一层叠上下文里
+     后出现的定位元素覆盖先出现的,正文永远压在高亮之上 */
+  position: relative;
+}
+/* 正文 + 高亮层:两者必须同宽同内边距,滚动逐像素同步 */
+.re-edit {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+/* 查找命中高亮层:textarea 失焦时浏览器不画自己的选区,命中的可见性只能靠这一层
+   —— 文字全透明,只露出 mark 背景,盖在 textarea 之下 */
+.re-highlight {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: transparent;
+  white-space: pre;
+  tab-size: 2;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  padding: 8px 10px;
+}
+.re-highlight mark.re-hit {
+  color: transparent;
+  background: var(--focus-halo);
+  border-radius: var(--radius-xs);
+}
+.re-highlight mark.re-hit-current {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+/* 编辑区是一个组合控件(行号 + 正文):焦点环挂在容器上,内层 textarea 的全局
+   focus 描边/柔光被清掉 —— 否则会出现「容器一圈 + 正文一圈」的双框。几何仍用
+   全局那一套(1px accent 边框 + 3px halo),只是落点从单控件换成组合控件。 */
+.re-body:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+.re-input:focus,
+.re-input:focus-visible { border: 0; box-shadow: none; }
+.re-foot { flex: none; display: flex; align-items: center; gap: 10px; }
+.re-status { font-size: var(--fs-sm); color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.re-status.is-error { color: var(--danger); }
+.re-status.is-success { color: var(--muted); }
+.re-cursor { flex: none; font-family: var(--font-mono); }

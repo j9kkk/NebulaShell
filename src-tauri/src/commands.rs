@@ -1243,6 +1243,33 @@ pub async fn nebula_invoke(
             })
             .await
         }
+        // 在线编辑读:stat → 上限/类型校验 → 读全量 → 二进制判定 + SHA256 + eol
+        "sftp:readText" => {
+            sftp_op(&state, app.clone(), &payload, |sftp, _app, _sid, p| async move {
+                crate::sftp::read_text(
+                    &sftp,
+                    p["remotePath"].as_str().unwrap_or(""),
+                    p["maxBytes"].as_u64(),
+                )
+                .await
+            })
+            .await
+        }
+        // 在线编辑写:SHA256 乐观并发校验 + 临时文件原子替换(失败回退原位覆写)
+        "sftp:writeText" => {
+            sftp_op(&state, app.clone(), &payload, |sftp, _app, _sid, p| async move {
+                crate::sftp::write_text(
+                    &sftp,
+                    p["remotePath"].as_str().unwrap_or(""),
+                    p["content"].as_str().unwrap_or(""),
+                    p["expectedSha256"].as_str(),
+                    p["eol"].as_str(),
+                    p["force"].as_bool().unwrap_or(false),
+                )
+                .await
+            })
+            .await
+        }
         // 会话端点(代次 + 展示名 + 主机摘要):文件面板/传输任务锁定真实连接
         "session:endpoint" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
