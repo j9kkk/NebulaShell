@@ -799,22 +799,51 @@ pub async fn nebula_invoke(
             }
         }
         // 预检:选文件 + 解析 + 分类,不写盘。v4 不需要口令;v2/v3 需要。
+        // 来源三选一:path(单文件)/ paths(多文件)/ source="ssh_config"(本机 ~/.ssh/config)。
+        // 第三方配置(.xsh / OpenSSH config)由 host_io 适配器转成 v4 文档后再走同一条管线。
         "hosts:importInspect" => {
-            let preset = payload["path"].as_str().filter(|s| !s.is_empty());
-            let path = match preset {
-                Some(p) => Some(p.to_string()),
-                None if state.test_mode => std::env::var("NEBULA_TEST_IMPORT_PATH").ok(),
-                None => rfd::AsyncFileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .pick_file()
-                    .await
-                    .map(|f| f.path().to_string_lossy().to_string()),
-            };
-            let Some(p) = path else {
-                return ok(json!(null));
-            };
             let pass = payload["passphrase"].as_str().filter(|s| !s.is_empty());
-            match import_inspect_path(&state.store, &p, pass) {
+            let mut paths = match configured_import_paths(&payload) {
+                Ok(p) => p,
+                Err(e) => return err_msg(e),
+            };
+            // 没有指定路径时:测试模式读环境变量,否则弹系统选择框(单选/多选)。
+            if paths.is_empty() {
+                if state.test_mode {
+                    if let Ok(p) = std::env::var("NEBULA_TEST_IMPORT_PATH") {
+                        paths = vec![p];
+                    }
+                } else if payload["multi"] == json!(true) {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            "主机配置",
+                            &["json", "xsh", "xshx", "ini", "config", "conf", "txt"],
+                        )
+                        .add_filter("全部文件", &["*"])
+                        .pick_files()
+                        .await
+                        .unwrap_or_default();
+                    paths = picked
+                        .iter()
+                        .map(|f| f.path().to_string_lossy().to_string())
+                        .collect();
+                } else {
+                    paths = rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            "主机配置",
+                            &["json", "xsh", "xshx", "ini", "config", "conf", "txt"],
+                        )
+                        .add_filter("全部文件", &["*"])
+                        .pick_file()
+                        .await
+                        .map(|f| vec![f.path().to_string_lossy().to_string()])
+                        .unwrap_or_default();
+                }
+            }
+            if paths.is_empty() {
+                return ok(json!(null));
+            }
+            match import_inspect_paths(&state.store, &paths, pass) {
                 Ok(v) => ok(v),
                 Err(e) => err_msg(e),
             }
@@ -822,9 +851,13 @@ pub async fn nebula_invoke(
         // 按决策落盘:decisions = { "<row key>": "skip" | "overwrite" }
         // digest 必填:预检时用户确认的那份文件必须就是这里读到的那份(F-04)。
         "hosts:importApply" => {
-            let Some(p) = payload["path"].as_str().filter(|s| !s.is_empty()) else {
-                return err_msg("缺少文件路径");
+            let paths = match configured_import_paths(&payload) {
+                Ok(p) => p,
+                Err(e) => return err_msg(e),
             };
+            if paths.is_empty() {
+                return err_msg("缺少文件路径");
+            }
             let pass = payload["passphrase"].as_str().filter(|s| !s.is_empty());
             let decisions = if payload["decisions"].is_null() {
                 json!({})
@@ -833,7 +866,14 @@ pub async fn nebula_invoke(
             };
             let allow_partial = payload["allowPartial"] == json!(true);
             let digest = payload["digest"].as_str();
-            match import_apply_path(&state.store, p, pass, &decisions, allow_partial, digest) {
+            match import_apply_paths(
+                &state.store,
+                &paths,
+                pass,
+                &decisions,
+                allow_partial,
+                digest,
+            ) {
                 Ok(v) => ok(v),
                 Err(e) => err_msg(e),
             }
@@ -1245,29 +1285,39 @@ pub async fn nebula_invoke(
         }
         // 在线编辑读:stat → 上限/类型校验 → 读全量 → 二进制判定 + SHA256 + eol
         "sftp:readText" => {
-            sftp_op(&state, app.clone(), &payload, |sftp, _app, _sid, p| async move {
-                crate::sftp::read_text(
-                    &sftp,
-                    p["remotePath"].as_str().unwrap_or(""),
-                    p["maxBytes"].as_u64(),
-                )
-                .await
-            })
+            sftp_op(
+                &state,
+                app.clone(),
+                &payload,
+                |sftp, _app, _sid, p| async move {
+                    crate::sftp::read_text(
+                        &sftp,
+                        p["remotePath"].as_str().unwrap_or(""),
+                        p["maxBytes"].as_u64(),
+                    )
+                    .await
+                },
+            )
             .await
         }
         // 在线编辑写:SHA256 乐观并发校验 + 临时文件原子替换(失败回退原位覆写)
         "sftp:writeText" => {
-            sftp_op(&state, app.clone(), &payload, |sftp, _app, _sid, p| async move {
-                crate::sftp::write_text(
-                    &sftp,
-                    p["remotePath"].as_str().unwrap_or(""),
-                    p["content"].as_str().unwrap_or(""),
-                    p["expectedSha256"].as_str(),
-                    p["eol"].as_str(),
-                    p["force"].as_bool().unwrap_or(false),
-                )
-                .await
-            })
+            sftp_op(
+                &state,
+                app.clone(),
+                &payload,
+                |sftp, _app, _sid, p| async move {
+                    crate::sftp::write_text(
+                        &sftp,
+                        p["remotePath"].as_str().unwrap_or(""),
+                        p["content"].as_str().unwrap_or(""),
+                        p["expectedSha256"].as_str(),
+                        p["eol"].as_str(),
+                        p["force"].as_bool().unwrap_or(false),
+                    )
+                    .await
+                },
+            )
             .await
         }
         // 会话端点(代次 + 展示名 + 主机摘要):文件面板/传输任务锁定真实连接
@@ -2211,22 +2261,77 @@ pub async fn nebula_invoke(
     }
 }
 
-/// `hosts:importInspect` 的数据层时序:读一次文件 → 算指纹 → 预检。
+/// 从 IPC payload 里取本次要读的文件路径集合:
+/// `source: "ssh_config"` → 本机 `~/.ssh/config`;否则 `paths` 数组优先,其次单个 `path`。
+fn configured_import_paths(payload: &Value) -> Result<Vec<String>, String> {
+    if payload["source"].as_str() == Some("ssh_config") {
+        return crate::host_io::default_ssh_config_path().map(|p| vec![p]);
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(list) = payload["paths"].as_array() {
+        for p in list {
+            if let Some(s) = p.as_str().filter(|s| !s.is_empty()) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(p) = payload["path"].as_str().filter(|s| !s.is_empty()) {
+            out.push(p.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// 适配后给导入弹框显示的元信息。第三方配置没有 Nebula 的 version/credentials,
+/// 用转换后的主机数替代,`encryption` 恒为 none(离线解不开的凭据在 warnings 里说)。
+fn import_file_meta_adapted(src: &host_io::AdaptedSource, first_path: &str) -> Value {
+    if src.passthrough {
+        return import_file_meta(first_path, &src.text);
+    }
+    let count = serde_json::from_str::<Value>(&src.text)
+        .ok()
+        .and_then(|v| v["hosts"].as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    let name = if src.paths.len() > 1 {
+        format!("{} 个配置文件", src.paths.len())
+    } else {
+        std::path::Path::new(first_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| first_path.to_string())
+    };
+    json!({
+        "name": name,
+        "bytes": src.bytes,
+        "exportedAt": Value::Null,
+        "version": 4,
+        "encryption": "none",
+        "count": count,
+    })
+}
+
+/// `hosts:importInspect` 的数据层时序:读一次文件 → 适配 → 算指纹 → 预检。
 ///
 /// 抽成函数只是为了让验收用例能驱动真实时序(预检之后文件被换掉),而不是只测
 /// 读文件/算指纹两个纯函数 —— TOCTOU 的现场就在这条命令里。
-pub fn import_inspect_path(
+pub fn import_inspect_paths(
     store: &Store,
-    path: &str,
+    paths: &[String],
     passphrase: Option<&str>,
 ) -> Result<Value, String> {
-    let src = host_io::read_import_source(path)?;
+    let src = host_io::adapt_paths(paths)?;
+    let first = paths.first().cloned().unwrap_or_default();
     let base = json!({
-        "path": path,
+        "path": first,
+        "paths": src.paths,
         // F-04:落盘时要把这个指纹原样带回来,不一致就拒绝写入。
         "digest": src.digest,
-        "bytes": src.bytes_len(),
-        "file": import_file_meta(path, &src.text),
+        "bytes": src.bytes,
+        // 来源格式与预检提示:nebula | ssh_config | xshell
+        "format": src.format.as_str(),
+        "warnings": src.warnings,
+        "file": import_file_meta_adapted(&src, &first),
     });
     match store.inspect_hosts_detailed(&src.text, passphrase) {
         Ok(inspect) => {
@@ -2247,6 +2352,40 @@ pub fn import_inspect_path(
 /// `hosts:importApply` 的数据层时序(设计 §10.3 第 1 步):
 /// 先真的再读一次文件(前端缓存的内容永远不信任),再核对指纹,
 /// 最后在 Store 里按决策落盘。指纹不符 → `E_FILE_CHANGED`,库一个字节都不动。
+pub fn import_apply_paths(
+    store: &Store,
+    paths: &[String],
+    passphrase: Option<&str>,
+    decisions: &Value,
+    allow_partial: bool,
+    digest: Option<&str>,
+) -> Result<Value, String> {
+    let src = host_io::adapt_paths(paths)?;
+    host_io::verify_digest_value(digest, &src.digest)?;
+    let first = paths.first().cloned().unwrap_or_default();
+    match store.apply_hosts_with(&src.text, passphrase, decisions, allow_partial) {
+        Ok(r) => Ok(json!({
+            "path": first,
+            "paths": src.paths,
+            "format": src.format.as_str(),
+            "warnings": src.warnings,
+            "result": r,
+        })),
+        Err(e) if e == "NEEDS_PASSPHRASE" => Ok(json!({ "needsPassphrase": true, "path": first })),
+        Err(e) => Err(e),
+    }
+}
+
+/// 单文件入口(保持既有验收用例与调用方签名不变)。
+pub fn import_inspect_path(
+    store: &Store,
+    path: &str,
+    passphrase: Option<&str>,
+) -> Result<Value, String> {
+    import_inspect_paths(store, &[path.to_string()], passphrase)
+}
+
+/// 单文件落盘入口(同上)。
 pub fn import_apply_path(
     store: &Store,
     path: &str,
@@ -2255,13 +2394,14 @@ pub fn import_apply_path(
     allow_partial: bool,
     digest: Option<&str>,
 ) -> Result<Value, String> {
-    let src = host_io::read_import_source(path)?;
-    host_io::verify_digest(digest, &src.bytes)?;
-    match store.apply_hosts_with(&src.text, passphrase, decisions, allow_partial) {
-        Ok(r) => Ok(json!({ "path": path, "result": r })),
-        Err(e) if e == "NEEDS_PASSPHRASE" => Ok(json!({ "needsPassphrase": true, "path": path })),
-        Err(e) => Err(e),
-    }
+    import_apply_paths(
+        store,
+        &[path.to_string()],
+        passphrase,
+        decisions,
+        allow_partial,
+        digest,
+    )
 }
 
 /// 导入弹框显示用的文件元信息(不读进内存之外的东西)。

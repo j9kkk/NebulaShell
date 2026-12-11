@@ -7436,6 +7436,21 @@ body.platform-darwin .tb-traffic { order: -2; }
   cursor: pointer;
 }
 .io-seg.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); font-weight: 600; }
+/* 第三方配置提示区:警告色但不拦截,和「无法导入」块在视觉上区分开 */
+.io-warnbox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn-text) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warn-text) 9%, transparent);
+}
+.io-warnbox-head { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-xs); }
+.io-warnbox-head b { color: var(--warn-text); font-weight: 600; }
+.io-warnbox-ico { flex: none; display: inline-flex; color: var(--warn-text); align-self: center; }
+.io-warnbox-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.io-warnbox-list li { font-size: var(--fs-2xs); line-height: 1.5; color: var(--text); word-break: break-word; }
 .io-warn-text { font-size: var(--fs-2xs); line-height: 1.5; color: var(--warn-text); }
 
 /* 安全警示块(导出):常驻,不被底栏状态位顶掉 */
