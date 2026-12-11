@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "nebulashell"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
