@@ -3193,3 +3193,161 @@ test('草稿命中凭据时发送被拦下并给出二选一，未命中零打�
   assert.equal($('#ai-chip-warn').dataset.mode, 'scope');
   assert.equal(calls.some((c) => c.channel === 'ai:chat'), true, '普通提问照常发车');
 });
+
+// ── 第 2 轮评审修复回归（@主机 / 失败态 / 思考展平与耗时 / edit_file 去重）────────
+
+/// 历史回放：把 entries 挂到一条新会话上并按懒渲染重建信息流。
+function replayThread(ai, state, entries) {
+  const th = ai.createAiThread({ title: '回放' });
+  state.activeThreadId = th.id;
+  ai.ensureThreadContainer(th);
+  th.entries = entries;
+  th.containerEl.replaceChildren();
+  th.containerEl.__entriesRendered = false;
+  ai.ensureThreadContainer(th);
+  return th;
+}
+
+test('第 2 轮评审①：单机历史回放零 @主机 前缀（落库 host 字段不再无条件渲染）', async () => {
+  const { ai, state } = await setup();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '重启一下 nginx', mentions: [], chips: [] },
+    { kind: 'tool', name: 'exec', command: 'systemctl restart nginx', host: '腾讯云 上海', status: 'ok', exitCode: 0, durationMs: 900, output: 'ok' },
+    { kind: 'message', role: 'assistant', text: '已重启', turnDurationMs: 21000 },
+  ]);
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  assert.ok(fold, '历史回放生成折叠块');
+  assert.equal(fold.querySelectorAll('.ai-step-host-prefix').length, 0,
+    '单机（hostCount=1）回放不渲染 @主机 前缀，与流式态同构');
+  const item = fold.querySelector('.ai-step[data-tool="exec"]');
+  assert.ok(item, '命令原子行仍在');
+  assert.equal(item.querySelector('.ai-step-preview-text').textContent, 'systemctl restart nginx');
+});
+
+test('第 2 轮评审①：多机历史回放保留轻量 @主机 前缀', async () => {
+  const { ai, state } = await setup();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '两台都查一下', mentions: [], chips: [] },
+    { kind: 'tool', name: 'exec', command: 'nginx -t', host: 'dev-1', status: 'ok', exitCode: 0 },
+    { kind: 'tool', name: 'exec', command: 'nginx -t', host: 'dev-2', status: 'ok', exitCode: 0 },
+    { kind: 'message', role: 'assistant', text: '两台都正常', turnDurationMs: 8000 },
+  ]);
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  const prefixes = fold.querySelectorAll('.ai-step-host-prefix');
+  assert.equal(prefixes.length, 2, '多机回放每行前置 @主机');
+  assert.deepEqual(prefixes.map((n) => n.textContent), ['@dev-1', '@dev-2']);
+});
+
+test('第 2 轮评审②：exec 非零退出码落库为 error，历史回放保留失败态与「· 1 失败」', async () => {
+  const { ai, state } = await setup();
+  const th = ai.createAiThread({ title: '非零退出' });
+  state.activeThreadId = th.id;
+  const step = { id: 'x1', tool: 'exec', args: { cmd: 'systemctl restart nginx' }, status: 'running' };
+  ai.recordAgentToolStep(th, step, {
+    status: 'done', exitCode: 1, durationMs: 1200, message: '命令返回非零退出码',
+    output: 'Job for nginx.service failed because the control process exited with error code.',
+  });
+  const entry = th.entries.find((e) => e.kind === 'tool');
+  assert.equal(entry.status, 'error', 'res.status=done 但 exitCode=1 → 落库为 error');
+  assert.equal(entry.exitCode, 1);
+  // 旧版记录（status 落成 ok 但退出码非 0）同样要判失败
+  th.entries = [entry, {
+    kind: 'tool', name: 'exec', command: 'df -h', status: 'ok', exitCode: 2, durationMs: 300,
+  }];
+  th.entries.unshift({ kind: 'message', role: 'user', text: '重启', mentions: [], chips: [] });
+  th.entries.push({ kind: 'message', role: 'assistant', text: '重启失败', turnDurationMs: 38000 });
+  th.containerEl.replaceChildren();
+  th.containerEl.__entriesRendered = false;
+  ai.ensureThreadContainer(th);
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  assert.equal(fold.querySelector('.ai-turn-fold-fail').textContent, ' · 2 失败',
+    '折叠头按退出码把两条非零退出都算失败（新记录 + 旧版 status:ok 记录）');
+  const bad = fold.querySelector('.ai-step[data-tool="exec"]');
+  assert.equal(bad.dataset.status, 'error');
+  assert.equal(bad.querySelector('.ai-step-status').textContent, '退出码 1');
+  assert.ok(bad.querySelector('.ai-step-status').classList.contains('ai-step-status-error'),
+    '失败态走 danger 样式');
+});
+
+test('第 2 轮评审②：非 exec 失败标「失败」且不打 $ 前缀；skipped/aborted 状态保留', async () => {
+  const { ai, state } = await setup();
+  // sudo 跳过经真实落库路径写入：跳过原因必须落盘，回放才能还原「未输入密码」
+  const th0 = ai.createAiThread({ title: '落库' });
+  ai.recordAgentToolStep(th0, { id: 'k1', tool: 'exec', args: { cmd: 'rm -rf /tmp/x' }, status: 'running' }, { status: 'skipped', reason: 'sudo' });
+  const skippedEntry = th0.entries.find((e) => e.kind === 'tool');
+  assert.equal(skippedEntry.status, 'skipped');
+  assert.equal(skippedEntry.reason, 'sudo', 'skipped 原因随 tool entry 落库');
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '看配置', mentions: [], chips: [] },
+    { kind: 'tool', name: 'read_file', command: '/etc/nginx/nginx.conf', status: 'error', durationMs: 80, output: 'permission denied' },
+    skippedEntry,
+    { kind: 'tool', name: 'exec', command: 'sleep 60', status: 'aborted' },
+    { kind: 'message', role: 'assistant', text: '读不到配置', turnDurationMs: 6000 },
+  ]);
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  const readRow = fold.querySelector('.ai-step[data-tool="read_file"]');
+  // 展开二级详情
+  readRow.querySelector('.ai-step-head').listeners.get('click')();
+  const panel = readRow.querySelector('.ai-step-detail-panel');
+  assert.equal(panel.querySelector('.ai-step-detail-meta-left').textContent.split(' · ')[0], '失败',
+    '非 exec 失败详情标「失败」，不是「完成」');
+  const pre = panel.querySelector('.ai-step-detail-pre');
+  assert.equal(pre.textContent, 'permission denied', '路径工具不拼 $ 前缀');
+  const code = panel.querySelector('.ai-step-detail-code');
+  assert.ok(code, '<pre> 外层有承载边框/底色的容器');
+  const statuses = fold.querySelectorAll('.ai-step-status').map((n) => n.textContent);
+  assert.ok(statuses.includes('未输入密码'), 'skipped(sudo) 保留「未输入密码」');
+  assert.ok(statuses.includes('已中止'), 'aborted 保留「已中止」');
+});
+
+test('第 2 轮评审④：edit_file 写入成功只落一条 tool entry，摘要并进同一条', async () => {
+  const { ai } = await setup();
+  const th = ai.createAiThread({ title: '写入' });
+  const step = { id: 'e1', tool: 'edit_file', args: { path: '/etc/nginx/nginx.conf' }, status: 'running' };
+  ai.recordAgentToolStep(th, step, { status: 'done', exitCode: 0, durationMs: 40, output: '' });
+  ai.recordAgentEditWritten(th, step, {
+    path: '/etc/nginx/nginx.conf', mode: '0644', backup: '/etc/nginx/nginx.conf.bak.1',
+    writtenSha: 'abcdef0123456789',
+  });
+  // 重复的 stepEnd / 重复的落定回调都不能再写第二条
+  ai.recordAgentToolStep(th, step, { status: 'done', exitCode: 0 });
+  ai.recordAgentEditWritten(th, step, { path: '/etc/nginx/nginx.conf', mode: '0644', backup: '/etc/nginx/nginx.conf.bak.1', writtenSha: 'abcdef0123456789' });
+  const tools = th.entries.filter((e) => e.kind === 'tool');
+  assert.equal(tools.length, 1, '一次编辑只落一条 tool entry');
+  assert.equal(tools[0].command, '/etc/nginx/nginx.conf', '预览用路径（不是「写入 路径」）');
+  assert.match(tools[0].output, /^已写入 \/etc\/nginx\/nginx\.conf（权限 0644），已备份 .*SHA256 abcdef012345…$/,
+    '备份/权限/SHA256 摘要进同一条记录的 output');
+});
+
+test('第 2 轮评审③：结论轮思考收进折叠块，思考耗时用冻结的结束时刻', async () => {
+  const { ai, state } = await setup();
+  const th = ai.createAiThread({ title: '结论轮思考' });
+  state.activeThreadId = th.id;
+  const token = ai.beginAiTurn(th);
+  // 回合已经跑了 40 秒（首轮思考 5 秒 + 之后 35 秒命令）
+  th.turnStartedAt = Date.now() - 40000;
+  const step = ai.renderAiMessage('user', '跑个巡检').ownerDocument.createElement('div');
+  step.className = 'ai-step';
+  step.dataset.tool = 'exec';
+  step.dataset.status = 'ok';
+  ai.appendToThreadView(th, step);
+  step.__turn = token;
+  const conclusion = ai.renderAiMessage('assistant', '', { thread: th });
+  ai.aiShowThinking(conclusion, '先确认磁盘队列，再看 nginx 上游是否超时', { startedAt: Date.now() - 5000 });
+  ai.aiSealThinking(conclusion);
+  assert.ok(Number(conclusion.querySelector('.ai-thinking').__endedAt) > 0, '思考结束时冻结结束时刻');
+  ai.setAiBody(conclusion, '结论：iowait 偏高，先看磁盘队列。');
+  conclusion.__turn = token;
+  ai.endAiTurn(th, token);
+
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  assert.ok(fold, '有工具步骤 → 本轮收进折叠块');
+  assert.equal(conclusion.querySelector('.ai-thinking'), null, '结论气泡里不再残留旧版思考胶囊');
+  const thinking = fold.querySelector('.ai-step-item[data-tool="thinking"]');
+  assert.ok(thinking, '结论轮的思考被展平成原子行');
+  assert.match(thinking.querySelector('.ai-step-preview-text').textContent, /磁盘队列/);
+  const dur = thinking.querySelector('.ai-step-status').textContent;
+  assert.match(dur, /^5\.\d 秒$/, '思考耗时用冻结的 5 秒，而不是整轮 40 秒');
+  const head = fold.querySelector('.ai-turn-fold-label').textContent;
+  assert.match(head, /^工作了 3[5-9] 秒$|^工作了 4\d 秒$/, '一级折叠头仍是整轮耗时');
+});

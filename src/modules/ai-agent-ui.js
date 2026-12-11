@@ -152,8 +152,13 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
   const hostTextOf = (step) => String(step?.hostName || step?.args?.host || '').replace(/^@/, '').trim();
 
   /// 等宽输出是否需要横向滚动：展开时量一次，只有真溢出才给右侧淡出提示。
+  /// 淡出由外层 `.ai-step-detail-code` 承载（边框/圆角/底色在它身上）。
   const markScrollable = (pre) => {
-    if (pre) pre.dataset.scrollable = (pre.scrollWidth || 0) > (pre.clientWidth || 0) + 1 ? '1' : '0';
+    if (!pre) return;
+    const flag = (pre.scrollWidth || 0) > (pre.clientWidth || 0) + 1 ? '1' : '0';
+    pre.dataset.scrollable = flag;
+    const code = pre.parentElement;
+    if (code?.classList?.contains('ai-step-detail-code')) code.dataset.scrollable = flag;
   };
 
   /// 多机回合才画轻量 @host 前缀（无边框、--muted），单机整段不渲染。
@@ -323,7 +328,11 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       copy.innerHTML = `${icon('copy', { size: 11 })}<span>复制</span>`;
       meta.append(metaLeft, copy);
       const log = el('pre', 'ai-step-detail-pre');
-      panel.append(meta, log);
+      // 边框 / 圆角 / 底色 / overflow 在容器上承载：<pre> 只负责滚动，
+      // 右侧淡出是容器伪元素，不会把右边框和圆角一起溶掉。
+      const code = el('div', 'ai-step-detail-code');
+      code.append(log);
+      panel.append(meta, code);
 
       // 运行态的实时输出尾行（单行省略，不撑高、不抖动）。
       const tail = el('div', 'ai-live-stream-tail');

@@ -82,13 +82,15 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
   const ai = new vm.SyntheticModule([
     'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
-    'recordThreadEntry', 'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
+    'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
+    'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
     this.setExport('activeAiThread', () => thread);
     for (const name of [
       'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn', 'clearBubbleState',
-      'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf', 'recordThreadEntry',
+      'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf', 'recordAgentEditWritten',
+      'recordAgentToolStep', 'recordThreadEntry',
       'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage', 'scheduleThreadPersist',
       'setAiBusy', 'threadBusy', 'trimAiHistory',
     ]) this.setExport(name, () => {});

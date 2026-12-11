@@ -429,8 +429,10 @@ function mkEl(tag, cls, text) {
 
 /// 步骤行预览内容：文件类拆「目录 + 文件名」（中间省略且不产生拼接空格），
 /// 命令走等宽单行，其它工具用一句说明。
-function fillStepPreview(preview, step, tool) {
-  const host = String(step.host || '').replace(/^@/, '').trim();
+function fillStepPreview(preview, step, tool, showHost = false) {
+  // 单机回放不画 @主机：host 字段在落库时就写进去了，能否渲染只由「本轮主机数」决定，
+  // 流式与历史回放走同一条判定（与 ai-agent-ui 的 hostsInTurn() > 1 同构）。
+  const host = showHost ? String(step.host || '').replace(/^@/, '').trim() : '';
   if (host) preview.append(mkEl('span', 'ai-step-host-prefix', '@' + host));
   const raw = String(step.command ?? step.text ?? '').trim();
   if (STEP_PATH_TOOLS.has(tool) && raw) {
@@ -455,9 +457,14 @@ function firstThinkingLine(text) {
 
 /// 等宽输出是否需要横向滚动：展开时量一次，只有真的溢出才给右侧淡出提示
 /// （常驻 mask 会把不溢出的短输出右缘也磨掉）。
+/// 淡出由外层 `.ai-step-detail-code` 承载（边框/圆角/底色都在它身上），
+/// 所以可滚标记同时打到外层，避免 mask 直接作用在带边框的 `<pre>` 上。
 export function markPreScrollable(pre) {
   if (!pre) return;
-  pre.dataset.scrollable = (pre.scrollWidth || 0) > (pre.clientWidth || 0) + 1 ? '1' : '0';
+  const flag = (pre.scrollWidth || 0) > (pre.clientWidth || 0) + 1 ? '1' : '0';
+  pre.dataset.scrollable = flag;
+  const code = pre.parentElement;
+  if (code?.classList?.contains('ai-step-detail-code')) code.dataset.scrollable = flag;
 }
 
 /// 二级详情面板：顶栏（状态前置 + 复制）与正文（思考段落 / 命令输出）。
@@ -471,16 +478,23 @@ function buildStepDetailPanel(step, tool, status) {
     const dur = fmtStepDuration(step.durationMs);
     left.textContent = '思考片段' + (dur ? ` · ${dur}` : '');
   } else {
+    // 状态前置：exec 只认退出码；其它工具失败时必须是「失败」，不能把失败标成「完成」。
     const exitLabel = tool === 'exec'
       ? `退出码 ${step.exitCode ?? (isError ? 1 : 0)}`
-      : (step.label || '完成');
+      : (isError ? '失败' : (step.label || '完成'));
     const host = String(step.host || '').replace(/^@/, '').trim();
     const dur = fmtStepDuration(step.durationMs);
     left.textContent = [exitLabel, host ? `@${host}` : '', dur].filter(Boolean).join(' · ');
   }
+  const cmd = String(step.command || '').trim();
+  const out = String(step.output || '').trim();
+  // `$ 命令` 只属于 exec：read_file / edit_file 的 command 是路径，拼上去会变成
+  // `$ /etc/nginx/nginx.conf`（历史详情与复制内容都失真）。
   const copyPayload = tool === 'thinking'
     ? String(step.text || '')
-    : [`$ ${String(step.command || '').trim()}`.trim(), String(step.output || '')].filter(Boolean).join('\n');
+    : (tool === 'exec'
+      ? [cmd ? `$ ${cmd}` : '', out].filter(Boolean).join('\n')
+      : [cmd, out].filter(Boolean).join('\n'));
   const copy = mkEl('button', 'ai-step-copy-btn');
   copy.type = 'button';
   copy.innerHTML = `${icon('copy', { size: 11 })}<span>复制</span>`;
@@ -501,10 +515,13 @@ function buildStepDetailPanel(step, tool, status) {
     panel.append(mkEl('div', 'ai-step-detail-prose', String(step.text || '')));
   } else {
     const pre = mkEl('pre', 'ai-step-detail-pre' + (isError ? ' is-wrap' : ''));
-    const out = String(step.output || '').trim() || '（历史记录未保留完整输出）';
-    const cmd = String(step.command || '').trim();
-    pre.textContent = cmd ? `$ ${cmd}\n${out}` : out;
-    panel.append(pre);
+    const body = out || String(step.text || '').trim() || '（历史记录未保留完整输出）';
+    pre.textContent = tool === 'exec' && cmd ? `$ ${cmd}\n${body}` : body;
+    // 边框 / 圆角 / 底色 / overflow 在容器上承载：<pre> 只负责滚动，
+    // 右侧淡出用容器伪元素叠一条渐变，不会再把右边框和圆角一起溶掉。
+    const code = mkEl('div', 'ai-step-detail-code');
+    code.append(pre);
+    panel.append(code);
   }
   return panel;
 }
@@ -552,8 +569,12 @@ export function buildTurnFoldFragment({
   row.append(sumIcon, sumText, sumTime);
   body.append(row);
 
+  // 单机（hostCount <= 1）回放不渲染 @主机 前缀：与流式态 hostsInTurn() > 1 同一条判定。
+  const showHost = hostCount > 1;
   const list = steps
-    ? steps.map((s) => (s && s.kind === 'thinking' ? createThinkingItem(s) : createStepItem(s))).filter(Boolean)
+    ? steps.map((s) => (s && s.kind === 'thinking'
+      ? createThinkingItem(s)
+      : createStepItem(s, { showHost }))).filter(Boolean)
     : (nodes || []);
   for (const node of list) body.append(node);
 
@@ -589,7 +610,10 @@ function foldCounts({ steps, nodes } = {}) {
       const tool = String(s.tool || s.name || '');
       if (tool === 'exec') cmdCount += 1;
       if (tool === 'host_info') envCount += 1;
-      if (s.status === 'error') failCount += 1;
+      // 失败口径：显式 error/warn，或 exec 非零退出码（落库时 status 可能仍是 ok，
+      // 旧版记录甚至没有 status —— 退出码是权威信号）。
+      if (s.status === 'error' || s.status === 'warn'
+        || (tool === 'exec' && s.exitCode != null && Number(s.exitCode) !== 0)) failCount += 1;
     }
     return { stepCount, cmdCount, envCount, failCount };
   }
@@ -619,9 +643,12 @@ export function turnSummaryLabel({ hostCount = 1, cmdCount = 0, envCount = 0, st
 }
 
 /// 只读原子步骤行（历史回放 / 折叠区里的普通工具步骤）。
-export function createStepItem(step = {}) {
+export function createStepItem(step = {}, { showHost = false } = {}) {
   const tool = String(step.tool || step.name || 'tool');
-  const status = step.status === 'error' ? 'error' : (step.status || 'ok');
+  const raw = String(step.status || 'ok');
+  // exec 的非零退出码就是失败态，旧版记录可能把 status 落成 ok。
+  const exitFail = tool === 'exec' && step.exitCode != null && Number(step.exitCode) !== 0;
+  const status = raw === 'error' || raw === 'warn' || exitFail ? 'error' : raw;
   const item = mkEl('div', 'ai-step ai-step-item');
   item.dataset.tool = tool;
   item.dataset.status = status;
@@ -635,11 +662,19 @@ export function createStepItem(step = {}) {
   const preview = mkEl('span', 'ai-step-preview'
     + (tool === 'exec' ? ' is-mono' : '')
     + (STEP_PATH_TOOLS.has(tool) ? ' is-path' : ''));
-  fillStepPreview(preview, step, tool);
-  const statusEl = mkEl('span', 'ai-step-status ' + (status === 'error' ? 'ai-step-status-error' : 'ai-step-status-muted'));
+  fillStepPreview(preview, step, tool, showHost);
+  const statusEl = mkEl('span', 'ai-step-status');
   if (status === 'error') {
+    statusEl.classList.add('ai-step-status-error');
     statusEl.textContent = tool === 'exec' ? `退出码 ${step.exitCode ?? 1}` : '失败';
+  } else if (status === 'skipped') {
+    statusEl.classList.add('ai-step-status-muted');
+    statusEl.textContent = step.reason === 'sudo' ? '未输入密码' : '已跳过';
+  } else if (status === 'aborted') {
+    statusEl.classList.add('ai-step-status-muted');
+    statusEl.textContent = '已中止';
   } else {
+    statusEl.classList.add('ai-step-status-muted');
     statusEl.textContent = fmtStepDuration(step.durationMs);
     // 纯耗时单独打标：260px 窄档只隐藏它，不能连「待确认 / 已跳过」一起收掉。
     if (statusEl.textContent) statusEl.classList.add('ai-step-status-dur');
@@ -735,6 +770,13 @@ export function endAiTurn(thread, token) {
 // 折叠块始终落在这条结论之前（过程在上、结论在下）。
   const anchor = keep;
   const flat = [];
+  // 思考片段耗时 = 思考真结束时刻 − 思考开始时刻。用整轮 endedAt 会把后续命令
+  // 执行时间也算进思考（首轮 3s 思考 + 40s 命令 → 「思考片段 · 43 秒」）。
+  const thinkDuration = (box) => {
+    const started = Number(box?.__startedAt) || 0;
+    if (!started) return null;
+    return Math.max(0, (Number(box?.__endedAt) || endedAt) - started);
+  };
   for (const n of others) {
     if (n.classList?.contains('ai-msg') && n.dataset?.role === 'assistant') {
       const think = n.querySelector('.ai-thinking');
@@ -742,7 +784,7 @@ export function endAiTurn(thread, token) {
       if (thinkText) {
         flat.push(createThinkingItem({
           text: thinkText,
-          durationMs: think.__startedAt ? Math.max(0, endedAt - think.__startedAt) : null,
+          durationMs: thinkDuration(think),
         }));
         think.remove?.();
       }
@@ -758,6 +800,15 @@ export function endAiTurn(thread, token) {
       continue;
     }
     flat.push(n);
+  }
+  // 结论气泡自己带的思考（最后一轮思考挂在正文之前）同样收进折叠块：
+  // 折叠区外只留最终结论，否则流式收口后结论上方还残留一个旧版「已深度思考」胶囊，
+  // 与历史回放（把该思考当原子行回放）不同构。
+  const keepThink = keep.querySelector('.ai-thinking');
+  const keepThinkText = (keepThink?.querySelector('.ai-thinking-text')?.textContent || '').trim();
+  if (keepThinkText) {
+    flat.push(createThinkingItem({ text: keepThinkText, durationMs: thinkDuration(keepThink) }));
+    keepThink.remove?.();
   }
   if (!flat.length) return;
 
@@ -939,6 +990,77 @@ export function recordThreadEntry(thread, entry) {
   thread.updatedAt = Date.now();
   scheduleThreadPersist(thread);
   return item;
+}
+
+/// 工具步骤的落库状态：exec 的非零退出码即便 res.status === 'done' 也是失败态，
+/// 否则历史回放会把失败的运维命令显示成成功（折叠头也丢掉「· N 失败」）。
+export function toolStepStatus(tool, res) {
+  const st = res?.status;
+  if (st === 'done') {
+    return tool === 'exec' && res?.exitCode != null && Number(res.exitCode) !== 0 ? 'error' : 'ok';
+  }
+  return st || 'error';
+}
+
+/// 一步只落一次（确认卡重发 / sudo 重试会让同一步多次 stepEnd）。
+/// 同一条 tool entry 之后还要能被 edit_file 的落定摘要就地补写（recordAgentEditWritten），
+/// 所以按 step.id 记住列表里那条对象。
+const agentStepEntries = new WeakMap();
+
+/// 工具步骤 → entries：字段与 SPEC §5 对齐，历史回放能重建同一个原子行。
+export function recordAgentToolStep(thread, step, res) {
+  if (!thread || !step?.id) return null;
+  let byStep = agentStepEntries.get(thread);
+  if (!byStep) { byStep = new Map(); agentStepEntries.set(thread, byStep); }
+  if (byStep.has(step.id)) return byStep.get(step.id);
+  const args = step.args || {};
+  const tool = String(step.tool || step.name || 'tool');
+  const command = String(args.cmd || args.path || '');
+  const host = String(step.hostName || args.host || '').replace(/^@/, '').trim();
+  const output = String(res?.output ?? '').slice(0, 4000);
+  const item = recordThreadEntry(thread, {
+    kind: 'tool',
+    name: tool,
+    command,
+    ...(host ? { host } : {}),
+    status: toolStepStatus(tool, res),
+    ...(res?.exitCode != null ? { exitCode: res.exitCode } : {}),
+    ...(res?.durationMs != null ? { durationMs: res.durationMs } : {}),
+    ...(output ? { output } : {}),
+    ...(res?.status !== 'done' && res?.message ? { note: String(res.message) } : {}),
+    // skipped 的原因要落库：sudo 跳过在回放里仍显示「未输入密码」而不是泛化的「已跳过」。
+    ...(res?.reason ? { reason: String(res.reason) } : {}),
+    at: Date.now(),
+  });
+  if (item) byStep.set(step.id, item);
+  return item;
+}
+
+/// edit_file 写入成功：把路径 / 权限 / 备份 / SHA256 摘要并进**同一条** tool entry。
+/// 早前这里另写一条 entries，一次编辑在历史回放里会出现两行重复步骤、步数翻倍。
+export function recordAgentEditWritten(thread, step, res) {
+  if (!thread || !step?.id || !res) return null;
+  const summary = `已写入 ${res.path}（权限 ${res.mode || '—'}），已备份 ${res.backup}，SHA256 ${String(res.writtenSha || '').slice(0, 12)}…`;
+  const cached = agentStepEntries.get(thread)?.get(step.id);
+  // 会话超过 400 条时旧条目会被裁掉：缓存里那条已不在列表里就补写，不能改一个孤儿对象。
+  const entry = cached && threadEntriesOf(thread).includes(cached) ? cached : null;
+  if (!entry) {
+    // stepEnd 没走到的极端路径：兜底也只补一条。
+    return recordThreadEntry(thread, {
+      kind: 'tool',
+      name: 'edit_file',
+      command: String(res.path || ''),
+      status: 'ok',
+      output: summary,
+      at: Date.now(),
+    });
+  }
+  entry.command = String(res.path || entry.command || '');
+  entry.status = 'ok';
+  entry.output = summary;
+  thread.updatedAt = Date.now();
+  scheduleThreadPersist(thread);
+  return entry;
 }
 
 /// 用户消息的 entries 摘要：只留可读文本 + chip 元信息（不存 DOM 引用）。
@@ -2897,9 +3019,18 @@ function lastThinkingLine(text) {
 
 /// 思考胶囊的完成态标签:`已深度思考 · 4.2s`(不足 0.1s 的项目不吹牛)。
 function thinkingLabel(box) {
-  const ms = box?.__startedAt ? Date.now() - box.__startedAt : 0;
+  const started = Number(box?.__startedAt) || 0;
+  // 冻结在思考真正结束的那一刻：后续工具执行/整轮收尾都不能把它继续拉长。
+  const ended = Number(box?.__endedAt) || 0;
+  const ms = started ? Math.max(0, (ended || Date.now()) - started) : 0;
   if (ms >= 100) return `已深度思考 · ${(ms / 1000).toFixed(1)}s`;
   return '已深度思考';
+}
+
+/// 冻结思考片段时长（只记第一次）：胶囊标签与折叠区里的原子思考行共用这个结束时刻。
+function freezeThinking(box) {
+  if (!box || Number(box.__endedAt)) return;
+  box.__endedAt = Date.now();
 }
 
 /// 正文首 delta 到达:思考阶段结束,头部从"思考中"换成完成态,
@@ -2907,6 +3038,7 @@ function thinkingLabel(box) {
 export function aiSealThinking(bubble) {
   const box = bubble && bubble.querySelector('.ai-thinking');
   if (!box) return;
+  freezeThinking(box);
   box.classList.remove('streaming');
   // 正文开始:撤掉纯思考标记,恢复正文光标 —— 此时它后面终于是有内容的字
   bubble.classList.remove('thinking-only');
@@ -2922,6 +3054,7 @@ export function aiSealThinking(bubble) {
 export function finalizeThinking(bubble) {
   const box = bubble?.querySelector?.('.ai-thinking');
   if (!box) return;
+  freezeThinking(box);
   box.classList.remove('streaming');
   bubble.classList.remove('thinking-only');
   const label = box.querySelector('.ai-thinking-label');

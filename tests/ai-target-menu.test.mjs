@@ -175,7 +175,8 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const ai = new vm.SyntheticModule([
     'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
-    'recordThreadEntry', 'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
+    'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
+    'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
     this.setExport('activeAiThread', () => thread);
@@ -189,6 +190,8 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('focusAiInput', () => {});
     this.setExport('markBubblePending', () => {});
     this.setExport('messageEntryOf', (text, opts) => ({ kind: 'message', role: opts?.role || 'user', text }));
+    this.setExport('recordAgentEditWritten', () => null);
+    this.setExport('recordAgentToolStep', () => null);
     this.setExport('recordThreadEntry', (t, entry) => {
       if (t && Array.isArray(t.entries)) t.entries.push(entry);
       return entry;

@@ -23,8 +23,8 @@ import {
 import {
   activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
   clearBubbleState, endAiTurn, focusAiInput, markBubblePending, messageEntryOf,
-  recordThreadEntry, refreshThreadScopeChips, refreshThreadUi, renderAiMessage,
-  scheduleThreadPersist, setAiBusy, threadBusy, trimAiHistory,
+  recordAgentEditWritten, recordAgentToolStep, recordThreadEntry, refreshThreadScopeChips,
+  refreshThreadUi, renderAiMessage, scheduleThreadPersist, setAiBusy, threadBusy, trimAiHistory,
 } from './ai.js';
 
 // sessionId → sudo 密码（用户勾选「本会话记住」时才写入，只在内存）。
@@ -1125,30 +1125,9 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     redrawTargetMenu();
   };
 
-  // 一步只落一次（确认卡重发 / sudo 重试会让同一步多次 stepEnd）。
-  const recordedSteps = new Set();
-
-  /// 工具步骤 → entries：字段与 SPEC §5 对齐，历史回放能重建同一个原子行。
-  function recordToolStep(step, res) {
-    if (!step?.id || recordedSteps.has(step.id)) return;
-    recordedSteps.add(step.id);
-    const args = step.args || {};
-    const command = String(args.cmd || args.path || '');
-    const host = String(step.hostName || args.host || '').replace(/^@/, '').trim();
-    const output = String(res?.output ?? '').slice(0, 4000);
-    recordThreadEntry(thread, {
-      kind: 'tool',
-      name: step.tool,
-      command,
-      ...(host ? { host } : {}),
-      status: res?.status === 'done' ? 'ok' : (res?.status || 'error'),
-      ...(res?.exitCode != null ? { exitCode: res.exitCode } : {}),
-      ...(res?.durationMs != null ? { durationMs: res.durationMs } : {}),
-      ...(output ? { output } : {}),
-      ...(res?.status !== 'done' && res?.message ? { note: String(res.message) } : {}),
-      at: Date.now(),
-    });
-  }
+  // 一步只落一次（确认卡重发 / sudo 重试会让同一步多次 stepEnd）—— 由 ai.js 的
+  // recordAgentToolStep 统一去重并按 step.id 记住那条 entry，edit_file 的落定摘要
+  // 就地补写同一条记录（不再重复写第二条）。
 
   const baseAdapter = createAgentAdapter({
     // 步骤行只在多机回合前置轻量 @主机 前缀：单机每一行都画一遍主机名是纯噪音。
@@ -1377,14 +1356,9 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
         }
         return readTerminalLines(target, lines);
       },
-      // edit_file 写入成功后把落定结果写进 thread.entries（双轨持久化，切回历史仍可见）。
-      onEditWritten: ({ res }) => {
-        recordThreadEntry(thread, {
-          kind: 'tool',
-          name: 'edit_file',
-          command: `写入 ${res.path}`,
-          text: `已写入 ${res.path}（权限 ${res.mode || '—'}），已备份 ${res.backup}，SHA256 ${String(res.writtenSha || '').slice(0, 12)}…`,
-        });
+      // edit_file 写入成功后把落定摘要并进同一条 tool entry（双轨持久化，切回历史仍可见）。
+      onEditWritten: ({ step, res }) => {
+        recordAgentEditWritten(thread, step, res);
       },
       adapter: {
         ...baseAdapter,
@@ -1399,7 +1373,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
         // 退出码 / 耗时 / 输出都进 entries，旧记录缺这些字段时回放那头优雅回退。
         stepEnd: (step, res) => {
           baseAdapter.stepEnd(step, res);
-          recordToolStep(step, res);
+          recordAgentToolStep(thread, step, res);
         },
         onOutOfScope: ({ args, count, max }) => {
           const wantedHost = String(args?.host || '').replace(/^@/, '').trim() || '未知主机';

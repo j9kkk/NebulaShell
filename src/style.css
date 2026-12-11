@@ -28,6 +28,9 @@
   --row-hover:  #222d3f;
   --row-active:  #2a3750;
   --field:  #04060a;
+  /* 等宽代码块底色：暗色落在 --field（比卡片更深的终端黑），
+     亮色落在 --bg（浅灰），由 token 承担主题差异，组件段不写主题覆盖。 */
+  --code-bg: var(--field);
   --btn-primary-solid:  #3a68d9;
   --hover-bg: rgba(91, 140, 255, 0.12);
   --active-bg: rgba(91, 140, 255, 0.18);
@@ -220,6 +223,8 @@
   --row-hover:  #dfe6f0;
   --row-active: #cde0f8;
   --field:  #dfe6f0;
+  /* 亮色下的等宽代码块底色走 --bg（#f6f8fa），不复用偏蓝的输入槽色。 */
+  --code-bg: var(--bg);
   --btn-primary-solid: #0969da;
   --hover-bg: rgba(9, 105, 218, 0.08);
   --active-bg: rgba(9, 105, 218, 0.14);
@@ -3194,17 +3199,28 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto;
 }
 /* 等宽输出：表格类保留列对齐（white-space: pre + 横向滚动），非表格错误日志走 .is-wrap
-   折行。横向还能滑动时（JS 量 scrollWidth 后打上 data-scrollable）右侧 18px 淡出提示。 */
+   折行。容器承载底色/边框/圆角/裁剪，<pre> 只负责滚动；横向还能滑动时
+   （JS 量 scrollWidth 后在容器上打 data-scrollable）右侧叠一条 18px 淡出提示。
+   淡出必须落在容器伪元素上：直接给带边框的 <pre> 上 mask 会把右边框、圆角一起
+   透明化，透出外层卡片底色（暗色泛灰雾、亮色被抹白）。 */
+.ai-step-detail-code {
+  position: relative; min-width: 0; border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs); background: var(--code-bg); overflow: hidden;
+}
+.ai-step-detail-code::after {
+  content: ''; position: absolute; top: 0; right: 0; bottom: 0; width: 18px;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: linear-gradient(to right, transparent, var(--code-bg));
+  opacity: 0; pointer-events: none; transition: opacity var(--dur-fast) var(--ease);
+}
+.ai-step-detail-code[data-scrollable="1"]::after { opacity: 1; }
 .ai-step-detail-pre {
-  margin: 0; padding: 7px 8px; border-radius: var(--radius-xs);
-  background: var(--field); border: 1px solid var(--border-subtle);
+  margin: 0; padding: 7px 8px;
+  background: transparent; border: 0;
   font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45; color: var(--text);
   white-space: pre; overflow-x: auto; overflow-y: auto; max-height: 148px;
 }
 .ai-step-detail-pre.is-wrap { white-space: pre-wrap; word-break: break-word; }
-.ai-step-detail-pre[data-scrollable="1"] {
-  mask-image: linear-gradient(to right, var(--text) calc(100% - 18px), transparent);
-}
 /* 运行中的实时输出尾行：单行省略，固定高度，不参与滚动高度抖动。 */
 .ai-live-stream-tail {
   margin: 2px 4px 4px 24px; padding: 3px 8px;
