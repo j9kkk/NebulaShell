@@ -471,8 +471,50 @@ export async function saveForwardRule() {
 
 /* ---------------- 命令历史 ---------------- */
 
+// 历史范围:'host' = 只看当前活动终端的那台主机,'all' = 全部主机混排。
+// 后端按 hostId 隔离存储与去重,这里只决定「问后端要哪些」和文案。
+let historyScope = 'host';
+
+/// 当前活动终端的连接身份。没有活动会话、或还没连上(connecting/disconnected)时
+/// 返回 null —— 那种时候「当前主机」没有意义,范围自动落回「全部」。
+function activeHistoryHost() {
+  const s = state.sessions && state.sessions.get ? state.sessions.get(state.activeId) : null;
+  if (!s || s.status !== 'connected' || !s.host) return null;
+  const id = s.host.id;
+  if (id == null || id === '') return null;
+  const where = `${s.host.username || ''}@${s.host.host || ''}`;
+  return { id: String(id), label: s.host.name || where };
+}
+
+/// 把范围状态同步到分段控件与「清空」按钮的文案上,返回真正生效的范围。
+function applyHistoryScope() {
+  const host = activeHistoryHost();
+  if (historyScope === 'host' && !host) historyScope = 'all';
+  const scope = historyScope === 'host' ? 'host' : 'all';
+  const hostBtn = $('#hist-scope-host');
+  const allBtn = $('#hist-scope-all');
+  if (hostBtn) {
+    hostBtn.classList.toggle('on', scope === 'host');
+    hostBtn.setAttribute('aria-checked', scope === 'host' ? 'true' : 'false');
+    hostBtn.title = host ? `只看 ${host.label} 的命令历史` : '当前没有活动终端会话';
+  }
+  if (allBtn) {
+    allBtn.classList.toggle('on', scope === 'all');
+    allBtn.setAttribute('aria-checked', scope === 'all' ? 'true' : 'false');
+  }
+  const clear = $('#hist-clear');
+  if (clear) {
+    const label = scope === 'host' && host ? `清空 ${host.label} 的命令历史` : '清空全部命令历史';
+    clear.title = label;
+    clear.setAttribute('aria-label', label);
+  }
+  return { scope, host: scope === 'host' ? host : null };
+}
+
 export function openHistoryModal() {
   closeModal('#modal-snippets');   // 两个管理弹窗互斥:同时叠开会互相遮挡且焦点游移
+  // 每次打开都回到默认范围:有活动主机就看当前主机,没有就是全部
+  historyScope = 'host';
   openModal('#modal-history');
   const search = $('#hist-search');
   renderHistory(search ? search.value : '');
@@ -493,9 +535,25 @@ export function bindHistoryPage() {
       q.focus();
     }
   });
+  $('#hist-scope-host')?.addEventListener('click', () => {
+    if (!activeHistoryHost()) {
+      toast('当前没有活动终端会话,无法只看单机历史', 'info');
+      return;
+    }
+    historyScope = 'host';
+    renderHistory($('#hist-search')?.value || '');
+  });
+  $('#hist-scope-all')?.addEventListener('click', () => {
+    historyScope = 'all';
+    renderHistory($('#hist-search')?.value || '');
+  });
   $('#hist-clear')?.addEventListener('click', async () => {
-    if (!(await askConfirm('清空全部命令历史?', { title: '清空历史', okText: '清空' }))) return;
-    await api('history:clear');
+    const { host } = applyHistoryScope();
+    const message = host ? `清空 ${host.label} 的命令历史?` : '清空全部命令历史?';
+    if (!(await askConfirm(message, { title: '清空历史', okText: '清空' }))) return;
+    await api('history:clear', host ? { hostId: host.id } : {});
+    // 终端行内补全的候选缓存里还留着刚删掉的主机历史
+    window.dispatchEvent(new CustomEvent('nb:history-changed'));
     renderHistory($('#hist-search')?.value || '');
   });
   $('#btn-hist-close')?.addEventListener('click', () => closeModal('#modal-history'));
@@ -505,12 +563,16 @@ export function bindHistoryPage() {
 /// 行尾 ★ 一键收藏为常用命令(逻辑见 monitor.js addSnippetFromCmd);
 /// 已收藏的命令 ★ 点亮,点击只提示、不重复添加 —— 删除入口只在常用命令页签。
 export async function renderHistory(kw, { keepScroll = false } = {}) {
-  const list = await api('history:list', { kw });
+  const { scope, host } = applyHistoryScope();
+  const list = await api('history:list', host ? { kw, hostId: host.id } : { kw });
   const box = $('#hist-list');
   if (!box) return;
   const top = box.scrollTop;
   box.innerHTML = '';
-  if (!list.length) { box.innerHTML = '<div class="file-empty">暂无历史</div>'; return; }
+  if (!list.length) {
+    box.innerHTML = `<div class="file-empty">${scope === 'host' ? '该主机暂无历史' : '暂无历史'}</div>`;
+    return;
+  }
   for (const h of list) {
     const row = document.createElement('div');
     row.className = 'hist-row';

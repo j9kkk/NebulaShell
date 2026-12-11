@@ -24,7 +24,7 @@ fn defaults() -> Value {
         "settings": {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
             "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
-            "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000 },
+            "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true },
             // 会话日志:自动记录默认关;dir 空 = 主目录下 NebulaShell-logs;
             // format: text(纯文本,可读) | raw(原始终端流,可回放);时间戳仅对 text 生效;
             // includeScreen:手动开始记录时先写入屏幕上已有的内容
@@ -84,8 +84,63 @@ pub fn clean_command(raw: &str) -> String {
     out.into_iter().collect::<String>().trim().to_string()
 }
 
+/// 命令历史容量:单主机保留最近 500 条,全局 5000 条。
+pub const HISTORY_PER_HOST_CAP: usize = 500;
+pub const HISTORY_TOTAL_CAP: usize = 5000;
+
+/// 历史条目的主机键:主机 id 缺失/为 null 时归入空主机(不会与任何真实 id 混排)。
+fn history_host(item: &Value) -> String {
+    match &item["hostId"] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// 按容量裁剪命令历史(数组按写入顺序,通常即时间从旧到新):先按 `at` 从新到旧选出
+/// 要保留的条目(同一主机最多 500 条、全局最多 5000 条),再按原顺序保留,淘汰最旧的。
+/// 幂等;返回是否有改动。
+fn trim_history(history: &mut Vec<Value>) -> bool {
+    if history.is_empty() {
+        return false;
+    }
+    // 新→旧:at 大的优先;at 相同按数组下标大的(后写入的)优先
+    let mut order: Vec<(i64, usize)> = history
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item["at"].as_i64().unwrap_or(0), i))
+        .collect();
+    order.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut per_host: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut keep = vec![false; history.len()];
+    let mut total = 0usize;
+    for (_, index) in order {
+        if total >= HISTORY_TOTAL_CAP {
+            break;
+        }
+        let host = history_host(&history[index]);
+        let used = per_host.entry(host).or_insert(0);
+        if *used >= HISTORY_PER_HOST_CAP {
+            continue;
+        }
+        *used += 1;
+        total += 1;
+        keep[index] = true;
+    }
+    if keep.iter().all(|k| *k) {
+        return false;
+    }
+    let mut i = 0;
+    history.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+    true
+}
+
 /// 清洗整份命令历史(数组按时间从旧到新):逐条 clean_command,丢掉空条目与非对象,
-/// 同一命令只保留最新一条。幂等;返回是否有改动。
+/// 同一主机下的同一命令只保留最新一条(不同主机的同名命令互不挤占)。幂等;返回是否有改动。
 pub fn clean_history(history: &mut Vec<Value>) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut kept: Vec<Value> = Vec::with_capacity(history.len());
@@ -94,7 +149,7 @@ pub fn clean_history(history: &mut Vec<Value>) -> bool {
             continue;
         };
         let cmd = clean_command(raw);
-        if cmd.is_empty() || !seen.insert(cmd.clone()) {
+        if cmd.is_empty() || !seen.insert((history_host(item), cmd.clone())) {
             continue;
         }
         let mut item = item.clone();
@@ -102,6 +157,7 @@ pub fn clean_history(history: &mut Vec<Value>) -> bool {
         kept.push(item);
     }
     kept.reverse();
+    trim_history(&mut kept);
     let changed = kept != *history;
     *history = kept;
     changed
@@ -888,29 +944,80 @@ impl Store {
         }
     }
 
-    /// 记一条命令历史:清洗后为空不记;同一命令只保留最新一条,最多 500 条。
+    /// 记一条命令历史:清洗后为空不记;同一主机下的同一命令只保留最新一条
+    /// (不同主机的同名命令各留一份);单主机最多 500 条,全局最多 5000 条。
     /// 返回是否记录了。只改内存并置脏,由去抖任务落盘。
     pub fn add_history(&self, host_id: Value, host: Value, raw: &str) -> bool {
         let cmd = clean_command(raw);
         if cmd.is_empty() {
             return false;
         }
+        let key = match &host_id {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
         {
             let mut data = self.data.lock().unwrap();
             if !data["history"].is_array() {
                 data["history"] = json!([]);
             }
             if let Some(history) = data["history"].as_array_mut() {
-                history.retain(|h| h["cmd"].as_str() != Some(cmd.as_str()));
+                history.retain(|h| !(history_host(h) == key && h["cmd"].as_str() == Some(cmd.as_str())));
                 history.push(json!({ "hostId": host_id, "host": host, "cmd": cmd, "at": chrono::Utc::now().timestamp_millis() }));
-                let len = history.len();
-                if len > 500 {
-                    history.drain(..len - 500);
-                }
+                trim_history(history);
             }
         }
         self.mark_dirty();
         true
+    }
+
+    /// 命令历史列表(最新在前):host_id 非空时只看该主机;kw 按命令内容模糊过滤;
+    /// 截断到 limit 条。
+    pub fn history_list(&self, host_id: &str, kw: &str, limit: usize) -> Vec<Value> {
+        let kw = kw.to_lowercase();
+        let kw = kw.as_str();
+        let data = self.data.lock().unwrap();
+        let mut list = match data["history"].as_array() {
+            Some(items) => items.clone(),
+            None => return Vec::new(),
+        };
+        list.reverse();
+        if !host_id.is_empty() {
+            list.retain(|h| history_host(h) == host_id);
+        }
+        if !kw.is_empty() {
+            // 弹窗占位文案承诺「命令内容与主机名」:两者任一命中即保留
+            list.retain(|h| {
+                h["cmd"].as_str().unwrap_or("").to_lowercase().contains(kw)
+                    || h["host"].as_str().unwrap_or("").to_lowercase().contains(kw)
+            });
+        }
+        list.truncate(limit.max(1));
+        list
+    }
+
+    /// 清空命令历史:host_id 非空时只清该主机。返回是否真的删除了条目(无命中不落盘)。
+    pub fn history_clear(&self, host_id: &str) -> bool {
+        let removed = {
+            let mut data = self.data.lock().unwrap();
+            if !data["history"].is_array() {
+                return false;
+            }
+            let before = data["history"].as_array().map(|a| a.len()).unwrap_or(0);
+            if host_id.is_empty() {
+                data["history"] = json!([]);
+            } else if let Some(history) = data["history"].as_array_mut() {
+                history.retain(|h| history_host(h) != host_id);
+            }
+            before != data["history"].as_array().map(|a| a.len()).unwrap_or(0)
+        };
+        if removed {
+            // 清空是显式破坏性动作,立即落盘(置脏 + flush 走同一条去抖路径,状态不会打架)
+            self.mark_dirty();
+            self.flush_if_dirty();
+        }
+        removed
     }
 
     // ===== 文件分屏书签:{ hostId, path, name?, at },按 hostId 共享,数组顺序即显示顺序 =====
@@ -2871,6 +2978,10 @@ impl Store {
                 if ["nebula", "light"].contains(&v.as_str().unwrap_or("")) {
                     term["theme"] = v.clone();
                 }
+            }
+            // 行内 Ghost Text 补全(默认开):只有一个布尔,不做额外校验
+            if let Some(v) = t.get("inlineSuggest").and_then(|v| v.as_bool()) {
+                term["inlineSuggest"] = json!(v);
             }
         }
         // 双击打开临时目录:trim 后存;留空表示恢复默认(系统临时目录)

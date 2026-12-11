@@ -1,6 +1,6 @@
 // 存储单元测试:主机 CRUD/凭据留空语义/设置校验/导入导出
-use crate::config::Store;
-use serde_json::json;
+use crate::config::{Store, HISTORY_PER_HOST_CAP, HISTORY_TOTAL_CAP};
+use serde_json::{json, Value};
 
 fn tmp_store(tag: &str) -> Store {
     let dir =
@@ -633,8 +633,140 @@ fn add_history_cleans_dedups_and_survives_corrupt_field() {
     let _ = std::fs::remove_dir_all(&store.dir);
 }
 
-/// 文件分屏书签:增删幂等,别名可设可清,重排只动该主机的条目(其他主机位置不变),
-/// bookmarks 字段被写坏时重置而不是 panic。
+/// 命令历史按主机隔离:不同主机同名命令各留一条(不再跨主机互相挤掉),
+/// 同一主机同名命令仍只留最新一条。
+#[test]
+fn history_dedupes_per_host_not_globally() {
+    let store = tmp_store("history-per-host");
+    assert!(store.add_history(json!("h1"), json!("root@a"), "uptime"));
+    assert!(store.add_history(json!("h2"), json!("root@b"), "uptime"));
+    {
+        let data = store.data.lock().unwrap();
+        let items = data["history"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "两台主机的同名命令各留一份");
+        assert_eq!(items[0]["hostId"], json!("h1"));
+        assert_eq!(items[1]["hostId"], json!("h2"));
+    }
+    // 同主机重复:原地更新为最新一条,总数不变
+    assert!(store.add_history(json!("h1"), json!("root@a"), " uptime "));
+    {
+        let data = store.data.lock().unwrap();
+        let items = data["history"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["hostId"], json!("h1"), "重复命令移到队尾(最新)");
+        assert_eq!(items[0]["hostId"], json!("h2"));
+    }
+    // 主机 id 缺失(null)与真实 id 不互相挤占
+    assert!(store.add_history(Value::Null, json!("localhost"), "uptime"));
+    assert_eq!(store.data.lock().unwrap()["history"].as_array().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+/// 容量裁剪:单主机保留最近 500 条,全局 5000 条,淘汰最旧 `at`。
+#[test]
+fn history_caps_are_per_host_and_global() {
+    let store = tmp_store("history-caps");
+    {
+        let mut data = store.data.lock().unwrap();
+        let mut items = Vec::new();
+        for i in 0..520 {
+            items.push(json!({ "hostId": "h1", "host": "root@a", "cmd": format!("cmd-{i}"), "at": i }));
+        }
+        data["history"] = json!(items);
+    }
+    assert!(store.add_history(json!("h1"), json!("root@a"), "newest"));
+    {
+        let data = store.data.lock().unwrap();
+        let items = data["history"].as_array().unwrap();
+        assert_eq!(items.len(), HISTORY_PER_HOST_CAP, "单主机最多 500 条");
+        assert_eq!(items.last().unwrap()["cmd"], json!("newest"));
+        assert_eq!(items[0]["cmd"], json!("cmd-21"), "最旧的 21 条被淘汰(at 最小)");
+        assert_eq!(items[0]["at"], json!(21));
+    }
+    // 全局上限:12 台主机各 480 条 = 5760 条 → 裁到 5000 条,每台都还在
+    {
+        let mut data = store.data.lock().unwrap();
+        let mut items = Vec::new();
+        for host in 0..12 {
+            for i in 0..480 {
+                items.push(json!({
+                    "hostId": format!("g{host}"), "host": "root@g",
+                    "cmd": format!("h{host}-{i}"), "at": host * 1000 + i,
+                }));
+            }
+        }
+        data["history"] = json!(items);
+    }
+    assert!(store.add_history(json!("g0"), json!("root@g"), "global-newest"));
+    {
+        let data = store.data.lock().unwrap();
+        let items = data["history"].as_array().unwrap();
+        assert_eq!(items.len(), HISTORY_TOTAL_CAP, "全局最多 5000 条");
+        assert_eq!(items.last().unwrap()["cmd"], json!("global-newest"));
+        let hosts: std::collections::HashSet<String> = items
+            .iter()
+            .map(|h| h["hostId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(hosts.len(), 12, "全局裁剪按最旧 at 淘汰,不整台主机丢光");
+        assert!(items[0]["at"].as_i64().unwrap() >= 760, "at 小于阈值的旧条目先被淘汰");
+    }
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+/// history:list 按主机过滤 + 关键词过滤 + limit 截断,最新在前。
+#[test]
+fn history_list_filters_by_host_keyword_and_limit() {
+    let store = tmp_store("history-list");
+    assert!(store.add_history(json!("h1"), json!("root@a"), "df -h"));
+    assert!(store.add_history(json!("h2"), json!("root@b"), "df -h"));
+    assert!(store.add_history(json!("h1"), json!("root@a"), "ls -la"));
+    assert!(store.add_history(json!("h1"), json!("root@a"), "systemctl restart nginx"));
+    let cmds = |host: &str, kw: &str, limit: usize| -> Vec<String> {
+        store
+            .history_list(host, kw, limit)
+            .iter()
+            .map(|h| h["cmd"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        cmds("", "", 200),
+        vec!["systemctl restart nginx", "ls -la", "df -h", "df -h"],
+        "缺省 hostId = 全部主机,最新在前"
+    );
+    assert_eq!(
+        cmds("h1", "", 200),
+        vec!["systemctl restart nginx", "ls -la", "df -h"],
+        "hostId 精准过滤"
+    );
+    assert_eq!(cmds("h2", "", 200), vec!["df -h"]);
+    assert_eq!(cmds("", "DF", 200), vec!["df -h", "df -h"], "关键词不区分大小写");
+    assert_eq!(cmds("h1", "ls", 200), vec!["ls -la"]);
+    // 关键词也匹配主机名(弹窗占位文案承诺了「命令内容与主机名」)
+    assert_eq!(cmds("", "root@b", 200), vec!["df -h"]);
+    assert_eq!(cmds("h1", "ROOT@A", 200).len(), 3);
+    assert_eq!(cmds("", "", 2), vec!["systemctl restart nginx", "ls -la"], "limit 截断最新的 N 条");
+    assert!(cmds("nope", "", 200).is_empty(), "未知主机无历史");
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+/// history:clear 按主机清空;缺省清空全部;无命中不落盘(不置脏)。
+#[test]
+fn history_clear_is_host_scoped() {
+    let store = tmp_store("history-clear");
+    assert!(store.add_history(json!("h1"), json!("root@a"), "uptime"));
+    assert!(store.add_history(json!("h2"), json!("root@b"), "free -m"));
+    assert!(store.add_history(json!("h1"), json!("root@a"), "whoami"));
+    assert!(store.history_clear("h1"));
+    let left = store.history_list("", "", 200);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["cmd"], json!("free -m"));
+    assert!(!store.history_clear("h1"), "该主机已无历史,不重复落盘");
+    assert!(!store.flush_if_dirty(), "无改动不置脏");
+    assert!(store.history_clear(""));
+    assert!(store.history_list("", "", 200).is_empty(), "缺省清空全部");
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
 #[test]
 fn bookmarks_add_alias_reorder_are_host_scoped() {
     let store = tmp_store("bookmarks");

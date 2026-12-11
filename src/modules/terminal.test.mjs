@@ -9,6 +9,7 @@ import * as layout from './terminal-layout.js';
 import { parseFpError, stripFpMark } from './core.js';
 import * as cmdline from '../shared/cmdline.js';
 import * as termText from '../shared/term-text.js';
+import * as termSuggest from '../shared/term-suggest.js';
 import * as fmt from '../shared/format.js';
 import * as theme from './theme.js';
 import xtermPkg from '@xterm/xterm';
@@ -72,7 +73,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
   }
   class Addon { fit() {} onContextLoss() {} }
   const context = vm.createContext({
-    ...layout, ...cmdline, feedLine: cmdline.feed, ...termText, ...fmt, ...theme,
+    ...layout, ...cmdline, feedLine: cmdline.feed, ...termText, ...termSuggest, ...fmt, ...theme,
     termTheme: (k) => theme.termTheme(k, state),
     applyTheme: (k) => theme.applyTheme(k, state),
     state, crypto: webcrypto, console, Terminal: terminal || Terminal,
