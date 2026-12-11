@@ -7,7 +7,7 @@
 //! 1. 编码:UTF-8(可带 BOM)/ UTF-16 LE / UTF-16 BE 都能读;其它编码给出明确提示。
 //! 2. 上限:单文件 16 MiB、单次 10000 台。超限直接拒绝并说明大小/数量,不做半截导入。
 //! 3. 全量回滚:任何一行不合法就整份文件不写盘,并一次性列出所有问题行。
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// 单次导入文件字节上限(导出 5000 台主机约 2–3 MB,16 MiB 留足余量)。
@@ -140,14 +140,50 @@ pub fn decode_import_bytes(path: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         return decode_utf16(path, &bytes[2..], false);
     }
-    let text = std::str::from_utf8(bytes).map_err(|e| {
-        format!(
-            "文件「{}」不是 UTF-8 编码（第 {} 字节无法解码），请另存为 UTF-8 或 UTF-16 后重试",
-            file_name(path),
-            e.valid_up_to() + 1
-        )
-    })?;
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            // 无 BOM 的 UTF-16(Xshell 早期版本会这么存):只有 UTF-8 解不开、
+            // 且 NUL 字节严格落在奇/偶位时按 UTF-16 重解码,否则照旧报错。
+            if let Some(little_endian) = sniff_utf16_without_bom(bytes) {
+                return decode_utf16(path, bytes, little_endian);
+            }
+            return Err(format!(
+                "文件「{}」不是 UTF-8 编码（第 {} 字节无法解码），请另存为 UTF-8 或 UTF-16 后重试",
+                file_name(path),
+                e.valid_up_to() + 1
+            ));
+        }
+    };
     Ok(strip_bom(text).to_string())
+}
+
+/// 无 BOM UTF-16 嗅探:ASCII 为主的文本在 UTF-16 里一半字节是 0。
+/// 返回 `Some(true)` = LE,`Some(false)` = BE;不像 UTF-16 就返回 None。
+fn sniff_utf16_without_bom(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let pairs = bytes.len() / 2;
+    let (mut odd_nul, mut even_nul) = (0usize, 0usize);
+    for (i, byte) in bytes.iter().enumerate() {
+        if *byte == 0 {
+            if i % 2 == 0 {
+                even_nul += 1;
+            } else {
+                odd_nul += 1;
+            }
+        }
+    }
+    // 只要 5% 以上的字符高位是 NUL 就够判断(Xshell 的 INI 里几乎全是 ASCII)。
+    let threshold = (pairs / 20).max(1);
+    if odd_nul >= threshold && even_nul * 10 < odd_nul {
+        Some(true)
+    } else if even_nul >= threshold && odd_nul * 10 < even_nul {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn decode_utf16(path: &str, bytes: &[u8], little_endian: bool) -> Result<String, String> {
@@ -272,9 +308,15 @@ pub const E_FILE_CHANGED: &str = "E_FILE_CHANGED";
 /// 写前校验:确认「现在这份」就是预检时用户确认的那份。
 /// 缺少指纹也拒绝 —— 允许省略就等于给 TOCTOU 留了后门。
 pub fn verify_digest(expected: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+    verify_digest_value(expected, &digest_of(bytes))
+}
+
+/// 同 `verify_digest`,但直接比对已经算好的指纹(多文件适配时指纹由各文件
+/// 指纹再哈希得到,不来自单份字节)。
+pub fn verify_digest_value(expected: Option<&str>, actual: &str) -> Result<(), String> {
     let want = expected.map(str::trim).filter(|s| !s.is_empty());
     match want {
-        Some(d) if d == digest_of(bytes) => Ok(()),
+        Some(d) if d == actual => Ok(()),
         _ => Err(file_changed_error()),
     }
 }
@@ -757,6 +799,722 @@ fn cloud_display(item: &Value) -> String {
         c["provider"].as_str().unwrap_or(""),
         c["instanceId"].as_str().unwrap_or("")
     )
+}
+
+// ===========================================================================
+// 第三方配置适配器:~/.ssh/config(OpenSSH)与 Xshell .xsh
+//
+// 适配器只做「第三方格式 → Nebula v4 主机文档」的转换,转换结果再走同一条
+// 预检/落盘管线(validate_items、冲突决策、整批原子回滚全部复用)。因此这里
+// 绝不自己写盘、也不自己判断冲突,只负责把配置读成标准主机数组 + 非阻塞提示。
+// ===========================================================================
+
+/// 导入来源格式。`format` 会随预检响应回给前端做来源提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportFormat {
+    Nebula,
+    SshConfig,
+    Xshell,
+}
+
+impl ImportFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportFormat::Nebula => "nebula",
+            ImportFormat::SshConfig => "ssh_config",
+            ImportFormat::Xshell => "xshell",
+        }
+    }
+}
+
+/// 一次适配的产物:交回给 `inspect_hosts_detailed` / `apply_hosts_with` 的文本、
+/// 来源格式、非阻塞提示,以及把预检与落盘钉在一起的指纹。
+pub struct AdaptedSource {
+    /// 待解析文本:Nebula 备份原样透传;第三方配置是转换后的 v4 文档 JSON。
+    pub text: String,
+    pub format: ImportFormat,
+    pub warnings: Vec<String>,
+    pub digest: String,
+    pub bytes: usize,
+    pub paths: Vec<String>,
+    /// 透传(Nebula 备份):口令块与凭据只存在于原始文件里,不能重新序列化。
+    pub passthrough: bool,
+}
+
+/// 本机 `~/.ssh/config` 的绝对路径;没有这个文件就给出可执行的提示。
+pub fn default_ssh_config_path() -> Result<String, String> {
+    let home = dirs::home_dir().ok_or("找不到用户主目录,请手动选择 OpenSSH 配置文件")?;
+    let p = home.join(".ssh").join("config");
+    if !p.is_file() {
+        return Err(format!(
+            "没有找到本机 OpenSSH 配置:{}(可以用「选择文件」手动指定)",
+            p.display()
+        ));
+    }
+    Ok(p.to_string_lossy().to_string())
+}
+
+/// 按扩展名 + 内容嗅探判定格式(第三方配置没有统一扩展名)。
+pub fn import_format_of(path: &str, text: &str) -> ImportFormat {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".xsh") || lower.ends_with(".xshx") {
+        return ImportFormat::Xshell;
+    }
+    if lower.ends_with(".json") {
+        return ImportFormat::Nebula;
+    }
+    let head = strip_bom(text).trim_start();
+    if head.starts_with('{') || head.starts_with('[') {
+        ImportFormat::Nebula
+    } else {
+        ImportFormat::SshConfig
+    }
+}
+
+/// 读一批文件并适配成统一文档。单文件 Nebula 备份原样透传(与旧行为逐字节一致),
+/// 第三方配置可以多选并在一次预检里合并(跳板链跨文件也能接上)。
+pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
+    if paths.is_empty() {
+        return Err("请选择要导入的文件".to_string());
+    }
+    let mut sources = Vec::new();
+    for p in paths {
+        sources.push((p.clone(), read_import_source(p)?));
+    }
+    let formats: Vec<ImportFormat> = sources
+        .iter()
+        .map(|(p, s)| import_format_of(p, &s.text))
+        .collect();
+    let bytes: usize = sources.iter().map(|(_, s)| s.bytes_len()).sum();
+    let single_digest = if sources.len() == 1 {
+        sources[0].1.digest.clone()
+    } else {
+        let joined: String = sources
+            .iter()
+            .map(|(p, s)| format!("{}\n{}\n", p, s.digest))
+            .collect();
+        digest_of(joined.as_bytes())
+    };
+
+    // Nebula 备份带加密凭据块,合并不了 —— 也不该悄悄丢掉别人的凭据。
+    if formats.contains(&ImportFormat::Nebula) {
+        if sources.len() > 1 {
+            return Err(
+                "Nebula JSON 备份一次只能导入一个文件(凭据块无法合并),请分开导入".to_string(),
+            );
+        }
+        let (path, src) = sources.pop().unwrap();
+        return Ok(AdaptedSource {
+            text: src.text,
+            format: ImportFormat::Nebula,
+            warnings: Vec::new(),
+            digest: single_digest,
+            bytes,
+            paths: vec![path],
+            passthrough: true,
+        });
+    }
+
+    let prefix_ids = sources.len() > 1;
+    let mut items: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    // format 取第一个文件的格式(混合多选时前端只按它显示来源标签,文件名/行级
+    // 提示仍然逐文件给出)。
+    let format = formats[0];
+    let mut push_warn = |w: Vec<String>, warnings: &mut Vec<String>| {
+        for line in w {
+            if !warnings.iter().any(|x| x == &line) {
+                warnings.push(line);
+            }
+        }
+    };
+
+    // Xshell 的 group 来自目录层级:先算所有文件的公共根目录,再取相对目录。
+    let xsh_dirs: Vec<std::path::PathBuf> = sources
+        .iter()
+        .zip(formats.iter())
+        .filter(|(_, f)| **f == ImportFormat::Xshell)
+        .map(|((p, _), _)| {
+            std::path::Path::new(p)
+                .parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_default()
+        })
+        .collect();
+    let common = common_dir(&xsh_dirs);
+    let mut any_xsh = false;
+
+    for (idx, (path, src)) in sources.iter().enumerate() {
+        let fmt = import_format_of(path, &src.text);
+        let id_prefix = if prefix_ids {
+            format!("f{}-", idx + 1)
+        } else {
+            String::new()
+        };
+        match fmt {
+            ImportFormat::Nebula => unreachable!("Nebula 备份已在上面单独处理"),
+            ImportFormat::SshConfig => {
+                let (mut got, mut w) = ssh_config_hosts(&src.text, &id_prefix);
+                if got.is_empty() {
+                    w.push(format!(
+                        "「{}」里没有可直接导入的主机(只含通配符/空块),已跳过",
+                        file_name(path)
+                    ));
+                }
+                items.append(&mut got);
+                push_warn(w, &mut warnings);
+            }
+            ImportFormat::Xshell => {
+                any_xsh = true;
+                let dir = std::path::Path::new(path)
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_default();
+                let group = group_of(&dir, common.as_deref());
+                let (mut got, mut w) = xsh_hosts(path, &src.text, group.as_deref(), &id_prefix);
+                items.append(&mut got);
+                push_warn(w, &mut warnings);
+            }
+        }
+    }
+
+    if any_xsh {
+        // 需求里点名要有的提示:离线解不开 Xshell 的加密口令。
+        warnings.push(
+            "Xshell 加密密码与私钥口令无法离线解密，导入后请补填凭据".to_string(),
+        );
+    }
+    if items.is_empty() {
+        let detail = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(":{}", warnings.join(";"))
+        };
+        return Err(format!("没有可导入的主机{}", detail));
+    }
+    let doc = json!({ "version": 4, "hosts": items });
+    Ok(AdaptedSource {
+        text: serde_json::to_string(&doc).map_err(|e| format!("生成导入文档失败:{}", e))?,
+        format,
+        warnings,
+        digest: single_digest,
+        bytes,
+        paths: paths.to_vec(),
+        passthrough: false,
+    })
+}
+
+fn common_dir(dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let mut iter = dirs.iter().filter(|d| !d.as_os_str().is_empty());
+    let first = iter.next()?.clone();
+    let mut common: Vec<std::ffi::OsString> = first
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    for dir in iter {
+        let parts: Vec<std::ffi::OsString> = dir
+            .components()
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
+        let keep = common
+            .iter()
+            .zip(parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        common.truncate(keep);
+    }
+    if common.is_empty() {
+        return None;
+    }
+    let mut out = std::path::PathBuf::new();
+    for part in common {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// 目录相对公共根的那一段就是分组(顶层文件没有分组 → None)。
+fn group_of(dir: &std::path::Path, common: Option<&std::path::Path>) -> Option<String> {
+    let base = common?;
+    let rel = dir.strip_prefix(base).ok()?;
+    let text = rel.to_string_lossy().replace('\\', "/");
+    let text = text.trim_matches('/').to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// `IdentityFile ~/.ssh/id_x` 这类值:导入期做一次 `~` 展开校验。
+pub fn expand_home(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn unquote(value: &str) -> String {
+    let v = value.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        v[1..v.len() - 1].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+/// 去掉 `#` 注释,但保留引号内的 `#`。
+fn strip_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                out.push(ch);
+            }
+            '#' if !quoted => break,
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `Key value` 与 `Key=value` 两种写法都要吃。
+fn split_kv(line: &str) -> (String, String) {
+    let idx = line
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(line.len());
+    let key = line[..idx].to_string();
+    let rest = line[idx..].trim_start();
+    let value = rest.strip_prefix('=').unwrap_or(rest).trim().to_string();
+    (key, value)
+}
+
+/// 按空白切参数,支持 `"a b"` 引号值。
+fn split_args(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in value.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(unquote(&cur));
+                    cur.clear();
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(unquote(&cur));
+    }
+    out
+}
+
+fn is_pattern(alias: &str) -> bool {
+    alias.contains('*') || alias.contains('?') || alias.starts_with('!')
+}
+
+/// OpenSSH 通配符(`*` `?`)匹配,只用于把通配符块的默认值套到具体主机上。
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn walk(p: &[char], t: &[char]) -> bool {
+        match (p.first(), t.first()) {
+            (None, None) => true,
+            (Some('*'), _) => walk(&p[1..], t) || (!t.is_empty() && walk(p, &t[1..])),
+            (Some('?'), Some(_)) => walk(&p[1..], &t[1..]),
+            (Some(a), Some(b)) if a == b => walk(&p[1..], &t[1..]),
+            _ => false,
+        }
+    }
+    walk(&p, &t)
+}
+
+struct SshBlock {
+    patterns: Vec<String>,
+    opts: Vec<(String, String)>,
+}
+
+/// OpenSSH config → 标准主机记录。
+///
+/// 规则:
+/// - 具体别名一别名一台主机;同一别名出现多次按 OpenSSH 语义「先到先得」合并。
+/// - 通配符块(`Host *`、`*.prod`)不生成主机(记一条非阻塞提示),只在具体主机
+///   未指定 User/Port/IdentityFile 时作为默认值继承(按文件顺序第一个匹配的块胜出)。
+/// - `ProxyJump` 的跳板别名在本文件里存在时转成 `jumpIds` 链,缺失则提示手动补选。
+pub fn ssh_config_hosts(text: &str, id_prefix: &str) -> (Vec<Value>, Vec<String>) {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut blocks: Vec<SshBlock> = Vec::new();
+    let mut current: Option<SshBlock> = None;
+    let mut in_match = false;
+
+    for raw in text.lines() {
+        let line = strip_comment(raw);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = split_kv(line);
+        let lower = key.to_ascii_lowercase();
+        match lower.as_str() {
+            "host" => {
+                if let Some(b) = current.take() {
+                    blocks.push(b);
+                }
+                in_match = false;
+                let patterns = split_args(&value);
+                if patterns.is_empty() {
+                    warnings.push("有一行 Host 没有写别名,该块已跳过".to_string());
+                    continue;
+                }
+                current = Some(SshBlock {
+                    patterns,
+                    opts: Vec::new(),
+                });
+            }
+            "match" => {
+                if let Some(b) = current.take() {
+                    blocks.push(b);
+                }
+                in_match = true;
+                warnings.push(format!(
+                    "Match 条件块(「{}」)只对满足条件的主机生效,导入时已跳过",
+                    value.trim()
+                ));
+            }
+            _ if in_match => {}
+            _ => match current.as_mut() {
+                Some(b) => b.opts.push((lower, value)),
+                // 首个 Host 之前的指令等效于 `Host *`。
+                None => blocks.push(SshBlock {
+                    patterns: vec!["*".to_string()],
+                    opts: vec![(lower, value)],
+                }),
+            },
+        }
+    }
+    if let Some(b) = current.take() {
+        blocks.push(b);
+    }
+
+    for block in &blocks {
+        for pattern in block.patterns.iter().filter(|p| is_pattern(p)) {
+            warnings.push(format!(
+                "通配符块 Host {} 不会作为独立主机导入(其中的 User/Port/IdentityFile 会在匹配主机未指定时继承)",
+                pattern
+            ));
+        }
+    }
+
+    // 别名顺序 + 每个别名自己的指令(同一别名多次定义按先到先得合并)。
+    let mut aliases: Vec<String> = Vec::new();
+    let mut own: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for block in &blocks {
+        for alias in block.patterns.iter().filter(|p| !is_pattern(p)) {
+            if !own.contains_key(alias) {
+                aliases.push(alias.clone());
+                own.insert(alias.clone(), Vec::new());
+            }
+            own.get_mut(alias).unwrap().extend(block.opts.iter().cloned());
+        }
+    }
+
+    let mut id_of: HashMap<String, String> = HashMap::new();
+    for (i, alias) in aliases.iter().enumerate() {
+        let slug: String = alias
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        let mut id = format!(
+            "{}{}",
+            id_prefix,
+            if slug.is_empty() {
+                format!("host{}", i + 1)
+            } else {
+                slug
+            }
+        );
+        if id_of.values().any(|v| v == &id) {
+            id = format!("{}-{}", id, i + 1);
+        }
+        id_of.insert(alias.clone(), id);
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    for alias in &aliases {
+        let opts = &own[alias];
+        let get = |name: &str| -> Option<String> {
+            if let Some((_, v)) = opts.iter().find(|(k, _)| k == name) {
+                return Some(v.clone());
+            }
+            // 通配符块按文件顺序第一个命中的生效(OpenSSH 的 first-match-wins)。
+            for block in &blocks {
+                if !block.patterns.iter().any(|p| is_pattern(p)) {
+                    continue;
+                }
+                let matched = block
+                    .patterns
+                    .iter()
+                    .filter(|p| is_pattern(p) && !p.starts_with('!'))
+                    .any(|p| glob_match(p, alias));
+                if !matched {
+                    continue;
+                }
+                if let Some((_, v)) = block.opts.iter().find(|(k, _)| k == name) {
+                    return Some(v.clone());
+                }
+            }
+            None
+        };
+
+        let host_name = get("hostname")
+            .map(|v| unquote(&v))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| alias.clone());
+        let port_raw = get("port").map(|v| unquote(&v));
+        let port = port_raw
+            .as_deref()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|p| (1..=65535).contains(p));
+        if let Some(raw) = port_raw.as_deref() {
+            if port.is_none() {
+                warnings.push(format!(
+                    "主机 {} 的 Port「{}」不是合法端口,已按默认端口导入",
+                    alias,
+                    raw.trim()
+                ));
+            }
+        }
+        let username = get("user")
+            .map(|v| unquote(&v))
+            .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace));
+        let key_path = get("identityfile")
+            .map(|v| unquote(&v))
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+
+        if let Some(kp) = key_path.as_deref() {
+            if kp.contains('%') {
+                // %d/%h/%r 之类的 token 只有 OpenSSH 自己能展开。
+                warnings.push(format!(
+                    "主机 {} 的私钥路径 {} 含 OpenSSH 展开标记(%…),导入后请改成绝对路径",
+                    alias, kp
+                ));
+            } else if !std::path::Path::new(&expand_home(kp)).exists() {
+                warnings.push(format!(
+                    "主机 {} 的私钥 {} 在本机不存在,导入后请确认路径",
+                    alias, kp
+                ));
+            }
+        }
+
+        let mut jump_ids: Vec<Value> = Vec::new();
+        if let Some(raw_jump) = get("proxyjump") {
+            let raw_jump = unquote(&raw_jump);
+            if !raw_jump.eq_ignore_ascii_case("none") {
+                for hop in raw_jump.split(',') {
+                    let hop = hop.trim();
+                    if hop.is_empty() {
+                        continue;
+                    }
+                    let host_part = hop.rsplit('@').next().unwrap_or(hop);
+                    let alias_part = if host_part.starts_with('[') {
+                        host_part
+                            .trim_start_matches('[')
+                            .split(']')
+                            .next()
+                            .unwrap_or(host_part)
+                    } else {
+                        host_part.split(':').next().unwrap_or(host_part)
+                    };
+                    match id_of.get(alias_part) {
+                        Some(id) if alias_part != alias => jump_ids.push(json!(id)),
+                        _ => warnings.push(format!(
+                            "主机 {} 的 ProxyJump 跳板「{}」不在该配置文件中,导入后请手动补选跳板",
+                            alias, hop
+                        )),
+                    }
+                }
+            }
+        }
+
+        let mut item = json!({
+            "id": id_of[alias],
+            "name": alias,
+            "host": host_name,
+            "protocol": "ssh",
+        });
+        if let Some(p) = port {
+            item["port"] = json!(p);
+        }
+        if let Some(u) = username {
+            item["username"] = json!(u);
+        }
+        if let Some(kp) = key_path {
+            item["keyPath"] = json!(kp);
+            item["authType"] = json!("key");
+        }
+        if !jump_ids.is_empty() {
+            item["jumpIds"] = json!(jump_ids);
+        }
+        items.push(item);
+    }
+    (items, warnings)
+}
+
+fn ini_value(map: &HashMap<String, String>, key: &str) -> Option<String> {
+    map.get(&key.to_ascii_lowercase())
+        .map(|v| unquote(v))
+        .filter(|v| !v.is_empty())
+}
+
+/// Xshell `.xsh`(INI)→ 标准主机记录。
+///
+/// 一个文件 = 一台主机;名字取文件名(去 `.xsh`),`SessionInfo.Description`
+/// 写进 `opsNote`,`group` 由调用方按目录层级给出。非 SSH 会话(串口/SFTP/RDP…)
+/// 明确跳过并说明原因,不静默丢弃。
+pub fn xsh_hosts(
+    path: &str,
+    text: &str,
+    group: Option<&str>,
+    id_prefix: &str,
+) -> (Vec<Value>, Vec<String>) {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut conn: HashMap<String, String> = HashMap::new();
+    let mut auth: HashMap<String, String> = HashMap::new();
+    let mut info: HashMap<String, String> = HashMap::new();
+    let mut section = String::new();
+
+    for raw in text.lines() {
+        let line = strip_bom(raw).trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        match section.as_str() {
+            "connection" => {
+                conn.insert(key, val);
+            }
+            "connection:authentication" => {
+                auth.insert(key, val);
+            }
+            "sessioninfo" => {
+                info.insert(key, val);
+            }
+            _ => {}
+        }
+    }
+
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| file_name(path));
+    let protocol = ini_value(&conn, "protocol").unwrap_or_else(|| "SSH".to_string());
+    if !protocol.eq_ignore_ascii_case("ssh") {
+        warnings.push(format!(
+            "「{}」不是 SSH 会话(Protocol={}),已跳过",
+            stem,
+            protocol.to_uppercase()
+        ));
+        return (Vec::new(), warnings);
+    }
+    let host = match ini_value(&conn, "host") {
+        Some(h) => h,
+        None => {
+            warnings.push(format!("「{}」没有 [CONNECTION] Host,已跳过", stem));
+            return (Vec::new(), warnings);
+        }
+    };
+    let port = match ini_value(&conn, "port") {
+        None => 22i64,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(p) if (1..=65535).contains(&p) => p,
+            _ => {
+                warnings.push(format!(
+                    "「{}」的 Port「{}」不是合法端口,已按 22 导入",
+                    stem, raw
+                ));
+                22
+            }
+        },
+    };
+
+    let mut item = json!({
+        "id": format!(
+            "{}{}",
+            id_prefix,
+            {
+                let slug: String = stem
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '-' })
+                    .collect();
+                let slug = slug.trim_matches('-').to_string();
+                if slug.is_empty() { "xsh".to_string() } else { slug }
+            }
+        ),
+        "name": stem,
+        "host": host,
+        "port": port,
+        "protocol": "ssh",
+    });
+    if let Some(user) = ini_value(&auth, "username") {
+        if user.contains(char::is_whitespace) {
+            warnings.push(format!("「{}」的用户名含空白字符,已跳过该字段", stem));
+        } else {
+            item["username"] = json!(user);
+        }
+    }
+    match ini_value(&auth, "method").map(|m| m.to_ascii_lowercase()) {
+        Some(m) if m == "password" => item["authType"] = json!("password"),
+        Some(m) if m == "publickey" => item["authType"] = json!("key"),
+        Some(other) => warnings.push(format!(
+            "「{}」的认证方式 {} 无对应类型,导入后请补选认证方式",
+            stem,
+            other.to_uppercase()
+        )),
+        None => {}
+    }
+    if let Some(note) = ini_value(&info, "description") {
+        let clean: String = note.chars().filter(|c| !c.is_control()).take(500).collect();
+        let clean = clean.trim().to_string();
+        if note.chars().count() > 500 {
+            warnings.push(format!("「{}」的会话描述超过 500 字,已截断写入运维备注", stem));
+        }
+        if !clean.is_empty() {
+            item["opsNote"] = json!(clean);
+        }
+    }
+    if let Some(g) = group.filter(|g| !g.is_empty()) {
+        item["group"] = json!(g);
+    }
+    (vec![item], warnings)
 }
 
 /// 定位 `hosts` 数组(或根数组)里每条记录起始行,用于「第 X 行」反馈。

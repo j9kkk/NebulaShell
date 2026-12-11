@@ -424,12 +424,24 @@ const im = {
   invalid: [],
   partial: false,
   showAllIssues: false,
+  // 第三方配置适配:来源三选一 + 预检给的非阻塞提示 + 本次读到的全部文件路径
+  source: 'json',
+  paths: [],
+  warnings: [],
+  showAllWarnings: false,
 };
 let bound = false;
 let dropBound = false;
 let inspectSeq = 0;
 let passTimer = 0;
 const PASS_DEBOUNCE = 450; // 口令输入后等这么久再预检:后端要做一次 scrypt 派生,不能按每个按键发
+
+/// 来源说明:切换来源后这里告诉用户「这一路会读什么」。
+const IMPORT_SOURCE_NOTE = {
+  json: '支持 .json 完整备份(含凭据)',
+  ssh_config: '直接读取本机 ~/.ssh/config,解析 Host / ProxyJump 跳板链',
+  file: '支持 OpenSSH config 与 Xshell .xsh(可多选,UTF-8 / UTF-16 都能读)',
+};
 
 export function openImportDialog() {
   im.step = 1;
@@ -452,6 +464,10 @@ export function openImportDialog() {
   im.invalid = [];
   im.partial = false;
   im.showAllIssues = false;
+  im.source = 'json';
+  im.paths = [];
+  im.warnings = [];
+  im.showAllWarnings = false;
   const pass = $('#io-import-pass-input');
   if (pass) pass.value = '';
   const pathInput = $('#io-import-path-input');
@@ -517,8 +533,24 @@ function renderImport() {
   const pick = $('#io-import-pick');
   if (pick) {
     pick.disabled = im.busy || im.checking;
-    pick.textContent = im.checking ? '正在读取…' : '选择文件';
+    // 本机 ~/.ssh/config 不需要文件框,按钮直接读;其它来源走系统选择框
+    pick.textContent = im.checking
+      ? '正在读取…'
+      : im.source === 'ssh_config'
+        ? '读取本机配置'
+        : '选择文件';
   }
+
+  // 来源切换:Nebula 备份 / 本机 OpenSSH 配置 / 任意 OpenSSH 或 Xshell 文件
+  document.querySelectorAll('#io-import-source .io-source-opt').forEach((btn) => {
+    const on = btn.dataset.source === im.source;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    btn.disabled = im.busy || im.checking;
+  });
+  const formats = $('#io-import-formats');
+  if (formats) formats.textContent = IMPORT_SOURCE_NOTE[im.source] || IMPORT_SOURCE_NOTE.json;
+  renderWarnings();
 
   // 步骤 1 的拖放区;读取中保留旧预览但降透明度(9.5 加载态)
   const drop = $('#io-import-drop');
@@ -528,8 +560,8 @@ function renderImport() {
     dropText.textContent = im.checking
       ? '正在读取文件…'
       : hasFile
-        ? '把另一个 .json 文件拖到这里可以重新读取'
-        : '把导出的 .json 文件拖到这里';
+        ? '把另一个配置文件拖到这里可以重新读取'
+        : '把配置文件拖到这里(.json / OpenSSH config / Xshell .xsh)';
   }
 
   const preview = $('#io-import-preview');
@@ -707,6 +739,32 @@ function renderRows() {
   if (rest > 0 && !im.showAll) more?.setAttribute('title', sorted.slice(10).map((r) => r.name || r.host).join('、'));
 }
 
+/// 第三方配置的提示区(通配符块被跳过、跳板缺失、Xshell 凭据需补填…):
+/// 只提示不拦截,不改可导入行,也不参与冲突决策。
+function renderWarnings() {
+  const box = $('#io-import-warnings');
+  if (!box) return;
+  const all = im.warnings || [];
+  // 只在有第三方配置提示时出现;完成态(步骤 3)留给结果报告
+  box.classList.toggle('hidden', all.length === 0 || im.step === 3);
+  const limit = im.showAllWarnings ? all.length : 4;
+  const list = $('#io-warnbox-list');
+  if (list) {
+    list.innerHTML = all
+      .slice(0, limit)
+      .map((w) => `<li>${escapeHtml(w)}</li>`)
+      .join('');
+  }
+  const title = $('#io-warnbox-title');
+  if (title) title.textContent = `${all.length} 条导入提示`;
+  const more = $('#io-warnbox-more');
+  if (more) {
+    more.classList.toggle('hidden', all.length <= 4);
+    more.textContent = im.showAllWarnings ? '收起提示' : `查看全部 ${all.length} 条`;
+    more.setAttribute('aria-expanded', im.showAllWarnings ? 'true' : 'false');
+  }
+}
+
 /// 问题区(F-09):坏行结构化列出(位置 · 主机 · 字段:原因),可展开;
 /// 「只导有效行」必须由用户明确勾选 —— 默认整份拒绝是安全默认。
 function renderIssuebox() {
@@ -776,7 +834,14 @@ async function inspect(path) {
   renderImport();
   let res;
   try {
-    res = await api('hosts:importInspect', { path: path || '', passphrase: im.passphrase || '' });
+    // 来源决定后端怎么读:json = 系统文件框选 .json;ssh_config = 直接读本机配置;
+    // file = 多选 OpenSSH config / Xshell .xsh(可一次导入多个)。
+    res = await api('hosts:importInspect', {
+      path: path || '',
+      passphrase: im.passphrase || '',
+      source: im.source === 'ssh_config' ? 'ssh_config' : '',
+      multi: im.source === 'file' && !path,
+    });
   } catch (e) {
     if (seq !== inspectSeq) return;
     // 读取失败 = 回到步骤 1 的单一错误块,并清掉上一份文件的预览与结果(U-02)。
@@ -807,6 +872,10 @@ async function inspect(path) {
   im.path = res.path || path || '';
   im.meta = res.file || null;
   im.digest = res.digest || '';
+  // 第三方配置:一次可能读入多个文件,落盘时按同一批路径重读(指纹对整批一起算)
+  im.paths = Array.isArray(res.paths) ? res.paths : [];
+  im.warnings = Array.isArray(res.warnings) ? res.warnings : [];
+  im.showAllWarnings = false;
   im.inspect = res.needsPassphrase ? null : res.inspect;
   im.invalid = res.needsPassphrase ? [] : res.inspect?.invalidRows || [];
   im.partial = false;
@@ -899,6 +968,8 @@ async function runApply() {
   try {
     res = await api('hosts:importApply', {
       path: im.path,
+      // 多文件(或本机 ~/.ssh/config)时把这一批路径一起回传,后端重读整批再核指纹
+      paths: im.paths && im.paths.length > 1 ? im.paths : undefined,
       passphrase: im.passphrase,
       decisions,
       // F-04:预检时确认的那份文件指纹;后端读写各一次,靠它把两次钉在一起
@@ -1126,10 +1197,42 @@ export function setupTransfer() {
   // ---- 导入
   const pickFile = () => {
     if (im.busy || im.checking) return;
+    // 来源 = 本机 ~/.ssh/config:不需要文件框,后端直接按 source 读;
+    // 其余来源:json 单选 .json,file 多选 .config/.xsh
     inspect('');
   };
   $('#io-import-pick')?.addEventListener('click', pickFile);
   $('#io-import-reselect')?.addEventListener('click', pickFile);
+  // 切换来源 = 换一份文件:清掉上一份的路径/预览/指纹,回到步骤 1
+  const setSource = (src) => {
+    if (im.busy || im.checking || im.source === src) return;
+    im.source = src;
+    im.path = '';
+    im.paths = [];
+    im.meta = null;
+    im.inspect = null;
+    im.digest = '';
+    im.invalid = [];
+    im.partial = false;
+    im.warnings = [];
+    im.showAllWarnings = false;
+    im.error = '';
+    im.failed = '';
+    im.done = null;
+    im.encrypted = false;
+    im.step = 1;
+    const pathInput = $('#io-import-path-input');
+    if (pathInput) pathInput.value = '';
+    renderImport();
+    setTimeout(() => $('#io-import-pick')?.focus?.(), 0);
+  };
+  document.querySelectorAll('#io-import-source .io-source-opt').forEach((btn) => {
+    btn.addEventListener('click', () => setSource(btn.dataset.source));
+  });
+  $('#io-warnbox-more')?.addEventListener('click', () => {
+    im.showAllWarnings = !im.showAllWarnings;
+    renderWarnings();
+  });
   // 文件被改后的一键重校:用保留的路径再读一次,不弹系统文件框
   $('#io-import-recheck')?.addEventListener('click', () => {
     if (im.busy || im.checking || !im.path) return;

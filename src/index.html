@@ -1734,6 +1734,16 @@
       </div>
       <div class="io-body">
         <div class="form-grid io-grid">
+          <!-- 来源切换(不新增顶栏按钮):Nebula 备份 / 本机 OpenSSH 配置 / 任意配置或 .xsh 文件 -->
+          <span class="io-label" id="io-import-source-label">来源</span>
+          <div class="io-cell">
+            <div id="io-import-source" class="io-source-seg" role="radiogroup" aria-labelledby="io-import-source-label">
+              <button class="io-seg io-source-opt on" type="button" role="radio" aria-checked="true" data-source="json">Nebula JSON</button>
+              <button class="io-seg io-source-opt" type="button" role="radio" aria-checked="false" data-source="ssh_config">本机 ~/.ssh/config</button>
+              <button class="io-seg io-source-opt" type="button" role="radio" aria-checked="false" data-source="file">OpenSSH / Xshell 文件</button>
+            </div>
+          </div>
+
           <label class="io-label" for="io-import-path-input">文件路径</label>
           <div class="io-cell io-file-row">
             <input id="io-import-path-input" class="inp dir-path" type="text" placeholder="尚未选择文件" spellcheck="false" autocomplete="off" readonly />
@@ -1770,11 +1780,23 @@
 
         <!-- 虚线区只是拖放目标(D13):点击不再触发选择,入口只有上面的「选择文件」 -->
         <div id="io-import-drop" class="io-drop io-drop-slim" aria-label="拖放导入文件">
-          <div class="io-drop-t">把导出的 .json 文件拖到这里</div>
+          <div class="io-drop-t">把配置文件拖到这里(.json / OpenSSH config / Xshell .xsh)</div>
         </div>
 
         <div id="io-import-preview" class="io-preview hidden" aria-busy="false">
           <div id="io-import-summary" class="io-summary"></div>
+
+          <!-- 第三方配置的非阻塞提示(通配符块跳过、跳板缺失、Xshell 凭据需补填…):
+               只提示不拦截,不影响可导入行与冲突决策 -->
+          <div id="io-import-warnings" class="io-warnbox hidden" role="region" aria-label="导入提示">
+            <div class="io-warnbox-head">
+              <span class="io-warnbox-ico"><span class="mi" data-icon="alert"></span></span>
+              <b id="io-warnbox-title">0 条提示</b>
+              <span class="spacer"></span>
+              <button id="io-warnbox-more" class="btn small hidden" type="button"></button>
+            </div>
+            <ul id="io-warnbox-list" class="io-warnbox-list"></ul>
+          </div>
 
           <!-- 问题区(F-09):坏行结构化列出,可展开;默认整份拒绝,
                必须由用户明确勾选「只导有效行」才启用部分导入 -->
