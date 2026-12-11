@@ -216,9 +216,10 @@ async function mountUi() {
   await icons.link(() => {});
   await icons.evaluate();
 
-  const core = new vm.SyntheticModule(['$', 'api'], function () {
+  const core = new vm.SyntheticModule(['$', 'api', 'copyText'], function () {
     this.setExport('$', (sel) => doc.querySelector(sel));
     this.setExport('api', async () => ({}));
+    this.setExport('copyText', async () => true);
   }, { context });
 
   const popover = new vm.SyntheticModule(['openAnchoredPopover', 'closeAnchoredPopover', 'positionAnchoredElement'], function () {

@@ -151,9 +151,10 @@ async function setup(extra = {}, { api } = {}) {
   const icons = await load('../src/shared/icons.js');
   await icons.link(() => { throw new Error('icons 不应有依赖'); });
   await icons.evaluate();
-  const core = new vm.SyntheticModule(['$', 'api'], function () {
+  const core = new vm.SyntheticModule(['$', 'api', 'copyText'], function () {
     this.setExport('$', () => null);
     this.setExport('api', api || (async () => ({ ok: true })));
+    this.setExport('copyText', async () => true);
   }, { context });
   const hosts = new vm.SyntheticModule(['escapeHtml'], function () {
     this.setExport('escapeHtml', (s) => String(s));
@@ -220,8 +221,8 @@ test('不再提供「已连续执行 N 步，是否继续」这张卡', async ()
   assert.equal(adapter.confirmContinue, undefined);
 });
 
-test('P6 步骤行渲染 @host 胶囊并在确认卡支持切换目标主机（B1/B3）', async () => {
-  const { adapter, container } = await setup();
+test('P6 多机回合步骤行渲染轻量 @host 前缀，并在确认卡支持切换目标主机（B1/B3）', async () => {
+  const { adapter, container } = await setup({ hostCount: () => 3 });
   const s = {
     id: 's-host',
     tool: 'exec',
@@ -231,8 +232,9 @@ test('P6 步骤行渲染 @host 胶囊并在确认卡支持切换目标主机（B
     status: 'running',
   };
   adapter.stepStart(s);
-  const badge = container.querySelector('.ai-step-host');
-  assert.ok(badge, '有 hostName 时步骤行头部应挂载 .ai-step-host 胶囊');
+  const badge = container.querySelector('.ai-step-host-prefix');
+  assert.ok(badge, '多机回合的步骤行要挂轻量 @host 前缀');
+  assert.equal(badge.hidden, false);
   assert.equal(badge.textContent, '@web-prod-01');
 
   const confirmPromise = adapter.requestConfirm({
@@ -274,7 +276,7 @@ test('长错误文案不再挤进 26px 状态位，而是独立成错误行（�
   const msg = '主机未连接（会话已断开），请先重新连接';
   adapter.stepEnd(s, { status: 'error', code: 'session_gone', message: msg });
 
-  const state = container.querySelector('.ai-step-state');
+  const state = container.querySelector('.ai-step-status');
   assert.equal(state.textContent, '失败', '状态位只能是短标签，不能塞整句错误');
   assert.equal(state.title, msg, '完整文案仍要能通过 title 看到');
 
@@ -291,7 +293,7 @@ test('host_unreachable 的状态位是「主机不可达」，错误行同样独
   adapter.stepStart(s);
   adapter.stepRun(s, 'run-u1');
   adapter.stepEnd(s, { status: 'error', code: 'host_unreachable', message: '连接超时' });
-  assert.equal(container.querySelector('.ai-step-state').textContent, '主机不可达');
+  assert.equal(container.querySelector('.ai-step-status').textContent, '主机不可达');
   assert.equal(container.querySelector('.ai-step-err-txt').textContent, '连接超时');
 });
 
@@ -324,7 +326,7 @@ test('重跑同一步会清掉上一轮的错误行（确认卡/密码卡重发�
 
 /* ---------------- 等待确认 / 密码 / 批量确认态的假计时与死停止按钮 ---------------- */
 
-const stateOf = (container) => container.querySelector('.ai-step-state');
+const stateOf = (container) => container.querySelector('.ai-step-status');
 const stopAncestorButton = (stop) => {
   for (let n = stop.parentNode; n; n = n.parentNode) if (n.tagName === 'button') return n;
   return null;
@@ -395,7 +397,7 @@ test('批量确认态：批次内每一行（不只第一行）都摘下停止�
   assert.equal(rows.length, 3);
   for (const row of rows) {
     assert.equal(row.dataset.status, 'pending');
-    assert.equal(row.querySelector('.ai-step-state').textContent, '待确认');
+    assert.equal(row.querySelector('.ai-step-status').textContent, '待确认');
   }
   assert.equal(container.querySelectorAll('.ai-batch-confirm').length, 1, '批量卡只挂一张');
   assert.ok(rows[0].querySelector('.ai-batch-confirm'), '批量卡挂在本轮首条步骤行');
@@ -438,13 +440,13 @@ test('真实运行态点停止：发 ai:tool-cancel、禁用按钮、状态「�
 // 悬停底色只能画一层。--hover-bg 是半透明 rgba：父行 .ai-step-row:hover 与
 // .ai-step-head:hover 同时命中时会在 head 区域叠成两层 alpha，行尾停止按钮那一段
 // 只有一层，视觉上出现明暗竖缝（已发生过一次回归，用规则层面钉死）。
-test('悬停底色单层：head 不得自带 :hover 背景，运行行由 .ai-step-row:hover 承担', async () => {
+test('悬停底色单层：head 只改文字色，底色由 .ai-step-row:hover 承担', async () => {
   const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
-  assert.equal(/\.ai-step-head:hover/.test(css), false, '.ai-step-head 不能再声明 :hover 背景');
-  assert.match(css, /\.ai-step-row:hover\s*\{[^}]*background:\s*var\(--hover-bg\)/,
-    '运行中的步骤行由 .ai-step-row:hover 统一承担悬停底色');
-  assert.match(css, /\.ai-step-history:hover\s*\{[^}]*background:\s*var\(--hover-bg\)/,
-    '只读历史行没有 .ai-step-row 容器，需自己承担悬停底色');
+  const hoverRule = css.match(/^\.ai-step-head:hover\s*\{[^}]*\}/m)?.[0] || '';
+  assert.ok(hoverRule, '.ai-step-head:hover 仍然存在（只改文字色）');
+  assert.equal(/background/.test(hoverRule), false, '.ai-step-head:hover 不得声明背景');
+  assert.match(css, /\.ai-step-row:hover\s*\{[^}]*background:\s*var\(--surface-hover-weak\)/,
+    '步骤行的悬停底色只由 .ai-step-row:hover 统一承担');
   const headRule = css.match(/^\.ai-step-head\s*\{[^}]*\}/m)[0];
   assert.match(headRule, /background:\s*transparent/, '.ai-step-head 自身背景必须透明，悬停底色只由父行提供');
 });

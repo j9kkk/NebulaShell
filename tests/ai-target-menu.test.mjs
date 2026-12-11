@@ -135,9 +135,10 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const persistCalls = [];
   const context = vm.createContext({ console, Date, performance, setTimeout, clearTimeout });
 
-  const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm'], function () {
+  const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm', 'copyText'], function () {
     this.setExport('$', () => null);
     this.setExport('api', async (_channel, payload) => ({ requestId: payload?.requestId }));
+    this.setExport('copyText', async () => true);
     this.setExport('state', state);
     this.setExport('toast', (message, type) => toasts.push({ message, type }));
     this.setExport('askConfirm', async () => true);
@@ -174,7 +175,8 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const ai = new vm.SyntheticModule([
     'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
-    'recordThreadEntry', 'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
+    'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
+    'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
     this.setExport('activeAiThread', () => thread);
@@ -188,6 +190,8 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('focusAiInput', () => {});
     this.setExport('markBubblePending', () => {});
     this.setExport('messageEntryOf', (text, opts) => ({ kind: 'message', role: opts?.role || 'user', text }));
+    this.setExport('recordAgentEditWritten', () => null);
+    this.setExport('recordAgentToolStep', () => null);
     this.setExport('recordThreadEntry', (t, entry) => {
       if (t && Array.isArray(t.entries)) t.entries.push(entry);
       return entry;

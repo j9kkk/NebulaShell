@@ -147,9 +147,10 @@ async function setup(extra = {}) {
   const icons = await load('../src/shared/icons.js');
   await icons.link(() => { throw new Error('icons 不应有依赖'); });
   await icons.evaluate();
-  const core = new vm.SyntheticModule(['$', 'api'], function () {
+  const core = new vm.SyntheticModule(['$', 'api', 'copyText'], function () {
     this.setExport('$', (sel) => els.get(sel) || null);
     this.setExport('api', async () => ({ ok: true }));
+    this.setExport('copyText', async () => true);
   }, { context });
   const hosts = new vm.SyntheticModule(['escapeHtml'], function () {
     this.setExport('escapeHtml', (s) => String(s));
@@ -286,7 +287,7 @@ test('写入后落定态：已写入 + 撤销修改 → 回滚成功切已回滚
   });
   const step = container.querySelector('.ai-step');
   assert.equal(step.dataset.status, 'ok');
-  assert.equal(step.querySelector('.ai-step-state').textContent, '已写入');
+  assert.equal(step.querySelector('.ai-step-status').textContent, '已写入');
   const bar = step.querySelector('.ai-rollback-bar');
   assert.ok(bar, '落定态必须有撤销条');
   assert.ok(bar.textContent.includes('已备份 nginx.conf.bak'));
@@ -297,7 +298,7 @@ test('写入后落定态：已写入 + 撤销修改 → 回滚成功切已回滚
   await new Promise((r) => setImmediate(r));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].written.writtenSha, 'b'.repeat(64));
-  assert.equal(step.querySelector('.ai-step-state').textContent, '已回滚');
+  assert.equal(step.querySelector('.ai-step-status').textContent, '已回滚');
   const rolled = step.querySelector('.ai-rollback-bar');
   assert.ok(rolled.className.includes('rolled'));
   assert.ok(rolled.textContent.includes('已恢复原文件与权限'));
@@ -313,7 +314,7 @@ test('回滚失败（外部改动）留在原地并显示错误，不伪装成�
   const step = container.querySelector('.ai-step');
   step.querySelector('.ai-rollback-bar').querySelector('.btn').dispatchEvent({ type: 'click' });
   await new Promise((r) => setImmediate(r));
-  assert.equal(step.querySelector('.ai-step-state').textContent, '已写入', '回滚失败不能把状态改成已回滚');
+  assert.equal(step.querySelector('.ai-step-status').textContent, '已写入', '回滚失败不能把状态改成已回滚');
   assert.ok(step.querySelector('.ai-rollback-note').textContent.includes('已拒绝回滚'));
   const undo = step.querySelector('.ai-rollback-bar').querySelector('.btn');
   assert.equal(undo.disabled, false, '失败后按钮要恢复可点');

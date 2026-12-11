@@ -198,7 +198,6 @@ export async function runAgentTurn(ctx) {
   const getMode = () => (ctx.getMode ? ctx.getMode() : 'manual');
   const sudoCache = ctx.sudoCache instanceof Map ? ctx.sudoCache : null;
   const steps = [];
-  const execs = [];
   let useTools = Array.isArray(ctx.tools) && ctx.tools.length > 0;
   let currentRun = null;
   let status = 'done';
@@ -285,7 +284,6 @@ export async function runAgentTurn(ctx) {
         const d = answer || { decision: 'skip' };
         if (d.decision === 'skip') {
           finish(step, { status: 'skipped' });
-          execs.push({ cmd, tier: res.tier, decision: 'skipped', ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}) });
           adapter.audit?.({ cmd, tier: res.tier, decision: 'skipped' });
           return '用户拒绝执行该命令。不要换一种写法重试同一操作，先询问用户或调整方案。';
         }
@@ -319,7 +317,6 @@ export async function runAgentTurn(ctx) {
           if (aborted()) break;
           if (!got?.password && !got?.useSaved) {
             finish(step, { status: 'skipped', reason: 'sudo' });
-            execs.push({ cmd, tier: res.tier || null, decision: 'skipped', ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}) });
             return '用户取消输入 sudo 密码，命令未执行。';
           }
           password = got.useSaved ? SAVED_PASSWORD : got.password;
@@ -342,14 +339,6 @@ export async function runAgentTurn(ctx) {
     }
     trackScopeOutcome(step, args, res);
     finish(step, res);
-    execs.push({
-      cmd,
-      tier: res.tier || null,
-      decision: edited ? 'edited' : res.decision || res.status,
-      exitCode: res.exitCode ?? null,
-      status: res.status,
-      ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}),
-    });
     const content = formatToolResult(AI_EXEC_TOOL, args, res);
     return edited ? '实际执行：' + cmd + '\n' + content : content;
   }
@@ -375,7 +364,6 @@ export async function runAgentTurn(ctx) {
       const d = answer || { decision: 'skip' };
       if (d.decision !== 'run') {
         finish(step, { status: 'skipped' });
-        execs.push({ cmd: `edit_file ${res.path}`, tier: 'danger', decision: 'skipped', ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}) });
         adapter.audit?.({ cmd: `edit_file ${res.path}`, tier: 'danger', decision: 'skipped' });
         return '用户拒绝写入这次文件修改。不要换一种写法重试同一处修改，先询问用户或调整方案。';
       }
@@ -398,13 +386,6 @@ export async function runAgentTurn(ctx) {
       adapter.stepWritten?.(step, res);
       ctx.onEditWritten?.({ step, args, res });
     }
-    execs.push({
-      cmd: `edit_file ${res.path || args.path || ''}`,
-      tier: 'danger',
-      decision: res.status === 'done' ? 'written' : res.status,
-      status: res.status,
-      ...(step.hostName || args.host ? { host: step.hostName || args.host } : {}),
-    });
     return formatToolResult(AI_EDIT_TOOL, args, res);
   }
 
@@ -518,13 +499,6 @@ export async function runAgentTurn(ctx) {
         for (const { i } of prefetched) {
           const p = items[i];
           finish(p.step, { status: 'aborted' });
-          execs.push({
-            cmd: batch.cmd,
-            tier: 'normal',
-            decision: 'aborted',
-            status: 'aborted',
-            ...(p.step.hostName ? { host: p.step.hostName } : {}),
-          });
           adapter.audit?.({ cmd: batch.cmd, tier: 'normal', decision: 'aborted' });
           contents[i] = '用户已中止';
         }
@@ -532,7 +506,6 @@ export async function runAgentTurn(ctx) {
         for (const { i } of prefetched) {
           const p = items[i];
           finish(p.step, { status: 'skipped' });
-          execs.push({ cmd: batch.cmd, tier: 'normal', decision: 'skipped', ...(p.step.hostName ? { host: p.step.hostName } : {}) });
           adapter.audit?.({ cmd: batch.cmd, tier: 'normal', decision: 'skipped' });
           contents[i] = '用户拒绝执行该命令。不要换一种写法重试同一操作，先询问用户或调整方案。';
         }
@@ -546,7 +519,6 @@ export async function runAgentTurn(ctx) {
           if (runSet && !runSet.has(hostName)) {
             // 批量卡上取消了这台主机：按「跳过」收束，单台结果与逐条跳过文案一致。
             finish(items[i].step, { status: 'skipped' });
-            execs.push({ cmd: batch.cmd, tier: 'normal', decision: 'skipped', ...(items[i].step.hostName ? { host: items[i].step.hostName } : {}) });
             contents[i] = '用户拒绝执行该命令。不要换一种写法重试同一操作，先询问用户或调整方案。';
             continue;
           }
@@ -637,6 +609,5 @@ export async function runAgentTurn(ctx) {
     // 每个工具调用都必须有结果，否则下一次请求会被服务端判为非法。
     closePendingToolCalls(history, '用户已中止');
   }
-  if (execs.length) adapter.turnSummary?.({ execs, status });
   return { status, error, steps };
 }
