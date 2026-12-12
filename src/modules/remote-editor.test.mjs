@@ -435,8 +435,47 @@ test('validateDocument(json): 合法返回空,语法错误给精确行号且区�
   assert.match(diags[0].message, /^JSON 语法错误:/);
   assert.equal(text.slice(diags[0].from, diags[0].to), '2', '波浪线落在出错的 token 上');
   for (const d of diags) {
-    assert.ok(d.from >= 0 && d.to > d.from && d.to <= text.length, 'CM6 的 Diagnostic 必须 0<=from<to<=len');
+    assert.ok(d.from >= 0 && d.to >= d.from && d.to <= text.length, 'CM6 的 Diagnostic 必须 0<=from<=to<=len');
   }
+});
+
+test('validateDocument(EOF): 未闭合 JSON/YAML 的诊断钳在 [0,len] 内,底栏跳转不越界', () => {
+  // P0 回归:这两个文档的解析器出错点恰在 EOF,旧实现返回 to = len+1,
+  // 点击底栏报错徽标 setSelection 就抛 RangeError 崩溃。断言 from/to 都在文档内。
+  const json = '{\n  "a": 1\n'; // len 11,缺闭合 }
+  const dj = fmt.validateDocument('json', json);
+  assert.equal(dj.length, 1);
+  assert.ok(dj[0].from >= 0 && dj[0].from <= json.length, 'JSON EOF from 不越界');
+  assert.ok(dj[0].to >= dj[0].from && dj[0].to <= json.length, 'JSON EOF to 钳到 len');
+  assert.equal(json.slice(dj[0].from, dj[0].to), '', 'EOF 处是空区间');
+
+  const yaml = 'ports: [80'; // len 10,缺 ]
+  const dy = fmt.validateDocument('yaml', yaml);
+  assert.ok(dy.length >= 1);
+  for (const d of dy) {
+    assert.ok(d.from >= 0 && d.to >= d.from && d.to <= yaml.length, 'YAML EOF 区间在文档内');
+  }
+
+  // 多行文档的 EOF 错误同样不越界
+  const yaml2 = 'services:\n  web:\n    image: nginx\n    ports: [80\n';
+  for (const d of fmt.validateDocument('yaml', yaml2)) {
+    assert.ok(d.from >= 0 && d.to >= d.from && d.to <= yaml2.length, 'YAML 多行 EOF 区间在文档内');
+  }
+});
+
+test('indentGuideColumns: 含首级导轨、不落入正文、Tab 按 tabSize 展开', () => {
+  // 2 空格缩进:首级(视觉列 0)必须有一条,旧实现从 k=step 起会整行没有
+  assert.deepEqual(ed.indentGuideColumns('  a'), [0]);
+  // 4 空格缩进:视觉列 0 与 2 各一条
+  assert.deepEqual(ed.indentGuideColumns('    image: x'), [0, 2]);
+  // 制表符:参考线必须落在各制表符起点(字符偏移 0/1/2),绝不套到正文字母 d 上
+  assert.deepEqual(ed.indentGuideColumns('\t\t\tdeep: 1'), [0, 1, 2]);
+  // 制表符 + 空格混排:tab 占视觉列 0-2,首个空格起于视觉列 2(字符偏移 1)
+  assert.deepEqual(ed.indentGuideColumns('\t  a'), [0, 1]);
+  // 无缩进/空行无参考线
+  assert.deepEqual(ed.indentGuideColumns('top: 1'), []);
+  assert.deepEqual(ed.indentGuideColumns(''), []);
+  assert.deepEqual(ed.indentGuideColumns('   '), [0, 2], '纯空白行也按前导空白算');
 });
 
 test('validateDocument(yaml): 用 yaml 的 linePos 定位首错行(缩进错位)', () => {
@@ -461,6 +500,14 @@ test('formatDocument(json): 2 空格缩进、保留末尾换行习惯、合法�
   assert.deepEqual(JSON.parse(out.text), JSON.parse('{"a":[1,2],"b":{"c":null}}'), '不改变语义');
   assert.equal(fmt.formatDocument('json', '{"a":1}\n').text.endsWith('}\n'), true, '原文有末尾换行就保留');
   assert.equal(fmt.formatDocument('json', '{"a":1}').text.endsWith('}'), true, '原文没有末尾换行就不加');
+});
+
+test('formatDocument(json): 已规范格式返回 unchanged,不产生空撤销步', () => {
+  const already = '{\n  "a": 1\n}\n';
+  const r = fmt.formatDocument('json', already);
+  assert.equal(r.ok, true);
+  assert.equal(r.text, already);
+  assert.equal(r.unchanged, true, '内容相同必须标记 unchanged,否则会往撤销栈塞空改动');
 });
 
 test('formatDocument(yaml): 统一 2 空格缩进并保留注释,原文不被静默破坏', () => {

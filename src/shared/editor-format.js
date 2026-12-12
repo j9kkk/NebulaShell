@@ -283,14 +283,16 @@ function jsonDiagnostic(text, err) {
     else if (pos) from = Number(pos[1]);
   }
   if (!Number.isFinite(from) || from < 0) from = 0;
-  const { line, col } = lineColOfOffset(text, from);
   const clean = raw
     .replace(/\s*\(line \d+ column \d+\)\s*$/, '')
     .replace(/\s*in JSON at position \d+\s*$/, '')
     .trim();
   // 自己的扫描器给中文定位(引擎无关);扫不出来才退回引擎原话
   const hint = located ? located.message : clean;
-  return { from, to: from + 1, line, col, message: `JSON 语法错误:${hint}` };
+  // 一律经 diag() 钳位:未闭合 JSON(如 `{\n  "a": 1\n`)的出错点在 EOF,
+  // 朴素 `from+1` 会越界成 len+1,CM6 的 setSelection 就此抛
+  // `RangeError: Selection points outside of document`,底栏点跳崩溃。
+  return diag(text, from, from + 1, `JSON 语法错误:${hint}`);
 }
 
 /// yaml v2 的 YAMLParseError:pos=[start,end](偏移),linePos=[{line,col},…](1 起)。
@@ -299,8 +301,9 @@ function yamlDiagnostic(text, err) {
   const end = Array.isArray(err.pos) ? Number(err.pos[1]) : start + 1;
   const linePos = Array.isArray(err.linePos) && err.linePos[0] ? err.linePos[0] : null;
   const from = linePos ? offsetOfLineCol(text, linePos.line, linePos.col) : start;
-  const { line, col } = lineColOfOffset(text, from);
-  return { from, to: Math.max(from + 1, Number(end) || from + 1), line, col, message: `YAML 语法错误:${cleanParserMessage(err.message, 'YAML 语法错误')}` };
+  // 同 JSON:未闭合 flow(如 `ports: [80`)的 err.pos[1] 会等于 len+1,
+  // 直接透传就让底栏跳转越界崩溃。统一走 diag() 钳到 [0, len]。
+  return diag(text, from, Number.isFinite(end) ? end : from + 1, `YAML 语法错误:${cleanParserMessage(err.message, 'YAML 语法错误')}`);
 }
 
 /// 实时诊断:返回诊断数组(空数组 = 语法正常;该语言不做校验时同样返回空数组)。
@@ -341,7 +344,11 @@ export function formatDocument(lang, text) {
   if (meta.check === 'json') {
     try {
       const value = JSON.parse(src);
-      return { ok: true, text: withTrailingNewline(JSON.stringify(value, null, 2), src) };
+      const out = withTrailingNewline(JSON.stringify(value, null, 2), src);
+      // 已经是规范格式就别再产生一次内容相同的事务(否则 Shift+Alt+F 会把
+      // 一次空改动塞进撤销栈,用户 Cmd/Ctrl+Z 需要多按一次才能回到真实改动)
+      if (out === src) return { ok: true, text: out, unchanged: true };
+      return { ok: true, text: out };
     } catch (e) {
       const d = jsonDiagnostic(src, e);
       return { ok: false, error: d.message, line: d.line, col: d.col, from: d.from };

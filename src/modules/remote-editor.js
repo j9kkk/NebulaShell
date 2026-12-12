@@ -13,7 +13,7 @@
 //
 // 交互壳(弹窗、焦点、Esc)复用 core.js 的全局实现,不自定义焦点环/边框/圆角。
 
-import { EditorState, Compartment } from '@codemirror/state';
+import { EditorState, Compartment, StateEffect, StateField } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
@@ -74,7 +74,7 @@ export const ed = {
   loading: false,
   // offset = 当前命中的字符偏移(index 只给 x/N 计数用);seq = 加载代次,
   // 用来丢弃「关窗/换文件之后才回来」的迟到响应
-  find: { query: '', hits: [], index: -1, offset: -1, anchor: 0 },
+  find: { query: '', hits: [], index: -1, offset: -1, anchor: 0, rev: 0 },
   diagnostics: [],
   seq: 0,
   lines: 0,
@@ -266,7 +266,7 @@ const nebulaHighlight = HighlightStyle.define([
 const nebulaTheme = EditorView.theme({
   '&': { height: '100%', fontSize: 'var(--fs-sm)', color: 'var(--text)', backgroundColor: 'transparent' },
   '&.cm-focused': { outline: 'none' },
-  '.cm-scroller': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', lineHeight: '20px' },
+  '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '20px' },
   '.cm-content': { padding: '8px 0', caretColor: 'var(--accent)' },
   '.cm-line': { padding: '0 10px' },
   '.cm-gutters': { backgroundColor: 'transparent', color: 'var(--muted)', border: 'none', paddingLeft: '4px' },
@@ -277,6 +277,10 @@ const nebulaTheme = EditorView.theme({
   '.cm-cursor, &.cm-focused .cm-cursor': { borderLeftColor: 'var(--accent)' },
   '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: 'var(--active-bg)', outline: 'none' },
   '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--warn) 26%, transparent)' },
+  // 页内查找的全部命中(不区分大小写的字面量)与「当前命中」:普通命中淡黄底,
+  // 当前命中加 accent 描边,避免只剩一处选区、其余命中看不见(旧版 textarea 的体验)
+  '.cm-find-match': { backgroundColor: 'color-mix(in srgb, var(--warn) 20%, transparent)', borderRadius: '2px' },
+  '.cm-find-match-current': { backgroundColor: 'color-mix(in srgb, var(--warn) 34%, transparent)', boxShadow: '0 0 0 1px var(--accent)', borderRadius: '2px' },
   '.cm-tooltip': { backgroundColor: 'var(--panel)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 'var(--radius-xs)' },
   '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--active-bg)', color: 'var(--text)' },
   '.cm-panels': { backgroundColor: 'var(--panel)', color: 'var(--text)' },
@@ -285,18 +289,40 @@ const nebulaTheme = EditorView.theme({
 
 /// 缩进参考线:每个缩进单位(2 空格)边界画一条竖线。只取可见区间,
 /// 所以打开几万行的配置也不会为整篇建装饰。
+///
+/// 计算一行里各级参考线应落在哪个「字符偏移」(相对行首)。关键点:
+///  - 只遍历**前导空白**,把「视觉列」映射回字符偏移,所以参考线绝不会
+///    套到正文字符上(旧实现 `at = from + k - 1` 在 `\t\t\tdeep` 上会把
+///    线画到首个正文字母 `d` 上);
+///  - 首级也要画(旧实现从 `k = step` 起,2 空格缩进整行一条线都没有);
+///  - 制表符按 tabSize(=2) 展开,边界 0/2/4… 恰好落在各制表符起点。
+export function indentGuideColumns(text, step = 2) {
+  const out = [];
+  const at = []; // 视觉列 → 前导空白字符的偏移
+  let visual = 0;
+  let i = 0;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+    at[visual] = i;
+    visual += text[i] === '\t' ? step : 1;
+    i += 1;
+  }
+  for (let k = 0; k < visual; k += step) {
+    if (at[k] !== undefined) out.push(at[k]);
+  }
+  return out;
+}
+
 const guideMark = Decoration.mark({ class: 'cm-indent-guide' });
 
 function buildGuides(v) {
   const items = [];
-  const step = 2;
+  const docLen = v.state.doc.length;
   for (const range of v.visibleRanges) {
     let pos = range.from;
-    while (pos <= range.to) {
+    while (pos <= range.to && pos <= docLen) {
       const line = v.state.doc.lineAt(pos);
-      const lead = (/^[ \t]*/.exec(line.text) || [''])[0].replace(/\t/g, '  ').length;
-      for (let k = step; k < lead; k += step) {
-        const at = line.from + k - 1;
+      for (const col of indentGuideColumns(line.text)) {
+        const at = line.from + col;
         if (at >= line.to) break;
         items.push(guideMark.range(at, at + 1));
       }
@@ -345,13 +371,66 @@ function classifyScalars(v) {
 
 const scalarClasses = ViewPlugin.fromClass(
   class {
-    constructor(v) { this.decorations = classifyScalars(v); }
+    constructor(v) { this.lang = ed.lang; this.decorations = this.build(v); }
+    build(v) {
+      // 只有 YAML 需要这层再分类;其余语言(含切回 plaintext)一律清空,
+      // 否则手动切语言会留下上一门语言的标量高亮
+      return ed.lang === 'yaml' ? classifyScalars(v) : Decoration.none;
+    }
     update(u) {
-      if (u.docChanged || u.viewportChanged) this.decorations = classifyScalars(u.view);
+      // 语言切换靠 reconfigure 事务触发,不带 docChanged/viewportChanged;
+      // 必须比对 ed.lang,否则 plaintext→yaml 标量不着色、yaml→plaintext 残留
+      if (u.docChanged || u.viewportChanged || ed.lang !== this.lang) {
+        this.lang = ed.lang;
+        this.decorations = this.build(u.view);
+      }
     }
   },
   { decorations: (v) => v.decorations },
 );
+
+/// 页内查找的全部命中高亮:普通命中 .cm-find-match,当前命中 .cm-find-match-current。
+/// 旧版 textarea 只在选区留住一处命中,其余命中看不见;这里用 CM6 装饰补齐。
+/// 命中集合直接由 `findAll`(不区分大小写字面量)从当前文档现算,不依赖
+/// ed.find.hits,避免「打字后 hits 已更新、装饰却用旧值」的时序问题。
+const findMatchMark = Decoration.mark({ class: 'cm-find-match' });
+const findCurrentMark = Decoration.mark({ class: 'cm-find-match-current' });
+
+function buildFindDecorations(v) {
+  const { query, offset } = ed.find;
+  if (!query) return Decoration.none;
+  const text = v.state.doc.toString();
+  const len = v.state.doc.length;
+  const items = [];
+  for (const i of findAll(text, query)) {
+    if (items.length >= 2000) break; // 极端长文档防止一次性塞爆装饰
+    const to = Math.min(i + query.length, len);
+    if (to <= i) continue;
+    items.push((i === offset ? findCurrentMark : findMatchMark).range(i, to));
+  }
+  return Decoration.set(items, true);
+}
+
+const findHighlights = ViewPlugin.fromClass(
+  class {
+    constructor(v) { this.rev = ed.find.rev || 0; this.decorations = buildFindDecorations(v); }
+    update(u) {
+      const rev = ed.find.rev || 0;
+      // 查找条里敲字只改 ed.find(不带 docChanged/viewportChanged),靠 rev 触发
+      if (u.docChanged || u.viewportChanged || rev !== this.rev) {
+        this.rev = rev;
+        this.decorations = buildFindDecorations(u.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations },
+);
+
+/// 改写查找态后必须 bump:自增 rev 并投一次空事务,触发 findHighlights 重建。
+function bumpFind() {
+  ed.find.rev = (ed.find.rev || 0) + 1;
+  if (view) view.dispatch({});
+}
 
 function baseExtensions() {
   return [
@@ -372,6 +451,7 @@ function baseExtensions() {
     lintGutter(),
     indentGuides,
     scalarClasses,
+    findHighlights,
     syntaxHighlighting(nebulaHighlight),
     nebulaTheme,
     EditorState.tabSize.of(2),
@@ -425,6 +505,12 @@ function selectionMain() {
 }
 
 function setSelection(from, to = from, scroll = false) {
+  // 防御性钳位:诊断区间来自解析器,即便上层已钳到 [0,len],这里再钳一次,
+  // 保证 CM6 的 setSelection 永远不抛 `Selection points outside of document`
+  const len = docText().length;
+  const clamp = (n) => { const v = Number(n); return Number.isFinite(v) ? Math.max(0, Math.min(v, len)) : 0; };
+  from = clamp(from);
+  to = clamp(to);
   if (view) {
     view.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: scroll });
     return;
@@ -576,6 +662,15 @@ function renderLint(note = '') {
 
 let lintTimer = 0;
 
+/// 清理挂起的「静置后校验」定时器:换文件/关窗后它再触发就是多余的,
+/// 甚至会用旧代次的内容跑一次校验。reset()/forceClose() 都要收。
+function clearLintTimer() {
+  if (lintTimer) {
+    clearTimeout(lintTimer);
+    lintTimer = 0;
+  }
+}
+
 function validate() {
   const meta = languageMeta(ed.lang);
   const src = docText();
@@ -629,11 +724,15 @@ function jumpToHit(i) {
   const q = ed.find.query;
   if (!q || i < 0) {
     ed.find.index = -1;
+    ed.find.offset = -1;
+    bumpFind(); // 清掉旧的「当前命中」高亮
     renderFindHits();
     return;
   }
   ed.find.index = hitOrdinal(ed.find.hits, i);
   ed.find.offset = i;
+  // 先自增 rev 再设选区:让同一次选区事务就带上新 rev,一次重建到位
+  ed.find.rev = (ed.find.rev || 0) + 1;
   setSelection(i, i + q.length, true);
   renderCursor();
   renderFindHits();
@@ -648,7 +747,8 @@ function openFind(show = true) {
   if (!show) {
     bar.classList.add('hidden');
     if (field) field.value = '';
-    ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: ed.find.anchor };
+    ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: ed.find.anchor, rev: (ed.find.rev || 0) + 1 };
+    if (view) view.dispatch({}); // 清掉查找高亮
     renderFindHits();
     return;
   }
@@ -666,7 +766,8 @@ function runFind(back = false) {
   const field = $('#remote-editor-find-input');
   const query = field?.value || '';
   if (!query) {
-    ed.find = { ...ed.find, query: '', hits: [], index: -1, offset: -1 };
+    ed.find = { ...ed.find, query: '', hits: [], index: -1, offset: -1, rev: (ed.find.rev || 0) + 1 };
+    if (view) view.dispatch({}); // 清空查找高亮
     renderFindHits();
     return;
   }
@@ -738,6 +839,7 @@ function jumpToFirstDiagnostic() {
 /* ---------------- 生命周期 ---------------- */
 
 function reset() {
+  clearLintTimer();
   ed.baseline = '';
   ed.baselineEol = 'lf';
   ed.sha256 = '';
@@ -750,7 +852,7 @@ function reset() {
   ed.loading = false;
   ed.lines = 0;
   ed.diagnostics = [];
-  ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: 0 };
+  ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: 0, rev: 0 };
   loadDocument('');
   setEditable(false);
   const el = input();
@@ -778,7 +880,7 @@ function applyLoaded(r) {
   ed.dirty = false;
   ed.lines = 0;
   // 重新加载/重开都清掉旧的查找态:search 命中是旧内容的偏移,不清会指错位置
-  ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: 0 };
+  ed.find = { query: '', hits: [], index: -1, offset: -1, anchor: 0, rev: 0 };
   const bar = $('#remote-editor-find');
   if (bar) bar.classList.add('hidden');
   const field = $('#remote-editor-find-input');
@@ -817,6 +919,7 @@ function guardClose() {
 }
 
 function forceClose() {
+  clearLintTimer();
   ed.dirty = false;
   ed.saving = false;
   setModalDismissHandler(MODAL_ID, null);
