@@ -6,9 +6,9 @@
 //
 // 断言:
 // 1) #ai-model-menu 定宽 220px;菜单打开后 high↔xhigh 往返两次,
-//    菜单 / .ai-reasoning-slider-wrap / .ai-reasoning-track / 刻度的 rect 变化 ≤0.5 CSS px;
-// 2) 刻度只有等间距可访问圆点(可见文本为空,aria-label/title 带显示名),
-//    轨道与滑块节点不重建,键盘仍可操作;
+//    菜单 / .ai-reasoning-slider-wrap / .ai-reasoning-track 的 rect 变化 ≤0.5 CSS px;
+// 2) 滑轨单独承担档位语义:底部圆点按钮已移除,DOM/样式都不再出现,
+//    轨道与滑块节点不重建,鼠标点轨道与方向键两条路径都能切档;
 // 3) 长中文显示名不撑开菜单,当前值区域单行省略且 title 给全文;
 // 4) 配置弹窗每档一行「只读 key + 可编辑显示名」:取消/Esc 丢弃草稿,保存才提交 labels,
 //    option.value 与 mapping 不被翻译,手动新增档位补上默认映射;
@@ -248,11 +248,6 @@ const GEO = () => {
   const slider = document.querySelector('#ai-reasoning-slider');
   const label = document.querySelector('#ai-reasoning-label');
   const wrap = document.querySelector('#ai-reasoning-slider-wrap');
-  const ticks = [...document.querySelectorAll('#ai-reasoning-ticks .ai-reasoning-tick')];
-  const dotStyle = (el) => {
-    const s = getComputedStyle(el, '::before');
-    return { width: parseFloat(s.width), height: parseFloat(s.height), background: s.backgroundColor };
-  };
   const wrapW = wrap ? wrap.getBoundingClientRect().width : 0;
   const maxPaint = document.querySelector('.ai-reasoning-max-paint');
   const mp = maxPaint ? getComputedStyle(maxPaint) : null;
@@ -264,7 +259,11 @@ const GEO = () => {
     wrap: box('#ai-reasoning-slider-wrap'),
     track: box('.ai-reasoning-track'),
     thumb: box('.ai-reasoning-thumb'),
-    ticksBox: box('#ai-reasoning-ticks'),
+    sliderPresent: !!slider,
+    ticksPresent: !!document.querySelector('#ai-reasoning-ticks') || document.querySelectorAll('.ai-reasoning-tick').length > 0,
+    sliderFocusVisible: !!slider && slider.matches(':focus-visible'),
+    sliderTabIndex: slider ? slider.tabIndex : null,
+    levelCount: slider ? Number(slider.max) + 1 : 0,
     value: slider?.value ?? null,
     max: slider?.max ?? null,
     ariaValueText: slider?.getAttribute('aria-valuetext') ?? null,
@@ -299,30 +298,22 @@ const GEO = () => {
       return window.__trackRef === el && el.isConnected;
     })(),
     wrapWidth: wrapW,
-    stops: ticks.map((t, i) => {
-      const r = t.getBoundingClientRect();
-      const s = dotStyle(t);
-      return {
-        index: i,
-        key: t.dataset.key,
-        text: t.textContent,
-        ariaLabel: t.getAttribute('aria-label'),
-        title: t.title,
-        current: t.getAttribute('aria-current'),
-        dotW: s.width,
-        dotH: s.height,
-        dotBg: s.background,
-        center: r.left + r.width / 2,
-        expectedCenter: wrapW > 0 ? wrap.getBoundingClientRect().left + 11 + (wrapW - 22) * i / (ticks.length - 1) : null,
-      };
-    }),
+    // 面板底部不再有档位圆点:这里顺带记下菜单可见高度,删掉一行后
+    // 不能出现「留白贴死分隔线 / 面板被裁」的塌缩。
+    reasoningHeight: (() => {
+      const el = document.querySelector('#ai-model-reasoning');
+      return el ? el.getBoundingClientRect().height : 0;
+    })(),
+    // 当前档位的完整文案层级:滑块 aria-valuetext 必须与顶部档位文字一致
+    sliderMin: slider?.min ?? null,
+    sliderStep: slider?.step ?? null,
   };
 };
 
 const dims = ['left', 'top', 'right', 'bottom', 'width', 'height'];
 function geometryDrift(samples) {
   const rows = [];
-  for (const key of ['menu', 'wrap', 'track', 'ticksBox']) {
+  for (const key of ['menu', 'wrap', 'track']) {
     for (const dim of dims) {
       const values = samples.map((s) => s[key]?.[dim]).filter((v) => typeof v === 'number');
       if (values.length !== samples.length) continue;
@@ -394,6 +385,49 @@ async function main() {
     await page.keyboard.press(key);
     await page.waitForTimeout(90);
   };
+  // 档位切到第 idx 档(0 起):圆点按钮移除后,键盘方向键是确定性路径,
+  // 每次按一下原生 range 自己走一步 input → 与用户操作同一条通路。
+  const setLevelOn = (pg) => async (idx) => {
+    await pg.locator('#ai-reasoning-slider').focus();
+    for (let guard = 0; guard < 12; guard += 1) {
+      const cur = Number(await pg.locator('#ai-reasoning-slider').inputValue());
+      if (cur === idx) break;
+      await pg.keyboard.press(cur < idx ? 'ArrowRight' : 'ArrowLeft');
+      await pg.waitForTimeout(60);
+    }
+    await pg.waitForTimeout(60);
+    return Number(await pg.locator('#ai-reasoning-slider').inputValue());
+  };
+  const setLevel = setLevelOn(page);
+  // 点滑轨切档(鼠标路径):按档位停靠点坐标点轨道,滑块直径 22px,行程 = 100% - 22px
+  const clickStop = async (idx) => {
+    const slider = page.locator('#ai-reasoning-slider');
+    const box = await slider.boundingBox();
+    const max = Number(await slider.getAttribute('max'));
+    const x = 11 + (box.width - 22) * (idx / (max || 1));
+    await slider.click({ position: { x: Math.min(Math.max(x, 1), box.width - 1), y: box.height / 2 } });
+    await page.waitForTimeout(140);
+  };
+  // 逐档读回首尾并收集档位文案:index 顺序与 levels 一致
+  const readLevelsOn = (pg) => async () => {
+    const max = Number(await pg.locator('#ai-reasoning-slider').getAttribute('max'));
+    const set = setLevelOn(pg);
+    const out = [];
+    for (let idx = 0; idx <= max; idx += 1) {
+      await set(idx);
+      out.push(await pg.evaluate(() => {
+        const slider = document.querySelector('#ai-reasoning-slider');
+        return {
+          value: slider?.value ?? null,
+          ariaValueText: slider?.getAttribute('aria-valuetext') ?? null,
+          labelText: document.querySelector('#ai-reasoning-label')?.textContent ?? '',
+          fillWidthPx: parseFloat(getComputedStyle(document.querySelector('.ai-reasoning-track'), '::before').width || '0'),
+        };
+      }));
+    }
+    return out;
+  };
+  const readLevels = readLevelsOn(page);
 
   try {
     await page.goto(url, { waitUntil: 'load' });
@@ -423,8 +457,8 @@ async function main() {
     }
     const drift = geometryDrift(samples);
     const worst = drift.reduce((acc, r) => (r.span > acc.span ? r : acc), { span: 0, element: null, dim: null });
-    check('high↔xhigh 往返两次:菜单/滑轨容器/轨道/刻度 rect 漂移 ≤0.5 CSS px',
-      drift.length >= 20 && drift.every((r) => r.span <= 0.5),
+    check('high↔xhigh 往返两次:菜单/滑轨容器/轨道 rect 漂移 ≤0.5 CSS px',
+      drift.length >= 18 && drift.every((r) => r.span <= 0.5),
       `样本 ${samples.length} 组 × ${drift.length} 维,最大漂移 ${worst.element ?? '无'}.${worst.dim ?? ''}=${worst.span}px;`
       + `菜单宽 ${samples.map((s) => s.menu.width.toFixed(2)).join('/')},容器宽 ${samples.map((s) => s.wrap.width.toFixed(2)).join('/')},`
       + `轨道宽 ${samples.map((s) => s.track.width.toFixed(2)).join('/')}`);
@@ -449,20 +483,19 @@ async function main() {
       switchEdges.every((d) => d <= 0.5),
       `每帧误差(px)=${switchEdges.join('/')} (trackLeft+fillRight vs thumbCenter)`);
     const allLevelEdges = [];
-    for (const key of ['disabled', 'low', 'medium', 'high', 'xhigh']) {
-      await page.locator(`#ai-reasoning-ticks .ai-reasoning-tick[data-key="${key}"]`).click();
-      await page.waitForTimeout(90);
+    for (let idx = 0; idx < geo.levelCount; idx += 1) {
+      await setLevel(idx);
       const g = await page.evaluate(GEO);
-      allLevelEdges.push({ key, value: g.value, delta: Number(edgeDelta(g).toFixed(3)) });
+      allLevelEdges.push({ idx, value: g.value, delta: Number(edgeDelta(g).toFixed(3)) });
     }
     check('所有档位:轨道进度边沿与球心误差 ≤0.5 CSS px',
       allLevelEdges.every((e) => e.delta <= 0.5),
       JSON.stringify(allLevelEdges));
 
-    // ---------- 2) 显示名 / aria / 刻度圆点 ----------
+    // ---------- 2) 显示名 / aria / 底部不再有圆点 ----------
     const xhigh = samples[2];
     // 回到最高档再截图:验证「最高档渐变 + 自定义名」的稳定态
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').click();
+    await setLevel(4);
     await page.waitForTimeout(120);
     await snap('01-menu-xhigh-custom-label');
     check('自定义显示名出现在当前值区域与 aria-valuetext',
@@ -471,33 +504,33 @@ async function main() {
     check('最高档徽标同步显示自定义名', xhigh.badgeText === '超高', `badge=${xhigh.badgeText}`);
     check('短自定义名在当前值区域完整显示(不被快捷键徽章挤成省略)',
       xhigh.labelClipped === false, `clipped=${xhigh.labelClipped} text=${xhigh.labelText}`);
-    check('刻度数量 = 档位数量,全部无可见文本,只有可访问名称',
-      xhigh.stops.length === 5 && xhigh.stops.every((s) => s.text === '' && /，选择档位$/.test(s.ariaLabel || '')),
-      JSON.stringify(xhigh.stops.map((s) => [s.key, s.text, s.ariaLabel])));
-    check('刻度圆点可见且当前档位更大',
-      xhigh.stops.every((s) => s.dotW >= 6 && s.dotH >= 6)
-      && xhigh.stops.filter((s) => s.current === 'true').length === 1
-      && xhigh.stops.find((s) => s.current === 'true').dotW === 8,
-      JSON.stringify(xhigh.stops.map((s) => [s.key, s.dotW, s.current])));
-    check('刻度圆点等间距落在滑块停靠点上',
-      xhigh.stops.every((s) => near(s.center, s.expectedCenter, 0.5)),
-      JSON.stringify(xhigh.stops.map((s) => [s.key, Number((s.center - s.expectedCenter).toFixed(2))])));
-    check('xhigh 刻度的显示名来自 labels(不是原始 key)', xhigh.stops[4].ariaLabel === '超高，选择档位', xhigh.stops[4].ariaLabel);
+    check('思考强度面板不再渲染底部圆点按钮(与渐变滑块重复)',
+      xhigh.ticksPresent === false && xhigh.sliderPresent === true,
+      `ticksPresent=${xhigh.ticksPresent} slider=${xhigh.sliderPresent}`);
+    check('滑块仍暴露完整档位语义(min/step/档位数/aria-valuetext)',
+      xhigh.sliderMin === '0' && xhigh.sliderStep === '1' && xhigh.levelCount === 5
+      && xhigh.ariaValueText === xhigh.labelText,
+      `min=${xhigh.sliderMin} step=${xhigh.sliderStep} levels=${xhigh.levelCount} aria=${xhigh.ariaValueText} label=${xhigh.labelText}`);
+    check('移除圆点后档位区高度收敛(留白仍在,没塌到分隔线上)',
+      xhigh.reasoningHeight > 0 && xhigh.reasoningHeight < 140,
+      `section=${xhigh.reasoningHeight.toFixed(2)}px sliderWrap=${xhigh.wrap.height.toFixed(2)}px`);
     check('轨道/滑块节点没被重建(不丢节点)', xhigh.trackNodes === 1 && xhigh.sliderNodes === 1 && xhigh.trackIdentity === true,
       `trackNodes=${xhigh.trackNodes} identity=${xhigh.trackIdentity}`);
 
-    // 点刻度也能切档(鼠标路径),且键盘仍可操作
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="high"]').click();
-    await page.waitForTimeout(90);
+    // 键鼠两条路径都能切档:轨道点击 + 聚焦后方向键
+    await clickStop(3);
     const afterClick = await page.evaluate(GEO);
-    check('点刻度切档:回到 high 并保持几何不变',
+    check('点滑轨切档:回到 high 并保持几何不变',
       afterClick.value === '3' && afterClick.labelText === '高'
       && near(afterClick.wrap.width, xhigh.wrap.width) && near(afterClick.track.width, xhigh.track.width) && near(afterClick.menu.width, 220),
       `value=${afterClick.value} wrap=${afterClick.wrap.width}`);
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').focus();
-    await page.keyboard.press('Enter');
+    await page.locator('#ai-reasoning-slider').focus();
+    await page.keyboard.press('ArrowRight');
     await page.waitForTimeout(90);
-    check('刻度键盘可操作(聚焦后回车切档)', (await page.evaluate(GEO)).value === '4');
+    const afterKey = await page.evaluate(GEO);
+    check('滑块键盘可操作(聚焦后方向键切档)且焦点环走全局规则',
+      afterKey.value === '4' && afterKey.sliderFocusVisible === true && afterKey.sliderTabIndex === 0,
+      `value=${afterKey.value} focusVisible=${afterKey.sliderFocusVisible} tabIndex=${afterKey.sliderTabIndex}`);
     check('全程无脚本异常(运行时)', pageErrors.length === 0, pageErrors.join(' | '));
 
     // 最高档粒子必须静止:这条必须在「正常动效偏好」下验证 ——
@@ -516,7 +549,7 @@ async function main() {
       await motionPage.waitForSelector('#ai-model-trigger:visible');
       await motionPage.locator('#ai-model-trigger').click();
       await motionPage.waitForSelector('#ai-model-menu:not(.hidden)');
-      await motionPage.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="xhigh"]').click();
+      await setLevelOn(motionPage)(4);
       await motionPage.waitForTimeout(360);
       const sampleParticles = () => motionPage.evaluate(() => {
         const wrap = document.querySelector('#ai-reasoning-slider-wrap');
@@ -757,8 +790,8 @@ async function main() {
       && modal.rows.every((r) => r.key === r.inputKey && r.ariaLabel === `${r.key} 的显示名`)
       && modal.rows.map((r) => r.key).join(',') === 'disabled,low,medium,high,xhigh',
       JSON.stringify(modal.rows.map((r) => [r.key, r.value, r.placeholder])));
-    check('显示名输入框回填已保存的自定义名,占位符是回退名',
-      modal.rows[4].value === '超高' && modal.rows[4].placeholder === 'xhigh'
+    check('显示名输入框回填已保存的自定义名,占位符是留空时的内置名',
+      modal.rows[4].value === '超高' && modal.rows[4].placeholder === '超高'
       && modal.rows[3].value === '' && modal.rows[3].placeholder === '高',
       `xhigh=${modal.rows[4].value}/${modal.rows[4].placeholder} high=${modal.rows[3].value}/${modal.rows[3].placeholder}`);
     check('默认档位下拉:option.value 仍是内部 key,文本用显示名',
@@ -848,18 +881,18 @@ async function main() {
     await page.waitForSelector('#ai-model-trigger:visible');
     await page.waitForTimeout(150);
     await openMenu();
-    const restored = await page.evaluate(GEO);
+    const restored = await readLevels();
     check('保存后 reload 读回新增档位与已提交的显示名',
-      restored.stops.length === 7
-      && restored.stops.some((s) => s.key === 'review-new' && s.ariaLabel === 'review-new，选择档位')
-      && restored.stops.some((s) => s.key === 'max')
-      && restored.stops.find((s) => s.key === 'xhigh')?.ariaLabel === '极高档，选择档位',
-      JSON.stringify(restored.stops.map((s) => [s.key, s.ariaLabel])));
+      restored.length === 7
+      && restored[6].ariaValueText === 'review-new'
+      && restored[4].ariaValueText === '极高档'
+      && restored.every((l) => typeof l.ariaValueText === 'string' && l.ariaValueText.length > 0),
+      JSON.stringify(restored.map((l) => [l.value, l.ariaValueText])));
     // ---------- 5b) 自定义显示名出现在请求摘要(响应元信息行)与切档 toast ----------
     // 摘要行是「请求实际用的档位名」的展示点:先切到 high,再用快捷键循环到 xhigh,
     // toast 应显示自定义名;随后用 xhigh 发一条消息,元信息行必须是「思考:极高档」,
     // 而请求参数仍是内部 key。
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="high"]').click();
+    await setLevel(3);
     await page.waitForTimeout(120);
     await page.keyboard.press('Control+Shift+Alt+e');
     await page.waitForTimeout(160);
@@ -891,7 +924,7 @@ async function main() {
       JSON.stringify({ effort: summaryChat?.payload?.ai?.reasoningEffort, params: summaryChat?.payload?.ai?.reasoningParams }));
 
     await openMenu();
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="review-new"]').click();
+    await setLevel(6);
     await page.waitForTimeout(120);
     const picked = await page.evaluate(GEO);
     check('新增档位 review-new 可被选中,显示名回退为内部 key',
@@ -960,9 +993,9 @@ async function main() {
     await page.waitForSelector('#ai-model-trigger:visible');
     await page.waitForTimeout(150);
     await openMenu();
-    const repairedTicks = await page.evaluate(() => [...document.querySelectorAll('#ai-reasoning-ticks .ai-reasoning-tick')].map((t) => t.dataset.key));
-    check('刷新后修复过的新增档位仍在档位表里', repairedTicks.includes('repair-case'), JSON.stringify(repairedTicks));
-    await page.locator('#ai-reasoning-ticks .ai-reasoning-tick[data-key="repair-case"]').click();
+    const repairedLevels = await readLevels();
+    check('刷新后修复过的新增档位仍在档位表里', repairedLevels.some((l) => l.ariaValueText === 'repair-case'), JSON.stringify(repairedLevels.map((l) => l.ariaValueText)));
+    await setLevel(repairedLevels.findIndex((l) => l.ariaValueText === 'repair-case'));
     await page.waitForTimeout(120);
     await closeMenu();
     await page.locator('#ai-input').fill('映射修复回归:选中修复后新增的档位发一条消息');

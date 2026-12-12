@@ -19,6 +19,7 @@ class Element {
     this.style = {};
     this.offsetWidth = 420;
     this.offsetHeight = 100;
+    this.scrollTop = 0;
     this.getBoundingClientRect = () => ({ top: 1200, bottom: 1226, left: 1600, right: 1626 });
     this.classes = new Set();
     this.classList = {
@@ -32,8 +33,11 @@ class Element {
       },
     };
   }
-  set innerHTML(value) { this.html = value; this.children = []; this.elements.clear(); }
+  set innerHTML(value) { this.html = value; this.children = []; this.elements.clear(); this.scrollTop = 0; }
   get innerHTML() { return this.html || ''; }
+  // 行是真实子节点,className 必须落进 classes:selected 断言与增量同步都靠它
+  set className(value) { this.classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
+  get className() { return [...this.classes].join(' '); }
   // 可见性桩:窄窗格容器查询会把低频按钮收进 ⋯,折叠判定读的就是 getClientRects()。
   getClientRects() { return this.visible === false ? [] : [this.getBoundingClientRect()]; }
   appendChild(child) { child.remove(); child.parentElement = this; this.children.push(child); return child; }
@@ -54,8 +58,17 @@ class Element {
   }
   replaceChildren(...children) { this.children = children; }
   querySelector(selector) {
+    // 行必须是真实子节点:桩不能凭空造,否则 renderFileList 会以为列表里
+    // 还有行,「用 scroll 留底值还原滚动位置」的分支永远测不到。
+    if (selector.startsWith('.file-row')) return this.children.find((c) => c.classes.has('file-row')) || null;
     if (!this.elements.has(selector)) this.elements.set(selector, new Element());
     return this.elements.get(selector);
+  }
+  querySelectorAll(selector) {
+    if (selector === '.file-row[data-name]') {
+      return this.children.filter((c) => c.classes.has('file-row') && typeof c.dataset.name === 'string');
+    }
+    return [];
   }
   addEventListener(name, callback) { this.listeners.set(name, callback); }
   setAttribute() {}
@@ -695,6 +708,40 @@ test('invertSelection swaps selection against current entries', async () => {
   // 空选 → 反选 = 全选
   h.module.invertSelection(pane);
   assert.equal(pane.selectedNames.length, 3);
+});
+
+test('同目录重绘保住 .file-list 滚动位置:选中/后台刷新不回顶部,换目录才归零', async () => {
+  const entries = Array.from({ length: 34 }, (_, i) => ({ name: `f${String(i).padStart(2, '0')}.txt`, dir: false, size: i }));
+  const h = await harness('sftp', { invoke: async (channel, payload) => (channel === 'sftp:list' ? { path: payload.path, entries } : []) });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  const box = pane.el.querySelector('.file-list');
+  const rows = () => box.children.filter((c) => c.classes.has('file-row') && typeof c.dataset.name === 'string');
+  await h.module.loadFileDir(pane, '/d');
+  assert.equal(rows().length, entries.length);
+
+  box.scrollTop = 240;
+  const firstRow = rows()[0];
+  // 单击 / ⌘ 多选 / Shift 区间只增量切 selected,不重建行节点:v0.14 验收里
+  // 「滚到中段单击一下跳回顶部」的根因就是这里走了整格重建。
+  h.module.selectEntries(pane, pane.entries[5], 5, {});
+  assert.equal(box.scrollTop, 240, '单击后滚动位置不变');
+  assert.equal(rows()[0], firstRow, '选中不该重建行节点');
+  assert.equal(JSON.stringify(rows().filter((r) => r.classes.has('selected')).map((r) => r.dataset.name)), JSON.stringify(['f05.txt']));
+  h.module.selectAllEntries(pane);
+  assert.equal(box.scrollTop, 240, '全选后滚动位置不变');
+  assert.equal(rows().filter((r) => r.classes.has('selected')).length, entries.length);
+  h.module.invertSelection(pane);
+  assert.equal(box.scrollTop, 240, '反选后滚动位置不变');
+  assert.equal(rows().filter((r) => r.classes.has('selected')).length, 0);
+
+  // 同目录强制刷新(刷新按钮/写操作后):写占位符会清空行,重绘后仍要还原
+  box.scrollTop = 240;
+  await h.module.loadFileDir(pane, '/d', { force: true });
+  assert.equal(box.scrollTop, 240, '同目录刷新后滚动位置还原');
+  // 切到别的目录才归零
+  await h.module.loadFileDir(pane, '/other');
+  assert.equal(box.scrollTop, 0, '换目录应回到顶部');
 });
 
 test('SFTP .fp-more 宽/窄屏互斥:菜单项与可见工具栏按钮交集严格为 0', async () => {

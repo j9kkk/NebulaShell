@@ -55,6 +55,10 @@ export function createFilePaneState() {
     statusText: '',
     lastSessionId: null,
     reqGen: 0,
+    // 列表渲染记忆:上次渲染的目录与最近滚动位置 —— 同目录重绘据此还原
+    // scrollTop(选中态/后台刷新都不该把用户滚到的位置顶回顶部)。
+    _renderedCwd: null,
+    _listScrollTop: 0,
     renameMode: null,
     chmodTarget: null,
     mkdirTarget: null,
@@ -206,7 +210,7 @@ export function buildFilePane(pane) {
     if (total > 0 && picked === total) {
       pane.selectedNames = [];
       pane.anchorIdx = null;
-      renderFileList(pane);
+      syncFileSelection(pane);
     } else {
       selectAllEntries(pane);
     }
@@ -383,14 +387,14 @@ export function selectEntries(pane, en, idx, e) {
     pane.selectedNames = [en.name];
     pane.anchorIdx = idx;
   }
-  renderFileList(pane);
+  syncFileSelection(pane);
 }
 
 export function selectAllEntries(pane) {
   if (!pane) return;
   pane.selectedNames = pane.entries.map((x) => x.name);
   pane.anchorIdx = null;
-  renderFileList(pane);
+  syncFileSelection(pane);
 }
 
 /// 反选:选中集与当前目录条目互换(`..` 行本就不在 selectedNames 语义内)
@@ -399,7 +403,19 @@ export function invertSelection(pane) {
   const set = new Set(pane.selectedNames || []);
   pane.selectedNames = pane.entries.map((x) => x.name).filter((n) => !set.has(n));
   pane.anchorIdx = null;
-  renderFileList(pane);
+  syncFileSelection(pane);
+}
+
+/// 选中集变化就地同步行的 `.selected` 类,不重建 DOM。
+/// renderFileList 里 `box.innerHTML = ''` 会把 `.file-list` 的 scrollTop
+/// 归零 —— 滚动后单击 / ⌘ 多选 / Shift 区间 / 右键 / 全选 / 反选都会跳回顶部。
+function syncFileSelection(pane) {
+  const box = q(pane, '.file-list');
+  if (!box) return renderFileList(pane);
+  const set = new Set(pane.selectedNames || []);
+  for (const row of box.querySelectorAll('.file-row[data-name]')) {
+    row.classList.toggle('selected', set.has(row.dataset.name));
+  }
 }
 
 /// 当前选中的条目对象(按窗格当前 entries 解析,`..` 行不参与)
@@ -411,8 +427,14 @@ export function selectedEntryObjects(pane) {
 function renderFileList(pane) {
   const box = q(pane, '.file-list');
   if (!box) return;
-  box.innerHTML = '';
   const { cwd, entries } = pane;
+  // 同目录重绘(选中态/后台 SWR 刷新/传输进度)必须保住滚动位置:行还在时
+  // 读真实 scrollTop,已被「加载中…」占位符清空时用 scroll 监听留下的值;
+  // 只有切到别的目录才归零。
+  const sameDir = pane._renderedCwd === cwd;
+  const prevTop = !sameDir ? 0 : (box.querySelector('.file-row') ? box.scrollTop : (pane._listScrollTop || 0));
+  box.innerHTML = '';
+  pane._renderedCwd = cwd;
   const pathEl = q(pane, '.file-path');
   if (pathEl) {
     pathEl.value = cwd || '';
@@ -461,6 +483,8 @@ function renderFileList(pane) {
     box.appendChild(row);
   }
   if (!entries.length && cwd && !pane.loading) box.innerHTML = '<div class="file-empty">目录为空</div>';
+  box.scrollTop = prevTop;
+  pane._listScrollTop = box.scrollTop;
 }
 
 /* ---------------- 导航 ---------------- */
@@ -571,8 +595,12 @@ export async function loadFileDir(pane, dir, opts = {}) {
   pane.loading = true;
   pane.lastSessionId = s.sessionId;
   const list = q(pane, '.file-list');
-  // 加载提示只留列表区居中的一份
-  if (list) list.innerHTML = '<div class="file-empty">加载中…</div>';
+  // 加载提示只留列表区居中的一份;写占位符会清空行,先留底真实滚动值,
+  // 同目录重绘(renderFileList)据此还原,不让「刷新一下」把用户滚回顶部。
+  if (list) {
+    pane._listScrollTop = list.scrollTop;
+    list.innerHTML = '<div class="file-empty">加载中…</div>';
+  }
   pane.statusText = '';
   for (const sel of ['.fp-mkdir-row', '.fp-chmod-row']) q(pane, sel)?.classList.add('hidden');
   try {
