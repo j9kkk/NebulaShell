@@ -206,6 +206,17 @@ fn already_recording_message(name: &str) -> String {
     format!("该会话已在记录中（{}），请先停止当前录制再试", name)
 }
 
+/// `log:start` 的查重决策:只有**仍然活跃**(没写错、writer 还在)的条目才拒绝新录制。
+/// 写错后 `LogEntry::active()` 为 false 但条目仍留在 `state.logs` 里(前端此时已无
+/// 停止入口),若只看「表里有条目」就拒绝,该会话会被永久锁死;这种残留必须允许
+/// 清理后重建。(参数取 `(name, active)`,纯函数便于单测)
+fn duplicate_start_reason(existing: Option<(String, bool)>) -> Option<String> {
+    match existing {
+        Some((name, true)) => Some(already_recording_message(&name)),
+        _ => None,
+    }
+}
+
 fn log_entry_bytes<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &str) -> u64 {
     app.try_state::<AppState>()
         .and_then(|state| state.logs.lock().unwrap().get(sid).cloned())
@@ -1855,11 +1866,17 @@ pub async fn nebula_invoke(
                 )
             };
             let log_format_str = format.as_str();
-            // 同一会话只允许一路录制:已有一份正在写时明确报错,绝不静默顶掉旧文件。
+            // 同一会话只允许一路录制:已有一份**仍在写**时明确报错,绝不静默顶掉旧文件。
+            // 失活残留(写错/收尾后 sender 已放掉但条目没摘表)允许清理重建,否则该
+            // 会话会被永久拒录 —— 前端此时已经没有停止入口了。
             // 查重→建文件→入表全程无 await,持锁完成,不给并发 IPC 留插队窗口。
             let mut logs = state.logs.lock().unwrap();
-            if let Some(existing) = logs.get(&sid) {
-                return err_msg(already_recording_message(&existing.name()));
+            let existing = logs.get(&sid).map(|entry| (entry.name(), entry.active()));
+            if let Some(message) = duplicate_start_reason(existing) {
+                return err_msg(message);
+            }
+            if logs.contains_key(&sid) {
+                logs.remove(&sid);
             }
             let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
             let (file, handle) = open_log_file_checked(
@@ -3185,5 +3202,27 @@ mod integration_tests {
             "错误文案没带上正在写的文件:{msg}"
         );
         assert!(msg.contains("先停止"), "错误文案没给出下一步:{msg}");
+    }
+
+    // ---- log:start 查重:只拒绝「仍活跃」的条目,失活残留允许清理重建 ----
+
+    #[test]
+    fn duplicate_start_rejects_only_an_active_entry() {
+        // 活跃条目(writer 还在写)→ 拒绝,并带上正在写的文件名
+        let active = duplicate_start_reason(Some(("web_1.cast".to_string(), true)));
+        let message = active.expect("活跃条目必须拒绝重复 log:start");
+        assert!(message.contains("已在记录中"), "拒绝文案缺说明:{message}");
+        assert!(message.contains("web_1.cast"), "拒绝文案缺文件名:{message}");
+
+        // 失活残留(写错/收尾后条目没摘表)→ 放行,交给调用方清理后重建,
+        // 否则该会话会被永久拒录(前端已无停止入口)。
+        assert_eq!(
+            duplicate_start_reason(Some(("web_1.cast".to_string(), false))),
+            None,
+            "失活残留被当成活跃条目拒绝,会话会被永久锁死"
+        );
+
+        // 表里没有条目 → 放行
+        assert_eq!(duplicate_start_reason(None), None);
     }
 }

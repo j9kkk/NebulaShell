@@ -3681,9 +3681,15 @@ export async function toggleSessionLog(sessionId = state.activeId) {
 
 /// 会话录像(Asciicast v2 .cast):显式传 format='cast',与「会话日志」共用同一套
 /// 状态机、忙碌闸门与状态栏徽标。返回 file/format/started|stopped 供回放弹窗衔接。
+/// 文本/原始日志运行中一律拒绝(报错返回 null,绝不调 log:stop)——「开始录像」
+/// 不能静默变成停掉文本日志的动作;只有 logFormat === 'cast' 时才停录。
 export async function toggleSessionRecord(sessionId = state.activeId) {
   const s = state.sessions.get(sessionId);
   if (!s || s.logBusy) return null;
+  if (s.logActive && s.logFormat !== 'cast') {
+    toast('会话日志正在记录中，请先停止日志再开始录像', 'error');
+    return null;
+  }
   if (!s.logActive && s.status !== 'connected') {
     toast('需先连接 SSH 会话才能录像', 'error');
     return null;

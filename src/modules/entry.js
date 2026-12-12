@@ -530,10 +530,13 @@ function setupWorkspaceCommands() {
   registerCommand('session.replay', { label: '回放录像', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
   // 会话录像(.cast):与「会话日志」共用一套录制状态,只是格式固定 cast。
   // 已录像时 checked 且文案切「停止录像」,点一下就停(停止后 toast 给「立即回放」)。
-  registerCommand('session.record', { label: () => { const s = state.sessions.get(state.activeId); return s && s.logActive && s.logFormat === 'cast' ? '停止录像' : '开始录像'; },
+  // 文案/可用性都按目标会话(session(ctx))判定:窗格工具条与右栏传入的显式目标
+  // 不能被活动标签替换,否则别的会话在录时会显示错的「停止录像」。
+  // 文本/原始日志运行中一律禁用:「开始录像」绝不能变成静默停掉文本日志的动作。
+  registerCommand('session.record', { label: (ctx) => { const s = session(ctx); return s && s.logActive && s.logFormat === 'cast' ? '停止录像' : '开始录像'; },
     category: 'session', keywords: ['record', 'cast', 'video', 'luzhi', 'luxiang'],
-    enabled: (ctx) => { const s = session(ctx); return !!s && !s.logBusy && (s.status === 'connected' || !!s.logActive); },
-    reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; return '会话未连接'; },
+    enabled: (ctx) => { const s = session(ctx); if (!s || s.logBusy) return false; if (s.logActive && s.logFormat !== 'cast') return false; return s.status === 'connected' || !!s.logActive; },
+    reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; if (s.logActive && s.logFormat !== 'cast') return '会话日志正在记录中，请先停止日志'; return '会话未连接'; },
     checked: (ctx) => !!session(ctx)?.logActive && session(ctx)?.logFormat === 'cast',
     run: (ctx) => toggleSessionRecord(session(ctx).sessionId) });
   registerCommand('session.diagnose', { label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
@@ -1234,7 +1237,12 @@ export function bindEvents() {
   // (toggleSessionLog / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。
   window.nebula.on('log:state', (st) => {
     const session = state.sessions.get(st.sessionId);
-    if (session && (!st.file || !session.logFile || session.logFile === st.file)) {
+    // started/auto 是该会话新一轮录制(手动重开/重连自动接续)携带的新文件名,必须放行
+    // 同步 file/format/active —— 只比 logFile 会把它们当成旧文件的迟到事件丢掉,导致
+    // 重连后仍在录而状态栏/回放弹窗读到旧态。stopped/error/dropped 继续按文件名过滤,
+    // 防止上一个文件迟到的收尾事件把新录制的状态抹掉。
+    const newRun = st.reason === 'started' || st.reason === 'auto';
+    if (session && (newRun || !st.file || !session.logFile || session.logFile === st.file)) {
       session.logActive = !!st.active;
       if (st.file) session.logFile = st.file;
       if (st.bytes != null) session.logBytes = st.bytes;

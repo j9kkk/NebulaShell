@@ -1419,6 +1419,27 @@ test('session record: recordTarget describes the active session for the player b
   assert.equal(h.recordTarget().connected, false);
 });
 
+test('session record: a running text log blocks recording instead of silently stopping it', async () => {
+  const h = harness({ stubLog: false }), s = h.addSession();
+  s.status = 'connected'; s.logActive = true; s.logFormat = 'text'; s.logFile = '/l/web_1.log';
+  h.setAPI(async (name) => (name === 'log:stop' ? { file: '/l/web_1.log', name: 'web_1.log', format: 'text', bytes: 5 } : {}));
+  const r = await h.toggleSessionRecord(s.sessionId);
+  assert.equal(r, null, '文本日志运行中不能开始录像');
+  assert.equal(h.calls.filter((c) => c.name === 'log:stop').length, 0, '「开始录像」绝不能静默调 log:stop 把文本日志停掉');
+  assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 0, '也不该顶掉正在写的文件去重新起录');
+  assert.deepEqual([s.logActive, s.logFormat, s.logFile], [true, 'text', '/l/web_1.log'], '会话日志状态必须原样保留');
+  assert.ok(!s.logBusy, '拒绝后不能留下忙碌闸门');
+  const notice = h.notices.find((n) => String(n[0]).includes('请先停止日志'));
+  assert.ok(notice, JSON.stringify(h.notices));
+  assert.equal(notice[1], 'error');
+  // 文本日志停掉后(用户自己停),录像恢复可用
+  s.logActive = false;
+  h.setAPI(async (name) => (name === 'log:start' ? { file: '/l/web_2.cast', name: 'web_2.cast', format: 'cast' } : {}));
+  const started = await h.toggleSessionRecord(s.sessionId);
+  assert.equal(started.started, true);
+  assert.equal(s.logFormat, 'cast');
+});
+
 // —— 会话日志 0.5.0:开始记录时写入已有内容 ——
 function logBufferHarness(lines, { inAlt = false, includeScreen = true } = {}) {
   const h = harness({ stubLog: false });
