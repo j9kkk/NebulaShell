@@ -125,7 +125,12 @@ export function findJumpTarget(items, buffer, fromIndex = -1) {
     }
     return -1;
   }
-  for (let i = Math.max(fromIndex, 0); i < rows.length; i++) {
+  // 细化也必须环形扫描:焦点落在中后段时,首字母可能先命中了下方项,
+  // 后续字符要继续回绕到上方项(线性扫描会在 fromIndex..末尾 找不到时直接 -1)。
+  const n = rows.length;
+  const start = Math.max(fromIndex, 0) % n;
+  for (let step = 0; step < n; step++) {
+    const i = (start + step) % n;
     if (matchMenuScore(rows[i], q) > 0) return i;
   }
   return -1;

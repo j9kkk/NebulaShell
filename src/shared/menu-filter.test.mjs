@@ -117,6 +117,23 @@ test('findJumpTarget:多字符是前缀细化(不跳过当前命中项),同字�
   assert.equal(findJumpTarget(rows, 'dkz', 0), -1);
 });
 
+test('findJumpTarget:中后段起步的多字符细化必须环形回绕(不线性截断)', () => {
+  // R2 回归:焦点在索引 2 敲 d 先命中下方「只读模式(readonly)」→ 索引 3;
+  // 继续敲 k 时上方「打开文件(dkwj)」才是 dk 的真命中,必须回绕,不能只扫 [3..末尾]。
+  const openFile = { label: '打开文件', keywords: ['dkwj'] };
+  const openDir = { label: '打开目录', keywords: ['dkml'] };
+  const editHost = { label: '编辑主机', keywords: ['bj'] };
+  const readonly = { label: '只读模式', keywords: ['readonly', 'zd'] };
+  const delHost = { label: '删除主机', keywords: ['delete', 'sc'] };
+  const rows = [openFile, openDir, editHost, readonly, delHost];
+  assert.equal(findJumpTarget(rows, 'd', 2), 3, '单字符 d 从索引 2 轮转到只读模式');
+  assert.equal(findJumpTarget(rows, 'dk', 3), 0, 'dk 回绕命中上方的打开文件');
+  assert.equal(findJumpTarget(rows, 'dkm', 3), 1, 'dkm 继续回绕命中打开目录');
+  // 末项起跳同样能回绕;当前项自身仍参与匹配(step 0)
+  assert.equal(findJumpTarget(rows, 'dkml', 4), 1);
+  assert.equal(findJumpTarget(rows, 'dkwj', 1), 0);
+});
+
 test('findJumpTarget 命中禁用项也返回(菜单里禁用项可聚焦、显示原因)', () => {
   const rows = [{ label: '删除主机', keywords: ['delete', 'sc'], disabled: true }];
   assert.equal(findJumpTarget(rows, 'sc'), 0);
