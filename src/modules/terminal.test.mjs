@@ -156,7 +156,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
       syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
       getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
       activateSession, activatePane, setActiveTabId, closeSession, createInputSession,
-      consumeCommandKeys, setAltScreen, toggleSessionLog, stopSessionLog, openLogFolder,
+      consumeCommandKeys, setAltScreen, toggleSessionLog, toggleSessionRecord, recordTarget, stopSessionLog, openLogFolder,
       toggleReadonly, clearActiveTerm, refreshInlineSuggest};
   `, Object.assign(context, { closedTabs, addSession, paneElement }));
   function addSession(host = { id: 'host-a', host: 'example.invalid', username: 'root', port: 22 }) {
@@ -1362,6 +1362,61 @@ test('session log: statusbar log badge covers recording, paused, busy and no-ses
   assert.match(badge.title, /已暂停/);
   h.updateStatusbar(null);
   assert.equal(badge.classes.has('hidden'), true, '没有会话时徽标隐藏');
+});
+
+// —— 会话录像(.cast):录制→回放闭环的前端半边 ——
+test('session record: starts .cast explicitly with real cols/rows and mirrors format', async () => {
+  const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  h.setAPI(async (name) => (name === 'log:start' ? { file: '/l/web_1.cast', name: 'web_1.cast', format: 'cast' } : {}));
+  const r = await h.toggleSessionRecord(s.sessionId);
+  const start = h.calls.find((c) => c.name === 'log:start');
+  assert.equal(start.payload.format, 'cast', '录像必须显式传 format=cast,不能依赖全局设置');
+  assert.equal(start.payload.cols, 80, '真实列宽要写进 .cast 文件头');
+  assert.equal(start.payload.rows, 24);
+  assert.deepEqual([s.logActive, s.logFormat, s.logFile], [true, 'cast', '/l/web_1.cast']);
+  assert.equal(r.file, '/l/web_1.cast');
+  assert.equal(r.name, 'web_1.cast');
+  assert.equal(r.format, 'cast');
+  assert.equal(r.started, true);
+  // 状态栏徽标切换为「录像中」,点击即停(标题给出停止语义)
+  assert.equal(h.elements.get('#log-badge-text').textContent, '录像中');
+  assert.match(h.elements.get('#log-badge').title, /^停止录像/);
+});
+
+test('session record: stopping a cast session offers 立即回放 instead of the aggregate toast', async () => {
+  const h = harness({ stubLog: false }), s = h.addSession();
+  s.status = 'connected'; s.logActive = true; s.logFormat = 'cast'; s.logFile = '/l/web_1.cast';
+  h.setAPI(async (name) => (name === 'log:stop' ? { file: '/l/web_1.cast', name: 'web_1.cast', format: 'cast', bytes: 10 } : {}));
+  const r = await h.toggleSessionRecord(s.sessionId);
+  assert.equal(s.logActive, false);
+  assert.equal(s.logFormat, 'cast', '停止后保留格式,供徽标/回放入口判断');
+  assert.equal(r.stopped, true);
+  assert.equal(h.timers.size, 0, 'cast 停止不进汇总队列,否则关标签时回放入口会被合并吞掉');
+  const notice = h.notices.find((n) => String(n[0]).startsWith('录像已保存'));
+  assert.ok(notice, JSON.stringify(h.notices));
+  assert.equal(notice[2].action.label, '立即回放');
+});
+
+test('session record: recordTarget describes the active session for the player button', async () => {
+  const h = harness({ stubLog: false });
+  const t0 = h.recordTarget();
+  assert.equal(t0, null, '没有活动会话时按钮应置灰');
+  const s = h.addSession();
+  s.status = 'connected';
+  const t = h.recordTarget();
+  assert.equal(t.sessionId, s.sessionId);
+  assert.equal(t.connected, true);
+  assert.equal(t.recording, false);
+  assert.equal(t.logging, false);
+  s.logActive = true; s.logFormat = 'cast';
+  assert.equal(h.recordTarget().recording, true);
+  assert.equal(h.recordTarget().logging, false);
+  s.logFormat = 'text';
+  assert.equal(h.recordTarget().recording, false);
+  assert.equal(h.recordTarget().logging, true, '文本日志在跑时录像按钮要提示先停日志');
+  s.status = 'disconnected';
+  assert.equal(h.recordTarget().connected, false);
 });
 
 // —— 会话日志 0.5.0:开始记录时写入已有内容 ——

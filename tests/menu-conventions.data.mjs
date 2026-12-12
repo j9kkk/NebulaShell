@@ -38,6 +38,7 @@ export const CONVENTIONS = {
   'session.log': ['会话日志', false],
   'session.log.folder': ['打开日志文件夹', false],
   'session.replay': ['回放录像', true],
+  'session.record': ['开始录像', false],
   'session.diagnose': ['用 AI 诊断报错', false],
   'tools.broadcast': ['广播输入', true],
   'tools.batch': ['批量执行', true],
@@ -58,6 +59,7 @@ export const DYNAMIC = {
   'pane.zoom': ['放大或还原窗格', '放大窗格', '还原窗格'],
   'workspace.close': ['关闭窗格或标签', '关闭窗格', '关闭标签'],
   'tools.broadcast': ['广播输入', '停止广播'],
+  'session.record': ['开始录像', '停止录像'],
 };
 
 // 曝光层级:组件内微操作(localOnly)只在命令面板/快捷键/所属面板出现,

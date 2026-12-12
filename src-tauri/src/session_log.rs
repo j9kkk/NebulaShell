@@ -165,6 +165,16 @@ impl LogFormat {
             _ => "log",
         }
     }
+
+    /// 反向映射:`text` / `raw` / `cast`。`log:start|stop|status` 的返回体与
+    /// `log:state` 事件都带它,前端据此把状态栏徽标区分为「录像中 / 记录中」。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Raw => "raw",
+            Self::Cast => "cast",
+        }
+    }
 }
 
 /// 会话事件:标记行(断开/重连等)与结束行(停止原因 + 已记录大小)。

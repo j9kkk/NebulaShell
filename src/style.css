@@ -8011,6 +8011,18 @@ body.platform-darwin .tb-traffic { order: -2; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 录像栏标题/文件名的语义类:去掉 .small-note 的 margin-top:12px,标题与「打开本地」
+   按钮在 .cast-list-head 的 align-items:center 下几何中线对齐(误差 ≤1px) */
+.cast-list-title {
+  font-size: var(--fs-sm);
+  line-height: 1;
+  margin: 0;
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .cast-player-body {
   flex: 1;
   min-height: 0;
@@ -8078,6 +8090,19 @@ body.platform-darwin .tb-traffic { order: -2; }
 }
 .cast-list-empty {
   padding: 10px 4px;
+  font-size: var(--fs-sm);
+}
+/* 「录制当前会话 / 停止录制」:占满左栏宽度,复用全局 .btn 的边框/圆角/焦点环 */
+.cast-record-btn {
+  flex: none;
+  width: 100%;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.cast-record-btn.recording {
+  border-color: var(--danger, var(--accent));
+  color: var(--danger, var(--accent));
 }
 /* 右:终端舞台 */
 .cast-stage-wrap {
