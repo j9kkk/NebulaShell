@@ -750,30 +750,50 @@ export function showMenuReason(menu, item) {
   footer.classList.toggle('hidden', !text);
 }
 
+/// 菜单面板里当前可见的行(过滤后只剩命中项;空态没有任何行)。
+/// 快捷芯片不进这张表:它是顶部那一排一次性动作,混进竖直环会让 ↓/↑ 从搜索框
+/// 反着跳到芯片上(R1 实测的焦点错乱)。
+function menuSurfaceRows(menu) {
+  return [...menu.querySelectorAll('.menu-items-host .ctx-item')]
+    .filter((el) => el.getClientRects().length && !el.closest('.hidden'));
+}
+
 /// 菜单键盘:由 document 捕获阶段接管,而不是挂在菜单元素上 —— 焦点掉到
 /// body 时(点了组标题等),挂在菜单上的监听就收不到按键,Esc 和方向键全失效。
 /// 只在菜单可见、且焦点在菜单内或无处可落(body)时生效。
+/// 一级 #ctx-menu 与二级 #ctx-sub 共用这一套(二级不再逐行挂 keydown)。
 export function bindMenuKeyboard(menu, close, back = null) {
   menu.setAttribute('role', 'menu');
   document.addEventListener('keydown', (event) => {
     if (menu.classList.contains('hidden') || !menu.isConnected) return;
     const active = document.activeElement;
     if (active && active !== document.body && !menu.contains(active)) return;
-    const items = [...menu.querySelectorAll('button:not(:disabled)')].filter((el) => el.getClientRects().length && !el.closest('.hidden'));
-    const index = items.indexOf(active);
-    let next = null;
-    if (event.key === 'ArrowDown') next = items[(index + 1) % items.length];
-    // 过滤框在场时,首行按 ↑ 回到搜索框(↑/↓ 在「搜索框 ↔ 命中项」之间无缝来回),
-    // 没有过滤框才沿用环绕到最后一行
+    // 过滤框里的按键归输入框自己:Home/End 是移光标,↑/↓/Enter/Esc 由 buildFilterBar
+    // 的 input 监听处理。捕获阶段抢先改焦点,输入框上那段监听就永远是死代码。
+    if (active?.tagName === 'INPUT') return;
+    const rows = menuSurfaceRows(menu);
     const filterInput = menu.querySelector('.menu-filter-input');
-    if (event.key === 'ArrowUp' && index === 0 && filterInput) {
-      event.preventDefault(); event.stopPropagation(); filterInput.focus();
+    const index = rows.indexOf(active);
+    const onChip = !!active?.closest?.('.menu-quick-chip');
+    let next = null;
+    if (event.key === 'ArrowDown') {
+      if (rows.length) next = (onChip || index < 0) ? rows[0] : rows[(index + 1) % rows.length];
+    }
+    // 过滤框在场时,首行按 ↑ 回到搜索框(↑/↓ 在「搜索框 ↔ 命中项」之间无缝来回);
+    // 焦点还在芯片上或掉到 body 时同样先回搜索框,没有搜索框才落到末行
+    if (event.key === 'ArrowUp') {
+      if (filterInput && (onChip || index <= 0)) next = filterInput;
+      else if (rows.length) next = index < 0 ? rows.at(-1) : rows[(index - 1 + rows.length) % rows.length];
+    }
+    if (event.key === 'Home' && rows.length) next = rows[0];
+    if (event.key === 'End' && rows.length) next = rows.at(-1);
+    if (next) {
+      event.preventDefault(); event.stopPropagation();
+      next.focus();
+      next.scrollIntoView?.({ block: 'nearest' });
+      showMenuReason(menu, next === filterInput ? null : next);
       return;
     }
-    if (event.key === 'ArrowUp') next = items[index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length];
-    if (event.key === 'Home') next = items[0];
-    if (event.key === 'End') next = items.at(-1);
-    if (next) { event.preventDefault(); event.stopPropagation(); next.focus(); next.scrollIntoView({ block: 'nearest' }); }
     // Esc 两段式:有搜索词先清空(菜单留着),再按一次才关;Tab 照旧直接关
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
@@ -791,12 +811,10 @@ export function bindMenuKeyboard(menu, close, back = null) {
       }
       return;
     }
-    // 首字母 / 连续键入跳转:焦点在搜索框里时字符归输入框,这里只接管菜单行上的键入。
-    // 600ms 内的连击拼成一个词(如 k → kl → klz),命中即聚焦并滚动到可视区。
-    if (active?.tagName === 'INPUT' || event.ctrlKey || event.metaKey || event.altKey) return;
+    // 首字母 / 连续键入跳转:焦点在搜索框里时字符归输入框(上面已放行),这里只接管
+    // 菜单行上的键入。600ms 内的连击拼成一个词(如 k → kl → klz),命中即聚焦并滚动到可视区。
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (typeof event.key !== 'string' || event.key.length !== 1 || event.key === ' ') return;
-    const host = menu.querySelector('.menu-items-host');
-    const rows = host ? [...host.querySelectorAll('.ctx-item')] : [];
     if (!rows.length) return;
     const now = performance.now();
     const buffer = nextJumpBuffer(menu._jumpBuffer || '', event.key, now, menu._jumpAt || 0);
@@ -878,7 +896,18 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
   sub._menuItems = items || [];
   sub._menuHasChecks = sub._menuItems.some((it) => it && !isMenuSeparator(it) && it.checked !== undefined);
   sub._filterQuery = '';
+  // 每次展开都重置首字母缓冲:子菜单是瞬态面板,不继承上一次展开的键入
+  sub._jumpBuffer = '';
+  sub._jumpAt = 0;
+  // 二级菜单与一级同一套能力:M1 SPEC F1 的 10 项子菜单同样需要 > 8 项过滤框
+  // 与首字母跳转;键盘接管也统一交给 bindMenuKeyboard(捕获阶段),不再逐行挂监听
+  if (!sub._keyboardBound) {
+    sub._keyboardBound = true;
+    bindMenuKeyboard(sub, () => closeCtxSubmenu(true), () => closeCtxSubmenu(true));
+  }
+  sub._searchable = shouldShowMenuFilter(visibleMenuCount(sub._menuItems));
   sub.innerHTML = '';
+  if (sub._searchable) sub.appendChild(buildFilterBar(sub, () => closeCtxSubmenu(true)));
   sub._rowsHost = document.createElement('div');
   sub._rowsHost.className = 'menu-items-host';
   sub.appendChild(sub._rowsHost);
@@ -1015,32 +1044,17 @@ function bindMenuRow(btn, it, menu) {
     closeCtxMenu();
     Promise.resolve().then(() => it.run?.()).catch((error) => toast(error.message || '操作失败', 'error'));
   });
-  if (!inSub) return;
-  // 二级菜单自己接管 ↑↓ / Home / End:焦点已经在 #ctx-sub 里,一级的键盘处理器会主动让路
-  btn.addEventListener('keydown', (event) => {
-    if (event.key === 'ArrowLeft' || event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeCtxSubmenu(true);
-      return;
-    }
-    const rows = [...menu.querySelectorAll('.ctx-item')];
-    const at = rows.indexOf(btn);
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || at < 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const next = event.key === 'Home' ? rows[0]
-      : event.key === 'End' ? rows.at(-1)
-        : rows[(at + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length];
-    next?.focus();
-    showMenuReason(menu, next);
-  });
+  // 二级菜单的方向键 / Esc / ← 与首字母跳转不再逐行挂 keydown:bindMenuKeyboard 在
+  // document 捕获阶段就吃掉了这些键,行级监听永远收不到,留着只是死代码。
 }
 
 /// 按当前过滤词重建行列表:分隔线折叠、空组省略、无命中时给空状态。
 function renderMenuRows(menu) {
   const host = menu._rowsHost;
   if (!host) return;
+  // 过滤会重建行:已展开的二级菜单挂在一个可能被筛掉的父项上,先收起再重建,
+  // 否则会留下一个没有归属的孤儿浮层(R1 实测:展开子菜单后过滤父菜单)。
+  if (menu.id === 'ctx-menu') closeCtxSubmenu(false);
   host.innerHTML = '';
   const entries = collapseMenuSeparators(filterMenuItems(menu._menuItems || [], menu._filterQuery || ''));
   for (const it of entries) {
@@ -1099,7 +1113,9 @@ function buildQuickBar(menu, quickItems) {
 }
 
 /// 顶部过滤框:> 8 项才有价值,少于此数直接扫读更快(见 shouldShowMenuFilter)。
-function buildFilterBar(menu) {
+/// close:Esc 且查询词已清空时要关的是哪个面板 —— 一级关整个菜单,二级只收二级
+/// (否则在子菜单搜索框里按 Esc 会把父菜单一起关掉)。
+function buildFilterBar(menu, close = closeCtxMenu) {
   const wrap = document.createElement('div');
   wrap.className = 'menu-filter-wrap';
   const box = document.createElement('div');
@@ -1136,7 +1152,7 @@ function buildFilterBar(menu) {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      if (!clearMenuFilter(menu)) closeCtxMenu();
+      if (!clearMenuFilter(menu)) close();
     }
   });
   return wrap;

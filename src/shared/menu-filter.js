@@ -106,17 +106,27 @@ export function nextJumpBuffer(prev, key, now, lastAt = 0) {
 }
 
 /// 首字母/连续键入跳转:返回命中项在「非分隔线项」列表里的下标,-1 表示无命中。
-/// 从当前项之后开始找(环形),所以重复敲同一个字母会在候选间轮转。
+/// 两种键入语义分开:
+///  · 单字符(或同字符重复 s→s→s)是轮转:每次都落到当前项之后的下一命中项;
+///  · 多字符(d→k→w→j)是前缀细化:当前项仍然匹配就留在原处,只有不再匹配才向后找。
+///    若对多字符也一律「i > fromIndex」,相邻的「打开文件(kw dkwj)」「打开目录(kw dkml)」
+///    在 d→k 时会把仍匹配 dk 的第 0 项跳过去,菜单自己往下跑(R1 实测)。
 export function findJumpTarget(items, buffer, fromIndex = -1) {
   const q = normalizeMenuQuery(buffer);
   if (!q) return -1;
   const rows = (items ?? []).filter((it) => it && !isSep(it));
   if (!rows.length) return -1;
-  let fallback = -1;
-  for (let i = 0; i < rows.length; i++) {
-    if (matchMenuScore(rows[i], q) <= 0) continue;
-    if (i > fromIndex) return i;
-    if (fallback < 0) fallback = i;
+  const rotating = q.length === 1 || new Set(q).size === 1;
+  if (rotating) {
+    const needle = q[0];
+    for (let step = 1; step <= rows.length; step++) {
+      const i = (((fromIndex + step) % rows.length) + rows.length) % rows.length;
+      if (matchMenuScore(rows[i], needle) > 0) return i;
+    }
+    return -1;
   }
-  return fallback;
+  for (let i = Math.max(fromIndex, 0); i < rows.length; i++) {
+    if (matchMenuScore(rows[i], q) > 0) return i;
+  }
+  return -1;
 }

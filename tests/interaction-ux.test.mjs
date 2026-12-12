@@ -1277,3 +1277,100 @@ test('三列菜单:过滤框输入后只留命中项,空组与首尾分隔线折
   assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-sep').length, 0, '空态下不留分隔线');
   core.closeCtxMenu();
 });
+
+// ---- M2 键盘路径护栏(R1 打回:快捷芯片混进竖直环 / 子菜单缺过滤与跳转)----
+
+test('三列菜单:带快捷芯片时方向键只在「搜索框 ↔ 命中行」之间走,不跳芯片', async () => {
+  const { core, ctx, document } = await setup();
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `项 ${i}`, icon: 'copy', run() {} }));
+  core.showCtxMenu(10, 10, mk(9), { quickActions: [{ icon: 'plus', label: '新标签', title: '新标签', onClick() {} }] });
+  const input = ctx.querySelector('.menu-filter-input');
+  const rows = [...ctx.querySelectorAll('.menu-items-host .ctx-item')];
+  const chip = ctx.querySelector('.menu-quick-chip');
+  // 恒等比较而不是 assert.equal:Mock DOM 元素是强连通的(子节点↔父节点、菜单↔行),
+  // 失败时 assert.equal 会把两侧对象全量 inspect,路径组合爆炸直接打满 CPU。
+  const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
+  input.focus();
+  focusOn(input);
+  // ① 搜索框 ↓ 落向列表首行(旧实现会反向跳到第 1 枚芯片)
+  key(input, 'ArrowDown');
+  focusOn(rows[0]);
+  // ② 首行 ↑ 回到搜索框(旧实现跳过搜索框跳到末枚芯片)
+  key(rows[0], 'ArrowUp');
+  focusOn(input);
+  // ③ 搜索框里 Home/End 是移光标,不能抢焦点
+  key(input, 'Home');
+  focusOn(input);
+  key(input, 'End');
+  focusOn(input);
+  // 搜索框 ↑ 落向末行,末行 ↓ 环形回首行
+  key(input, 'ArrowUp');
+  focusOn(rows.at(-1));
+  key(rows.at(-1), 'ArrowDown');
+  focusOn(rows[0]);
+  // 芯片不在竖直环里:焦点在芯片上时 ↓ 进入列表首行、↑ 回搜索框
+  chip.focus();
+  focusOn(chip);
+  key(chip, 'ArrowDown');
+  focusOn(rows[0]);
+  key(chip, 'ArrowUp');
+  focusOn(input);
+  core.closeCtxMenu();
+});
+
+test('三列菜单:过滤一级菜单时自动收起已展开的二级,不留孤儿浮层', async () => {
+  const { core, ctx, document } = await setup();
+  const items = Array.from({ length: 9 }, (_, i) => ({ label: `项 ${i}`, run() {} }));
+  items[0] = { label: '分屏与布局', submenu: [{ label: '左右分屏', run() {} }] };
+  core.showCtxMenu(10, 10, items);
+  ctx.querySelectorAll('.ctx-item')[0].dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.equal(sub.classList.contains('hidden'), false, '二级已展开');
+  const box = ctx.querySelector('.menu-filter-input');
+  box.value = '项 3';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(sub.classList.contains('hidden'), true, '父菜单重绘后二级必须收起');
+  core.closeCtxMenu();
+});
+
+test('二级菜单:> 8 项自动出过滤框,方向键/首字母跳转/Esc 两段式与一级一致', async () => {
+  const { core, ctx, document } = await setup();
+  const children = Array.from({ length: 10 }, (_, i) => ({ label: `子项 ${i}`, keywords: [`z${i}`], run() {} }));
+  core.showCtxMenu(10, 10, [{ label: '分屏与布局', submenu: children }]);
+  ctx.querySelectorAll('.ctx-item')[0].dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.ok(sub, '二级菜单必须创建 #ctx-sub');
+  const rows = [...sub.querySelectorAll('.menu-items-host .ctx-item')];
+  const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
+  rows[0].focus();
+  key(rows[0], 'End');
+  focusOn(rows[9]);
+  key(rows[9], 'Home');
+  focusOn(rows[0]);
+  key(rows[0], 'ArrowDown');
+  focusOn(rows[1]);
+  // 首字母/连续键入跳转:单字符 z 是轮转语义,从第 0 项落到下一个命中项 rows[1](z1);
+  // 再敲 7 拼成 z7,前缀细化留在当前行往后找,落到第 7 项。
+  rows[0].focus();
+  key(rows[0], 'z');
+  focusOn(rows[1]);
+  key(document.activeElement, '7');
+  focusOn(rows[7]);
+  // 过滤:子菜单内搜索框只留命中项
+  const box = sub.querySelector('.menu-filter-input');
+  box.value = '子项 7';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  const left = [...sub.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.equal(left.length, 1);
+  assert.equal(left[0].querySelector('.ctx-label').textContent, '子项 7');
+  // Esc 两段式:先清空查询词(二级还开着),再按一次只收二级,一级不动
+  box.focus();
+  key(box, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), false, '第一下 Esc 只清空查询词');
+  assert.equal(box.value, '');
+  assert.equal(sub.querySelectorAll('.menu-items-host .ctx-item').length, 10, '清空后恢复 10 项');
+  key(box, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), true, '第二下 Esc 收起二级');
+  assert.equal(ctx.classList.contains('hidden'), false, '一级菜单不受影响');
+  core.closeCtxMenu();
+});

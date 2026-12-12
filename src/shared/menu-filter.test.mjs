@@ -94,11 +94,27 @@ test('findJumpTarget:从当前项之后环形查找,并跳过分隔线', () => {
   assert.equal(findJumpTarget(items, 'k'), 1);
   assert.equal(findJumpTarget(rows, 'kl'), 1);
   assert.equal(findJumpTarget(rows, 'kl', 0), 1);
-  // 已在最后一个命中项上再敲一次 → 回到第一个候选
   assert.equal(findJumpTarget(rows, 'kl', 1), 1);
   assert.equal(findJumpTarget(rows, 'qqq'), -1);
   assert.equal(findJumpTarget(rows, ''), -1);
   assert.equal(findJumpTarget(['-'], 'a'), -1);
+});
+
+test('findJumpTarget:多字符是前缀细化(不跳过当前命中项),同字符重复才轮转', () => {
+  const openFile = { label: '打开文件', keywords: ['dkwj'] };
+  const openDir = { label: '打开目录', keywords: ['dkml'] };
+  const rows = [openFile, openDir];
+  assert.equal(findJumpTarget(rows, 'd'), 0, '敲 d 落到第 0 项');
+  // d→k 是细化:第 0 项仍然匹配 dk,必须停在原处 —— 旧实现用 i > fromIndex 会跳到第 1 项
+  assert.equal(findJumpTarget(rows, 'dk', 0), 0);
+  // 继续敲 m:只有第 1 项匹配,才向后跳
+  assert.equal(findJumpTarget(rows, 'dkm', 0), 1);
+  // 单字符在候选间轮转:停在第 0 项再敲 d → 下一项
+  assert.equal(findJumpTarget(rows, 'd', 0), 1);
+  // 同字符重复按轮转处理,不当作 "dd" 细化
+  assert.equal(findJumpTarget(rows, 'dd', 0), 1);
+  // 细化失败就停在原处(返回 -1),不再回落跳去别的命中项
+  assert.equal(findJumpTarget(rows, 'dkz', 0), -1);
 });
 
 test('findJumpTarget 命中禁用项也返回(菜单里禁用项可聚焦、显示原因)', () => {
