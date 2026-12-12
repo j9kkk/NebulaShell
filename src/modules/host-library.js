@@ -12,6 +12,7 @@
 import { $, api, askConfirm, askPrompt, bindMenuButton, closeModal, openModal, setModalEscapeHandler, showCtxMenu, state, toast } from './core.js';
 import { openExportDialog, openImportDialog } from './transfer.js';
 import { icon } from '../shared/icons.js';
+import { ctxSections } from '../shared/menu-spec.js';
 import { DEFAULT_GROUP, escapeHtml, groupOf, isCloudGroup, openHostModal, refreshHosts, renderHosts, saveUiPrefs, sortGroupsByPref, STAR_NOTE, uiPrefs } from './hosts.js';
 import { startMouseDrag } from '../shared/drag.js';
 import { connectHost } from './terminal.js';
@@ -199,11 +200,16 @@ function bindGroupActions(el, name) {
     e.preventDefault();
     // 别让窗口级 contextmenu 处理器把刚弹出的菜单立刻关掉
     e.stopPropagation();
-    showCtxMenu(e.clientX, e.clientY, [
-      // 分组只有两个动作:重命名(常用编辑) → 删除(危险),两组之间天然是危险边界
-      { label: '重命名分组…', icon: 'pencil', tooltip: '改这个分组的名字', keywords: ['rename','cmm','chongmingming'], run: () => startRename(name) },
-      { label: '删除分组', icon: 'trash', danger: true, tooltip: '删除分组(组内主机不会被删除)', keywords: ['delete','remove','sc','shanchu'], run: () => deleteGroup(name) },
-    ], { trigger: el, label: '分组' });
+    // 分组只有两个动作:重命名(常用编辑) → 删除(危险)。走 ctxSections 统一补组间
+    // 分隔线,与其余右键菜单同一套 5 组分节规则(空组省略、组间 SEP、危险项置底)。
+    showCtxMenu(e.clientX, e.clientY, ctxSections([
+      [
+        { label: '重命名分组…', icon: 'pencil', tooltip: '改这个分组的名字', keywords: ['rename','cmm','chongmingming'], run: () => startRename(name) },
+      ],
+      [
+        { label: '删除分组', icon: 'trash', danger: true, tooltip: '删除分组(组内主机不会被删除)', keywords: ['delete','remove','sc','shanchu'], run: () => deleteGroup(name) },
+      ],
+    ]), { trigger: el, label: '分组' });
   });
   el.addEventListener('dblclick', () => startRename(name));
 }

@@ -26,34 +26,36 @@ const pre = (item, text) => ({ predefined: item, text });
 export const PC_QUICK_ACTIONS = ['tab.new', 'tab.file.add', 'host.new', 'palette.open'];
 
 /// PC 收拢树:一个下拉里的完整应用主菜单,一级严格 7 项。
+/// 每个一级子菜单都带 icon/tooltip/keywords:一级 7 项在渲染树里全部有 SVG 图标
+/// (验收标准 4),keywords 供菜单内过滤框命中中文名以外的英文/拼音别名。
 export const PC_MENU_SPEC = [
-  { submenu: '工作区与分屏', items: [
+  { submenu: '工作区与分屏', icon: 'layout', tooltip: '分屏、标签与工作区布局', keywords: ['workspace', 'split', 'pane', 'gongzuoqu', 'fenping'], items: [
     cmd('tab.new'), cmd('tab.file.add'), cmd('pane.split'), cmd('tab.rename'), SEP,
     cmd('tabs.list'), cmd('workspace.tile'), cmd('pane.reflow'), cmd('pane.zoom'), SEP,
     cmd('files.revealLastDownload'), SEP,
     cmd('workspace.close'),
   ] },
-  { submenu: '终端与会话', items: [
+  { submenu: '终端与会话', icon: 'terminal', tooltip: '终端复制、会话与录制回放', keywords: ['terminal', 'session', 'copy', 'zhongduan', 'huihua'], items: [
     cmd('session.search'), cmd('term.copy'), cmd('term.paste'), cmd('term.selectAll'), cmd('session.clear'), SEP,
     cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), cmd('session.record'), SEP,
     cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
-  { submenu: '主机与连接', items: [
+  { submenu: '主机与连接', icon: 'server', tooltip: '新建主机、主机库与云端导入导出', keywords: ['host', 'server', 'connect', 'zhuji', 'lianjie'], items: [
     cmd('host.new'), cmd('hosts.library'), SEP,
     cmd('cloud.import'), cmd('hosts.import'), cmd('hosts.export'), cmd('settings.fingerprints'), SEP,
     cmd('view.hostDensity'),
   ] },
-  { submenu: '效率工具', items: [
+  { submenu: '效率工具', icon: 'zap', tooltip: '命令面板、常用命令与批量执行', keywords: ['tools', 'palette', 'snippets', 'xiaolvgongju'], items: [
     cmd('palette.open'), cmd('tools.snippets'), cmd('session.history'), cmd('tools.batch'), cmd('tools.forwards'),
   ] },
-  { submenu: '视图与面板', items: [
+  { submenu: '视图与面板', icon: 'panelLeft', tooltip: '侧栏、AI 助手、监控与全屏', keywords: ['view', 'panel', 'ai', 'shitu', 'mianban'], items: [
     cmd('panel.sidebar'), cmd('panel.ai'), cmd('panel.monitor'), SEP,
     cmd('window.fullscreen'),
   ] },
   // 一级第 6 项:设置直达(常用,不进「更多」)
   cmd('settings.open'),
   // 一级第 7 项:低频应用级入口收进「更多 ▸」,整棵树仍只有一条退出
-  { submenu: '更多', items: [
+  { submenu: '更多', icon: 'moreHorizontal', tooltip: '关于、检查更新与退出', keywords: ['more', 'about', 'update', 'quit', 'gengduo'], items: [
     cmd('app.about'), cmd('app.checkUpdate'), SEP, cmd('app.quit'),
   ] },
 ];

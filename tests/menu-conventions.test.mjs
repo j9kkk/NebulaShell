@@ -680,3 +680,27 @@ test('HTML 与 JS 中所有 data-command 均命中已注册命令(防死按钮�
     assert.ok(commands.commandState(id), `${file} 引用了未注册的命令 data-command="${id}"`);
   }
 });
+
+test('M3-R1 一级 7 项全带图标元数据 + quickActions 按次求值(不静态冻结)', async () => {
+  const { menuSpec, menubar } = await loadMenubar();
+  // 验收标准 4:一级 6 个子菜单都必须声明 icon/tooltip/keywords(设置直达的图标来自注册表)
+  const roots = menuSpec.specFor('pc');
+  assert.equal(roots.filter((n) => n !== menuSpec.SEP).length, 7, 'PC 一级必须严格 7 项');
+  for (const node of roots) {
+    if (!node.submenu) continue;
+    assert.ok(node.icon, `一级子菜单「${node.submenu}」缺 icon`);
+    assert.ok(node.tooltip, `一级子菜单「${node.submenu}」缺 tooltip`);
+    assert.ok(Array.isArray(node.keywords) && node.keywords.length, `一级子菜单「${node.submenu}」缺 keywords`);
+  }
+  // 渲染层透传:rootMenuItems() 的每个子菜单节点都要带 icon,否则下拉里是空图标槽
+  for (const node of menubar.rootMenuItems()) {
+    if (!node.submenu) continue;
+    assert.ok(node.icon, `rootMenuItems() 的「${node.label}」未透传 icon`);
+  }
+  // R1 P0:quickActions 必须以函数引用传入,由 bindMenuButton 每次开菜单求值;
+  // 启动时静态求值(quickActionItems())会把建链前的 disabled 状态永久冻结。
+  assert.equal(typeof menubar.quickActionItems, 'function', 'quickActionItems 必须是导出的函数');
+  const src = await readFile(new URL('../src/modules/menubar.js', import.meta.url), 'utf8');
+  assert.match(src, /quickActions:\s*quickActionItems\s*[,}]/, 'menubar 必须把 quickActionItems 函数引用传给 bindMenuButton');
+  assert.equal(/quickActions:\s*quickActionItems\s*\(/.test(src), false, 'quickActions 不得在 bind 时立即求值(会把芯片禁用态冻结)');
+});

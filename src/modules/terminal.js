@@ -132,7 +132,7 @@ export function openTabCtxMenu(x, y, tabId) {
     // ② 文件操作:新增文件分屏在首屏一级,2 步直达本标签的远程文件
     [commandMenuItem('tab.file.add', layoutCtx)],
     // ③ 视图/分屏:分屏直达,其余布局动作收进二级
-    [commandMenuItem('pane.split', layoutCtx), { label: '分屏与布局', icon: 'layoutGrid', submenu: layoutItems }],
+    [commandMenuItem('pane.split', layoutCtx), { label: '分屏与布局', icon: 'layoutGrid', tooltip: '平铺、整理、放大与远程桌面分屏', keywords: ['layout', 'tile', 'reflow', 'zoom', 'buju', 'fenping'], submenu: layoutItems }],
     // ④ 复制/移动:地址与输入分发
     [
       {

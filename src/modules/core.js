@@ -1268,8 +1268,11 @@ export function bindMenuButton(button, items, opts = {}) {
     if (opts.preferTerminalFocus && (!opener || !opener.isConnected)) opener = captureOpener();
     const back = returnTarget();
     const r = button.getBoundingClientRect();
+    // quickActions 与 items 一样按次求值:禁用态依赖当前上下文(是否已连接宿主),
+    // 若在 bind 时传数组,建链后「新增文件分屏」会永久停在 disabled(R1 P0)。
+    const quick = typeof opts.quickActions === 'function' ? opts.quickActions() : opts.quickActions;
     showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
-      trigger: button, label: opts.label, returnFocus: back, quickActions: opts.quickActions,
+      trigger: button, label: opts.label, returnFocus: back, quickActions: quick,
     });
     if (opts.alignRight && menu) {
       const width = menu.getBoundingClientRect().width;
