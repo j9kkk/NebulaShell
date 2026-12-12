@@ -146,6 +146,7 @@ fn emit_log_state<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     sid: &str,
     file: &Path,
+    format: &str,
     active: bool,
     reason: &str,
     message: &str,
@@ -166,12 +167,54 @@ fn emit_log_state<R: tauri::Runtime>(
             "sessionId": sid,
             "active": active,
             "file": file.to_string_lossy(),
+            "format": format,
             "name": name,
             "bytes": bytes,
             "reason": reason,
             "message": message,
         }),
     );
+}
+
+/// `log:start` 的格式决策:payload 显式传 `format` 时优先(回放弹窗的「录制当前
+/// 会话」固定传 `cast`),否则沿用全局 `settings.sessionLog.format`。
+fn resolve_start_format(requested: Option<&str>, global: &str) -> crate::session_log::LogFormat {
+    crate::session_log::LogFormat::parse(requested.unwrap_or(global))
+}
+
+/// `log:start|stop|status` 三段共用的日志状态体:`format` 必须在内,前端据此把
+/// 状态栏徽标区分为「录像中」(cast)与「记录中」(text/raw),并在停止后决定是否
+/// 给「立即回放」入口。返回体里 `active` 之外只有展示用字段,不影响写入路径。
+fn log_state_body(
+    format: crate::session_log::LogFormat,
+    active: bool,
+    file: Option<&str>,
+    name: &str,
+    bytes: u64,
+) -> Value {
+    json!({
+        "active": active,
+        "format": format.as_str(),
+        "file": file,
+        "name": name,
+        "bytes": bytes,
+    })
+}
+
+/// 同一会话已有录制在跑时的错误文案(不静默顶掉旧文件,让用户先停)。
+fn already_recording_message(name: &str) -> String {
+    format!("该会话已在记录中（{}），请先停止当前录制再试", name)
+}
+
+/// `log:start` 的查重决策:只有**仍然活跃**(没写错、writer 还在)的条目才拒绝新录制。
+/// 写错后 `LogEntry::active()` 为 false 但条目仍留在 `state.logs` 里(前端此时已无
+/// 停止入口),若只看「表里有条目」就拒绝,该会话会被永久锁死;这种残留必须允许
+/// 清理后重建。(参数取 `(name, active)`,纯函数便于单测)
+fn duplicate_start_reason(existing: Option<(String, bool)>) -> Option<String> {
+    match existing {
+        Some((name, true)) => Some(already_recording_message(&name)),
+        _ => None,
+    }
 }
 
 fn log_entry_bytes<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &str) -> u64 {
@@ -203,6 +246,7 @@ pub fn record_session_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &st
                         app,
                         sid,
                         &entry.file,
+                        entry.format.as_str(),
                         true,
                         "dropped",
                         "磁盘写入跟不上，部分输出被丢弃",
@@ -217,7 +261,15 @@ pub fn record_session_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &st
                     .get(sid)
                     .is_some_and(|current| Arc::ptr_eq(current, &entry));
                 if current {
-                    emit_log_state(app, sid, &entry.file, false, "error", &message);
+                    emit_log_state(
+                        app,
+                        sid,
+                        &entry.file,
+                        entry.format.as_str(),
+                        false,
+                        "error",
+                        &message,
+                    );
                 }
             }
         }
@@ -256,7 +308,15 @@ pub fn record_session_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &
             .get(sid)
             .is_some_and(|current| Arc::ptr_eq(current, &entry));
         if current {
-            emit_log_state(app, sid, &entry.file, false, "error", &message);
+            emit_log_state(
+                app,
+                sid,
+                &entry.file,
+                entry.format.as_str(),
+                false,
+                "error",
+                &message,
+            );
         }
     }
 }
@@ -351,6 +411,7 @@ async fn start_auto_log<R: tauri::Runtime>(
     let app_log = app.clone();
     let sid_log = sid.to_string();
     let log_file = file.clone();
+    let log_format_str = format.as_str();
     let entry = LogEntry::new(
         file,
         handle,
@@ -368,7 +429,15 @@ async fn start_auto_log<R: tauri::Runtime>(
                     .is_some_and(|entry| entry.file == log_file)
             });
             if current {
-                emit_log_state(&app_log, &sid_log, &log_file, false, "error", &message);
+                emit_log_state(
+                    &app_log,
+                    &sid_log,
+                    &log_file,
+                    log_format_str,
+                    false,
+                    "error",
+                    &message,
+                );
             }
         },
     )?;
@@ -376,6 +445,7 @@ async fn start_auto_log<R: tauri::Runtime>(
     let previous = state.logs.lock().unwrap().insert(sid.to_string(), entry);
     if let Some(previous) = previous {
         let previous_file = previous.file.clone();
+        let previous_format = previous.format.as_str();
         let failure: Option<String> =
             match tokio::task::spawn_blocking(move || previous.stop("手动停止")).await {
                 Ok(Ok(())) => None,
@@ -383,7 +453,15 @@ async fn start_auto_log<R: tauri::Runtime>(
                 Err(error) => Some(error.to_string()),
             };
         if let Some(message) = failure {
-            emit_log_state(app, sid, &previous_file, false, "error", &message);
+            emit_log_state(
+                app,
+                sid,
+                &previous_file,
+                previous_format,
+                false,
+                "error",
+                &message,
+            );
         }
     }
     state
@@ -391,7 +469,15 @@ async fn start_auto_log<R: tauri::Runtime>(
         .lock()
         .unwrap()
         .insert(sid.to_string(), meta);
-    emit_log_state(app, sid, std::path::Path::new(&file_str), true, "auto", "");
+    emit_log_state(
+        app,
+        sid,
+        std::path::Path::new(&file_str),
+        log_format_str,
+        true,
+        "auto",
+        "",
+    );
     Ok(file_str)
 }
 
@@ -404,6 +490,7 @@ async fn stop_auto_log_on_failure<R: tauri::Runtime>(
     let entry = state.logs.lock().unwrap().remove(sid);
     let Some(entry) = entry else { return };
     let file = entry.file.clone();
+    let format_str = entry.format.as_str();
     let had_content = entry.has_content();
     let closer: Arc<LogEntry> = entry;
     let result = tokio::task::spawn_blocking(move || closer.stop("连接未完成")).await;
@@ -411,7 +498,7 @@ async fn stop_auto_log_on_failure<R: tauri::Runtime>(
         std::fs::remove_file(&file).ok();
     }
     if let Ok(Err(message)) = result {
-        emit_log_state(app, sid, &file, false, "error", &message);
+        emit_log_state(app, sid, &file, format_str, false, "error", &message);
     }
 }
 
@@ -1764,15 +1851,33 @@ pub async fn nebula_invoke(
                     .to_string(),
                 userhost: String::new(),
             });
+            // 录制格式:payload 显式指定优先(回放弹窗的「录制当前会话」固定传 cast),
+            // 未指定时沿用全局 settings.sessionLog.format
             let (format, timestamps, include_screen) = {
                 let data = state.store.data.lock().unwrap();
                 let sl = &data["settings"]["sessionLog"];
                 (
-                    crate::session_log::LogFormat::parse(sl["format"].as_str().unwrap_or("text")),
+                    resolve_start_format(
+                        payload["format"].as_str(),
+                        sl["format"].as_str().unwrap_or("text"),
+                    ),
                     sl["timestamps"].as_bool().unwrap_or(true),
                     sl["includeScreen"].as_bool().unwrap_or(true),
                 )
             };
+            let log_format_str = format.as_str();
+            // 同一会话只允许一路录制:已有一份**仍在写**时明确报错,绝不静默顶掉旧文件。
+            // 失活残留(写错/收尾后 sender 已放掉但条目没摘表)允许清理重建,否则该
+            // 会话会被永久拒录 —— 前端此时已经没有停止入口了。
+            // 查重→建文件→入表全程无 await,持锁完成,不给并发 IPC 留插队窗口。
+            let mut logs = state.logs.lock().unwrap();
+            let existing = logs.get(&sid).map(|entry| (entry.name(), entry.active()));
+            if let Some(message) = duplicate_start_reason(existing) {
+                return err_msg(message);
+            }
+            if logs.contains_key(&sid) {
+                logs.remove(&sid);
+            }
             let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
             let (file, handle) = open_log_file_checked(
                 &dir,
@@ -1802,7 +1907,15 @@ pub async fn nebula_invoke(
                             .is_some_and(|entry| entry.file == log_file)
                     });
                     if current {
-                        emit_log_state(&app_log, &sid_log, &log_file, false, "error", &message);
+                        emit_log_state(
+                            &app_log,
+                            &sid_log,
+                            &log_file,
+                            log_format_str,
+                            false,
+                            "error",
+                            &message,
+                        );
                     }
                 },
             ) {
@@ -1825,34 +1938,28 @@ pub async fn nebula_invoke(
                     .unwrap_or_default();
                 entry.set_preamble(lines);
             }
-            let previous = state.logs.lock().unwrap().insert(sid.clone(), entry);
+            logs.insert(sid.clone(), entry);
+            drop(logs);
             state
                 .log_hosts
                 .lock()
                 .unwrap()
                 .entry(sid.clone())
                 .or_insert(meta);
-            if let Some(previous) = previous {
-                let previous_file = previous.file.clone();
-                let failure =
-                    match tokio::task::spawn_blocking(move || previous.stop("手动停止")).await {
-                        Ok(Ok(())) => None,
-                        Ok(Err(error)) => Some(error),
-                        Err(error) => Some(error.to_string()),
-                    };
-                if let Some(message) = failure {
-                    emit_log_state(&app, &sid, &previous_file, false, "error", &message);
-                }
-            }
             emit_log_state(
                 &app,
                 &sid,
                 std::path::Path::new(&file_str),
+                log_format_str,
                 true,
                 "started",
                 "",
             );
-            ok(json!({ "file": file_str, "name": file_name_of(&file_str) }))
+            ok(json!({
+                "file": file_str,
+                "name": file_name_of(&file_str),
+                "format": log_format_str,
+            }))
         }
         "log:stop" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
@@ -1866,23 +1973,26 @@ pub async fn nebula_invoke(
                     let file = entry.file.to_string_lossy().to_string();
                     let name = entry.name();
                     let bytes = entry.bytes();
+                    let format = entry.format;
                     match tokio::task::spawn_blocking(move || entry.stop(reason)).await {
                         Ok(Ok(())) => {
                             emit_log_state(
                                 &app,
                                 &sid,
                                 std::path::Path::new(&file),
+                                format.as_str(),
                                 false,
                                 "stopped",
                                 "",
                             );
-                            ok(json!({ "file": file, "name": name, "bytes": bytes }))
+                            ok(log_state_body(format, false, Some(&file), &name, bytes))
                         }
                         Ok(Err(error)) => {
                             emit_log_state(
                                 &app,
                                 &sid,
                                 std::path::Path::new(&file),
+                                format.as_str(),
                                 false,
                                 "error",
                                 &error,
@@ -1894,6 +2004,7 @@ pub async fn nebula_invoke(
                                 &app,
                                 &sid,
                                 std::path::Path::new(&file),
+                                format.as_str(),
                                 false,
                                 "error",
                                 &error.to_string(),
@@ -1902,17 +2013,22 @@ pub async fn nebula_invoke(
                         }
                     }
                 }
-                None => ok(json!({ "file": null })),
+                // 没有在跑的录制:file/format 都为 null,前端按「未在记录」处理
+                None => ok(json!({ "active": false, "file": null, "format": null })),
             }
         }
         "log:status" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
             let logs = state.logs.lock().unwrap();
             match logs.get(&sid) {
-                Some(e) => ok(
-                    json!({ "active": e.active(), "file": e.file.to_string_lossy(), "name": e.name(), "bytes": e.bytes() }),
-                ),
-                None => ok(json!({ "active": false, "file": null })),
+                Some(e) => ok(log_state_body(
+                    e.format,
+                    e.active(),
+                    Some(&e.file.to_string_lossy()),
+                    &e.name(),
+                    e.bytes(),
+                )),
+                None => ok(json!({ "active": false, "file": null, "format": null })),
             }
         }
         // 解析日志目录(不存在则创建):「打开日志文件夹」与设置页共用
@@ -3037,5 +3153,76 @@ mod integration_tests {
         assert!(!cleanup.is_finished());
         drop(activating);
         cleanup.await.unwrap();
+    }
+
+    // ---- 会话录制契约:log:start 的 format 优先级 / 三段返回体的 format / 重复开始 ----
+
+    #[test]
+    fn log_start_format_prefers_payload_then_falls_back_to_settings() {
+        use crate::session_log::LogFormat;
+        // payload 显式传值优先(回放弹窗的「录制当前会话」固定传 cast)
+        assert_eq!(resolve_start_format(Some("cast"), "text"), LogFormat::Cast);
+        assert_eq!(resolve_start_format(Some("text"), "cast"), LogFormat::Text);
+        assert_eq!(resolve_start_format(Some("raw"), "cast"), LogFormat::Raw);
+        // 未传时沿用全局 settings.sessionLog.format
+        assert_eq!(resolve_start_format(None, "cast"), LogFormat::Cast);
+        assert_eq!(resolve_start_format(None, "raw"), LogFormat::Raw);
+        assert_eq!(resolve_start_format(None, "text"), LogFormat::Text);
+        // 未知值退回纯文本,不 panic
+        assert_eq!(resolve_start_format(None, "weird"), LogFormat::Text);
+    }
+
+    #[test]
+    fn log_state_body_always_carries_format() {
+        use crate::session_log::LogFormat;
+        let cases = [
+            (LogFormat::Cast, "cast"),
+            (LogFormat::Text, "text"),
+            (LogFormat::Raw, "raw"),
+        ];
+        for (format, text) in cases {
+            let body = log_state_body(format, true, Some("/tmp/web_1.cast"), "web_1.cast", 42);
+            assert_eq!(body["format"], text, "log:status 返回体缺 format");
+            assert_eq!(body["active"], true);
+            assert_eq!(body["file"], "/tmp/web_1.cast");
+            assert_eq!(body["name"], "web_1.cast");
+            assert_eq!(body["bytes"], 42);
+            let stopped = log_state_body(format, false, Some("/tmp/web_1.cast"), "web_1.cast", 42);
+            assert_eq!(stopped["format"], text, "log:stop 返回体缺 format");
+            assert_eq!(stopped["active"], false);
+        }
+    }
+
+    #[test]
+    fn duplicate_start_message_names_the_running_file() {
+        let msg = already_recording_message("web_2026-12-12_10-00-00.cast");
+        assert!(msg.contains("已在记录中"), "错误文案没说明已在记录:{msg}");
+        assert!(
+            msg.contains("web_2026-12-12_10-00-00.cast"),
+            "错误文案没带上正在写的文件:{msg}"
+        );
+        assert!(msg.contains("先停止"), "错误文案没给出下一步:{msg}");
+    }
+
+    // ---- log:start 查重:只拒绝「仍活跃」的条目,失活残留允许清理重建 ----
+
+    #[test]
+    fn duplicate_start_rejects_only_an_active_entry() {
+        // 活跃条目(writer 还在写)→ 拒绝,并带上正在写的文件名
+        let active = duplicate_start_reason(Some(("web_1.cast".to_string(), true)));
+        let message = active.expect("活跃条目必须拒绝重复 log:start");
+        assert!(message.contains("已在记录中"), "拒绝文案缺说明:{message}");
+        assert!(message.contains("web_1.cast"), "拒绝文案缺文件名:{message}");
+
+        // 失活残留(写错/收尾后条目没摘表)→ 放行,交给调用方清理后重建,
+        // 否则该会话会被永久拒录(前端已无停止入口)。
+        assert_eq!(
+            duplicate_start_reason(Some(("web_1.cast".to_string(), false))),
+            None,
+            "失活残留被当成活跃条目拒绝,会话会被永久锁死"
+        );
+
+        // 表里没有条目 → 放行
+        assert_eq!(duplicate_start_reason(None), None);
     }
 }

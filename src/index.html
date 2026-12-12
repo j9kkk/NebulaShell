@@ -1490,18 +1490,22 @@
     <div class="modal-card wide cast-player-card" role="dialog" aria-modal="true" aria-labelledby="cast-player-title">
       <div class="modal-head">
         <h3 id="cast-player-title">会话回放</h3>
-        <span id="cast-player-file" class="cast-file-name muted small-note"></span>
+        <span id="cast-player-file" class="cast-file-name cast-list-title"></span>
         <span class="spacer"></span>
         <button id="btn-cast-close" class="btn icon" type="button" title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
       </div>
       <div class="cast-player-body">
         <aside class="cast-list-wrap">
           <div class="cast-list-head">
-            <span class="small-note muted">录像</span>
+            <span class="cast-list-title">录像</span>
             <button id="btn-cast-open" class="btn small" type="button" title="打开本地 .cast 文件">打开本地…</button>
           </div>
+          <button id="btn-cast-record" class="btn small cast-record-btn" type="button" title="录制当前会话">
+            <span class="mi" data-icon="circleDot"></span>
+            <span id="btn-cast-record-text">录制当前会话</span>
+          </button>
           <ul id="cast-list" class="cast-list" role="listbox" aria-label="录像列表"></ul>
-          <div id="cast-list-empty" class="cast-list-empty muted small-note hidden">日志目录内暂无 .cast 录像</div>
+          <div id="cast-list-empty" class="cast-list-empty muted hidden">日志目录内暂无 .cast 录像</div>
         </aside>
         <div class="cast-stage-wrap">
           <div id="cast-term" class="cast-term"></div>

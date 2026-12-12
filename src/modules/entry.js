@@ -4,7 +4,7 @@ import { bindOverlayManager, closeAllOverlays } from './overlay-manager.js';
 import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
-import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
+import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, reconnectSession, recordTarget, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, setHostProtocol, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
@@ -34,7 +34,7 @@ import {
 } from './sftp.js';
 import { bindTransferUi, confirmTransferInterrupt, lastDownloadLocation, revealLastDownload } from './file-transfer.js';
 import { bindSettings, dismissSettings, openSettings, settingsOpen, settingsSection } from './settings.js';
-import { openCastPlayer } from './cast-player.js';
+import { openCastPlayer, setCastRecordBridge } from './cast-player.js';
 import { bindRemoteEditor, ed as remoteEditorState, isEditorOpen, openRemoteEditor, saveRemoteEditor } from './remote-editor.js';
 import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightTab } from './right-panel.js';
 import { bindBatchUi, bindHistoryPage, openBatchModal, openForwardModal, openHistoryModal, saveForwardRule } from './tools.js';
@@ -528,6 +528,17 @@ function setupWorkspaceCommands() {
     checked: (ctx) => !!session(ctx)?.logActive, run: (ctx) => toggleSessionLog(session(ctx).sessionId) });
   registerCommand('session.log.folder', { label: '打开日志文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi'], run: () => openLogFolder() });
   registerCommand('session.replay', { label: '回放录像', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
+  // 会话录像(.cast):与「会话日志」共用一套录制状态,只是格式固定 cast。
+  // 已录像时 checked 且文案切「停止录像」,点一下就停(停止后 toast 给「立即回放」)。
+  // 文案/可用性都按目标会话(session(ctx))判定:窗格工具条与右栏传入的显式目标
+  // 不能被活动标签替换,否则别的会话在录时会显示错的「停止录像」。
+  // 文本/原始日志运行中一律禁用:「开始录像」绝不能变成静默停掉文本日志的动作。
+  registerCommand('session.record', { label: (ctx) => { const s = session(ctx); return s && s.logActive && s.logFormat === 'cast' ? '停止录像' : '开始录像'; },
+    category: 'session', keywords: ['record', 'cast', 'video', 'luzhi', 'luxiang'],
+    enabled: (ctx) => { const s = session(ctx); if (!s || s.logBusy) return false; if (s.logActive && s.logFormat !== 'cast') return false; return s.status === 'connected' || !!s.logActive; },
+    reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; if (s.logActive && s.logFormat !== 'cast') return '会话日志正在记录中，请先停止日志'; return '会话未连接'; },
+    checked: (ctx) => !!session(ctx)?.logActive && session(ctx)?.logFormat === 'cast',
+    run: (ctx) => toggleSessionRecord(session(ctx).sessionId) });
   registerCommand('session.diagnose', { label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
   // 广播:只有"开始(选会话)/停止"两个动作 —— 退出广播看横幅,成员中途不可改
   // (2026-11 明确:要改范围就停止再重选)。逐格加入/退出已从菜单移除,
@@ -877,6 +888,9 @@ export function bindEvents() {
   // 「诊断报错」按钮已移除:入口迁移至终端右键菜单(openTermCtxMenu)。
 
   setupWorkspaceCommands();
+  // 回放弹窗左侧「录制当前会话 / 停止录制」:把会话侧的状态与启停注入回放器,
+  // 避免 cast-player 反向 import terminal.js 形成循环依赖。
+  setCastRecordBridge({ target: () => recordTarget(), toggle: (id) => toggleSessionRecord(id) });
   $('#btn-fw-save').addEventListener('click', saveForwardRule);
   $('#btn-fw-close').addEventListener('click', () => closeModal('#modal-forward'));
   bindBatchUi();
@@ -1223,10 +1237,17 @@ export function bindEvents() {
   // (toggleSessionLog / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。
   window.nebula.on('log:state', (st) => {
     const session = state.sessions.get(st.sessionId);
-    if (session && (!st.file || !session.logFile || session.logFile === st.file)) {
+    // started/auto 是该会话新一轮录制(手动重开/重连自动接续)携带的新文件名,必须放行
+    // 同步 file/format/active —— 只比 logFile 会把它们当成旧文件的迟到事件丢掉,导致
+    // 重连后仍在录而状态栏/回放弹窗读到旧态。stopped/error/dropped 继续按文件名过滤,
+    // 防止上一个文件迟到的收尾事件把新录制的状态抹掉。
+    const newRun = st.reason === 'started' || st.reason === 'auto';
+    if (session && (newRun || !st.file || !session.logFile || session.logFile === st.file)) {
       session.logActive = !!st.active;
       if (st.file) session.logFile = st.file;
       if (st.bytes != null) session.logBytes = st.bytes;
+      // 事件带 format:状态栏据此区分「录像中」与「记录中」
+      if (st.format) session.logFormat = st.format;
       updateTab(session);
       if (state.activeId === st.sessionId) updateStatusbar(session);
     }

@@ -102,13 +102,25 @@ const P = {
   termTheme: null,
 };
 
+import { icon as iconByName } from '../shared/icons.js';
+
 let bound = false;
+
+// 录像控制器:由 entry.js 注入(它同时 import terminal.js 与 cast-player.js),
+// 避免 cast-player ↔ terminal 相互 import 成环。
+//   target()            -> { sessionId, connected, recording, logging } | null
+//   toggle(sessionId)   -> { file, name, format, started?|stopped? } | null
+let recordBridge = null;
+
+export function setCastRecordBridge(bridge) {
+  recordBridge = bridge;
+}
 
 function el(id) {
   return document.getElementById(id);
 }
 
-export async function openCastPlayer() {
+export async function openCastPlayer(opts = {}) {
   const [core, xterm, fitmod, theme] = await Promise.all([
     import('./core.js'),
     import('@xterm/xterm'),
@@ -129,11 +141,27 @@ export async function openCastPlayer() {
   }
   applyTheme();
   await refreshList();
+  updateRecordBtn();
   core.openModal('#modal-cast-player');
   core.setModalDismissHandler('#modal-cast-player', () => stop());
+  // 刚录完的录像:列表刷新后直接选中并加载(opts.autoSelectPath 来自停止录像的 toast)
+  if (opts && opts.autoSelectPath) await selectPath(opts.autoSelectPath);
   // 打开时把焦点从进度滑杆移到弹窗容器(tabindex=-1,不画焦点环),避免默认聚焦滑杆
   // 触发全局 2px 焦点描边;键盘 Tab 仍会进入列表/控制条。
   el('modal-cast-player').focus();
+}
+
+/// 在已渲染的列表里选中并加载指定路径(停止录像后自动衔接回放)。
+async function selectPath(path) {
+  const list = el('cast-list');
+  if (!list || !path) return false;
+  const li = Array.from(list.querySelectorAll('.cast-item')).find((n) => n.dataset.path === path);
+  if (!li) return false;
+  list.querySelectorAll('.cast-item.selected').forEach((n) => n.classList.remove('selected'));
+  li.classList.add('selected');
+  const nameEl = li.querySelector('.cast-item-name');
+  await loadPath(path, nameEl ? nameEl.textContent : undefined);
+  return true;
 }
 
 function applyTheme() {
@@ -374,9 +402,51 @@ async function pickLocal() {
   }
 }
 
+/// 左侧录制栏按钮的显示态:无活动 SSH 会话 / 已在记录文本日志 → 置灰并说明原因。
+function updateRecordBtn() {
+  const btn = el('btn-cast-record');
+  if (!btn) return;
+  const label = el('btn-cast-record-text');
+  const mi = btn.querySelector('.mi');
+  const t = recordBridge ? recordBridge.target() : null;
+  const recording = !!(t && t.recording);
+  btn.disabled = !(t && (recording || (t.connected && !t.logging)));
+  btn.classList.toggle('recording', recording);
+  btn.title = !t ? '需先连接 SSH 会话'
+    : recording ? '停止当前会话录像,停止后自动载入刚录好的文件'
+    : t.logging ? '当前会话已在记录文本日志,请先在「会话日志」中停止'
+    : t.connected ? '把当前 SSH 会话录制成可回放的 .cast 录像'
+    : '需先连接 SSH 会话';
+  if (label) label.textContent = recording ? '停止录制' : '录制当前会话';
+  // 用 icon() 重渲染 SVG:hydrateIcons 已在 boot 时移除 data-icon,直接改 data-icon 不会重绘
+  if (mi) mi.innerHTML = iconByName(recording ? 'stop' : 'circleDot');
+}
+
+/// 录制栏按钮:未录像→开始(关弹窗回终端,状态栏变「录像中」);
+/// 录像中→停止并刷新列表、选中并加载刚录完的 .cast(录制→回放闭环)。
+async function onRecordClick() {
+  if (!recordBridge) return;
+  const t = recordBridge.target();
+  if (!t) return;
+  if (t.recording) {
+    const r = await recordBridge.toggle(t.sessionId);
+    updateRecordBtn();
+    if (r && r.file) {
+      await refreshList();
+      await selectPath(r.file);
+    }
+    return;
+  }
+  if (!t.connected || t.logging) return;
+  const r = await recordBridge.toggle(t.sessionId);
+  updateRecordBtn();
+  if (r && r.started) P.core.closeModal('#modal-cast-player');
+}
+
 function bindPlayerUi() {
   el('btn-cast-close')?.addEventListener('click', () => P.core.closeModal('#modal-cast-player'));
   el('btn-cast-open')?.addEventListener('click', () => pickLocal());
+  el('btn-cast-record')?.addEventListener('click', () => onRecordClick());
   el('btn-cast-play')?.addEventListener('click', () => toggle());
   el('cast-speed')?.addEventListener('change', (e) => { P.speed = Number(e.target.value) || 1; });
   el('cast-idle')?.addEventListener('change', (e) => {
@@ -410,5 +480,9 @@ function bindPlayerUi() {
         toggle();
       }
     });
+  }
+  // 录制状态可能从菜单/状态栏徽标改变:同步左侧按钮的文案与可用性
+  if (typeof window !== 'undefined' && window.nebula && typeof window.nebula.on === 'function') {
+    window.nebula.on('log:state', () => updateRecordBtn());
   }
 }
