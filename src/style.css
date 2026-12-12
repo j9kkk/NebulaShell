@@ -5989,16 +5989,30 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   box-shadow: var(--menu-shadow);
 }
 :is(#ctx-menu, #ctx-sub).hidden { display: none; }
+/* 行容器:一级/二级/过滤后的列表都挂在这里,分隔线与空状态同层,菜单本体只负责
+   面板外观与滚动。抽成一层是为了过滤重绘时能整体替换而不动快捷区与搜索框。 */
+:is(#ctx-menu, #ctx-sub) .menu-items-host { display: flex; flex-direction: column; gap: 1px; min-height: 0; }
 :is(#ctx-menu, #ctx-sub) .ctx-item {
   display: flex; align-items: center; gap: 8px;
-  flex: none; min-height: 34px; padding: 6px 10px; border: 0; border-radius: var(--radius-sm);
+  flex: none; min-height: 28px; padding: 4px 10px; border: 0; border-radius: var(--radius-sm);
   background: none; color: var(--text); font-size: var(--fs-sm); text-align: left;
   cursor: pointer;
 }
 :is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); }
-:is(#ctx-menu, #ctx-sub) .ctx-label { min-width: 0; overflow-wrap: anywhere; }
-/* 开关项的 ✓ 列:菜单里只要有一个开关项,所有项都留这一列,文字起点对齐 */
-:is(#ctx-menu, #ctx-sub) .ctx-check { flex: none; width: 12px; margin-right: -2px; color: var(--accent2); font-size: var(--fs-sm); text-align: center; }
+/* 三列:①图标/状态槽 ②标签 ③快捷键或 ›。
+   槽宽恒定 18px(flex 不参与收缩):有没有图标、是不是开关项,标签左缘都在同一条竖线上
+   (旧版按 hasChecks 条件插入 .ctx-check,两种菜单会差一列)。 */
+:is(#ctx-menu, #ctx-sub) .ctx-icon {
+  flex: 0 0 18px; width: 18px; min-width: 18px;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--muted);
+}
+:is(#ctx-menu, #ctx-sub) .ctx-icon svg { display: block; width: 14px; height: 14px; }
+:is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) .ctx-icon { color: var(--text); }
+/* 开关激活:勾选 SVG 或图标本身用 accent2 上色,不再额外挤一个状态点 */
+:is(#ctx-menu, #ctx-sub) .ctx-icon.on,
+:is(#ctx-menu, #ctx-sub) .ctx-check:not(:empty) { color: var(--accent2); }
+:is(#ctx-menu, #ctx-sub) .ctx-label { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 :is(#ctx-menu, #ctx-sub) .ctx-item:is(:disabled, [aria-disabled="true"]) { opacity: 0.4; cursor: default; }
 /* 禁用原因:焦点或鼠标停在禁用项上时出现在菜单底部(core.showMenuReason) */
 :is(#ctx-menu, #ctx-sub) .menu-reason {
@@ -6007,22 +6021,68 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   color: var(--muted); font-size: var(--fs-xs); line-height: 1.4; white-space: normal;
 }
 :is(#ctx-menu, #ctx-sub) .menu-reason.hidden { display: none; }
-:is(#ctx-menu, #ctx-sub) .ctx-item .ctx-key { flex: none; margin-left: auto; padding-left: 24px; color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
+/* 第三列:快捷键(.ctx-key,旧名)与 › 一起右对齐 —— 两者都是 margin-left:auto 的
+   最后一个子元素,右缘落在同一个 padding box 边上,误差 0。 */
+:is(#ctx-menu, #ctx-sub) .ctx-item :is(.ctx-key, .ctx-shortcut) {
+  flex: none; margin-left: auto; padding-left: 20px;
+  color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
 /* 破坏性操作(删除)在菜单里标红,避免与"下载/重命名"混在一起误点 */
-:is(#ctx-menu, #ctx-sub) .ctx-item.danger .ctx-label { color: var(--danger); }
+:is(#ctx-menu, #ctx-sub) .ctx-item.danger .ctx-label,
+:is(#ctx-menu, #ctx-sub) .ctx-item.danger .ctx-icon { color: var(--danger); }
 :is(#ctx-menu, #ctx-sub) .ctx-sep { flex: none; height: 1px; margin: 4px 6px; background: var(--border); }
+/* 首屏高亮项(accent):左侧细指示条用内阴影画,不占布局 —— border-left 会让这一行
+   的标签左起点比其它行多 2px,正好破坏三列对齐。 */
+:is(#ctx-menu, #ctx-sub) .ctx-item.accent { box-shadow: inset 2px 0 0 var(--accent); }
 /* 二级菜单(标签右键 →「分屏与布局 ▸」):与一级同一套面板语言,窄一档;
    z-index 略高,保证压在一级菜单之上。 */
 #ctx-sub { z-index: var(--z-menu-sub); min-width: 168px; }
 #ctx-sub .ctx-item[aria-expanded="true"] { background: var(--hover-bg); }
-:is(#ctx-menu, #ctx-sub) .ctx-parent .ctx-sub-arrow {
+:is(#ctx-menu, #ctx-sub) .ctx-parent :is(.ctx-sub-arrow, .ctx-arrow) {
   flex: none; margin-left: auto; padding-left: 10px;
   color: var(--muted); font-size: var(--fs-lg); line-height: 1;
 }
-:is(#ctx-menu, #ctx-sub) .ctx-parent[aria-disabled="true"] .ctx-sub-arrow { opacity: 0.6; }
+:is(#ctx-menu, #ctx-sub) .ctx-parent[aria-disabled="true"] :is(.ctx-sub-arrow, .ctx-arrow) { opacity: 0.6; }
 /* 二级菜单展开期间父项保持高亮:鼠标已经移到右边,若只靠 :hover,
    父项会在子菜单开着时掉色,看起来像"没选中就展开了"(macOS 系统菜单一直是亮的)。 */
 :is(#ctx-menu, #ctx-sub) .ctx-parent[aria-expanded="true"] { background: var(--hover-bg); }
+
+/* 高频快捷区(M3 主菜单顶部):一行紧凑芯片,不占一级列表名额。
+   芯片是普通按钮,焦点环沿用全局 :focus-visible 规则,这里不另造一套。 */
+.menu-quick-bar {
+  flex: none; display: flex; gap: 4px;
+  padding: 0 0 6px; margin-bottom: 2px; border-bottom: 1px solid var(--border);
+}
+.menu-quick-chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: 1 1 0; min-width: 0;
+  height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg2); color: var(--muted); font-size: var(--fs-xs); cursor: pointer;
+}
+.menu-quick-chip:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); color: var(--text); }
+.menu-quick-chip svg { display: block; width: 14px; height: 14px; }
+.menu-quick-chip .chip-ico { display: flex; flex: none; }
+.menu-quick-chip .chip-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.menu-quick-chip .chip-key { flex: none; margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.menu-quick-chip[aria-disabled="true"] { opacity: 0.4; cursor: default; }
+
+/* 菜单内搜索框:可见项 > 8 时由 core 自动插入(.menu-filter-wrap)。
+   输入框自身 border:0,视觉边框画在外层 .menu-filter 上,焦点环仍是全局 outline。 */
+.menu-filter-wrap { flex: none; padding: 0 0 6px; margin-bottom: 2px; border-bottom: 1px solid var(--border); }
+.menu-filter {
+  display: flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg2);
+}
+.menu-filter-ico { display: flex; flex: none; color: var(--muted); }
+.menu-filter-input {
+  flex: 1 1 auto; min-width: 0; border: 0; background: none;
+  color: var(--text); font-size: var(--fs-sm);
+}
+.menu-filter-input::placeholder { color: var(--muted); }
+/* 过滤后无命中:不要留一片空白让人以为菜单坏了 */
+.menu-empty { flex: none; display: flex; flex-direction: column; gap: 2px; padding: 10px; color: var(--muted); font-size: var(--fs-sm); }
+.menu-empty-title { color: var(--text); }
+.menu-empty-hint { font-size: var(--fs-xs); }
 
 /* 窗格工具条(terminal.js appendPaneButtons):右上角一条,右对齐,只有两个
    「本窗格框架」动作 —— [✕ 关闭窗格][⤢ 放大窗格]。悬停/焦点窗格时浮现,

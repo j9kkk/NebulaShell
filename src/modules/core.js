@@ -3,6 +3,16 @@
 import { isAppModifier as matchAppModifier } from './interaction.js';
 import { closeAllOverlays, handleOverlayEscape, overlaysContaining } from './overlay-manager.js';
 import { icon } from '../shared/icons.js';
+import {
+  JUMP_BUFFER_RESET_MS,
+  collapseMenuSeparators,
+  filterMenuItems,
+  findJumpTarget,
+  isMenuSeparator,
+  nextJumpBuffer,
+  shouldShowMenuFilter,
+  visibleMenuCount,
+} from '../shared/menu-filter.js';
 import { activeThreadOf, installAiThreadState } from '../shared/ai-thread-state.js';
 
 export const $ = (s) => document.querySelector(s);
@@ -757,7 +767,13 @@ export function bindMenuKeyboard(menu, close, back = null) {
     if (event.key === 'Home') next = items[0];
     if (event.key === 'End') next = items.at(-1);
     if (next) { event.preventDefault(); event.stopPropagation(); next.focus(); next.scrollIntoView({ block: 'nearest' }); }
-    if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); close(); }
+    // Esc 两段式:有搜索词先清空(菜单留着),再按一次才关;Tab 照旧直接关
+    if (event.key === 'Escape') {
+      event.preventDefault(); event.stopPropagation();
+      if (!clearMenuFilter(menu)) close();
+      return;
+    }
+    if (event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (event.key === 'ArrowLeft' && back) { event.preventDefault(); event.stopPropagation(); back(); }
     // → 展开二级(标签右键的「分屏与布局」与非 macOS Logo 主菜单):只在焦点停在父项上时生效
     if (event.key === 'ArrowRight') {
@@ -766,7 +782,28 @@ export function bindMenuKeyboard(menu, close, back = null) {
         event.preventDefault(); event.stopPropagation();
         openCtxSubmenu(parent, parent._submenuItems);
       }
+      return;
     }
+    // 首字母 / 连续键入跳转:焦点在搜索框里时字符归输入框,这里只接管菜单行上的键入。
+    // 600ms 内的连击拼成一个词(如 k → kl → klz),命中即聚焦并滚动到可视区。
+    if (active?.tagName === 'INPUT' || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (typeof event.key !== 'string' || event.key.length !== 1 || event.key === ' ') return;
+    const host = menu.querySelector('.menu-items-host');
+    const rows = host ? [...host.querySelectorAll('.ctx-item')] : [];
+    if (!rows.length) return;
+    const now = performance.now();
+    const buffer = nextJumpBuffer(menu._jumpBuffer || '', event.key, now, menu._jumpAt || 0);
+    menu._jumpBuffer = buffer;
+    menu._jumpAt = now;
+    clearTimeout(menu._jumpTimer);
+    menu._jumpTimer = setTimeout(() => { menu._jumpBuffer = ''; }, JUMP_BUFFER_RESET_MS);
+    const target = findJumpTarget(rows.map((el) => el._menuItem), buffer, rows.indexOf(active));
+    if (target < 0) return;
+    event.preventDefault(); event.stopPropagation();
+    const hit = rows[target];
+    hit.focus();
+    hit.scrollIntoView({ block: 'nearest' });
+    showMenuReason(menu, hit);
   }, true);
   // 点组标题、分隔线、空白处不挪焦点(否则焦点掉到 body)
   menu.addEventListener('mousedown', (event) => { if (!event.target.closest?.('button')) event.preventDefault(); });
@@ -830,76 +867,15 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
   sub._parent = parent;
   parent.setAttribute('aria-expanded', 'true');
   sub.style.zIndex = String((Number($('#ctx-menu')?.style.zIndex) || 600) + 1);
+  // 二级与一级共用同一套三列行渲染:图标槽/标签/快捷键或 ›,以及分隔线折叠
+  sub._menuItems = items || [];
+  sub._menuHasChecks = sub._menuItems.some((it) => it && !isMenuSeparator(it) && it.checked !== undefined);
+  sub._filterQuery = '';
   sub.innerHTML = '';
-  // 开关项(标签平铺之类的 ✓)与一级同一套:只要有一项带 checked,所有项都留这一列,
-  // 文字起点才对齐。
-  const hasChecks = (items || []).some((it) => it && it !== '-' && it.checked !== undefined);
-  let pendingSep = false;
-  let rows = 0;
-  for (const it of items || []) {
-    if (!it) continue;
-    if (it === '-') { pendingSep = rows > 0; continue; }
-    if (pendingSep) {
-      const sep = document.createElement('div');
-      sep.className = 'ctx-sep';
-      sub.appendChild(sep);
-      pendingSep = false;
-    }
-    rows++;
-    const btn = document.createElement('button');
-    btn.className = 'ctx-item' + (it.danger ? ' danger' : '');
-    const part = (className, text) => {
-      const span = document.createElement('span');
-      span.className = className;
-      span.textContent = text;
-      btn.appendChild(span);
-      return span;
-    };
-    if (hasChecks) part('ctx-check', it.checked ? '✓' : '').setAttribute('aria-hidden', 'true');
-    part('ctx-label', it.label || '');
-    if (it.checked !== undefined) {
-      btn.setAttribute('role', 'menuitemcheckbox');
-      btn.setAttribute('aria-checked', String(!!it.checked));
-      btn.classList.toggle('active', !!it.checked);
-    } else btn.setAttribute('role', 'menuitem');
-    if (it.key) {
-      const k = document.createElement('span');
-      k.className = 'ctx-key';
-      k.textContent = it.key;
-      btn.appendChild(k);
-    }
-    if (it.command) btn.dataset.command = it.command;
-    if (it.disabled) {
-      btn.setAttribute('aria-disabled', 'true');
-      if (it.reason) btn.setAttribute('aria-description', it.reason);
-    }
-    btn.addEventListener('click', () => {
-      if (it.disabled) return;
-      closeCtxMenu();
-      Promise.resolve().then(() => it.run()).catch((error) => toast(error.message || '操作失败', 'error'));
-    });
-    btn.addEventListener('keydown', (event) => {
-      if (event.key === 'ArrowLeft' || event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        closeCtxSubmenu(true);
-        return;
-      }
-      // 二级菜单自己接管 ↑↓ / Home / End:焦点已经在 #ctx-sub 里,一级的键盘
-      // 处理器会主动让路(焦点不在 #ctx-menu),不补这段就只能在第一项上打转。
-      const rows = [...sub.querySelectorAll('.ctx-item')];
-      const at = rows.indexOf(btn);
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || at < 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const next = event.key === 'Home' ? rows[0]
-        : event.key === 'End' ? rows.at(-1)
-          : rows[(at + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length];
-      next?.focus();
-      showMenuReason(sub, next);
-    });
-    sub.appendChild(btn);
-  }
+  sub._rowsHost = document.createElement('div');
+  sub._rowsHost.className = 'menu-items-host';
+  sub.appendChild(sub._rowsHost);
+  renderMenuRows(sub);
   sub.classList.remove('hidden');
   // 禁用原因同样显示在二级菜单底部(与一级同一套 showMenuReason)
   if (!sub._reasonBound) {
@@ -942,11 +918,222 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
 }
 
 /// 在 (x, y) 弹出右键菜单。items 元素形如
-/// { label, key?, disabled?, reason?, danger?, checked?, command?, run() } 或字符串 '-' 表示分隔线。
+/// { label, key?, disabled?, reason?, danger?, checked?, icon?, tooltip?, keywords?, accent?, group?, command?, run() }
+/// 或字符串 '-' 表示分隔线。
 /// reason 是禁用原因,显示在菜单底部;command 写进 data-command,供可达性测试读取;
-/// checked 非 undefined 时是开关项,显示 ✓。
+/// checked 非 undefined 时是开关项(图标槽显示 ✓ 或图标上色)。icon 是 icons.js 的键名;
+/// tooltip / keywords 供 title 提示与搜索、首字母跳转使用(M3 从命令注册表透传)。
 /// opts.trigger:由按钮打开的下拉菜单(分屏下拉、主机管理),同步 aria-expanded;
-/// opts.returnFocus:关闭后焦点的去处(缺省为打开前的焦点)。
+/// opts.returnFocus:关闭后焦点的去处(缺省为打开前的焦点);
+/// opts.quickActions:顶部高频快捷芯片 [{ icon, label, title, shortcut, disabled, onClick }],
+///   不占一级列表名额,点完即关菜单;
+/// opts.searchable:'auto'(缺省,可见项 > 8 才显示过滤框)/ true / false。
+
+/* ---------------- 三列菜单行 ---------------- */
+
+const MENU_ICON_SIZE = 14;
+
+function menuPart(btn, className, text) {
+  const span = document.createElement('span');
+  span.className = className;
+  if (text !== undefined) span.textContent = text;
+  btn.appendChild(span);
+  return span;
+}
+
+/// 一行 = ①图标/勾选槽(固定 18px) ②标签(弹性,单行省略) ③快捷键或 ›(右对齐)。
+/// 槽恒定存在:有没有图标、是不是开关项都不影响标签左缘 —— 旧版按 hasChecks
+/// 条件插入 .ctx-check,有勾选的菜单与无勾选的菜单会错开一列(1.9px 误差的来源)。
+function menuRowNode(it, { hasChecks }) {
+  const btn = document.createElement('button');
+  btn.className = `ctx-item${it.danger ? ' danger' : ''}${it.accent ? ' accent' : ''}`;
+  // .ctx-check 是早期就存在的类名(可达性测试按它判断勾选列),这里作为别名保留
+  const slot = menuPart(btn, `ctx-icon${hasChecks ? ' ctx-check' : ''}`);
+  slot.setAttribute('aria-hidden', 'true');
+  const glyph = it.icon ? icon(it.icon, { size: MENU_ICON_SIZE }) : (it.checked ? icon('check', { size: MENU_ICON_SIZE }) : '');
+  if (glyph) slot.innerHTML = glyph;
+  // 图标与开关同时在:图标用 accent2 上色表达激活,不再挤一个勾进 18px 槽
+  if (it.checked && it.icon) slot.classList.add('on');
+  menuPart(btn, 'ctx-label', it.label || '');
+  if (it.tooltip || it.title) btn.title = it.tooltip || it.title;
+  if (it.checked !== undefined) {
+    btn.setAttribute('role', 'menuitemcheckbox');
+    btn.setAttribute('aria-checked', String(!!it.checked));
+    btn.classList.toggle('active', !!it.checked);
+  } else btn.setAttribute('role', 'menuitem');
+  if (it.submenu) menuPart(btn, 'ctx-sub-arrow ctx-arrow', '›').setAttribute('aria-hidden', 'true');
+  else if (it.key) menuPart(btn, 'ctx-key ctx-shortcut', it.key);
+  if (it.command) btn.dataset.command = it.command;
+  if (it.disabled) {
+    btn.setAttribute('aria-disabled', 'true');
+    if (it.reason) btn.setAttribute('aria-description', it.reason);
+  }
+  btn._menuItem = it;
+  return btn;
+}
+
+function appendMenuEmpty(host) {
+  const wrap = document.createElement('div');
+  wrap.className = 'menu-empty';
+  menuPart(wrap, 'menu-empty-title', '无匹配菜单项');
+  menuPart(wrap, 'menu-empty-hint', '试试其它关键词,或清空搜索框');
+  host.appendChild(wrap);
+}
+
+/// 行的行为:父项只展开二级,叶子项执行后关菜单;二级菜单里的行自带方向键。
+function bindMenuRow(btn, it, menu) {
+  const inSub = menu.id === 'ctx-sub';
+  if (it.submenu && !inSub) {
+    btn.classList.add('ctx-parent');
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', 'false');
+    btn._submenuItems = it.submenu;
+    const toggle = () => {
+      if (it.disabled) return;
+      if (btn.getAttribute('aria-expanded') === 'true') closeCtxSubmenu(true);
+      else openCtxSubmenu(btn, it.submenu);
+    };
+    btn.addEventListener('mouseenter', () => {
+      if (it.disabled) return;
+      // 指针悬停到别的父项时清掉前一项上残留的键盘焦点环,避免"焦点停在首项、展开在第三项"的割裂感
+      if (menu.contains(document.activeElement) && document.activeElement !== btn) document.activeElement.blur?.();
+      if (btn.getAttribute('aria-expanded') !== 'true') openCtxSubmenu(btn, it.submenu, { focus: false });
+    });
+    btn.addEventListener('click', (event) => { event.stopPropagation(); toggle(); });
+    return;
+  }
+  btn.addEventListener('click', () => {
+    if (isMenuItemDisabled(btn)) return;
+    closeCtxMenu();
+    Promise.resolve().then(() => it.run?.()).catch((error) => toast(error.message || '操作失败', 'error'));
+  });
+  if (!inSub) return;
+  // 二级菜单自己接管 ↑↓ / Home / End:焦点已经在 #ctx-sub 里,一级的键盘处理器会主动让路
+  btn.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft' || event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCtxSubmenu(true);
+      return;
+    }
+    const rows = [...menu.querySelectorAll('.ctx-item')];
+    const at = rows.indexOf(btn);
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || at < 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = event.key === 'Home' ? rows[0]
+      : event.key === 'End' ? rows.at(-1)
+        : rows[(at + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length];
+    next?.focus();
+    showMenuReason(menu, next);
+  });
+}
+
+/// 按当前过滤词重建行列表:分隔线折叠、空组省略、无命中时给空状态。
+function renderMenuRows(menu) {
+  const host = menu._rowsHost;
+  if (!host) return;
+  host.innerHTML = '';
+  const entries = collapseMenuSeparators(filterMenuItems(menu._menuItems || [], menu._filterQuery || ''));
+  for (const it of entries) {
+    if (isMenuSeparator(it)) {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      host.appendChild(sep);
+      continue;
+    }
+    const btn = menuRowNode(it, { hasChecks: !!menu._menuHasChecks });
+    bindMenuRow(btn, it, menu);
+    host.appendChild(btn);
+  }
+  if (!entries.length) appendMenuEmpty(host);
+  showMenuReason(menu, host.querySelector('.ctx-item'));
+}
+
+/// 清空过滤词(不关菜单)。返回是否真的清掉了内容,供 Esc 两段式判断。
+function clearMenuFilter(menu) {
+  if (!menu._filterQuery) return false;
+  menu._filterQuery = '';
+  const input = menu.querySelector('.menu-filter-input');
+  if (input) input.value = '';
+  renderMenuRows(menu);
+  return true;
+}
+
+/// 顶部高频快捷芯片区(M3 主菜单):一行紧凑按钮,不占一级列表名额。
+function buildQuickBar(menu, quickItems) {
+  const bar = document.createElement('div');
+  bar.className = 'menu-quick-bar';
+  for (const q of quickItems) {
+    if (!q) continue;
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `menu-quick-chip${q.disabled ? ' disabled' : ''}`;
+    const ico = menuPart(chip, 'chip-ico');
+    if (q.icon) ico.innerHTML = icon(q.icon, { size: MENU_ICON_SIZE });
+    menuPart(chip, 'chip-label', q.label || '');
+    chip.title = q.shortcut ? `${q.title || q.label} (${q.shortcut})` : (q.title || q.label || '');
+    chip.setAttribute('aria-label', chip.title);
+    if (q.shortcut) menuPart(chip, 'chip-key', q.shortcut);
+    if (q.disabled) {
+      chip.setAttribute('aria-disabled', 'true');
+      chip.addEventListener('click', (event) => event.stopPropagation());
+    } else {
+      chip.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeCtxMenu();
+        Promise.resolve().then(() => q.onClick?.()).catch((error) => toast(error.message || '操作失败', 'error'));
+      });
+    }
+    bar.appendChild(chip);
+  }
+  return bar;
+}
+
+/// 顶部过滤框:> 8 项才有价值,少于此数直接扫读更快(见 shouldShowMenuFilter)。
+function buildFilterBar(menu) {
+  const wrap = document.createElement('div');
+  wrap.className = 'menu-filter-wrap';
+  const box = document.createElement('div');
+  box.className = 'menu-filter';
+  const ico = menuPart(box, 'menu-filter-ico');
+  ico.innerHTML = icon('search', { size: 13 });
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'menu-filter-input ctx-filter';
+  input.placeholder = '搜索菜单项';
+  input.setAttribute('aria-label', '搜索菜单项');
+  input.setAttribute('autocomplete', 'off');
+  box.appendChild(input);
+  wrap.appendChild(box);
+  input.addEventListener('input', () => {
+    menu._filterQuery = input.value;
+    renderMenuRows(menu);
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      const first = menu.querySelector('.menu-items-host .ctx-item:not([aria-disabled="true"])');
+      first?.click();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      const rows = [...menu.querySelectorAll('.menu-items-host .ctx-item')];
+      (event.key === 'ArrowDown' ? rows[0] : rows.at(-1))?.focus();
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!clearMenuFilter(menu)) closeCtxMenu();
+    }
+  });
+  return wrap;
+}
+
 export function showCtxMenu(x, y, items, opts = {}) {
   const menu = $('#ctx-menu');
   if (!menu) return;
@@ -970,69 +1157,23 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu.style.zIndex = modal ? String(Math.max(600, Number(modal.style.zIndex) + 10)) : '600';
   if (!menu._keyboardBound) { bindMenuKeyboard(menu, closeCtxMenu); menu._keyboardBound = true; }
   menu.innerHTML = '';
-  const hasChecks = items.some((it) => it && it !== '-' && it.checked !== undefined);
-  // 分隔线只出现在两组之间:开头、连续、结尾的都省掉(右键菜单按状态取舍分组)
-  let pendingSep = false;
-  let rows = 0;
-  for (const it of items) {
-    if (!it) continue;
-    if (it === '-') { pendingSep = rows > 0; continue; }
-    if (pendingSep) {
-      const sep = document.createElement('div');
-      sep.className = 'ctx-sep';
-      menu.appendChild(sep);
-      pendingSep = false;
-    }
-    rows++;
-    const btn = document.createElement('button');
-    btn.className = 'ctx-item' + (it.danger ? ' danger' : '');
-    const part = (className, text) => {
-      const span = document.createElement('span');
-      span.className = className;
-      span.textContent = text;
-      btn.appendChild(span);
-      return span;
-    };
-    if (hasChecks) part('ctx-check', it.checked ? '✓' : '').setAttribute('aria-hidden', 'true');
-    part('ctx-label', it.label);
-    if (it.key) part('ctx-key', it.key);
-    if (it.command) btn.dataset.command = it.command;
-    // 可选 tips:与普通按钮 title 同语义(悬停展示说明)
-    if (it.title) btn.title = it.title;
-    if (it.disabled) {
-      btn.setAttribute('aria-disabled', 'true');
-      if (it.reason) btn.setAttribute('aria-description', it.reason);
-    }
-    btn.setAttribute('role', it.checked !== undefined ? 'menuitemcheckbox' : 'menuitem');
-    if (it.checked !== undefined) btn.setAttribute('aria-checked', String(!!it.checked));
-    if (it.submenu) {
-      // 二级菜单:父项本身不执行,只负责展开;→ / Enter / 点击 / 悬停都能开。
-      btn.classList.add('ctx-parent');
-      btn.setAttribute('aria-haspopup', 'menu');
-      btn.setAttribute('aria-expanded', 'false');
-      btn._submenuItems = it.submenu;
-      part('ctx-sub-arrow', '›').setAttribute('aria-hidden', 'true');
-      const toggle = () => {
-        if (it.disabled) return;
-        if (btn.getAttribute('aria-expanded') === 'true') closeCtxSubmenu(true);
-        else openCtxSubmenu(btn, it.submenu);
-      };
-      btn.addEventListener('mouseenter', () => {
-        if (it.disabled) return;
-        // 指针悬停到别的父项时清掉前一项上残留的键盘焦点环,避免"焦点停在首项、展开在第三项"的割裂感
-        if (menu.contains(document.activeElement) && document.activeElement !== btn) document.activeElement.blur?.();
-        if (btn.getAttribute('aria-expanded') !== 'true') openCtxSubmenu(btn, it.submenu, { focus: false });
-      });
-      btn.addEventListener('click', (event) => { event.stopPropagation(); toggle(); });
-    } else {
-      btn.addEventListener('click', () => {
-        if (it.disabled) return;
-        closeCtxMenu();
-        Promise.resolve().then(() => it.run()).catch((error) => toast(error.message || '操作失败', 'error'));
-      });
-    }
-    menu.appendChild(btn);
+  // 每次打开都重置搜索/跳转缓冲:菜单是瞬态面板,不该继承上一次的查询词
+  menu._menuItems = items;
+  menu._menuHasChecks = items.some((it) => it && !isMenuSeparator(it) && it.checked !== undefined);
+  menu._filterQuery = '';
+  menu._jumpBuffer = '';
+  menu._jumpAt = 0;
+  if (!menu._rowsHost || !menu._rowsHost.isConnected) {
+    menu._rowsHost = document.createElement('div');
+    menu._rowsHost.className = 'menu-items-host';
   }
+  const quick = Array.isArray(opts.quickActions) ? opts.quickActions.filter(Boolean) : [];
+  if (quick.length) menu.appendChild(buildQuickBar(menu, quick));
+  // 过滤框只在项多到需要时出现:'auto' 按可见项数(> 8)判定,也可由调用方强制开关
+  menu._searchable = shouldShowMenuFilter(visibleMenuCount(items), opts.searchable ?? 'auto');
+  if (menu._searchable) menu.appendChild(buildFilterBar(menu));
+  menu.appendChild(menu._rowsHost);
+  renderMenuRows(menu);
   // 悬停到非父项上就收起二级(父项之间切换由各自的 mouseenter 重开)
   if (!menu._subHoverBound) {
     menu._subHoverBound = true;
@@ -1048,8 +1189,12 @@ export function showCtxMenu(x, y, items, opts = {}) {
   const py = Math.min(y, window.innerHeight - r.height - 8);
   menu.style.left = `${Math.max(8, px)}px`;
   menu.style.top = `${Math.max(8, py)}px`;
-  // 没有可用项(如未连接时的「会话」菜单)也把焦点放进菜单,方向键与 Esc 才有落点
-  (menu.querySelector('button:not([aria-disabled="true"])') || menu.querySelector('button'))?.focus();
+  // 没有可用项(如未连接时的「会话」菜单)也把焦点放进菜单,方向键与 Esc 才有落点。
+  // 有列表时优先落在第一行,而不是顶部的快捷芯片
+  (menu.querySelector('.menu-items-host .ctx-item:not([aria-disabled="true"])')
+    || menu.querySelector('.menu-items-host .ctx-item')
+    || menu.querySelector('button:not([aria-disabled="true"])')
+    || menu.querySelector('button'))?.focus();
 }
 
 /// 按钮触发的下拉菜单:点击 / Enter / Space / ↓ 打开,挂在按钮下方(右边缘对齐

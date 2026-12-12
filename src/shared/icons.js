@@ -84,9 +84,29 @@ const ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
   transfer: '<path d="m3 8 4-4 4 4"/><path d="M7 4v12"/><path d="m21 16-4 4-4-4"/><path d="M17 20V8"/>',
   dots: '<circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
+  // M3 菜单「更多 ▸」用的语义名,形状与 dots 相同,避免调用方再记 dots 这个别名
+  moreHorizontal: '<circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
   question: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
   // 复制/交互
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  // 复制并追加(复制到新标签 / 复制为副本),与 copy 的区别是有加号
+  copyPlus: '<path d="M15 12v6"/><path d="M12 15h6"/><rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  clipboard: '<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>',
+  // 分屏语义:columns = 左右两栏,splitSquare = 上下两栏,splitSquareHorizontal = 左右两栏(与 columns 同形,保留两个名字给 M3)
+  columns: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>',
+  splitSquare: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18"/>',
+  splitSquareHorizontal: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>',
+  layoutGrid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+  // 编辑单文件(file-pen)与纯文本文件(file-text)
+  fileEdit: '<path d="M12.5 22H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l5 5v3.5"/><path d="M13 2v5h5"/><path d="M21.4 17.6a2.12 2.12 0 0 0-3-3L11.8 21.2V24h2.8z"/>',
+  fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M15 2v5h5"/><path d="M10 12h6"/><path d="M10 16h6"/>',
+  video: '<path d="m16 13 5.2 3.5a.5.5 0 0 0 .8-.4V7.9a.5.5 0 0 0-.8-.4L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>',
+  radio: '<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>',
+  network: '<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>',
+  eraser: '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>',
+  checkSquare: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m9 12 2 2 4-4"/>',
+  maximize: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+  monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   arrowUpSend: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
@@ -105,12 +125,16 @@ export const ICON_NAMES = Object.keys(ICONS);
 
 const SIZES = { mi: 14, 'icon-tb': 15, icon: 14 };
 
+/// 线性图标统一描边宽度。M1 原型定稿 1.9(比 Lucide 默认 2 更细),
+/// 小尺寸 14px 下不会糊成一团,又比 1.5 更耐看,全站图标必须一致。
+export const ICON_STROKE_WIDTH = 1.9;
+
 /// 生成内联 SVG 字符串。size 缺省 14;cls 追加到 svg class。
 export function icon(name, { size = 14, cls = '' } = {}) {
   const body = ICONS[name];
   if (!body) return '';
   const klass = cls ? ` class="${cls}"` : '';
-  return `<svg${klass} width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  return `<svg${klass} width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${ICON_STROKE_WIDTH}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 }
 
 /// 把静态 HTML 里的 <span class="mi" data-icon="name"> 占位符批量替换为 SVG。
@@ -122,7 +146,7 @@ export function hydrateIcons(root = document) {
     if (!body) continue;
     let size = 14;
     if (el.classList.contains('icon-tb') || el.closest('.icon-tb')) size = 15;
-    el.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+    el.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${ICON_STROKE_WIDTH}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
     el.removeAttribute('data-icon');
   }
 }
