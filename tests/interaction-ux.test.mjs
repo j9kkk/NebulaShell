@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { installEntryBindings } from './helpers/entry-wiring.mjs';
+import { ctxSections } from '../src/shared/menu-spec.js';
 
 class DomEvent {
   constructor(type, init = {}) {
@@ -784,13 +785,13 @@ test('every registered command has a category and keywords and is reachable from
     assert.equal(pc.has(id), true, `${id} in the Windows/Linux menu bar`);
     assert.equal(mac.has(id), false, `${id} not in the macOS menu bar`);
   }
-  assert.deepEqual(specFor('mac').map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '主机', '会话', '窗口', '帮助']);
-  // PC 是收拢树:根层 = 3 条高频直达 + 4 个领域子菜单 + 设置/关于 + 唯一退出
+  assert.deepEqual(specFor('mac').map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '会话', '主机', '帮助']);
+  // PC 是收拢树:一级严格 7 项 = 5 个领域子菜单 + 设置直达 + 更多 ▸
   const pcTree = specFor('pc');
   assert.deepEqual(pcTree.filter((n) => n.submenu).map((n) => n.submenu),
-    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
-  assert.deepEqual(pcTree.filter((n) => n.cmd).map((n) => n.cmd),
-    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit']);
+    ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多']);
+  assert.deepEqual(pcTree.filter((n) => n.cmd).map((n) => n.cmd), ['settings.open']);
+  assert.equal(pcTree.filter((n) => n !== SEP).length, 7, 'PC 一级严格 7 项');
   // 过滤后不留首尾、连续的分隔线(PC 根层与两平台的每个菜单)
   const checkSep = (items, where) => {
     assert.notEqual(items[0], SEP, `${where} starts with a separator`);
@@ -851,13 +852,18 @@ async function menubarSetup() {
   const terminal = h.add(h.app, 'textarea', 'term-input');
   let checked = true; let blockedRuns = 0; const runs = [];
   h.commands.registerCommand('tab.new', { label: '新建标签', run: () => { runs.push('tab.new'); } });
+  h.commands.registerCommand('tab.file.add', { label: '新增文件分屏', icon: 'folderPlus', run: () => { runs.push('tab.file.add'); } });
   h.commands.registerCommand('host.new', { label: '新建主机', run: () => { runs.push('host.new'); } });
   h.commands.registerCommand('panel.sidebar', { label: '主机侧栏', checked: () => checked, run: () => { checked = !checked; runs.push('panel.sidebar'); } });
   h.commands.registerCommand('panel.ai', { label: 'AI 助手', checked: () => false, run: () => { runs.push('panel.ai'); } });
+  h.commands.registerCommand('panel.monitor', { label: '主机监控', run: () => { runs.push('panel.monitor'); } });
   h.commands.registerCommand('pane.split', { label: '水平分屏', run: () => { runs.push('pane.split'); } });
   h.commands.registerCommand('session.search', { label: '在终端中查找', enabled: () => false, reason: '没有活动会话', run: () => { blockedRuns++; } });
   h.commands.registerCommand('term.copy', { label: '复制', run: () => { runs.push('term.copy'); } });
   h.commands.registerCommand('term.paste', { label: '粘贴', run: () => { runs.push('term.paste'); } });
+  h.commands.registerCommand('term.selectAll', { label: '全选', run: () => { runs.push('term.selectAll'); } });
+  h.commands.registerCommand('session.clear', { label: '清屏', run: () => { runs.push('session.clear'); } });
+  h.commands.registerCommand('session.history', { label: '命令历史', kind: 'dialog', run: () => { runs.push('session.history'); } });
   h.commands.registerCommand('tools.snippets', { label: '常用命令', kind: 'dialog', run: () => { runs.push('tools.snippets'); } });
   h.commands.registerCommand('palette.open', { label: '命令面板', kind: 'dialog', run: () => { runs.push('palette.open'); } });
   h.commands.registerCommand('settings.open', { label: '设置', kind: 'dialog', run: () => { runs.push('settings.open'); } });
@@ -887,37 +893,43 @@ test('E4 logo menu renders a single Windows/Linux trigger with four domain subme
   h.trigger().click();
   assert.equal(h.isOpen(), true);
   assert.equal(h.trigger().getAttribute('aria-expanded'), 'true');
-  // 根层:3 条高频 1 击直达 → 4 个领域子菜单 → 设置/关于 → 唯一退出
+  // 一级严格 7 项:5 领域子菜单 + 设置直达 + 更多 ▸;高频动作走顶部快捷芯片
   assert.deepEqual(
     h.rootItems().filter((b) => b.classList.contains('ctx-parent')).map((b) => b.querySelector('.ctx-label').textContent),
-    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'],
+    ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多'],
   );
   assert.deepEqual(
     h.rootItems().filter((b) => b.dataset.command).map((b) => b.dataset.command),
-    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit'],
-    '根层直达命令顺序与 SSOT 一致,退出只在末尾出现一次',
+    ['settings.open'],
+    '一级只剩设置直达,其余低频入口收进「更多 ▸」',
   );
-  assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 1, '退出只有一处');
+  assert.equal(h.rootItems().filter((b) => b.classList.contains('ctx-item')).length, 7, '一级严格 7 项');
+  assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 0, '退出收进「更多 ▸」,不再占一级');
+  // 顶部高频快捷芯片 4 枚:1 击直达且「新增文件分屏」在列
+  const chips = [...h.ctx.querySelectorAll('.menu-quick-bar .menu-quick-chip')];
+  assert.equal(chips.length, 4, '快捷区固定 4 枚芯片');
+  assert.deepEqual(chips.map((c) => c.querySelector('.chip-label').textContent), ['新建标签', '新增文件分屏', '新建主机', '命令面板']);
+  assert.deepEqual(chips.map((c) => !!c.querySelector('.chip-ico')), [true, true, true, true], '每枚芯片都带图标槽位');
   // 展开「视图与面板」二级菜单:只列已注册命令并带勾选态
   h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.isSubOpen(), true);
   assert.equal(h.rootParent('视图与面板').getAttribute('aria-expanded'), 'true');
   const view = h.subItems();
-  assert.deepEqual(view.map((i) => i.command), ['panel.sidebar', 'panel.ai']);
+  assert.deepEqual(view.map((i) => i.command), ['panel.sidebar', 'panel.ai', 'panel.monitor']);
   assert.equal(view.find((i) => i.command === 'panel.sidebar').checked, 'true');
   // 悬停切到「终端与会话」:前一个父项 aria-expanded 复位,禁用项保留并不可执行
   h.rootParent('终端与会话').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.rootParent('视图与面板').getAttribute('aria-expanded'), 'false');
   assert.equal(h.rootParent('终端与会话').getAttribute('aria-expanded'), 'true');
-  assert.deepEqual(h.subItems().map((i) => i.command), ['session.search', 'term.copy', 'term.paste']);
+  assert.deepEqual(h.subItems().map((i) => i.command), ['session.search', 'term.copy', 'term.paste', 'term.selectAll', 'session.clear']);
   assert.equal(h.subItems().find((i) => i.command === 'session.search').disabled, true, 'disabled items stay listed with their reason');
   h.subEl().querySelector('.ctx-item').click();
   assert.equal(h.blockedRuns(), 0, 'an unavailable item cannot run');
-  // 展开「主机与工具」:dialog 命令在菜单面追加「…」
-  h.rootParent('主机与工具').dispatchEvent(new DomEvent('mouseenter'));
-  assert.deepEqual(h.subItems().map((i) => i.label), ['常用命令…']);
+  // 展开「效率工具」:dialog 命令在菜单面追加「…」
+  h.rootParent('效率工具').dispatchEvent(new DomEvent('mouseenter'));
+  assert.deepEqual(h.subItems().map((i) => i.label), ['命令面板…', '常用命令…', '命令历史…']);
   assert.equal(h.menubar.menubarSnapshot().mode, 'logo-dropdown');
-  assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
+  assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多']);
 });
 
 test('E4 logo menu: →/←/Esc navigate cascading submenus and restore focus to terminal', async () => {
@@ -927,9 +939,9 @@ test('E4 logo menu: →/←/Esc navigate cascading submenus and restore focus to
   h.trigger().click();
   assert.equal(h.isOpen(), true);
   assert.ok(h.ctx._trigger === h.trigger(), '菜单记住触发按钮');
-  // 打开后焦点落在根层第一条（高频直达 tab.new）；子菜单父项在 → 时展开
-  assert.equal(h.ctx.querySelector('.ctx-item').dataset.command, 'tab.new', '第一项是根层直达命令');
+  // 打开后焦点落在根层第一项(工作区与分屏父项);子菜单父项在 → 时展开
   const parent = h.rootParent('工作区与分屏');
+  assert.equal(h.ctx.querySelector('.ctx-item').querySelector('.ctx-label').textContent, '工作区与分屏', '第一项是领域子菜单父项');
   parent.focus();
   assert.ok(h.document.activeElement === parent, '焦点落在领域子菜单父项');
   key(parent, 'ArrowRight');
@@ -1063,6 +1075,7 @@ async function termMenuSetup() {
     bindCommandButtons: h.commands.bindCommandButtons,
     commandMenuItem: h.commands.commandMenuItem,
     showCtxMenu: h.core.showCtxMenu,
+    ctxSections,
   });
   vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, h.context);
   const openSource = entrySource.match(/^export function openTermCtxMenu\([\s\S]*?^}/m)[0].replace(/^export /, '');

@@ -1268,7 +1268,9 @@ export function bindMenuButton(button, items, opts = {}) {
     if (opts.preferTerminalFocus && (!opener || !opener.isConnected)) opener = captureOpener();
     const back = returnTarget();
     const r = button.getBoundingClientRect();
-    showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), { trigger: button, label: opts.label, returnFocus: back });
+    showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
+      trigger: button, label: opts.label, returnFocus: back, quickActions: opts.quickActions,
+    });
     if (opts.alignRight && menu) {
       const width = menu.getBoundingClientRect().width;
       menu.style.left = `${Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8))}px`;

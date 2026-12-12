@@ -3,6 +3,7 @@ import { $, activeTab, api, applyAccelTitles, askConfirm, askPrompt, bindCtxMenu
 import { bindOverlayManager, closeAllOverlays } from './overlay-manager.js';
 import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
+import { ctxSections } from '../shared/menu-spec.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
 import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, reconnectSession, recordTarget, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, setHostProtocol, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
@@ -54,10 +55,12 @@ export function termFromEvent(e) {
   return sid ? state.sessions.get(sid) || null : null;
 }
 
-/// 终端右键 = **光标下这一格**的内容与开关(9 项,三段)。
-/// 布局类(分屏/文件分屏/放大/关闭)、连接类(断开·重连)、广播、端口转发都在
-/// 标签菜单里 —— 它们的对象是"标签/连接",不是这一格的内容;而且状态栏按钮只
-/// 作用活动格,右键菜单才是唯一能对非活动格下手的地方,所以只保留这类动作。
+/// 终端右键 = **光标下这一格**的内容与开关,按全应用统一的 5 组顺序排:
+/// ① 常用编辑 → ② 文件操作 → ③ 视图/分屏 → ④ 复制/移动 → ⑤ 高级/危险(置底)。
+/// 布局类(分屏/放大/关闭)、连接类(断开·重连)、广播、端口转发都在标签菜单里 ——
+/// 它们的对象是"标签/连接",不是这一格的内容;「新增文件分屏」的对象是本格的
+/// 远程目录,所以留在一级(2 步直达当前会话的文件面板)。状态栏按钮只作用活动格,
+/// 右键菜单才是唯一能对非活动格下手的地方。
 /// 复制/粘贴同样走命令注册表:禁用态(只读/未连接/无选区)与原因条只写一处。
 export function openTermCtxMenu(e, session) {
   const term = session.term;
@@ -67,54 +70,54 @@ export function openTermCtxMenu(e, session) {
   const selText = (() => { try { return term.getSelection() || ''; } catch { return ''; } })();
   const ctx = { sessionId: session.sessionId, paneId: session.paneId, tabId: session.tabId, selectionText: selText };
   const item = (id, overrides) => commandMenuItem(id, ctx, overrides);
-  showCtxMenu(e.clientX, e.clientY, [
-    item('term.copy'),
-    item('term.paste'),
-    item('term.selectAll'),
-    '-',
-    item('session.search'),
-    // tips 与原 AI 面板「诊断报错」按钮的 title 一致
-    item('session.diagnose', { title: '只取最后一次输入的命令及其控制台输出,让 AI 诊断' }),
-    // D2-2：选区 → AI 追问。只塞 chip 不自动发送，用户还能补一句「这段为什么慢」再回车。
-    { label: '引用到 AI 追问', disabled: !selText, reason: '没有选中的内容', run: () => {
-      referenceTerminalText(selText, { session });
-    } },
-    item('session.clear'),
-    '-',
-    item('session.readonly'),
-    item('session.log'),
-  ], { label: '终端菜单' });
+  showCtxMenu(e.clientX, e.clientY, ctxSections([
+    // ① 常用编辑:光标这一格的内容操作
+    [item('term.copy'), item('term.paste'), item('term.selectAll'), item('session.search')],
+    // ② 文件操作:本格会话的日志落盘
+    [item('session.log')],
+    // ③ 视图/分屏:文件分屏与本格相关(它的远程目录就是这一格的 cwd)
+    [item('tab.file.add'), item('pane.split'), item('session.clear'), item('session.readonly')],
+    // ④ 复制/移动:输入与内容外送
+    [
+      item('tools.broadcast'),
+      // tips 与原 AI 面板「诊断报错」按钮的 title 一致
+      {
+        label: '引用到 AI 追问',
+        icon: 'sparkles',
+        tooltip: '把选中的输出作为上下文带进 AI 对话',
+        keywords: ['ai', 'quote', 'selection', 'yy', 'yinyong'],
+        disabled: !selText,
+        reason: '没有选中的内容',
+        run: () => { referenceTerminalText(selText, { session }); },
+      },
+    ],
+    // ⑤ 高级/危险:诊断会读取输出片段,断开连接会终止本格会话
+    [
+      item('session.diagnose', { tooltip: '只取最后一次输入的命令及其控制台输出,让 AI 诊断' }),
+      item('session.disconnect', { danger: true }),
+    ],
+  ]), { label: '终端菜单' });
 }
 
 /// 侧栏「⠇」:主机域管理操作 + 列表密度视图开关。
 /// 非主机域工具（批量执行、端口转发）已收口至左侧常驻导航轨，不再在此重复堆叠。
-/// 项文案一律由注册表给(含渲染层按 asks 追加的「…」),这里不再存第二份名字。
+/// 项文案一律由注册表给(含渲染层按 asks 追加的「…」),这里不再存第二份名字;
+/// 分隔线按「新建 / 主机集合 / 视图与安全」三段收拢(原 5 条碎分隔线合并)。
 function hostManageItems() {
-  return [
-    commandMenuItem('cloud.import'),
-    '-',
-    commandMenuItem('hosts.library'),
-    '-',
-    commandMenuItem('hosts.import'),
-    commandMenuItem('hosts.export'),
-    '-',
-    commandMenuItem('settings.fingerprints'),
-    '-',
-    commandMenuItem('view.hostDensity'),
-  ];
+  return ctxSections([
+    [commandMenuItem('host.new'), commandMenuItem('hosts.library')],
+    [commandMenuItem('cloud.import'), commandMenuItem('hosts.import'), commandMenuItem('hosts.export')],
+    [commandMenuItem('settings.fingerprints'), commandMenuItem('view.hostDensity')],
+  ]);
 }
 
 /// E2 会话条「⋯」更多菜单:收拢会话日志 / 清屏 / 只读 + 广播与 AI 诊断,
 /// 会话条主面只留重连与断开,避免五颗灰按钮并排压迫终端区。
 function sessionMoreItems() {
-  return [
-    commandMenuItem('session.log'),
-    commandMenuItem('session.clear'),
-    commandMenuItem('session.readonly'),
-    '-',
-    commandMenuItem('tools.broadcast'),
-    commandMenuItem('session.diagnose'),
-  ];
+  return ctxSections([
+    [commandMenuItem('session.log'), commandMenuItem('session.clear'), commandMenuItem('session.readonly')],
+    [commandMenuItem('tools.broadcast'), commandMenuItem('session.diagnose')],
+  ]);
 }
 
 /// 工具准备态(D1-3):模型正在拼工具参数时先给一行「正在准备读取文件…」,
@@ -388,30 +391,30 @@ function setupWorkspaceCommands() {
   const live = (s) => !!s && ['connected', 'connecting'].includes(s.status);
 
   // 应用
-  registerCommand('palette.open', { label: '命令面板', category: 'app', kind: 'dialog', keywords: ['command palette', 'commands', 'shortcuts', 'mlmb', 'mingling', 'kuaijiejian'], run: () => openPalette() });
-  registerCommand('settings.open', { label: '设置', category: 'app', kind: 'dialog',
+  registerCommand('palette.open', { icon: 'command', tooltip: '搜索并执行任意命令', label: '命令面板', category: 'app', kind: 'dialog', keywords: ['command palette', 'commands', 'shortcuts', 'mlmb', 'mingling', 'kuaijiejian'], run: () => openPalette() });
+  registerCommand('settings.open', { icon: 'settings', tooltip: '打开设置', label: '设置', category: 'app', kind: 'dialog',
     keywords: ['settings', 'preferences', 'font', 'theme', 'ai settings', 'model', 'api key', 'llm', 'keyboard shortcuts', 'sz', 'shezhi', '终端设置', 'zdsz', 'AI 配置', 'aipz', 'peizhi', '快捷键', 'kjj'],
     run: () => openSettings('terminal') });
-  registerCommand('app.about', { label: '关于 NebulaShell', category: 'app', keywords: ['about', 'version', 'gy', 'guanyu', 'banben'], run: openAbout });
+  registerCommand('app.about', { icon: 'info', tooltip: '版本信息与致谢', label: '关于 NebulaShell', category: 'app', keywords: ['about', 'version', 'gy', 'guanyu', 'banben'], run: openAbout });
   // 检查更新:菜单面自动补「…」(kind: dialog);有新版本时名称带后缀,
   // 提示点与名称共用 hasAvailableUpdate() 这一条判定(启动静默检查发现新版时点亮)。
   registerCommand('app.checkUpdate', {
-    label: () => (hasAvailableUpdate() ? '检查更新 (有新版本)' : '检查更新'),
+    icon: 'refresh', tooltip: '检查是否有新版本', label: () => (hasAvailableUpdate() ? '检查更新 (有新版本)' : '检查更新'),
     category: 'app', kind: 'dialog',
     keywords: ['update', 'check update', 'upgrade', 'gx', 'gengxin', 'jcgx'],
     run: () => openAbout({ checkUpdate: true }),
   });
-  registerCommand('window.close', { label: '关闭窗口', category: 'app', allowInModal: true, keywords: ['close window', 'gbck', 'chuangkou'], run: requestWindowClose });
-  registerCommand('app.quit', { label: '退出 NebulaShell', category: 'app', allowInModal: true, keywords: ['quit', 'exit', 'tc', 'tuichu'], run: requestWindowClose });
+  registerCommand('window.close', { icon: 'x', tooltip: '关闭当前窗口', label: '关闭窗口', category: 'app', allowInModal: true, keywords: ['close window', 'gbck', 'chuangkou'], run: requestWindowClose });
+  registerCommand('app.quit', { icon: 'power', tooltip: '退出 NebulaShell', label: '退出 NebulaShell', category: 'app', allowInModal: true, keywords: ['quit', 'exit', 'tc', 'tuichu'], run: requestWindowClose });
   // 全屏:Windows/Linux 的 F11 与菜单栏「视图 › 全屏」;macOS 菜单栏用系统的「进入全屏」
-  registerCommand('window.fullscreen', { label: '全屏', category: 'app', keywords: ['fullscreen', 'full screen', 'quanping'], run: () => toggleFullscreen() });
+  registerCommand('window.fullscreen', { icon: 'maximize', tooltip: '切换全屏显示', label: '全屏', category: 'app', keywords: ['fullscreen', 'full screen', 'quanping'], run: () => toggleFullscreen() });
   // 编辑:Windows/Linux 菜单栏的复制 / 粘贴(macOS 菜单栏用系统预定义的拷贝/粘贴),
   // 作用于活动终端,与终端右键菜单同一套行为。
   // 右键菜单在打开瞬间把选区快照进 ctx.selectionText:菜单项点击时再读
   // getSelection 会拿到空串(右键/焦点变化已经清掉选区)。
   const selectionOf = (s) => { try { return s?.term?.getSelection() || ''; } catch { return ''; } };
   const snapText = (ctx) => (typeof ctx?.selectionText === 'string' ? ctx.selectionText : null);
-  registerCommand('term.copy', { label: '复制', category: 'session', keywords: ['copy', 'fz', 'fuzhi'],
+  registerCommand('term.copy', { icon: 'copy', tooltip: '复制终端里选中的内容', label: '复制', category: 'session', keywords: ['copy', 'fz', 'fuzhi'],
     enabled: (ctx) => { const snap = snapText(ctx); return snap === null ? !!selectionOf(session(ctx)) : snap.length > 0; },
     reason: '没有选中的内容',
     run: (ctx) => {
@@ -419,7 +422,7 @@ function setupWorkspaceCommands() {
       const text = snap === null ? selectionOf(session(ctx)) : snap;
       return copyText(text).then((ok) => toast(ok ? `已复制 ${text.length} 个字符` : '复制失败：剪贴板不可用', ok ? 'success' : 'error'));
     } });
-  registerCommand('term.paste', { label: '粘贴', category: 'session', keywords: ['paste', 'zt', 'zhantie'],
+  registerCommand('term.paste', { icon: 'clipboard', tooltip: '把剪贴板内容粘贴到终端', label: '粘贴', category: 'session', keywords: ['paste', 'zt', 'zhantie'],
     enabled: (ctx) => { const s = session(ctx); return !!s && s.status === 'connected' && !s.readOnly; },
     reason: (ctx) => (!session(ctx) ? noSession : session(ctx).readOnly ? '只读会话不能粘贴' : '会话未连接'),
     run: (ctx) => {
@@ -428,28 +431,28 @@ function setupWorkspaceCommands() {
       return navigator.clipboard.readText().then((text) => { if (text && !s.readOnly) s.term.paste(text); });
     } });
   // 全选:终端右键菜单与 PC 的「编辑」菜单共用这一条(键位进槽位,不再写进文案)
-  registerCommand('term.selectAll', { label: '全选', category: 'session', keywords: ['select all', 'qx', 'quanxuan'],
+  registerCommand('term.selectAll', { icon: 'checkSquare', tooltip: '选中当前终端的全部内容', label: '全选', category: 'session', keywords: ['select all', 'qx', 'quanxuan'],
     enabled: (ctx) => !!session(ctx), reason: noSession,
     run: (ctx) => { const s = session(ctx); focusTarget(ctx); try { s.term.selectAll(); } catch { /* dispose 中的终端直接忽略 */ } } });
 
   // 标签与分屏
-  registerCommand('tab.new', { label: '新建标签', category: 'layout', keywords: ['new tab', 'xjbq', 'biaoqian'], run: newTabWithPicker });
-  registerCommand('tab.rename', { label: '重命名标签', category: 'layout', kind: 'dialog', keywords: ['rename tab', 'cmm', 'cmmbq', 'chongmingming'], enabled: (ctx) => !!targetOf(ctx).tab, reason: noTab, run: (ctx) => renameTab(targetOf(ctx).tab.id) });
-  registerCommand('pane.split', { label: '分屏', category: 'layout', keywords: ['split', 'split pane', 'fenping', 'fp'], enabled: (ctx) => session(ctx)?.status === 'connected' && count(ctx) < maxPaneCapacity(),
+  registerCommand('tab.new', { icon: 'plus', tooltip: '新建一个标签页', label: '新建标签', category: 'layout', keywords: ['new tab', 'xjbq', 'biaoqian'], run: newTabWithPicker });
+  registerCommand('tab.rename', { icon: 'pencil', tooltip: '重命名当前标签', label: '重命名标签', category: 'layout', kind: 'dialog', keywords: ['rename tab', 'cmm', 'cmmbq', 'chongmingming'], enabled: (ctx) => !!targetOf(ctx).tab, reason: noTab, run: (ctx) => renameTab(targetOf(ctx).tab.id) });
+  registerCommand('pane.split', { icon: 'splitSquare', tooltip: '在右侧新建分屏', label: '分屏', category: 'layout', keywords: ['split', 'split pane', 'fenping', 'fp'], enabled: (ctx) => session(ctx)?.status === 'connected' && count(ctx) < maxPaneCapacity(),
     reason: (ctx) => (session(ctx)?.status !== 'connected' ? '先连接当前窗格的主机' : `当前窗口最多容纳 ${maxPaneCapacity()} 个分屏窗格`), run: (ctx) => { focusTarget(ctx); return splitActive(); } });
   // 文件分屏:与「分屏」对称的入口;显式目标时在该窗格右侧切出
-  registerCommand('tab.file.add', { label: '新增文件分屏', category: 'layout', keywords: ['files', 'sftp', 'file manager', 'wenjian', 'wjfp', 'xzwjfp'],
+  registerCommand('tab.file.add', { icon: 'folderPlus', tooltip: '在新分屏中打开远程文件', label: '新增文件分屏', category: 'layout', keywords: ['files', 'sftp', 'file manager', 'wenjian', 'wjfp', 'xzwjfp'],
     enabled: (ctx) => !filePaneBlocker(targetOf(ctx).tab?.id), reason: (ctx) => filePaneBlocker(targetOf(ctx).tab?.id),
     run: (ctx) => { const t = targetOf(ctx); addFilePane(t.tab?.id, t.explicit ? t.paneId : undefined); refreshCommandStates(); } });
   // 远程桌面分屏:只在已有 RDP 桌面窗格的标签里出现(没有桌面就没有可分的东西)。
   // 低频、目标天然是该标签的桌面,直接给菜单项而不注册命令 —— 命令表是
   // 菜单栏/native 菜单的索引面,分屏动作不属于那一层。
   // 单文件下载:在文件夹中选中该文件;批量下载:打开目标文件夹
-  registerCommand('files.revealLastDownload', { label: '在文件夹中显示最近下载', category: 'layout',
+  registerCommand('files.revealLastDownload', { icon: 'folderOpen', tooltip: '在系统文件管理器中定位最近下载', label: '在文件夹中显示最近下载', category: 'layout',
     keywords: ['downloads', 'show in folder', 'reveal', 'open folder', 'xiazai', 'zjxz', 'dkzjxzwz', 'wenjianjia'],
     enabled: () => !!lastDownloadLocation(), reason: '还没有完成的下载', run: () => revealLastDownload() });
   // 显式目标(窗格工具条 ⤢、右键菜单)时名称随状态换成「还原窗格」,不打 ✓
-  registerCommand('pane.zoom', { label: (ctx) => {
+  registerCommand('pane.zoom', { icon: 'maximize', tooltip: '放大当前窗格或还原', label: (ctx) => {
     const t = targetOf(ctx);
     if (!t.explicit) return '放大或还原窗格';
     return t.tab?.zoomPaneId && t.tab.zoomPaneId === t.paneId ? '还原窗格' : '放大窗格';
@@ -466,11 +469,11 @@ function setupWorkspaceCommands() {
     if (t.explicit) return togglePaneZoom(t.paneId, t.tab.id);
     return togglePaneZoom(state.zoomPaneId || focusedPaneId());
   } });
-  registerCommand('pane.reflow', { label: '整理标签分屏', category: 'layout', keywords: ['reflow', 'arrange', 'layout', 'zl', 'zhengli', 'buju'],
+  registerCommand('pane.reflow', { icon: 'layoutGrid', tooltip: '整理当前标签内的分屏布局', label: '整理标签分屏', category: 'layout', keywords: ['reflow', 'arrange', 'layout', 'zl', 'zhengli', 'buju'],
     enabled: (ctx) => count(ctx) > 1, reason: '当前标签只有一个窗格', run: (ctx) => autoLayoutTab(targetOf(ctx).tab?.id) });
-  registerCommand('tabs.list', { label: '全部标签', category: 'layout', keywords: ['all tabs', 'tab list', 'switch tab', 'qbbq', 'biaoqian', 'liebiao'], enabled: () => state.tabs.size > 0, reason: '没有打开的标签', run: () => openTabList() });
-  registerCommand('workspace.tile', { label: '标签平铺', category: 'layout', keywords: ['tile tabs', 'grid', 'bqpp', 'pingpu'], checked: () => state.workspace.mode === 'tiled', enabled: () => state.workspace.mode === 'tiled' || state.tabs.size >= 2, reason: '需要至少 2 个标签', run: toggleTabTiling });
-  registerCommand('workspace.close', { label: (ctx) => {
+  registerCommand('tabs.list', { icon: 'list', tooltip: '列出并切换全部标签', label: '全部标签', category: 'layout', keywords: ['all tabs', 'tab list', 'switch tab', 'qbbq', 'biaoqian', 'liebiao'], enabled: () => state.tabs.size > 0, reason: '没有打开的标签', run: () => openTabList() });
+  registerCommand('workspace.tile', { icon: 'columns2', tooltip: '平铺全部标签', label: '标签平铺', category: 'layout', keywords: ['tile tabs', 'grid', 'bqpp', 'pingpu'], checked: () => state.workspace.mode === 'tiled', enabled: () => state.workspace.mode === 'tiled' || state.tabs.size >= 2, reason: '需要至少 2 个标签', run: toggleTabTiling });
+  registerCommand('workspace.close', { icon: 'x', tooltip: '关闭窗格、标签或工作区', label: (ctx) => {
     const t = targetOf(ctx);
     // 无显式目标(菜单栏/命令面板)时用中性名;右侧菜单指向具体窗格才按窗格数分叉
     if (!t.explicit || !t.paneId) return '关闭窗格或标签';
@@ -483,20 +486,20 @@ function setupWorkspaceCommands() {
   } });
 
   // 面板
-  registerCommand('panel.sidebar', { label: '主机侧栏', category: 'panel', keywords: ['sidebar', 'hosts', 'zjcl', 'cebianlan'], checked: () => !$('#sidebar').classList.contains('collapsed'), run: toggleSidebar });
+  registerCommand('panel.sidebar', { icon: 'panelLeft', tooltip: '显示或收起主机侧栏', label: '主机侧栏', category: 'panel', keywords: ['sidebar', 'hosts', 'zjcl', 'cebianlan'], checked: () => !$('#sidebar').classList.contains('collapsed'), run: toggleSidebar });
   // AI 助手:左轨 #rail-ai / 主菜单「视图与面板」/ ⌘⌥B 三处共用这一条正式命令
-  registerCommand('panel.ai', { label: 'AI 助手', category: 'panel', keywords: ['ai', 'assistant', 'chat', 'tools', 'right panel', 'gongjulan', 'youce', 'zhushou', 'ycgjl'], checked: () => rightTabShown('ai'), run: () => toggleRightTab('ai') });
-  registerCommand('panel.monitor', { label: '主机监控', category: 'panel', keywords: ['monitor', 'metrics', 'cpu', 'memory', 'disk', 'network', 'diagnose', 'jk', 'jiankong', 'zjjk', 'xinneng'], checked: () => rightTabShown('monitor'), run: () => toggleRightTab('monitor') });
+  registerCommand('panel.ai', { icon: 'sparkles', tooltip: '显示或收起 AI 助手', label: 'AI 助手', category: 'panel', keywords: ['ai', 'assistant', 'chat', 'tools', 'right panel', 'gongjulan', 'youce', 'zhushou', 'ycgjl'], checked: () => rightTabShown('ai'), run: () => toggleRightTab('ai') });
+  registerCommand('panel.monitor', { icon: 'activity', tooltip: '显示或收起主机监控', label: '主机监控', category: 'panel', keywords: ['monitor', 'metrics', 'cpu', 'memory', 'disk', 'network', 'diagnose', 'jk', 'jiankong', 'zjjk', 'xinneng'], checked: () => rightTabShown('monitor'), run: () => toggleRightTab('monitor') });
   // AI 面板内的微操作:命令面板与快捷键照常可达,不进全局主菜单
-  registerCommand('ai.newThread', { label: '新建 AI 对话', category: 'panel', exposure: 'localOnly', keywords: ['new chat', 'ai', 'xjdh', 'xinjianduihua'], run: () => { setRightPanel(true, 'ai'); newAiThread({ focus: true }); } });
-  registerCommand('ai.cycleEffort', { label: '切换思考强度', category: 'panel', exposure: 'localOnly', keywords: ['reasoning', 'thinking', 'effort', 'qiehuan', 'sikaoqiangdu'], run: () => cycleAiReasoningEffort() });
+  registerCommand('ai.newThread', { icon: 'messageSquare', tooltip: '开始一段新的 AI 对话', label: '新建 AI 对话', category: 'panel', exposure: 'localOnly', keywords: ['new chat', 'ai', 'xjdh', 'xinjianduihua'], run: () => { setRightPanel(true, 'ai'); newAiThread({ focus: true }); } });
+  registerCommand('ai.cycleEffort', { icon: 'brain', tooltip: '循环切换思考强度', label: '切换思考强度', category: 'panel', exposure: 'localOnly', keywords: ['reasoning', 'thinking', 'effort', 'qiehuan', 'sikaoqiangdu'], run: () => cycleAiReasoningEffort() });
 
   // 会话
   // 这两个管理弹窗互斥:带 modalSwitch,顶层是兄弟弹窗时仍可唤起对方(见 commands.js)
-  registerCommand('session.history', { label: '命令历史', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['history', 'command history', 'mlls', 'lishi'], run: openHistoryModal });
-  registerCommand('tools.snippets', { label: '常用命令', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['snippets', '片段', 'cyml', 'changyong', 'cypd', 'pianduan'], run: openSnippetsModal });
-  registerCommand('session.search', { label: '在终端中查找', category: 'session', kind: 'dialog', keywords: ['find', 'search', 'cz', 'chazhao', 'sousuo'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => { focusTarget(ctx); return openTermSearch(); } });
-  registerCommand('session.clear', { label: '清屏', category: 'session', keywords: ['clear', 'cls', 'qp', 'qingping'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => clearActiveTerm(session(ctx).sessionId) });
+  registerCommand('session.history', { icon: 'clock', tooltip: '查看执行过的命令历史', label: '命令历史', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['history', 'command history', 'mlls', 'lishi'], run: openHistoryModal });
+  registerCommand('tools.snippets', { icon: 'listChecks', tooltip: '管理常用命令片段', label: '常用命令', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['snippets', '片段', 'cyml', 'changyong', 'cypd', 'pianduan'], run: openSnippetsModal });
+  registerCommand('session.search', { icon: 'search', tooltip: '在当前终端里查找文本', label: '在终端中查找', category: 'session', kind: 'dialog', keywords: ['find', 'search', 'cz', 'chazhao', 'sousuo'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => { focusTarget(ctx); return openTermSearch(); } });
+  registerCommand('session.clear', { icon: 'eraser', tooltip: '清空终端可视区域', label: '清屏', category: 'session', keywords: ['clear', 'cls', 'qp', 'qingping'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => clearActiveTerm(session(ctx).sessionId) });
   // 桌面窗格没有 SSH 会话对象:这三条命令对 RDP 走自己的分支,
   // 否则按钮永远是禁用态(状态栏明明写着已连接,断开却点不动)。
   const rdpLive = () => ['connected', 'connecting', 'cert'].includes(activeRdpPane()?.phase);
@@ -504,11 +507,11 @@ function setupWorkspaceCommands() {
   // 显式目标(监控面板传入 sessionId / 窗格工具条传入 paneId)优先于「活动窗格」:
   // 活动窗格是 RDP 时,重连 SSH 主机的请求不能被 RDP 分支劫持。
   const rdpTarget = (ctx) => (targetOf(ctx).explicit ? null : activeRdpPane());
-  registerCommand('session.reconnect', { label: '重新连接', category: 'session', keywords: ['reconnect', 'cl', 'chonglian'],
+  registerCommand('session.reconnect', { icon: 'rotate', tooltip: '重新连接当前会话', label: '重新连接', category: 'session', keywords: ['reconnect', 'cl', 'chonglian'],
     enabled: (ctx) => (rdpTarget(ctx) ? rdpRetryable() : !!session(ctx) && !live(session(ctx))),
     reason: (ctx) => (rdpTarget(ctx) ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
     run: (ctx) => { const rdp = rdpTarget(ctx); return rdp ? reconnectRdpPane(rdp) : reconnectSession(session(ctx).sessionId); } });
-  registerCommand('session.disconnect', { label: '断开连接', category: 'session', keywords: ['disconnect', 'dk', 'duankai'],
+  registerCommand('session.disconnect', { icon: 'plug', tooltip: '断开当前会话', label: '断开连接', category: 'session', keywords: ['disconnect', 'dk', 'duankai'],
     enabled: (ctx) => (activeRdpPane() ? rdpLive() : live(session(ctx)) || !!session(ctx)?.reconnectScheduled),
     reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
     run: async (ctx) => {
@@ -517,53 +520,53 @@ function setupWorkspaceCommands() {
       const id = session(ctx).sessionId;
       if (await confirmTransferInterrupt([id])) disconnectSession(id);
     } });
-  registerCommand('session.readonly', { label: '只读模式', category: 'session', keywords: ['read only', 'readonly', 'zd', 'zhidu'],
+  registerCommand('session.readonly', { icon: 'lock', tooltip: '切换只读模式，防止误输入', label: '只读模式', category: 'session', keywords: ['read only', 'readonly', 'zd', 'zhidu'],
     enabled: (ctx) => (activeRdpPane() ? activeRdpPane().phase === 'connected' : session(ctx)?.status === 'connected'),
     reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
     checked: (ctx) => (activeRdpPane() ? !!activeRdpPane().readOnly : !!session(ctx)?.readOnly),
     run: (ctx) => toggleReadonly(session(ctx)?.sessionId) });
-  registerCommand('session.log', { label: '会话日志', category: 'session', keywords: ['log', 'record', 'jlrz', 'rizhi'],
+  registerCommand('session.log', { icon: 'fileText', tooltip: '开始或停止记录本次会话输出', label: '会话日志', category: 'session', keywords: ['log', 'record', 'jlrz', 'rizhi'],
     enabled: (ctx) => { const s = session(ctx); return !!s && !s.logBusy && (s.status === 'connected' || !!s.logActive); },
     reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; return '会话未连接'; },
     checked: (ctx) => !!session(ctx)?.logActive, run: (ctx) => toggleSessionLog(session(ctx).sessionId) });
-  registerCommand('session.log.folder', { label: '打开日志文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi'], run: () => openLogFolder() });
-  registerCommand('session.replay', { label: '回放录像', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
+  registerCommand('session.log.folder', { icon: 'folderOpen', tooltip: '打开会话日志所在文件夹', label: '打开日志文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi'], run: () => openLogFolder() });
+  registerCommand('session.replay', { icon: 'play', tooltip: '回放录制好的终端录像', label: '回放录像', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
   // 会话录像(.cast):与「会话日志」共用一套录制状态,只是格式固定 cast。
   // 已录像时 checked 且文案切「停止录像」,点一下就停(停止后 toast 给「立即回放」)。
   // 文案/可用性都按目标会话(session(ctx))判定:窗格工具条与右栏传入的显式目标
   // 不能被活动标签替换,否则别的会话在录时会显示错的「停止录像」。
   // 文本/原始日志运行中一律禁用:「开始录像」绝不能变成静默停掉文本日志的动作。
-  registerCommand('session.record', { label: (ctx) => { const s = session(ctx); return s && s.logActive && s.logFormat === 'cast' ? '停止录像' : '开始录像'; },
+  registerCommand('session.record', { icon: 'video', tooltip: '开始或停止录制终端录像', label: (ctx) => { const s = session(ctx); return s && s.logActive && s.logFormat === 'cast' ? '停止录像' : '开始录像'; },
     category: 'session', keywords: ['record', 'cast', 'video', 'luzhi', 'luxiang'],
     enabled: (ctx) => { const s = session(ctx); if (!s || s.logBusy) return false; if (s.logActive && s.logFormat !== 'cast') return false; return s.status === 'connected' || !!s.logActive; },
     reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; if (s.logActive && s.logFormat !== 'cast') return '会话日志正在记录中，请先停止日志'; return '会话未连接'; },
     checked: (ctx) => !!session(ctx)?.logActive && session(ctx)?.logFormat === 'cast',
     run: (ctx) => toggleSessionRecord(session(ctx).sessionId) });
-  registerCommand('session.diagnose', { label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
+  registerCommand('session.diagnose', { icon: 'brain', tooltip: '把最近的报错交给 AI 诊断', label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
   // 广播:只有"开始(选会话)/停止"两个动作 —— 退出广播看横幅,成员中途不可改
   // (2026-11 明确:要改范围就停止再重选)。逐格加入/退出已从菜单移除,
   // 相应的 broadcastMember 分支与 toggleBroadcastMember 一并下线。
-  registerCommand('tools.broadcast', { label: () => (state.broadcast ? '停止广播' : '广播输入'),
+  registerCommand('tools.broadcast', { icon: 'megaphone', tooltip: '把输入同步到多个会话', label: () => (state.broadcast ? '停止广播' : '广播输入'),
     kind: 'action', category: 'session', keywords: ['broadcast', 'multi input', 'gbsr', 'guangbo'],
     // 只有「选会话」这一步会向用户要东西;广播中再点就是停止,不加「…」
     asks: () => !state.broadcast,
     enabled: () => !!state.broadcast || [...state.sessions.values()].some((s) => s.status === 'connected' && !s.readOnly),
     reason: () => '没有可写入的已连接会话（只读会话不参与广播）',
     run: () => openBroadcastPicker() });
-  registerCommand('tools.batch', { label: '批量执行', category: 'host', kind: 'dialog', keywords: ['batch', 'run on hosts', 'plzx', 'piliang'], run: openBatchModal });
-  registerCommand('tools.forwards', { label: '端口转发', category: 'session', kind: 'dialog', keywords: ['port forward', 'tunnel', 'dkzf', 'zhuanfa'],
+  registerCommand('tools.batch', { icon: 'hammer', tooltip: '在多台主机上批量执行命令', label: '批量执行', category: 'host', kind: 'dialog', keywords: ['batch', 'run on hosts', 'plzx', 'piliang'], run: openBatchModal });
+  registerCommand('tools.forwards', { icon: 'transfer', tooltip: '管理 SSH 端口转发', label: '端口转发', category: 'session', kind: 'dialog', keywords: ['port forward', 'tunnel', 'dkzf', 'zhuanfa'],
     run: (ctx) => openForwardModal({ hostId: targetOf(ctx).explicit ? session(ctx)?.host?.id : undefined }) });
 
   // 主机
-  registerCommand('host.new', { label: '新建主机', category: 'host', kind: 'dialog', keywords: ['new host', 'add host', 'xjzj', 'zhuji'], run: () => openHostModal(null) });
-  registerCommand('cloud.import', { label: '从云导入', category: 'host', kind: 'dialog', keywords: ['cloud', 'tencent', 'aliyun', 'cydr', 'yun'], run: openCloudImport });
-  registerCommand('hosts.import', { label: '导入主机', category: 'host', kind: 'dialog', keywords: ['import hosts', 'drzj', 'daoru'], run: importHosts });
-  registerCommand('hosts.export', { label: '导出主机', category: 'host', kind: 'dialog', keywords: ['export hosts', 'backup', 'dczj', 'daochu'], run: exportHosts });
-  registerCommand('settings.fingerprints', { label: '主机指纹', category: 'host', kind: 'dialog', keywords: ['fingerprints', 'known hosts', 'zjzw', 'zhiwen'], run: openFingerprints });
-  registerCommand('hosts.library', { label: '主机库', category: 'host', kind: 'dialog', keywords: ['library', 'manage hosts', 'batch edit', 'zjk', 'zhujiku', 'piliang'], run: openHostLibrary });
+  registerCommand('host.new', { icon: 'server', tooltip: '添加一台新主机', label: '新建主机', category: 'host', kind: 'dialog', keywords: ['new host', 'add host', 'xjzj', 'zhuji'], run: () => openHostModal(null) });
+  registerCommand('cloud.import', { icon: 'cloud', tooltip: '从云厂商导入主机列表', label: '从云导入', category: 'host', kind: 'dialog', keywords: ['cloud', 'tencent', 'aliyun', 'cydr', 'yun'], run: openCloudImport });
+  registerCommand('hosts.import', { icon: 'import', tooltip: '从文件导入主机', label: '导入主机', category: 'host', kind: 'dialog', keywords: ['import hosts', 'drzj', 'daoru'], run: importHosts });
+  registerCommand('hosts.export', { icon: 'export', tooltip: '把主机导出为文件', label: '导出主机', category: 'host', kind: 'dialog', keywords: ['export hosts', 'backup', 'dczj', 'daochu'], run: exportHosts });
+  registerCommand('settings.fingerprints', { icon: 'shield', tooltip: '查看与管理主机指纹', label: '主机指纹', category: 'host', kind: 'dialog', keywords: ['fingerprints', 'known hosts', 'zjzw', 'zhiwen'], run: openFingerprints });
+  registerCommand('hosts.library', { icon: 'server', tooltip: '批量管理主机库', label: '主机库', category: 'host', kind: 'dialog', keywords: ['library', 'manage hosts', 'batch edit', 'zjk', 'zhujiku', 'piliang'], run: openHostLibrary });
   // 列表密度:checked 让菜单显示勾选态,切换后立即重绘侧栏
   registerCommand('view.hostDensity', {
-    label: '紧凑列表', category: 'host',
+    icon: 'list', tooltip: '切换主机列表的紧凑或宽松密度', label: '紧凑列表', category: 'host',
     keywords: ['density', 'compact', 'dense', 'jc', 'jincou', 'midu'],
     checked: () => uiPrefs().hostDensity === 'compact',
     run: () => {

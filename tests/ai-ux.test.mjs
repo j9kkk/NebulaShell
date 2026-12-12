@@ -306,6 +306,7 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     });
   }, { context });
   const icons = await load('../src/shared/icons.js');
+  const menuSpec = await load('../src/shared/menu-spec.js');
   const termText = await load('../src/shared/term-text.js');
   const aiScope = await load('../src/shared/ai-scope.js');
   await aiScope.link(() => {});
@@ -383,7 +384,7 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await composerMod.evaluate();
   const module = await load('../src/modules/ai.js');
-  await module.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, './popover.js': popoverMod, './hosts.js': hosts, './terminal.js': terminal, './interaction.js': interaction, './ai-composer.js': composerMod, './ai-agent-run.js': agentRun, './ai-links.js': aiLinks, './monitor.js': monitor, '../shared/icons.js': icons, '../shared/markdown.js': markdown, '../shared/ai-command-blocks.js': classification, '../shared/ai-presets.js': presets, '../shared/term-text.js': termText, '../shared/ai-target-state.js': targetState, '../shared/ai-context-reasoning.js': contextReasoning, '../shared/ai-compact.js': compact, '../shared/ai-thread-store.js': threadStore, '../shared/ai-secrets.js': aiSecrets }[specifier]));
+  await module.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, './popover.js': popoverMod, './hosts.js': hosts, './terminal.js': terminal, './interaction.js': interaction, './ai-composer.js': composerMod, './ai-agent-run.js': agentRun, './ai-links.js': aiLinks, './monitor.js': monitor, '../shared/icons.js': icons, '../shared/markdown.js': markdown, '../shared/ai-command-blocks.js': classification, '../shared/ai-presets.js': presets, '../shared/term-text.js': termText, '../shared/ai-target-state.js': targetState, '../shared/ai-context-reasoning.js': contextReasoning, '../shared/ai-compact.js': compact, '../shared/ai-thread-store.js': threadStore, '../shared/ai-secrets.js': aiSecrets, '../shared/menu-spec.js': menuSpec }[specifier]));
   await module.evaluate();
   const ai = module.namespace;
   ai.syncSelectedModelsFromSettings();
@@ -2432,11 +2433,11 @@ test('D1-5 复制钮落在助手元信息行;气泡右键菜单命令集区分�
   ai.openAiBubbleMenu(assistant, 20, 30);
   const assistantMenu = menus.at(-1);
   assert.equal(assistantMenu.label, '消息菜单');
-  assert.equal(assistantMenu.items.filter((i) => i !== '-').map((i) => i.label).join('|'), '复制全文|引用到输入框|重新生成');
+  assert.equal(assistantMenu.items.filter((i) => i !== '-').map((i) => i.label).join('|'), '引用到输入框|重新生成|复制全文');
 
   const user = ai.renderAiMessage('user', '帮我看看 nginx');
   ai.openAiBubbleMenu(user, 20, 30);
-  assert.equal(menus.at(-1).items.map((i) => i.label).join('|'), '复制|编辑并重发');
+  assert.equal(menus.at(-1).items.filter((i) => i !== '-').map((i) => i.label).join('|'), '编辑并重发|复制');
 });
 
 test('D1-5 编辑并重发:展开多行 textarea,保存后截断这一轮之后的历史', async () => {
@@ -2494,7 +2495,8 @@ test('D1-6 抽屉:四段分组、轻计数、行式列表与 ⋯ 更多菜单(P0
   ai.openDrawerMoreMenu($('#ai-drawer-more'));
   const more = menus.at(-1);
   assert.equal(more.label, '更多管理操作');
-  assert.equal(more.items.map((i) => i.label).join('|'), '批量管理|清理空对话|清空当前对话|清空非置顶历史');
+  assert.equal(more.items.map((i) => (i === '-' ? '~' : i.label)).join('|'),
+    '批量管理|~|清理空对话|清空当前对话|清空非置顶历史', '① 常用编辑 / ⑤ 危险各成一组,中间一条分隔线');
 });
 
 test('P1 漏斗筛选：当前主机按交集命中，筛选态计数显示 命中/总数，漏斗点亮 + 1 枚过滤标签', async () => {
@@ -2573,7 +2575,7 @@ test('P1 批量管理：行首复选框 + 底栏已选计数，批量删除给 1
   assert.equal(state.aiThreads.has(b.id), true, '撤销后会话回来');
 });
 
-test('P1 行菜单：置顶 / 重命名 / 复制为 Markdown / 导出 / 清空（仅活动）/ 删除', async () => {
+test('P1 行菜单:置顶 / 重命名 / 导出 Markdown / 复制为 Markdown / 清空（仅活动）/ 删除,按 5 组排序', async () => {
   const { ai, $, menus, state, copies, calls } = await setup();
   const a = ai.createAiThread({ title: 'A' });
   state.activeThreadId = a.id;
@@ -2585,13 +2587,14 @@ test('P1 行菜单：置顶 / 重命名 / 复制为 Markdown / 导出 / 清空�
 
   const menu = menus.at(-1);
   assert.equal(menu.label, '会话菜单');
-  assert.equal(menu.items.map((i) => i.label).filter(Boolean).join('|'),
-    '置顶对话|重命名|复制为 Markdown|导出 Markdown…|清空当前对话|删除对话');
-  assert.equal(menu.items[5], '-', '清空与删除之间保留分隔线');
+  assert.equal(JSON.stringify(menu.items.map((i) => (i === '-' ? '~' : i.label))),
+    JSON.stringify(['置顶对话', '重命名', '~', '导出 Markdown…', '~', '复制为 Markdown', '~', '清空当前对话', '删除对话']),
+    '① 常用编辑 → ② 文件操作(导出) → ④ 复制/移动 → ⑤ 危险');
+  assert.equal(menu.items[6], '-', '复制动作与清空/删除之间保留分隔线');
 
   menu.items[0].run();
   assert.equal(a.pinned, true, '置顶生效');
-  await menu.items[2].run();
+  await menu.items[5].run();
   assert.match(copies.at(-1), /^# A/, '复制内容是可用的 Markdown');
   await menu.items[3].run();
   assert.ok(calls.some((c) => c.channel === 'ai:threadsExport'), '导出走保存对话框 IPC');

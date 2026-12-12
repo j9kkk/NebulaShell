@@ -8,24 +8,27 @@
 ///   { submenu, items, role? }  子菜单(role 只对 macOS 生效)
 /// only: 'mac' | 'pc' 把一个节点限定在单平台;specFor() 清理后输出该平台的树。
 ///
-/// 两条互斥口径(架构门禁 G-1):
-///   · PC_MENU_SPEC 是一棵「收拢式」树:根层只放 3 条高频直达命令 + 4 个领域
-///     子菜单 + 设置/关于/检查更新 + 唯一退出,共 44 条唯一命令,整棵树零重复;
-///   · MAC_MENU_SPEC 是 8 栏 Apple HIG 菜单栏,共 41 条唯一命令,整棵树零重复。
-///     系统预定义项(Copy/Paste/全屏)已覆盖的动作不再重复声明同名命令。
+/// 三条互斥口径(架构门禁 G-1 / G-7):
+///   · PC_MENU_SPEC 是一棵「收拢式」树:一级严格 7 项(5 个领域子菜单 + 设置… + 更多 ▸),
+///     共 44 条唯一命令,整棵树零重复;高频动作由顶部快捷芯片区(PC_QUICK_ACTIONS)
+///     1 击直达,芯片是镜像快捷槽,不占一级名额、也不是命令的第二个归属;
+///   · MAC_MENU_SPEC 是 7 栏 Apple HIG 菜单栏(原「窗口」栏 3 项低频操作合入「视图」),
+///     共 41 条唯一命令,整棵树零重复。系统预定义项(Copy/Paste/全屏)已覆盖的动作
+///     不再重复声明同名命令。
 /// 纯数据 + 纯函数,不 import 任何模块。
 
 export const SEP = '-';
 const cmd = (id, extra = {}) => ({ cmd: id, ...extra });
 const pre = (item, text) => ({ predefined: item, text });
 
-/// PC 收拢树:一个下拉里的完整应用主菜单。
+/// PC 下拉菜单顶部的高频快捷芯片(1 击直达,不占一级列表名额)。
+/// label 取自注册表文案(去掉省略号),icon 取注册表图标 —— 这里只声明顺序与归属。
+export const PC_QUICK_ACTIONS = ['tab.new', 'tab.file.add', 'host.new', 'palette.open'];
+
+/// PC 收拢树:一个下拉里的完整应用主菜单,一级严格 7 项。
 export const PC_MENU_SPEC = [
-  // 根层顶区:3 条最高频动作,一次点击直达(不藏进子菜单)
-  cmd('tab.new'), cmd('host.new'), cmd('palette.open'),
-  SEP,
   { submenu: '工作区与分屏', items: [
-    cmd('pane.split'), cmd('tab.file.add'), cmd('tab.rename'), SEP,
+    cmd('tab.new'), cmd('tab.file.add'), cmd('pane.split'), cmd('tab.rename'), SEP,
     cmd('tabs.list'), cmd('workspace.tile'), cmd('pane.reflow'), cmd('pane.zoom'), SEP,
     cmd('files.revealLastDownload'), SEP,
     cmd('workspace.close'),
@@ -35,25 +38,29 @@ export const PC_MENU_SPEC = [
     cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), cmd('session.record'), SEP,
     cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
-  { submenu: '主机与工具', items: [
-    cmd('hosts.library'), cmd('cloud.import'), cmd('hosts.import'), cmd('hosts.export'), cmd('settings.fingerprints'), SEP,
-    cmd('tools.snippets'), cmd('session.history'), cmd('tools.batch'), cmd('tools.forwards'), SEP,
+  { submenu: '主机与连接', items: [
+    cmd('host.new'), cmd('hosts.library'), SEP,
+    cmd('cloud.import'), cmd('hosts.import'), cmd('hosts.export'), cmd('settings.fingerprints'), SEP,
     cmd('view.hostDensity'),
+  ] },
+  { submenu: '效率工具', items: [
+    cmd('palette.open'), cmd('tools.snippets'), cmd('session.history'), cmd('tools.batch'), cmd('tools.forwards'),
   ] },
   { submenu: '视图与面板', items: [
     cmd('panel.sidebar'), cmd('panel.ai'), cmd('panel.monitor'), SEP,
     cmd('window.fullscreen'),
   ] },
-  SEP,
-  // 根层底区:应用级低频入口(检查更新紧贴关于,菜单树只在这里出现各一次)
-  cmd('settings.open'), cmd('app.about'), cmd('app.checkUpdate'),
-  SEP,
-  // 根层末区:整棵树的唯一退出
-  cmd('app.quit'),
+  // 一级第 6 项:设置直达(常用,不进「更多」)
+  cmd('settings.open'),
+  // 一级第 7 项:低频应用级入口收进「更多 ▸」,整棵树仍只有一条退出
+  { submenu: '更多', items: [
+    cmd('app.about'), cmd('app.checkUpdate'), SEP, cmd('app.quit'),
+  ] },
 ];
 
-/// macOS 8 栏菜单栏(Apple HIG)。系统预定义项承担撤销/剪切/拷贝/粘贴/全选与全屏,
-/// 命令面板只保留「帮助」一处,AI 面板内的微操作不进原生菜单。
+/// macOS 7 栏菜单栏(Apple HIG)。系统预定义项承担撤销/剪切/拷贝/粘贴/全选与全屏,
+/// 原「窗口」栏的最小化/缩放/前置全部窗口合入「视图」;命令面板只保留「帮助」一处,
+/// AI 面板内的微操作不进原生菜单。
 export const MAC_MENU_SPEC = [
   { submenu: 'NebulaShell', items: [
     cmd('app.about'), cmd('app.checkUpdate'), SEP,
@@ -73,10 +80,17 @@ export const MAC_MENU_SPEC = [
     pre('Cut', '剪切'), pre('Copy', '拷贝'), pre('Paste', '粘贴'), pre('SelectAll', '全选'), SEP,
     cmd('session.search'), cmd('session.clear'),
   ] },
-  { submenu: '视图', items: [
+  { submenu: '视图', role: 'window', items: [
     cmd('panel.sidebar'), cmd('panel.ai'), cmd('panel.monitor'), SEP,
     cmd('tabs.list'), cmd('workspace.tile'), cmd('pane.reflow'), cmd('pane.zoom'), SEP,
-    pre('Fullscreen', '进入全屏'),
+    pre('Fullscreen', '进入全屏'), SEP,
+    pre('Minimize', '最小化'), pre('Maximize', '缩放'), SEP,
+    pre('BringAllToFront', '前置全部窗口'),
+  ] },
+  { submenu: '会话', items: [
+    cmd('session.reconnect'), cmd('session.disconnect'), SEP,
+    cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), cmd('session.record'), SEP,
+    cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
   { submenu: '主机', items: [
     cmd('host.new'), cmd('hosts.library'), SEP,
@@ -85,19 +99,28 @@ export const MAC_MENU_SPEC = [
     cmd('tools.snippets'), cmd('session.history'), cmd('tools.batch'), cmd('tools.forwards'), SEP,
     cmd('view.hostDensity'),
   ] },
-  { submenu: '会话', items: [
-    cmd('session.reconnect'), cmd('session.disconnect'), SEP,
-    cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), cmd('session.record'), SEP,
-    cmd('tools.broadcast'), cmd('session.diagnose'),
-  ] },
-  { submenu: '窗口', role: 'window', items: [
-    pre('Minimize', '最小化'), pre('Maximize', '缩放'), SEP,
-    pre('BringAllToFront', '前置全部窗口'),
-  ] },
   { submenu: '帮助', role: 'help', items: [
     cmd('palette.open'),
   ] },
 ];
+
+/// 右键菜单统一 5 组顺序(空组省略):① 常用编辑 → ② 文件操作 → ③ 视图/分屏
+/// → ④ 复制/移动 → ⑤ 高级/危险操作。各模块只声明分组内容,分隔线由 ctxSections 补,
+/// 保证所有右键菜单的分组顺序与空组处理只有一处实现。
+export const CTX_GROUPS = ['常用编辑', '文件操作', '视图/分屏', '复制/移动', '高级/危险操作'];
+
+/// 把若干组菜单项合成一条菜单列表:丢掉空组(含只含 falsy 的组),组间补一条分隔线,
+/// 首尾不留孤立分隔线。调用方无需再手写 '-'。
+export function ctxSections(sections) {
+  const out = [];
+  for (const section of sections) {
+    const list = (section || []).flat(1).filter(Boolean);
+    if (!list.length) continue;
+    if (out.length) out.push(SEP);
+    out.push(...list);
+  }
+  return out;
+}
 
 const SPECS = { pc: PC_MENU_SPEC, mac: MAC_MENU_SPEC };
 
@@ -136,4 +159,9 @@ export function menuCommandList(spec) {
 /// 菜单树里出现的全部命令 id(去重,用于可达性测试)。
 export function menuCommandIds(spec) {
   return [...new Set(menuCommandList(spec))];
+}
+
+/// 一级菜单项数(子菜单标题与根层命令项都算一项;分隔线不算)。
+export function menuRootCount(spec) {
+  return spec.filter((node) => node !== SEP).length;
 }

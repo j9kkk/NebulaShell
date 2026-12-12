@@ -7,9 +7,9 @@
 // 不绑定 Alt 助记键与 F10:终端里 Alt+F 是 readline 按词前移、F10 是 htop/mc 的
 // 退出键;键盘用户用命令面板或直接聚焦 Logo 下拉按钮。
 import { $, bindMenuButton, topModal } from './core.js';
-import { commandMenuItem } from './commands.js';
+import { commandMenuItem, commandState, executeCommand, menuLabelOf } from './commands.js';
 import { icon } from '../shared/icons.js';
-import { SEP, specFor } from '../shared/menu-spec.js';
+import { PC_QUICK_ACTIONS, SEP, specFor } from '../shared/menu-spec.js';
 
 const PC_SPEC = specFor('pc');
 const triggerBtn = () => $('#menubar .menubar-trigger');
@@ -48,6 +48,27 @@ function snapshotNodes(items) {
   });
 }
 
+/// 顶部高频快捷芯片(镜像快捷槽):4 枚 1 击直达,不占一级列表名额。
+/// 名称/图标/键位/禁用态全部取自注册表,这里只决定顺序与归属(PC_QUICK_ACTIONS)。
+/// 芯片文案去掉结尾「…」:它是按钮不是菜单项,弹框类命令的省略号只在菜单里出现(E7)。
+export function quickActionItems() {
+  return PC_QUICK_ACTIONS.map((id) => {
+    const info = commandState(id);
+    const listed = commandMenuItem(id, undefined, {});
+    if (!info || !listed) return null;
+    return {
+      command: id,
+      icon: info.icon,
+      label: menuLabelOf(id).replace(/…$/, ''),
+      title: info.tooltip,
+      // 键位槽与菜单项同源:commandMenuItem 已经把注册表的 shortcut 转成平台键位
+      shortcut: listed.key || '',
+      disabled: !info.enabled,
+      onClick: () => executeCommand(id),
+    };
+  }).filter(Boolean);
+}
+
 function syncDisabled() {
   const btn = triggerBtn();
   if (btn) btn.disabled = !!topModal();
@@ -81,6 +102,7 @@ export function buildMenubar() {
     label: 'NebulaShell 主菜单',
     ignoreFocusClosest: '#menubar, #ctx-menu, #ctx-sub',
     preferTerminalFocus: true,
+    quickActions: quickActionItems(),
   });
 
   bar.appendChild(btn);
@@ -103,5 +125,7 @@ export function menubarSnapshot() {
     trigger: btn ? { id: btn.id, text: 'NebulaShell', expanded, disabled } : null,
     titles: tree.filter((node) => node.items).map((node) => ({ text: node.label, expanded, disabled })),
     tree,
+    // 高频快捷区(镜像快捷槽):一级列表之外的另一条直达路径,每枚芯片都要能追到命令
+    quick: built ? quickActionItems() : [],
   };
 }

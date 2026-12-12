@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as format from '../src/shared/format.js';
 import * as snippetVars from '../src/shared/snippet-vars.js';
+import { ctxSections } from '../src/shared/menu-spec.js';
 
 class Element {
   constructor() {
@@ -156,6 +157,7 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     './hosts.js': { escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;') },
     // SVG 图标注册表:vm 桩给最小实现(占位 svg 串),测试只断言结构不断言图形
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>`, ICON_NAMES: ['stub'] },
+    '../shared/menu-spec.js': { ctxSections },
     // 历史填入 / 常用命令执行走 feedTrusted(可信输入,与 AI 命令块同一条发送路径)
     './terminal.js': { writeSessionInput: write, feedTrusted: trusted },
     // file-transfer.js 由 e2e 覆盖真实链路;单测里用记录型桩,断言任务注册发生过
@@ -191,6 +193,7 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     '../shared/snippet-vars.js': { ...snippetVars },
     // SVG 图标注册表:sftp.js/file-transfer.js 动态拼图标,单测只要 svg 串存在
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>` },
+    '../shared/menu-spec.js': { ctxSections },
     // sftp.js 右键菜单标签用 accelOf 渲染快捷键提示;单测断言不涉及具体键位
     './keymap.js': { accelOf: () => '⌘A', matchAction: () => false, accelSpec: (s) => s },
     // sftp.js 引 remote-editor.js(双击优先内置编辑器);测试只关心 sftp 侧路由
@@ -751,7 +754,7 @@ test('SFTP .fp-more 宽/窄屏互斥:菜单项与可见工具栏按钮交集严�
   h.module.buildFilePane(pane);
   const more = pane.el.elements.get('.fp-more');
   assert.ok(more && typeof more._menuItems === 'function', '.fp-more 必须绑定 ⋯ 菜单构建器');
-  const menuLabels = () => plain(more._menuItems().map((item) => item.label.replace(/…$/, '')));
+  const menuLabels = () => plain(more._menuItems().filter((item) => item !== '-').map((item) => item.label.replace(/…$/, '')));
   const plain = (value) => JSON.parse(JSON.stringify(value));
   // 工具栏里与 ⋯ 菜单同语义的三颗低频按钮;折叠与否由 getClientRects() 决定(与生产代码一致)
   const toolbar = [['.fp-forward', '前进'], ['.fp-mkdir', '新建文件夹'], ['.fp-selectall', '全选']];

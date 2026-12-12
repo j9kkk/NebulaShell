@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
+import { ctxSections } from '../src/shared/menu-spec.js';
 
 const state = { settings: { ui: {} }, hosts: [] };
 const imports = {
@@ -13,11 +14,12 @@ const imports = {
     api: async () => ({}),
     askConfirm: async () => true,
     bindMenuButton() {},
-    closeModal() {}, copyText() {}, openModal() {}, showCtxMenu() {},
+    closeModal() {}, copyText() {}, hasOpenModal: () => false, openModal() {}, showCtxMenu() {},
     state,
     toast() {},
   },
   '../shared/icons.js': { icon: () => '' },
+  '../shared/menu-spec.js': { ctxSections },
   './overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
   './terminal.js': { connectHost: async () => {}, rankPickerHosts: (x) => x, refreshPickers() {} },
 };

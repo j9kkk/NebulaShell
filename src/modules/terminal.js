@@ -1,6 +1,7 @@
 // 终端会话:连接、标签与窗格、分屏、搜索、广播输入、只读、日志
 import { $, activeTab, api, askConfirm, askPrompt, bindMenuButton, closeCtxMenu, closeModal, copyText, hasOpenModal, openExternalLink, openModal, parseFpError, showCtxMenu, state, stripFpMark, toast } from './core.js';
 import { icon } from '../shared/icons.js';
+import { ctxSections } from '../shared/menu-spec.js';
 import { accelOf, appShortcutOf, matchAction } from './keymap.js';
 import { bindCommandButton, commandMenuItem, refreshCommandStates } from './commands.js';
 import { DIVIDER_SIZE, layoutMinSize, paneCapacity, paneMinSize, planGrid } from './terminal-layout.js';
@@ -93,7 +94,10 @@ export function newTabWithPicker() {
   return tab;
 }
 
-/// 标签右键菜单:关闭类动作 + 重命名 + 复制地址 + 文件管理 + 新建。
+/// 标签右键菜单:按全应用统一的 5 组顺序排(空组省略)——① 常用编辑 → ② 文件操作
+/// → ③ 视图/分屏 → ④ 复制/移动 → ⑤ 高级/危险(置底)。
+/// 高频提权:「新增文件分屏」与「分屏」直接在一级首屏,一次点击到位;平铺/整理/放大/
+/// 远程桌面分屏等低频布局动作仍收在「分屏与布局 ▸」里。
 /// "关闭其他/右侧"按标签位置给出禁用态(已是唯一/最右时无意义),而不是藏起来 ——
 /// 菜单项位置固定,才不会每次弹出都变一串。
 export function openTabCtxMenu(x, y, tabId) {
@@ -109,48 +113,64 @@ export function openTabCtxMenu(x, y, tabId) {
   const anchorPane = tab.activePaneId || firstLeafPaneId(tab.layout) || null;
   const layoutCtx = anchorPane ? { tabId, paneId: anchorPane } : { tabId };
   const layoutItems = [
-    commandMenuItem('pane.split', layoutCtx),
-    commandMenuItem('tab.file.add', layoutCtx),
-    ...(rdpPanesIn(tab).length ? [{ label: '新增远程桌面分屏', disabled: !!rdpPaneBlocker(tab.id), run: () => addRdpPane(null, tab.id, anchorPane) }] : []),
-    '-',
     commandMenuItem('pane.reflow', { tabId }),
     commandMenuItem('workspace.tile'),
     commandMenuItem('pane.zoom', layoutCtx),
-    ...(paneCount > 1 ? ['-', commandMenuItem('workspace.close', layoutCtx, { danger: true })] : []),
-  ];
-  showCtxMenu(x, y, [
-    // 键位属于「活动标签」而不是右键的这个标签,所以这里只给名称不给键位(S6)
-    commandMenuItem('tab.new'),
-    // 分屏与布局:低频、成组,收一级菜单的子级 —— 标签行不再有 ⛶▾ 两颗常驻按钮
-    { label: '分屏与布局', submenu: layoutItems },
-    // RDP 组合键只在这里出现:常驻面严禁放容易误触的 Ctrl+Alt+Del(设计稿 R1)
     ...(rdpPanesIn(tab).length ? [{
-      label: '发送按键',
-      submenu: RDP_COMBOS.map((item) => ({
-        label: item.label,
-        hint: item.hint,
-        run: () => sendRdpCombo(rdpPanesIn(tab)[0], item.combo),
-      })),
+      label: '新增远程桌面分屏',
+      icon: 'monitor',
+      tooltip: '在这个标签里再开一个远程桌面窗格',
+      keywords: ['rdp', 'remote desktop', 'zmm', 'zhuomian'],
+      disabled: !!rdpPaneBlocker(tab.id),
+      run: () => addRdpPane(null, tab.id, anchorPane),
     }] : []),
-    '-',
-    // 广播:不传 ctx —— 传了 tabId 会让注册表把它当成"这一格的加入/退出",
-    // 这里要的是"开始广播…"这个选会话卡(广播中则为「停止广播」)
-    commandMenuItem('tools.broadcast'),
-    commandMenuItem('tools.forwards', { tabId }),
-    ...(firstSession ? [live ? commandMenuItem('session.disconnect', { tabId }) : commandMenuItem('session.reconnect', { tabId })] : []),
-    '-',
-    commandMenuItem('tab.rename', { tabId }),
-    {
-      label: '复制主机地址', disabled: !firstSession, run: () => {
-        const h = firstSession.host;
-        copyText(`${h.username}@${h.host}:${h.port}`).then((ok) => toast(ok ? '已复制主机地址' : '复制失败', ok ? 'success' : 'error'));
+    ...(paneCount > 1 ? [commandMenuItem('workspace.close', layoutCtx, { danger: true })] : []),
+  ];
+  showCtxMenu(x, y, ctxSections([
+    // ① 常用编辑:键位属于「活动标签」而不是右键的这个标签,所以只给名称不给键位(S6)
+    [commandMenuItem('tab.new'), commandMenuItem('tab.rename', { tabId })],
+    // ② 文件操作:新增文件分屏在首屏一级,2 步直达本标签的远程文件
+    [commandMenuItem('tab.file.add', layoutCtx)],
+    // ③ 视图/分屏:分屏直达,其余布局动作收进二级
+    [commandMenuItem('pane.split', layoutCtx), { label: '分屏与布局', icon: 'layoutGrid', submenu: layoutItems }],
+    // ④ 复制/移动:地址与输入分发
+    [
+      {
+        label: '复制主机地址',
+        icon: 'clipboard',
+        tooltip: '复制这个标签主会话的 username@host:port',
+        keywords: ['copy address', 'dz', 'dizhi'],
+        disabled: !firstSession,
+        run: () => {
+          const h = firstSession.host;
+          copyText(`${h.username}@${h.host}:${h.port}`).then((ok) => toast(ok ? '已复制主机地址' : '复制失败', ok ? 'success' : 'error'));
+        },
       },
-    },
-    '-',
-    { label: '关闭标签', danger: true, run: () => closeTab(tabId) },
-    { label: '关闭其他标签', disabled: ids.length <= 1, run: () => { for (const id of ids) if (id !== tabId) closeTab(id); } },
-    { label: '关闭右侧标签', disabled: idx >= ids.length - 1, run: () => { for (const id of ids.slice(idx + 1)) closeTab(id); } },
-  ], { label: '标签菜单' });
+      // 广播:不传 ctx —— 传了 tabId 会让注册表把它当成"这一格的加入/退出",
+      // 这里要的是"开始广播…"这个选会话卡(广播中则为「停止广播」)
+      commandMenuItem('tools.broadcast'),
+      commandMenuItem('tools.forwards', { tabId }),
+    ],
+    // ⑤ 高级/危险:发送组合键容易误触(RDP R1),关闭类一律置底
+    [
+      // RDP 组合键只在这里出现:常驻面严禁放容易误触的 Ctrl+Alt+Del(设计稿 R1)
+      ...(rdpPanesIn(tab).length ? [{
+        label: '发送按键',
+        icon: 'keyboard',
+        tooltip: '向远程桌面发送 Ctrl+Alt+Del 等组合键',
+        keywords: ['send keys', 'combo', 'anjian'],
+        submenu: RDP_COMBOS.map((item) => ({
+          label: item.label,
+          hint: item.hint,
+          run: () => sendRdpCombo(rdpPanesIn(tab)[0], item.combo),
+        })),
+      }] : []),
+      ...(firstSession ? [live ? commandMenuItem('session.disconnect', { tabId }) : commandMenuItem('session.reconnect', { tabId })] : []),
+      { label: '关闭标签', icon: 'x', danger: true, tooltip: '关闭这个标签及其全部窗格', keywords: ['close','gb','guanbi'], run: () => closeTab(tabId) },
+      { label: '关闭其他标签', icon: 'x', disabled: ids.length <= 1, tooltip: '只保留这个标签', keywords: ['close others','gbqt'], run: () => { for (const id of ids) if (id !== tabId) closeTab(id); } },
+      { label: '关闭右侧标签', icon: 'x', disabled: idx >= ids.length - 1, tooltip: '关闭这个标签右侧的全部标签', keywords: ['close right','gbyc'], run: () => { for (const id of ids.slice(idx + 1)) closeTab(id); } },
+    ],
+  ]), { label: '标签菜单' });
 }
 
 /// 重命名标签:走应用内输入框(原生 prompt 在 WKWebView 下不返回)。
