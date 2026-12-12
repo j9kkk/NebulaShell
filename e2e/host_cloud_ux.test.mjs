@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { ctxSections } from '../src/shared/menu-spec.js';
 
 const decode = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 class Element {
@@ -81,7 +82,7 @@ async function fixture() {
       return {};
     },
     askConfirm: async () => true,
-    bindMenuButton() {}, closeModal() {}, openModal() {}, showCtxMenu() {}, toast() {},
+    bindMenuButton() {}, closeModal() {}, hasOpenModal: () => false, openModal() {}, showCtxMenu() {}, toast() {},
     copyText: async (text) => { copies.push(text); return true; },
   };
   const synthetic = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
@@ -92,6 +93,7 @@ async function fixture() {
     ['./overlay-manager.js', synthetic({ openOverlay() {}, closeOverlay() {} })],
     ['./terminal.js', synthetic({ connectHost: (id) => connections.push(id), rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers: () => {} })],
     ['../shared/icons.js', synthetic({ icon: (name) => `<svg data-icon="${name}"></svg>` })],
+    ['../shared/menu-spec.js', synthetic({ ctxSections })],
   ]);
   for (const name of ['hosts', 'cloud']) {
     modules.set(`./${name}.js`, new vm.SourceTextModule(await readFile(new URL(`../src/modules/${name}.js`, import.meta.url), 'utf8'), { context }));

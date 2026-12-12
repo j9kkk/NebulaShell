@@ -1,7 +1,8 @@
 // 主机列表、主机编辑弹窗、指纹管理
-import { $, PROVIDER_LABEL, api, askConfirm, bindMenuButton, closeModal, copyText, openModal, showCtxMenu, state, toast } from './core.js';
+import { $, PROVIDER_LABEL, api, askConfirm, bindMenuButton, closeModal, copyText, hasOpenModal, openModal, showCtxMenu, state, toast } from './core.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { icon } from '../shared/icons.js';
+import { ctxSections } from '../shared/menu-spec.js';
 import { connectHost, rankPickerHosts, refreshPickers } from './terminal.js';
 
 /// 「⭐ 常用」虚拟分组的规范名。星标归属只由 settings.ui.favoriteHostIds 表达,
@@ -380,31 +381,97 @@ export function renderHosts() {
       saveUiPrefs({ favoriteHostIds: [...next] });
       renderHosts();
     };
-    // 行尾「⋯」与右键菜单共用同一份动作，避免两处文案漂移
-    const menuFor = () => {
-      const hasSession = [...state.sessions.values()].some((s) =>
-        s.host && s.host.id === h.id && ['connected', 'connecting'].includes(s.status));
-      return [
-        // 「连接」与「在新标签中连接」行为完全相同,只保留后者(P1-1)
-        { label: '在新标签中连接', run: () => connectHost(h.id, null, { newTab: true }) },
-        ...(hasSession ? [{ label: '切换到已有标签', run: () => connectHost(h.id, null, { reuseExisting: true }) }] : []),
-        '-',
-        { label: isStar ? '取消常用' : '设为常用', run: () => starThis({ stopPropagation() {} }) },
-        { label: '编辑主机…', run: () => openHostModal(h) },
-        { label: '克隆主机', run: () => cloneThis() },
-        { label: '复制主机地址', run: () => {
-          copyText(addr).then((ok) => toast(ok ? '已复制' : '复制失败', ok ? 'success' : 'error'));
-        } },
-        '-',
-        { label: '删除主机', danger: true, run: () => delThis() },
-      ];
-    };
+    // 行尾「⋯」与右键菜单共用同一份动作,避免两处文案漂移。
+    // 分组按全应用统一 5 组序(空组省略):① 常用编辑 → ② 视图/收藏 → ④ 复制/移动 → ⑤ 危险。
+    // 「编辑主机…」固定第 1 位:找编辑是最高频的右键意图,图标/键位提示/tooltip 一并给出。
+    // 会话态每次开菜单时现算:菜单打开期间状态可能已变(刚连上/刚断开)
+    const hasSessionNow = () => [...state.sessions.values()].some((s) =>
+      s.host && s.host.id === h.id && ['connected', 'connecting'].includes(s.status));
+    const menuFor = () => ctxSections([
+      [
+        {
+          label: '编辑主机…',
+          icon: 'pencil',
+          key: 'E',
+          tooltip: '编辑主机连接参数、凭据与分组',
+          accent: true,
+          keywords: ['edit', 'bj', 'host', '编辑', '修改'],
+          run: () => openHostModal(h),
+        },
+        {
+          label: '在新标签中连接',
+          icon: 'terminal',
+          key: '↵',
+          tooltip: '用这台主机新开一个标签',
+          keywords: ['connect', 'connect host', 'open', 'lj', 'lianjie'],
+          run: () => connectHost(h.id, null, { newTab: true }),
+        },
+        ...(hasSessionNow() ? [{
+          label: '切换到已有标签',
+          icon: 'arrowRight',
+          tooltip: '跳到这台主机正在运行的会话',
+          keywords: ['switch', 'existing session', 'qd', 'qiehuan'],
+          run: () => connectHost(h.id, null, { reuseExisting: true }),
+        }] : []),
+      ],
+      [
+        {
+          label: isStar ? '取消常用' : '设为常用',
+          icon: 'star',
+          tooltip: isStar ? '从常用分组移除' : '固定到常用分组',
+          keywords: ['star', 'favorite', 'cy', 'changyong'],
+          run: () => starThis({ stopPropagation() {} }),
+        },
+      ],
+      [
+        {
+          label: '克隆主机',
+          icon: 'copyPlus',
+          tooltip: '复制一份连接配置,改个名字就能新建',
+          keywords: ['clone', 'copy', 'kl', 'kelong'],
+          run: () => cloneThis(),
+        },
+        {
+          label: '复制主机地址',
+          icon: 'clipboard',
+          tooltip: '复制 username@host:port',
+          keywords: ['copy address', 'dz', 'dizhi'],
+          run: () => {
+            copyText(addr).then((ok) => toast(ok ? '已复制' : '复制失败', ok ? 'success' : 'error'));
+          },
+        },
+      ],
+      [
+        {
+          label: '删除主机',
+          icon: 'trash',
+          danger: true,
+          tooltip: '删除这台主机及其凭据,不可撤销',
+          keywords: ['delete', 'remove', 'sc', 'shanchu'],
+          run: () => delThis(),
+        },
+      ],
+    ]);
     bindMenuButton(item.querySelector('.hi-menu'), menuFor, { label: '主机操作', stopPropagation: true });
     item.querySelector('.host-star').addEventListener('click', starThis);
     item.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation(); // 别让窗口级处理器(终端菜单)再插一手
       showCtxMenu(e.clientX, e.clientY, menuFor());
+    });
+    // 聚焦主机行按 E 直开编辑弹窗:行本身可 focus,按键只在这一行上生效,
+    // 输入框/文本域/contenteditable 里打字、弹窗或菜单打开时一律不接管。
+    item.tabIndex = 0;
+    item.addEventListener('keydown', (e) => {
+      if (e.key !== 'e' && e.key !== 'E') return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      // 行内的输入框/文本域/下拉/可编辑区里打字优先,绝不抢 E 键
+      const t = e.target;
+      if (t && t.isContentEditable) return;
+      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
+      if (hasOpenModal() || document.querySelector('#ctx-menu:not(.hidden)')) return;
+      e.preventDefault();
+      openHostModal(h);
     });
     return item;
   };

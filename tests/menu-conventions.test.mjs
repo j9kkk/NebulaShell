@@ -65,7 +65,7 @@ class DocumentStub {
 // ---------------------------------------------------------------- 规范表
 
 // 规范表的可执行副本与渲染验收脚本共用(tests/menu-conventions.data.mjs)。
-import { CONVENTIONS, DYNAMIC, LOCAL_ONLY, ACCEL } from './menu-conventions.data.mjs';
+import { CONVENTIONS, DYNAMIC, LOCAL_ONLY, ACCEL, QUICK_ACTIONS, CTX_GROUP_ORDER, PC_ROOT, MAC_COLUMNS } from './menu-conventions.data.mjs';
 
 // ---------------------------------------------------------------- 装载真实模块
 
@@ -375,30 +375,59 @@ test('菜单栏不存第二份文案:cmd 项无 text/accelerator:false,标签取
   }
 });
 
-test('PC 收拢树结构:根层 3 高频直达 + 4 领域子菜单 + 设置/关于 + 唯一退出', async () => {
+test('G-0 规范数据表与 SSOT 同源:快捷芯片 / 5 组顺序 / 一级终态', async () => {
   const { menuSpec } = await loadRegistry();
+  assert.deepEqual(menuSpec.PC_QUICK_ACTIONS, QUICK_ACTIONS, '快捷芯片表必须与 menu-spec 一致');
+  assert.deepEqual(menuSpec.CTX_GROUPS, CTX_GROUP_ORDER, '5 组顺序表必须与 menu-spec 一致');
+  assert.deepEqual(menuSpec.specFor('pc').map((n) => n.submenu || (n.cmd === 'settings.open' ? '设置' : n.cmd)), PC_ROOT);
+  assert.deepEqual(menuSpec.specFor('mac').map((m) => m.submenu), MAC_COLUMNS);
+});
+
+test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更多 ▸)+ 4 枚高频快捷芯片', async () => {
+  const { menuSpec, commands } = await loadRegistry();
   const pc = menuSpec.specFor('pc');
-  const rootCmds = pc.filter((node) => node !== menuSpec.SEP && node.cmd).map((node) => node.cmd);
-  assert.deepEqual(rootCmds, ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit'],
-    '根层只留 3 条高频直达、设置/关于与唯一退出');
+  // 一级项数不把分隔线算进去,也不许超过 7 —— 这是信息架构的硬门禁
+  assert.equal(menuSpec.menuRootCount(pc), 7, `PC 一级必须严格 7 项,实际 ${menuSpec.menuRootCount(pc)}`);
+  assert.deepEqual(pc.filter((node) => node !== menuSpec.SEP && node.cmd).map((node) => node.cmd),
+    ['settings.open'], '一级只在「更多 ▸」之外留一条设置直达');
   assert.deepEqual(pc.filter((node) => node.submenu).map((node) => node.submenu),
-    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'], '4 个领域子菜单');
-  const sub = (name) => pc.find((node) => node.submenu === name).items.filter((it) => it !== menuSpec.SEP).map((it) => it.cmd);
-  assert.deepEqual(sub('工作区与分屏'), ['pane.split', 'tab.file.add', 'tab.rename', 'tabs.list', 'workspace.tile', 'pane.reflow', 'pane.zoom', 'files.revealLastDownload', 'workspace.close']);
+    ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多'], '5 个领域子菜单 + 更多');
+  const sub = (name) => pc.find((node) => node.submenu === name).items.filter((it) => it !== menuSpec.SEP).map((it) => it.submenu || it.cmd);
+  // 高频提权:新增文件分屏/分屏直接在工作区首屏;「新增文件分屏」同时保留兼容路径
+  assert.deepEqual(sub('工作区与分屏'), ['tab.new', 'tab.file.add', 'pane.split', 'tab.rename', 'tabs.list', 'workspace.tile', 'pane.reflow', 'pane.zoom', 'files.revealLastDownload', 'workspace.close']);
   assert.deepEqual(sub('终端与会话'), ['session.search', 'term.copy', 'term.paste', 'term.selectAll', 'session.clear', 'session.reconnect', 'session.disconnect', 'session.readonly', 'session.log', 'session.log.folder', 'session.replay', 'session.record', 'tools.broadcast', 'session.diagnose']);
-  assert.deepEqual(sub('主机与工具'), ['hosts.library', 'cloud.import', 'hosts.import', 'hosts.export', 'settings.fingerprints', 'tools.snippets', 'session.history', 'tools.batch', 'tools.forwards', 'view.hostDensity']);
+  assert.deepEqual(sub('主机与连接'), ['host.new', 'hosts.library', 'cloud.import', 'hosts.import', 'hosts.export', 'settings.fingerprints', 'view.hostDensity']);
+  assert.deepEqual(sub('效率工具'), ['palette.open', 'tools.snippets', 'session.history', 'tools.batch', 'tools.forwards']);
   assert.deepEqual(sub('视图与面板'), ['panel.sidebar', 'panel.ai', 'panel.monitor', 'window.fullscreen']);
+  // 低频应用级入口收进「更多」,整棵树仍只有一条退出
+  assert.deepEqual(sub('更多'), ['app.about', 'app.checkUpdate', 'app.quit']);
+  const quitOwners = pc.flatMap((node) => (node.items ? node.items.filter((it) => it !== menuSpec.SEP && it.cmd === 'app.quit').length : node.cmd === 'app.quit' ? 1 : 0));
+  assert.equal(quitOwners.reduce((a, b) => a + b, 0), 1, '退出只能在树里出现一次');
   // 整棵树严格零重复、共 44 条唯一命令(G-1)
   const all = menuSpec.menuCommandList(pc);
   assert.equal(all.length, 44, `PC 收拢树应有 44 条命令,实际 ${all.length}`);
   assert.equal(new Set(all).size, 44);
   assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'PC 树里出现重复命令');
+  // 快捷芯片是镜像快捷槽:不占一级名额、不构成第二归属,但每一枚都必须命中已注册命令
+  const quick = menuSpec.PC_QUICK_ACTIONS;
+  assert.deepEqual(quick, ['tab.new', 'tab.file.add', 'host.new', 'palette.open'], '4 枚高频快捷芯片顺序固定');
+  for (const id of quick) {
+    assert.ok(commands.commandState(id), `快捷芯片引用了未注册的命令 ${id}`);
+    assert.ok(all.includes(id), `快捷芯片 ${id} 也必须能在主菜单树里找到(镜像而非第二归属)`);
+  }
 });
 
-test('macOS 8 栏结构:HIG 顺序、41 条唯一命令、命令面板只在「帮助」出现一次', async () => {
+test('macOS 7 栏结构:HIG 顺序、原「窗口」合入「视图」、41 条唯一命令、命令面板只在「帮助」出现一次', async () => {
   const { menuSpec } = await loadRegistry();
   const mac = menuSpec.specFor('mac');
-  assert.deepEqual(mac.map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '主机', '会话', '窗口', '帮助']);
+  assert.deepEqual(mac.map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '会话', '主机', '帮助'], '8 栏收拢为 7 栏');
+  assert.equal(menuSpec.menuRootCount(mac), 7);
+  // 原「窗口」栏的低频窗口操作并入「视图」,并保留 role:'window'(HIG 的窗口菜单合并语义)
+  const view = mac.find((m) => m.submenu === '视图');
+  assert.equal(view.role, 'window', '「视图」合并窗口栏后要带 role:window');
+  assert.deepEqual(view.items.filter((it) => it.predefined).map((it) => it.predefined),
+    ['Fullscreen', 'Minimize', 'Maximize', 'BringAllToFront'], '窗口类系统项住在「视图」里');
+  assert.equal(mac.some((m) => m.submenu === '窗口'), false, '「窗口」栏不再单独存在');
   const all = menuSpec.menuCommandList(mac);
   assert.equal(all.length, 41, `macOS 菜单栏应有 41 条命令,实际 ${all.length}`);
   assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'macOS 菜单栏出现重复命令');
@@ -408,6 +437,9 @@ test('macOS 8 栏结构:HIG 顺序、41 条唯一命令、命令面板只在「�
   // 「编辑」栏只剩系统预定义项 + 查找/清屏:命令历史回到「主机」栏
   const edit = mac.find((m) => m.submenu === '编辑').items.filter((it) => it.cmd).map((it) => it.cmd);
   assert.deepEqual(edit, ['session.search', 'session.clear']);
+  // 「文件」栏保留「新增文件分屏」兼容路径
+  const file = mac.find((m) => m.submenu === '文件').items.filter((it) => it.cmd).map((it) => it.cmd);
+  assert.ok(file.includes('tab.file.add'), '「文件」栏保留新增文件分屏兼容路径');
   // 平台互斥:PC 独有 / macOS 独有
   const pc = new Set(menuSpec.menuCommandList(menuSpec.specFor('pc')));
   for (const id of ['term.copy', 'term.paste', 'term.selectAll', 'window.fullscreen']) {
@@ -502,7 +534,7 @@ test('G-2 menubarSnapshot() 完整反映渲染树(根层 + 全部子菜单),不�
   assert.equal(commandsInTree.length, 44, 'menubarSnapshot 必须包含全部 44 条命令(含子菜单)');
   assert.equal(new Set(commandsInTree).size, 44, 'menubarSnapshot 里出现重复命令');
   assert.deepEqual(plain(snapshot.titles.map((t) => t.text)),
-    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'], '根层只暴露 4 个领域子菜单标题');
+    ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多'], '根层暴露 5 个领域子菜单 + 更多');
 });
 
 test('G-4 零幽灵代理 DOM 与零 internal 别名:src/ 与 index.html 不再出现兼容残留', async () => {
@@ -647,4 +679,28 @@ test('HTML 与 JS 中所有 data-command 均命中已注册命令(防死按钮�
   for (const [file, id] of refs) {
     assert.ok(commands.commandState(id), `${file} 引用了未注册的命令 data-command="${id}"`);
   }
+});
+
+test('M3-R1 一级 7 项全带图标元数据 + quickActions 按次求值(不静态冻结)', async () => {
+  const { menuSpec, menubar } = await loadMenubar();
+  // 验收标准 4:一级 6 个子菜单都必须声明 icon/tooltip/keywords(设置直达的图标来自注册表)
+  const roots = menuSpec.specFor('pc');
+  assert.equal(roots.filter((n) => n !== menuSpec.SEP).length, 7, 'PC 一级必须严格 7 项');
+  for (const node of roots) {
+    if (!node.submenu) continue;
+    assert.ok(node.icon, `一级子菜单「${node.submenu}」缺 icon`);
+    assert.ok(node.tooltip, `一级子菜单「${node.submenu}」缺 tooltip`);
+    assert.ok(Array.isArray(node.keywords) && node.keywords.length, `一级子菜单「${node.submenu}」缺 keywords`);
+  }
+  // 渲染层透传:rootMenuItems() 的每个子菜单节点都要带 icon,否则下拉里是空图标槽
+  for (const node of menubar.rootMenuItems()) {
+    if (!node.submenu) continue;
+    assert.ok(node.icon, `rootMenuItems() 的「${node.label}」未透传 icon`);
+  }
+  // R1 P0:quickActions 必须以函数引用传入,由 bindMenuButton 每次开菜单求值;
+  // 启动时静态求值(quickActionItems())会把建链前的 disabled 状态永久冻结。
+  assert.equal(typeof menubar.quickActionItems, 'function', 'quickActionItems 必须是导出的函数');
+  const src = await readFile(new URL('../src/modules/menubar.js', import.meta.url), 'utf8');
+  assert.match(src, /quickActions:\s*quickActionItems\s*[,}]/, 'menubar 必须把 quickActionItems 函数引用传给 bindMenuButton');
+  assert.equal(/quickActions:\s*quickActionItems\s*\(/.test(src), false, 'quickActions 不得在 bind 时立即求值(会把芯片禁用态冻结)');
 });

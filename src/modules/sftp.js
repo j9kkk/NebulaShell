@@ -13,6 +13,7 @@
 
 import { $, api, applyAccelTitles, askConfirm, askConflict, askPrompt, bindMenuButton, closeModal, copyText, openModal, setModalDismissHandler, showCtxMenu, state, toast } from './core.js';
 import { icon } from '../shared/icons.js';
+import { ctxSections } from '../shared/menu-spec.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../shared/format.js';
 import { accelOf } from './keymap.js';
 import { escapeHtml } from './hosts.js';
@@ -225,26 +226,38 @@ export function buildFilePane(pane) {
   // 菜单项与可见按钮的交集恒为 0(同一动作绝不出现两处)。
   const folded = (sel) => !q(sel)?.getClientRects().length;
   bindMenuButton(q('.fp-more'), () => {
+    // 每次开菜单现算:目录内容与选区在两次打开之间会变(刚上传/刚全选)
     const total = pane.entries.length;
     const allPicked = total > 0 && (pane.selectedNames || []).length === total;
-    return [
-      folded('.fp-forward') && { label: '前进', disabled: !(pane.histIdx < (pane.hist || []).length - 1), reason: '没有可前进的目录', run: () => fileNavForward(pane) },
-      folded('.fp-mkdir') && { label: '新建文件夹…', run: () => q('.fp-mkdir').click() },
-      folded('.fp-selectall') && { label: allPicked ? '全不选' : '全选', disabled: !total, reason: '当前目录为空', run: () => selectAllBtn.click() },
-      { label: '反选', disabled: !total, reason: '当前目录为空', run: () => invertSelection(pane) },
-    ].filter(Boolean);
+    return ctxSections([
+      // ① 导航:只在按钮被收起的窄窗格里出现
+      [
+        folded('.fp-forward') && {
+          label: '前进', icon: 'arrowRight', tooltip: '回到下一个访问过的目录',
+          keywords: ['forward','qj','qianjin'],
+          disabled: !(pane.histIdx < (pane.hist || []).length - 1), reason: '没有可前进的目录', run: () => fileNavForward(pane),
+        },
+      ],
+      // ② 文件操作 + ③ 视图/选择:与可见按钮互补(菜单项 ∩ 可见按钮 = ∅)
+      [
+        folded('.fp-mkdir') && {
+          label: '新建文件夹…', icon: 'folderPlus', tooltip: '在当前目录新建目录',
+          keywords: ['new folder','mkdir','xjj','xinjian'], run: () => startMkdir(pane),
+        },
+        folded('.fp-selectall') && {
+          label: allPicked ? '全不选' : '全选', icon: 'checkSquare', tooltip: '选中或清空当前目录的全部项',
+          keywords: ['select all','qx','quanxuan'],
+          disabled: !total, reason: '当前目录为空', run: () => selectAllBtn.click(),
+        },
+        {
+          label: '反选', icon: 'shuffle', tooltip: '选中与当前相反的那些项',
+          keywords: ['invert','fx','fanxuan'],
+          disabled: !total, reason: '当前目录为空', run: () => invertSelection(pane),
+        },
+      ],
+    ]);
   }, { label: '文件操作', alignRight: true });
-  q('.fp-mkdir').addEventListener('click', () => {
-    const target = paneSnapshot(pane);
-    if (!target) return toast('请先连接并打开目录', 'error');
-    pane.renameMode = null;
-    pane.mkdirTarget = target;
-    q('.fp-mkdir-row').classList.remove('hidden');
-    const input = q('.fp-mkdir-name');
-    input.value = '';
-    input.placeholder = '新建文件夹名称';
-    input.focus();
-  });
+  q('.fp-mkdir').addEventListener('click', () => startMkdir(pane));
   q('.fp-upload').addEventListener('click', async () => {
     const target = paneSnapshot(pane);
     if (!target) return toast('请先连接并打开目录', 'error');
@@ -256,10 +269,26 @@ export function buildFilePane(pane) {
   pathEl.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    showCtxMenu(e.clientX, e.clientY, [
-      { label: isBookmarked(pane) ? '取消收藏当前目录' : '收藏当前目录', disabled: !pane.cwd, run: () => toggleBookmark(pane) },
-      { label: '复制当前路径', disabled: !pane.cwd, run: () => { copyText(pane.cwd).then((ok) => toast(ok ? '已复制路径' : '复制失败', ok ? 'success' : 'error')); } },
-    ]);
+    showCtxMenu(e.clientX, e.clientY, ctxSections([
+      // ① 常用编辑:目录的收藏与复制(路径栏就是"当前目录"这个对象)
+      [{
+        label: isBookmarked(pane) ? '取消收藏当前目录' : '收藏当前目录',
+        icon: 'star',
+        tooltip: isBookmarked(pane) ? '从本主机书签里移除当前目录' : '把当前目录加入本主机书签',
+        keywords: ['bookmark', 'star', 'sc', 'shoucang'],
+        disabled: !pane.cwd,
+        run: () => toggleBookmark(pane),
+      }],
+      // ④ 复制/移动:路径文本外带
+      [{
+        label: '复制当前路径',
+        icon: 'clipboard',
+        tooltip: '复制当前目录的绝对路径',
+        keywords: ['copy path', 'lj', 'lujing'],
+        disabled: !pane.cwd,
+        run: () => { copyText(pane.cwd).then((ok) => toast(ok ? '已复制路径' : '复制失败', ok ? 'success' : 'error')); },
+      }],
+    ]), { label: '路径栏菜单' });
   });
   pathEl.addEventListener('keydown', (e) => {
     e.stopPropagation();
@@ -652,48 +681,58 @@ export function openFileCtxMenu(x, y, en, pane) {
     ? selectedEntryObjects(pane)
     : null;
   const batchLabel = group ? `(${group.length} 项)` : '';
-  showCtxMenu(x, y, [
-    // 单文件的「打开」:在线编辑是首选(改完回传远端),系统程序打开降为次级项
-    ...(en.dir
-      ? [{ label: '打开目录', disabled: !connected, run: guarded((p) => loadFileDir(p, full)) }]
-      : [
-        { label: '在线编辑', disabled: !connected || !!group, run: guarded((p) => openRemoteOrEdit(en, p)) },
-        { label: '用系统程序打开', disabled: !connected || !!group, run: guarded((p) => openRemoteEntry(en, p)) },
+  // 统一 5 组顺序(空组省略):① 常用编辑 → ② 文件操作 → ③ 视图/选择 → ④ 复制/移动 → ⑤ 危险。
+  showCtxMenu(x, y, ctxSections([
+    // ① 常用编辑:单文件的「打开」首选在线编辑(改完回传远端);重命名对文件与目录都适用
+    [
+      ...(en.dir ? [] : [
+        { label: '在线编辑', icon: 'fileEdit', tooltip: '在应用内打开并直接回写远端文件', keywords: ['edit', 'remote', 'bj', 'bianji'], disabled: !connected || !!group, run: guarded((p) => openRemoteOrEdit(en, p)) },
       ]),
-    { label: group ? `下载${batchLabel}…` : '下载…', disabled: !connected, run: guarded((p) => downloadEntry(en, p, group)) },
-    '-',
-    { label: group ? `复制到${batchLabel}…` : '复制到…', disabled: !connected, run: guarded((p) => copyEntriesToHost(group || [en], p)) },
-    ...(group || en.dir ? [] : [{ label: '创建副本', disabled: !connected, run: guarded((p) => duplicateEntry(en, p)) }]),
-    '-',
-    { label: '重命名…', disabled: !connected || !!group, run: guarded((p) => startRename(en, p)) },
-    { label: '权限…', disabled: !connected || !!group, run: guarded((p) => startChmod(en, p)) },
-    // 名称与键位同源:名称取 canonical(全选文件),键位进专用列(S4)
-    ...(group ? [{ label: '全选文件', key: accelOf('files.selectAll'), run: () => selectAllEntries(pane) }] : []),
-    { label: '反选', run: () => invertSelection(pane) },
-    '-',
-    { label: '复制名称', run: () => { const names = group ? group.map((g) => g.name) : [en.name]; copyText(names.join('\n')).then((ok) => toast(ok ? `已复制 ${names.length} 个名称` : '复制失败', ok ? 'success' : 'error')); } },
-    { label: '复制完整路径', run: () => { const paths = group ? group.map((g) => remoteEntryPath(pane.cwd, g.name)) : [full]; copyText(paths.join('\n')).then((ok) => toast(ok ? `已复制 ${paths.length} 个路径` : '复制失败', ok ? 'success' : 'error')); } },
-    '-',
-    // D2-1 入口 1：轻量引用到 AI 对话（只传路径 + 元信息，发送前绝不预读文件内容）
-    { label: '引用到 AI 对话', disabled: !connected, run: guarded(async (p) => {
-      const host = paneSession(p)?.host;
-      if (!host) return toast('连接不可用，无法引用', 'error');
-      // 走 entry.js 在启动时注册的引用桥（避免 sftp → ai-reference 的模块环）。
-      const bridge = state.aiReference;
-      if (!bridge?.paths) return toast('AI 助手未就绪，请稍后重试', 'error');
-      const items = group || [en];
-      await bridge.paths({
-        host,
-        paths: items.map((it) => ({
-          path: remoteEntryPath(p.cwd, it.name),
-          kind: it.dir ? 'dir' : 'file',
-          size: it.size ?? null,
-        })),
-      });
-    }) },
-    '-',
-    { label: group ? `删除${batchLabel}` : (en.dir ? '删除目录' : '删除文件'), danger: true, disabled: !connected, run: guarded((p) => removeEntry(en, p)) },
-  ]);
+      { label: '重命名…', icon: 'pencil', tooltip: '重命名这一项', keywords: ['rename', 'cmm', 'chongmingming'], disabled: !connected || !!group, run: guarded((p) => startRename(en, p)) },
+    ],
+    // ② 文件操作:打开/外部程序/下载/新建目录/权限
+    [
+      ...(en.dir ? [{ label: '打开目录', icon: 'folderOpen', tooltip: '进入这个目录', keywords: ['open','dir','dk','dakai'], disabled: !connected, run: guarded((p) => loadFileDir(p, full)) }] : []),
+      ...(en.dir ? [] : [{ label: '用系统程序打开', icon: 'externalLink', tooltip: '下载到临时目录后用系统默认程序打开', keywords: ['open with','external','xt','xitong'], disabled: !connected || !!group, run: guarded((p) => openRemoteEntry(en, p)) }]),
+      { label: group ? `下载${batchLabel}…` : '下载…', icon: 'download', tooltip: '把选中的项下载到本地', keywords: ['download', 'xz', 'xiazai'], disabled: !connected, run: guarded((p) => downloadEntry(en, p, group)) },
+      { label: '新建文件夹…', icon: 'folderPlus', tooltip: '在当前目录新建目录', keywords: ['new folder', 'mkdir', 'xjj', 'xinjian'], disabled: !connected, run: guarded((p) => startMkdir(p)) },
+      ...(group || en.dir ? [] : [{ label: '权限…', icon: 'shield', tooltip: '修改这一项的权限位', keywords: ['chmod', 'permission', 'qx', 'quanxian'], disabled: !connected, run: guarded((p) => startChmod(en, p)) }]),
+    ],
+    // ③ 视图/选择:选区的整体操作
+    [
+      // 名称与键位同源:名称取 canonical(全选文件),键位进专用列(S4)
+      ...(group ? [{ label: '全选文件', icon: 'checkSquare', key: accelOf('files.selectAll'), tooltip: '选中当前目录的全部项', keywords: ['select all', 'qx', 'quanxuan'], run: () => selectAllEntries(pane) }] : []),
+      { label: '反选', icon: 'shuffle', tooltip: '选中与当前相反的那些项', keywords: ['invert', 'fx', 'fanxuan'], run: () => invertSelection(pane) },
+    ],
+    // ④ 复制/移动:目标位置与文本引用
+    [
+      { label: group ? `复制到${batchLabel}…` : '复制到…', icon: 'copy', tooltip: '把选中的项复制到另一台主机或目录', keywords: ['copy to', 'move', 'fzd', 'fuzhi'], disabled: !connected, run: guarded((p) => copyEntriesToHost(group || [en], p)) },
+      ...(group || en.dir ? [] : [{ label: '创建副本', icon: 'copyPlus', tooltip: '在同一目录复制出一份副本', keywords: ['duplicate', 'copy', 'fuben'], disabled: !connected, run: guarded((p) => duplicateEntry(en, p)) }]),
+      { label: '复制名称', icon: 'clipboard', tooltip: '只复制文件名', keywords: ['copy name', 'mc', 'mingcheng'], run: () => { const names = group ? group.map((g) => g.name) : [en.name]; copyText(names.join('\n')).then((ok) => toast(ok ? `已复制 ${names.length} 个名称` : '复制失败', ok ? 'success' : 'error')); } },
+      { label: '复制完整路径', icon: 'fileText', tooltip: '复制含目录的绝对路径', keywords: ['copy path', 'lj', 'lujing'], run: () => { const paths = group ? group.map((g) => remoteEntryPath(pane.cwd, g.name)) : [full]; copyText(paths.join('\n')).then((ok) => toast(ok ? `已复制 ${paths.length} 个路径` : '复制失败', ok ? 'success' : 'error')); } },
+      // D2-1 入口 1：轻量引用到 AI 对话（只传路径 + 元信息，发送前绝不预读文件内容）
+      { label: '引用到 AI 对话', icon: 'sparkles', tooltip: '把这些路径作为上下文带进 AI 对话', keywords: ['ai', 'reference', 'yy', 'yinyong'], disabled: !connected, run: guarded(async (p) => {
+        const host = paneSession(p)?.host;
+        if (!host) return toast('连接不可用，无法引用', 'error');
+        // 走 entry.js 在启动时注册的引用桥（避免 sftp → ai-reference 的模块环）。
+        const bridge = state.aiReference;
+        if (!bridge?.paths) return toast('AI 助手未就绪，请稍后重试', 'error');
+        const items = group || [en];
+        await bridge.paths({
+          host,
+          paths: items.map((it) => ({
+            path: remoteEntryPath(p.cwd, it.name),
+            kind: it.dir ? 'dir' : 'file',
+            size: it.size ?? null,
+          })),
+        });
+      }) },
+    ],
+    // ⑤ 危险操作:删除置底
+    [
+      { label: group ? `删除${batchLabel}` : (en.dir ? '删除目录' : '删除文件'), icon: 'trash', danger: true, tooltip: '从远端删除,不可撤销', keywords: ['delete', 'remove', 'sc', 'shanchu'], disabled: !connected, run: guarded((p) => removeEntry(en, p)) },
+    ],
+  ]));
 }
 
 /* ---------------- 复制到…/创建副本 ---------------- */
@@ -1038,12 +1077,44 @@ function bookmarkMenuItems(pane) {
   const list = hostBookmarks(s.host.id);
   const shown = list.slice(0, BOOKMARK_MENU_LIMIT);
   const labels = bookmarkLabels(shown);
-  const items = shown.map((b, i) => ({ label: labels[i], title: b.path, checked: b.path === pane.cwd, run: () => loadFileDir(pane, b.path) }));
+  const items = shown.map((b, i) => ({
+    label: labels[i],
+    icon: 'star',
+    title: b.path,
+    tooltip: b.path,
+    keywords: ['bookmark', 'sc', 'shoucang'],
+    checked: b.path === pane.cwd,
+    run: () => loadFileDir(pane, b.path),
+  }));
   if (!items.length) items.push({ label: '还没有书签', disabled: true, reason: '点星标按钮收藏当前目录' });
   items.push('-');
-  if (list.length > BOOKMARK_MENU_LIMIT) items.push({ label: `全部书签(${list.length})…`, run: () => openBookmarkManager(pane) });
-  items.push({ label: '管理书签…', disabled: !list.length, reason: '还没有书签', run: () => openBookmarkManager(pane) });
+  if (list.length > BOOKMARK_MENU_LIMIT) {
+    items.push({
+      label: `全部书签(${list.length})…`, icon: 'list', tooltip: '打开书签管理查看全部',
+      keywords: ['bookmarks','all','qb','quanbu'], run: () => openBookmarkManager(pane),
+    });
+  }
+  items.push({
+    label: '管理书签…', icon: 'squarePen', tooltip: '改名、排序或删除本主机的书签',
+    keywords: ['manage bookmarks','gl','guanli'],
+    disabled: !list.length, reason: '还没有书签', run: () => openBookmarkManager(pane),
+  });
   return items;
+}
+
+/// 打开「新建文件夹」输入行:工具栏按钮、⋯ 菜单与文件右键共用这一份实现,
+/// 避免同一个动作在三个入口各写一遍(行为漂移的来源)。
+export function startMkdir(pane) {
+  const target = paneSnapshot(pane);
+  if (!target) return toast('请先连接并打开目录', 'error');
+  pane.renameMode = null;
+  pane.mkdirTarget = target;
+  q(pane, '.fp-mkdir-row')?.classList.remove('hidden');
+  const input = q(pane, '.fp-mkdir-name');
+  if (!input) return;
+  input.value = '';
+  input.placeholder = '新建文件夹名称';
+  input.focus();
 }
 
 // 管理对话框:本主机的书签,可过滤、改别名、上移/下移、删除

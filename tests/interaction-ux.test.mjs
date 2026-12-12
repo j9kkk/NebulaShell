@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { installEntryBindings } from './helpers/entry-wiring.mjs';
+import { ctxSections } from '../src/shared/menu-spec.js';
 
 class DomEvent {
   constructor(type, init = {}) {
@@ -784,13 +785,13 @@ test('every registered command has a category and keywords and is reachable from
     assert.equal(pc.has(id), true, `${id} in the Windows/Linux menu bar`);
     assert.equal(mac.has(id), false, `${id} not in the macOS menu bar`);
   }
-  assert.deepEqual(specFor('mac').map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '主机', '会话', '窗口', '帮助']);
-  // PC 是收拢树:根层 = 3 条高频直达 + 4 个领域子菜单 + 设置/关于 + 唯一退出
+  assert.deepEqual(specFor('mac').map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '会话', '主机', '帮助']);
+  // PC 是收拢树:一级严格 7 项 = 5 个领域子菜单 + 设置直达 + 更多 ▸
   const pcTree = specFor('pc');
   assert.deepEqual(pcTree.filter((n) => n.submenu).map((n) => n.submenu),
-    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
-  assert.deepEqual(pcTree.filter((n) => n.cmd).map((n) => n.cmd),
-    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit']);
+    ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多']);
+  assert.deepEqual(pcTree.filter((n) => n.cmd).map((n) => n.cmd), ['settings.open']);
+  assert.equal(pcTree.filter((n) => n !== SEP).length, 7, 'PC 一级严格 7 项');
   // 过滤后不留首尾、连续的分隔线(PC 根层与两平台的每个菜单)
   const checkSep = (items, where) => {
     assert.notEqual(items[0], SEP, `${where} starts with a separator`);
@@ -851,13 +852,18 @@ async function menubarSetup() {
   const terminal = h.add(h.app, 'textarea', 'term-input');
   let checked = true; let blockedRuns = 0; const runs = [];
   h.commands.registerCommand('tab.new', { label: '新建标签', run: () => { runs.push('tab.new'); } });
+  h.commands.registerCommand('tab.file.add', { label: '新增文件分屏', icon: 'folderPlus', run: () => { runs.push('tab.file.add'); } });
   h.commands.registerCommand('host.new', { label: '新建主机', run: () => { runs.push('host.new'); } });
   h.commands.registerCommand('panel.sidebar', { label: '主机侧栏', checked: () => checked, run: () => { checked = !checked; runs.push('panel.sidebar'); } });
   h.commands.registerCommand('panel.ai', { label: 'AI 助手', checked: () => false, run: () => { runs.push('panel.ai'); } });
+  h.commands.registerCommand('panel.monitor', { label: '主机监控', run: () => { runs.push('panel.monitor'); } });
   h.commands.registerCommand('pane.split', { label: '水平分屏', run: () => { runs.push('pane.split'); } });
   h.commands.registerCommand('session.search', { label: '在终端中查找', enabled: () => false, reason: '没有活动会话', run: () => { blockedRuns++; } });
   h.commands.registerCommand('term.copy', { label: '复制', run: () => { runs.push('term.copy'); } });
   h.commands.registerCommand('term.paste', { label: '粘贴', run: () => { runs.push('term.paste'); } });
+  h.commands.registerCommand('term.selectAll', { label: '全选', run: () => { runs.push('term.selectAll'); } });
+  h.commands.registerCommand('session.clear', { label: '清屏', run: () => { runs.push('session.clear'); } });
+  h.commands.registerCommand('session.history', { label: '命令历史', kind: 'dialog', run: () => { runs.push('session.history'); } });
   h.commands.registerCommand('tools.snippets', { label: '常用命令', kind: 'dialog', run: () => { runs.push('tools.snippets'); } });
   h.commands.registerCommand('palette.open', { label: '命令面板', kind: 'dialog', run: () => { runs.push('palette.open'); } });
   h.commands.registerCommand('settings.open', { label: '设置', kind: 'dialog', run: () => { runs.push('settings.open'); } });
@@ -887,37 +893,43 @@ test('E4 logo menu renders a single Windows/Linux trigger with four domain subme
   h.trigger().click();
   assert.equal(h.isOpen(), true);
   assert.equal(h.trigger().getAttribute('aria-expanded'), 'true');
-  // 根层:3 条高频 1 击直达 → 4 个领域子菜单 → 设置/关于 → 唯一退出
+  // 一级严格 7 项:5 领域子菜单 + 设置直达 + 更多 ▸;高频动作走顶部快捷芯片
   assert.deepEqual(
     h.rootItems().filter((b) => b.classList.contains('ctx-parent')).map((b) => b.querySelector('.ctx-label').textContent),
-    ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板'],
+    ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多'],
   );
   assert.deepEqual(
     h.rootItems().filter((b) => b.dataset.command).map((b) => b.dataset.command),
-    ['tab.new', 'host.new', 'palette.open', 'settings.open', 'app.about', 'app.checkUpdate', 'app.quit'],
-    '根层直达命令顺序与 SSOT 一致,退出只在末尾出现一次',
+    ['settings.open'],
+    '一级只剩设置直达,其余低频入口收进「更多 ▸」',
   );
-  assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 1, '退出只有一处');
+  assert.equal(h.rootItems().filter((b) => b.classList.contains('ctx-item')).length, 7, '一级严格 7 项');
+  assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 0, '退出收进「更多 ▸」,不再占一级');
+  // 顶部高频快捷芯片 4 枚:1 击直达且「新增文件分屏」在列
+  const chips = [...h.ctx.querySelectorAll('.menu-quick-bar .menu-quick-chip')];
+  assert.equal(chips.length, 4, '快捷区固定 4 枚芯片');
+  assert.deepEqual(chips.map((c) => c.querySelector('.chip-label').textContent), ['新建标签', '新增文件分屏', '新建主机', '命令面板']);
+  assert.deepEqual(chips.map((c) => !!c.querySelector('.chip-ico')), [true, true, true, true], '每枚芯片都带图标槽位');
   // 展开「视图与面板」二级菜单:只列已注册命令并带勾选态
   h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.isSubOpen(), true);
   assert.equal(h.rootParent('视图与面板').getAttribute('aria-expanded'), 'true');
   const view = h.subItems();
-  assert.deepEqual(view.map((i) => i.command), ['panel.sidebar', 'panel.ai']);
+  assert.deepEqual(view.map((i) => i.command), ['panel.sidebar', 'panel.ai', 'panel.monitor']);
   assert.equal(view.find((i) => i.command === 'panel.sidebar').checked, 'true');
   // 悬停切到「终端与会话」:前一个父项 aria-expanded 复位,禁用项保留并不可执行
   h.rootParent('终端与会话').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.rootParent('视图与面板').getAttribute('aria-expanded'), 'false');
   assert.equal(h.rootParent('终端与会话').getAttribute('aria-expanded'), 'true');
-  assert.deepEqual(h.subItems().map((i) => i.command), ['session.search', 'term.copy', 'term.paste']);
+  assert.deepEqual(h.subItems().map((i) => i.command), ['session.search', 'term.copy', 'term.paste', 'term.selectAll', 'session.clear']);
   assert.equal(h.subItems().find((i) => i.command === 'session.search').disabled, true, 'disabled items stay listed with their reason');
   h.subEl().querySelector('.ctx-item').click();
   assert.equal(h.blockedRuns(), 0, 'an unavailable item cannot run');
-  // 展开「主机与工具」:dialog 命令在菜单面追加「…」
-  h.rootParent('主机与工具').dispatchEvent(new DomEvent('mouseenter'));
-  assert.deepEqual(h.subItems().map((i) => i.label), ['常用命令…']);
+  // 展开「效率工具」:dialog 命令在菜单面追加「…」
+  h.rootParent('效率工具').dispatchEvent(new DomEvent('mouseenter'));
+  assert.deepEqual(h.subItems().map((i) => i.label), ['命令面板…', '常用命令…', '命令历史…']);
   assert.equal(h.menubar.menubarSnapshot().mode, 'logo-dropdown');
-  assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['工作区与分屏', '终端与会话', '主机与工具', '视图与面板']);
+  assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多']);
 });
 
 test('E4 logo menu: →/←/Esc navigate cascading submenus and restore focus to terminal', async () => {
@@ -927,9 +939,9 @@ test('E4 logo menu: →/←/Esc navigate cascading submenus and restore focus to
   h.trigger().click();
   assert.equal(h.isOpen(), true);
   assert.ok(h.ctx._trigger === h.trigger(), '菜单记住触发按钮');
-  // 打开后焦点落在根层第一条（高频直达 tab.new）；子菜单父项在 → 时展开
-  assert.equal(h.ctx.querySelector('.ctx-item').dataset.command, 'tab.new', '第一项是根层直达命令');
+  // 打开后焦点落在根层第一项(工作区与分屏父项);子菜单父项在 → 时展开
   const parent = h.rootParent('工作区与分屏');
+  assert.equal(h.ctx.querySelector('.ctx-item').querySelector('.ctx-label').textContent, '工作区与分屏', '第一项是领域子菜单父项');
   parent.focus();
   assert.ok(h.document.activeElement === parent, '焦点落在领域子菜单父项');
   key(parent, 'ArrowRight');
@@ -1063,6 +1075,7 @@ async function termMenuSetup() {
     bindCommandButtons: h.commands.bindCommandButtons,
     commandMenuItem: h.commands.commandMenuItem,
     showCtxMenu: h.core.showCtxMenu,
+    ctxSections,
   });
   vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, h.context);
   const openSource = entrySource.match(/^export function openTermCtxMenu\([\s\S]*?^}/m)[0].replace(/^export /, '');
@@ -1215,4 +1228,201 @@ test('ephemeral modal with dataset.removeOnClose removes itself from DOM on Esc 
   key(modal, 'Escape');
   assert.equal(document.querySelectorAll('#modal-broadcast').length, 0, 'Escape removes ephemeral modal from DOM');
   assert.equal(document.activeElement, trigger, 'focus restores to trigger');
+});
+
+test('三列菜单:图标槽恒定存在,快捷芯片不占一级名额,> 8 项自动出过滤框', async () => {
+  const { core, ctx } = await setup();
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `Item ${i}`, icon: 'copy', run() {} }));
+  // 8 项:不显示过滤框
+  core.showCtxMenu(10, 10, mk(8));
+  assert.equal(ctx.querySelector('.menu-filter-input'), null, '8 项不显示过滤框');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 8);
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item .ctx-icon').length, 8, '每一行都有图标槽');
+  core.closeCtxMenu();
+  // 9 项 + 快捷芯片
+  core.showCtxMenu(10, 10, mk(9), {
+    quickActions: [{ icon: 'plus', label: '新标签', title: '新建标签', onClick() {} }],
+  });
+  assert.ok(ctx.querySelector('.menu-filter-input'), '9 项自动显示过滤框');
+  assert.equal(ctx.querySelectorAll('.menu-quick-chip').length, 1, '快捷芯片渲染');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 9, '芯片不占一级名额');
+  assert.equal(ctx.querySelector('.menu-filter-input').closest('.menu-items-host'), null, '过滤框在列表之外');
+  core.closeCtxMenu();
+});
+
+test('三列菜单:checked 无图标渲染勾选槽,icon + checked 时图标槽标记 .on', async () => {
+  const { core, ctx } = await setup();
+  core.showCtxMenu(10, 10, [
+    { label: '开关项', checked: true, run() {} },
+    { label: '带图标开关', icon: 'radio', checked: true, run() {} },
+    { label: '普通项', icon: 'copy', run() {} },
+  ]);
+  const [plainCheck, iconCheck, plain] = ctx.querySelectorAll('.menu-items-host .ctx-item');
+  assert.equal(plainCheck.querySelector('.ctx-icon').getAttribute('aria-hidden'), 'true');
+  assert.equal(plainCheck.querySelector('.ctx-icon').classList.contains('on'), true, '无图标但有 checked → 勾选槽用 accent2 上色');
+  assert.equal(iconCheck.querySelector('.ctx-icon').classList.contains('on'), true, 'icon + checked 用 accent2 上色');
+  assert.equal(plain.querySelector('.ctx-icon').classList.contains('on'), false, '无图标无勾选 → 空占位不上色');
+  assert.equal(plain.querySelector('.ctx-icon').getAttribute('class'), 'ctx-icon ctx-check', '空占位保留勾选列别名(ctx-check)但不上色');
+  core.closeCtxMenu();
+});
+
+test('三列菜单:tooltip 落地为 title,禁用原因仍在行上', async () => {
+  const { core, ctx } = await setup();
+  core.showCtxMenu(10, 10, [
+    { label: '编辑', icon: 'pencil', tooltip: '编辑当前主机', run() {} },
+    { label: '只读', icon: 'lock', disabled: true, reason: '未连接', run() {} },
+  ]);
+  const [edit, ro] = ctx.querySelectorAll('.menu-items-host .ctx-item');
+  assert.equal(edit.title, '编辑当前主机');
+  assert.equal(ro.getAttribute('aria-description'), '未连接');
+  core.closeCtxMenu();
+});
+
+test('命令注册表的 icon/tooltip/keywords 透传到菜单项', async () => {
+  const { commands } = await setup();
+  commands.registerCommand('test.iconic', {
+    label: '示例命令',
+    icon: 'pencil',
+    tooltip: (ctx) => `作用于 ${ctx?.name || '当前会话'}`,
+    keywords: ['demo', 'sl'],
+    run() {},
+  });
+  const item = commands.commandMenuItem('test.iconic', { name: 'host-01' });
+  assert.equal(item.icon, 'pencil');
+  assert.equal(item.tooltip, '作用于 host-01', 'tooltip 支持 (ctx) => string');
+  assert.deepEqual(item.keywords, ['demo', 'sl']);
+  assert.equal(commands.commandState('test.iconic', { name: 'host-02' }).tooltip, '作用于 host-02');
+});
+
+test('三列菜单:过滤框输入后只留命中项,空组与首尾分隔线折叠', async () => {
+  const { core, ctx, document } = await setup();
+  core.showCtxMenu(10, 10, [
+    { label: '打开文件', keywords: ['open', 'dkwj'], run() {} },
+    '-',
+    { label: '复制路径', keywords: ['copy', 'fzlj'], run() {} },
+    '-',
+    { label: '跟随连接目录', keywords: ['follow', 'gsml'], run() {} },
+  ]);
+  const input = ctx.querySelector('.menu-filter-input');
+  assert.equal(input, null, '3 项不出现过滤框,走键盘首字母跳转');
+  core.closeCtxMenu();
+  // 9 项菜单里过滤
+  const items = [];
+  for (let i = 0; i < 3; i++) items.push({ label: `文件 ${i}`, keywords: ['file'], run() {} });
+  items.push('-');
+  for (let i = 0; i < 3; i++) items.push({ label: `目录 ${i}`, keywords: ['dir'], run() {} });
+  items.push('-');
+  for (let i = 0; i < 3; i++) items.push({ label: `会话 ${i}`, keywords: ['session'], run() {} });
+  core.showCtxMenu(10, 10, items);
+  const box = ctx.querySelector('.menu-filter-input');
+  assert.ok(box, '9 项出现过滤框');
+  box.value = '文件';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  const rows = [...ctx.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.equal(rows.length, 3, '只剩 3 个命中项');
+  assert.deepEqual(rows.map((r) => r.querySelector('.ctx-label').textContent), ['文件 0', '文件 1', '文件 2']);
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-sep').length, 0, '空组/首尾分隔线全部折叠');
+  box.value = 'zzz';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 0);
+  assert.ok(ctx.querySelector('.menu-empty'), '无命中显示空状态');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-sep').length, 0, '空态下不留分隔线');
+  core.closeCtxMenu();
+});
+
+// ---- M2 键盘路径护栏(R1 打回:快捷芯片混进竖直环 / 子菜单缺过滤与跳转)----
+
+test('三列菜单:带快捷芯片时方向键只在「搜索框 ↔ 命中行」之间走,不跳芯片', async () => {
+  const { core, ctx, document } = await setup();
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `项 ${i}`, icon: 'copy', run() {} }));
+  core.showCtxMenu(10, 10, mk(9), { quickActions: [{ icon: 'plus', label: '新标签', title: '新标签', onClick() {} }] });
+  const input = ctx.querySelector('.menu-filter-input');
+  const rows = [...ctx.querySelectorAll('.menu-items-host .ctx-item')];
+  const chip = ctx.querySelector('.menu-quick-chip');
+  // 恒等比较而不是 assert.equal:Mock DOM 元素是强连通的(子节点↔父节点、菜单↔行),
+  // 失败时 assert.equal 会把两侧对象全量 inspect,路径组合爆炸直接打满 CPU。
+  const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
+  input.focus();
+  focusOn(input);
+  // ① 搜索框 ↓ 落向列表首行(旧实现会反向跳到第 1 枚芯片)
+  key(input, 'ArrowDown');
+  focusOn(rows[0]);
+  // ② 首行 ↑ 回到搜索框(旧实现跳过搜索框跳到末枚芯片)
+  key(rows[0], 'ArrowUp');
+  focusOn(input);
+  // ③ 搜索框里 Home/End 是移光标,不能抢焦点
+  key(input, 'Home');
+  focusOn(input);
+  key(input, 'End');
+  focusOn(input);
+  // 搜索框 ↑ 落向末行,末行 ↓ 环形回首行
+  key(input, 'ArrowUp');
+  focusOn(rows.at(-1));
+  key(rows.at(-1), 'ArrowDown');
+  focusOn(rows[0]);
+  // 芯片不在竖直环里:焦点在芯片上时 ↓ 进入列表首行、↑ 回搜索框
+  chip.focus();
+  focusOn(chip);
+  key(chip, 'ArrowDown');
+  focusOn(rows[0]);
+  key(chip, 'ArrowUp');
+  focusOn(input);
+  core.closeCtxMenu();
+});
+
+test('三列菜单:过滤一级菜单时自动收起已展开的二级,不留孤儿浮层', async () => {
+  const { core, ctx, document } = await setup();
+  const items = Array.from({ length: 9 }, (_, i) => ({ label: `项 ${i}`, run() {} }));
+  items[0] = { label: '分屏与布局', submenu: [{ label: '左右分屏', run() {} }] };
+  core.showCtxMenu(10, 10, items);
+  ctx.querySelectorAll('.ctx-item')[0].dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.equal(sub.classList.contains('hidden'), false, '二级已展开');
+  const box = ctx.querySelector('.menu-filter-input');
+  box.value = '项 3';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(sub.classList.contains('hidden'), true, '父菜单重绘后二级必须收起');
+  core.closeCtxMenu();
+});
+
+test('二级菜单:> 8 项自动出过滤框,方向键/首字母跳转/Esc 两段式与一级一致', async () => {
+  const { core, ctx, document } = await setup();
+  const children = Array.from({ length: 10 }, (_, i) => ({ label: `子项 ${i}`, keywords: [`z${i}`], run() {} }));
+  core.showCtxMenu(10, 10, [{ label: '分屏与布局', submenu: children }]);
+  ctx.querySelectorAll('.ctx-item')[0].dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.ok(sub, '二级菜单必须创建 #ctx-sub');
+  const rows = [...sub.querySelectorAll('.menu-items-host .ctx-item')];
+  const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
+  rows[0].focus();
+  key(rows[0], 'End');
+  focusOn(rows[9]);
+  key(rows[9], 'Home');
+  focusOn(rows[0]);
+  key(rows[0], 'ArrowDown');
+  focusOn(rows[1]);
+  // 首字母/连续键入跳转:单字符 z 是轮转语义,从第 0 项落到下一个命中项 rows[1](z1);
+  // 再敲 7 拼成 z7,前缀细化留在当前行往后找,落到第 7 项。
+  rows[0].focus();
+  key(rows[0], 'z');
+  focusOn(rows[1]);
+  key(document.activeElement, '7');
+  focusOn(rows[7]);
+  // 过滤:子菜单内搜索框只留命中项
+  const box = sub.querySelector('.menu-filter-input');
+  box.value = '子项 7';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  const left = [...sub.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.equal(left.length, 1);
+  assert.equal(left[0].querySelector('.ctx-label').textContent, '子项 7');
+  // Esc 两段式:先清空查询词(二级还开着),再按一次只收二级,一级不动
+  box.focus();
+  key(box, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), false, '第一下 Esc 只清空查询词');
+  assert.equal(box.value, '');
+  assert.equal(sub.querySelectorAll('.menu-items-host .ctx-item').length, 10, '清空后恢复 10 项');
+  key(box, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), true, '第二下 Esc 收起二级');
+  assert.equal(ctx.classList.contains('hidden'), false, '一级菜单不受影响');
+  core.closeCtxMenu();
 });

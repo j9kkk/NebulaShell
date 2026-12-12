@@ -3,6 +3,7 @@ import { $, api, askConfirm, askPrompt, closeModal, copyText, openModal, showCtx
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 import { icon } from '../shared/icons.js';
+import { ctxSections } from '../shared/menu-spec.js';
 import { escapeHtml } from './hosts.js';
 
 export const MASKED_SECRET = '••••••••';
@@ -1712,10 +1713,10 @@ export function toggleAiDrawer() {
 // ── 历史抽屉：单行搜索 + 内嵌漏斗 + 行内重命名 + 批量管理 + 10s 撤销 ────────
 // 搜索/筛选的纯逻辑在 shared/ai-thread-store.js（可脱离 DOM 单测），这里只做渲染与交互。
 export const THREAD_FILTERS = [
-  { id: 'all', label: '全部' },
-  { id: 'host', label: '当前主机' },
-  { id: 'chat', label: '纯对话' },
-  { id: 'pinned', label: '已置顶' },
+  { id: 'all', label: '全部', icon: 'list', tooltip: '不筛选，按时间列出全部对话', keywords: ['all', 'qb', 'quanbu'] },
+  { id: 'host', label: '当前主机', icon: 'server', tooltip: '只看与当前主机相关的对话', keywords: ['host', 'zj', 'zhuji'] },
+  { id: 'chat', label: '纯对话', icon: 'messageSquare', tooltip: '只看没挂主机的纯对话', keywords: ['chat', 'duihua'] },
+  { id: 'pinned', label: '已置顶', icon: 'pin', tooltip: '只看置顶的对话', keywords: ['pinned', 'zd', 'zhiding'] },
 ];
 
 let drawerFilter = 'all';
@@ -1756,10 +1757,13 @@ export function openDrawerFilterMenu(trigger) {
   const r = btn?.getBoundingClientRect?.() || { right: 0, bottom: 0 };
   showCtxMenu(r.right - 4, r.bottom + 4, THREAD_FILTERS.map((f) => ({
     label: f.label,
+    icon: f.icon,
+    tooltip: f.tooltip,
+    keywords: f.keywords,
     command: `ai.thread.filter.${f.id}`,
     checked: drawerFilter === f.id,
     run: () => setAiDrawerFilter(f.id),
-  })), { trigger: btn, label: '筛选历史会话' });
+  })), { trigger: btn, label: '筛选历史会话', searchable: false });
 }
 
 /// 进入 / 退出批量管理（进入时不预选任何会话，避免误删）。
@@ -2086,29 +2090,71 @@ function scopeTagHtml(th, msgCount) {
   return `<span class="ai-drawer-host-tag multi" title="主机范围: ${escapeHtml(fullNames)}"><span class="dot ${dotCls}"></span><span class="t">${label}</span></span>`;
 }
 
-/// 会话行统一菜单(右键与 ⋯ 共用):
-/// 置顶 / 重命名（行内就地） / 复制为 Markdown / 导出 Markdown… / 清空当前对话(仅活动行) / 删除。
+/// 会话行统一菜单(右键与 ⋯ 共用):按 5 组顺序排 —— ① 常用编辑(置顶/重命名)
+/// → ② 文件操作(导出) → ④ 复制/移动(复制为 Markdown) → ⑤ 高级/危险(清空/删除)。
 function openThreadRowMenu(th, x, y, trigger, onClosed, row = null) {
   const active = th.id === state.activeThreadId;
-  showCtxMenu(x, y, [
-    {
-      label: th.pinned ? '取消置顶' : '置顶对话',
-      command: 'ai.thread.pin',
-      run: () => toggleThreadPin(th),
-    },
-    { label: '重命名', command: 'ai.thread.rename', run: () => renameThreadInline(th, row) },
-    { label: '复制为 Markdown', command: 'ai.thread.copyMd', run: () => copyThreadMarkdown(th) },
-    { label: '导出 Markdown…', command: 'ai.thread.exportMd', run: () => exportThreadMarkdown(th) },
-    {
-      label: '清空当前对话',
-      command: 'ai.thread.clear',
-      disabled: !active,
-      reason: '只能清空当前活动对话',
-      run: () => (active ? requestClearAiThread() : null),
-    },
-    '-',
-    { label: '删除对话', command: 'ai.thread.delete', danger: true, run: () => requestDeleteAiThread(th.id) },
-  ], {
+  showCtxMenu(x, y, ctxSections([
+    [
+      {
+        label: th.pinned ? '取消置顶' : '置顶对话',
+        icon: 'pin',
+        tooltip: th.pinned ? '取消置顶,回到时间序' : '固定到历史列表顶部',
+        keywords: ['pin', 'top', 'zd', 'zhiding'],
+        command: 'ai.thread.pin',
+        run: () => toggleThreadPin(th),
+      },
+      {
+        label: '重命名',
+        icon: 'pencil',
+        tooltip: '在行内直接改名',
+        keywords: ['rename', 'cmm', 'chongmingming'],
+        command: 'ai.thread.rename',
+        run: () => renameThreadInline(th, row),
+      },
+    ],
+    [
+      {
+        label: '导出 Markdown…',
+        icon: 'export',
+        tooltip: '把这段对话存成 .md 文件',
+        keywords: ['export', 'markdown', 'md', 'dc', 'daochu'],
+        command: 'ai.thread.exportMd',
+        run: () => exportThreadMarkdown(th),
+      },
+    ],
+    [
+      {
+        label: '复制为 Markdown',
+        icon: 'clipboard',
+        tooltip: '把这段对话按 Markdown 复制到剪贴板',
+        keywords: ['copy', 'markdown', 'md', 'fz', 'fuzhi'],
+        command: 'ai.thread.copyMd',
+        run: () => copyThreadMarkdown(th),
+      },
+    ],
+    [
+      {
+        label: '清空当前对话',
+        icon: 'eraser',
+        tooltip: '清空消息但保留这个对话(可撤销)',
+        keywords: ['clear', 'reset', 'qc', 'qingkong'],
+        command: 'ai.thread.clear',
+        disabled: !active,
+        reason: '只能清空当前活动对话',
+        run: () => (active ? requestClearAiThread() : null),
+      },
+      {
+        label: '删除对话',
+        icon: 'trash',
+        danger: true,
+        tooltip: '删除这个对话(10 秒内可撤销)',
+        keywords: ['delete', 'remove', 'sc', 'shanchu'],
+        command: 'ai.thread.delete',
+        run: () => requestDeleteAiThread(th.id),
+      },
+    ],
+  ]), {
     trigger,
     label: '会话菜单',
     // 菜单不管怎么关(选项 / 点外 / Esc)都要把行的 .menu-open 复位:
@@ -2177,28 +2223,51 @@ export function openDrawerMoreMenu(trigger) {
     .filter((th) => th !== act && !threadBusy(th) && pred(th));
   const emptyCount = victimsOf((th) => !th.history?.length && !threadEntriesOf(th).length).length;
   const unpinnedCount = victimsOf((th) => !th.pinned).length;
-  showCtxMenu(r.right - 4, r.bottom + 4, [
-    {
-      label: batchMode ? '退出批量管理' : '批量管理',
-      command: 'ai.thread.batch',
-      run: () => setBatchMode(!batchMode),
-    },
-    {
-      label: '清理空对话',
-      command: 'ai.thread.purgeEmpty',
-      disabled: emptyCount === 0,
-      reason: '没有可清理的空对话',
-      run: () => purgeEmptyThreads(),
-    },
-    { label: '清空当前对话', command: 'ai.thread.clear', run: () => requestClearAiThread() },
-    {
-      label: '清空非置顶历史',
-      command: 'ai.thread.purgeUnpinned',
-      disabled: unpinnedCount === 0,
-      reason: '没有可清理的非置顶对话',
-      run: () => purgeUnpinnedThreads(),
-    },
-  ], { trigger: btn, label: '更多管理操作' });
+  showCtxMenu(r.right - 4, r.bottom + 4, ctxSections([
+    // ① 常用编辑:批量管理是这一层唯一的非破坏动作
+    [
+      {
+        label: batchMode ? '退出批量管理' : '批量管理',
+        icon: 'listChecks',
+        tooltip: '勾选多条对话后一次删除',
+        keywords: ['batch','pl','piliang'],
+        command: 'ai.thread.batch',
+        run: () => setBatchMode(!batchMode),
+      },
+    ],
+    // ⑤ 高级/危险:清理类一律置底,不可用项给出原因
+    [
+      {
+        label: '清理空对话',
+        icon: 'broom',
+        tooltip: '删掉没有任何消息的对话(活动对话除外)',
+        keywords: ['purge', 'empty', 'ql', 'qingli'],
+        command: 'ai.thread.purgeEmpty',
+        disabled: emptyCount === 0,
+        reason: '没有可清理的空对话',
+        run: () => purgeEmptyThreads(),
+      },
+      {
+        label: '清空当前对话',
+        icon: 'eraser',
+        tooltip: '清空消息但保留这个对话(可撤销)',
+        keywords: ['clear', 'reset', 'qc', 'qingkong'],
+        command: 'ai.thread.clear',
+        run: () => requestClearAiThread(),
+      },
+      {
+        label: '清空非置顶历史',
+        icon: 'trash',
+        danger: true,
+        tooltip: '删除全部未置顶的对话(可撤销)',
+        keywords: ['purge', 'unpinned', 'ql', 'qingli'],
+        command: 'ai.thread.purgeUnpinned',
+        disabled: unpinnedCount === 0,
+        reason: '没有可清理的非置顶对话',
+        run: () => purgeUnpinnedThreads(),
+      },
+    ],
+  ]), { trigger: btn, label: '更多管理操作' });
 }
 
 function purgeEmptyThreads() {
@@ -4017,23 +4086,66 @@ export function openAiBubbleMenu(bubble, x, y) {
   if (assistant) {
     const hasSelection = !!bubbleSelectionText(bubble);
     const canRegen = isLastAssistantBubble(bubble, thread) && !threadBusy(thread);
-    showCtxMenu(x, y, [
-      { label: '复制全文', command: 'ai.msg.copy', run: () => copyBubbleText(bubble) },
-      { label: hasSelection ? '引用选中内容' : '引用到输入框', command: 'ai.msg.quote', run: () => quoteBubbleToComposer(bubble, bubbleSelectionText(bubble)) },
-      {
-        label: '重新生成',
-        command: 'ai.msg.regenerate',
-        disabled: !canRegen,
-        reason: threadBusy(thread) ? '生成中，先停止再重新生成' : '只能重新生成最后一条回复',
-        run: () => regenerateLastAnswer(),
-      },
-    ], { label: '消息菜单' });
+    showCtxMenu(x, y, ctxSections([
+      // ① 常用编辑:引用与重新生成(对 AI 回复最常用的两个动作)
+      [
+        {
+          label: hasSelection ? '引用选中内容' : '引用到输入框',
+          icon: 'sparkles',
+          tooltip: '把这段回复带进输入框继续追问',
+          keywords: ['quote', 'reference', 'yy', 'yinyong'],
+          command: 'ai.msg.quote',
+          run: () => quoteBubbleToComposer(bubble, bubbleSelectionText(bubble)),
+        },
+        {
+          label: '重新生成',
+          icon: 'rotate',
+          tooltip: '换一个答案重跑最后这条回复',
+          keywords: ['regenerate', 'retry', 'cx', 'chongxing'],
+          command: 'ai.msg.regenerate',
+          disabled: !canRegen,
+          reason: threadBusy(thread) ? '生成中，先停止再重新生成' : '只能重新生成最后一条回复',
+          run: () => regenerateLastAnswer(),
+        },
+      ],
+      // ④ 复制/移动:整段文本外带
+      [
+        {
+          label: '复制全文',
+          icon: 'clipboard',
+          tooltip: '复制这条回复的全部文本',
+          keywords: ['copy', 'fz', 'fuzhi'],
+          command: 'ai.msg.copy',
+          run: () => copyBubbleText(bubble),
+        },
+      ],
+    ]), { label: '消息菜单' });
     return;
   }
-  showCtxMenu(x, y, [
-    { label: '复制', command: 'ai.msg.copy', run: () => copyBubbleText(bubble) },
-    { label: '编辑并重发', command: 'ai.msg.edit', run: () => startEditUserBubble(bubble) },
-  ], { label: '消息菜单' });
+  showCtxMenu(x, y, ctxSections([
+    // ① 常用编辑:改用户自己的提问
+    [
+      {
+        label: '编辑并重发',
+        icon: 'pencil',
+        tooltip: '改掉这句提问再重新发送',
+        keywords: ['edit', 'resend', 'bj', 'bianji'],
+        command: 'ai.msg.edit',
+        run: () => startEditUserBubble(bubble),
+      },
+    ],
+    // ④ 复制/移动
+    [
+      {
+        label: '复制',
+        icon: 'clipboard',
+        tooltip: '复制这句提问的文本',
+        keywords: ['copy', 'fz', 'fuzhi'],
+        command: 'ai.msg.copy',
+        run: () => copyBubbleText(bubble),
+      },
+    ],
+  ]), { label: '消息菜单' });
 }
 
 export async function aiTestConnection() {

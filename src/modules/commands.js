@@ -18,7 +18,9 @@ const SWITCHABLE_MODAL_IDS = new Set(['modal-history', 'modal-snippets']);
 /// definition 字段:
 ///   label     名称,字符串或 (ctx) => 字符串
 ///   category  app / layout / panel / session / host
-///   keywords  英文别名 + 拼音首字母,供命令面板检索
+///   keywords  英文别名 + 拼音首字母,供命令面板检索与右键菜单过滤/首字母跳转
+///   icon      icons.js 的键名,或 (ctx) => 键名;三列菜单的左图标槽
+///   tooltip   补充说明(通常是"作用于谁"),字符串或 (ctx) => 字符串,渲染为 title
 ///   shortcut  keymap 动作名(缺省同 id),提示和菜单栏加速键都从 keymap 读
 ///   kind      action / toggle / dialog;dialog = 需要用户输入或选择才能完成
 ///             (菜单面的名称由 menuLabelOf 追加「…」,命令面板与设置页不带)
@@ -75,6 +77,10 @@ export function commandState(id, ctx) {
     enabled,
     checked: checked === undefined ? undefined : !!checked,
     reason,
+    // 菜单渲染需要的元数据统一从这里透传,调用方(M3)不再重复手写图标/提示
+    icon: evaluate(command.icon, ctx) || '',
+    tooltip: evaluate(command.tooltip, ctx) || '',
+    keywords: command.keywords || [],
   };
 }
 
@@ -120,6 +126,10 @@ export function commandMenuItem(id, ctx, overrides = {}) {
     disabled: !info.enabled,
     reason: info.reason,
     checked: info.checked,
+    // 图标/提示/检索词全部来自注册表,菜单调用方不再重复手写;overrides 可覆盖
+    icon: info.icon,
+    tooltip: info.tooltip,
+    keywords: info.keywords,
     run: () => executeCommand(id, ctx),
     ...rest,
   };

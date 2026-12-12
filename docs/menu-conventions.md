@@ -173,8 +173,9 @@ export function menuLabelOf(id, ctx) {
 
 **G1 主菜单结构(0.11.0 起,唯一来源 `src/shared/menu-spec.js`)**:
 
-- **macOS 原生菜单栏(8 栏,Apple HIG)**:顺序固定为 `NebulaShell / 文件 / 编辑 / 视图 / 主机 / 会话 / 窗口 / 帮助`,`MAC_MENU_SPEC` 共 **38 条唯一命令**。系统预定义项(Undo/Redo/Cut/Copy/Paste/SelectAll/进入全屏/Services/窗口项)承担的动作不再重复声明同名命令;`palette.open` 只在「帮助」出现一次;AI 面板内的微操作(`ai.newThread` / `ai.cycleEffort`)不进原生菜单。
-- **Windows/Linux 收拢式主菜单(Logo 下拉)**:`PC_MENU_SPEC` 共 **41 条唯一命令,整棵树严格零重复**。根层顶区 3 条高频 1 击直达(`新建标签 / 新建主机 / 命令面板`)→ 分隔线 → 4 个领域子菜单 `工作区与分屏 / 终端与会话 / 主机与工具 / 视图与面板` → 分隔线 → 根层底区 `设置 / 关于 NebulaShell` → 分隔线 → 根层末区唯一 `退出 NebulaShell`。`menubar.js` 只做声明树的纯映射(按节点类型产出命令项 / 分隔线 / 子菜单),不手写任何一条菜单项,也不额外拼接 `app.quit`;`menubarSnapshot()` 直接观测这棵真实渲染树。
+- **macOS 原生菜单栏(7 栏,Apple HIG)**:顺序固定为 `NebulaShell / 文件 / 编辑 / 视图 / 会话 / 主机 / 帮助`,`MAC_MENU_SPEC` 共 **41 条唯一命令**。原独立的「窗口」栏(最小化/缩放/全部置于顶层等低频系统项)合入「视图」,该栏保留 `role: 'window'` 以走 AppKit 的窗口菜单合并语义;系统预定义项(Undo/Redo/Cut/Copy/Paste/SelectAll/进入全屏/Services/窗口项)承担的动作不再重复声明同名命令;`palette.open` 只在「帮助」出现一次;AI 面板内的微操作(`ai.newThread` / `ai.cycleEffort`)不进原生菜单;「文件」栏保留 `tab.file.add`(新增文件分屏)兼容路径。
+- **Windows/Linux 收拢式主菜单(Logo 下拉)**:`PC_MENU_SPEC` 共 **44 条唯一命令,整棵树严格零重复**。一级**严格 7 项**(硬门禁 `menuRootCount(PC_SPEC) === 7`):5 个领域子菜单 `工作区与分屏 / 终端与会话 / 主机与连接 / 效率工具 / 视图与面板` → `设置…` 一级直达 → `更多 ▸`(关于 / 检查更新 / 唯一 `退出 NebulaShell`)。高频动作不进一级列表,而是渲染成下拉顶部的 **4 枚快捷芯片**(`PC_QUICK_ACTIONS`:`新建标签 / 新增文件分屏 / 新建主机 / 命令面板`),1 击直达、不占一级名额、也不构成命令的第二归属(每枚芯片指向的命令本来就在树里,`tests/menu-conventions.test.mjs` 逐个断言)。`menubar.js` 只做声明树的纯映射(按节点类型产出命令项 / 分隔线 / 子菜单),不手写任何一条菜单项,也不额外拼接 `app.quit`;`menubarSnapshot()` 直接观测这棵真实渲染树。
+- **右键菜单固定 5 组(M3)**:`① 常用编辑 → ② 文件操作 → ③ 视图/分屏 → ④ 复制/移动 → ⑤ 高级/危险操作`,顺序与组名唯一来源 `CTX_GROUPS`;空组由 `ctxSections()` 整组丢弃(不留孤立分隔线),组间恰好一条 `{ sep: true }`/`'-'`,单组 ≤ 5 项,首屏无分组项数为 0。标签页右键与终端右键的一级首屏直接暴露 `新增文件分屏` 与 `分屏`(不再藏进二级子菜单),`RDP 分屏 / 平铺 / 整理 / 放大` 等低频项进「③ 视图/分屏」的二级「分屏与布局 ▸」。所有右键项一律带 Lucide 图标、tooltip 与 keywords(键盘/拼音检索)。
 - **平台差异只有条目归属**,不再有 `only: 'pc'` 的重复声明:复制/粘贴/全选/全屏在 Windows·Linux 是命令(`term.copy`、`term.paste`、`term.selectAll`、`window.fullscreen`),在 macOS 由系统预定义项承担;`window.close` 只在 macOS 菜单。
 
 **G-1 ~ G-6 门禁**(与 `SPEC.md` 同名,改任何一条都要同步本文与 CHANGELOG):

@@ -66,6 +66,17 @@ export const DYNAMIC = {
 // 严禁进全局主菜单。这是 G-2 的数据源。
 export const LOCAL_ONLY = ['ai.newThread', 'ai.cycleEffort'];
 
+// 顶部高频快捷区(M3):镜像快捷槽 —— 渲染成一排芯片,不占一级菜单名额,
+// 也不构成命令的第二归属(每枚芯片指向的命令本就在主菜单树里)。
+export const QUICK_ACTIONS = ['tab.new', 'tab.file.add', 'host.new', 'palette.open'];
+
+// 右键菜单固定 5 组顺序(M3,§8):空组省略、组间恰好一条分隔线、单组 ≤ 5 项。
+export const CTX_GROUP_ORDER = ['常用编辑', '文件操作', '视图/分屏', '复制/移动', '高级/危险操作'];
+
+// 一级信息架构终态(M3,§9):PC 收拢式 7 项 / macOS 原生 7 栏。
+export const PC_ROOT = ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '设置', '更多'];
+export const MAC_COLUMNS = ['NebulaShell', '文件', '编辑', '视图', '会话', '主机', '帮助'];
+
 // 主键位的显示形式 [macOS, Windows, Linux](§7.1)
 export const ACCEL = {
   'tab.new': ['⌘T', 'Ctrl+Shift+T', 'Ctrl+Shift+T'],

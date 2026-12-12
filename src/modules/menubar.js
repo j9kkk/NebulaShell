@@ -7,9 +7,9 @@
 // 不绑定 Alt 助记键与 F10:终端里 Alt+F 是 readline 按词前移、F10 是 htop/mc 的
 // 退出键;键盘用户用命令面板或直接聚焦 Logo 下拉按钮。
 import { $, bindMenuButton, topModal } from './core.js';
-import { commandMenuItem } from './commands.js';
+import { commandMenuItem, commandState, executeCommand, menuLabelOf } from './commands.js';
 import { icon } from '../shared/icons.js';
-import { SEP, specFor } from '../shared/menu-spec.js';
+import { PC_QUICK_ACTIONS, SEP, specFor } from '../shared/menu-spec.js';
 
 const PC_SPEC = specFor('pc');
 const triggerBtn = () => $('#menubar .menubar-trigger');
@@ -23,7 +23,14 @@ export function specMenuItems(entries) {
     if (entry === SEP) { items.push('-'); continue; }
     if (entry.submenu) {
       const submenu = specMenuItems(entry.items);
-      if (submenu.some((it) => it !== '-')) items.push({ label: entry.submenu, submenu });
+      if (submenu.some((it) => it !== '-')) {
+        const node = { label: entry.submenu, submenu };
+        // 子菜单同样透传规范元数据:一级 7 项都必须带图标(验收标准 4)
+        if (entry.icon) node.icon = entry.icon;
+        if (entry.tooltip) node.tooltip = entry.tooltip;
+        if (entry.keywords) node.keywords = entry.keywords;
+        items.push(node);
+      }
       continue;
     }
     const overrides = entry.accelerator === false ? { key: '' } : {};
@@ -46,6 +53,29 @@ function snapshotNodes(items) {
     if (node.submenu) return { label: node.label, items: snapshotNodes(node.submenu) };
     return { command: node.command, label: node.label, key: node.key, checked: node.checked, disabled: node.disabled };
   });
+}
+
+/// 顶部高频快捷芯片(镜像快捷槽):4 枚 1 击直达,不占一级列表名额。
+/// 名称/图标/键位/禁用态全部取自注册表,这里只决定顺序与归属(PC_QUICK_ACTIONS)。
+/// 芯片文案去掉结尾「…」:它是按钮不是菜单项,弹框类命令的省略号只在菜单里出现(E7)。
+/// 键位写进 title 而非芯片正文:内联完整快捷键(如 Ctrl+Shift+Alt+N)会把一级菜单
+/// 撑到 691px,挤偏二级子菜单(R1 实测);芯片只保留图标 + 短名称。
+export function quickActionItems() {
+  return PC_QUICK_ACTIONS.map((id) => {
+    const info = commandState(id);
+    const listed = commandMenuItem(id, undefined, {});
+    if (!info || !listed) return null;
+    const shortcut = listed.key || '';
+    const label = menuLabelOf(id).replace(/…$/, '');
+    return {
+      command: id,
+      icon: info.icon,
+      label,
+      title: shortcut ? `${info.tooltip || label} (${shortcut})` : info.tooltip,
+      disabled: !info.enabled,
+      onClick: () => executeCommand(id),
+    };
+  }).filter(Boolean);
 }
 
 function syncDisabled() {
@@ -81,6 +111,9 @@ export function buildMenubar() {
     label: 'NebulaShell 主菜单',
     ignoreFocusClosest: '#menubar, #ctx-menu, #ctx-sub',
     preferTerminalFocus: true,
+    // 传函数引用而非求值结果:禁用态随上下文(是否已连接宿主)变化,必须每次开菜单重算。
+    // 启动时静态求值会让「新增文件分屏」在建链后仍永久停在 disabled(R1 P0)。
+    quickActions: quickActionItems,
   });
 
   bar.appendChild(btn);
@@ -103,5 +136,7 @@ export function menubarSnapshot() {
     trigger: btn ? { id: btn.id, text: 'NebulaShell', expanded, disabled } : null,
     titles: tree.filter((node) => node.items).map((node) => ({ text: node.label, expanded, disabled })),
     tree,
+    // 高频快捷区(镜像快捷槽):一级列表之外的另一条直达路径,每枚芯片都要能追到命令
+    quick: built ? quickActionItems() : [],
   };
 }
