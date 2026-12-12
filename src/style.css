@@ -6466,35 +6466,6 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   width: 22px; height: 22px; border-radius: 50%;
   background: transparent; border: none; cursor: grab;
 }
-/* 刻度:等间距圆点按钮。中心锚定在各档位的滑块停靠点上(space-between 会把首尾
-   圆点外缘贴到容器两端,与滑块停靠点错开半个点宽)。停靠点行程 = 滑块直径 22px,
-   必须与 .ai-reasoning-thumb 的宽度保持一致,JS 端写入 --i/--n。
-   可见文本为空:档位名只走 aria-label/title —— 长中文名撑不宽菜单,
-   当前档位的名字另有独立区域(#ai-reasoning-label)显示。 */
-.ai-reasoning-ticks {
-  position: relative; height: 24px;
-  margin: -2px 0 0;
-}
-.ai-reasoning-tick {
-  position: absolute; top: 0;
-  left: calc(11px + (100% - 22px) * var(--i) / var(--n));
-  width: 24px; height: 24px; padding: 0;
-  transform: translateX(-50%);
-  border: 0; border-radius: var(--radius-pill); background: none;
-  cursor: pointer;
-}
-.ai-reasoning-tick::before {
-  content: '';
-  position: absolute; left: 50%; top: 50%;
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--muted);
-  translate: -50% -50%;
-  transition: width var(--dur-fast) var(--ease), height var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
-}
-.ai-reasoning-tick[aria-current="true"]::before {
-  width: 8px; height: 8px; background: var(--accent);
-}
-.ai-reasoning-tick:hover::before { background: var(--text); }
 
 .modal:not(.hidden) { animation: fade-in var(--dur-2) var(--ease-out-expo) both; }
 .modal:not(.hidden) .modal-card { animation: card-in var(--dur-3) var(--ease-out-expo) both; }

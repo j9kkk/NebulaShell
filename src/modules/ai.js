@@ -5078,8 +5078,6 @@ export function renderModelReasoning() {
   }
   section.classList.remove('hidden');
 
-  renderReasoningTicks(levels, labels);
-
   const th = activeAiThread();
   let currentEffort = th?.reasoningEffort || active.reasoning?.default || levels[0];
   if (!levels.includes(currentEffort)) {
@@ -5109,39 +5107,11 @@ function applyReasoningEffortState(levels, labels, effort, { animate = true } = 
     slider.value = String(levels.indexOf(effort));
     slider.setAttribute('aria-valuetext', label);
   }
-  const ticks = $('#ai-reasoning-ticks');
-  if (ticks) {
-    for (const tick of ticks.children) {
-      tick.setAttribute('aria-current', String(tick.dataset.key === effort));
-    }
-  }
   syncReasoningThumb(levels.indexOf(effort), { animate });
 }
 
-/// 刻度:每个档位一个等间距圆点按钮。可见文本为空,档位名只进可访问名称
-/// (aria-label/title)—— 长中文名因此撑不宽菜单,也不会把滑轨容器挤变形。
-function renderReasoningTicks(levels, labels) {
-  const ticks = $('#ai-reasoning-ticks');
-  if (!ticks) return;
-  const nodes = levels.map((lvl, i) => {
-    const text = reasoningLevelLabel(lvl, labels);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ai-reasoning-tick';
-    btn.dataset.key = lvl;
-    // --i/--n 供 CSS 把圆点中心锚定在该档位的滑块停靠点(行程 = 100% - 22px)
-    btn.style.setProperty?.('--i', String(i));
-    btn.style.setProperty?.('--n', String(levels.length - 1));
-    btn.title = text;
-    btn.setAttribute('aria-label', `${text}，选择档位`);
-    btn.addEventListener('click', () => selectAiReasoningEffort(lvl));
-    return btn;
-  });
-  ticks.replaceChildren(...nodes);
-}
-
-/// 点刻度切档:只更新显示面,不重建刻度节点 —— 重建会把刚点的按钮摘出 DOM,
-/// 键盘焦点随之丢失。
+/// 点档位(或快捷键切档)只用显示面更新;档位选择本身由滑块 input(点击轨道/
+/// 拖拽/方向键)与 `⌘⌥E` 循环驱动。
 export function selectAiReasoningEffort(level) {
   const active = savedModels().find((m) => m.id === (savedAi().model || ''));
   const levels = active?.reasoning?.levels || [];
