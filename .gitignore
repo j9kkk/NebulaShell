@@ -32,3 +32,9 @@ reports/
 
 # 真实窗口定点验证的临时数据/截图/二进制
 .ui-check/
+
+# kanban worktree 工作区(每卡一份独立 checkout,数十 MB,严禁入库)
+.worktrees/
+
+# 视觉原型工作区(HTML 原型与截图,评审期留在本地,不入库)
+.oil-ui/
