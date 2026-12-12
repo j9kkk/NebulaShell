@@ -763,6 +763,13 @@ export function bindMenuKeyboard(menu, close, back = null) {
     const index = items.indexOf(active);
     let next = null;
     if (event.key === 'ArrowDown') next = items[(index + 1) % items.length];
+    // 过滤框在场时,首行按 ↑ 回到搜索框(↑/↓ 在「搜索框 ↔ 命中项」之间无缝来回),
+    // 没有过滤框才沿用环绕到最后一行
+    const filterInput = menu.querySelector('.menu-filter-input');
+    if (event.key === 'ArrowUp' && index === 0 && filterInput) {
+      event.preventDefault(); event.stopPropagation(); filterInput.focus();
+      return;
+    }
     if (event.key === 'ArrowUp') next = items[index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length];
     if (event.key === 'Home') next = items[0];
     if (event.key === 'End') next = items.at(-1);
