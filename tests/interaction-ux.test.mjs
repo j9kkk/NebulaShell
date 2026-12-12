@@ -1216,3 +1216,200 @@ test('ephemeral modal with dataset.removeOnClose removes itself from DOM on Esc 
   assert.equal(document.querySelectorAll('#modal-broadcast').length, 0, 'Escape removes ephemeral modal from DOM');
   assert.equal(document.activeElement, trigger, 'focus restores to trigger');
 });
+
+test('三列菜单:图标槽恒定存在,快捷芯片不占一级名额,> 8 项自动出过滤框', async () => {
+  const { core, ctx } = await setup();
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `Item ${i}`, icon: 'copy', run() {} }));
+  // 8 项:不显示过滤框
+  core.showCtxMenu(10, 10, mk(8));
+  assert.equal(ctx.querySelector('.menu-filter-input'), null, '8 项不显示过滤框');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 8);
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item .ctx-icon').length, 8, '每一行都有图标槽');
+  core.closeCtxMenu();
+  // 9 项 + 快捷芯片
+  core.showCtxMenu(10, 10, mk(9), {
+    quickActions: [{ icon: 'plus', label: '新标签', title: '新建标签', onClick() {} }],
+  });
+  assert.ok(ctx.querySelector('.menu-filter-input'), '9 项自动显示过滤框');
+  assert.equal(ctx.querySelectorAll('.menu-quick-chip').length, 1, '快捷芯片渲染');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 9, '芯片不占一级名额');
+  assert.equal(ctx.querySelector('.menu-filter-input').closest('.menu-items-host'), null, '过滤框在列表之外');
+  core.closeCtxMenu();
+});
+
+test('三列菜单:checked 无图标渲染勾选槽,icon + checked 时图标槽标记 .on', async () => {
+  const { core, ctx } = await setup();
+  core.showCtxMenu(10, 10, [
+    { label: '开关项', checked: true, run() {} },
+    { label: '带图标开关', icon: 'radio', checked: true, run() {} },
+    { label: '普通项', icon: 'copy', run() {} },
+  ]);
+  const [plainCheck, iconCheck, plain] = ctx.querySelectorAll('.menu-items-host .ctx-item');
+  assert.equal(plainCheck.querySelector('.ctx-icon').getAttribute('aria-hidden'), 'true');
+  assert.equal(plainCheck.querySelector('.ctx-icon').classList.contains('on'), true, '无图标但有 checked → 勾选槽用 accent2 上色');
+  assert.equal(iconCheck.querySelector('.ctx-icon').classList.contains('on'), true, 'icon + checked 用 accent2 上色');
+  assert.equal(plain.querySelector('.ctx-icon').classList.contains('on'), false, '无图标无勾选 → 空占位不上色');
+  assert.equal(plain.querySelector('.ctx-icon').getAttribute('class'), 'ctx-icon ctx-check', '空占位保留勾选列别名(ctx-check)但不上色');
+  core.closeCtxMenu();
+});
+
+test('三列菜单:tooltip 落地为 title,禁用原因仍在行上', async () => {
+  const { core, ctx } = await setup();
+  core.showCtxMenu(10, 10, [
+    { label: '编辑', icon: 'pencil', tooltip: '编辑当前主机', run() {} },
+    { label: '只读', icon: 'lock', disabled: true, reason: '未连接', run() {} },
+  ]);
+  const [edit, ro] = ctx.querySelectorAll('.menu-items-host .ctx-item');
+  assert.equal(edit.title, '编辑当前主机');
+  assert.equal(ro.getAttribute('aria-description'), '未连接');
+  core.closeCtxMenu();
+});
+
+test('命令注册表的 icon/tooltip/keywords 透传到菜单项', async () => {
+  const { commands } = await setup();
+  commands.registerCommand('test.iconic', {
+    label: '示例命令',
+    icon: 'pencil',
+    tooltip: (ctx) => `作用于 ${ctx?.name || '当前会话'}`,
+    keywords: ['demo', 'sl'],
+    run() {},
+  });
+  const item = commands.commandMenuItem('test.iconic', { name: 'host-01' });
+  assert.equal(item.icon, 'pencil');
+  assert.equal(item.tooltip, '作用于 host-01', 'tooltip 支持 (ctx) => string');
+  assert.deepEqual(item.keywords, ['demo', 'sl']);
+  assert.equal(commands.commandState('test.iconic', { name: 'host-02' }).tooltip, '作用于 host-02');
+});
+
+test('三列菜单:过滤框输入后只留命中项,空组与首尾分隔线折叠', async () => {
+  const { core, ctx, document } = await setup();
+  core.showCtxMenu(10, 10, [
+    { label: '打开文件', keywords: ['open', 'dkwj'], run() {} },
+    '-',
+    { label: '复制路径', keywords: ['copy', 'fzlj'], run() {} },
+    '-',
+    { label: '跟随连接目录', keywords: ['follow', 'gsml'], run() {} },
+  ]);
+  const input = ctx.querySelector('.menu-filter-input');
+  assert.equal(input, null, '3 项不出现过滤框,走键盘首字母跳转');
+  core.closeCtxMenu();
+  // 9 项菜单里过滤
+  const items = [];
+  for (let i = 0; i < 3; i++) items.push({ label: `文件 ${i}`, keywords: ['file'], run() {} });
+  items.push('-');
+  for (let i = 0; i < 3; i++) items.push({ label: `目录 ${i}`, keywords: ['dir'], run() {} });
+  items.push('-');
+  for (let i = 0; i < 3; i++) items.push({ label: `会话 ${i}`, keywords: ['session'], run() {} });
+  core.showCtxMenu(10, 10, items);
+  const box = ctx.querySelector('.menu-filter-input');
+  assert.ok(box, '9 项出现过滤框');
+  box.value = '文件';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  const rows = [...ctx.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.equal(rows.length, 3, '只剩 3 个命中项');
+  assert.deepEqual(rows.map((r) => r.querySelector('.ctx-label').textContent), ['文件 0', '文件 1', '文件 2']);
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-sep').length, 0, '空组/首尾分隔线全部折叠');
+  box.value = 'zzz';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 0);
+  assert.ok(ctx.querySelector('.menu-empty'), '无命中显示空状态');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-sep').length, 0, '空态下不留分隔线');
+  core.closeCtxMenu();
+});
+
+// ---- M2 键盘路径护栏(R1 打回:快捷芯片混进竖直环 / 子菜单缺过滤与跳转)----
+
+test('三列菜单:带快捷芯片时方向键只在「搜索框 ↔ 命中行」之间走,不跳芯片', async () => {
+  const { core, ctx, document } = await setup();
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `项 ${i}`, icon: 'copy', run() {} }));
+  core.showCtxMenu(10, 10, mk(9), { quickActions: [{ icon: 'plus', label: '新标签', title: '新标签', onClick() {} }] });
+  const input = ctx.querySelector('.menu-filter-input');
+  const rows = [...ctx.querySelectorAll('.menu-items-host .ctx-item')];
+  const chip = ctx.querySelector('.menu-quick-chip');
+  // 恒等比较而不是 assert.equal:Mock DOM 元素是强连通的(子节点↔父节点、菜单↔行),
+  // 失败时 assert.equal 会把两侧对象全量 inspect,路径组合爆炸直接打满 CPU。
+  const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
+  input.focus();
+  focusOn(input);
+  // ① 搜索框 ↓ 落向列表首行(旧实现会反向跳到第 1 枚芯片)
+  key(input, 'ArrowDown');
+  focusOn(rows[0]);
+  // ② 首行 ↑ 回到搜索框(旧实现跳过搜索框跳到末枚芯片)
+  key(rows[0], 'ArrowUp');
+  focusOn(input);
+  // ③ 搜索框里 Home/End 是移光标,不能抢焦点
+  key(input, 'Home');
+  focusOn(input);
+  key(input, 'End');
+  focusOn(input);
+  // 搜索框 ↑ 落向末行,末行 ↓ 环形回首行
+  key(input, 'ArrowUp');
+  focusOn(rows.at(-1));
+  key(rows.at(-1), 'ArrowDown');
+  focusOn(rows[0]);
+  // 芯片不在竖直环里:焦点在芯片上时 ↓ 进入列表首行、↑ 回搜索框
+  chip.focus();
+  focusOn(chip);
+  key(chip, 'ArrowDown');
+  focusOn(rows[0]);
+  key(chip, 'ArrowUp');
+  focusOn(input);
+  core.closeCtxMenu();
+});
+
+test('三列菜单:过滤一级菜单时自动收起已展开的二级,不留孤儿浮层', async () => {
+  const { core, ctx, document } = await setup();
+  const items = Array.from({ length: 9 }, (_, i) => ({ label: `项 ${i}`, run() {} }));
+  items[0] = { label: '分屏与布局', submenu: [{ label: '左右分屏', run() {} }] };
+  core.showCtxMenu(10, 10, items);
+  ctx.querySelectorAll('.ctx-item')[0].dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.equal(sub.classList.contains('hidden'), false, '二级已展开');
+  const box = ctx.querySelector('.menu-filter-input');
+  box.value = '项 3';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(sub.classList.contains('hidden'), true, '父菜单重绘后二级必须收起');
+  core.closeCtxMenu();
+});
+
+test('二级菜单:> 8 项自动出过滤框,方向键/首字母跳转/Esc 两段式与一级一致', async () => {
+  const { core, ctx, document } = await setup();
+  const children = Array.from({ length: 10 }, (_, i) => ({ label: `子项 ${i}`, keywords: [`z${i}`], run() {} }));
+  core.showCtxMenu(10, 10, [{ label: '分屏与布局', submenu: children }]);
+  ctx.querySelectorAll('.ctx-item')[0].dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.ok(sub, '二级菜单必须创建 #ctx-sub');
+  const rows = [...sub.querySelectorAll('.menu-items-host .ctx-item')];
+  const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
+  rows[0].focus();
+  key(rows[0], 'End');
+  focusOn(rows[9]);
+  key(rows[9], 'Home');
+  focusOn(rows[0]);
+  key(rows[0], 'ArrowDown');
+  focusOn(rows[1]);
+  // 首字母/连续键入跳转:单字符 z 是轮转语义,从第 0 项落到下一个命中项 rows[1](z1);
+  // 再敲 7 拼成 z7,前缀细化留在当前行往后找,落到第 7 项。
+  rows[0].focus();
+  key(rows[0], 'z');
+  focusOn(rows[1]);
+  key(document.activeElement, '7');
+  focusOn(rows[7]);
+  // 过滤:子菜单内搜索框只留命中项
+  const box = sub.querySelector('.menu-filter-input');
+  box.value = '子项 7';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  const left = [...sub.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.equal(left.length, 1);
+  assert.equal(left[0].querySelector('.ctx-label').textContent, '子项 7');
+  // Esc 两段式:先清空查询词(二级还开着),再按一次只收二级,一级不动
+  box.focus();
+  key(box, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), false, '第一下 Esc 只清空查询词');
+  assert.equal(box.value, '');
+  assert.equal(sub.querySelectorAll('.menu-items-host .ctx-item').length, 10, '清空后恢复 10 项');
+  key(box, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), true, '第二下 Esc 收起二级');
+  assert.equal(ctx.classList.contains('hidden'), false, '一级菜单不受影响');
+  core.closeCtxMenu();
+});
