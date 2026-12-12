@@ -83,7 +83,13 @@ pub fn next_log_file_ext(dir: &Path, label: &str, stamp: &str, ext: &str) -> Pat
             return p;
         }
     }
-    dir.join(format!("{}_{}_{}.{}", label, stamp, uuid::Uuid::new_v4(), ext))
+    dir.join(format!(
+        "{}_{}_{}.{}",
+        label,
+        stamp,
+        uuid::Uuid::new_v4(),
+        ext
+    ))
 }
 
 /// 常见文件系统错误转成用户能懂的说法;其余保留系统原文。
@@ -126,7 +132,8 @@ pub fn open_log_file_ext(
         match options.open(&candidate) {
             Ok(handle) => return Ok((candidate, handle)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                candidate = next_log_file_ext(&candidate.parent().unwrap_or(dir), label, stamp, ext);
+                candidate =
+                    next_log_file_ext(&candidate.parent().unwrap_or(dir), label, stamp, ext);
             }
             Err(error) => return Err(error),
         }
@@ -193,9 +200,7 @@ pub enum LogMsg {
 impl LogMsg {
     fn wire_len(&self) -> usize {
         match self {
-            LogMsg::Header {
-                name, userhost, ..
-            } => name.len() + userhost.len() + 160,
+            LogMsg::Header { name, userhost, .. } => name.len() + userhost.len() + 160,
             LogMsg::Preamble { lines } => lines.iter().map(|l| l.len() + 1).sum::<usize>() + 120,
             LogMsg::Data { text, .. } => text.len(),
             LogMsg::Resize { .. } => 80,
@@ -1389,8 +1394,8 @@ pub fn read_cast(path: &Path) -> Result<serde_json::Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| friendly_io_error(&e))?;
     let mut lines = text.lines();
     let header_line = lines.next().ok_or_else(|| "录像文件为空".to_string())?;
-    let header: serde_json::Value =
-        serde_json::from_str(header_line).map_err(|_| "首行不是合法的 Asciicast header".to_string())?;
+    let header: serde_json::Value = serde_json::from_str(header_line)
+        .map_err(|_| "首行不是合法的 Asciicast header".to_string())?;
     if header.get("version").and_then(|v| v.as_i64()) != Some(2) {
         return Err("不是 Asciicast v2 录像（version != 2）".to_string());
     }
@@ -2104,7 +2109,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nebula-castutf8-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let header = "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1,\"title\":\"中文\"}\n";
+        let header =
+            "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1,\"title\":\"中文\"}\n";
         let final_line = "[7.500000, \"o\", \"END\"]\n";
         // 构造:让 "中" 的 3 字节恰好横跨 8 KiB 尾部边界(边界落在其第 2 个字节)。
         // 推导见下:total 尾长固定 8192,使 size - 8192 == 字符起始 + 1。
@@ -2126,7 +2132,10 @@ mod tests {
         );
 
         let list = scan_cast_dir(&dir);
-        let item = list.iter().find(|c| c.name == "cn.cast").expect("应扫描到该录像");
+        let item = list
+            .iter()
+            .find(|c| c.name == "cn.cast")
+            .expect("应扫描到该录像");
         assert!(
             (item.duration_sec - 7.5).abs() < 1e-6,
             "边界切断多字节字符时时长仍应为 7.5,实际 {}",

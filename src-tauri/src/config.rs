@@ -963,7 +963,9 @@ impl Store {
                 data["history"] = json!([]);
             }
             if let Some(history) = data["history"].as_array_mut() {
-                history.retain(|h| !(history_host(h) == key && h["cmd"].as_str() == Some(cmd.as_str())));
+                history.retain(|h| {
+                    !(history_host(h) == key && h["cmd"].as_str() == Some(cmd.as_str()))
+                });
                 history.push(json!({ "hostId": host_id, "host": host, "cmd": cmd, "at": chrono::Utc::now().timestamp_millis() }));
                 trim_history(history);
             }
@@ -2893,7 +2895,10 @@ impl Store {
                     Some("text") | Some("raw") | Some("cast") => {
                         out.insert("format".to_string(), v.clone())
                     }
-                    _ => return Err("内容格式只支持 text（纯文本）、raw（原始终端流）或 cast（Asciicast 录像）".into()),
+                    _ => return Err(
+                        "内容格式只支持 text（纯文本）、raw（原始终端流）或 cast（Asciicast 录像）"
+                            .into(),
+                    ),
                 };
             }
         }

@@ -6,8 +6,8 @@
 #![cfg(not(windows))]
 
 use nebulashell_lib::config::Store;
-use nebulashell_lib::ssh::SshService;
 use nebulashell_lib::sftp;
+use nebulashell_lib::ssh::SshService;
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -148,7 +148,9 @@ async fn sftp_editor_read_write_contract() {
     let bin_path = seed(&chan, &handle, "nb-bin.dat", b"ELF\x00\x01\x02").await;
 
     // 1) 正常文本:内容规范化 + 原始字节哈希 + 元信息
-    let r = sftp::read_text(&chan, &lf_path, None).await.expect("读文本");
+    let r = sftp::read_text(&chan, &lf_path, None)
+        .await
+        .expect("读文本");
     assert_eq!(r["content"], String::from_utf8(lf_bytes.to_vec()).unwrap());
     assert_eq!(r["eol"], "lf");
     assert_eq!(r["sha256"], sftp::sha256_of(lf_bytes));
@@ -158,10 +160,16 @@ async fn sftp_editor_read_write_contract() {
     assert!(r["mtime"].as_u64().unwrap() > 0, "mtime 应为毫秒时间戳");
 
     // 2) CRLF:内容统一成 \n,eol 供回写还原
-    let r = sftp::read_text(&chan, &crlf_path, None).await.expect("读 CRLF");
+    let r = sftp::read_text(&chan, &crlf_path, None)
+        .await
+        .expect("读 CRLF");
     assert_eq!(r["content"], "a\nb\n");
     assert_eq!(r["eol"], "crlf");
-    assert_eq!(r["sha256"], sftp::sha256_of(crlf_bytes), "哈希按原始 CRLF 字节算");
+    assert_eq!(
+        r["sha256"],
+        sftp::sha256_of(crlf_bytes),
+        "哈希按原始 CRLF 字节算"
+    );
 
     // 3) 二进制拒绝:E_BINARY
     let e = sftp::read_text(&chan, &bin_path, None)
@@ -283,9 +291,7 @@ async fn sftp_editor_read_write_contract() {
     chan.set_metadata(secret_path.as_str(), attrs)
         .await
         .expect("夹具 chmod 0600");
-    let sec = sftp::read_text(&chan, &secret_path, None)
-        .await
-        .unwrap();
+    let sec = sftp::read_text(&chan, &secret_path, None).await.unwrap();
     assert_eq!(sec["mode"], 0o600, "夹具权限应为 0600");
     let w = sftp::write_text(
         &chan,

@@ -764,9 +764,9 @@ pub async fn open_remote<
 }
 
 /* ---------------- 远程在线编辑(readText / writeText) ----------------
-   文件分屏双击远端文本文件的原路径是「下载临时副本 + 系统程序打开」,改完
-   回不了远端。这里给内置编辑器提供两个 IPC:读出规范化内容 + SHA256,
-   回写时用 SHA256 做乐观并发校验,并保留远端文件的权限与换行风格。 */
+文件分屏双击远端文本文件的原路径是「下载临时副本 + 系统程序打开」,改完
+回不了远端。这里给内置编辑器提供两个 IPC:读出规范化内容 + SHA256,
+回写时用 SHA256 做乐观并发校验,并保留远端文件的权限与换行风格。 */
 
 /// 在线编辑默认读取上限(2 MiB)与硬上限(4 MiB)。整份内容会同时驻留在
 /// 远端读缓冲、规范化字符串与前端 textarea 三处,上限即内存放大系数。
@@ -919,7 +919,10 @@ async fn temp_replace(
 ) -> Result<(), String> {
     use russh_sftp::protocol::OpenFlags;
     let mut tmp = sftp
-        .open_with_flags(tmp_path, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE)
+        .open_with_flags(
+            tmp_path,
+            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+        )
         .await
         .map_err(|e| e.to_string())?;
     if let Err(e) = tmp.write_all(bytes).await {
@@ -1777,10 +1780,19 @@ mod editor_tests {
         assert!(e.starts_with("E_BINARY: "));
         assert!(!e.contains('\n'), "错误串必须单行,前端按行首分流");
         assert_eq!(editor_error_code(&e), Some(E_BINARY));
-        assert_eq!(editor_error_code(&editor_err(E_TOO_LARGE, "x")), Some(E_TOO_LARGE));
-        assert_eq!(editor_error_code(&editor_err(E_NOT_FILE, "x")), Some(E_NOT_FILE));
+        assert_eq!(
+            editor_error_code(&editor_err(E_TOO_LARGE, "x")),
+            Some(E_TOO_LARGE)
+        );
+        assert_eq!(
+            editor_error_code(&editor_err(E_NOT_FILE, "x")),
+            Some(E_NOT_FILE)
+        );
         assert_eq!(editor_error_code("连接已断开"), None);
         // 中文提示本身含冒号时,码仍然只看第一段
-        assert_eq!(editor_error_code("E_TOO_LARGE: 文件 2.0 MiB"), Some(E_TOO_LARGE));
+        assert_eq!(
+            editor_error_code("E_TOO_LARGE: 文件 2.0 MiB"),
+            Some(E_TOO_LARGE)
+        );
     }
 }
