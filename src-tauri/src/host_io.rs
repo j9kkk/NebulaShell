@@ -921,7 +921,7 @@ pub fn adapt_paths(paths: &[String]) -> Result<AdaptedSource, String> {
     // format 取第一个文件的格式(混合多选时前端只按它显示来源标签,文件名/行级
     // 提示仍然逐文件给出)。
     let format = formats[0];
-    let mut push_warn = |w: Vec<String>, warnings: &mut Vec<String>| {
+    let push_warn = |w: Vec<String>, warnings: &mut Vec<String>| {
         for line in w {
             if !warnings.iter().any(|x| x == &line) {
                 warnings.push(line);
