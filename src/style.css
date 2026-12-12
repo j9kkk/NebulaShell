@@ -7911,82 +7911,68 @@ body.platform-darwin .tb-traffic { order: -2; }
   background: var(--field);
   overflow: hidden;
 }
-/* 行号列与编辑区字号/行高必须同源,否则滚动同步后行号会逐行漂移 */
-.re-gutter,
-.re-input {
+/* 编辑区是组合控件(行号槽 + 正文 + 语法波浪线 + 缩进参考线),全部由 CodeMirror 6
+   在 #remote-editor-input 里渲染。字号/行高在这里定一次,行号槽与正文同源,
+   所以滚动同步后行号不会逐行漂移。焦点环仍走全局那一套(1px accent + 3px halo),
+   只把落点从单控件换成组合控件,内层 CM 自己的 focus 描边清掉。 */
+.re-cm {
+  flex: 1;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   line-height: 20px;
-  padding: 8px 0;
-}
-.re-gutter {
-  flex: none;
-  width: 46px;
   overflow: hidden;
-  text-align: right;
-  padding-right: 8px;
-  color: var(--muted);
-  user-select: none;
-  border-right: 1px solid var(--border-subtle);
-  font-variant-numeric: tabular-nums;
 }
-.re-input {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  resize: none;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  padding-left: 10px;
-  padding-right: 10px;
-  white-space: pre;
-  overflow: auto;
-  tab-size: 2;
-  /* 高亮层绝对定位在下方;textarea 也取 relative 且在后 —— 同一层叠上下文里
-     后出现的定位元素覆盖先出现的,正文永远压在高亮之上 */
-  position: relative;
-}
-/* 正文 + 高亮层:两者必须同宽同内边距,滚动逐像素同步 */
-.re-edit {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  display: flex;
-}
-/* 查找命中高亮层:textarea 失焦时浏览器不画自己的选区,命中的可见性只能靠这一层
-   —— 文字全透明,只露出 mark 背景,盖在 textarea 之下 */
-.re-highlight {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
+.re-cm .cm-editor { height: 100%; }
+.re-cm .cm-editor.cm-focused { outline: none; box-shadow: none; }
+.re-cm .cm-scroller { overflow: auto; }
+/* 缩进参考线:每个 2 空格缩进边界一条竖线。颜色只到 border 级(不压过代码文字),
+   高度与行高齐平,连成一条不断开的导轨。 */
+.re-cm .cm-indent-guide {
+  display: inline-block;
+  height: 20px;
+  margin-left: -1px;
+  border-left: 1px solid var(--border-subtle);
+  vertical-align: top;
   pointer-events: none;
-  color: transparent;
-  white-space: pre;
-  tab-size: 2;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  line-height: 20px;
-  padding: 8px 10px;
 }
-.re-highlight mark.re-hit {
-  color: transparent;
-  background: var(--focus-halo);
-  border-radius: var(--radius-xs);
-}
-.re-highlight mark.re-hit-current {
-  background: color-mix(in srgb, var(--accent) 45%, transparent);
-}
-/* 编辑区是一个组合控件(行号 + 正文):焦点环挂在容器上,内层 textarea 的全局
-   focus 描边/柔光被清掉 —— 否则会出现「容器一圈 + 正文一圈」的双框。几何仍用
-   全局那一套(1px accent 边框 + 3px halo),只是落点从单控件换成组合控件。 */
+/* YAML 的标量在语法树里是同一个 Literal 节点,数字/布尔靠字面量分类上色
+   (见 remote-editor.js classifyScalars),否则整片值只有一种颜色 */
+/* YAML 标量再分类的配色必须和 HighlightStyle 里的 syn() 公式一致(74% 语义色 + 26% --text):
+   亮色下 --warn/--net-rx 原值只有 3.3~3.9:1,拉到 AA 4.5 以上。 */
+.re-cm .cm-scalar-num { color: color-mix(in srgb, var(--warn) 74%, var(--text)); }
+.re-cm .cm-scalar-bool { color: color-mix(in srgb, var(--net-rx-color) 74%, var(--text)); }
 .re-body:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--focus-halo);
 }
-.re-input:focus,
-.re-input:focus-visible { border: 0; box-shadow: none; }
+.re-lang {
+  --ctl-h: 26px;
+  height: var(--ctl-h);
+  padding: 0 6px;
+  min-width: 132px;
+  font-size: var(--fs-xs);
+}
+/* 底栏语法校验徽标:正常态是只读文字(灰/绿),错误态才可点(点击跳到首个错误行) */
+.re-lint {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  font: inherit;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  cursor: default;
+  white-space: nowrap;
+}
+.re-lint.is-ok { color: var(--ok-color); }
+.re-lint.is-error {
+  color: var(--danger);
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.re-lint:disabled { opacity: 1; }
 .re-foot { flex: none; display: flex; align-items: center; gap: 10px; }
 .re-status { font-size: var(--fs-sm); color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .re-status.is-error { color: var(--danger); }
