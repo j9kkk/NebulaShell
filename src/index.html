@@ -1600,10 +1600,12 @@
         <button id="btn-re-close" class="btn icon ghost" type="button" data-modal-close title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
       </div>
       <div class="modal-toolbar re-toolbar">
-        <button id="btn-re-find" class="btn small ghost" type="button" title="页内查找">查找</button>
-        <button id="btn-re-reload" class="btn small ghost" type="button" title="丢弃本地修改，重新读取远端内容">重新加载</button>
+        <select id="remote-editor-lang" class="inp re-lang" aria-label="语法高亮语言" title="语法高亮语言（按文件名自动识别，可手动切换）"></select>
+        <button id="btn-re-format" class="btn small ghost" type="button" title="按当前语言重排缩进（Shift+Alt+F）" disabled>格式化</button>
         <span class="spacer"></span>
-        <button id="btn-re-save" class="btn small primary" type="button" title="保存到远端" disabled>保存</button>
+        <button id="btn-re-find" class="btn small ghost" type="button" title="页内查找（Ctrl+F）">查找</button>
+        <button id="btn-re-reload" class="btn small ghost" type="button" title="丢弃本地修改，重新读取远端内容">重新加载</button>
+        <button id="btn-re-save" class="btn small primary" type="button" title="保存到远端（Ctrl+S）" disabled>保存</button>
       </div>
       <div id="remote-editor-find" class="re-find hidden">
         <input id="remote-editor-find-input" class="inp" type="text" placeholder="查找内容…" aria-label="查找内容" autocomplete="off" spellcheck="false" />
@@ -1612,14 +1614,11 @@
         <button id="btn-re-find-next" class="btn icon" type="button" title="下一个 (Enter)" aria-label="下一个">↓</button>
       </div>
       <div class="re-body">
-        <div id="remote-editor-gutter" class="re-gutter" aria-hidden="true"></div>
-        <div class="re-edit">
-          <div id="remote-editor-highlight" class="re-highlight" aria-hidden="true"></div>
-          <textarea id="remote-editor-input" class="re-input" spellcheck="false" wrap="off" aria-label="远端文件内容" autocomplete="off"></textarea>
-        </div>
+        <div id="remote-editor-input" class="re-cm"></div>
       </div>
       <div class="modal-actions modal-foot re-foot">
         <span id="remote-editor-status" class="re-status">就绪</span>
+        <button id="remote-editor-lint" class="re-lint hidden" type="button"></button>
         <span class="spacer"></span>
         <span id="remote-editor-cursor" class="re-cursor re-note">行 1,列 1</span>
       </div>

@@ -5,7 +5,15 @@ import assert from 'node:assert/strict';
 
 // core.js 在模块顶层读 PLATFORM/location,给最小桩后再动态 import
 globalThis.navigator ??= { userAgent: 'node' };
-globalThis.document ??= { querySelector: () => null, addEventListener() {}, querySelectorAll: () => [] };
+// CodeMirror 6 在模块顶层探测浏览器特性(`'webkitFontSmoothing' in document.documentElement.style`
+// 等),桩里必须有 documentElement/style,否则 import 阶段就抛错 ——
+// 这些探测只影响样式细节,单测跑到的是纯函数与应用级 DOM 桩,不渲染编辑器。
+globalThis.document ??= {
+  querySelector: () => null,
+  addEventListener() {},
+  querySelectorAll: () => [],
+  documentElement: { style: {} },
+};
 globalThis.window ??= globalThis;
 const ed = await import('./remote-editor.js');
 
@@ -337,3 +345,215 @@ test('保存期间切 LF/CRLF:晚于请求的换行决策同样保留为脏态',
   assert.equal(ed.ed.eol, 'crlf', '用户的换行选择不能被回包改回');
 });
 
+
+/* ---------------- 语言识别 / 语法校验 / 格式化(src/shared/editor-format.js) ----------------
+ * 这几条是卡片验收 1/3/4 的可判定部分:识别对不对、错误行号准不准、格式化会不会
+ * 破坏原文或吞注释。UI 里的波浪线/徽标/跳转都以这些值为唯一输入。 */
+
+const fmt = await import('../shared/editor-format.js');
+
+test('detectLanguage: 按文件名与后缀识别,未知回落纯文本', () => {
+  const table = [
+    ['/opt/app/docker-compose.override.yml', 'yaml'],
+    ['conf/app.yaml', 'yaml'],
+    ['/etc/nginx/nginx.conf', 'nginx'],
+    ['/etc/nginx/conf.d/site.conf', 'nginx'],
+    ['/root/k8s.json', 'json'],
+    ['Cargo.toml', 'toml'],
+    ['deploy/prod.env', 'ini'],
+    ['.env.local', 'ini'],
+    ['/root/.bashrc', 'shell'],
+    ['/root/.zshrc', 'shell'],
+    ['run.sh', 'shell'],
+    ['Dockerfile', 'dockerfile'],
+    ['Dockerfile.dev', 'dockerfile'],
+    ['app.mjs', 'javascript'],
+    ['tools/sync.py', 'python'],
+    ['logo.svg', 'xml'],
+    ['index.htm', 'html'],
+    ['site.css', 'css'],
+    ['dump.sql', 'sql'],
+    ['README.md', 'markdown'],
+    ['/etc/hosts', 'plaintext'],
+    ['blob.bin', 'plaintext'],
+    ['Makefile', 'plaintext'],
+  ];
+  for (const [path, want] of table) assert.equal(fmt.detectLanguage(path), want, path);
+});
+
+test('locateJsonError: 不靠引擎报错文本也能精确定位(WebKit 只给一句话)', () => {
+  // 尾随逗号:错误必须落在 "]"/"}" 上,而不是糊到第 1 行
+  const trailing = '{\n  "name": "nebula",\n  "services": ["api", "worker",]\n}';
+  const a = fmt.locateJsonError(trailing);
+  assert.equal(fmt.lineColOfOffset(trailing, a.pos).line, 3, '尾随逗号在第 3 行');
+  assert.equal(trailing[a.pos], ']', '定位到多余的逗号后的 ]');
+  assert.match(a.message, /尾随逗号/);
+
+  // 成员之间缺逗号
+  const noComma = '{\n  "a": 1\n  "b": 2\n}';
+  const b = fmt.locateJsonError(noComma);
+  assert.equal(fmt.lineColOfOffset(noComma, b.pos).line, 3);
+  assert.match(b.message, /缺少逗号/);
+
+  // 未闭合:定位到文本末尾
+  const open = '{\n  "a": 1\n';
+  const c = fmt.locateJsonError(open);
+  assert.equal(c.pos, open.length);
+
+  // 非法转义 / 字符串里裸换行
+  assert.match(fmt.locateJsonError('{"a": "\\q"}').message, /转义|闭/);
+  assert.match(fmt.locateJsonError('{"a": "x\ny"}').message, /闭/);
+
+  // 合法 JSON(转义、负数、科学计数、空数组/对象)一律不报
+  const good = '{"a":"x\\u00e9\\n\\t","b":[1,-2.5e3,true,false,null],"c":{"d":[]},"e":""}';
+  assert.equal(fmt.locateJsonError(good), null);
+  assert.equal(fmt.locateJsonError('[]'), null);
+  assert.equal(fmt.locateJsonError('3'), null);
+});
+
+test('validateDocument(json): 尾随逗号报在真实行,格式化失败也带 from 供跳转', () => {
+  const text = '{\n  "services": ["api", "worker",]\n}';
+  const diags = fmt.validateDocument('json', text);
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].line, 2, '第 2 行的数组尾随逗号');
+  assert.equal(text.slice(diags[0].from, diags[0].to), ']');
+  assert.match(diags[0].message, /尾随逗号/);
+
+  const r = fmt.formatDocument('json', text);
+  assert.equal(r.ok, false);
+  assert.equal(r.line, 2);
+  assert.equal(r.from, text.indexOf(']'), 'format 失败要给光标跳转用的 from');
+});
+
+test('validateDocument(json): 合法返回空,语法错误给精确行号且区间落在文本内', () => {
+  assert.deepEqual(fmt.validateDocument('json', '{"a": 1}'), []);
+  assert.deepEqual(fmt.validateDocument('json', '   \n\t\n'), [], '空白文本不做语法报警');
+  const text = '{\n  "a": 1,\n  "b" 2\n}';
+  const diags = fmt.validateDocument('json', text);
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].line, 3, '缺少冒号在第 3 行');
+  assert.match(diags[0].message, /^JSON 语法错误:/);
+  assert.equal(text.slice(diags[0].from, diags[0].to), '2', '波浪线落在出错的 token 上');
+  for (const d of diags) {
+    assert.ok(d.from >= 0 && d.to >= d.from && d.to <= text.length, 'CM6 的 Diagnostic 必须 0<=from<=to<=len');
+  }
+});
+
+test('validateDocument(EOF): 未闭合 JSON/YAML 的诊断钳在 [0,len] 内,底栏跳转不越界', () => {
+  // P0 回归:这两个文档的解析器出错点恰在 EOF,旧实现返回 to = len+1,
+  // 点击底栏报错徽标 setSelection 就抛 RangeError 崩溃。断言 from/to 都在文档内。
+  const json = '{\n  "a": 1\n'; // len 11,缺闭合 }
+  const dj = fmt.validateDocument('json', json);
+  assert.equal(dj.length, 1);
+  assert.ok(dj[0].from >= 0 && dj[0].from <= json.length, 'JSON EOF from 不越界');
+  assert.ok(dj[0].to >= dj[0].from && dj[0].to <= json.length, 'JSON EOF to 钳到 len');
+  assert.equal(json.slice(dj[0].from, dj[0].to), '', 'EOF 处是空区间');
+
+  const yaml = 'ports: [80'; // len 10,缺 ]
+  const dy = fmt.validateDocument('yaml', yaml);
+  assert.ok(dy.length >= 1);
+  for (const d of dy) {
+    assert.ok(d.from >= 0 && d.to >= d.from && d.to <= yaml.length, 'YAML EOF 区间在文档内');
+  }
+
+  // 多行文档的 EOF 错误同样不越界
+  const yaml2 = 'services:\n  web:\n    image: nginx\n    ports: [80\n';
+  for (const d of fmt.validateDocument('yaml', yaml2)) {
+    assert.ok(d.from >= 0 && d.to >= d.from && d.to <= yaml2.length, 'YAML 多行 EOF 区间在文档内');
+  }
+});
+
+test('indentGuideColumns: 含首级导轨、不落入正文、Tab 按 tabSize 展开', () => {
+  // 2 空格缩进:首级(视觉列 0)必须有一条,旧实现从 k=step 起会整行没有
+  assert.deepEqual(ed.indentGuideColumns('  a'), [0]);
+  // 4 空格缩进:视觉列 0 与 2 各一条
+  assert.deepEqual(ed.indentGuideColumns('    image: x'), [0, 2]);
+  // 制表符:参考线必须落在各制表符起点(字符偏移 0/1/2),绝不套到正文字母 d 上
+  assert.deepEqual(ed.indentGuideColumns('\t\t\tdeep: 1'), [0, 1, 2]);
+  // 制表符 + 空格混排:tab 占视觉列 0-2,首个空格起于视觉列 2(字符偏移 1)
+  assert.deepEqual(ed.indentGuideColumns('\t  a'), [0, 1]);
+  // 无缩进/空行无参考线
+  assert.deepEqual(ed.indentGuideColumns('top: 1'), []);
+  assert.deepEqual(ed.indentGuideColumns(''), []);
+  assert.deepEqual(ed.indentGuideColumns('   '), [0, 2], '纯空白行也按前导空白算');
+});
+
+test('validateDocument(yaml): 用 yaml 的 linePos 定位首错行(缩进错位)', () => {
+  const text = 'services:\n  web:\n    image: nginx\n   ports: 80\n';
+  const diags = fmt.validateDocument('yaml', text);
+  assert.ok(diags.length >= 1);
+  assert.equal(diags[0].line, 4, '缩进回退到 3 空格,首错在第 4 行');
+  assert.match(diags[0].message, /^YAML 语法错误:/);
+  const back = fmt.lineColOfOffset(text, diags[0].from);
+  assert.deepEqual(back, { line: diags[0].line, col: diags[0].col }, 'from 与 line/col 必须自洽');
+});
+
+test('validateDocument: 不做校验的语言与超长文本都不误报', () => {
+  assert.deepEqual(fmt.validateDocument('shell', 'if [ -f x ]; then fi fi fi'), []);
+  assert.deepEqual(fmt.validateDocument('plaintext', '}{'), []);
+});
+
+test('formatDocument(json): 2 空格缩进、保留末尾换行习惯、合法时只改空白', () => {
+  const out = fmt.formatDocument('json', '{"a":[1,2],"b":{"c":null}}');
+  assert.equal(out.ok, true);
+  assert.equal(out.text, '{\n  "a": [\n    1,\n    2\n  ],\n  "b": {\n    "c": null\n  }\n}');
+  assert.deepEqual(JSON.parse(out.text), JSON.parse('{"a":[1,2],"b":{"c":null}}'), '不改变语义');
+  assert.equal(fmt.formatDocument('json', '{"a":1}\n').text.endsWith('}\n'), true, '原文有末尾换行就保留');
+  assert.equal(fmt.formatDocument('json', '{"a":1}').text.endsWith('}'), true, '原文没有末尾换行就不加');
+});
+
+test('formatDocument(json): 已规范格式返回 unchanged,不产生空撤销步', () => {
+  const already = '{\n  "a": 1\n}\n';
+  const r = fmt.formatDocument('json', already);
+  assert.equal(r.ok, true);
+  assert.equal(r.text, already);
+  assert.equal(r.unchanged, true, '内容相同必须标记 unchanged,否则会往撤销栈塞空改动');
+});
+
+test('formatDocument(yaml): 统一 2 空格缩进并保留注释,原文不被静默破坏', () => {
+  const src = '# 部署入口\nservices:\n    web:\n        image: nginx:1.27  # 保留这行注释\n        ports:\n            - "8080:80"\n';
+  const out = fmt.formatDocument('yaml', src);
+  assert.equal(out.ok, true);
+  assert.match(out.text, /^# 部署入口\nservices:\n  web:\n    image: nginx:1\.27/);
+  assert.match(out.text, /# 保留这行注释/, 'YAML 格式化必须保留注释');
+  assert.match(out.text, /- "8080:80"/, '带引号的标量风格不被改写');
+  // 幂等:再格式化一次不产生新改动
+  assert.equal(fmt.formatDocument('yaml', out.text).text, out.text);
+});
+
+test('formatDocument: 语法错误时拒绝改写并报出行号(绝不返回半成品)', () => {
+  const bad = '{"a":}';
+  const r = fmt.formatDocument('json', bad);
+  assert.equal(r.ok, false);
+  assert.equal(r.text, undefined, '失败不返回任何可写回的文本');
+  assert.equal(r.line, 1);
+  assert.match(r.error, /JSON 语法错误/);
+
+  const badYaml = 'a: 1\n  b: 2\n';
+  const ry = fmt.formatDocument('yaml', badYaml);
+  assert.equal(ry.ok, false);
+  assert.equal(ry.text, undefined);
+  assert.match(ry.error, /YAML 语法错误/);
+  assert.equal(typeof ry.line, 'number');
+});
+
+test('formatDocument: 不支持格式化的语言明确报 unsupported(按钮据此置灰)', () => {
+  const r = fmt.formatDocument('shell', 'echo hi\n');
+  assert.equal(r.ok, false);
+  assert.equal(r.unsupported, true);
+  assert.ok(r.error.includes('Shell'));
+  assert.equal(fmt.languageMeta('shell').format, false);
+  assert.equal(fmt.languageMeta('yaml').format, true);
+});
+
+test('offsetOfLineCol / lineColOfOffset: 互为逆运算(跳转与波浪线都靠它)', () => {
+  const text = 'ab\ncd\n\nef';
+  assert.equal(fmt.offsetOfLineCol(text, 1, 1), 0);
+  assert.equal(fmt.offsetOfLineCol(text, 2, 2), 4);
+  assert.equal(fmt.offsetOfLineCol(text, 3, 1), 6);
+  assert.equal(fmt.offsetOfLineCol(text, 99, 1), text.length, '越界行钳到末尾');
+  for (let i = 0; i <= text.length; i++) {
+    const { line, col } = fmt.lineColOfOffset(text, i);
+    assert.equal(fmt.offsetOfLineCol(text, line, col), i, `offset ${i}`);
+  }
+});
