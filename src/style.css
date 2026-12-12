@@ -6009,9 +6009,9 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 }
 :is(#ctx-menu, #ctx-sub) .ctx-icon svg { display: block; width: 14px; height: 14px; }
 :is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) .ctx-icon { color: var(--text); }
-/* 开关激活:勾选 SVG 或图标本身用 accent2 上色,不再额外挤一个状态点 */
-:is(#ctx-menu, #ctx-sub) .ctx-icon.on,
-:is(#ctx-menu, #ctx-sub) .ctx-check:not(:empty) { color: var(--accent2); }
+/* 开关激活:勾选 SVG 或图标本身用 accent2 上色,不再额外挤一个状态点。
+   只认 .on —— 若按「槽里有没有内容」判断,所有带图标的行都会被染成 accent2。 */
+:is(#ctx-menu, #ctx-sub) .ctx-icon.on { color: var(--accent2); }
 :is(#ctx-menu, #ctx-sub) .ctx-label { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 :is(#ctx-menu, #ctx-sub) .ctx-item:is(:disabled, [aria-disabled="true"]) { opacity: 0.4; cursor: default; }
 /* 禁用原因:焦点或鼠标停在禁用项上时出现在菜单底部(core.showMenuReason) */
@@ -6049,13 +6049,14 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 
 /* 高频快捷区(M3 主菜单顶部):一行紧凑芯片,不占一级列表名额。
    芯片是普通按钮,焦点环沿用全局 :focus-visible 规则,这里不另造一套。 */
+#ctx-menu.has-quick { min-width: min(232px, calc(100vw - 16px)); }
 .menu-quick-bar {
   flex: none; display: flex; gap: 4px;
   padding: 0 0 6px; margin-bottom: 2px; border-bottom: 1px solid var(--border);
 }
 .menu-quick-chip {
-  display: inline-flex; align-items: center; gap: 5px; flex: 1 1 0; min-width: 0;
-  height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0;
+  height: 26px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--bg2); color: var(--muted); font-size: var(--fs-xs); cursor: pointer;
 }
 .menu-quick-chip:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); color: var(--text); }

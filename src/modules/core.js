@@ -952,8 +952,9 @@ function menuRowNode(it, { hasChecks }) {
   slot.setAttribute('aria-hidden', 'true');
   const glyph = it.icon ? icon(it.icon, { size: MENU_ICON_SIZE }) : (it.checked ? icon('check', { size: MENU_ICON_SIZE }) : '');
   if (glyph) slot.innerHTML = glyph;
-  // 图标与开关同时在:图标用 accent2 上色表达激活,不再挤一个勾进 18px 槽
-  if (it.checked && it.icon) slot.classList.add('on');
+  // 图标与开关同时在:图标用 accent2 上色表达激活,不再挤一个勾进 18px 槽;
+  // 只有勾没有图标时,勾本身也走同一套上色(否则勾是 muted,看不出开着)
+  if (it.checked) slot.classList.add('on');
   menuPart(btn, 'ctx-label', it.label || '');
   if (it.tooltip || it.title) btn.title = it.tooltip || it.title;
   if (it.checked !== undefined) {
@@ -1168,6 +1169,8 @@ export function showCtxMenu(x, y, items, opts = {}) {
     menu._rowsHost.className = 'menu-items-host';
   }
   const quick = Array.isArray(opts.quickActions) ? opts.quickActions.filter(Boolean) : [];
+  // 快捷芯片带文字,菜单要留出三枚并排的宽度,否则芯片标签会被压成「新…」
+  menu.classList.toggle('has-quick', quick.length > 0);
   if (quick.length) menu.appendChild(buildQuickBar(menu, quick));
   // 过滤框只在项多到需要时出现:'auto' 按可见项数(> 8)判定,也可由调用方强制开关
   menu._searchable = shouldShowMenuFilter(visibleMenuCount(items), opts.searchable ?? 'auto');
