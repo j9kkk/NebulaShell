@@ -1951,7 +1951,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 
 .mon-rx { color: var(--net-rx-color); }
 .mon-tx { color: var(--net-tx-color); }
-.mon-addr-meta { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.mon-addr-meta {
+  flex: 0 1 auto; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: right; font-family: var(--font-mono); font-size: var(--fs-2xs);
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
 
 /* 非支持 OS 卡(~68px):单行提示,不画空进度条/空 SVG */
 .mon-unsup-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 18px; font-size: var(--fs-xs); color: var(--muted); min-width: 0; }

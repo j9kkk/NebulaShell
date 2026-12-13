@@ -1546,3 +1546,15 @@ test('#3 R1 L1 Row4:磁盘 / + 百分比(预警变色) + host:port 合成一行'
   // 磁盘读数与 host:port / N 会话同处顶行(磁盘对在前,地址在后)
   assert.ok(/mon-disk-pair[\s\S]{0,240}mon-addr-meta/.test(html));
 });
+
+test('#3 R2 .mon-addr-meta 排版走 mono/2xs/muted(与原型 index.html:641-644 同等层级)', async () => {
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const at = css.indexOf('.mon-addr-meta {');
+  assert.ok(at >= 0, 'style.css 里找不到 .mon-addr-meta 规则');
+  const block = css.slice(at, css.indexOf('}', at) + 1);
+  assert.ok(block.includes('font-family: var(--font-mono)'), 'host:port 用等宽字体');
+  assert.ok(block.includes('font-size: var(--fs-2xs)'), 'host:port 用 2xs 字号(不压过磁盘读数与卡标题)');
+  assert.ok(block.includes('font-variant-numeric: tabular-nums'), '等宽数字不抖动');
+  assert.ok(block.includes('color: var(--muted)'), '地址弱于主文本,不抢视觉层级');
+  assert.ok(/max-width:\s*48%/.test(block), '与原型一致 max-width 48%');
+});
