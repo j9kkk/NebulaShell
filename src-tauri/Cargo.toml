@@ -56,11 +56,11 @@ ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-r
 flate2 = "1"
 x509-cert = "0.3"
 
-# 红绿灯定位(src/traffic_lights.rs)与 NSWorkspace 打开/定位文件(src/win32.rs)
-# 直接调 AppKit;与 tao/wry 用的是同一版本。NSWorkspace 让 macOS 打开外链/文件
-# 不再派生 `open` CLI 子进程 —— GUI 进程拉 CLI 会在部分 macOS 版本闪终端窗口。
+# 红绿灯定位(src/traffic_lights.rs)、NSWorkspace 打开/定位文件与 NSPasteboard 读剪贴板
+# (src/win32.rs)直接调 AppKit;与 tao/wry 用的是同一版本。NSWorkspace 让 macOS 打开
+# 外链/文件不再派生 `open` CLI 子进程 —— GUI 进程拉 CLI 会在部分 macOS 版本闪终端窗口。
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSGeometry", "NSString", "NSURL", "NSArray"] }
 
 [lib]

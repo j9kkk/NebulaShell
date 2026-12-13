@@ -55,6 +55,29 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// 读本机剪贴板文本(终端粘贴用)。
+///
+/// macOS 必须走 AppKit NSPasteboard:WKWebView 里的 `navigator.clipboard.readText()`
+/// 在无用户手势 / 跨应用读取时会被隐私策略拦下,并在窗口上弹一个系统悬浮「Paste」
+/// 确认按钮 —— 用户要的是按一下 ⌘V 直接粘进去。原生读取零子进程、零弹窗。
+///
+/// 其余平台返回 None:Windows/Linux 保留前端 `navigator.clipboard.readText()` 兜底,
+/// 调用方据返回值区分「没有原生通道」与「剪贴板里没有文本」。
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // SAFETY: NSPasteboardTypeString 是 AppKit 导出的不可变静态常量。
+        let kind = unsafe { NSPasteboardTypeString };
+        pasteboard.stringForType(kind).map(|text| text.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// 用系统默认程序打开本机文件/目录(macOS 专用;其他平台在 sftp.rs 各自分支)。
 /// NSWorkspace 与 `open <path>` 同走 LaunchServices,但零子进程、不闪终端窗口。
 #[cfg(target_os = "macos")]

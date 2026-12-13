@@ -35,7 +35,7 @@ function runFromMenu(id, record) {
   executeCommand(id).finally(scheduleSync);
 }
 
-/// 菜单项文案只来自注册表(菜单面按 asks 追加「…」),菜单表不存第二份名字。
+/// 菜单项文案只来自注册表(与命令面板同一份 canonical,不追加「…」),菜单表不存第二份名字。
 function textOf(entry) {
   return menuLabelOf(entry.cmd, undefined) || entry.cmd;
 }

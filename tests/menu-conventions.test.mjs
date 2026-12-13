@@ -2,7 +2,7 @@
 //
 // 防回归对象(审计 P0/P1 的复发路径):
 //   - 名称第二份拷贝:菜单 spec 的 text、commandMenuItem 的 label 覆盖、HTML title
-//   - 省略号:标签里手写「…」、dialog 动作漏「…」、canonical 泄漏到命令面板/设置页
+//   - 省略号:标签里手写「…」、菜单面出现「…」、canonical 泄漏到命令面板/设置页
 //   - 快捷键:显示键位与实际绑定脱节、两个动作占同一键位、原生菜单加速键被静默丢弃
 //
 // 断言对象是**真实注册的命令**(在 vm 里执行 entry.js 的 setupWorkspaceCommands),
@@ -65,7 +65,7 @@ class DocumentStub {
 // ---------------------------------------------------------------- 规范表
 
 // 规范表的可执行副本与渲染验收脚本共用(tests/menu-conventions.data.mjs)。
-import { CONVENTIONS, DYNAMIC, LOCAL_ONLY, ACCEL, QUICK_ACTIONS, CTX_GROUP_ORDER, PC_ROOT, MAC_COLUMNS } from './menu-conventions.data.mjs';
+import { CONVENTIONS, DIALOGS, DYNAMIC, LOCAL_ONLY, ACCEL, QUICK_ACTIONS, CTX_GROUP_ORDER, PC_ROOT, MAC_COLUMNS } from './menu-conventions.data.mjs';
 
 // ---------------------------------------------------------------- 装载真实模块
 
@@ -251,35 +251,27 @@ test('标签源码里没有省略号:canonical 不含「…」也不含「...」
   }
 });
 
-test('菜单文案:要用户输入/选择的动作带且只带一个「…」,其余没有(E2/E4/E7)', async () => {
+test('菜单面零省略号:菜单文案与 canonical 完全一致,「…」只出现在动态提示里(E2/E4/E7)', async () => {
   const { commands } = await loadRegistry();
   for (const command of commands.listCommands()) {
     const menu = commands.menuLabelOf(command.id);
     const bare = commands.commandState(command.id).label;
-    const asks = CONVENTIONS[command.id][1];
-    if (asks) {
-      assert.equal(menu, `${bare}…`, `${command.id} 打开对话框/要输入,菜单文案必须以单个 U+2026 结尾`);
-    } else {
-      assert.equal(menu, bare, `${command.id} 不是对话类动作,菜单文案不得带「…」`);
-    }
-    assert.ok((menu.match(/…/g) || []).length <= 1, `${command.id} 出现多个省略号`);
+    // 菜单面与命令面板/设置页同一份 canonical —— 不再有「渲染层追加 …」这层
+    assert.equal(menu, bare, `${command.id} 的菜单文案必须与 canonical 一致`);
+    assert.equal(menu.includes('…'), false, `${command.id} 的菜单文案出现「…」`);
     assert.equal(menu.includes('...'), false, `${command.id} 的菜单文案出现三个点`);
-    // 「…」只能来自渲染层:命令面板/设置页取裸文案(P0-5)
-    assert.equal(bare.includes('…'), false, `${command.id} 的 canonical 泄漏了「…」到命令面板/设置页`);
+    assert.equal(bare.includes('…'), false, `${command.id} 的 canonical 出现「…」`);
   }
 });
 
-test('kind 与实际行为一致:dialog 全部带「…」,唯一随状态变的是广播(P0-2/E4)', async () => {
+test('kind 与实际行为一致:dialog 集合与规范表相符,且文案不再靠「…」暗示(P0-2/E4)', async () => {
   const { commands } = await loadRegistry();
   const listed = commands.listCommands();
   const dialogs = [...listed].filter((c) => c.kind === 'dialog').map((c) => c.id).sort();
-  const expected = ids(CONVENTIONS).filter((id) => CONVENTIONS[id][1] && id !== 'tools.broadcast');
-  assert.deepEqual(dialogs, expected, 'kind: dialog 的集合与规范 E7「带 … 」集合不一致');
-  // asks 随上下文变化的只有 tools.broadcast(广播中变「停止广播」且不带 …)
-  for (const command of listed) {
-    if (command.kind !== 'dialog' && CONVENTIONS[command.id][1]) {
-      assert.equal(command.id, 'tools.broadcast', `${command.id} 不是 dialog 却要输入,必须显式声明并写进规范`);
-    }
+  assert.deepEqual(dialogs, [...DIALOGS].sort(), 'kind: dialog 的集合与规范表不一致');
+  // 对话类动作的菜单文案同样不带「…」:信号由 kind 与对话框本身表达
+  for (const id of dialogs) {
+    assert.equal(commands.menuLabelOf(id).includes('…'), false, `${id} 是 dialog,但菜单文案不该带「…」`);
   }
 });
 
@@ -417,7 +409,7 @@ test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更�
   }
 });
 
-test('macOS 7 栏结构:HIG 顺序、原「窗口」合入「视图」、41 条唯一命令、命令面板只在「帮助」出现一次', async () => {
+test('macOS 7 栏结构:HIG 顺序、原「窗口」合入「视图」、42 条唯一命令、命令面板只在「帮助」出现一次', async () => {
   const { menuSpec } = await loadRegistry();
   const mac = menuSpec.specFor('mac');
   assert.deepEqual(mac.map((m) => m.submenu), ['NebulaShell', '文件', '编辑', '视图', '会话', '主机', '帮助'], '8 栏收拢为 7 栏');
@@ -426,10 +418,15 @@ test('macOS 7 栏结构:HIG 顺序、原「窗口」合入「视图」、41 条�
   const view = mac.find((m) => m.submenu === '视图');
   assert.equal(view.role, 'window', '「视图」合并窗口栏后要带 role:window');
   assert.deepEqual(view.items.filter((it) => it.predefined).map((it) => it.predefined),
-    ['Fullscreen', 'Minimize', 'Maximize', 'BringAllToFront'], '窗口类系统项住在「视图」里');
+    ['Fullscreen', 'Minimize', 'Maximize'], '窗口类系统项住在「视图」里');
+  // 「前置全部窗口」不能用系统预定义项:arrangeInFront: 不会还原最小化到 Dock 的窗口,
+  // 必须走自己的命令(window.bringAllToFront → unminimize + show + set_focus)
+  assert.equal(view.items.some((it) => it.predefined === 'BringAllToFront'), false,
+    '「前置全部窗口」不得再挂系统预定义项');
+  assert.equal(view.items.at(-1)?.cmd, 'window.bringAllToFront', '「视图」栏最后一项是自己的前置全部窗口命令');
   assert.equal(mac.some((m) => m.submenu === '窗口'), false, '「窗口」栏不再单独存在');
   const all = menuSpec.menuCommandList(mac);
-  assert.equal(all.length, 41, `macOS 菜单栏应有 41 条命令,实际 ${all.length}`);
+  assert.equal(all.length, 42, `macOS 菜单栏应有 42 条命令,实际 ${all.length}`);
   assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'macOS 菜单栏出现重复命令');
   // 命令面板是「帮助」栏的唯一入口(不再在「视图」重复一次)
   const holders = mac.filter((m) => m.items.some((it) => it !== menuSpec.SEP && it.cmd === 'palette.open')).map((m) => m.submenu);
@@ -471,9 +468,9 @@ test('G-2 曝光分层:命令面板 100% 可达,localOnly 严禁进主菜单', a
     assert.ok(commands.commandState(id), `菜单引用了未注册命令 ${id}`);
     assert.equal(commands.exposureOf(id), 'global', `${id} 出现在主菜单却不是 global 曝光`);
   }
-  // 全树零重复(G-1 数据面):PC 44 / macOS 41
+  // 全树零重复(G-1 数据面):PC 44 / macOS 42
   assert.equal(menuSpec.menuCommandList(menuSpec.specFor('pc')).length, 44);
-  assert.equal(menuSpec.menuCommandList(menuSpec.specFor('mac')).length, 41);
+  assert.equal(menuSpec.menuCommandList(menuSpec.specFor('mac')).length, 42);
 });
 
 test('G-1 menubar.js 真实渲染树:rootMenuItems() 展平 44 条唯一命令,与 specFor(\'pc\') 结构 1:1', async () => {
@@ -635,16 +632,17 @@ test('静态菜单项:没有三个点,「…」只在结尾且只有一个(E1/N6
   }
 });
 
-test('HTML 里的菜单项与分组标题:文案无三个点,分组标题不带「…」(E6/I6)', async () => {
+test('HTML 里的菜单项与分组标题:文案零省略号,分组标题也不带「…」(E6/I6)', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   for (const m of html.matchAll(/<[^>]*role="menuitem[^"]*"[^>]*>([^<]*)</g)) {
     assert.equal(m[1].includes('...'), false, `菜单项「${m[1]}」用了三个点`);
-    assert.ok((m[1].match(/…/g) || []).length <= 1, `菜单项「${m[1]}」出现多个省略号`);
+    assert.equal(m[1].includes('…'), false, `菜单项「${m[1]}」带了「…」`);
   }
   for (const m of html.matchAll(/<[^>]*role="menu"[^>]*aria-label="([^"]+)"/g)) {
     assert.equal(m[1].includes('…'), false, `分组标题「${m[1]}」不带省略号(E6)`);
   }
-  assert.match(html, /id="ai-model-manage"[^>]*>管理模型…</, '「管理模型」点开进设置改配置,必须带「…」(E2-c)');
+  // 「管理模型」点开进设置改配置 —— 动作语义由 kind 表达,文案保持裸名
+  assert.match(html, /id="ai-model-manage"[^>]*>管理模型</, '「管理模型」文案不带「…」(E2-c)');
 });
 
 test('G-6 index.html 无 <button> 嵌套 <button>:一个按钮里不装另一个按钮', async () => {

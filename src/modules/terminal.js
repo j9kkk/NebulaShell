@@ -29,6 +29,21 @@ import { THEMES, TERM_THEMES, termTheme, applyTheme, v } from './theme.js';
 
 export { THEMES, TERM_THEMES, termTheme, applyTheme, v };
 
+/// 读剪贴板文本 —— 终端粘贴的唯一入口(快捷键与「粘贴」命令共用)。
+/// Tauri 下必须走原生通道 `clipboard:readText`:WKWebView 的
+/// navigator.clipboard.readText() 在无用户手势/跨应用读取时会被隐私策略拦下,
+/// 并在窗口上弹一个系统悬浮「Paste」确认按钮;原生 NSPasteboard 读取零弹窗。
+/// 浏览器/测试环境没有原生命令,降级到 navigator.clipboard.readText()。
+export async function readClipboardText() {
+  if (window.nebula?.invoke) {
+    try {
+      const r = await api('clipboard:readText');
+      if (r && r.supported) return r.text || '';
+    } catch { /* 原生通道不可用:落到浏览器剪贴板 */ }
+  }
+  try { return (await navigator.clipboard.readText()) || ''; } catch { return ''; }
+}
+
 // —— 标签页(E1):每个标签持有独立的布局树与窗格集合 ——
 export function newTabId() { return 'tab-' + (++state.tabSeq); }
 
@@ -2053,9 +2068,9 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
     if (matchAction('term.paste', ev)) {
       // preventDefault 拦掉浏览器默认粘贴:否则 keydown 的默认动作会在 textarea
       // 上再触发一次原生 paste 事件,xterm 的粘贴监听器插入一次、下面的手动
-      // readText 链路又插入一次 —— 粘贴内容出现两遍。
+      // 读取链路又插入一次 —— 粘贴内容出现两遍。
       ev.preventDefault();
-      navigator.clipboard.readText().then((t) => { if (t) term.paste(t); }).catch(() => {});
+      readClipboardText().then((t) => { if (t) term.paste(t); });
       return false;
     }
     if (matchAction('term.selectAll', ev)) {

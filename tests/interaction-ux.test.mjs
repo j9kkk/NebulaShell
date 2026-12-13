@@ -741,9 +741,9 @@ test('command palette modal does not block commands; other modals do, except all
   commands.registerCommand('plain', { label: 'Plain', run: () => { runs++; } });
   commands.registerCommand('dlg', { label: 'Settings', kind: 'dialog', run: () => {} });
   commands.registerCommand('quit', { label: 'Quit', allowInModal: true, run: () => { runs++; } });
-  // 省略号只在菜单面由 menuLabelOf 追加,canonical(面板/设置页)始终是裸文案
+  // 菜单面与命令面板取同一份 canonical:全应用零省略号
   assert.equal(commands.commandState('dlg').label, 'Settings', 'canonical label stays bare');
-  assert.equal(commands.menuLabelOf('dlg'), 'Settings…', 'menu labels append one ellipsis for dialog commands');
+  assert.equal(commands.menuLabelOf('dlg'), 'Settings', 'dialog commands get no ellipsis in menus either');
   assert.equal(commands.menuLabelOf('plain'), 'Plain', 'plain actions never get an ellipsis');
   core.openModal(palette);
   assert.equal(commands.commandState('plain').enabled, true, 'the palette itself never disables commands');
@@ -925,9 +925,9 @@ test('E4 logo menu renders a single Windows/Linux trigger with four domain subme
   assert.equal(h.subItems().find((i) => i.command === 'session.search').disabled, true, 'disabled items stay listed with their reason');
   h.subEl().querySelector('.ctx-item').click();
   assert.equal(h.blockedRuns(), 0, 'an unavailable item cannot run');
-  // 展开「效率工具」:dialog 命令在菜单面追加「…」
+  // 展开「效率工具」:菜单面与命令面板同一份文案,不带省略号
   h.rootParent('效率工具').dispatchEvent(new DomEvent('mouseenter'));
-  assert.deepEqual(h.subItems().map((i) => i.label), ['命令面板…', '常用命令…', '命令历史…']);
+  assert.deepEqual(h.subItems().map((i) => i.label), ['命令面板', '常用命令', '命令历史']);
   assert.equal(h.menubar.menubarSnapshot().mode, 'logo-dropdown');
   assert.deepEqual(plain(h.menubar.menubarSnapshot().titles.map((t) => t.text)), ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多']);
 });

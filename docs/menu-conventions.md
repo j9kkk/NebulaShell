@@ -3,6 +3,8 @@
 > 任务:`t_b23c24ec`。输入:`docs/menu-audit.md`(基线 `main` @ `03a53e4`,v0.6.25)的盘点表与 §8 Problems found(6 P0 / 12 P1 / 6 P2)。
 >
 > 本文是后续改名/重排的**唯一依据**:凡本文与源码现有文案冲突,一律以本文为准;凡本文没列出的文案,保持原样。改名的实施任务(`t_9f2daf78`)只允许按第 6 章逐行替换,不做二次判断。
+>
+> **2026-12-13 修订(`t_aadd95de`)**:全应用菜单文案改为**零省略号**——菜单面、命令面板、按钮一律取注册表里的裸 canonical,第 2 章「按 asks 追加 `…`」的判定整体作废;`…` 只保留在输入框 placeholder 与「连接中…」这类进行中提示里。macOS「视图」栏的「前置全部窗口」从系统预定义项(`arrangeInFront:`,不会还原最小化窗口)换成命令 `window.bringAllToFront`。
 
 ---
 
@@ -10,7 +12,7 @@
 
 | # | 规则 | 一句话 |
 | --- | --- | --- |
-| E | 省略号 | `…` 只在动作**会向用户要东西**(填/选)时出现,由渲染层追加,标签里永不手写 |
+| E | 省略号 | 全应用文案零省略号:菜单、命令面板、按钮一律是裸 canonical,`…` 只留在输入框 placeholder 与「连接中…」这类进行中提示 |
 | N | 命名 | 一个动作一个名字,动词+宾语,大小写与标点统一,不写实现术语 |
 | G | 分组 | 菜单位置、组内顺序、分组标题三处固定;危险动作在组末 |
 | S | 快捷键 | 一套渲染、一列位置、一个占用者;显示了就必须真绑得上 |
@@ -28,7 +30,7 @@ keymap.js DEFAULT_KEYMAP[id].label                ← 必须与上一份逐字�
     ┌────────┴─────────────────────────────────────────────┐
     ▼                                                      ▼
 menuLabelOf(id, ctx)                                  canonical label(裸)
-= canonical + (asks ? '…' : '')                       = 命令面板 / 设置页快捷键表 / 提示
+= canonical(不再追加省略号)                            = 命令面板 / 设置页快捷键表 / 提示
 macOS 菜单栏 · PC 菜单栏 · 右键菜单 · 下拉菜单 · AI 面板菜单
 ```
 
@@ -38,31 +40,24 @@ macOS 菜单栏 · PC 菜单栏 · 右键菜单 · 下拉菜单 · AI 面板菜�
 | --- | --- | --- |
 | I1 | **命令 id 一律不改**。改 id = 改 keymap 动作名、改设置页已保存的自定义键位、改 `panel.*` 兼容别名 | `commands.js` 用 id 当 keymap 动作名 |
 | I2 | **菜单不得自带文案**:删除 `menu-spec.js` 的 `text` 字段支持、删除 `commandMenuItem(id, ctx, { label })` 的 `label` 覆盖、删除 `menubar.js` 的 `entry.text → overrides.label` 分支 | 这 4 处各存一份名字是 P0-6 的成因 |
-| I3 | **标签里不得出现 `…`**(U+2026),也不得出现 `...`(三个点)。省略号只能由 `menuLabelOf()` 追加 | P0-4 就是手写导致的 |
-| I4 | **不允许 `noEllipsis` 之类的"剥回"开关**。`commands.js` 里的 `info.label.replace(/…$/,'')` 分支删除 | 有"加"又有"减",同一动作必然两副面孔(P0-1) |
-| I5 | **`kind` 描述行为**:`dialog` = 需要用户输入/选择才能完成;`toggle` = 有勾选态;`action` = 立即完成。`kind` 与 `asks` 不一致时显式写 `asks` | P0-2 / P0-3 都是 kind 用错 |
+| I3 | **文案里不出现 `…`**(U+2026),也不出现 `...`(三个点)。菜单面与 canonical 是同一份裸文案,没有「渲染层追加」这一步 | 用户要求全应用零省略号;要输入与否由 `kind` 与菜单结构表达 |
+| I4 | **不允许任何「加/剥」省略号的分支**。`menuLabelOf()` 只取 canonical;`menubar.js`/`native-menu.js` 里也不得出现 `replace(/…$/, '')` | 有"加"又有"减",同一动作必然两副面孔(P0-1) |
+| I5 | **`kind` 描述行为**:`dialog` = 需要用户输入/选择才能完成;`toggle` = 有勾选态;`action` = 立即完成。`kind` 只影响执行与禁用逻辑,不影响文案 | P0-2 / P0-3 都是 kind 用错 |
 | I6 | **HTML 里的动作名只有 `data-title` 一处**,格式恒为 `canonical(%1)`,`%1` 由 `data-accel` 填键位;不再出现第二个 `title=` 里写动作名 | P2-5 的第五份副本 |
 
 ### 1.2 渲染接口(实施任务需落地的唯一 API 变化)
 
 ```js
 // commands.js
-function asksForInput(command, ctx) {
-  if (typeof command.asks === 'function') return !!command.asks(ctx);
-  if (typeof command.asks === 'boolean') return command.asks;
-  return (command.kind || (command.checked ? 'toggle' : 'action')) === 'dialog';
-}
-
-/// 菜单面用的文案:canonical + 需要输入时补一个 …(U+2026)。
+/// 菜单面用的文案:与命令面板、设置页、按钮提示同一份 canonical。
 export function menuLabelOf(id, ctx) {
   const command = commands.get(id);
   if (!command) return id;
-  const label = evaluate(command.label, ctx) || '';
-  return label && asksForInput(command, ctx) ? label + '…' : label;
+  return evaluate(command.label, ctx) || '';
 }
 ```
 
-- `commandState(id, ctx).label` 改为返回**裸 canonical**(不再补 `…`),因此 `listCommands()` 天然干净,命令面板与设置页自动不再泄漏省略号(P0-5)。
+- `commandState(id, ctx).label` 与 `menuLabelOf()` 现在返回同一份裸 canonical;`listCommands()`、命令面板、设置页、菜单面全部零省略号(P0-5)。
 - 菜单构造方(`commandMenuItem`、`native-menu.js` 的 `textOf`、`menubar.js`)一律走 `menuLabelOf`。
 - `native-menu.js` 的 `toAccelerator('cmd+1..9')` 仍返回 `''`(原生菜单不支持范围键),这是允许的:范围键位由 webview 全局分发,见 S9。
 
@@ -70,44 +65,34 @@ export function menuLabelOf(id, ctx) {
 
 ## 2. 规则 E —— 省略号
 
-**E1 字符**:省略号是单个 U+2026(`…`)。全库不得用 `...` 表示省略号。标签源码里不得出现 `…`(由 I3 保证)。
+**E1 字符**:全应用不再使用省略号表达「会弹对话框」。文案里不得出现 `…`(U+2026),也不得出现 `...`(三个点);`…` 只保留在两类非菜单文案里:
 
-**E2 判定(唯一标准)**:动作在开始执行后、结果落地前,**必须由用户提供数据或做出选择**才能继续 → 带 `…`。具体只有三类:
+1. 输入框 `placeholder`(`搜索主机…`、`在终端中查找…`)—— 占位提示不是动作名;
+2. 进行中/等待态提示(`连接中…`、`进行中…`、`同步中…`)—— 描述状态而非动作。
 
-| 类 | 特征 | 例子 |
-| --- | --- | --- |
-| E2-a 文本/表单 | 弹窗或行内输入框要用户打字 | 重命名标签、新建主机、编辑主机、导入主机、导出主机、批量执行、端口转发、重命名分组、权限、管理书签、管理模型、新建文件夹 |
-| E2-b 选择目标是流程的一步 | 弹出菜单只是**多步命令的第一步**,选完才真正开始执行 | 广播输入(先选会话)、下载(先选保存位置)、复制到(先选会话+目录) |
-| E2-c 打开可操作窗口 | 打开一个"要在里面做事"的窗口(设置/管理面板),不是"只读一眼" | 设置、命令面板、命令历史、常用命令、主机库、主机指纹 |
+**E2 判定(唯一标准)**:菜单、命令面板、按钮提示一律取注册表里的裸 canonical,**不看动作是否会要用户输入**。原来「会填/会选 → 带 `…`」的三类(E2-a 文本/表单、E2-b 选择目标是流程的第一步、E2-c 打开可操作窗口)全部作废:动作语义由 `kind`(`dialog`/`toggle`/`action`)与菜单结构表达,不由文案后缀预告。
 
-**E3 不触发(必须是硬清单,不许类推)**:
-1. 立即执行且无需数据的动作:清屏、分屏、新增文件分屏、整理标签分屏、放大/还原窗格、在文件夹中显示最近下载、打开日志文件夹、复制、粘贴、全选、复制名称/路径/地址、重新连接、克隆主机、切换到已有标签、新建标签、关闭类。
-2. 开关类(kind `toggle`,带 `✓`):主机侧栏、AI 助手、只读模式、会话日志、紧凑列表、标签平铺、**所有 toggle 一律不带 `…`**。
-3. 就地弹出的**列表菜单就是动作本身**,点开即选、点掉即消失,没有第二步:全部标签、书签下拉、AI 模型/对话/主机/执行模式下拉、移动到分组的目录列表。
-4. **纯信息窗口**:只有一个关闭按钮、不需要用户做任何决定 —— 目前唯一一例是「关于 NebulaShell」。这是 `关于` 不带 `…` 的正式依据(P0-3),不允许再新增此类例外。
-5. **一次性确认(是/否)**:删除、删除分组、断开连接、关闭窗口、退出。确认框不是"要输入",按 P2-4 的结论**不加 `…`**,也**不允许**因为"有时会弹确认"而给标签加 `…`(标签必须与状态无关,E4)。
+**E3 唯一来源**:文案只有注册表一份(`registerCommand(id, { label })`);菜单面由 `menuLabelOf()` 取同一份,命令面板/设置页取 `commandState().label`,两者逐字相同。任何「加省略号」「剥省略号」的渲染层分支都不允许存在(I4)。
 
-> E2-b 与 E3-3 的分界:**菜单是过程**还是**菜单是目的地**。`广播输入` 选完会话才进入广播(过程,带 `…`);`全部标签` 选中即完成(目的地,不带 `…`)。
-
-**E4 状态无关性**:同一个命令 id 的 canonical 文案里不得出现 `…`;`…` 的有无只允许随 `asks` 变化,而 `asks` 默认是静态的。全库只有 **一个** 命令声明的 `asks` 随上下文变化:`tools.broadcast`(选择菜单态才带 `…`)。
+**E4 状态无关性**:同一个命令 id 的文案在任何状态下都不含 `…`;唯一随状态变化的是 `tools.broadcast`(广播中输入「停止广播」),变体见 N5。
 
 **E5 三个显示面**:
 
 | 显示面 | 文案来源 | 是否带 `…` |
 | --- | --- | --- |
-| macOS 菜单栏、PC 菜单栏、右键/下拉菜单、AI 面板菜单 | `menuLabelOf(id, ctx)` | 是,按 asks |
-| 命令面板(命令行)、设置页快捷键表(行名) | `commandState().label`(裸) | 否 |
-| 按钮 tooltip / `aria-label` | `canonical(%1)`,不带 `…` | 否 |
+| macOS 菜单栏、PC 菜单栏、右键/下拉菜单、AI 面板菜单 | `menuLabelOf(id, ctx)` | 否 |
+| 命令面板(命令行)、设置页快捷键表(行名) | `commandState().label` | 否 |
+| 按钮 tooltip / `aria-label` | `canonical(%1)` | 否 |
 
 **E6 菜单标题(分组标题)不带 `…`**:分组标题不是动作(例:`终端菜单`、`标签菜单`、`文件操作`、`移动到分组`、`布局`)。
 
-**E7 44 条命令的判定结果**(实施时照抄,不需再判):
+**E7 零省略号后的判定结果**:
 
-**带 `…` 的 15 条**:`palette.open`、`settings.open`、`tab.rename`、`session.history`、`tools.snippets`、`session.search`、`hosts.library`、`settings.fingerprints`、`host.new`、`cloud.import`、`hosts.import`、`hosts.export`、`tools.forwards`、`tools.batch`、`tools.broadcast`(仅选择菜单态)。
+- 注册表里的命令(PC 主菜单 44 条、macOS 菜单栏 42 条)**全部不带 `…`**,包括原来带 `…` 的 `palette.open`、`settings.open`、`tab.rename`、`session.history`、`tools.snippets`、`session.search`、`hosts.library`、`settings.fingerprints`、`host.new`、`cloud.import`、`hosts.import`、`hosts.export`、`tools.forwards`、`tools.batch`、`tools.broadcast`。
+- `kind: 'dialog'` 的集合不再与「带 `…`」绑定,判据改由 `tests/menu-conventions.data.mjs` 的 `DIALOGS` 表提供(`tests/menu-conventions.test.mjs` 断言 `kind` 与它一致)。
+- `index.html` 里的按钮文案同步收紧:`选择文件`、`移动到`、`批量标签`、`打开本地`、`更改`、`管理模型` 都不再带 `…`。
 
-**不带 `…` 的 29 条**:其余全部,包括 `app.about`(E3-4)、`tabs.list`(E3-3)、`session.disconnect`/`window.close`/`app.quit`(E3-5)、`window.fullscreen`、`files.revealLastDownload`、`session.log.folder`、`view.hostDensity`、`panel.sidebar`、`panel.ai`、`ai.newThread`、`ai.cycleEffort`、`workspace.tile`、`term.*`、`pane.*`、`tab.new`、`tab.file.add`、`session.clear`、`session.reconnect`、`session.readonly`、`session.log`、`session.diagnose`、`workspace.close`。
-
-> 与现状的净变化:去掉 `tabs.list` 的 `…`(P0-2);`tools.broadcast` 的 `…` 改由渲染层给(P0-4);其余 14 条的 `…` 保持不变。新增带 `…` 的静态项只有 `新建文件夹…`(sftp)与 `管理模型…`(AI 模型下拉),因为它们同样是"点了要你填/进设置改"。
+> 2026-12-13(`t_aadd95de`)之前的本文版本规定「菜单面按 asks 追加一个 U+2026」,该规则已整体作废;组件内右键菜单里尚未清理的静态文案(如 `重命名分组…`、`下载(3 项)…`)属于同一批遗留,由后续卡片按本节的零省略号目标清理。
 
 ---
 
@@ -173,7 +158,7 @@ export function menuLabelOf(id, ctx) {
 
 **G1 主菜单结构(0.11.0 起,唯一来源 `src/shared/menu-spec.js`)**:
 
-- **macOS 原生菜单栏(7 栏,Apple HIG)**:顺序固定为 `NebulaShell / 文件 / 编辑 / 视图 / 会话 / 主机 / 帮助`,`MAC_MENU_SPEC` 共 **41 条唯一命令**。原独立的「窗口」栏(最小化/缩放/全部置于顶层等低频系统项)合入「视图」,该栏保留 `role: 'window'` 以走 AppKit 的窗口菜单合并语义;系统预定义项(Undo/Redo/Cut/Copy/Paste/SelectAll/进入全屏/Services/窗口项)承担的动作不再重复声明同名命令;`palette.open` 只在「帮助」出现一次;AI 面板内的微操作(`ai.newThread` / `ai.cycleEffort`)不进原生菜单;「文件」栏保留 `tab.file.add`(新增文件分屏)兼容路径。
+- **macOS 原生菜单栏(7 栏,Apple HIG)**:顺序固定为 `NebulaShell / 文件 / 编辑 / 视图 / 会话 / 主机 / 帮助`,`MAC_MENU_SPEC` 共 **42 条唯一命令**。原独立的「窗口」栏(最小化/缩放/全部置于顶层等低频系统项)合入「视图」,该栏保留 `role: 'window'` 以走 AppKit 的窗口菜单合并语义;系统预定义项(Undo/Redo/Cut/Copy/Paste/SelectAll/进入全屏/Services/窗口项)承担的动作不再重复声明同名命令;「前置全部窗口」不再用系统预定义项(`arrangeInFront:` 不会把最小化到 Dock 的窗口还原),改由命令 `window.bringAllToFront` 走原生 `nebula_bring_all_windows_to_front`(逐个 `unminimize` → `show` → `set_focus`);`palette.open` 只在「帮助」出现一次;AI 面板内的微操作(`ai.newThread` / `ai.cycleEffort`)不进原生菜单;「文件」栏保留 `tab.file.add`(新增文件分屏)兼容路径。
 - **Windows/Linux 收拢式主菜单(Logo 下拉)**:`PC_MENU_SPEC` 共 **44 条唯一命令,整棵树严格零重复**。一级**严格 7 项**(硬门禁 `menuRootCount(PC_SPEC) === 7`):5 个领域子菜单 `工作区与分屏 / 终端与会话 / 主机与连接 / 效率工具 / 视图与面板` → `设置…` 一级直达 → `更多 ▸`(关于 / 检查更新 / 唯一 `退出 NebulaShell`)。高频动作不进一级列表,而是渲染成下拉顶部的 **4 枚快捷芯片**(`PC_QUICK_ACTIONS`:`新建标签 / 新增文件分屏 / 新建主机 / 命令面板`),1 击直达、不占一级名额、也不构成命令的第二归属(每枚芯片指向的命令本来就在树里,`tests/menu-conventions.test.mjs` 逐个断言)。`menubar.js` 只做声明树的纯映射(按节点类型产出命令项 / 分隔线 / 子菜单),不手写任何一条菜单项,也不额外拼接 `app.quit`;`menubarSnapshot()` 直接观测这棵真实渲染树。
 - **右键菜单固定 5 组(M3)**:`① 常用编辑 → ② 文件操作 → ③ 视图/分屏 → ④ 复制/移动 → ⑤ 高级/危险操作`,顺序与组名唯一来源 `CTX_GROUPS`;空组由 `ctxSections()` 整组丢弃(不留孤立分隔线),组间恰好一条 `{ sep: true }`/`'-'`,单组 ≤ 5 项,首屏无分组项数为 0。标签页右键与终端右键的一级首屏直接暴露 `新增文件分屏` 与 `分屏`(不再藏进二级子菜单),`RDP 分屏 / 平铺 / 整理 / 放大` 等低频项进「③ 视图/分屏」的二级「分屏与布局 ▸」。所有右键项一律带 Lucide 图标、tooltip 与 keywords(键盘/拼音检索)。
 - **平台差异只有条目归属**,不再有 `only: 'pc'` 的重复声明:复制/粘贴/全选/全屏在 Windows·Linux 是命令(`term.copy`、`term.paste`、`term.selectAll`、`window.fullscreen`),在 macOS 由系统预定义项承担;`window.close` 只在 macOS 菜单。

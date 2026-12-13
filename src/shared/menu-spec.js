@@ -61,8 +61,9 @@ export const PC_MENU_SPEC = [
 ];
 
 /// macOS 7 栏菜单栏(Apple HIG)。系统预定义项承担撤销/剪切/拷贝/粘贴/全选与全屏,
-/// 原「窗口」栏的最小化/缩放/前置全部窗口合入「视图」;命令面板只保留「帮助」一处,
-/// AI 面板内的微操作不进原生菜单。
+/// 原「窗口」栏的最小化/缩放合入「视图」;「前置全部窗口」不能再用系统预定义项
+/// (arrangeInFront: 不会把最小化到 Dock 的窗口还原),改走命令 window.bringAllToFront。
+/// 命令面板只保留「帮助」一处,AI 面板内的微操作不进原生菜单。
 export const MAC_MENU_SPEC = [
   { submenu: 'NebulaShell', items: [
     cmd('app.about'), cmd('app.checkUpdate'), SEP,
@@ -87,7 +88,7 @@ export const MAC_MENU_SPEC = [
     cmd('tabs.list'), cmd('workspace.tile'), cmd('pane.reflow'), cmd('pane.zoom'), SEP,
     pre('Fullscreen', '进入全屏'), SEP,
     pre('Minimize', '最小化'), pre('Maximize', '缩放'), SEP,
-    pre('BringAllToFront', '前置全部窗口'),
+    cmd('window.bringAllToFront'),
   ] },
   { submenu: '会话', items: [
     cmd('session.reconnect'), cmd('session.disconnect'), SEP,

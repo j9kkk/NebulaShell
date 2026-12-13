@@ -1,21 +1,24 @@
-// docs/menu-conventions.md 的可执行摘要:改名表(§6)、省略号判定(§2 E7)、
+// docs/menu-conventions.md 的可执行摘要:改名表(§6)、对话类动作表(§2 E7)、
 // 键位终态表(§7.1)。回归测试(tests/menu-conventions.test.mjs)与渲染验收脚本
 // (reports/menu-verify-2026-11-02/verify.mjs)共用这一份,避免两边各写一张表。
 
-// id → [canonical 文案, 菜单面是否追加「…」]
+// id → [canonical 文案, 菜单面是否追加「…」]。
+// 第二列现在恒为 false:全应用菜单文案零省略号,只留作与旧规范对齐的占位,
+// 真正的「是否弹对话框」判据是 DIALOGS(下面)。
 export const CONVENTIONS = {
-  'palette.open': ['命令面板', true],
-  'settings.open': ['设置', true],
+  'palette.open': ['命令面板', false],
+  'settings.open': ['设置', false],
   'app.about': ['关于 NebulaShell', false],
-  'app.checkUpdate': ['检查更新', true],
+  'app.checkUpdate': ['检查更新', false],
   'window.close': ['关闭窗口', false],
   'app.quit': ['退出 NebulaShell', false],
   'window.fullscreen': ['全屏', false],
+  'window.bringAllToFront': ['前置全部窗口', false],
   'term.copy': ['复制', false],
   'term.paste': ['粘贴', false],
   'term.selectAll': ['全选', false],
   'tab.new': ['新建标签', false],
-  'tab.rename': ['重命名标签', true],
+  'tab.rename': ['重命名标签', false],
   'pane.split': ['分屏', false],
   'tab.file.add': ['新增文件分屏', false],
   'files.revealLastDownload': ['在文件夹中显示最近下载', false],
@@ -28,30 +31,39 @@ export const CONVENTIONS = {
   'panel.monitor': ['主机监控', false],
   'ai.newThread': ['新建 AI 对话', false],
   'ai.cycleEffort': ['切换思考强度', false],
-  'session.history': ['命令历史', true],
-  'tools.snippets': ['常用命令', true],
-  'session.search': ['在终端中查找', true],
+  'session.history': ['命令历史', false],
+  'tools.snippets': ['常用命令', false],
+  'session.search': ['在终端中查找', false],
   'session.clear': ['清屏', false],
   'session.reconnect': ['重新连接', false],
   'session.disconnect': ['断开连接', false],
   'session.readonly': ['只读模式', false],
   'session.log': ['会话日志', false],
   'session.log.folder': ['打开日志文件夹', false],
-  'session.replay': ['回放录像', true],
+  'session.replay': ['回放录像', false],
   'session.record': ['开始录像', false],
   'session.diagnose': ['用 AI 诊断报错', false],
-  'tools.broadcast': ['广播输入', true],
-  'tools.batch': ['批量执行', true],
-  'tools.forwards': ['端口转发', true],
-  'host.new': ['新建主机', true],
-  'cloud.import': ['从云导入', true],
-  'hosts.import': ['导入主机', true],
-  'hosts.export': ['导出主机', true],
-  'settings.fingerprints': ['主机指纹', true],
-  'hosts.library': ['主机库', true],
+  'tools.broadcast': ['广播输入', false],
+  'tools.batch': ['批量执行', false],
+  'tools.forwards': ['端口转发', false],
+  'host.new': ['新建主机', false],
+  'cloud.import': ['从云导入', false],
+  'hosts.import': ['导入主机', false],
+  'hosts.export': ['导出主机', false],
+  'settings.fingerprints': ['主机指纹', false],
+  'hosts.library': ['主机库', false],
   'view.hostDensity': ['紧凑列表', false],
   'panel.ai': ['AI 助手', false],
 };
+
+// 对话类动作(kind: 'dialog'):需要用户输入或选择才能完成。只用于校验 kind 与
+// 实际行为一致 —— 菜单文案不再据它追加「…」(全应用零省略号)。
+export const DIALOGS = [
+  'app.checkUpdate', 'cloud.import', 'host.new', 'hosts.export', 'hosts.import',
+  'hosts.library', 'palette.open', 'session.history', 'session.replay', 'session.search',
+  'settings.fingerprints', 'settings.open', 'tab.rename', 'tools.batch',
+  'tools.forwards', 'tools.snippets',
+];
 
 // 动态文案白名单(N5):canonical + 允许的变体
 export const DYNAMIC = {
