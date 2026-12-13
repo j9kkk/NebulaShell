@@ -924,13 +924,163 @@
           <button id="settings-tab-keys" class="settings-tab" type="button" role="tab" data-section="keys" aria-controls="settings-sec-keys"><span class="mi" data-icon="keyboard"></span><span>快捷键</span></button>
         </nav>
         <section id="settings-sec-terminal" class="settings-sec" role="tabpanel" data-section="terminal" aria-labelledby="settings-tab-terminal">
+          <!-- 顶部固定:实时终端预览(滚动内容从它下方穿过,预览始终可见) -->
+          <div id="term-preview-wrap" class="term-preview-wrap">
+            <div class="term-preview-bar">
+              <span class="term-preview-title">
+                <span class="mi" data-icon="terminal"></span>
+                <strong id="term-preview-name">跟随外观</strong>
+                <span id="term-preview-meta" class="term-preview-meta">· 系统默认等宽 · 13px</span>
+              </span>
+              <span id="term-contrast-badge" class="term-contrast-badge" data-level="ok">对比度 13.4:1 · 清晰</span>
+            </div>
+            <div id="term-preview-screen" class="term-preview-screen" aria-label="终端主题实时预览">
+              <div class="tp-line"><span class="tp-user">joker@prod</span> <span class="tp-path">~/nebula-shell</span> <span class="tp-git">git:(main)</span> $ ls -la</div>
+              <div class="tp-line"><span class="tp-dim">drwxr-xr-x</span>  <span class="tp-dir">src/</span>  <span class="tp-exec">build.sh*</span>  <span class="tp-link">latest -&gt; dist</span></div>
+              <div class="tp-line"><span class="tp-warn">[WARN]</span> 连接池负载 85%  <span class="tp-err">[ERR]</span> TLS 握手超时</div>
+              <div class="tp-line">$ <span class="tp-sel">echo "Hello NebulaShell"</span><span class="tp-cursor"> </span></div>
+              <div class="tp-line">$ docker compose <span class="tp-ghost">up -d --build</span><span class="tp-ghost-hint">[→ 采纳]</span></div>
+            </div>
+          </div>
+
+          <!-- 应用外观:只管窗口 chrome 与原生标题栏 -->
+          <div class="term-appearance-row" id="term-appearance-row">
+            <span class="term-sec-label">应用外观</span>
+            <div class="term-appearance-ctrl">
+              <div id="term-appearance-slider" class="segmented-slider" role="radiogroup" aria-label="应用外观" data-value="nebula">
+                <span class="segmented-thumb"></span>
+                <button class="segmented-item active" type="button" role="radio" data-value="nebula" aria-checked="true">星云暗</button>
+                <button class="segmented-item" type="button" role="radio" data-value="light" aria-checked="false">日蚀亮</button>
+              </div>
+              <span class="term-inline-hint">仅控制窗口与标题栏</span>
+            </div>
+          </div>
+
+          <!-- 终端配色:跟随应用 + 9 套经典预设 + 自定义 -->
+          <div class="term-palette-section">
+            <div class="term-palette-head">
+              <div class="term-palette-title-wrap">
+                <span class="term-palette-title">终端配色</span>
+                <span id="term-palette-badge" class="term-mode-badge">跟随外观</span>
+              </div>
+              <div class="term-palette-actions">
+                <button id="btn-palette-clone" class="btn small" type="button"><span class="mi" data-icon="copyPlus"></span><span>复制为自定义</span></button>
+                <button id="btn-palette-new" class="btn small" type="button"><span class="mi" data-icon="plus"></span><span>新建</span></button>
+                <button id="btn-palette-import" class="btn small" type="button"><span class="mi" data-icon="import"></span><span>导入</span></button>
+                <button id="btn-palette-export" class="btn small" type="button"><span class="mi" data-icon="export"></span><span>导出</span></button>
+              </div>
+            </div>
+
+            <button id="term-preset-follow" class="term-follow-card active" type="button" data-palette-id="follow">
+              <span class="term-follow-left">
+                <span class="term-split-swatch" id="term-follow-swatch"></span>
+                <span class="term-follow-text">
+                  <span class="term-follow-name">跟随应用外观</span>
+                  <span class="term-follow-desc" id="term-follow-desc">当前对应:星云暗</span>
+                </span>
+              </span>
+              <span class="term-check-pill" id="term-follow-check"><span class="mi" data-icon="check"></span><span>使用中</span></span>
+            </button>
+
+            <div id="term-preset-grid" class="term-preset-grid" role="radiogroup" aria-label="经典终端配色预设"></div>
+
+            <div id="term-custom-wrap" class="term-custom-wrap">
+              <div class="term-custom-head">
+                <span class="term-custom-title" id="term-custom-count-lbl">自定义主题 (0)</span>
+              </div>
+              <div id="term-custom-empty" class="term-custom-empty">暂无自定义主题,可点击上方「复制为自定义」「新建」或「导入」创建。</div>
+              <div id="term-custom-grid" class="term-custom-grid hidden"></div>
+            </div>
+
+            <!-- 16 色可视化编辑器(默认折叠) -->
+            <div id="term-theme-editor" class="term-subdrawer hidden">
+              <div class="term-subdrawer-head">
+                <div class="term-name-edit-wrap">
+                  <label for="term-custom-name">主题名称</label>
+                  <input id="term-custom-name" type="text" maxlength="32" placeholder="输入自定义主题名称" />
+                </div>
+                <div class="term-palette-actions">
+                  <button id="btn-editor-export" class="btn small" type="button"><span class="mi" data-icon="export"></span><span>导出 JSON</span></button>
+                  <button id="btn-editor-close" class="btn small" type="button">收起</button>
+                </div>
+              </div>
+              <div id="term-editor-contrast-warn" class="term-contrast-warn-banner hidden">
+                <div class="term-contrast-warn-left">
+                  <span class="mi" data-icon="alert"></span>
+                  <span id="term-editor-contrast-text">前景色与背景色对比度不足 4.5:1,长文本阅读可能费力。</span>
+                </div>
+                <button id="btn-fix-contrast" class="btn small" type="button">自动调高对比</button>
+              </div>
+              <div class="term-color-group-lbl">核心界面色(背景 / 前景 / 光标 / 选区)</div>
+              <div id="term-color-core-grid" class="term-color-core-grid"></div>
+              <div class="term-color-group-lbl">标准 ANSI 8 色 (0–7)</div>
+              <div id="term-color-std-grid" class="term-color-ansi-grid"></div>
+              <div class="term-color-group-lbl">高亮 ANSI 8 色 (8–15)</div>
+              <div id="term-color-bright-grid" class="term-color-ansi-grid"></div>
+            </div>
+
+            <!-- 导入抽屉(默认折叠) -->
+            <div id="term-import-drawer" class="term-subdrawer hidden">
+              <div class="term-subdrawer-head">
+                <span class="term-palette-title">导入终端主题</span>
+                <div class="term-palette-actions">
+                  <label class="btn small" for="term-import-file">选择文件<input id="term-import-file" type="file" class="hidden" accept=".json,.yaml,.yml,.toml,.itermcolors" /></label>
+                  <button id="btn-import-close" class="btn small" type="button">收起</button>
+                </div>
+              </div>
+              <div class="term-import-bar">
+                <span class="term-inline-hint">支持 JSON / Base16 YAML / Alacritty TOML·YAML / .itermcolors</span>
+                <div class="term-import-samples">
+                  <button class="term-sample-btn" type="button" data-sample="json">示例 JSON</button>
+                  <button class="term-sample-btn" type="button" data-sample="base16">Base16 YAML</button>
+                  <button class="term-sample-btn" type="button" data-sample="alacritty">Alacritty TOML</button>
+                  <button class="term-sample-btn" type="button" data-sample="itermcolors">.itermcolors</button>
+                </div>
+              </div>
+              <textarea id="term-import-input" class="term-import-textarea" spellcheck="false" placeholder="粘贴 JSON、Base16 YAML、Alacritty TOML/YAML 或 .itermcolors XML 内容..."></textarea>
+              <div id="term-import-preview" class="term-import-preview-bar hidden">
+                <span id="term-import-status">已识别格式</span>
+                <span id="term-import-chips" class="term-import-chips"></span>
+              </div>
+              <div class="term-import-foot">
+                <input id="term-import-name" type="text" maxlength="32" placeholder="导入后的主题名称" />
+                <button id="btn-import-cancel" class="btn small" type="button">取消</button>
+                <button id="btn-import-apply" class="btn primary small" type="button">导入并应用</button>
+              </div>
+            </div>
+
+            <!-- 导出抽屉(默认折叠) -->
+            <div id="term-export-drawer" class="term-subdrawer hidden">
+              <div class="term-subdrawer-head">
+                <span class="term-palette-title" id="term-export-title">导出 JSON</span>
+                <div class="term-palette-actions">
+                  <button id="btn-export-copy" class="btn small" type="button"><span class="mi" data-icon="copy"></span><span>复制 JSON</span></button>
+                  <button id="btn-export-download" class="btn primary small" type="button"><span class="mi" data-icon="download"></span><span>下载文件</span></button>
+                  <button id="btn-export-close" class="btn small" type="button">收起</button>
+                </div>
+              </div>
+              <textarea id="term-export-output" class="term-import-textarea" readonly spellcheck="false"></textarea>
+            </div>
+          </div>
+
           <div class="form-grid">
+            <label for="term-font-preset">终端字体</label>
+            <div class="term-font-cell">
+              <div class="term-font-row">
+                <select id="term-font-preset">
+                  <option value='"SF Mono", Menlo, Consolas, "Liberation Mono", monospace'>系统默认等宽（SF Mono / Menlo / Consolas）</option>
+                  <option value='"JetBrainsMono Nerd Font", "JetBrains Mono", monospace'>JetBrains Mono / Nerd Font</option>
+                  <option value='"MesloLGS NF", "MesloLGS Nerd Font", Menlo, monospace'>MesloLGS Nerd Font（Powerlevel10k 推荐）</option>
+                  <option value='"Hack Nerd Font", Hack, monospace'>Hack Nerd Font</option>
+                  <option value='"FiraCode Nerd Font", "Fira Code", monospace'>Fira Code / Nerd Font</option>
+                  <option value='"CaskaydiaCove Nerd Font", "Cascadia Code", Consolas, monospace'>Cascadia Code / Nerd Font</option>
+                  <option value="__custom__">自定义字体栈...</option>
+                </select>
+              </div>
+              <input id="term-fontfamily" class="term-font-custom hidden" type="text" placeholder='"JetBrainsMono Nerd Font", "SF Mono", monospace' spellcheck="false" autocomplete="off" />
+              <span class="term-font-tip">提示:推荐安装 Nerd Font(如 MesloLGS NF / JetBrainsMono NF)以完整显示 Powerline 与 Git 图标。</span>
+            </div>
             <label for="term-fontsize">字号</label><input id="term-fontsize" type="number" min="10" max="20" value="13" />
-            <label for="term-theme">配色主题</label>
-            <select id="term-theme">
-              <option value="nebula">星云暗（默认）</option>
-              <option value="light">日蚀亮</option>
-            </select>
             <label for="term-scrollback">回滚行数</label><input id="term-scrollback" type="number" min="1000" max="20000" step="1000" value="2000" />
             <label for="term-inlinesuggest">行内补全</label>
             <label class="switch" for="term-inlinesuggest">
@@ -944,8 +1094,9 @@
               <button id="btn-term-tempdir-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择缓存目录"><span class="mi" data-icon="folder"></span></button>
             </div>
           </div>
-          <p class="muted small-note">全部即时生效（回滚行数会重建现有会话的缓冲区）。「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。</p>
+          <p class="muted small-note">外观与配色切换即时预览；回滚行数保存后重建缓冲区。「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。「取消」自动回滚未保存的更改。</p>
           <div class="modal-actions">
+            <span class="modal-foot-hint" id="term-draft-status">未修改</span>
             <button id="btn-term-cancel" class="btn">取消</button>
             <button id="btn-term-save" class="btn primary">保存</button>
           </div>

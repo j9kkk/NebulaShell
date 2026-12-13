@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { THEMES, TERM_THEMES, termTheme, applyTheme, v } from '../src/modules/theme.js';
+import { THEMES, TERM_PALETTES, TERM_COLOR_KEYS, TERM_FALLBACK_COLORS, FOLLOW_PALETTE_ID, findTermPalette, resolveTermTheme, termTheme, applyTheme, v } from '../src/modules/theme.js';
 
 test('THEMES 提供标准的两套主题定义', () => {
   assert.equal(THEMES.length, 2);
@@ -119,4 +119,46 @@ test('style.css 包含完整的两套主题定义与核心语义变量', async (
     const matches = css.match(new RegExp(token.replace(':', '\\:'), 'g')) || [];
     assert.ok(matches.length >= 2, `变量 ${token} 必须在全部两套主题中定义 (当前出现 ${matches.length} 次)`);
   }
+});
+
+test('TERM_PALETTES 提供 9 套高对比经典预设(follow 由外观派生,不在表里)', () => {
+  assert.equal(TERM_PALETTES.length, 9);
+  assert.deepEqual(
+    TERM_PALETTES.map((p) => p.id),
+    ['dracula', 'tokyo-night', 'gruvbox-dark', 'gruvbox-light', 'solarized-dark', 'solarized-light', 'one-dark', 'nord', 'catppuccin-mocha'],
+  );
+  assert.equal(FOLLOW_PALETTE_ID, 'follow');
+  // 每套预设 21 键齐全:背景/前景/光标/光标强调/选区 + 16 色,且都是合法色值
+  for (const preset of TERM_PALETTES) {
+    for (const key of TERM_COLOR_KEYS) {
+      const value = preset.colors[key];
+      assert.ok(typeof value === 'string' && value.length > 0, `${preset.id}.${key} 缺失`);
+      assert.match(value, /^(#[0-9a-f]{3,8}|rgba?\([^)]*\))$/, `${preset.id}.${key} 不是合法色值: ${value}`);
+    }
+    assert.equal(Object.keys(preset.colors).length, 21, `${preset.id} 应恰好 21 个色键`);
+  }
+  assert.equal(findTermPalette('nord').name, 'Nord');
+  assert.equal(findTermPalette('nope'), null);
+});
+
+test('resolveTermTheme:follow 跟随应用外观,预设/自定义各取各的,未知 id 回落 follow', () => {
+  // follow:应用外观换深浅,终端配色跟着换
+  assert.deepEqual(resolveTermTheme('follow', 'nebula', []), termTheme('nebula'));
+  assert.deepEqual(resolveTermTheme('follow', 'light', []), termTheme('light'));
+  // 预设:与应用外观无关,深色外观下也能选 Solarized Light
+  const solar = resolveTermTheme('solarized-light', 'nebula', []);
+  assert.equal(solar.background, findTermPalette('solarized-light').colors.background);
+  assert.deepEqual(resolveTermTheme('solarized-light', 'light', []), solar);
+  // 自定义主题:整份照用,缺的键由预设兜底且 bright* 回落同名标准色
+  const custom = [{ id: 'c1', name: '夜航', kind: 'dark', colors: { background: '#010203', foreground: '#fefefe', red: '#ff0000' } }];
+  const r = resolveTermTheme('c1', 'light', custom);
+  assert.equal(r.background, '#010203');
+  assert.equal(r.red, '#ff0000');
+  // 缺的键由当前外观基准补齐(保留浅色外观里的亮红,而不是把它变成和 red 一样的红):
+  // 导入路径在解析阶段就已把 21 键补全(theme-io.fillMissingTermColors),
+  // 这里的兜底只服务手写缺键的 JSON,宁可少改也不要把两档色挤成同一色。
+  assert.equal(r.blue, termTheme('light').blue);
+  assert.equal(r.brightRed, termTheme('light').brightRed);
+  // 未知 id:回落到 follow(而不是继续用上一个主题)
+  assert.deepEqual(resolveTermTheme('deleted-theme', 'light', custom), termTheme('light'));
 });

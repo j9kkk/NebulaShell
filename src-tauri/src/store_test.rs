@@ -87,6 +87,130 @@ fn settings_roundtrip_and_clamp() {
     assert_eq!(s["ai"]["apiKeyLen"], json!(17));
 }
 
+/// 终端主题系统(2026-12-14):配色/字体/自定义主题写读全链路 + 非法输入清洗。
+#[test]
+fn terminal_theme_roundtrip_and_validation() {
+    let store = tmp_store("term-theme");
+    // 默认:跟随应用外观、系统等宽、无自定义主题
+    let s = store.get_settings();
+    assert_eq!(s["terminal"]["palette"], json!("follow"));
+    assert_eq!(s["terminal"]["fontFamily"], json!(""));
+    assert_eq!(s["terminal"]["customThemes"], json!([]));
+    // 一份完整的自定义主题(选区带 alpha,必须原样保留)
+    let theme = json!({
+        "id": "custom-ab12cd", "name": "夜航", "kind": "dark",
+        "colors": {
+            "background": "#16161E", "foreground": "#C8D3F5",
+            "cursor": "#82AAFF", "cursorAccent": "#282A36",
+            "selectionBackground": "rgba(130,170,255,0.32)",
+            "black": "#1F2335", "red": "#FF757F", "green": "#C3E88D", "yellow": "#FFC777",
+            "blue": "#82AAFF", "magenta": "#C099FF", "cyan": "#86E1FC", "white": "#828BB8",
+            "brightBlack": "#444A73", "brightRed": "#FF966C", "brightGreen": "#C3E88D",
+            "brightYellow": "#FFC777", "brightBlue": "#82AAFF", "brightMagenta": "#C099FF",
+            "brightCyan": "#86E1FC", "brightWhite": "#C8D3F5"
+        }
+    });
+    let s = store
+        .save_settings(&json!({
+            "terminal": {
+                "palette": "custom-ab12cd",
+                "fontFamily": "\"JetBrainsMono Nerd Font\", Menlo, monospace",
+                "customThemes": [theme.clone(), theme.clone()],
+            }
+        }))
+        .unwrap();
+    assert_eq!(s["terminal"]["palette"], json!("custom-ab12cd"));
+    assert_eq!(
+        s["terminal"]["fontFamily"],
+        json!("\"JetBrainsMono Nerd Font\", Menlo, monospace")
+    );
+    let kept = s["terminal"]["customThemes"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "同 id 的自定义主题只留一条");
+    // 色值统一小写,rgba 选区保留原样(不能被 hex 化丢掉 alpha)
+    assert_eq!(kept[0]["colors"]["background"], json!("#16161e"));
+    assert_eq!(
+        kept[0]["colors"]["selectionBackground"],
+        json!("rgba(130,170,255,0.32)")
+    );
+    // 落盘后重新加载仍在:重启应用不丢主题
+    let reloaded = Store::load_plain(store.dir.clone()).get_settings();
+    assert_eq!(reloaded["terminal"]["palette"], json!("custom-ab12cd"));
+    assert_eq!(
+        reloaded["terminal"]["customThemes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // 非法 palette 字符整条忽略(保留上一份);字体栈去控制字符并 trim
+    let s = store
+        .save_settings(&json!({
+            "terminal": { "palette": "drop table; --", "fontFamily": "  \"MesloLGS NF\"\n, monospace  " }
+        }))
+        .unwrap();
+    assert_eq!(
+        s["terminal"]["palette"],
+        json!("custom-ab12cd"),
+        "非法字符不进配置"
+    );
+    assert_eq!(
+        s["terminal"]["fontFamily"],
+        json!("\"MesloLGS NF\", monospace")
+    );
+    // 坏主题:缺前景、前景是 CSS 注入 → 整条丢弃;个别非法色格被剔除但主题保留
+    let s = store
+        .save_settings(&json!({
+            "terminal": { "customThemes": [
+                { "id": "broken", "name": "缺前景", "colors": { "background": "#000000" } },
+                { "id": "inject", "name": "注入", "colors": { "background": "#000000", "foreground": "url(javascript:1)" } },
+                { "id": "half", "name": "半份", "colors": { "background": "#111111", "foreground": "#EEEEEE", "red": "not-a-color" } }
+            ]}
+        }))
+        .unwrap();
+    let kept = s["terminal"]["customThemes"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "缺前景与非法前景都丢弃");
+    assert_eq!(kept[0]["id"], json!("half"));
+    assert!(
+        kept[0]["colors"].get("red").is_none(),
+        "非法色格被剔除,不能把原串留给前端"
+    );
+    // 空数组是合法值:用户把自定义主题删光了
+    let s = store
+        .save_settings(&json!({ "terminal": { "customThemes": [] } }))
+        .unwrap();
+    assert_eq!(s["terminal"]["customThemes"], json!([]));
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+/// 老配置文件(只有 fontSize/theme/scrollback/inlineSuggest)升级后要补齐主题三键。
+#[test]
+fn legacy_terminal_settings_get_theme_fields_backfilled() {
+    let dir = std::env::temp_dir().join(format!("nb-legacy-term-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = json!({
+        "version": 1, "hosts": [], "snippets": [], "forwards": [], "bookmarks": [], "history": [],
+        "knownHosts": {},
+        "settings": { "terminal": { "fontSize": 15, "theme": "light", "scrollback": 4000, "inlineSuggest": false } }
+    });
+    std::fs::write(
+        dir.join("nebulashell-config.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    let s = Store::load_plain(dir.clone()).get_settings();
+    assert_eq!(s["terminal"]["fontSize"].as_f64(), Some(15.0), "老值保留");
+    assert_eq!(s["terminal"]["theme"], json!("light"));
+    assert_eq!(
+        s["terminal"]["palette"],
+        json!("follow"),
+        "缺 palette 补 follow"
+    );
+    assert_eq!(s["terminal"]["fontFamily"], json!(""));
+    assert_eq!(s["terminal"]["customThemes"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn ai_request_timeout_is_whitelisted_defaulted_and_clamped() {
     let store = tmp_store("ai-timeout");

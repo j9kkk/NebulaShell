@@ -24,7 +24,7 @@ fn defaults() -> Value {
         "settings": {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
             "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
-            "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true },
+            "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true, "palette": "follow", "fontFamily": "", "customThemes": [] },
             // 会话录制:自动录制默认关;dir 空 = 主目录下 NebulaShell-logs;
             // format: cast(Asciicast 录像,默认,可在回放器里暂停/倍速/跳转) |
             //         text(纯文本,可读可搜) | raw(原始终端流,保留颜色);时间戳仅对 text 生效;
@@ -876,6 +876,20 @@ impl Store {
         }
         if data["settings"]["terminal"].is_null() {
             data["settings"]["terminal"] = defaults()["settings"]["terminal"].clone();
+        }
+        // 终端主题系统(2026-12-14):老配置只有 fontSize/theme/scrollback/inlineSuggest。
+        // 缺 palette 时按 follow 补(跟随应用外观),fontFamily 空 = 系统默认等宽,
+        // customThemes 空数组。显式补键而不是靠读取端兜底:导出/合并/整份读回时才不丢字段。
+        if let Some(t) = data["settings"]["terminal"].as_object_mut() {
+            for (key, fallback) in [
+                ("palette", json!("follow")),
+                ("fontFamily", json!("")),
+                ("customThemes", json!([])),
+            ] {
+                if t.get(key).is_none() {
+                    t.insert(key.to_string(), fallback);
+                }
+            }
         }
         // 双击打开临时目录(2026-10-08):老配置补默认空值 = 用系统临时目录
         if data["settings"]["openTempDir"].is_null() {
@@ -2956,6 +2970,80 @@ impl Store {
         Some(out)
     }
 
+    /// 终端调色板里合法的一格颜色:`#rgb`/`#rrggbb`/`#rrggbbaa` 或 `rgb(...)`/`rgba(...)`。
+    /// 这些值会被前端原样交给 xterm(options.theme) 再写进 canvas 与内联样式,
+    /// 所以后端只放行这两种形态,并且一律小写、去掉首尾空白。
+    fn clean_term_color(raw: &str) -> Option<String> {
+        let s = raw.trim();
+        if let Some(hex) = s.strip_prefix('#') {
+            let ok =
+                matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
+            return ok.then(|| s.to_ascii_lowercase());
+        }
+        let lower = s.to_ascii_lowercase();
+        let call = lower.starts_with("rgba(") || lower.starts_with("rgb(");
+        if call && lower.ends_with(')') && lower.len() <= 40 {
+            let open = lower.find('(')?;
+            let inner = &lower[open + 1..lower.len() - 1];
+            let ok = !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == ' ' || c == '%');
+            return ok.then(|| lower);
+        }
+        None
+    }
+
+    /// 自定义终端主题:白名单色键 + 每格颜色校验,背景/前景缺一不可。
+    /// 非法项整条丢弃(返回 None),由调用方过滤,避免半个主题进配置。
+    fn sanitize_custom_theme(item: &Value) -> Option<Value> {
+        const COLOR_KEYS: [&str; 21] = [
+            "background",
+            "foreground",
+            "cursor",
+            "cursorAccent",
+            "selectionBackground",
+            "black",
+            "red",
+            "green",
+            "yellow",
+            "blue",
+            "magenta",
+            "cyan",
+            "white",
+            "brightBlack",
+            "brightRed",
+            "brightGreen",
+            "brightYellow",
+            "brightBlue",
+            "brightMagenta",
+            "brightCyan",
+            "brightWhite",
+        ];
+        let id = item.get("id")?.as_str()?.trim();
+        let name = item.get("name")?.as_str()?.trim();
+        if id.is_empty() || id.len() > 48 || name.is_empty() || name.len() > 32 {
+            return None;
+        }
+        let colors = item.get("colors")?.as_object()?;
+        let mut cleaned = serde_json::Map::new();
+        for key in COLOR_KEYS {
+            if let Some(raw) = colors.get(key).and_then(Value::as_str) {
+                if let Some(token) = Self::clean_term_color(raw) {
+                    cleaned.insert(key.to_string(), json!(token));
+                }
+            }
+        }
+        if !cleaned.contains_key("background") || !cleaned.contains_key("foreground") {
+            return None;
+        }
+        let kind = match item.get("kind").and_then(Value::as_str) {
+            Some("light") => "light",
+            _ => "dark",
+        };
+        Some(json!({ "id": id, "name": name, "kind": kind, "colors": cleaned }))
+    }
+
     pub fn save_settings(&self, patch: &Value) -> Result<Value, String> {
         let session_log = Self::sanitize_session_log_patch(patch)?;
         let keybindings = Self::sanitize_keybindings_patch(patch);
@@ -2993,6 +3081,36 @@ impl Store {
             // 行内 Ghost Text 补全(默认开):只有一个布尔,不做额外校验
             if let Some(v) = t.get("inlineSuggest").and_then(|v| v.as_bool()) {
                 term["inlineSuggest"] = json!(v);
+            }
+            // 终端配色:follow / 内置预设 id / 自定义主题 id。后端不认识预设表
+            // (它属于前端注册表),这里只卡字符集与长度;未知 id 前端会回落 follow。
+            if let Some(v) = t.get("palette").and_then(Value::as_str) {
+                let id = v.trim();
+                let ok = !id.is_empty()
+                    && id.len() <= 48
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if ok {
+                    term["palette"] = json!(id);
+                }
+            }
+            // 字体栈:去掉控制字符、限 200 字符。空串 = 系统默认等宽(前端自己兜底)。
+            if let Some(v) = t.get("fontFamily").and_then(Value::as_str) {
+                let stack: String = v.chars().filter(|c| !c.is_control()).take(200).collect();
+                term["fontFamily"] = json!(stack.trim());
+            }
+            // 自定义主题:逐条校验,坏条目丢弃;空数组是合法值(用户删光了自定义主题)。
+            if let Some(arr) = t.get("customThemes").and_then(Value::as_array) {
+                let mut kept: Vec<Value> = Vec::new();
+                for item in arr.iter().take(32) {
+                    if let Some(theme) = Self::sanitize_custom_theme(item) {
+                        if kept.iter().all(|e| e["id"] != theme["id"]) {
+                            kept.push(theme);
+                        }
+                    }
+                }
+                term["customThemes"] = json!(kept);
             }
         }
         // 双击打开临时目录:trim 后存;留空表示恢复默认(系统临时目录)

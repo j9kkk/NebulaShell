@@ -8494,3 +8494,663 @@ body.platform-darwin .tb-traffic { order: -2; }
   gap: 10px;
   min-width: 0;
 }
+
+/* ================= 终端主题:实时预览 / 预设 / 16 色编辑器 / 导入导出 =================
+   视觉与尺寸全部对齐 .oil-ui/terminal-themes 原型(已验收):预览块贴顶吸附,
+   预设三列,自定义主题与编辑器为滚动内容。--tp-* 由 renderPreview() 按当前
+   调色板写入,这里只给「样式表里自己也用得到」的兜底值 —— 定义在本文件内,
+   lint-css-contract 才认这些变量已定义(单靠 JS setProperty 会被当成幽灵变量)。 */
+
+.settings-sec > .term-preview-wrap {
+  position: sticky;
+  top: -4px;
+  z-index: var(--z-base);
+  background: var(--panel);
+}
+/* 吸附后容器 4px 内距会漏出下滚的内容,用一条同色遮罩盖住这条缝 */
+.settings-sec > .term-preview-wrap::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: -5px;
+  height: 5px;
+  background: var(--panel);
+}
+.term-preview-meta { color: var(--muted); font-weight: 400; }
+.term-follow-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.modal-foot-hint { margin-right: auto; font-size: var(--fs-xs); color: var(--muted); }
+.segmented-slider[data-value="light"] .segmented-thumb { transform: translateX(100%); }
+
+.term-preview-wrap {
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  margin-bottom: 12px;
+  margin-right: 4px;
+}
+.term-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.term-preview-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.term-preview-title strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.term-contrast-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--accent2);
+  background: color-mix(in srgb, var(--accent2) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent2) 38%, transparent);
+  transition: background var(--dur-2) var(--ease), border-color var(--dur-2) var(--ease), color var(--dur-2) var(--ease);
+}
+.term-contrast-badge[data-level="warn"] {
+  color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+}
+.term-preview-screen {
+  padding: 10px 12px;
+  min-height: 108px;
+  background: var(--tp-bg);
+  color: var(--tp-fg);
+  font-family: var(--tp-font, var(--font-mono));
+  /* 字号默认走 UI 正文档;用户在设置里改终端字号时由 JS 内联覆盖(实时预览要跟着变) */
+  font-size: var(--fs-md);
+  line-height: 1.48;
+  transition: background var(--dur-2) var(--ease), color var(--dur-2) var(--ease);
+}
+.tp-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tp-user { color: var(--tp-green); font-weight: 600; }
+.tp-path { color: var(--tp-bright-blue); font-weight: 600; }
+.tp-git { color: var(--tp-magenta); }
+.tp-dim { color: var(--tp-bright-black); }
+.tp-dir { color: var(--tp-bright-blue); font-weight: 600; }
+.tp-exec { color: var(--tp-bright-green); font-weight: 600; }
+.tp-link { color: var(--tp-bright-cyan); }
+.tp-warn { color: var(--tp-yellow); font-weight: 600; }
+.tp-err { color: var(--tp-bright-red); font-weight: 600; }
+.tp-sel { background: var(--tp-sel); border-radius: var(--radius-xs); padding: 0 2px; }
+.tp-cursor {
+  display: inline-block;
+  min-width: 0.6em;
+  background: var(--tp-cursor);
+  color: var(--tp-cursor-accent);
+  text-align: center;
+  border-radius: var(--radius-xs);
+}
+.tp-ghost { opacity: 0.52; }
+.tp-ghost-hint {
+  font-size: var(--fs-xs);
+  color: var(--tp-bright-black);
+  margin-left: 6px;
+}
+
+/* =========================================================================
+   6. 分层设置：应用外观行 + 终端配色预设网格 + 自定义主题列表
+   ========================================================================= */
+.term-appearance-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.term-sec-label {
+  min-width: 104px;
+  color: var(--muted);
+  font-size: var(--fs-md);
+  line-height: 20px;
+  flex: none;
+}
+.term-appearance-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+#term-appearance-slider {
+  width: 184px;
+  flex: none;
+}
+.term-inline-hint {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.term-palette-section {
+  margin-bottom: 14px;
+}
+.term-palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.term-palette-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.term-palette-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.term-mode-badge {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  background: var(--surface-inset-dim);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.term-palette-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 跟随应用外观选项条 */
+.term-follow-card {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+}
+.term-follow-card:hover { border-color: var(--border-hover); background: var(--surface-hover-weak); }
+.term-follow-card.active { background: var(--active-bg); border-color: var(--accent); }
+.term-follow-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.term-split-swatch {
+  width: 26px;
+  height: 22px;
+  flex: none;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+/* 跟随外观的示意:左半深色主题、右半浅色主题(色值由 JS 按 APP_PALETTES 填) */
+.term-split-half { display: block; height: 100%; }
+.term-follow-name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.term-follow-desc {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.term-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+/* 9 套经典预设网格（3列） */
+.term-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.term-preset-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 6px 8px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.term-preset-card:hover { border-color: var(--border-hover); background: var(--surface-hover-weak); }
+.term-preset-card:active { transform: scale(0.985); }
+.term-preset-card.active {
+  background: var(--active-bg);
+  border-color: var(--accent);
+}
+.term-swatch {
+  width: 24px;
+  height: 26px;
+  flex: none;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.term-swatch-dots {
+  display: flex;
+  gap: 2px;
+}
+.term-swatch-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+}
+.term-swatch-line {
+  height: 3px;
+  width: 14px;
+  border-radius: var(--radius-xs);
+}
+.term-preset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.term-preset-name {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  white-space: nowrap;
+}
+.term-preset-sub {
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 自定义主题列表 */
+.term-custom-wrap {
+  margin-top: 10px;
+}
+.term-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.term-custom-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--muted);
+}
+.term-custom-empty {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-inset-dim);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  line-height: 1.45;
+}
+.term-custom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.term-custom-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 46px;
+  padding: 6px 8px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+}
+.term-custom-card .term-preset-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.term-custom-card.active {
+  background: var(--active-bg);
+  border-color: var(--accent);
+}
+.term-custom-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+}
+.term-custom-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.term-mini-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color var(--dur-1) var(--ease), background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.term-mini-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+.term-mini-btn.danger:hover {
+  color: var(--danger);
+  background: var(--danger-hover-bg);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+}
+
+/* =========================================================================
+   7. 16 色可视化编辑器 + 轻量导入/导出抽屉
+   ========================================================================= */
+.term-subdrawer {
+  margin-top: 8px;
+  padding: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  transition: opacity var(--dur-3) var(--ease-out-expo), transform var(--dur-3) var(--ease-out-expo);
+}
+.term-subdrawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.term-name-edit-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.term-name-edit-wrap label {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.term-name-edit-wrap input {
+  height: 28px;
+  padding: 4px 8px;
+  font-size: var(--fs-sm);
+  flex: 1;
+  min-width: 0;
+}
+.term-contrast-warn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+}
+.term-contrast-warn-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.term-color-group-lbl {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--muted);
+  margin: 6px 0 4px;
+}
+.term-color-group-lbl:first-of-type { margin-top: 0; }
+.term-color-core-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.term-color-ansi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+.term-color-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 5px;
+  background: var(--panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  min-width: 0;
+}
+.term-color-cell-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.term-color-cell-lbl {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+input[type="color"].color-picker {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+}
+input[type="color"].color-picker::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"].color-picker::-webkit-color-swatch { border: 0; border-radius: var(--radius-xs); }
+.term-hex-input {
+  width: 100%;
+  height: 24px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  border-radius: var(--radius-xs);
+}
+
+/* 导入面板 */
+.term-import-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.term-import-samples {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.term-sample-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.term-sample-btn:hover { color: var(--text); border-color: var(--border-hover); }
+.term-import-textarea {
+  width: 100%;
+  min-height: 84px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  padding: 8px;
+}
+.term-import-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-xs);
+}
+.term-import-preview-bar.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: var(--danger-hover-bg);
+}
+.term-import-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.term-import-chip {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+}
+.term-import-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.term-import-foot input {
+  height: 28px;
+  padding: 4px 8px;
+  font-size: var(--fs-sm);
+  flex: 1;
+  min-width: 0;
+}
+
+/* 配套字体行 */
+.term-font-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.term-font-row {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.term-font-row select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+}
+.term-font-custom {
+  height: 32px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+.term-font-tip {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* 预览/编辑器里出现的色值全部来自调色板变量:这里给一份与「星云暗」一致的兜底,
+   保证 JS 尚未渲染(或渲染失败)时预览块仍是可读的终端配色,而不是一片空白。 */
+.term-preview-screen {
+  --tp-bg: var(--bg);
+  --tp-fg: var(--text);
+  --tp-cursor: var(--accent);
+  --tp-cursor-accent: var(--bg);
+  --tp-sel: var(--active-bg);
+  --tp-font: var(--font-mono);
+  --tp-yellow: var(--warn);
+  --tp-green: var(--ok-color);
+  --tp-magenta: var(--accent2);
+  --tp-bright-black: var(--muted);
+  --tp-bright-red: var(--danger);
+  --tp-bright-green: var(--ok-color);
+  --tp-bright-yellow: var(--warn);
+  --tp-bright-blue: var(--accent-sky);
+  --tp-bright-cyan: var(--accent-sky);
+}
+
