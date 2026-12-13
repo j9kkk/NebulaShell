@@ -22,9 +22,8 @@ const SWITCHABLE_MODAL_IDS = new Set(['modal-history', 'modal-snippets']);
 ///   icon      icons.js 的键名,或 (ctx) => 键名;三列菜单的左图标槽
 ///   tooltip   补充说明(通常是"作用于谁"),字符串或 (ctx) => 字符串,渲染为 title
 ///   shortcut  keymap 动作名(缺省同 id),提示和菜单栏加速键都从 keymap 读
-///   kind      action / toggle / dialog;dialog = 需要用户输入或选择才能完成
-///             (菜单面的名称由 menuLabelOf 追加「…」,命令面板与设置页不带)
-///   asks      显式声明「是否向用户要东西」,布尔或 (ctx) => 布尔;缺省由 kind 推导
+///   kind      action / toggle / dialog;dialog = 需要用户输入或选择才能完成。
+///             只表达行为,不影响文案 —— 菜单面与命令面板取同一份 canonical,不追加「…」
 ///   exposure  'global'(缺省)| 'localOnly':全局入口命令进主菜单;localOnly 是组件内
 ///             微操作,只在命令面板、快捷键与所在面板里出现,严禁进全局主菜单
 ///   enabled / reason / checked / run  均可接收 ctx = { tabId, paneId, sessionId },
@@ -38,20 +37,13 @@ export const exposureOf = (id) => commands.get(id)?.exposure || 'global';
 
 const evaluate = (value, ctx) => (typeof value === 'function' ? value(ctx) : value);
 
-/// 动作是否正在向用户要数据/选择(规则 E2):显式 asks 优先,否则看 kind。
-function asksForInput(command, ctx) {
-  if (typeof command.asks === 'function') return !!command.asks(ctx);
-  if (typeof command.asks === 'boolean') return command.asks;
-  return (command.kind || (command.checked ? 'toggle' : 'action')) === 'dialog';
-}
-
-/// 菜单面用的文案:canonical + 需要输入时补一个「…」(U+2026)。
-/// 标签里永不手写省略号 —— 一处追加,所有菜单面(菜单栏/右键/下拉/面板)一致。
+/// 菜单面用的文案:与命令面板、设置页、按钮提示同一份 canonical。
+/// 全应用文案里一律不出现「…」/「...」—— 「会不会弹对话框」由 kind 与菜单结构表达,
+/// 不靠省略号暗示;需要输入的动作也不再靠标签后缀预告。
 export function menuLabelOf(id, ctx) {
   const command = commands.get(id);
   if (!command) return id;
-  const label = evaluate(command.label, ctx) || '';
-  return label && asksForInput(command, ctx) ? label + '…' : label;
+  return evaluate(command.label, ctx) || '';
 }
 
 function blockedByModal(command) {
@@ -72,7 +64,7 @@ export function commandState(id, ctx) {
   if (!enabled) reason = modal ? '请先关闭对话框' : evaluate(command.reason, ctx) || '当前状态不可执行';
   const checked = command.checked ? command.checked(ctx) : undefined;
   return {
-    // 裸 canonical:命令面板、设置页快捷键表、按钮提示都取这一份,不带「…」
+    // canonical 唯一一份:命令面板、设置页快捷键表、菜单面、按钮提示都取这里
     label: evaluate(command.label, ctx) || '',
     enabled,
     checked: checked === undefined ? undefined : !!checked,
@@ -117,7 +109,7 @@ export function commandMenuItem(id, ctx, overrides = {}) {
   const info = commandState(id, ctx);
   if (!command || !info) return null;
   const shortcut = command.shortcut === undefined ? id : command.shortcut;
-  // 名称只能来自注册表 + 渲染层按 asks 追加的「…」;label / noEllipsis 一律忽略
+  // 名称只能来自注册表(裸 canonical,零省略号);label / noEllipsis 一律忽略
   const { label: _label, noEllipsis: _noEllipsis, ...rest } = overrides;
   return {
     command: id,

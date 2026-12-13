@@ -14,6 +14,9 @@
       }),
     // 仅测试模式:主窗口跟随所有 Space 并聚焦(e2e 可见性预检用)
     testPinWindow: () => tauri.core.invoke('nebula_test_pin_window'),
+    // 还原并前置全部窗口:系统 arrangeInFront: 不会把最小化到 Dock 的窗口拉回来,
+    // 所以菜单栏「视图 › 前置全部窗口」走这条原生命令
+    bringAllToFront: () => tauri.core.invoke('nebula_bring_all_windows_to_front'),
     // 原生窗口外观('light' | 'dark')跟随主题,macOS 红绿灯按它绘制深/浅款
     setAppearance: (theme) => tauri.core.invoke('nebula_set_appearance', { theme }),
     on: (channel, cb) => {

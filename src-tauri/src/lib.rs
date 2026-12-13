@@ -39,6 +39,22 @@ mod ssh_test;
 mod store_test;
 
 #[cfg(test)]
+mod front_tests {
+    use super::{FrontStep, FRONT_STEPS};
+
+    /// 「前置全部窗口」的核心不是聚焦,而是先把最小化到 Dock 的窗口还原:
+    /// tao 的 set_focus 对仍最小化的窗口直接返回(不 orderFront、不激活应用),
+    /// 所以顺序一旦被改成 focus-first,功能就静默退化成「没反应」。
+    #[test]
+    fn bring_all_to_front_unminimizes_and_shows_before_focus() {
+        assert_eq!(
+            FRONT_STEPS,
+            [FrontStep::Unminimize, FrontStep::Show, FrontStep::Focus]
+        );
+    }
+}
+
+#[cfg(test)]
 mod close_tests {
     use super::{active_transfer_count, should_block_close};
     use serde_json::json;
@@ -141,7 +157,8 @@ pub fn run() {
             nebula_invoke,
             nebula_test_result,
             nebula_test_pin_window,
-            nebula_set_appearance
+            nebula_set_appearance,
+            nebula_bring_all_windows_to_front
         ])
         // 关窗即退出(应用只有一个窗口):有已建立的会话或未完成的传输时拦截,
         // emit 询问事件,由前端确认底座决定(app:exit 置 force_exit 后放行)。
@@ -335,6 +352,61 @@ fn nebula_test_pin_window(
     let _ = win.unminimize();
     let _ = win.set_focus();
     Ok(())
+}
+
+/// 前置全部窗口的动作序列(顺序即功能):还原 → 显示 → 聚焦。
+///
+/// AppKit 的 `arrangeInFront:`(muda 的 BringAllToFront 预定义项)只重排已经可见的
+/// 窗口,最小化到 Dock 的窗口原样留在 Dock —— 用户点完菜单看不到任何反应。
+/// 顺序不能反:tao 的 `set_focus` 只在窗口「未最小化且可见」时才
+/// `makeKeyAndOrderFront` + `NSApp.activateIgnoringOtherApps(true)`
+/// (tao window_delegate.rs),对仍最小化的窗口直接跳过,连应用都不会激活。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrontStep {
+    Unminimize,
+    Show,
+    Focus,
+}
+
+pub(crate) const FRONT_STEPS: [FrontStep; 3] =
+    [FrontStep::Unminimize, FrontStep::Show, FrontStep::Focus];
+
+/// 还原并前置全部应用窗口(菜单栏「视图 › 前置全部窗口」)。
+///
+/// 独立 command(不进 nebula_invoke 的巨型 match):那个 match 里出现新的窗口
+/// drop glue 会把 objc2 类型求解推过 trait 递归上限(E0275),见 nebula_test_pin_window。
+#[tauri::command]
+fn nebula_bring_all_windows_to_front(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    use tauri::Manager;
+    let windows: Vec<tauri::WebviewWindow> = app.webview_windows().into_values().collect();
+    if windows.is_empty() {
+        return Err("没有可前置的窗口".into());
+    }
+    let count = windows.len();
+    // 按步骤整体推进(先把所有窗口还原,再统一显示,最后统一聚焦):同一批窗口的
+    // 处理顺序与 FRONT_STEPS 一致,任一步都不依赖前一个窗口的完成状态。
+    for step in FRONT_STEPS {
+        for win in &windows {
+            match step {
+                FrontStep::Unminimize => {
+                    let _ = win.unminimize();
+                }
+                FrontStep::Show => {
+                    let _ = win.show();
+                }
+                FrontStep::Focus => {
+                    let _ = win.set_focus();
+                }
+            }
+        }
+    }
+    // 从 Dock 还原后要保留常规应用形态(菜单栏与前台资格),否则停留在 accessory 策略下
+    // 窗口会浮到前台但没有菜单栏。
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    }
+    Ok(serde_json::json!({ "count": count }))
 }
 
 /// 原生外观跟随应用主题(theme.js 的 applyTheme 调用)。macOS 红绿灯由系统按应用外观

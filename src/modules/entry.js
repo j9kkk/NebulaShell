@@ -5,7 +5,7 @@ import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
-import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, reconnectSession, recordTarget, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
+import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, recordTarget, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, setHostProtocol, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
@@ -101,7 +101,7 @@ export function openTermCtxMenu(e, session) {
 
 /// 侧栏「⠇」:主机域管理操作 + 列表密度视图开关。
 /// 非主机域工具（批量执行、端口转发）已收口至左侧常驻导航轨，不再在此重复堆叠。
-/// 项文案一律由注册表给(含渲染层按 asks 追加的「…」),这里不再存第二份名字;
+/// 项文案一律由注册表给(裸 canonical,零省略号),这里不再存第二份名字;
 /// 分隔线按「新建 / 主机集合 / 视图与安全」三段收拢(原 5 条碎分隔线合并)。
 function hostManageItems() {
   return ctxSections([
@@ -408,6 +408,10 @@ function setupWorkspaceCommands() {
   registerCommand('app.quit', { icon: 'power', tooltip: '退出 NebulaShell', label: '退出 NebulaShell', category: 'app', allowInModal: true, keywords: ['quit', 'exit', 'tc', 'tuichu'], run: requestWindowClose });
   // 全屏:Windows/Linux 的 F11 与菜单栏「视图 › 全屏」;macOS 菜单栏用系统的「进入全屏」
   registerCommand('window.fullscreen', { icon: 'maximize', tooltip: '切换全屏显示', label: '全屏', category: 'app', keywords: ['fullscreen', 'full screen', 'quanping'], run: () => toggleFullscreen() });
+  // 前置全部窗口:系统「前置全部窗口」(AppKit arrangeInFront:)只重排已可见的窗口,
+  // 最小化到 Dock 的原样留在 Dock —— 用户点完看不到任何反应。走原生命令逐个
+  // unminimize + show + set_focus,已最小化的窗口也会被拉回来。
+  registerCommand('window.bringAllToFront', { icon: 'layout', tooltip: '还原并前置全部应用窗口', label: '前置全部窗口', category: 'app', allowInModal: true, keywords: ['bring all to front', 'front', 'qianzhi', 'qzck'], run: () => window.nebula?.bringAllToFront?.() });
   // 编辑:Windows/Linux 菜单栏的复制 / 粘贴(macOS 菜单栏用系统预定义的拷贝/粘贴),
   // 作用于活动终端,与终端右键菜单同一套行为。
   // 右键菜单在打开瞬间把选区快照进 ctx.selectionText:菜单项点击时再读
@@ -428,7 +432,7 @@ function setupWorkspaceCommands() {
     run: (ctx) => {
       const s = session(ctx);
       focusTarget(ctx);
-      return navigator.clipboard.readText().then((text) => { if (text && !s.readOnly) s.term.paste(text); });
+      return readClipboardText().then((text) => { if (text && !s.readOnly) s.term.paste(text); });
     } });
   // 全选:终端右键菜单与 PC 的「编辑」菜单共用这一条(键位进槽位,不再写进文案)
   registerCommand('term.selectAll', { icon: 'checkSquare', tooltip: '选中当前终端的全部内容', label: '全选', category: 'session', keywords: ['select all', 'qx', 'quanxuan'],
@@ -548,8 +552,6 @@ function setupWorkspaceCommands() {
   // 相应的 broadcastMember 分支与 toggleBroadcastMember 一并下线。
   registerCommand('tools.broadcast', { icon: 'megaphone', tooltip: '把输入同步到多个会话', label: () => (state.broadcast ? '停止广播' : '广播输入'),
     kind: 'action', category: 'session', keywords: ['broadcast', 'multi input', 'gbsr', 'guangbo'],
-    // 只有「选会话」这一步会向用户要东西;广播中再点就是停止,不加「…」
-    asks: () => !state.broadcast,
     enabled: () => !!state.broadcast || [...state.sessions.values()].some((s) => s.status === 'connected' && !s.readOnly),
     reason: () => '没有可写入的已连接会话（只读会话不参与广播）',
     run: () => openBroadcastPicker() });

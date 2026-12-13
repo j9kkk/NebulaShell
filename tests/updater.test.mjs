@@ -713,7 +713,7 @@ test('renderAbout:操作栏按钮的显隐/文案/禁用态逐帧落到真实 DO
 
 // ---------------------------------------------------------------- 6. 命令注册
 
-test('app.checkUpdate:注册为 dialog、菜单面补「…」,有新版本时名称带后缀', async () => {
+test('app.checkUpdate:注册为 dialog、菜单文案与 canonical 一致(零省略号),有新版本时名称带后缀', async () => {
   const env = await createEnv({
     handlers: {
       'updater:status': () => snapshot({ state: 'idle' }),
@@ -758,11 +758,11 @@ test('app.checkUpdate:注册为 dialog、菜单面补「…」,有新版本时�
   assert.equal(command.kind, 'dialog');
   assert.equal(command.exposure, 'global');
   assert.equal(command.label, '检查更新');
-  assert.equal(commands.menuLabelOf('app.checkUpdate'), '检查更新…');
+  assert.equal(commands.menuLabelOf('app.checkUpdate'), '检查更新');
   assert.deepEqual(plain(command.keywords), ['update', 'check update', 'upgrade', 'gx', 'gengxin', 'jcgx']);
 
   await updater.startUpdater();
   assert.equal(updater.hasAvailableUpdate(), true);
   assert.equal(commands.commandState('app.checkUpdate').label, '检查更新 (有新版本)');
-  assert.equal(commands.menuLabelOf('app.checkUpdate'), '检查更新 (有新版本)…');
+  assert.equal(commands.menuLabelOf('app.checkUpdate'), '检查更新 (有新版本)');
 });

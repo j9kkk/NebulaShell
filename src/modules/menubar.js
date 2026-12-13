@@ -57,7 +57,7 @@ function snapshotNodes(items) {
 
 /// 顶部高频快捷芯片(镜像快捷槽):4 枚 1 击直达,不占一级列表名额。
 /// 名称/图标/键位/禁用态全部取自注册表,这里只决定顺序与归属(PC_QUICK_ACTIONS)。
-/// 芯片文案去掉结尾「…」:它是按钮不是菜单项,弹框类命令的省略号只在菜单里出现(E7)。
+/// 芯片文案与菜单项同一份 canonical:省略号已全面移除,不再需要在这里剥后缀(E7)。
 /// 键位写进 title 而非芯片正文:内联完整快捷键(如 Ctrl+Shift+Alt+N)会把一级菜单
 /// 撑到 691px,挤偏二级子菜单(R1 实测);芯片只保留图标 + 短名称。
 export function quickActionItems() {
@@ -66,7 +66,7 @@ export function quickActionItems() {
     const listed = commandMenuItem(id, undefined, {});
     if (!info || !listed) return null;
     const shortcut = listed.key || '';
-    const label = menuLabelOf(id).replace(/…$/, '');
+    const label = menuLabelOf(id);
     return {
       command: id,
       icon: info.icon,

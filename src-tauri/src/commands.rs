@@ -546,6 +546,15 @@ fn ok(data: Value) -> Result<Value, String> {
     Ok(json!({ "ok": true, "data": data }))
 }
 
+/// `clipboard:readText` 的返回体。
+///
+/// supported 说的是「这个平台有没有原生读取通道」,与剪贴板里有没有文本无关:
+/// 空剪贴板(macOS 上是 supported=true / text=null)不该让前端去降级 —— 降级到
+/// navigator.clipboard.readText() 才是会弹系统「Paste」气泡的那条路。
+pub(crate) fn clipboard_body(supported: bool, text: Option<&str>) -> Value {
+    json!({ "supported": supported, "text": text })
+}
+
 /// AI 会话历史 / 路径守卫 / 凭据脱敏这几条纯数据 IPC 的实现。
 ///
 /// 与 `nebula_invoke` 里的分支一一对应，但不依赖 `AppHandle`：单元测试可以直接
@@ -709,6 +718,13 @@ pub async fn nebula_invoke(
             crate::win32::open_url(url);
             ok(json!(null))
         }
+
+        // 终端粘贴读取:macOS 由 Rust 直接读 NSPasteboard,避免 WKWebView 对跨应用
+        // 读取弹出的系统悬浮「Paste」确认按钮。supported=false 时前端降级到浏览器剪贴板。
+        "clipboard:readText" => ok(clipboard_body(
+            cfg!(target_os = "macos"),
+            crate::win32::read_clipboard_text().as_deref(),
+        )),
 
         // 下载完成后的「在文件夹中显示」/「打开」:只接受已存在的本机绝对路径;
         // test_mode 不派生进程(e2e 机器上会真弹窗),回显动作供断言
@@ -2898,6 +2914,40 @@ fn batch_exec(
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+
+    // ---- 终端粘贴:原生剪贴板读取通道的返回体契约 ----
+
+    #[test]
+    fn clipboard_body_separates_platform_support_from_clipboard_content() {
+        // 有原生通道 + 有文本
+        assert_eq!(
+            clipboard_body(true, Some("pwd\n")),
+            json!({ "supported": true, "text": "pwd\n" })
+        );
+        // 有原生通道但剪贴板里没有文本:仍然是 supported,前端不得据此降级到
+        // navigator.clipboard.readText()(那条路才会弹系统「Paste」气泡)
+        assert_eq!(
+            clipboard_body(true, None),
+            json!({ "supported": true, "text": null })
+        );
+        // 没有原生通道:前端降级到浏览器剪贴板
+        assert_eq!(
+            clipboard_body(false, None),
+            json!({ "supported": false, "text": null })
+        );
+    }
+
+    // 原生读取只在 macOS 提供;其余平台由前端 navigator.clipboard 兜底。
+    // 只断言非 macOS 的缺省行为:macOS 上有没有文本取决于用户剪贴板内容(可能为空或非文本),
+    // 那种断言会在真机上随机红。
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn clipboard_native_read_is_absent_off_macos() {
+        assert!(
+            crate::win32::read_clipboard_text().is_none(),
+            "非 macOS 平台不得声称有原生剪贴板通道"
+        );
+    }
 
     #[test]
     fn external_url_allowlist_accepts_any_http_site_and_rejects_other_schemes() {
