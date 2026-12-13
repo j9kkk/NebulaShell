@@ -127,10 +127,14 @@ function el(id) {
   return document.getElementById(id);
 }
 
-/// 重命名后的播放态:只有正在看的正是被改名的那份时,当前路径才迁到新路径。
-/// 纯函数,供单测钉住「看 A 改 B 不动当前画面」这条容易踩空的联动。
-export function castRenameTarget(currentPath, from, to) {
-  return currentPath === from ? to : currentPath;
+/// 重命名成功后的状态联动。纯函数,单测钉死两条容易踩空的边界:
+/// - `selectedPath` 恒为改名后的新路径:列表重建后这里必须点亮新项,
+///   否则空舞台改名会出现「刷新完一项都没选中」,或者被误选回旧路径;
+/// - `currentPath` 只在「正在看的正是被改名的那份」时才迁到新路径,且迁移不重载;
+///   正在看别的录像时当前路径原地不动,不能把另一段播放重新读一遍清掉进度。
+export function castRenameOutcome(currentPath, from, to) {
+  const watched = !!from && currentPath === from;
+  return { watched, currentPath: watched ? to : currentPath, selectedPath: to };
 }
 
 /// 删除后的播放态:正在看的文件被删掉就必须回到空舞台。
@@ -370,6 +374,9 @@ async function refreshList() {
   }
   if (empty) empty.classList.add('hidden');
   for (const item of items) list.append(castItemEl(item));
+  // 列表整个重建会丢掉 .selected:按当前载入的路径复位一次,
+  // 否则「正在播 A 时删/改别的录像」刷完列表 A 就丢了选中态。
+  if (P.currentPath) markSelected(P.currentPath);
 }
 
 /// 单行录像项:静默态只有名字与时长/大小(0 个操作按钮),hover/focus-within
@@ -480,22 +487,19 @@ async function renameItem(path, currentName) {
   if (!newName || newName === currentName) return;
   try {
     const r = await P.api('sessionLog:renameCast', { path, newName });
-    await refreshList();
     const nextPath = (r && r.path) || path;
     const finalName = (r && r.name) || newName;
-    const watching = P.currentPath === path;
-    const target = castRenameTarget(P.currentPath, path, nextPath);
-    if (watching) {
+    const outcome = castRenameOutcome(P.currentPath, path, nextPath);
+    if (outcome.watched) {
       // 正在看这份:只把当前路径与标题栏文件名迁过去,不重载回放(否则进度被清)
-      P.currentPath = target;
+      P.currentPath = outcome.currentPath;
       P.fileName = finalName;
       const tag = el('cast-player-file');
       if (tag) tag.textContent = finalName;
-      markSelected(target);
-    } else {
-      // 没在看这份:顺手选中并载入新名字,确认改名后仍可读
-      await selectPath(target);
     }
+    // 刷新列表(名字变了);刷新后统一点亮改名后的新项,别的录像的播放态一律不动
+    await refreshList();
+    markSelected(outcome.selectedPath);
     P.core.toast(`已重命名为 ${finalName}`, 'success');
   } catch (e) {
     P.core.toast(`重命名失败：${e && e.message ? e.message : e}`, 'error');

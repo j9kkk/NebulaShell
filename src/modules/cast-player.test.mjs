@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize, shouldToggleOnSpace,
-  SPACE_EXEMPT_SELECTOR, castFileName, castRenameTarget, castDeleteClearsStage,
+  SPACE_EXEMPT_SELECTOR, castFileName, castRenameOutcome, castDeleteClearsStage,
 } from './cast-player.js';
 
 const readSrc = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -140,13 +140,16 @@ test('castFileName: 清掉目录成分与非法字符、自动补齐 .cast', () 
   assert.equal(castFileName('///'), '');
 });
 
-test('castRenameTarget: 只有正在看被改名的那份才迁当前路径', () => {
-  // 正在看 A 且改了 A → 当前路径跟到新路径
-  assert.equal(castRenameTarget('/l/a.cast', '/l/a.cast', '/l/b.cast'), '/l/b.cast');
-  // 正在看 A 但改的是 B → 当前画面不动
-  assert.equal(castRenameTarget('/l/a.cast', '/l/b.cast', '/l/c.cast'), '/l/a.cast');
-  // 什么都没载入 → 仍是空
-  assert.equal(castRenameTarget('', '/l/b.cast', '/l/c.cast'), '');
+test('castRenameOutcome: 选中项恒为新路径,当前播放路径只在自己被改名时迁移', () => {
+  // 正在看 A 且改了 A → 当前路径跟到新路径,不重载(进度保留)
+  assert.deepEqual(castRenameOutcome('/l/a.cast', '/l/a.cast', '/l/b.cast'),
+    { watched: true, currentPath: '/l/b.cast', selectedPath: '/l/b.cast' });
+  // 正在看 A 但改的是 B → 播放中的 A 原地不动,只把改名后的 B 点亮
+  assert.deepEqual(castRenameOutcome('/l/a.cast', '/l/b.cast', '/l/c.cast'),
+    { watched: false, currentPath: '/l/a.cast', selectedPath: '/l/c.cast' });
+  // 空舞台改名 B → 不载入任何录像,但列表仍要选中改名后的 B(R2 打回的第一处)
+  assert.deepEqual(castRenameOutcome('', '/l/b.cast', '/l/c.cast'),
+    { watched: false, currentPath: '', selectedPath: '/l/c.cast' });
 });
 
 test('castDeleteClearsStage: 删掉正在看的那份才回空舞台', () => {
