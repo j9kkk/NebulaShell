@@ -149,12 +149,18 @@ pub enum LogFormat {
     Cast,
 }
 
+/// 缺省录制格式:cast(Asciicast 录像,回放器可直接播放)。
+/// config 默认值、设置页显示与 `log:start` 的缺省回落必须同口径 ——
+/// 否则会出现"设置页显示 cast、手动录制却落盘 .log 纯文本"。
+pub const DEFAULT_FORMAT: &str = "cast";
+
 impl LogFormat {
     pub fn parse(value: &str) -> Self {
         match value {
             "raw" => Self::Raw,
-            "cast" => Self::Cast,
-            _ => Self::Text,
+            "text" => Self::Text,
+            // "cast" 以及未知/缺失值一律回落到默认 cast(与 DEFAULT_FORMAT 同口径)
+            _ => Self::Cast,
         }
     }
 
@@ -167,7 +173,8 @@ impl LogFormat {
     }
 
     /// 反向映射:`text` / `raw` / `cast`。`log:start|stop|status` 的返回体与
-    /// `log:state` 事件都带它,前端据此把状态栏徽标区分为「录像中 / 记录中」。
+    /// `log:state` 事件都带它,前端据此判断停止后能否「立即回放」(只有 cast 能播);
+    /// 状态栏徽标文案不随格式分叉,统一是「录制中」。
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Text => "text",

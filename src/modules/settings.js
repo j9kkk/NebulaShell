@@ -5,7 +5,7 @@ import { $, accel, api, applyAccelTitles, closeModal, state, toast } from './cor
 import { closeAiSettings, openAiSettings } from './ai.js';
 import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
 import { listCommands } from './commands.js';
-import { DEFAULT_KEYMAP, bindingSignature, defaultSpecsOf, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
+import { DEFAULT_KEYMAP, bindingSignature, customSpecsOf, defaultSpecsOf, editableActionIds, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
 import { applyTheme, fitAllVisible, scheduleResizeSync, visibleSessions } from './terminal.js';
 import { openCastPlayer } from './cast-player.js';
 
@@ -66,16 +66,16 @@ function fillLogSettings() {
 export function renderKeymapTable() {
   const body = $('#settings-keys-tbody');
   body.innerHTML = '';
-  const custom = (state.settings && state.settings.keybindings) || {};
   const labels = new Map(listCommands().map((c) => [c.id, c.label]));
-  // 先按 DEFAULT_KEYMAP 的顺序,再补注册命令,最后补只在自定义里出现的孤儿动作
-  const ids = [...Object.keys(DEFAULT_KEYMAP), ...labels.keys(), ...Object.keys(custom)];
-  for (const id of [...new Set(ids)]) {
+  // 渲染哪些行由 keymap 统一决定:老配置里的已合流旧 id(session.log)不建行
+  const ids = editableActionIds([...labels.keys()]);
+  for (const id of ids) {
     const specs = specsOf(id);
     const defaults = defaultSpecsOf(id);
     const label = labels.get(id) || DEFAULT_KEYMAP[id]?.label || id;
-    const overridden = !!custom[id] && !sameBindingSet(
-      Array.isArray(custom[id]) && custom[id].length ? custom[id] : specs, defaults);
+    // 改过与否按"实际生效键位 vs 默认"判断:老配置只改过 session.log 时
+    // session.record 这一行同样要标成自定义。
+    const overridden = specs.length > 0 && !sameBindingSet(specs, defaults);
     const row = document.createElement('tr');
     row.dataset.action = id;
     if (overridden) row.classList.add('keys-custom');
@@ -121,8 +121,8 @@ function renderAccelCell(cell, id) {
     ? show.map((spec) => accel(spec).replace('1..9', '1–9')).join(' / ')
     : '未设置';
   if (!specs.length) cell.classList.add('keys-accel-empty');
-  const custom = (state.settings && state.settings.keybindings) || {};
-  const changed = custom[id] || (defaults.length && !specs.length);
+  // 是否改过:读生效的自定义键位(老配置改过 session.log 也算)
+  const changed = customSpecsOf(id).length > 0 || (defaults.length && !specs.length);
   if (changed && defaults.length && !sameBindingSet(specs, defaults)) {
     const hint = document.createElement('span');
     hint.className = 'keys-default';

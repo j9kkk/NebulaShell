@@ -881,8 +881,10 @@ impl Store {
         if data["settings"]["openTempDir"].is_null() {
             data["settings"]["openTempDir"] = json!("");
         }
-        // 会话日志(2026-10-11):老配置补默认值 —— 不自动记录、默认目录、纯文本、
-        // 带时间戳、手动开始时写入屏幕已有内容
+        // 会话录制(2026-10-11,2026-12-13 合流为「会话录制」):老配置补默认值 ——
+        // 不自动记录、默认目录、cast 录像(回放器可直接播放)、带时间戳、
+        // 手动开始时写入屏幕已有内容。缺 format 键的旧对象按 cast 解释(见
+        // commands.rs 的 settings_log_format 与设置页 fillLogSettings 同口径)。
         if data["settings"]["sessionLog"].is_null() || !data["settings"]["sessionLog"].is_object() {
             data["settings"]["sessionLog"] = defaults()["settings"]["sessionLog"].clone();
         }
