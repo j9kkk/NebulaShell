@@ -4657,6 +4657,362 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   /* 密码框内的显隐按钮也是控件:跟全局控件同一档圆角(8),不做 6px 变体 */
   border-radius: var(--radius-sm);
 }
+
+/* ── 新建/编辑主机弹窗 v2:三列大图标协议卡 + 4 步首屏 + 双折叠收纳 ─────────
+   全部规则限定在 #modal-host 作用域内(协议卡用 .proto-cards/.proto-card、
+   折叠区用 .host-*,与卡片允许边界一致),不改动其他弹窗与表单的几何。
+   焦点环一律交给全局 :where(button, summary, [tabindex]):focus-visible 规则,
+   这里不写任何组件级 outline —— 组件描边会和 1px 边框叠成双层框。 */
+#modal-host .modal-card {
+  width: 560px;
+  /* 窄窗(分屏/小窗)下不撑出视口,留 16px 边距 */
+  max-width: min(560px, calc(100vw - 32px));
+}
+#modal-host .modal-mode-chip {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  background: var(--surface-inset-dim);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 1px 6px;
+  line-height: 18px;
+}
+
+/* 协议选择:三张等宽大图标卡 */
+#modal-host .proto-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+#modal-host .proto-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 76px;
+  padding: 10px 8px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  cursor: pointer;
+  text-align: center;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo),
+    color var(--dur-2) var(--ease-out-expo);
+}
+#modal-host .proto-card:hover {
+  border-color: var(--border-hover);
+  color: var(--text);
+  background: var(--surface-hover-weak);
+}
+#modal-host .proto-card.active {
+  background: var(--active-bg);
+  border-color: var(--accent);
+  color: var(--text);
+}
+/* 选中卡底色是 accent 叠层,副标题仍用 --muted 会掉到 4.9:1,向 --text 混一档保住 AA */
+#modal-host .proto-card.active .proto-card-sub {
+  color: color-mix(in srgb, var(--text) 45%, var(--muted));
+}
+#modal-host .proto-card.active .proto-card-icon {
+  color: var(--accent);
+}
+#modal-host .proto-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  color: var(--muted);
+  transition: color var(--dur-2) var(--ease);
+}
+/* 静态占位符统一 14px,协议卡里放大到 24px(几何见 SPEC 2.1) */
+#modal-host .proto-card-icon svg {
+  width: 24px;
+  height: 24px;
+}
+#modal-host .proto-card:hover .proto-card-icon { color: var(--text); }
+#modal-host .proto-card.active .proto-card-icon { color: var(--accent); }
+#modal-host .proto-card-text {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+#modal-host .proto-card-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 16px;
+  color: inherit;
+  white-space: nowrap;
+}
+#modal-host .proto-card-sub {
+  font-size: var(--fs-xs);
+  line-height: 14px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#modal-host .proto-card-check {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--text-on-accent);
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity var(--dur-2) var(--ease), transform var(--dur-2) var(--ease);
+}
+#modal-host .proto-card-check svg {
+  width: 10px;
+  height: 10px;
+}
+#modal-host .proto-card.active .proto-card-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* VNC 未落地后端的显式提示条(选中 VNC 时出现,保存被拦截) */
+#modal-host .host-proto-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: var(--hover-bg);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 16px;
+}
+#modal-host .host-proto-notice .mi { flex: none; color: var(--accent); }
+
+/* 首屏 4 步:地址+端口同行,标签列压到 96px 让输入区更宽 */
+#modal-host #host-core-grid { grid-template-columns: minmax(96px, max-content) minmax(0, 1fr); }
+#modal-host .lbl-req::after {
+  content: ' *';
+  color: var(--danger);
+  font-weight: 600;
+}
+#modal-host .host-addr-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 8px;
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+#modal-host .port-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 92px;
+}
+#modal-host .port-prefix {
+  position: absolute;
+  left: 9px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  pointer-events: none;
+  user-select: none;
+}
+#modal-host .port-field input {
+  padding-left: 38px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+#modal-host .field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+#modal-host .field-error-msg {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  line-height: 15px;
+  color: var(--danger);
+}
+#modal-host .field-error-msg svg {
+  width: 12px;
+  height: 12px;
+}
+#modal-host .has-error .field-error-msg { display: flex; }
+#modal-host .field-stack.has-error > input,
+#modal-host .field-stack.has-error > .port-field > input,
+#modal-host .field-stack.has-error > .secret-input-wrap > input,
+#modal-host .field-stack.has-error > .key-row {
+  border-color: var(--danger);
+  box-shadow: var(--ring-danger);
+}
+#modal-host .key-row.is-error-box {
+  padding: 4px 6px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--ring-danger);
+  background: var(--bg2);
+}
+#modal-host .name-field-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+#modal-host .name-field-wrap input { padding-right: 48px; }
+#modal-host .name-opt-badge {
+  position: absolute;
+  right: 8px;
+  font-size: var(--fs-2xs);
+  color: var(--muted);
+  background: var(--surface-inset-dim);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 1px 5px;
+  pointer-events: none;
+}
+
+/* VNC 认证方式两段滑块(ARD / VNC 密码):与认证方式滑块同一套几何 */
+#modal-host #vnc-auth-slider[data-value="vnc-password"] .segmented-thumb { transform: translateX(100%); }
+
+/* VNC 屏幕共享:SSH 加密隧道整行开关(长文案换行,不挤成两列网格) */
+#modal-host .vnc-tunnel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+#modal-host .vnc-tunnel-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* 双折叠收纳:折叠头即摘要行(38px),右侧实时摘要 + 「已配 N 项」徽标 */
+#modal-host .host-accordions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+}
+#modal-host .host-accordion {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+#modal-host .host-accordion[open] { border-color: var(--border-hover); }
+#modal-host .host-accordion-sum {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 12px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  border-radius: var(--radius-sm);
+  transition: background var(--dur-2) var(--ease);
+}
+#modal-host .host-accordion-sum::-webkit-details-marker { display: none; }
+#modal-host .host-accordion-sum:hover { background: var(--surface-hover-weak); }
+#modal-host .host-accordion[open] > .host-accordion-sum {
+  border-bottom: 1px solid var(--border-subtle);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+#modal-host .host-acc-ico {
+  display: inline-flex;
+  color: var(--muted);
+  flex: none;
+}
+#modal-host .host-acc-title {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+}
+#modal-host .host-acc-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+#modal-host .host-acc-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  background: var(--hover-bg);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+#modal-host .host-acc-chev {
+  display: inline-flex;
+  color: var(--muted);
+  flex: none;
+  transition: transform var(--dur-2) var(--ease-out-expo);
+}
+#modal-host .host-accordion[open] .host-acc-chev {
+  transform: rotate(90deg);
+  color: var(--text);
+}
+#modal-host .host-accordion-body { padding: 12px; }
+#modal-host .host-accordion-body > .rdp-adv { margin-top: 10px; }
+
+/* 校验总览条:仅在报错时出现在操作栏上方 */
+#modal-host .form-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  background: var(--danger-hover-bg);
+  color: var(--danger);
+  font-size: var(--fs-sm);
+  line-height: 18px;
+}
+#modal-host .form-error-banner .mi { flex: none; }
+
+/* 操作栏:左侧轻量提示,右侧「取消」→「保存」 */
+#modal-host .modal-foot-hint {
+  margin-right: auto;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
 .secret-input-wrap .btn-reveal-secret:hover { color: var(--text); background: var(--hover-bg); }
 /* 已保存密钥提示与显隐/清除按钮共用可收缩的控件行。 */
 .secret-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }

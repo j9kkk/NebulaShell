@@ -637,54 +637,111 @@ let hostSecretState = {
 let currentJumpIds = [];
 let currentHostTags = [];
 
-/// 协议是主机的第一等属性:弹窗顶部的分段控件是唯一切换点(R1),
-/// 协议决定端口/用户名默认值,并折叠只对 SSH 有意义的表单行。
-export function syncProtocolSliderUI(val) {
-  const slider = $('#host-protocol-slider');
-  if (!slider) return;
-  const current = val || $('#host-protocol')?.value || 'ssh';
-  slider.dataset.value = current;
-  slider.querySelectorAll('.segmented-item').forEach((btn) => {
-    const isAct = btn.dataset.value === current;
-    btn.classList.toggle('active', isAct);
-    btn.setAttribute?.('aria-checked', String(isAct));
-  });
+/// 协议是主机的第一等属性:弹窗顶部三张协议卡是唯一切换点(R1),
+/// 协议决定端口/用户名默认值,并折叠只对某个协议有意义的表单行。
+export const HOST_PROTOCOLS = {
+  ssh: { port: '22', user: 'root' },
+  rdp: { port: '3389', user: 'Administrator' },
+  vnc: { port: '5900', user: 'macos' },
+};
+
+export function normalizeProtocol(val) {
+  return Object.prototype.hasOwnProperty.call(HOST_PROTOCOLS, val) ? val : 'ssh';
+}
+
+export function syncProtocolCards(val) {
+  const current = normalizeProtocol(val || $('#host-protocol')?.value);
+  const cards = $('#host-protocol-cards');
+  if (cards) {
+    cards.querySelectorAll('.proto-card').forEach((card) => {
+      const isAct = card.dataset.proto === current;
+      card.classList.toggle('active', isAct);
+      card.setAttribute?.('aria-checked', String(isAct));
+      // roving tabindex:Tab 只停在选中卡,方向键在组内移动焦点
+      card.setAttribute?.('tabindex', isAct ? '0' : '-1');
+    });
+  }
+  const sel = $('#host-protocol');
+  if (sel) sel.value = current;
 }
 
 export function toggleProtocolRows() {
-  const protocol = $('#host-protocol')?.value || 'ssh';
+  const protocol = normalizeProtocol($('#host-protocol')?.value);
+  const isSsh = protocol === 'ssh';
   const isRdp = protocol === 'rdp';
-  // RDP 没有 shell:认证方式(私钥)、连接后执行、会话录制、AI 访问全部不成立
+  const isVnc = protocol === 'vnc';
+  // 认证方式(私钥)、连接后执行、会话录制、AI 访问只对 SSH 成立
   for (const id of ['row-auth', 'row-initcmd', 'row-sessionlog', 'row-aiaccess']) {
-    $('#' + id)?.classList.toggle('hidden', isRdp);
+    $('#' + id)?.classList.toggle('hidden', !isSsh);
   }
-  // 密码/私钥两行仍按认证方式分流，不能在 SSH 下把两行同时放开
+  // 密码/私钥两行仍按认证方式分流,不能在 SSH 下把两行同时放开
   toggleAuthRows();
   // 域、帧率、显示与体验只对 RDP 有意义
   $('#row-domain')?.classList.toggle('hidden', !isRdp);
   $('#row-frame-rate')?.classList.toggle('hidden', !isRdp);
   $('#rdp-advanced')?.classList.toggle('hidden', !isRdp);
-  syncProtocolSliderUI(protocol);
+  // VNC 区块按原型完整落盘(认证方式/屏幕共享),后端白名单接入后直接复用
+  const vncPasswordMode = isVnc && ($('#vnc-auth')?.value || 'ard') === 'vnc-password';
+  $('#row-vnc-auth')?.classList.toggle('hidden', !isVnc);
+  $('#vnc-advanced')?.classList.toggle('hidden', !isVnc);
+  $('#row-vnc-notice')?.classList.toggle('hidden', !isVnc);
+  // VNC 走「VNC 密码」时用户名无意义,收起整行
+  $('#row-username')?.classList.toggle('hidden', vncPasswordMode);
+  // 密码字段是同一个输入框,标签与占位符随协议/VNC 模式同步语义
+  const lblPassword = $('#lbl-password');
+  const pwInput = $('#host-password');
+  if (lblPassword && pwInput) {
+    if (vncPasswordMode) {
+      lblPassword.textContent = 'VNC 密码';
+      pwInput.placeholder = '填写屏幕共享 VNC 密码';
+    } else if (isVnc) {
+      lblPassword.textContent = '账号密码';
+      pwInput.placeholder = 'macOS 登录账号密码';
+    } else {
+      lblPassword.textContent = '密码';
+      pwInput.placeholder = '密码（留空可连接时询问）';
+    }
+  }
+  syncProtocolCards(protocol);
 }
 
 export function setHostProtocol(val) {
-  const next = val === 'rdp' ? 'rdp' : 'ssh';
   const sel = $('#host-protocol');
   if (!sel) return;
-  const prev = sel.value;
+  const prev = normalizeProtocol(sel.value);
+  const next = normalizeProtocol(val);
   sel.value = next;
-  // 端口/用户名只在用户没改过上一协议的默认值时跟着换,不覆盖手填内容
-  const port = $('#host-port');
-  const user = $('#host-username');
-  if (port) {
-    const wasDefault = port.value === '' || port.value === String(prev === 'rdp' ? 3389 : 22);
-    if (wasDefault) port.value = next === 'rdp' ? '3389' : '22';
-  }
-  if (user) {
-    const wasDefault = user.value === '' || user.value === (prev === 'rdp' ? 'Administrator' : 'root');
-    if (wasDefault) user.value = next === 'rdp' ? 'Administrator' : 'root';
+  if (prev !== next) {
+    // 端口/用户名只在用户没改过上一协议的默认值时跟着换,不覆盖手填内容
+    const port = $('#host-port');
+    if (port && (port.value === '' || port.value === HOST_PROTOCOLS[prev].port)) {
+      port.value = HOST_PROTOCOLS[next].port;
+    }
+    const user = $('#host-username');
+    if (user && (user.value === '' || user.value === HOST_PROTOCOLS[prev].user)) {
+      user.value = HOST_PROTOCOLS[next].user;
+    }
   }
   toggleProtocolRows();
+  syncHostAccordionBadges();
+}
+
+/// VNC 认证方式(ARD / VNC 密码):表单区块先行落盘,#11 接入后端后直接复用
+export function setVncAuthMode(val) {
+  const next = val === 'vnc-password' ? 'vnc-password' : 'ard';
+  const sel = $('#vnc-auth');
+  if (sel) sel.value = next;
+  const slider = $('#vnc-auth-slider');
+  if (slider) {
+    slider.dataset.value = next;
+    slider.querySelectorAll('.segmented-item').forEach((btn) => {
+      const isAct = btn.dataset.value === next;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute?.('aria-checked', String(isAct));
+    });
+  }
+  toggleProtocolRows();
+  syncHostAccordionBadges();
 }
 
 export function syncAuthSliderUI(val) {
@@ -763,6 +820,7 @@ export function renderHostTagChips() {
   if (inputEl) {
     inputEl.placeholder = currentHostTags.length > 0 ? '继续输入…' : '输入标签按回车，或下拉选择…';
   }
+  syncHostAccordionBadges();
 }
 
 export function addHostTag(rawTag) {
@@ -943,6 +1001,8 @@ export function renderJumpChips() {
 
   if (currentJumpIds.length === 0) {
     if (emptyEl) emptyEl.classList.remove('hidden');
+    // 删空最后一条跳板机也要重算徽标,否则「已配 N 项」会永久滞留
+    syncHostAccordionBadges();
     return;
   }
   if (emptyEl) emptyEl.classList.add('hidden');
@@ -995,6 +1055,7 @@ export function renderJumpChips() {
       hiddenSel.appendChild(opt);
     }
   });
+  syncHostAccordionBadges();
 }
 
 export function toggleJumpMenu(open) {
@@ -1059,14 +1120,29 @@ export function openHostModal(host) {
   };
 
   $('#host-modal-title').textContent = host ? '编辑主机' : '新建主机';
+  const modeChip = $('#host-modal-mode-chip');
+  if (modeChip) {
+    modeChip.textContent = host ? '编辑中' : '';
+    modeChip.classList.toggle('hidden', !host);
+  }
   $('#host-id').value = host ? host.id : '';
   $('#host-name').value = host ? host.name : '';
   $('#host-host').value = host ? host.host : '';
-  $('#host-port').value = host ? host.port : 22;
-  $('#host-username').value = host ? host.username : 'root';
   // 协议与域:老配置没有 protocol 字段,按 SSH 兜底(config.rs 同样处理)
-  const protocol = host && host.protocol === 'rdp' ? 'rdp' : 'ssh';
+  const protocol = normalizeProtocol(host?.protocol);
   if ($('#host-protocol')) $('#host-protocol').value = protocol;
+  $('#host-port').value = host ? host.port : HOST_PROTOCOLS[protocol].port;
+  $('#host-username').value = host ? host.username : HOST_PROTOCOLS[protocol].user;
+  // VNC 区块按原型默认值回填(#11 接后端前仅落盘 UI)
+  const vncAuthVal = host?.vncAuth === 'vnc-password' ? 'vnc-password' : 'ard';
+  if ($('#vnc-auth')) $('#vnc-auth').value = vncAuthVal;
+  if ($('#vnc-ssh-tunnel')) $('#vnc-ssh-tunnel').checked = host ? host.vncSshTunnel === true : false;
+  if ($('#vnc-quality')) $('#vnc-quality').value = host?.vncQuality || 'auto';
+  if ($('#vnc-color-depth')) $('#vnc-color-depth').value = String(host?.vncColorDepth || 24);
+  if ($('#vnc-clipboard')) $('#vnc-clipboard').checked = host ? host.vncClipboard !== false : true;
+  if ($('#vnc-view-only')) $('#vnc-view-only').checked = host ? host.vncViewOnly === true : false;
+  if ($('#vnc-scale-fit')) $('#vnc-scale-fit').checked = host ? host.vncScaleFit !== false : true;
+  if ($('#vnc-retina')) $('#vnc-retina').checked = host ? host.vncRetina !== false : true;
   if ($('#host-frame-rate')) {
     const raw = host?.rdpDisplay?.frameRate ?? host?.rdpFrameRate;
     const rate = Number(raw);
@@ -1079,6 +1155,8 @@ export function openHostModal(host) {
   const authMode = host ? host.authType : 'password';
   if ($('#host-auth')) $('#host-auth').value = authMode;
   syncAuthSliderUI(authMode);
+  // 同步 VNC 认证滑块视觉(否则仅改 hidden select,重开时滑块停在旧态)
+  setVncAuthMode(vncAuthVal);
 
   // 密码初始化
   const pwInput = $('#host-password');
@@ -1139,19 +1217,308 @@ export function openHostModal(host) {
   updateSessionLogHint();
 
   if ($('#host-aiaccess')) $('#host-aiaccess').value = (host && host.aiAccess) || 'default';
+  // 折叠区每次打开都回到默认折叠态:首屏只留 4 步,编辑态靠徽标暴露已配项
+  for (const id of ['acc-meta', 'acc-advanced']) {
+    const box = $('#' + id);
+    if (box) box.open = false;
+  }
+  bindHostModalExtras();
+  clearHostFormErrors();
   toggleAuthRows();
   toggleProtocolRows();
+  syncHostAccordionBadges();
   openModal('#modal-host');
-  $('#host-name').focus();
+  $('#host-host').focus();
+}
+
+/// 协议卡、折叠区徽标与内联错误全部在 hosts.js 内闭合,entry.js 不需要感知新控件
+let hostModalBound = false;
+
+export function bindHostModalExtras() {
+  if (hostModalBound) return;
+  const modal = $('#modal-host');
+  if (!modal) return;
+  hostModalBound = true;
+
+  const cards = $('#host-protocol-cards');
+  if (cards) {
+    cards.addEventListener('click', (e) => {
+      const card = e.target?.closest?.('.proto-card');
+      if (card?.dataset.proto) setHostProtocol(card.dataset.proto);
+    });
+    // 方向键在组内移动并选中(roving tabindex),Home/End 跳到首尾
+    cards.addEventListener('keydown', (e) => {
+      const card = e.target?.closest?.('.proto-card');
+      if (!card) return;
+      const keys = Object.keys(HOST_PROTOCOLS);
+      const idx = keys.indexOf(normalizeProtocol(card.dataset.proto));
+      let nextIdx = null;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % keys.length;
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx - 1 + keys.length) % keys.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = keys.length - 1;
+      if (nextIdx === null) return;
+      e.preventDefault();
+      const nextKey = keys[nextIdx];
+      setHostProtocol(nextKey);
+      cards.querySelectorAll('.proto-card').forEach((c) => {
+        if (c.dataset.proto === nextKey) c.focus?.();
+      });
+    });
+  }
+
+  const vncSlider = $('#vnc-auth-slider');
+  if (vncSlider) {
+    vncSlider.addEventListener('click', (e) => {
+      const item = e.target?.closest?.('.segmented-item');
+      if (item?.dataset.value) setVncAuthMode(item.dataset.value);
+    });
+    vncSlider.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setVncAuthMode('ard');
+      } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setVncAuthMode('vnc-password');
+      }
+    });
+  }
+
+  // 任一字段变动:清掉该字段的错误态并重算折叠头摘要与徽标
+  const onFieldChange = (e) => {
+    const box = e.target?.closest?.('.field-stack');
+    if (box) {
+      box.classList.remove('has-error');
+      const msg = box.querySelector?.('.field-error-text');
+      if (msg) msg.textContent = '';
+    }
+    syncHostAccordionBadges();
+  };
+  modal.addEventListener('input', onFieldChange);
+  modal.addEventListener('change', onFieldChange);
+}
+
+const DEFAULT_HOST_GROUP = '我的主机';
+
+/// RDP「显示与体验」11 个开关的出厂值:徽标只统计被用户改过的项
+const RDP_TOGGLE_DEFAULTS = {
+  'rdp-clipboard': true,
+  'rdp-egfx': true,
+  'rdp-compress': true,
+  'rdp-font-smoothing': true,
+  'rdp-composition': true,
+  'rdp-wallpaper': true,
+  'rdp-theming': true,
+  'rdp-cursor-shadow': true,
+  'rdp-drag-contents': true,
+  'rdp-menu-animations': false,
+  'rdp-window-animations': false,
+};
+
+function countRdpToggleDiffs() {
+  let diffs = 0;
+  for (const [id, dflt] of Object.entries(RDP_TOGGLE_DEFAULTS)) {
+    const el = $('#' + id);
+    if (!el) continue;
+    if (Boolean(el.checked) !== dflt) diffs += 1;
+  }
+  return diffs;
+}
+
+function setAccordionBadge(el, count) {
+  if (!el) return;
+  if (count > 0) {
+    el.textContent = `已配 ${count} 项`;
+    el.hidden = false;
+    el.classList.remove('hidden');
+  } else {
+    el.hidden = true;
+    el.classList.add('hidden');
+  }
+}
+
+/// 折叠头右侧摘要 + 「已配 N 项」徽标:只统计用户显式配过的项,N=0 时隐藏徽标
+export function syncHostAccordionBadges() {
+  const protocol = normalizeProtocol($('#host-protocol')?.value);
+
+  // 分组与标签:分组、标签、运维备注三项
+  const group = ($('#host-group')?.value || '').trim();
+  const metaParts = [];
+  let metaCount = 0;
+  if (group && group !== DEFAULT_HOST_GROUP) {
+    metaCount += 1;
+    metaParts.push(group);
+  }
+  if (currentHostTags.length > 0) {
+    metaCount += 1;
+    const tagText =
+      currentHostTags.length === 1 ? currentHostTags[0] : `${currentHostTags[0]} +${currentHostTags.length - 1}`;
+    // 标签与分组同名时不重复念一遍(「生产 · 生产」)
+    if (!metaParts.includes(tagText)) metaParts.push(tagText);
+  }
+  if (($('#host-ops-note')?.value || '').trim()) metaCount += 1;
+  const metaSummary = $('#acc-meta-summary');
+  if (metaSummary) metaSummary.textContent = metaParts.length > 0 ? metaParts.join(' · ') : '默认分组 · 无标签';
+  setAccordionBadge($('#acc-meta-badge'), metaCount);
+
+  // 高级连接选项:跳板链 + 当前协议下真正生效的高级项
+  const advParts = [];
+  let advCount = 0;
+  if (currentJumpIds.length > 0) {
+    advCount += 1;
+    advParts.push(`跳板机 ×${currentJumpIds.length}`);
+  }
+  // 空态摘要按协议分流,别在 RDP/VNC 下念只有 SSH 才有的功能
+  let advDefault = '跳板机 · 录制 · AI 访问';
+  if (protocol === 'ssh') {
+    if (($('#host-initcmd')?.value || '').trim()) {
+      advCount += 1;
+      advParts.push('连接后执行');
+    }
+    const log = $('#host-sessionlog')?.value || 'default';
+    if (log !== 'default') {
+      advCount += 1;
+      advParts.push(log === 'always' ? '总是录制' : '不录制');
+    }
+    const ai = $('#host-aiaccess')?.value || 'default';
+    if (ai !== 'default') {
+      advCount += 1;
+      advParts.push(ai === 'manual' ? 'AI 仅手动' : 'AI 禁止');
+    }
+  } else if (protocol === 'rdp') {
+    advDefault = '帧率 · 分辨率 · 显示体验';
+    const rate = $('#host-frame-rate')?.value;
+    if (rate && rate !== '30') {
+      advCount += 1;
+      advParts.push(rate === 'auto' ? '自适应帧率' : `帧率 ${rate}`);
+    }
+    const res = $('#rdp-resolution')?.value;
+    if (res && res !== 'auto') {
+      advCount += 1;
+      advParts.push(String(res).replace('x', '×'));
+    }
+    // RDP「显示与体验」非默认项全部计入徽标,否则配置后徽标错误隐藏
+    const quality = $('#rdp-quality')?.value;
+    if (quality && quality !== 'auto') {
+      advCount += 1;
+      advParts.push('画质预设');
+    }
+    const scale = $('#rdp-scale')?.value;
+    if (scale && scale !== '100') {
+      advCount += 1;
+      advParts.push(`缩放 ${scale}%`);
+    }
+    const depth = $('#rdp-color-depth')?.value;
+    if (depth && depth !== '32') {
+      advCount += 1;
+      advParts.push(`色深 ${depth} 位`);
+    }
+    const pixel = $('#rdp-pixel-budget')?.value;
+    if (pixel && pixel !== '1600000') {
+      advCount += 1;
+      advParts.push('像素上限');
+    }
+    const bw = $('#rdp-bandwidth')?.value;
+    if (bw && bw !== '0') {
+      advCount += 1;
+      advParts.push('带宽上限');
+    }
+    if (($('#rdp-program')?.value || '').trim()) {
+      advCount += 1;
+      advParts.push('启动程序');
+    }
+    if (($('#rdp-working-dir')?.value || '').trim()) {
+      advCount += 1;
+      advParts.push('工作目录');
+    }
+    if (countRdpToggleDiffs() > 0) {
+      advCount += 1;
+      advParts.push('显示与体验');
+    }
+  } else {
+    advDefault = 'SSH 隧道 · 画质 · 键鼠';
+    if ($('#vnc-ssh-tunnel')?.checked) {
+      advCount += 1;
+      advParts.push('SSH 隧道');
+    }
+    const quality = $('#vnc-quality')?.value;
+    if (quality && quality !== 'auto') {
+      advCount += 1;
+      advParts.push('画质预设');
+    }
+    const depth = $('#vnc-color-depth')?.value;
+    if (depth && depth !== '24') {
+      advCount += 1;
+      advParts.push(`色深 ${depth} 位`);
+    }
+    if ($('#vnc-view-only')?.checked) {
+      advCount += 1;
+      advParts.push('仅查看');
+    }
+    // 剪贴板/自适应缩放/Retina 默认开,关掉即为非默认配置
+    if ($('#vnc-clipboard')?.checked === false) advCount += 1;
+    if ($('#vnc-scale-fit')?.checked === false) advCount += 1;
+    if ($('#vnc-retina')?.checked === false) advCount += 1;
+  }
+  const advSummary = $('#acc-adv-summary');
+  if (advSummary) advSummary.textContent = advParts.length > 0 ? advParts.join(' · ') : advDefault;
+  setAccordionBadge($('#acc-adv-badge'), advCount);
+}
+
+/// 内联错误:字段下方红字 + 红框(--ring-danger),底部总览条汇总,焦点送到首个错误字段
+const HOST_ERROR_FIELDS = {
+  host: '#field-host',
+  port: '#field-port',
+  password: '#field-password',
+  key: '#field-key',
+};
+
+export function clearHostFormErrors() {
+  for (const [field, sel] of Object.entries(HOST_ERROR_FIELDS)) {
+    const box = $(sel);
+    if (!box) continue;
+    box.classList.remove('has-error');
+    const msg = box.querySelector?.('.field-error-text');
+    if (msg) msg.textContent = '';
+    // 私钥行容器 .key-row 无默认边框,红框靠 .is-error-box 才画得出来
+    if (field === 'key') $('#key-row-box')?.classList.remove('is-error-box');
+  }
+  const banner = $('#host-form-error-banner');
+  if (banner) banner.classList.add('hidden');
+  const text = $('#host-form-error-text');
+  if (text) text.textContent = '';
+}
+
+export function showHostFormErrors(errors) {
+  clearHostFormErrors();
+  for (const { field, message, inline } of errors) {
+    const box = $(HOST_ERROR_FIELDS[field]);
+    if (!box) continue;
+    box.classList.add('has-error');
+    const msg = box.querySelector?.('.field-error-text');
+    // inline 是窄列可容纳的短文案(如端口 1–65535),message 是总览条完整句
+    if (msg) msg.textContent = inline || message;
+    if (field === 'key') $('#key-row-box')?.classList.add('is-error-box');
+  }
+  const text = $('#host-form-error-text');
+  if (text) text.textContent = '校验未通过：' + errors.map((e) => e.message).join('；');
+  const banner = $('#host-form-error-banner');
+  if (banner) banner.classList.remove('hidden');
+  // 焦点送到首个错误字段:私钥行只有按钮可选,文本框行则聚焦 input
+  const first = errors[0] ? $(HOST_ERROR_FIELDS[errors[0].field]) : null;
+  const focusable = first?.querySelector?.('input') || first?.querySelector?.('button');
+  focusable?.focus?.();
 }
 
 export function toggleAuthRows() {
   const current = $('#host-auth')?.value || 'password';
   const isKey = current === 'key';
-  const isRdp = ($('#host-protocol')?.value || 'ssh') === 'rdp';
-  // RDP 没有认证方式可选:整行走 toggleProtocolRows 的折叠,这里不再把它放出来
-  $('#row-password')?.classList.toggle('hidden', isRdp || isKey);
-  $('#row-key')?.classList.toggle('hidden', isRdp || !isKey);
+  const isSsh = normalizeProtocol($('#host-protocol')?.value) === 'ssh';
+  // 私钥认证只对 SSH 成立;密码行是 SSH/RDP/VNC 共用的同一个输入框,
+  // 只有「SSH + 私钥」时才让位给私钥行(VNC 密码模式复用同一字段并换标签)。
+  const showKey = isSsh && isKey;
+  $('#row-password')?.classList.toggle('hidden', showKey);
+  $('#row-key')?.classList.toggle('hidden', !showKey);
   syncAuthSliderUI(current);
 }
 
@@ -1238,7 +1605,18 @@ function collectRdpNetwork() {
 
 export async function saveHostModal() {
   const id = $('#host-id').value;
-  const protocol = $('#host-protocol')?.value === 'rdp' ? 'rdp' : 'ssh';
+  const protocol = normalizeProtocol($('#host-protocol')?.value);
+  // VNC 后端协议与 config.rs host 白名单未接入(#11):显式拒绝保存,
+  // 绝不把 protocol:'vnc' 与 VNC 认证字段静默丢弃成一台 SSH 主机。
+  if (protocol === 'vnc') {
+    clearHostFormErrors();
+    const text = $('#host-form-error-text');
+    if (text) text.textContent = 'macOS / VNC 远程桌面正在接入中，即将开放保存与连接';
+    $('#host-form-error-banner')?.classList.remove('hidden');
+    $('#row-vnc-notice')?.classList.remove('hidden');
+    toast('macOS / VNC 远程桌面正在接入中，即将开放保存与连接', 'error');
+    return;
+  }
   const payload = {
     id: id || undefined,
     name: $('#host-name').value.trim(),
@@ -1250,8 +1628,8 @@ export async function saveHostModal() {
     rdpExperience: protocol === 'rdp' ? collectRdpExperience() : undefined,
     rdpNetwork: protocol === 'rdp' ? collectRdpNetwork() : undefined,
     rdpLaunch: protocol === 'rdp' ? collectRdpLaunch() : undefined,
-    port: Number($('#host-port').value) || (protocol === 'rdp' ? 3389 : 22),
-    username: $('#host-username').value.trim() || (protocol === 'rdp' ? 'Administrator' : 'root'),
+    port: Number($('#host-port').value) || Number(HOST_PROTOCOLS[protocol].port),
+    username: $('#host-username').value.trim() || HOST_PROTOCOLS[protocol].user,
     authType: protocol === 'rdp' ? 'password' : $('#host-auth').value,
     group: $('#host-group').value.trim(),
     jumpIds: [...currentJumpIds],
@@ -1311,7 +1689,14 @@ export async function saveHostModal() {
     payload.tags = [...currentHostTags];
   }
 
-  if (!payload.host) return toast('请填写主机地址', 'error');
+  // 内联校验:错误落字段下方红字 + 红框 + 底部总览条,焦点送到首个错误字段
+  const errors = [];
+  if (!payload.host) errors.push({ field: 'host', message: '请填写主机地址' });
+  const rawPort = String($('#host-port')?.value ?? '').trim();
+  const portNum = Number(rawPort);
+  if (!rawPort || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    errors.push({ field: 'port', message: '端口须为 1–65535 的整数', inline: '1–65535' });
+  }
   if (payload.authType === 'key') {
     if (state.pickedKey) {
       payload.privateKey = state.pickedKey.content;
@@ -1319,9 +1704,14 @@ export async function saveHostModal() {
     } else if (id && !hostSecretState.clearPrivateKey) {
       // 编辑时不重选私钥文件 → 保持原私钥
     } else {
-      return toast('请选择私钥文件', 'error');
+      errors.push({ field: 'key', message: '请选择私钥文件' });
     }
   }
+  if (errors.length > 0) {
+    showHostFormErrors(errors);
+    return;
+  }
+  clearHostFormErrors();
 
   try {
     await api('hosts:save', payload);
