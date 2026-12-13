@@ -422,9 +422,10 @@ export function refreshLiveSteps(thread) {
   const steps = [...list.children].filter((n) => n.classList.contains('ai-step'));
   const done = steps.filter((n) => !['running', 'pending'].includes(n.dataset.status || '')).length;
   const failed = steps.filter((n) => n.dataset.status === 'error').length;
-  // 确认卡 / sudo 密码卡 / Diff 审批卡都挂在步骤的 .ai-step-card 里：卡片有内容即
-  // 豁免高度裁剪（否则要用户点的按钮会被裁进视窗里看不到）。
-  const hasConfirm = [...list.querySelectorAll('.ai-step-card')].some((c) => (c.children?.length || 0) > 0);
+  // 确认卡 / sudo 密码卡 / Diff 审批卡 / 批量确认卡都挂在步骤的 .ai-step-card 里，
+  // 由 attachCard 打上 .ai-card-awaiting、settleCard/stepWritten 摘掉：只认「还在等
+  // 用户操作」的卡片，结算后卡片里留下的 .ai-card-done / .ai-rollback-bar 不算待确认。
+  const hasConfirm = !!list.querySelector('.ai-card-awaiting');
   const overflow = steps.length > LIVE_STEPS_VISIBLE;
   // 展开状态 = 用户手动展开（__userExpanded）或待确认卡强制锁开；结算后自动回到收起
   const expanded = hasConfirm || !!root.__userExpanded;
@@ -1747,6 +1748,8 @@ function buildEmptyGuide(thread) {
       if (input) setComposerSegs(card.prompt, input);
       focusAiInput();
       updateAiContextIndicator();
+      // 程序化写入草稿不派发 input 事件：发送钮的可用性得在这里同步落定
+      syncComposerScopeCheck();
     });
     prompts.appendChild(btn);
   }
@@ -4103,6 +4106,8 @@ function quoteBubbleToComposer(bubble, selection = '') {
   setComposerSegs(draft ? `${quoted}\n\n${draft}` : `${quoted}\n\n`, input);
   focusAiInput();
   updateAiContextIndicator();
+  // 引用回填同样绕过 input 事件：不同步一次，空对话里的发送钮会一直停在禁用灰圆
+  syncComposerScopeCheck();
 }
 
 /// 重新生成只对「最后一条回复」有意义:末尾没有用户消息就没什么可重跑。

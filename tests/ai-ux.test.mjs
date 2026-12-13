@@ -335,12 +335,15 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     this.setExport('popupPosition', (anchor, w, h, placement) => ({ left: 0, top: 0, placement: placement || 'bottom' }));
   }, { context });
   // 工具回合另有 tests/ai-agent.test.mjs 覆盖;这里桩成「不可用」,本文件只测普通对话路径。
+  // syncComposerScopeCheck 用计数器观察「程序化写草稿后是否重算发送钮可用性」，
+  // 真实落定逻辑由 tests/ai-agent.test.mjs 覆盖。
+  let composerSyncCalls = 0;
   const agentRun = new vm.SyntheticModule(['agentAvailable', 'agentBinding', 'refreshAgentHostBar', 'runAgentSend', 'syncComposerScopeCheck'], function () {
     this.setExport('agentAvailable', () => false);
     this.setExport('agentBinding', () => ({ session: null }));
     this.setExport('refreshAgentHostBar', () => {});
     this.setExport('runAgentSend', async () => {});
-    this.setExport('syncComposerScopeCheck', () => 0);
+    this.setExport('syncComposerScopeCheck', () => { composerSyncCalls += 1; return 0; });
   }, { context });
   // 常用命令模块只在「代码块 → 存为常用命令」时被调用:桩成记录器,
   // 真实落盘/去重逻辑由 tests/ai-command-blocks.test.mjs 与 monitor 自身覆盖。
@@ -388,7 +391,7 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   await module.evaluate();
   const ai = module.namespace;
   ai.syncSelectedModelsFromSettings();
-  return { ai, state, $, doc, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved, composer: composerMod.namespace };
+  return { ai, state, $, doc, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved, composerSyncCalls: () => composerSyncCalls, composer: composerMod.namespace };
 }
 
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
@@ -3452,11 +3455,13 @@ test('#2a 确认卡豁免裁剪：出现即锁开且点不收起，结算后恢�
   const live = th.liveStepsEl;
   assert.equal(live.dataset.overflow, 'true');
   assert.equal(live.dataset.confirmExempt, 'false');
-  // 与 ai-agent-ui attachCard 同构：卡片挂在该步骤的 .ai-step-card 里
+  // 与 ai-agent-ui attachCard 同构：卡片挂在该步骤的 .ai-step-card 里并打等待标记
   const card = doc.createElement('div');
   card.className = 'ai-step-card';
   const confirmBtn = doc.createElement('button');
+  confirmBtn.className = 'primary';
   card.appendChild(confirmBtn);
+  card.classList.add('ai-card-awaiting');
   last.appendChild(card);
   ai.refreshLiveSteps(th);
   assert.equal(live.dataset.confirmExempt, 'true', '有待确认按钮 → 豁免高度裁剪');
@@ -3465,9 +3470,14 @@ test('#2a 确认卡豁免裁剪：出现即锁开且点不收起，结算后恢�
   assert.equal(live.querySelector('.ai-live-steps-toggle').textContent, '已自动展开');
   live.querySelector('.ai-live-steps-head').listeners.get('click')({});
   assert.equal(live.dataset.expanded, 'true', '待确认时点头不收起');
-  card.removeChild(confirmBtn);
+  // 与 settleCard 同构：卡片内容换成 .ai-card-done（子节点仍非空）并摘掉等待标记
+  const done = doc.createElement('div');
+  done.className = 'ai-card-done';
+  done.textContent = '已确认执行';
+  card.replaceChildren(done);
+  card.classList.remove('ai-card-awaiting');
   ai.refreshLiveSteps(th);
-  assert.equal(live.dataset.confirmExempt, 'false', '结算后恢复裁剪');
+  assert.equal(live.dataset.confirmExempt, 'false', '结算后（卡片仍留 .ai-card-done 子节点）恢复裁剪');
   assert.equal(live.dataset.expanded, 'false', '结算后回到只露最新 4 步');
   assert.equal(live.querySelector('.ai-live-steps-toggle').textContent, '展开全部');
 });
@@ -3545,9 +3555,39 @@ test('#2b 22px 行高 / 18px 右槽 / 28px 圆钮 的样式契约（执行中与
   const viewportRule = '.ai-live-steps[data-overflow="true"][data-expanded="false"][data-confirm-exempt="false"] .ai-live-steps-viewport {';
   const vi = css.indexOf(viewportRule);
   assert.ok(vi > -1, '视窗锁高规则存在');
-  assert.match(css.slice(vi, vi + 240), /height: 103px; overflow: hidden/, '默认锁 4 步高');
+  const viewportBlock = css.slice(vi, css.indexOf('}', vi));
+  assert.match(viewportBlock, /height: 103px; overflow: hidden/, '默认锁 4 步高');
+  // 顶部渐隐必须走 mask（画在元素自己的框上，不随 scrollTop 滚走，也不依赖任何底色 token）
+  assert.match(viewportBlock, /mask-image: linear-gradient\(to bottom, transparent 0, #000 20px, #000 100%\)/, '顶部 20px 渐隐走 mask');
+  assert.equal(/\.ai-live-steps-viewport::before/.test(css), false, '不再用会被滚出可视顶边的 ::before 遮罩');
+  assert.match(blockOf('.ai-live-steps-viewport'), /padding: 2px 0/, '视窗内距保留（103px = 4×22 + 3×1 + 4）');
   // 发送钮宽度规则只应有两处：28px 基准 + 262px 极窄档 26px（旧的 380px 缩档已删）
   assert.equal((css.match(/\.ai-input-row \.ai-send \{/g) || []).length, 2, '无遗留的 380px 缩档规则');
   const narrow = css.slice(css.indexOf('@container composer (max-width: 262px)'));
   assert.match(narrow, /\.ai-input-row \.ai-send \{ width: 26px; height: 26px; \}/, '极窄档 26px');
+});
+
+// ── #1 发送钮可用性：程序化写草稿（不走 input 事件）也必须重算 ────────────────
+test('#1 引导卡与引用回填程序化写草稿后重算发送钮可用性（空对话不再卡在禁用灰圆）', async () => {
+  const { ai, $, menus, composerSyncCalls } = await setup();
+  $('#ai-drawer').classList.add('hidden');
+  const th = ai.createAiThread({ title: '空态', scope: [] });
+  ai.switchAiThread(th.id);
+  ai.refreshAiEmptyGuide();
+
+  const guide = th.containerEl.children.find((c) => c.className === 'ai-empty-guide');
+  const prompts = guide.children.find((c) => c.className === 'ai-empty-prompts');
+  const beforeGuide = composerSyncCalls();
+  prompts.children[0].listeners.get('click')();
+  assert.equal(composerSyncCalls(), beforeGuide + 1, '引导卡写草稿后必须重算发送钮可用性');
+  assert.ok(String($('#ai-input').children[0].textContent).trim().length > 0, '草稿已填入');
+
+  const bubble = ai.renderAiMessage('assistant', '结论：容器网络不通', { thread: th });
+  ai.openAiBubbleMenu(bubble, 20, 30);
+  const quote = menus.at(-1).items.find((i) => i.label === '引用到输入框');
+  assert.ok(quote, '助手气泡菜单带「引用到输入框」');
+  const beforeQuote = composerSyncCalls();
+  quote.run();
+  assert.equal(composerSyncCalls(), beforeQuote + 1, '引用回填后同样要重算发送钮可用性');
+  assert.match($('#ai-input').children[0].textContent, /^> 结论：容器网络不通/, '引用块已回填');
 });

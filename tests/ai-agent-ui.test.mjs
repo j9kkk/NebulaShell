@@ -28,6 +28,22 @@ class El {
   }
   get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); }
   set textContent(v) { this._text = String(v); for (const c of this.children) c.parentNode = null; this.children = []; }
+  // classList：真实 DOM 有，假 DOM 也得有 —— 等待标记（.ai-card-awaiting）靠它增删。
+  get classList() {
+    const self = this;
+    const list = () => self.className.split(/\s+/).filter(Boolean);
+    const has = (c) => list().includes(c);
+    return {
+      contains: has,
+      add(...cs) { const s = new Set(list()); for (const c of cs) s.add(c); self.className = [...s].join(' '); },
+      remove(...cs) { const s = new Set(list()); for (const c of cs) s.delete(c); self.className = [...s].join(' '); },
+      toggle(c, force) {
+        const on = force === undefined ? !has(c) : !!force;
+        if (on) { const s = new Set(list()); s.add(c); self.className = [...s].join(' '); } else { const s = new Set(list()); s.delete(c); self.className = [...s].join(' '); }
+        return on;
+      },
+    };
+  }
   set innerHTML(v) { this.textContent = String(v).replace(/<[^>]+>/g, ''); }
   get innerHTML() { return this._text; }
   append(...nodes) {
@@ -377,6 +393,49 @@ test('sudo 密码态：摘下停止按钮与计时器，状态「待输入密码
   container.querySelector('.ai-sudo').querySelector('.primary').dispatchEvent({ type: 'click' });
   const got = await pending;
   assert.equal(got.password, 'pw', '确定后把密码交回调用方，Promise 正常收束');
+});
+
+// 过程视窗靠 .ai-step-card 上的 .ai-card-awaiting 判定「还在等用户操作」：
+// 挂出就打标记（豁免 4 步裁剪），结算（哪怕卡片里留下 .ai-card-done）必须摘掉。
+test('等待标记：审批卡挂出打 .ai-card-awaiting，结算留 .ai-card-done 后摘掉', async () => {
+  const { adapter, container } = await setup();
+  const s = step('s-await');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-a1');
+  const host = container.querySelector('.ai-step-card');
+  assert.equal(host.classList.contains('ai-card-awaiting'), false, '无卡片时没有等待标记');
+
+  const pending = adapter.requestDiffConfirm({
+    step: s,
+    path: '/etc/nginx/nginx.conf',
+    backup: '/etc/nginx/nginx.conf.bak',
+    mode: '644',
+    diff: [{ kind: 'del', ln: 3, text: 'worker 1;' }, { kind: 'add', ln: 3, text: 'worker 2;' }],
+  });
+  assert.ok(host.classList.contains('ai-card-awaiting'), '审批卡挂出 → 打等待标记');
+
+  container.querySelector('.primary').dispatchEvent({ type: 'click' });
+  assert.equal((await pending).decision, 'run');
+  const done = host.querySelector('.ai-card-done');
+  assert.ok(done, '结算后卡片里留下 .ai-card-done（子节点仍非空）');
+  assert.equal(done.textContent, '已确认写入');
+  assert.equal(host.classList.contains('ai-card-awaiting'), false, '结算后必须摘掉等待标记，否则过程视窗永久不恢复裁剪');
+});
+
+test('等待标记：确认卡在步骤结束时结算（卡片清空）同样摘掉标记', async () => {
+  const { adapter, container } = await setup();
+  const s = step('s-await2');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-a2');
+  const host = container.querySelector('.ai-step-card');
+  const pending = adapter.requestConfirm({ step: s, tier: 'normal', cmd: s.args.cmd });
+  assert.ok(host.classList.contains('ai-card-awaiting'), '确认卡挂出 → 打等待标记');
+  container.querySelector('.primary').dispatchEvent({ type: 'click' });
+  await pending;
+  assert.equal(host.querySelector('.ai-card-done').textContent, '已确认执行', '点执行后卡片结算为一行结果说明');
+  adapter.stepEnd(s, { status: 'done', exitCode: 0, durationMs: 20 });
+  assert.ok(host.querySelector('.ai-card-done'), '步骤结束后卡片仍留 .ai-card-done');
+  assert.equal(host.classList.contains('ai-card-awaiting'), false, '结算后摘掉等待标记');
 });
 
 test('批量确认态：批次内每一行（不只第一行）都摘下停止按钮与计时器', async () => {

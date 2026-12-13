@@ -3323,15 +3323,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   color: var(--muted); opacity: .78; transition: transform var(--dur-fast) var(--ease);
 }
 .ai-live-steps[data-expanded="true"] .ai-live-steps-chev { transform: rotate(90deg); }
-/* 视窗：默认 103px(= 4×22 + 3×1 + 内距)锁高，顶部 20px 渐隐提示上有旧步骤 */
-.ai-live-steps-viewport { position: relative; margin-top: 3px; padding: 2px 0; }
+/* 视窗：默认 103px(= 4×22 + 3×1 + 内距)锁高，顶部 20px 渐隐提示上有旧步骤。
+   渐隐必须用 mask 而不是滚动容器里的遮罩节点：mask 作用在元素自身的框上，
+   不随 scrollTop 滚走，且不依赖任何底色 token（深/浅主题都对）。 */
+.ai-live-steps-viewport { margin-top: 3px; padding: 2px 0; }
 .ai-live-steps[data-overflow="true"][data-expanded="false"][data-confirm-exempt="false"] .ai-live-steps-viewport {
   height: 103px; max-height: 103px; overflow: hidden;
-}
-.ai-live-steps[data-overflow="true"][data-expanded="false"][data-confirm-exempt="false"] .ai-live-steps-viewport::before {
-  content: ""; position: absolute; inset: 0 0 auto 0; z-index: var(--z-base);
-  height: 20px; pointer-events: none;
-  background: linear-gradient(to bottom, var(--bg) 15%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 100%);
 }
 .ai-live-steps[data-expanded="true"] .ai-live-steps-viewport,
 .ai-live-steps[data-confirm-exempt="true"] .ai-live-steps-viewport {
