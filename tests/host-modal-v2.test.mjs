@@ -1,0 +1,294 @@
+// 主机弹窗 v2(#4)的模块级契约:协议默认值跟随、VNC 拦截、折叠徽标与内联错误态。
+// Run: node --experimental-vm-modules --test tests/host-modal-v2.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import { ctxSections } from '../src/shared/menu-spec.js';
+
+class Element {
+  value = '';
+  textContent = '';
+  children = [];
+  dataset = {};
+  events = {};
+  checked = false;
+  hidden = false;
+  open = false;
+  className = '';
+  // classList 在桩上要真的记账:徽标「显示/隐藏」与错误态都靠它断言
+  set = new globalThis.Set();
+  classList = {
+    add: (c) => this.set.add(c),
+    remove: (c) => this.set.delete(c),
+    toggle: (c, on) => {
+      const want = on === undefined ? !this.set.has(c) : !!on;
+      if (want) this.set.add(c);
+      else this.set.delete(c);
+      return want;
+    },
+    contains: (c) => this.set.has(c),
+  };
+  setAttribute(k, v) {
+    if (k === 'class') this.className = v;
+    else this[k] = v;
+  }
+  getAttribute(k) {
+    return this[k];
+  }
+  removeAttribute(k) {
+    delete this[k];
+  }
+  addEventListener(type, fn) {
+    this.events[type] = fn;
+  }
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+  after() {}
+  remove() {}
+  set innerHTML(html) {
+    this.html = html;
+  }
+  get innerHTML() {
+    return this.html || '';
+  }
+  querySelectorAll(selector) {
+    if (!selector.startsWith('.')) {
+      // 标签选择器('input'):桩元素带 tag 字段,够 showHostFormErrors 找焦点落点
+      return this.children.flatMap((c) => [c, ...c.querySelectorAll(selector)]).filter((c) => c.tag === selector);
+    }
+    const cls = selector.slice(1).split(':')[0];
+    return this.children.flatMap((c) => [c, ...c.querySelectorAll(selector)]).filter((c) => c.className.split(' ').includes(cls));
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  closest() {
+    return null;
+  }
+  focus() {
+    this.focused = true;
+  }
+}
+
+async function fixture() {
+  const elements = new Map();
+  const $ = (selector) => {
+    if (!elements.has(selector)) elements.set(selector, new Element());
+    return elements.get(selector);
+  };
+  const calls = [];
+  const toasted = [];
+  const context = vm.createContext({
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    document: {
+      createElement: () => new Element(),
+      querySelectorAll: () => [],
+      getElementById: (id) => $(`#${id}`),
+      dispatchEvent() {},
+    },
+  });
+  const core = {
+    $,
+    state: { settings: {}, editingHost: null },
+    PROVIDER_LABEL: {},
+    api: async (channel, payload) => {
+      calls.push({ channel, payload });
+      return {};
+    },
+    askConfirm: async () => true,
+    bindMenuButton() {},
+    closeModal() {},
+    hasOpenModal: () => false,
+    openModal() {},
+    showCtxMenu() {},
+    toast: (msg, type) => toasted.push({ msg, type }),
+    copyText: async () => true,
+  };
+  const synthetic = (exports) =>
+    new vm.SyntheticModule(
+      Object.keys(exports),
+      function () {
+        for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
+      },
+      { context }
+    );
+  const modules = new Map([
+    ['./core.js', synthetic(core)],
+    ['./overlay-manager.js', synthetic({ openOverlay() {}, closeOverlay() {} })],
+    ['./terminal.js', synthetic({ connectHost() {}, rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers() {} })],
+    ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
+    ['../shared/menu-spec.js', synthetic({ ctxSections })],
+    ['./hosts.js', new vm.SourceTextModule(await readFile(new URL('../src/modules/hosts.js', import.meta.url), 'utf8'), { context })],
+  ]);
+  const hosts = modules.get('./hosts.js');
+  await hosts.link((specifier) => modules.get(specifier));
+  await hosts.evaluate();
+  return { $, calls, toasted, hosts: hosts.namespace };
+}
+
+const fire = (el, type) => el.events[type]?.( { target: el, preventDefault() {} });
+
+test('三协议默认值:ssh 22/root、rdp 3389/Administrator、vnc 5900/macos', async () => {
+  const { hosts } = await fixture();
+  assert.deepEqual(JSON.parse(JSON.stringify(hosts.HOST_PROTOCOLS)), {
+    ssh: { port: '22', user: 'root' },
+    rdp: { port: '3389', user: 'Administrator' },
+    vnc: { port: '5900', user: 'macos' },
+  });
+  assert.equal(hosts.normalizeProtocol('vnc'), 'vnc');
+  assert.equal(hosts.normalizeProtocol('telnet'), 'ssh');
+  assert.equal(hosts.normalizeProtocol(undefined), 'ssh');
+});
+
+test('切协议只覆盖未手改的默认端口/用户名', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-port').value = '22';
+  $('#host-username').value = 'root';
+  hosts.setHostProtocol('rdp');
+  assert.equal($('#host-port').value, '3389');
+  assert.equal($('#host-username').value, 'Administrator');
+
+  // 用户手改过 → 切协议不动它
+  $('#host-protocol').value = 'rdp';
+  $('#host-port').value = '3390';
+  $('#host-username').value = 'ops';
+  hosts.setHostProtocol('ssh');
+  assert.equal($('#host-port').value, '3390');
+  assert.equal($('#host-username').value, 'ops');
+});
+
+test('协议切换同步卡片选中态与 roving tabindex', async () => {
+  const { $, hosts } = await fixture();
+  const cards = $('#host-protocol-cards');
+  const make = (proto) => {
+    const el = new Element();
+    el.className = 'proto-card';
+    el.dataset.proto = proto;
+    cards.appendChild(el);
+    return el;
+  };
+  const [ssh, rdp, vnc] = ['ssh', 'rdp', 'vnc'].map(make);
+  $('#host-protocol').value = 'ssh';
+  hosts.syncProtocolCards('rdp');
+  assert.equal($('#host-protocol').value, 'rdp');
+  assert.equal(rdp.classList.contains('active'), true);
+  assert.equal(ssh.classList.contains('active'), false);
+  assert.equal(vnc.classList.contains('active'), false);
+  assert.equal(rdp.getAttribute('tabindex'), '0');
+  assert.equal(ssh.getAttribute('tabindex'), '-1');
+  assert.equal(rdp.getAttribute('aria-checked'), 'true');
+});
+
+test('VNC 选中:提示条显示、VNC 区块可见、SSH 专属行收起', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'vnc';
+  hosts.toggleProtocolRows();
+  assert.equal($('#row-vnc-auth').classList.contains('hidden'), false);
+  assert.equal($('#vnc-advanced').classList.contains('hidden'), false);
+  assert.equal($('#row-vnc-notice').classList.contains('hidden'), false);
+  assert.equal($('#row-auth').classList.contains('hidden'), true);
+  assert.equal($('#row-initcmd').classList.contains('hidden'), true);
+  assert.equal($('#row-sessionlog').classList.contains('hidden'), true);
+  assert.equal($('#row-aiaccess').classList.contains('hidden'), true);
+  assert.equal($('#rdp-advanced').classList.contains('hidden'), true);
+});
+
+test('保存 VNC 主机被拦截:不进 hosts:save,弹窗不关,横幅给明确原因', async () => {
+  const { $, hosts, calls, toasted } = await fixture();
+  $('#host-protocol').value = 'vnc';
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), false);
+  assert.match($('#host-form-error-text').textContent, /VNC 远程桌面正在接入中/);
+  assert.equal(toasted.at(-1).type, 'error');
+});
+
+test('校验失败:字段内联错误 + 总览条 + 焦点送达首个错误字段', async () => {
+  const { $, hosts, calls } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-host').value = '';
+  $('#host-port').value = '70000';
+  const fieldHost = $('#field-host');
+  const msg = new Element();
+  msg.className = 'field-error-text';
+  fieldHost.appendChild(msg);
+  const hostInput = new Element();
+  hostInput.tag = 'input';
+  fieldHost.appendChild(hostInput);
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal(fieldHost.classList.contains('has-error'), true);
+  assert.equal($('#field-port').classList.contains('has-error'), true);
+  assert.equal(msg.textContent, '请填写主机地址');
+  assert.match($('#host-form-error-text').textContent, /^校验未通过：/);
+  assert.equal(hostInput.focused, true);
+  // 合法输入后清空错误态
+  hosts.clearHostFormErrors();
+  assert.equal(fieldHost.classList.contains('has-error'), false);
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), true);
+});
+
+test('折叠徽标:默认隐藏,N>0 时显示「已配 N 项」并带摘要', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  hosts.syncHostAccordionBadges();
+  assert.equal($('#acc-meta-badge').hidden, true);
+  assert.equal($('#acc-adv-badge').hidden, true);
+
+  $('#host-group').value = '核心生产';
+  $('#host-ops-note').value = '改 nginx 先 nginx -t';
+  hosts.addHostTag('生产');
+  hosts.syncHostAccordionBadges();
+  const badge = $('#acc-meta-badge');
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, '已配 3 项');
+  assert.match($('#acc-meta-summary').textContent, /核心生产/);
+
+  hosts.removeHostTag('生产');
+  $('#host-group').value = '我的主机';
+  $('#host-ops-note').value = '';
+  hosts.syncHostAccordionBadges();
+  assert.equal(badge.hidden, true);
+});
+
+test('密码行只在 SSH+私钥时让位,SSH 密码/RDP 都可见', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-auth').value = 'password';
+  hosts.toggleAuthRows();
+  assert.equal($('#row-password').classList.contains('hidden'), false);
+  assert.equal($('#row-key').classList.contains('hidden'), true);
+
+  $('#host-auth').value = 'key';
+  hosts.toggleAuthRows();
+  assert.equal($('#row-password').classList.contains('hidden'), true);
+  assert.equal($('#row-key').classList.contains('hidden'), false);
+
+  $('#host-protocol').value = 'rdp';
+  hosts.toggleAuthRows();
+  assert.equal($('#row-password').classList.contains('hidden'), false);
+  assert.equal($('#row-key').classList.contains('hidden'), true);
+});
+
+test('VNC 认证方式切换:ARD 与 VNC 密码两种态', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'vnc';
+  hosts.setVncAuthMode('vnc-password');
+  assert.equal($('#vnc-auth').value, 'vnc-password');
+  assert.equal($('#lbl-password').textContent, 'VNC 密码');
+  assert.equal($('#row-username').classList.contains('hidden'), true);
+  hosts.setVncAuthMode('ard');
+  assert.equal($('#vnc-auth').value, 'ard');
+  assert.equal($('#lbl-password').textContent, '账号密码');
+  assert.equal($('#row-username').classList.contains('hidden'), false);
+});

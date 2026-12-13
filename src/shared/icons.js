@@ -116,6 +116,10 @@ const ICONS = {
   checkSquare: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m9 12 2 2 4-4"/>',
   maximize: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
   monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+  // 协议卡三枚系统图标(24×24 stroke 1.9):Linux 终端窗格 / Windows 四象限 / Apple 轮廓
+  osLinux: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5"/><path d="M13 14.5h3.5"/>',
+  osWindows: '<path d="M3.5 5.5 10.8 4.4v6.8H3.5z"/><path d="M12.7 4.1 20.5 3v8.2h-7.8z"/><path d="M3.5 12.8h7.3v6.8l-7.3-1.1z"/><path d="M12.7 12.8h7.8V21l-7.8-1.1z"/>',
+  osApple: '<path d="M12.2 6.6c.2-1.8 1.5-3.1 3.1-3.4-.1 1.7-1.4 3.1-3.1 3.4Z"/><path d="M16.9 12.4c0-2 1.6-3 1.7-3.1-1-1.3-2.4-1.5-2.9-1.5-1.2-.1-2.4.7-3 .7-.6 0-1.6-.7-2.6-.7-1.3 0-2.6.8-3.3 2-1.4 2.4-.4 6 1 8 .7 1 1.5 2.1 2.5 2 1 0 1.4-.6 2.6-.6 1.2 0 1.6.6 2.6.6 1.1 0 1.8-1 2.5-2 .8-1.1 1.1-2.2 1.1-2.3-.1 0-2.2-.8-2.2-3.1Z"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   arrowUpSend: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
