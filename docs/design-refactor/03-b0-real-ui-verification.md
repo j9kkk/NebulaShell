@@ -55,7 +55,7 @@
 
 ## 5. 两条「看起来像 bug、实测正常」的结论（防止下次误判）
 
-- **RDP 端口显示 22**：视觉复核一度报告「RDP 下端口默认 22 是 bug」。实测为**测试脚本绕过 UI** 所致：真实入口是分段控件 `#host-protocol-slider .segmented-item[data-value=rdp]`，点它会走 `setHostProtocol()`，端口同步 `3389`、用户名同步 `Administrator`。直接改隐藏 `<select>` 的 value 不会触发这段逻辑。
+- **RDP 端口显示 22**：视觉复核一度报告「RDP 下端口默认 22 是 bug」。实测为**测试脚本绕过 UI** 所致：真实入口是弹窗顶部的协议卡片（`#host-protocol-cards .proto-card[data-proto=rdp]`，B0 时期还是分段控件，已由 #4 换成协议卡），点它会走 `setHostProtocol()`，端口同步 `3389`、用户名同步 `Administrator`。直接改隐藏 `<select>` 的 value 不会触发这段逻辑。
 - **RDP 高级区底部备注被弹窗下边缘切断**：实测 `.modal-card` `overflow-y: auto`、`scrollHeight 977 > clientHeight 758`，滚到底（`scrollTop 219`）后备注完整可见（`noteBottom 576 ≤ cardBottom 790`）。属视口高度不足时的正常内滚，不是截断。
 
 ## 6. 环境坑（复现时必看）

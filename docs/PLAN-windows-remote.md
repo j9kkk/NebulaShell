@@ -167,7 +167,7 @@ magic(4)="NBFR" version(2) kind(2) x(2) y(2) w(2) h(2) dw(2) dh(2) reserved(4) +
 | `src/modules/hosts.js` | 改 | `syncProtocolSliderUI` / `toggleProtocolRows` / `setHostProtocol`；弹窗预填与 `saveHostModal` 协议化 payload；主机行 `proto-badge` |
 | `src/modules/host-library.js` | 改 | 主机库名称列同样打 `RDP` 徽标 |
 | `src/modules/terminal-layout.js` | 改 | `paneMinSize` 增桌面窗格 420×300 |
-| `src/index.html` | 改 | 弹窗顶部 `#host-protocol-slider` 分段控件（隐藏 `#host-protocol` 为真值源）；`row-initcmd/row-sessionlog/row-aiaccess` 改 `.form-row` 包裹以便整行折叠 |
+| `src/index.html` | 改 | 弹窗顶部协议分段控件（隐藏 `#host-protocol` 为真值源；#4 已把该分段控件换成协议卡片 `#host-protocol-cards`）；`row-initcmd/row-sessionlog/row-aiaccess` 改 `.form-row` 包裹以便整行折叠 |
 | `src/style.css` | 改 | RDP 窗格样式段（`.rdp-pane` / `.rdp-surface` / `.rdp-canvas` / `.rdp-overlay` / `.rdp-card` 等），全部走设计 token |
 | `reports/win-remote-acceptance/` | 新增 | `site.mjs`（构建产物 + 假后端）、`stub-rdp.js`（主机库 + 视频会话状态机 + 合成帧）、`verify-ui.mjs`（96 项断言）、`selfcheck.json`、12 张截图 |
 

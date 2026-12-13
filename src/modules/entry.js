@@ -6,7 +6,7 @@ import { createSequenceFilter } from '../shared/term-text.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
 import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, updateStatusbar, updateTab } from './terminal.js';
-import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, setHostProtocol, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
+import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
@@ -644,16 +644,9 @@ export function bindEvents() {
   bindRailCards();
   $('#host-auth').addEventListener('change', toggleAuthRows);
 
-  // 协议分段控件:唯一切换点(R1)。切换时联动端口/用户名默认值与表单行显隐
+  // 协议卡片(#4 起唯一入口):点击与键盘交互在 hosts.js 的 bindHostModalExtras();
+  // 隐藏 select 的 change 只兜底联动端口/用户名默认值与表单行显隐
   $('#host-protocol').addEventListener('change', toggleProtocolRows);
-  $('#host-protocol-slider')?.addEventListener('click', (e) => {
-    const item = e.target.closest('.segmented-item');
-    if (item && item.dataset.value) setHostProtocol(item.dataset.value);
-  });
-  $('#host-protocol-slider')?.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); setHostProtocol('ssh'); }
-    else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); setHostProtocol('rdp'); }
-  });
 
   // 认证方式滑块:点击分段项切换 + 键盘左右箭头支持
   $('#host-auth-slider')?.addEventListener('click', (e) => {
