@@ -1001,6 +1001,8 @@ export function renderJumpChips() {
 
   if (currentJumpIds.length === 0) {
     if (emptyEl) emptyEl.classList.remove('hidden');
+    // 删空最后一条跳板机也要重算徽标,否则「已配 N 项」会永久滞留
+    syncHostAccordionBadges();
     return;
   }
   if (emptyEl) emptyEl.classList.add('hidden');
@@ -1131,10 +1133,16 @@ export function openHostModal(host) {
   if ($('#host-protocol')) $('#host-protocol').value = protocol;
   $('#host-port').value = host ? host.port : HOST_PROTOCOLS[protocol].port;
   $('#host-username').value = host ? host.username : HOST_PROTOCOLS[protocol].user;
-  if ($('#vnc-auth')) $('#vnc-auth').value = host?.vncAuth === 'vnc-password' ? 'vnc-password' : 'ard';
-  if ($('#vnc-ssh-tunnel')) $('#vnc-ssh-tunnel').checked = host ? host.vncSshTunnel !== false : true;
-  if ($('#vnc-quality')) $('#vnc-quality').value = host?.vncQuality || 'balanced';
-  if ($('#vnc-color-depth')) $('#vnc-color-depth').value = String(host?.vncColorDepth || 32);
+  // VNC 区块按原型默认值回填(#11 接后端前仅落盘 UI)
+  const vncAuthVal = host?.vncAuth === 'vnc-password' ? 'vnc-password' : 'ard';
+  if ($('#vnc-auth')) $('#vnc-auth').value = vncAuthVal;
+  if ($('#vnc-ssh-tunnel')) $('#vnc-ssh-tunnel').checked = host ? host.vncSshTunnel === true : false;
+  if ($('#vnc-quality')) $('#vnc-quality').value = host?.vncQuality || 'auto';
+  if ($('#vnc-color-depth')) $('#vnc-color-depth').value = String(host?.vncColorDepth || 24);
+  if ($('#vnc-clipboard')) $('#vnc-clipboard').checked = host ? host.vncClipboard !== false : true;
+  if ($('#vnc-view-only')) $('#vnc-view-only').checked = host ? host.vncViewOnly === true : false;
+  if ($('#vnc-scale-fit')) $('#vnc-scale-fit').checked = host ? host.vncScaleFit !== false : true;
+  if ($('#vnc-retina')) $('#vnc-retina').checked = host ? host.vncRetina !== false : true;
   if ($('#host-frame-rate')) {
     const raw = host?.rdpDisplay?.frameRate ?? host?.rdpFrameRate;
     const rate = Number(raw);
@@ -1147,6 +1155,8 @@ export function openHostModal(host) {
   const authMode = host ? host.authType : 'password';
   if ($('#host-auth')) $('#host-auth').value = authMode;
   syncAuthSliderUI(authMode);
+  // 同步 VNC 认证滑块视觉(否则仅改 hidden select,重开时滑块停在旧态)
+  setVncAuthMode(vncAuthVal);
 
   // 密码初始化
   const pwInput = $('#host-password');
@@ -1358,6 +1368,8 @@ export function syncHostAccordionBadges() {
     advCount += 1;
     advParts.push(`跳板机 ×${currentJumpIds.length}`);
   }
+  // 空态摘要按协议分流,别在 RDP/VNC 下念只有 SSH 才有的功能
+  let advDefault = '跳板机 · 录制 · AI 访问';
   if (protocol === 'ssh') {
     if (($('#host-initcmd')?.value || '').trim()) {
       advCount += 1;
@@ -1374,6 +1386,7 @@ export function syncHostAccordionBadges() {
       advParts.push(ai === 'manual' ? 'AI 仅手动' : 'AI 禁止');
     }
   } else if (protocol === 'rdp') {
+    advDefault = '帧率 · 分辨率 · 显示体验';
     const rate = $('#host-frame-rate')?.value;
     if (rate && rate !== '30') {
       advCount += 1;
@@ -1384,23 +1397,71 @@ export function syncHostAccordionBadges() {
       advCount += 1;
       advParts.push(String(res).replace('x', '×'));
     }
+    // RDP「显示与体验」非默认项全部计入徽标,否则配置后徽标错误隐藏
+    const quality = $('#rdp-quality')?.value;
+    if (quality && quality !== 'auto') {
+      advCount += 1;
+      advParts.push('画质预设');
+    }
+    const scale = $('#rdp-scale')?.value;
+    if (scale && scale !== '100') {
+      advCount += 1;
+      advParts.push(`缩放 ${scale}%`);
+    }
+    const depth = $('#rdp-color-depth')?.value;
+    if (depth && depth !== '32') {
+      advCount += 1;
+      advParts.push(`色深 ${depth} 位`);
+    }
+    const pixel = $('#rdp-pixel-budget')?.value;
+    if (pixel && pixel !== '1600000') {
+      advCount += 1;
+      advParts.push('像素上限');
+    }
+    const bw = $('#rdp-bandwidth')?.value;
+    if (bw && bw !== '0') {
+      advCount += 1;
+      advParts.push('带宽上限');
+    }
+    if (($('#rdp-program')?.value || '').trim()) {
+      advCount += 1;
+      advParts.push('启动程序');
+    }
+    if (($('#rdp-working-dir')?.value || '').trim()) {
+      advCount += 1;
+      advParts.push('工作目录');
+    }
     if (countRdpToggleDiffs() > 0) {
       advCount += 1;
       advParts.push('显示与体验');
     }
   } else {
-    if ($('#vnc-ssh-tunnel')?.checked === false) {
+    advDefault = 'SSH 隧道 · 画质 · 键鼠';
+    if ($('#vnc-ssh-tunnel')?.checked) {
       advCount += 1;
-      advParts.push('直连');
+      advParts.push('SSH 隧道');
     }
     const quality = $('#vnc-quality')?.value;
-    if (quality && quality !== 'balanced') {
+    if (quality && quality !== 'auto') {
       advCount += 1;
-      advParts.push(quality === 'high' ? '高画质' : quality === 'low' ? '省带宽' : '自适应画质');
+      advParts.push('画质预设');
     }
+    const depth = $('#vnc-color-depth')?.value;
+    if (depth && depth !== '24') {
+      advCount += 1;
+      advParts.push(`色深 ${depth} 位`);
+    }
+    if ($('#vnc-view-only')?.checked) {
+      advCount += 1;
+      advParts.push('仅查看');
+    }
+    // 剪贴板/自适应缩放/Retina 默认开,关掉即为非默认配置
+    if ($('#vnc-clipboard')?.checked === false) advCount += 1;
+    if ($('#vnc-scale-fit')?.checked === false) advCount += 1;
+    if ($('#vnc-retina')?.checked === false) advCount += 1;
   }
   const advSummary = $('#acc-adv-summary');
-  if (advSummary) advSummary.textContent = advParts.length > 0 ? advParts.join(' · ') : '跳板机 · 录制 · AI 访问';
+  if (advSummary) advSummary.textContent = advParts.length > 0 ? advParts.join(' · ') : advDefault;
   setAccordionBadge($('#acc-adv-badge'), advCount);
 }
 
@@ -1413,12 +1474,14 @@ const HOST_ERROR_FIELDS = {
 };
 
 export function clearHostFormErrors() {
-  for (const sel of Object.values(HOST_ERROR_FIELDS)) {
+  for (const [field, sel] of Object.entries(HOST_ERROR_FIELDS)) {
     const box = $(sel);
     if (!box) continue;
     box.classList.remove('has-error');
     const msg = box.querySelector?.('.field-error-text');
     if (msg) msg.textContent = '';
+    // 私钥行容器 .key-row 无默认边框,红框靠 .is-error-box 才画得出来
+    if (field === 'key') $('#key-row-box')?.classList.remove('is-error-box');
   }
   const banner = $('#host-form-error-banner');
   if (banner) banner.classList.add('hidden');
@@ -1428,19 +1491,23 @@ export function clearHostFormErrors() {
 
 export function showHostFormErrors(errors) {
   clearHostFormErrors();
-  for (const { field, message } of errors) {
+  for (const { field, message, inline } of errors) {
     const box = $(HOST_ERROR_FIELDS[field]);
     if (!box) continue;
     box.classList.add('has-error');
     const msg = box.querySelector?.('.field-error-text');
-    if (msg) msg.textContent = message;
+    // inline 是窄列可容纳的短文案(如端口 1–65535),message 是总览条完整句
+    if (msg) msg.textContent = inline || message;
+    if (field === 'key') $('#key-row-box')?.classList.add('is-error-box');
   }
   const text = $('#host-form-error-text');
   if (text) text.textContent = '校验未通过：' + errors.map((e) => e.message).join('；');
   const banner = $('#host-form-error-banner');
   if (banner) banner.classList.remove('hidden');
+  // 焦点送到首个错误字段:私钥行只有按钮可选,文本框行则聚焦 input
   const first = errors[0] ? $(HOST_ERROR_FIELDS[errors[0].field]) : null;
-  first?.querySelector?.('input')?.focus?.();
+  const focusable = first?.querySelector?.('input') || first?.querySelector?.('button');
+  focusable?.focus?.();
 }
 
 export function toggleAuthRows() {
@@ -1628,7 +1695,7 @@ export async function saveHostModal() {
   const rawPort = String($('#host-port')?.value ?? '').trim();
   const portNum = Number(rawPort);
   if (!rawPort || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-    errors.push({ field: 'port', message: '端口须为 1–65535 的整数' });
+    errors.push({ field: 'port', message: '端口须为 1–65535 的整数', inline: '1–65535' });
   }
   if (payload.authType === 'key') {
     if (state.pickedKey) {

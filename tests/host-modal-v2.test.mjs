@@ -292,3 +292,134 @@ test('VNC 认证方式切换:ARD 与 VNC 密码两种态', async () => {
   assert.equal($('#lbl-password').textContent, '账号密码');
   assert.equal($('#row-username').classList.contains('hidden'), false);
 });
+
+test('跳板链删空:renderJumpChips 空分支同样重算徽标', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  const badge = $('#acc-adv-badge');
+  // 模拟此前有跳板机时残留的徽标
+  badge.hidden = false;
+  badge.textContent = '已配 1 项';
+  badge.classList.remove('hidden');
+  hosts.renderJumpChips();
+  assert.equal(badge.hidden, true);
+  assert.equal(badge.classList.contains('hidden'), true);
+  assert.equal($('#host-jump-empty').classList.contains('hidden'), false);
+});
+
+test('折叠摘要按协议分流:空态不念 SSH 专属功能', async () => {
+  const { $, hosts } = await fixture();
+  const defaults = {
+    'rdp-clipboard': true,
+    'rdp-egfx': true,
+    'rdp-compress': true,
+    'rdp-font-smoothing': true,
+    'rdp-composition': true,
+    'rdp-wallpaper': true,
+    'rdp-theming': true,
+    'rdp-cursor-shadow': true,
+    'rdp-drag-contents': true,
+    'rdp-menu-animations': false,
+    'rdp-window-animations': false,
+  };
+  for (const [id, dflt] of Object.entries(defaults)) $('#' + id).checked = dflt;
+  $('#host-protocol').value = 'rdp';
+  hosts.syncHostAccordionBadges();
+  assert.equal($('#acc-adv-summary').textContent, '帧率 · 分辨率 · 显示体验');
+  $('#host-protocol').value = 'vnc';
+  hosts.syncHostAccordionBadges();
+  assert.equal($('#acc-adv-summary').textContent, 'SSH 隧道 · 画质 · 键鼠');
+});
+
+test('RDP 徽标统计显示与体验非默认项(画质/缩放/色深/像素/带宽/程序/目录)', async () => {
+  const { $, hosts } = await fixture();
+  const defaults = {
+    'rdp-clipboard': true,
+    'rdp-egfx': true,
+    'rdp-compress': true,
+    'rdp-font-smoothing': true,
+    'rdp-composition': true,
+    'rdp-wallpaper': true,
+    'rdp-theming': true,
+    'rdp-cursor-shadow': true,
+    'rdp-drag-contents': true,
+    'rdp-menu-animations': false,
+    'rdp-window-animations': false,
+  };
+  for (const [id, dflt] of Object.entries(defaults)) $('#' + id).checked = dflt;
+  $('#host-protocol').value = 'rdp';
+  $('#host-frame-rate').value = '30';
+  $('#rdp-resolution').value = 'auto';
+  $('#rdp-quality').value = 'auto';
+  $('#rdp-scale').value = '100';
+  $('#rdp-color-depth').value = '32';
+  $('#rdp-pixel-budget').value = '1600000';
+  $('#rdp-bandwidth').value = '0';
+  $('#rdp-program').value = '';
+  $('#rdp-working-dir').value = '';
+  hosts.syncHostAccordionBadges();
+  assert.equal($('#acc-adv-badge').hidden, true);
+
+  $('#rdp-quality').value = 'lan';
+  $('#rdp-scale').value = '125';
+  $('#rdp-color-depth').value = '16';
+  $('#rdp-pixel-budget').value = '2300000';
+  $('#rdp-bandwidth').value = '5120';
+  $('#rdp-program').value = 'notepad.exe';
+  $('#rdp-working-dir').value = 'C:\\tmp';
+  hosts.syncHostAccordionBadges();
+  const badge = $('#acc-adv-badge');
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, '已配 7 项');
+  assert.match($('#acc-adv-summary').textContent, /画质预设/);
+  assert.match($('#acc-adv-summary').textContent, /启动程序/);
+});
+
+test('重开新建主机时 VNC 认证滑块视觉与隐藏 select 同步回 ARD', async () => {
+  const { $, hosts } = await fixture();
+  const slider = $('#vnc-auth-slider');
+  slider.dataset.value = 'vnc-password';
+  $('#vnc-auth').value = 'vnc-password';
+  await hosts.openHostModal(null);
+  assert.equal($('#vnc-auth').value, 'ard');
+  assert.equal(slider.dataset.value, 'ard');
+});
+
+test('SSH 私钥缺失:聚焦选择按钮并给 .key-row 画红框', async () => {
+  const { $, hosts, calls } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-auth').value = 'key';
+  $('#host-host').value = '10.0.0.5';
+  $('#host-port').value = '22';
+  $('#host-id').value = '';
+  const fieldKey = $('#field-key');
+  const msg = new Element();
+  msg.className = 'field-error-text';
+  fieldKey.appendChild(msg);
+  const pickBtn = new Element();
+  pickBtn.tag = 'button';
+  fieldKey.appendChild(pickBtn);
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal(fieldKey.classList.contains('has-error'), true);
+  assert.equal($('#key-row-box').classList.contains('is-error-box'), true);
+  assert.equal(pickBtn.focused, true);
+  assert.equal(msg.textContent, '请选择私钥文件');
+  hosts.clearHostFormErrors();
+  assert.equal($('#key-row-box').classList.contains('is-error-box'), false);
+});
+
+test('端口错误:窄列内联短文案 1–65535,总览条保留完整句', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-host').value = '10.0.0.5';
+  $('#host-auth').value = 'password';
+  $('#host-port').value = '70000';
+  const fieldPort = $('#field-port');
+  const msg = new Element();
+  msg.className = 'field-error-text';
+  fieldPort.appendChild(msg);
+  await hosts.saveHostModal();
+  assert.equal(msg.textContent, '1–65535');
+  assert.match($('#host-form-error-text').textContent, /端口须为 1–65535 的整数/);
+});

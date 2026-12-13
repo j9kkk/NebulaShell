@@ -4890,6 +4890,24 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 /* VNC 认证方式两段滑块(ARD / VNC 密码):与认证方式滑块同一套几何 */
 #modal-host #vnc-auth-slider[data-value="vnc-password"] .segmented-thumb { transform: translateX(100%); }
 
+/* VNC 屏幕共享:SSH 加密隧道整行开关(长文案换行,不挤成两列网格) */
+#modal-host .vnc-tunnel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+#modal-host .vnc-tunnel-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+}
+
 /* 双折叠收纳:折叠头即摘要行(38px),右侧实时摘要 + 「已配 N 项」徽标 */
 #modal-host .host-accordions {
   display: flex;

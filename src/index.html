@@ -723,13 +723,28 @@
             <span class="field-error-msg"><span class="mi" data-icon="alert"></span><span class="field-error-text"></span></span>
           </div>
         </div>
-        <div id="row-domain" class="form-row hidden">
-          <label for="host-domain">域</label>
-          <input id="host-domain" type="text" placeholder="选填，例如 CORP" autocomplete="off" />
+        <!-- Step 2a: VNC 专属认证方式(ARD / VNC 密码),按原型完整落盘供 #11 复用,须排在用户名行前 -->
+        <div id="row-vnc-auth" class="form-row hidden">
+          <label for="vnc-auth-slider">认证方式</label>
+          <div class="auth-slider-field">
+            <div id="vnc-auth-slider" class="segmented-slider" data-value="ard" role="radiogroup" aria-label="VNC 认证方式" tabindex="0">
+              <div class="segmented-thumb"></div>
+              <button type="button" class="segmented-item active" data-value="ard" role="radio" aria-checked="true" tabindex="-1">macOS 账号 (ARD)</button>
+              <button type="button" class="segmented-item" data-value="vnc-password" role="radio" aria-checked="false" tabindex="-1">VNC 密码</button>
+            </div>
+            <select id="vnc-auth" class="hidden">
+              <option value="ard">macOS 账号 (ARD)</option>
+              <option value="vnc-password">VNC 密码</option>
+            </select>
+          </div>
         </div>
         <div id="row-username" class="form-row">
           <label for="host-username">用户名</label>
           <input id="host-username" type="text" value="root" autocomplete="off" spellcheck="false" />
+        </div>
+        <div id="row-domain" class="form-row hidden">
+          <label for="host-domain">域</label>
+          <input id="host-domain" type="text" placeholder="选填，例如 CORP" autocomplete="off" />
         </div>
         <div id="row-auth" class="form-row">
           <label for="host-auth-slider">认证方式</label>
@@ -769,20 +784,6 @@
           <div class="secret-input-wrap">
             <input id="host-passphrase" type="password" placeholder="无则留空" autocomplete="off" />
             <button id="btn-reveal-host-passphrase" class="btn icon btn-reveal-secret hidden" type="button" title="显示口令" aria-label="显示口令"><span class="mi" data-icon="eyeOff"></span></button>
-          </div>
-        </div>
-        <div id="row-vnc-auth" class="form-row hidden">
-          <label for="vnc-auth-slider">VNC 认证</label>
-          <div class="auth-slider-field">
-            <div id="vnc-auth-slider" class="segmented-slider" data-value="ard" role="radiogroup" aria-label="VNC 认证方式" tabindex="0">
-              <div class="segmented-thumb"></div>
-              <button type="button" class="segmented-item active" data-value="ard" role="radio" aria-checked="true" tabindex="-1">ARD</button>
-              <button type="button" class="segmented-item" data-value="vnc-password" role="radio" aria-checked="false" tabindex="-1">VNC 密码</button>
-            </div>
-            <select id="vnc-auth" class="hidden">
-              <option value="ard">ARD</option>
-              <option value="vnc-password">VNC 密码</option>
-            </select>
           </div>
         </div>
         <label for="host-name">主机名称</label>
@@ -948,25 +949,35 @@
               <p class="rdp-adv-note">帧率是发送上限；带宽上限按 1 秒窗口硬限流，超额则丢帧保延迟。</p>
             </div>
             <div id="vnc-advanced" class="rdp-adv hidden">
-              <div class="rdp-adv-title">屏幕共享</div>
+              <div class="rdp-adv-title">屏幕共享与加密隧道</div>
+              <div class="vnc-tunnel-row">
+                <label class="vnc-tunnel-check">
+                  <input type="checkbox" id="vnc-ssh-tunnel" />
+                  <span>经 SSH 隧道加密转发（优先走首跳跳板机或同主机 SSH 22 端口）</span>
+                </label>
+              </div>
               <div class="rdp-adv-grid">
-                <label for="vnc-quality">画质</label>
+                <label for="vnc-quality">画质预设</label>
                 <select id="vnc-quality">
-                  <option value="auto">自适应</option>
+                  <option value="auto" selected>自适应</option>
                   <option value="high">高画质 · 局域网</option>
-                  <option value="balanced" selected>均衡</option>
-                  <option value="low">省带宽</option>
+                  <option value="medium">均衡 · 远程办公</option>
+                  <option value="low">流畅 · 低带宽</option>
                 </select>
-                <label for="vnc-color-depth">色深</label>
+                <label for="vnc-color-depth">色彩深度</label>
                 <select id="vnc-color-depth">
-                  <option value="32">32 位 · 真彩</option>
-                  <option value="24">24 位</option>
+                  <option value="24" selected>24 位 · 真彩</option>
                   <option value="16">16 位 · 高彩</option>
+                  <option value="8">8 位 · 省带宽</option>
                 </select>
               </div>
               <div class="rdp-adv-toggles">
-                <label class="rdp-chk"><input type="checkbox" id="vnc-ssh-tunnel" checked /><span>走 SSH 隧道（本地转发 5900）</span></label>
+                <label class="rdp-chk"><input type="checkbox" id="vnc-clipboard" checked /><span>剪贴板共享</span></label>
+                <label class="rdp-chk"><input type="checkbox" id="vnc-view-only" /><span>仅查看模式（禁止键鼠控制）</span></label>
+                <label class="rdp-chk"><input type="checkbox" id="vnc-scale-fit" checked /><span>自适应窗口缩放</span></label>
+                <label class="rdp-chk"><input type="checkbox" id="vnc-retina" checked /><span>Retina HiDPI 渲染</span></label>
               </div>
+              <p class="rdp-adv-note">macOS 原生屏幕共享支持 ARD 账号认证；若系统仅启用经典 VNC 密码，请将上方认证方式切至「VNC 密码」。</p>
             </div>
           </div>
         </details>
