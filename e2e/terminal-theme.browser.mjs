@@ -4,11 +4,15 @@
 // 换成假后端;渲染、CSS、事件绑定全是生产代码。
 //
 // 断言:
+// 0) 初始几何:首次打开终端分区 scrollTop===0,应用外观分段与预设首行完整可见,
+//    底栏与分区底零缝不透明,内容高度按 SPEC D-01 = min(580px, 100dvh-150px);
 // 1) 顶部实时预览块常驻吸附(position: sticky),滚到底部仍在可视区;
 // 2) 应用外观与终端配色解耦:切「日蚀亮」只动 data-theme 与预览配色,切 Dracula 预设
 //    只动终端配色、data-theme 不变;对比度胶囊随配色实时重算且与真实色值一致;
 // 3) 16 色编辑器:复制当前预设为自定义 → 20 个取色格(4 核心 + 16 色),改背景色/前景色
 //    预览即时跟着变,对比度跌破 4.5:1 只给温和提醒不阻断;重命名与删除生效;
+//    HEX 框逐字键入 #123456 不截断不失焦(3 位短码留到 change 归一并联动 cursorAccent),
+//    收起编辑器不重置当前自定义主题;主题名按纯文本渲染(HTML 名不生成真实节点);
 // 4) 导入导出:四种样例都能解析,坏文本给错误提示不炸;导出 JSON 可解析且 21 键齐全;
 // 5) 字体:选 Nerd Font 预设后预览字体族随之改变;
 // 6) 保存/取消:保存把 palette/fontFamily/customThemes 交给 settings:save 并即时应用;
@@ -232,6 +236,36 @@ async function main() {
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   await openSettings();
 
+  // ---- 0. 初始几何:不滚偏、外观与预设首行可见、底栏无缝、高度按 D-01 ----
+  const initialGeom = await page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-terminal');
+    const appearance = document.querySelector('#term-appearance-row');
+    const firstPreset = document.querySelector('#term-preset-grid .term-preset-card');
+    const actions = document.querySelector('#settings-sec-terminal > .modal-actions');
+    const body = document.querySelector('.settings-body');
+    const secRect = sec.getBoundingClientRect();
+    const within = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.top >= secRect.top - 0.5 && r.bottom <= secRect.bottom + 0.5 && r.height > 0;
+    };
+    const actRect = actions.getBoundingClientRect();
+    const acs = getComputedStyle(actions);
+    return {
+      scrollTop: sec.scrollTop,
+      appearanceVisible: within(appearance),
+      firstPresetVisible: within(firstPreset),
+      barGap: Math.abs(actRect.bottom - secRect.bottom),
+      barBg: acs.backgroundColor,
+      bodyHeight: Math.round(body.getBoundingClientRect().height),
+      expectedHeight: Math.round(Math.min(580, window.innerHeight - 150)),
+    };
+  });
+  check('打开终端设置初始滚动位置为 0', initialGeom.scrollTop === 0, `scrollTop=${initialGeom.scrollTop}`);
+  check('应用外观分段与预设首行完整可见', initialGeom.appearanceVisible && initialGeom.firstPresetVisible, JSON.stringify(initialGeom));
+  check('底栏与分区底零缝且背景不透明', initialGeom.barGap <= 0.5 && !/rgba\(0, 0, 0, 0\)|transparent/.test(initialGeom.barBg), `gap=${initialGeom.barGap} bg=${initialGeom.barBg}`);
+  check('内容区高度按 D-01 放宽到 min(580px, 100dvh-150px)', Math.abs(initialGeom.bodyHeight - initialGeom.expectedHeight) <= 1, `height=${initialGeom.bodyHeight} expected=${initialGeom.expectedHeight}`);
+
   // ---- 1. 预览块常驻 + 内容齐备 ----
   let s = await page.evaluate(SNAP);
   check('预览块存在', s.exists);
@@ -336,9 +370,64 @@ async function main() {
   });
   check('选区色值以 HEX8 展示且输入框不溢出', selCell.ok, selCell.why);
 
-  // 改背景色:预览即时跟随
+  // 背景格回显当前预设色值(#282a36)
   const bgHex = await page.evaluate(() => document.querySelector('#term-color-core-grid .term-hex-input[data-hex-key="background"]')?.value || '');
   check('背景格回显当前预设色值(#282a36)', bgHex.toLowerCase() === '#282a36', `value=${bgHex}`);
+
+  // 收起编辑器只关面板,当前自定义主题保持激活(不能回落 follow)
+  const cloneId = await page.evaluate(() => document.querySelector('#term-custom-grid .term-custom-card.active')?.dataset.customId || '');
+  await page.locator('#btn-editor-close').click();
+  await page.waitForTimeout(160);
+  const closedEditor = await page.evaluate(() => ({
+    hidden: document.querySelector('#term-theme-editor').classList.contains('hidden'),
+    active: document.querySelector('#term-custom-grid .term-custom-card.active')?.dataset.customId || '',
+  }));
+  check('收起编辑器不重置配色', closedEditor.hidden && !!cloneId && closedEditor.active === cloneId, JSON.stringify(closedEditor));
+  await page.locator(`#term-custom-grid [data-edit-custom="${cloneId}"]`).click();
+  await page.waitForSelector('#term-theme-editor:not(.hidden)', { timeout: 5000 });
+
+  // 逐字键入 HEX:不能被中途重建 DOM 截断,也不能失焦;改背景要联动光标强调色
+  const bgHexInput = page.locator('#term-color-core-grid .term-hex-input[data-hex-key="background"]');
+  await bgHexInput.click();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.type('#123456', { delay: 25 });
+  await page.waitForTimeout(200);
+  const typedHex = await page.evaluate(() => {
+    const input = document.querySelector('#term-color-core-grid .term-hex-input[data-hex-key="background"]');
+    const picker = document.querySelector('#term-color-core-grid .color-picker[data-color-key="background"]');
+    const screen = document.querySelector('#term-preview-screen');
+    return {
+      value: input.value,
+      focused: document.activeElement === input,
+      // 光标强调色没有独立取色格,以预览块上的 --tp-cursor-accent 为准
+      accent: getComputedStyle(screen).getPropertyValue('--tp-cursor-accent').trim(),
+      picker: picker ? picker.value : '',
+      bg: getComputedStyle(screen).backgroundColor,
+    };
+  });
+  check('HEX 逐字键入完整保留且不失焦', typedHex.value.toLowerCase() === '#123456' && typedHex.focused, `value=${typedHex.value} focused=${typedHex.focused}`);
+  check('改背景色预览即时跟随(#123456)', typedHex.bg === 'rgb(18, 52, 86)', `bg=${typedHex.bg}`);
+  check('改背景同步光标强调色与取色器', typedHex.accent.toLowerCase() === '#123456' && typedHex.picker.toLowerCase() === '#123456', `accent=${typedHex.accent} picker=${typedHex.picker}`);
+  // 3 位短码不在键入期乱改值,失焦(change)时归一为 6 位
+  await bgHexInput.fill('#0a0');
+  await bgHexInput.blur();
+  await page.waitForTimeout(160);
+  check('3 位短码在失焦后归一为 6 位', (await bgHexInput.inputValue()).toLowerCase() === '#00aa00');
+  await snap('03b-color-editor');
+  // 再补一张滚到 ANSI 格区的证据图:编辑器展开后内容超过一屏,底部 8-15 亮色格在折叠线下方
+  await page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-terminal');
+    const std = document.querySelector('#term-color-std-grid');
+    sec.scrollTop = Math.max(0, std.offsetTop - 140);
+  });
+  await page.waitForTimeout(180);
+  await snap('03c-editor-ansi');
+  await page.evaluate(() => {
+    document.querySelector('#settings-sec-terminal').scrollTop = 0;
+  });
+  await page.waitForTimeout(120);
+
+  // 改背景色:预览即时跟随
   await page.fill('#term-color-core-grid .term-hex-input[data-hex-key="background"]', '#0b1020');
   await page.waitForTimeout(200);
   s = await page.evaluate(SNAP);
@@ -385,6 +474,17 @@ async function main() {
     return { count: document.querySelectorAll('#term-custom-grid .term-custom-card').length, text: card ? card.textContent : '' };
   });
   check('自定义主题出现在列表且可重命名', named.count === 1 && named.text.includes('夜航测试'), named.text.slice(0, 40));
+
+  // 主题名按纯文本渲染:HTML 样式的名字不能生成真实 DOM 节点
+  await page.fill('#term-custom-name', '<img src=x onerror=0>');
+  await page.waitForTimeout(160);
+  const injected = await page.evaluate(() => ({
+    imgs: document.querySelectorAll('#term-custom-grid img').length,
+    text: (document.querySelector('#term-custom-grid .term-custom-card')?.textContent || '').trim(),
+  }));
+  check('自定义主题名不注入 HTML(无真实节点且原样显示)', injected.imgs === 0 && injected.text.includes('<img'), `imgs=${injected.imgs} text=${injected.text.slice(0, 40)}`);
+  await page.fill('#term-custom-name', '夜航测试');
+  await page.waitForTimeout(120);
 
   // 新建:空白主题 + 直接进编辑器;删除:mini 按钮清掉它(不动已命名的自定义主题)
   await page.locator('#btn-palette-new').click();
@@ -473,6 +573,25 @@ async function main() {
   check('选 Nerd Font 预设后预览字体族跟随', /JetBrainsMono/i.test(s.screenFont), s.screenFont);
   const fontApplied = await page.evaluate(() => document.querySelector('#term-font-preset')?.value || '');
   check('字体下拉选中 Nerd Font 字体栈', /JetBrainsMono/i.test(fontApplied), fontApplied);
+
+  // 关掉行内补全:预览里的灰字提示同步隐藏,并标记草稿有未保存更改
+  const inlineState = await page.evaluate(() => {
+    const box = document.querySelector('#term-inlinesuggest');
+    box.checked = false;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    const ghost = document.querySelector('#term-preview-screen .tp-ghost');
+    return {
+      ghostHidden: !!ghost && getComputedStyle(ghost).display === 'none',
+      hint: document.querySelector('#term-draft-status')?.textContent || '',
+    };
+  });
+  check('关掉行内补全后预览灰字提示随之隐藏', inlineState.ghostHidden && inlineState.hint === '有未保存的更改', JSON.stringify(inlineState));
+  await page.evaluate(() => {
+    const box = document.querySelector('#term-inlinesuggest');
+    box.checked = true;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await page.waitForTimeout(120);
 
   // ---- 6. 保存 ----
   await page.locator('#btn-term-save').click();

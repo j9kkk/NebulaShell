@@ -4566,14 +4566,16 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 /* 设置窗口:左侧分区导航 + 右侧分区内容。分区高度不同,给内容区定一个
    最小高度,切换分区时卡片不上下跳。外层卡片严格 overflow:hidden,滚动只发生在分区内部 */
 .modal-card.settings-card { width: 680px; overflow: hidden; }
-/* 高度锁定:四个页签同高(取 AI 页常态高度为基准),页签切换弹窗不再跳变。
+/* 高度锁定:五个页签同高(取 AI 页常态高度为基准),页签切换弹窗不再跳变。
    小屏收窄到视口;行高 minmax(0,1fr) 把分区钉在容器高内,使 .settings-sec 成为唯一
    真正的滚动容器(auto 行会按内容撑高、溢出被裁,表现为「没有滚动条也滚不动」)。
-   dvh-170 为卡片留足标题+内边距余量,卡片永不越过自身 max-height 而被裁底。 */
+   dvh-150 为卡片留足标题+内边距余量,卡片永不越过自身 max-height 而被裁底。
+   终端分区按 SPEC D-01 增 60px 可视高度:默认态同屏放下「实时预览 + 应用外观 +
+   跟随应用 + 9 套经典预设」,无需先滚动。 */
 .settings-body {
   display: grid; grid-template-columns: 128px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr); gap: 18px;
-  height: min(520px, calc(100dvh - 170px));
+  height: min(580px, calc(100dvh - 150px));
   min-height: 0; min-width: 0; overflow: hidden;
 }
 .settings-nav { display: flex; flex-direction: column; gap: 2px; padding-right: 12px; border-right: 1px solid var(--border-subtle); }
@@ -4591,13 +4593,15 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .settings-sec {
   min-width: 0; display: flex; flex-direction: column; min-height: 0;
   overflow-y: auto; overflow-x: hidden !important; scrollbar-width: thin;
-  /* 聚焦外圈(outline 2px + offset 2px)画在元素框外 4px 处,留内距防滚动容器边缘裁剪 */
-  padding: 4px 6px 4px 4px;
+  /* 聚焦外圈(outline 2px + offset 2px)画在元素框外 4px 处,留内距防滚动容器边缘裁剪。
+     底部不留内距:底栏自己用 padding-bottom 兜住按钮焦点环,它的不透明背景要一直
+     铺到滚动口底边,否则底栏与容器之间会漏出 4px 滚进来的文字残影。 */
+  padding: 4px 6px 0 4px;
 }
 .settings-sec.hidden { display: none; }
 .settings-sec > .modal-actions {
   position: sticky; bottom: 0; margin-top: auto; padding-top: 18px;
-  margin-left: -4px; margin-right: -6px; margin-bottom: -4px;
+  margin-left: -4px; margin-right: -6px; margin-bottom: 0;
   padding-left: 4px; padding-right: 6px; padding-bottom: 4px;
   background: var(--panel); /* 滚动内容从按钮下方穿过时垫底,避免文字与按钮叠影 */
 }

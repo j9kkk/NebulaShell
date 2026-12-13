@@ -328,12 +328,21 @@ function showSection(section, { focus = false } = {}) {
 
 /// 打开设置窗口并切到指定分区;已打开时只切分区(表单里未保存的内容保留)。
 export function openSettings(section = 'terminal') {
-  if (!settingsOpen()) {
+  const target = SETTINGS_SECTIONS.includes(section) ? section : 'terminal';
+  const wasOpen = settingsOpen();
+  if (!wasOpen) {
     fillTermSettings();
     fillLogSettings();
     openAiSettings(); // 填 AI 表单并打开窗口
   }
-  showSection(section, { focus: true });
+  showSection(target, { focus: true });
+  // 首次打开时 openModal 会聚焦弹窗内第一个可见输入控件(终端分区的字体下拉),
+  // 浏览器随之把分区滚到该控件,外观分段与预设首行会被滚出视口。进入分区后回到
+  // 顶部,实时预览/外观分段/预设首行完整可见;已打开时保留原来的滚动位置。
+  if (!wasOpen) {
+    const sec = $('#settings-sec-' + target);
+    if (sec) sec.scrollTop = 0;
+  }
 }
 
 export function bindSettings() {
@@ -527,6 +536,11 @@ const tpVar = (key) => TP_VAR[key] || '--tp-' + key.replace(/[A-Z]/g, (m) => '-'
 const savedTerminal = () => (state.settings && state.settings.terminal) || {};
 const cloneTheme = (t) => ({ id: t.id, name: t.name, kind: t.kind === 'light' ? 'light' : 'dark', colors: { ...(t.colors || {}) } });
 const isThemeShaped = (t) => !!(t && typeof t.id === 'string' && t.id && typeof t.name === 'string' && t.colors && typeof t.colors === 'object');
+/// 主题名/id/色值都是「用户可写的文本」:拼进 innerHTML 前必须转义,否则被命名/导入成
+/// `<img onerror=...>` 会真的生成 DOM 节点。样式位里的色值也一并转义(色值来自配置文件)。
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (ch) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+));
 
 /// 从设置里读出草稿(打开设置页与取消回滚共用,保证两次结果逐字一致)。
 function resetTermDraft() {
@@ -616,15 +630,21 @@ function renderPreview() {
   const badge = $('#term-palette-badge');
   if (badge) badge.textContent = termDraft.palette === FOLLOW ? '跟随外观' : '自定义/预设';
   setContrastBadge(contrastRatio(colors.foreground, colors.background));
+  // 行内补全预览跟随开关:关掉「行内补全」后预览里那条灰字提示也要消失,
+  // 否则开关与预览自相矛盾(保存后终端同样不显示提示)。
+  const inlineOn = !!($('#term-inlinesuggest')?.checked);
+  for (const el of document.querySelectorAll('#term-preview-screen .tp-ghost, #term-preview-screen .tp-ghost-hint')) {
+    el.classList.toggle('hidden', !inlineOn);
+  }
   if (termDraft.palette !== FOLLOW && customThemeById(termDraft.palette)) syncEditorWarn(colors);
 }
 
 function swatchHtml(colors) {
-  const dot = (c) => '<span class="term-swatch-dot" style="background:' + c + '"></span>';
+  const dot = (c) => '<span class="term-swatch-dot" style="background:' + escapeHtml(c) + '"></span>';
   return (
-    '<span class="term-swatch" style="background:' + colors.background + '">' +
+    '<span class="term-swatch" style="background:' + escapeHtml(colors.background) + '">' +
       '<span class="term-swatch-dots">' + dot(colors.red) + dot(colors.green) + dot(colors.blue) + '</span>' +
-      '<span class="term-swatch-line" style="background:' + colors.foreground + '"></span>' +
+      '<span class="term-swatch-line" style="background:' + escapeHtml(colors.foreground) + '"></span>' +
     '</span>'
   );
 }
@@ -670,16 +690,19 @@ function renderCustomThemes() {
   grid.innerHTML = list
     .map((t) => {
       const active = termDraft.palette === t.id;
+      // id 进属性位、名称进文本位与 aria-label:全部转义(主题名可含任意字符)
+      const id = escapeHtml(t.id);
+      const name = escapeHtml(t.name);
       return (
-        '<div class="term-custom-card' + (active ? ' active' : '') + '" data-custom-id="' + t.id + '">' +
-          '<button class="term-custom-select" type="button" data-select-custom="' + t.id + '" aria-pressed="' + active + '">' +
+        '<div class="term-custom-card' + (active ? ' active' : '') + '" data-custom-id="' + id + '">' +
+          '<button class="term-custom-select" type="button" data-select-custom="' + id + '" aria-pressed="' + active + '">' +
             swatchHtml(fillMissingTermColors(t.colors)) +
-            '<span class="term-preset-info"><span class="term-preset-name">' + t.name + '</span>' +
+            '<span class="term-preset-info"><span class="term-preset-name">' + name + '</span>' +
             '<span class="term-preset-sub">' + (t.kind === 'light' ? '浅色' : '深色') + '</span></span>' +
           '</button>' +
           '<span class="term-custom-card-actions">' +
-            '<button class="term-mini-btn" type="button" data-edit-custom="' + t.id + '" title="编辑" aria-label="编辑 ' + t.name + '">' + icon('settings', { size: 13 }) + '</button>' +
-            '<button class="term-mini-btn danger" type="button" data-del-custom="' + t.id + '" title="删除" aria-label="删除 ' + t.name + '">' + icon('trash', { size: 13 }) + '</button>' +
+            '<button class="term-mini-btn" type="button" data-edit-custom="' + id + '" title="编辑" aria-label="编辑 ' + name + '">' + icon('settings', { size: 13 }) + '</button>' +
+            '<button class="term-mini-btn danger" type="button" data-del-custom="' + id + '" title="删除" aria-label="删除 ' + name + '">' + icon('trash', { size: 13 }) + '</button>' +
           '</span>' +
         '</div>'
       );
@@ -763,16 +786,40 @@ function closeEditor() {
   if (drawer) drawer.classList.add('hidden');
 }
 
-function editColor(key, raw) {
+/// 把某个色键的当前值原地同步到编辑器控件(取色器 + HEX 框),绝不重建 DOM:
+/// 重建会换掉聚焦中的 <input>,光标丢失、后半截输入被吞。改背景时连光标强调色一起同步。
+function syncColorCellInputs(key) {
   const theme = customThemeById(termDraft.editingId);
-  if (!theme) return;
+  const editor = $('#term-theme-editor');
+  if (!theme || !editor) return;
+  const keys = key === 'background' ? ['background', 'cursorAccent'] : [key];
+  for (const k of keys) {
+    const token = theme.colors[k];
+    if (!token) continue;
+    const picker = editor.querySelector('[data-color-key="' + k + '"]');
+    if (picker) picker.value = toHex6(token);
+    const hex = editor.querySelector('[data-hex-key="' + k + '"]');
+    // 正在键入的输入框保持用户原样文本(change 时统一归一),别在他光标下改值
+    if (hex && document.activeElement !== hex) hex.value = toHex8(token);
+  }
+}
+
+/// 改自定义主题的一个色键。rerender 只在需要重建整块色格时用(如自动调高对比);
+/// 用户逐字键入走原地同步,避免 DOM 重建导致输入被截断、焦点丢失。
+function editColor(key, raw, { rerender = false } = {}) {
+  const theme = customThemeById(termDraft.editingId);
+  if (!theme) return false;
   const token = normalizeColorToken(raw);
-  if (!token) return;
+  if (!token) return false;
   theme.colors[key] = token;
+  // 背景是光标强调色的底:改背景时光标色跟着走(原型口径),否则深色主题
+  // 会把旧背景上的光标色留在新背景上。
+  if (key === 'background') theme.colors.cursorAccent = toHex6(token);
   theme.kind = isDarkColor(fillMissingTermColors(theme.colors).background) ? 'dark' : 'light';
   applyDraft();
-  renderColorCells();
+  if (rerender) renderColorCells();
   syncEditorWarn(fillMissingTermColors(theme.colors));
+  return true;
 }
 
 /// 自动调高对比:保持背景不变,把前景朝白/黑推到刚好 ≥4.5:1。
@@ -975,9 +1022,9 @@ function bindTermThemeUI() {
   $('#btn-palette-import')?.addEventListener('click', openImport);
   $('#btn-palette-export')?.addEventListener('click', openExport);
   $('#btn-editor-close')?.addEventListener('click', () => {
+    // 收起编辑器只关面板:当前选中的自定义主题保持激活(原型口径),
+    // 强行回落到 follow 会让用户以为刚编辑的主题被丢掉了。
     closeEditor();
-    termDraft.palette = FOLLOW;
-    applyDraft();
   });
   $('#btn-editor-export')?.addEventListener('click', openExport);
   $('#btn-import-close')?.addEventListener('click', () => { $('#term-import-drawer')?.classList.add('hidden'); });
@@ -1005,9 +1052,32 @@ function bindTermThemeUI() {
   const editor = $('#term-theme-editor');
   editor?.addEventListener('input', (event) => {
     const picker = event.target.closest('[data-color-key]');
-    if (picker) { editColor(picker.dataset.colorKey, picker.value); return; }
+    if (picker) {
+      const key = picker.dataset.colorKey;
+      if (editColor(key, picker.value)) syncColorCellInputs(key);
+      return;
+    }
     const hex = event.target.closest('[data-hex-key]');
-    if (hex && /^#?[0-9a-f]{3,8}$/i.test(hex.value.trim())) editColor(hex.dataset.hexKey, hex.value);
+    if (!hex) return;
+    // 键入过程只对「完整 6/8 位色值」即时预览;3/4 位短码与裸 6 位留到 change 归一。
+    // 这里绝不重建色格 DOM —— 重建会换掉聚焦中的 <input>,后半截输入被吞、焦点掉 BODY。
+    if (!/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(hex.value.trim())) return;
+    if (editColor(hex.dataset.hexKey, hex.value)) syncColorCellInputs(hex.dataset.hexKey);
+  });
+  editor?.addEventListener('change', (event) => {
+    const hex = event.target.closest('[data-hex-key]');
+    if (!hex) return;
+    const key = hex.dataset.hexKey;
+    const token = normalizeColorToken(hex.value);
+    if (!token) {
+      // 非法输入不清主题色,只把输入框恢复成当前真实值
+      const theme = customThemeById(termDraft.editingId);
+      hex.value = toHex8((theme && theme.colors[key]) || TERM_FALLBACK_COLORS[key] || '#000000');
+      return;
+    }
+    editColor(key, token);
+    hex.value = toHex8(token);
+    syncColorCellInputs(key);
   });
 
   let importTimer = 0;
@@ -1064,6 +1134,11 @@ function bindTermThemeUI() {
     markTermDirty(true);
   });
   $('#term-fontsize')?.addEventListener('input', () => {
+    renderPreview();
+    markTermDirty(true);
+  });
+  $('#term-scrollback')?.addEventListener('input', () => markTermDirty(true));
+  $('#term-inlinesuggest')?.addEventListener('change', () => {
     renderPreview();
     markTermDirty(true);
   });

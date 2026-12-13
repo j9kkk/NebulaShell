@@ -3022,7 +3022,17 @@ impl Store {
         ];
         let id = item.get("id")?.as_str()?.trim();
         let name = item.get("name")?.as_str()?.trim();
-        if id.is_empty() || id.len() > 48 || name.is_empty() || name.len() > 32 {
+        // 名称按字符数限长:前端 maxlength=32 也是字符数。按 UTF-8 字节数算会把
+        // 11 个汉字以上(33 字节)但仍在 32 字符内的合法主题名整条静默丢弃。
+        // id 与 palette 同口径(字母数字与 -/_),避免带引号的 id 混进属性位。
+        if id.is_empty()
+            || id.chars().count() > 48
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || name.is_empty()
+            || name.chars().count() > 32
+        {
             return None;
         }
         let colors = item.get("colors")?.as_object()?;

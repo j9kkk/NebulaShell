@@ -142,6 +142,32 @@ fn terminal_theme_roundtrip_and_validation() {
             .len(),
         1
     );
+    // 汉字主题名按「字符数」限长:11 个汉字(33 UTF-8 字节)仍是合法 32 字符内名称,
+    // 必须保存后原样回读(按字节数校验会在这里静默丢弃整条主题)。
+    let cjk_name = "我的自定义终端主题测试";
+    assert_eq!(cjk_name.chars().count(), 11);
+    assert!(cjk_name.len() > 32, "前提:字节数已超 32");
+    let s = store
+        .save_settings(&json!({
+            "terminal": { "customThemes": [{
+                "id": "custom-cjk", "name": cjk_name, "kind": "dark",
+                "colors": { "background": "#101010", "foreground": "#EEEEEE" }
+            }]}
+        }))
+        .unwrap();
+    let kept = s["terminal"]["customThemes"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "11 个汉字的主题名不能被丢弃");
+    assert_eq!(kept[0]["name"], json!(cjk_name));
+    // id 与 palette 同口径:带引号的 id 会让属性位跳出,整条丢弃
+    let s = store
+        .save_settings(&json!({
+            "terminal": { "customThemes": [{
+                "id": "bad\"id", "name": "注入", "kind": "dark",
+                "colors": { "background": "#101010", "foreground": "#EEEEEE" }
+            }]}
+        }))
+        .unwrap();
+    assert_eq!(s["terminal"]["customThemes"], json!([]));
     // 非法 palette 字符整条忽略(保留上一份);字体栈去控制字符并 trim
     let s = store
         .save_settings(&json!({
