@@ -353,8 +353,108 @@ export function appendToThreadView(thread, el) {
   const container = ensureThreadContainer(thread) || $('#ai-messages');
   markTurnNode(thread, el);
   container.appendChild(el);
+  // 中间气泡一旦插进信息流，当前过程视窗就结扎：后续步骤另起一个视窗，
+  // 否则后续步骤会被塞进气泡上方那个旧容器里，时间顺序就乱了。
+  if (thread && el?.classList?.contains('ai-msg')) thread.liveStepsEl = null;
   while (container.children.length > AI_DOM_LIMIT) container.removeChild(container.firstChild);
   if (thread?.id === state.activeThreadId) aiStickScroll();
+}
+
+// ── 执行中的过程视窗（#2a）───────────────────────────────────────────────
+// 一回合跑十几步时全平铺会把结论顶出屏幕：首个工具步骤挂载即建一个固定视窗
+// 容器（顶部状态条 + 只露最新 4 步的列表），点状态条原地展开看全部。
+// 收口时把这里的 .ai-step-list 原样交给折叠区（节点不重建）→ 行高一致、0px 跳变。
+const LIVE_STEPS_VISIBLE = 4;
+
+/// 过程视窗的汇总状态条文案。hasConfirm 时锁成「待确认」，不再提供收起动作。
+function liveStepsLabel({ done, failed, hasConfirm, expanded, overflow }) {
+  return {
+    label: hasConfirm ? `待确认 · 已执行 ${done} 步` : `正在执行 · 已完成 ${done} 步`,
+    fail: failed ? `· ${failed} 失败` : '',
+    toggle: hasConfirm ? '已自动展开' : expanded ? '收起' : '展开全部',
+    showToggle: hasConfirm || overflow,
+  };
+}
+
+export function ensureLiveSteps(thread) {
+  if (thread?.liveStepsEl?.parentNode) return thread.liveStepsEl;
+  const root = mkEl('div', 'ai-live-steps');
+  root.dataset.overflow = 'false';
+  root.dataset.expanded = 'false';
+  root.dataset.confirmExempt = 'false';
+  const head = mkEl('button', 'ai-live-steps-head');
+  head.type = 'button';
+  head.setAttribute('aria-expanded', 'false');
+  const dot = mkEl('span', 'ai-live-steps-dot');
+  const label = mkEl('span', 'ai-live-steps-label');
+  const fail = mkEl('span', 'ai-live-steps-fail');
+  fail.hidden = true;
+  const toggle = mkEl('span', 'ai-live-steps-toggle');
+  toggle.hidden = true;
+  const chev = mkEl('span', 'ai-live-steps-chev');
+  chev.innerHTML = icon('chevronRight', { size: 12 });
+  head.append(dot, label, fail, toggle, chev);
+  head.addEventListener('click', () => {
+    // 有待确认卡时视窗已豁免裁剪并锁开，点击头不收起（避免把要确认的命令藏起来）
+    if (root.dataset.confirmExempt === 'true') return;
+    root.__userExpanded = !root.__userExpanded;
+    refreshLiveSteps(thread);
+    if (thread?.id === state.activeThreadId) aiStickScroll();
+  });
+  const viewport = mkEl('div', 'ai-live-steps-viewport');
+  const list = mkEl('div', 'ai-step-list');
+  viewport.append(list);
+  root.append(head, viewport);
+  root.__list = list;
+  appendToThreadView(thread, root);
+  if (thread) thread.liveStepsEl = root;
+  return root;
+}
+
+/// 过程视窗的状态重算：步骤计数、是否超 4 步、是否有确认卡（豁免裁剪）。
+/// 每次步骤挂载/状态变化/卡片出现或结算后调用，纯读 DOM，幂等。
+export function refreshLiveSteps(thread) {
+  const root = thread?.liveStepsEl;
+  if (!root?.parentNode) return;
+  const list = root.__list;
+  const viewport = list?.parentElement;
+  if (!list || !viewport) return;
+  const steps = [...list.children].filter((n) => n.classList.contains('ai-step'));
+  const done = steps.filter((n) => !['running', 'pending'].includes(n.dataset.status || '')).length;
+  const failed = steps.filter((n) => n.dataset.status === 'error').length;
+  // 确认卡 / sudo 密码卡 / Diff 审批卡 / 批量确认卡都挂在步骤的 .ai-step-card 里，
+  // 由 attachCard 打上 .ai-card-awaiting、settleCard/stepWritten 摘掉：只认「还在等
+  // 用户操作」的卡片，结算后卡片里留下的 .ai-card-done / .ai-rollback-bar 不算待确认。
+  const hasConfirm = !!list.querySelector('.ai-card-awaiting');
+  const overflow = steps.length > LIVE_STEPS_VISIBLE;
+  // 展开状态 = 用户手动展开（__userExpanded）或待确认卡强制锁开；结算后自动回到收起
+  const expanded = hasConfirm || !!root.__userExpanded;
+  root.dataset.overflow = String(overflow);
+  root.dataset.confirmExempt = String(hasConfirm);
+  root.dataset.expanded = String(expanded);
+  const head = root.querySelector('.ai-live-steps-head');
+  const text = liveStepsLabel({ done, failed, hasConfirm, expanded, overflow });
+  root.querySelector('.ai-live-steps-label').textContent = text.label;
+  const fail = root.querySelector('.ai-live-steps-fail');
+  fail.textContent = text.fail;
+  fail.hidden = !text.fail;
+  const toggle = root.querySelector('.ai-live-steps-toggle');
+  toggle.textContent = text.toggle;
+  toggle.hidden = !text.showToggle;
+  head?.setAttribute('aria-expanded', String(expanded));
+  // 锁高时把视窗滚到底：只露最新几步，顶部渐隐提示上面还有内容
+  viewport.scrollTop = overflow && !expanded ? (viewport.scrollHeight || 0) : 0;
+}
+
+/// 工具步骤挂载入口（ai-agent-run 用）：首个工具步骤建过程视窗，其余只往共享列表追加。
+/// 返回宿主的 DOM 节点（注记要插在视窗之前，而不是插进步骤列表里）。
+export function mountAgentStep(thread, step) {
+  const root = ensureLiveSteps(thread);
+  markTurnNode(thread, step);
+  root.__list.append(step);
+  refreshLiveSteps(thread);
+  if (thread?.id === state.activeThreadId) aiStickScroll();
+  return root;
 }
 
 // 本轮 DOM 归属标记：回合开始时换一个新 token，回合内挂进来的节点都带上它，
@@ -559,7 +659,7 @@ export function buildTurnFoldFragment({
   // 汇总行：`[hammer] 已执行 13 条命令，1 项环境识别` + 右对齐只读时间戳。
   const row = mkEl('div', 'ai-turn-summary-row');
   const sumIcon = mkEl('span', 'ai-turn-summary-icon');
-  sumIcon.innerHTML = icon('hammer', { size: 16 });
+  sumIcon.innerHTML = icon('hammer', { size: 13 });
   const sumText = mkEl('span', 'ai-turn-summary-text');
   sumText.append(mkEl('span', null, turnSummaryLabel({ ...counts, hostCount })));
   if (failCount) {
@@ -577,7 +677,20 @@ export function buildTurnFoldFragment({
       ? createThinkingItem(s)
       : createStepItem(s, { showHost }))).filter(Boolean)
     : (nodes || []);
-  for (const node of list) body.append(node);
+  // 步骤行统一进共享列表容器：执行中视窗（.ai-live-steps）与收口后的折叠区用的是
+  // 同一个 .ai-step-list（gap 1px / 22px 行高），收口只是换父容器，像素零跳变。
+  let stepList = null;
+  for (const node of list) {
+    if (node?.classList?.contains('ai-step')) {
+      if (!stepList) {
+        stepList = mkEl('div', 'ai-step-list');
+        body.append(stepList);
+      }
+      stepList.append(node);
+      continue;
+    }
+    body.append(node);
+  }
 
   head.addEventListener('click', () => {
     body.hidden = !body.hidden;
@@ -713,6 +826,8 @@ export function beginAiTurn(thread) {
   if (thread) {
     thread.turnToken = token;
     thread.turnStartedAt = Date.now();
+    // 新回合的第一步必须另起过程视窗，不能续到上一轮那个（可能还没收口）
+    thread.liveStepsEl = null;
   }
   return token;
 }
@@ -802,6 +917,17 @@ export function endAiTurn(thread, token) {
     }
     flat.push(n);
   }
+  // 过程视窗只是「执行中」的形态：收口时把它内部的共享列表原样交给折叠区，头部与
+  // 视窗壳一并丢弃。节点不重建、类名不变 → 22px 行高原地衔接，收口 0px 跳变。
+  const liveShells = [];
+  for (let i = flat.length - 1; i >= 0; i--) {
+    const n = flat[i];
+    if (!n?.classList?.contains('ai-live-steps')) continue;
+    const list = n.querySelector('.ai-step-list');
+    if (list) flat.splice(i, 1, list);
+    else flat.splice(i, 1);
+    liveShells.push(n);
+  }
   // 结论气泡自己带的思考（最后一轮思考挂在正文之前）同样收进折叠块：
   // 折叠区外只留最终结论，否则流式收口后结论上方还残留一个旧版「已深度思考」胶囊，
   // 与历史回放（把该思考当原子行回放）不同构。
@@ -838,6 +964,9 @@ export function endAiTurn(thread, token) {
   container.insertBefore(fold, anchor);
   const body = fold.__body;
   for (const n of flat) body.append(n);
+  // 列表交接完，过程视窗的空壳（状态条 + 空视窗）必须摘掉，否则信息流里留一行空头。
+  for (const shell of liveShells) shell.remove?.();
+  if (thread) thread.liveStepsEl = null;
   // 注记留在折叠块之上、按原顺序紧贴折叠块，保证始终可见。
   for (const n of pinned) container.insertBefore(n, fold);
   if (active) {
@@ -1619,6 +1748,8 @@ function buildEmptyGuide(thread) {
       if (input) setComposerSegs(card.prompt, input);
       focusAiInput();
       updateAiContextIndicator();
+      // 程序化写入草稿不派发 input 事件：发送钮的可用性得在这里同步落定
+      syncComposerScopeCheck();
     });
     prompts.appendChild(btn);
   }
@@ -3144,14 +3275,52 @@ export function clearBubbleState(bubble) {
   }
 }
 
+/// 提交过渡态收尾：把 data-submitting 摘掉（早退的请求也必须回到可控状态）。
+function clearSendSubmitting() {
+  const send = $('#ai-send');
+  if (!send?.dataset.submitting) return false;
+  delete send.dataset.submitting;
+  send.removeAttribute('aria-busy');
+  return true;
+}
+
+/// 提交过渡态：点击发送 → 请求真正进入流式之间，按钮锁成 spinner 且不吃点击
+/// （CSS pointer-events:none），双击连发在这一段被拦掉。请求落定（setAiBusy）或
+/// 早退（未配模型 / 忙碌 / 命中守卫）都会清掉它。
+export function setSendSubmitting(on) {
+  const send = $('#ai-send');
+  if (!send) return;
+  if (on) {
+    send.dataset.submitting = 'true';
+    send.setAttribute('aria-busy', 'true');
+    send.disabled = true;
+    send.innerHTML = icon('spinner', { size: 14 });
+    send.title = '发送';
+    return;
+  }
+  if (!clearSendSubmitting()) return;
+  if (!send.classList.contains('stop')) {
+    send.innerHTML = icon('arrowUpSend', { size: 15 });
+    send.title = '发送';
+    // 空草稿 / 范围阻断由范围检查统一落定，别在这里自己判断
+    syncComposerScopeCheck();
+  }
+}
+
 export function setAiBusy(busy) {
   // 单按钮双状态:空闲=↑ 发送,流式=■ 停止(危险色,可点击中止)。
   // 忙时保持可点 —— 此时按钮的职责已从发送切换为停止。
+  // 提交过渡态在请求真正开始时交还给这里接管（图标/禁用都由本函数重新落定）。
   const send = $('#ai-send');
+  clearSendSubmitting();
   send.classList.toggle('stop', busy);
-  send.innerHTML = icon(busy ? 'stop' : 'arrowUpSend', { size: 16 });
+  // 圆形钮里图标尺寸随状态变：停止 13px 实心方、发送 15px 箭头（极窄档由 CSS 收一档）
+  send.innerHTML = icon(busy ? 'stop' : 'arrowUpSend', { size: busy ? 13 : 15 });
   send.title = busy ? '停止生成' : '发送';
+  send.disabled = false;
   renderModelSwitch();
+  // 空闲态交给范围/草稿检查：空输入不该留下一个可点的蓝圆
+  if (!busy) syncComposerScopeCheck();
 }
 
 export function findRequestHolder(requestId) {
@@ -3701,7 +3870,18 @@ export async function redactComposerDraft() {
   return count;
 }
 
+/// 发送入口：先落提交过渡态再进真正的发送流程，任何早退路径都在 finally 里还原。
+/// （agent 回合走 runAgentSend，请求一开始就由 setAiBusy 接管；纯聊天则一路锁到流式结束。）
 export async function aiSend(rawText, mode, opts) {
+  setSendSubmitting(true);
+  try {
+    return await aiSendInner(rawText, mode, opts);
+  } finally {
+    setSendSubmitting(false);
+  }
+}
+
+async function aiSendInner(rawText, mode, opts) {
   // 未配置模型时不必发注定失败的请求:提示后直达 AI 设置
   if (!savedModels().length) {
     toast('请先配置 AI 模型', 'error');
@@ -3926,6 +4106,8 @@ function quoteBubbleToComposer(bubble, selection = '') {
   setComposerSegs(draft ? `${quoted}\n\n${draft}` : `${quoted}\n\n`, input);
   focusAiInput();
   updateAiContextIndicator();
+  // 引用回填同样绕过 input 事件：不同步一次，空对话里的发送钮会一直停在禁用灰圆
+  syncComposerScopeCheck();
 }
 
 /// 重新生成只对「最后一条回复」有意义:末尾没有用户消息就没什么可重跑。

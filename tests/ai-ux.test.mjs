@@ -335,12 +335,15 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
     this.setExport('popupPosition', (anchor, w, h, placement) => ({ left: 0, top: 0, placement: placement || 'bottom' }));
   }, { context });
   // 工具回合另有 tests/ai-agent.test.mjs 覆盖;这里桩成「不可用」,本文件只测普通对话路径。
+  // syncComposerScopeCheck 用计数器观察「程序化写草稿后是否重算发送钮可用性」，
+  // 真实落定逻辑由 tests/ai-agent.test.mjs 覆盖。
+  let composerSyncCalls = 0;
   const agentRun = new vm.SyntheticModule(['agentAvailable', 'agentBinding', 'refreshAgentHostBar', 'runAgentSend', 'syncComposerScopeCheck'], function () {
     this.setExport('agentAvailable', () => false);
     this.setExport('agentBinding', () => ({ session: null }));
     this.setExport('refreshAgentHostBar', () => {});
     this.setExport('runAgentSend', async () => {});
-    this.setExport('syncComposerScopeCheck', () => 0);
+    this.setExport('syncComposerScopeCheck', () => { composerSyncCalls += 1; return 0; });
   }, { context });
   // 常用命令模块只在「代码块 → 存为常用命令」时被调用:桩成记录器,
   // 真实落盘/去重逻辑由 tests/ai-command-blocks.test.mjs 与 monitor 自身覆盖。
@@ -388,7 +391,7 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   await module.evaluate();
   const ai = module.namespace;
   ai.syncSelectedModelsFromSettings();
-  return { ai, state, $, doc, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved, composer: composerMod.namespace };
+  return { ai, state, $, doc, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved, composerSyncCalls: () => composerSyncCalls, composer: composerMod.namespace };
 }
 
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
@@ -3353,4 +3356,238 @@ test('第 2 轮评审③：结论轮思考收进折叠块，思考耗时用冻�
   assert.match(dur, /^5\.\d 秒$/, '思考耗时用冻结的 5 秒，而不是整轮 40 秒');
   const head = fold.querySelector('.ai-turn-fold-label').textContent;
   assert.match(head, /^工作了 3[5-9] 秒$|^工作了 4\d 秒$/, '一级折叠头仍是整轮耗时');
+});
+
+// ── #1 发送钮圆形四态（参考 T3 Code）─────────────────────────────────────────
+test('#1 发送钮四态：就绪 15px / 停止 13px + .stop / 提交中 spinner 锁点击', async () => {
+  const { ai, $ } = await setup();
+  const send = $('#ai-send');
+  // ② 就绪态：15px 箭头、title=发送，禁用与否交给范围/草稿检查统一落定
+  ai.setAiBusy(false);
+  assert.equal(send.classList.contains('stop'), false);
+  assert.equal(send.title, '发送');
+  assert.equal(send.disabled, false);
+  assert.match(send.innerHTML, /width="15"/, '就绪箭头 15px');
+  // ③ 生成中：.stop + 13px 实心方停，仍可点（职责已切成中止）
+  ai.setAiBusy(true);
+  assert.equal(send.classList.contains('stop'), true);
+  assert.equal(send.title, '停止生成');
+  assert.equal(send.disabled, false, '停止态必须可点');
+  assert.match(send.innerHTML, /width="13"/, '停止图标 13px');
+  // ④ 提交过渡：spinner + 禁用 + data-submitting（CSS 里再叠 pointer-events:none）
+  ai.setAiBusy(false);
+  ai.setSendSubmitting(true);
+  assert.equal(send.dataset.submitting, 'true');
+  assert.equal(send.getAttribute('aria-busy'), 'true');
+  assert.equal(send.disabled, true, '提交中不接受第二次点击');
+  assert.match(send.innerHTML, /M21 12a9/, '提交中显示 spinner');
+  ai.setSendSubmitting(false);
+  assert.equal(send.dataset.submitting, undefined);
+  assert.equal(send.title, '发送');
+  assert.match(send.innerHTML, /width="15"/);
+});
+
+test('#1 发送早退（未配模型）也必须还原提交态，不留死 spinner', async () => {
+  const { ai, $, state, toasts } = await setup();
+  state.settings.ai = { ...state.settings.ai, models: [], model: '' };
+  ai.syncSelectedModelsFromSettings();
+  const send = $('#ai-send');
+  await ai.aiSend('你好', 'chat');
+  assert.equal(send.dataset.submitting, undefined, 'finally 里清掉提交态');
+  assert.equal(send.classList.contains('stop'), false);
+  assert.match(toasts.at(-1).message, /请先配置 AI 模型/);
+});
+
+// ── #2a 执行中的过程视窗：只露最新 4 步，点状态条原地展开 ────────────────────
+test('#2a 过程视窗：首步建窗、>4 步锁高滚到底、点头原地展开/收起', async () => {
+  const { ai, state, doc } = await setup();
+  const th = ai.createAiThread({ title: '视窗' });
+  state.activeThreadId = th.id;
+  ai.beginAiTurn(th);
+  const mkStep = (status = 'ok') => {
+    const node = doc.createElement('div');
+    node.className = 'ai-step';
+    node.dataset.status = status;
+    ai.mountAgentStep(th, node);
+    return node;
+  };
+  const first = mkStep();
+  assert.ok(th.liveStepsEl, '首个工具步骤挂载即建过程视窗');
+  const live = th.liveStepsEl;
+  assert.equal(live.parentNode, th.containerEl, '视窗挂在线程消息列表里');
+  assert.ok(live.querySelector('.ai-live-steps-head'), '顶部汇总状态条');
+  assert.equal(live.__list.classList.contains('ai-step-list'), true, '步骤进共享列表');
+  assert.equal(first.parentNode, live.__list);
+  for (let i = 0; i < 3; i++) mkStep();
+  assert.equal(live.dataset.overflow, 'false', '正好 4 步仍不裁剪');
+  mkStep();
+  assert.equal(live.dataset.overflow, 'true', '第 5 步起锁高');
+  assert.equal(live.dataset.expanded, 'false');
+  assert.equal(live.querySelectorAll('.ai-step').length, 5, 'DOM 里步骤一个不少');
+  const viewport = live.querySelector('.ai-live-steps-viewport');
+  viewport.scrollHeight = 640;
+  ai.refreshLiveSteps(th);
+  assert.equal(viewport.scrollTop, 640, '锁高时滚到底，只露最新几步');
+  assert.equal(live.querySelector('.ai-live-steps-toggle').hidden, false, '超 4 步才给展开提示');
+  live.querySelector('.ai-live-steps-head').listeners.get('click')({});
+  assert.equal(live.dataset.expanded, 'true');
+  assert.equal(live.querySelector('.ai-live-steps-head').getAttribute('aria-expanded'), 'true');
+  assert.equal(live.querySelector('.ai-live-steps-toggle').textContent, '收起');
+  assert.equal(viewport.scrollTop, 0, '展开后不再滚到底');
+  live.querySelector('.ai-live-steps-head').listeners.get('click')({});
+  assert.equal(live.dataset.expanded, 'false', '再点收起');
+  assert.equal(live.querySelector('.ai-live-steps-head').getAttribute('aria-expanded'), 'false');
+});
+
+test('#2a 确认卡豁免裁剪：出现即锁开且点不收起，结算后恢复裁剪', async () => {
+  const { ai, state, doc } = await setup();
+  const th = ai.createAiThread({ title: '确认' });
+  state.activeThreadId = th.id;
+  ai.beginAiTurn(th);
+  let last;
+  for (let i = 0; i < 6; i++) {
+    const node = doc.createElement('div');
+    node.className = 'ai-step';
+    node.dataset.status = 'ok';
+    ai.mountAgentStep(th, node);
+    last = node;
+  }
+  const live = th.liveStepsEl;
+  assert.equal(live.dataset.overflow, 'true');
+  assert.equal(live.dataset.confirmExempt, 'false');
+  // 与 ai-agent-ui attachCard 同构：卡片挂在该步骤的 .ai-step-card 里并打等待标记
+  const card = doc.createElement('div');
+  card.className = 'ai-step-card';
+  const confirmBtn = doc.createElement('button');
+  confirmBtn.className = 'primary';
+  card.appendChild(confirmBtn);
+  card.classList.add('ai-card-awaiting');
+  last.appendChild(card);
+  ai.refreshLiveSteps(th);
+  assert.equal(live.dataset.confirmExempt, 'true', '有待确认按钮 → 豁免高度裁剪');
+  assert.equal(live.dataset.expanded, 'true', '豁免同时自动展开');
+  assert.match(live.querySelector('.ai-live-steps-label').textContent, /^待确认/);
+  assert.equal(live.querySelector('.ai-live-steps-toggle').textContent, '已自动展开');
+  live.querySelector('.ai-live-steps-head').listeners.get('click')({});
+  assert.equal(live.dataset.expanded, 'true', '待确认时点头不收起');
+  // 与 settleCard 同构：卡片内容换成 .ai-card-done（子节点仍非空）并摘掉等待标记
+  const done = doc.createElement('div');
+  done.className = 'ai-card-done';
+  done.textContent = '已确认执行';
+  card.replaceChildren(done);
+  card.classList.remove('ai-card-awaiting');
+  ai.refreshLiveSteps(th);
+  assert.equal(live.dataset.confirmExempt, 'false', '结算后（卡片仍留 .ai-card-done 子节点）恢复裁剪');
+  assert.equal(live.dataset.expanded, 'false', '结算后回到只露最新 4 步');
+  assert.equal(live.querySelector('.ai-live-steps-toggle').textContent, '展开全部');
+});
+
+test('#2a 状态条文案随步骤状态变化：完成数、失败数与待确认互斥', async () => {
+  const { ai, state, doc } = await setup();
+  const th = ai.createAiThread({ title: '文案' });
+  state.activeThreadId = th.id;
+  ai.beginAiTurn(th);
+  const mkStep = (status) => {
+    const node = doc.createElement('div');
+    node.className = 'ai-step';
+    node.dataset.status = status;
+    ai.mountAgentStep(th, node);
+    return node;
+  };
+  mkStep('ok');
+  mkStep('ok');
+  const running = mkStep('running');
+  const live = th.liveStepsEl;
+  assert.equal(live.querySelector('.ai-live-steps-label').textContent, '正在执行 · 已完成 2 步');
+  running.dataset.status = 'error';
+  ai.refreshLiveSteps(th);
+  assert.equal(live.querySelector('.ai-live-steps-fail').textContent, '· 1 失败');
+  assert.equal(live.querySelector('.ai-live-steps-fail').hidden, false);
+  running.dataset.status = 'ok';
+  ai.refreshLiveSteps(th);
+  assert.equal(live.querySelector('.ai-live-steps-fail').hidden, true, '无失败时不占位');
+});
+
+// ── #2b 收口：共享列表原样交接，22px 行高零跳变 ──────────────────────────────
+test('#2b 收口把视窗里的共享列表原样交给折叠块，节点不重建也不留空壳', async () => {
+  const { ai, state, doc } = await setup();
+  const th = ai.createAiThread({ title: '收口' });
+  state.activeThreadId = th.id;
+  const token = ai.beginAiTurn(th);
+  const steps = [];
+  for (let i = 0; i < 5; i++) {
+    const node = doc.createElement('div');
+    node.className = 'ai-step';
+    node.dataset.status = 'ok';
+    ai.mountAgentStep(th, node);
+    steps.push(node);
+  }
+  const liveList = th.liveStepsEl.__list;
+  const conclusion = ai.renderAiMessage('assistant', '结论：已修好', { thread: th });
+  conclusion.__turn = token;
+  ai.endAiTurn(th, token);
+  const fold = th.containerEl.children.find((c) => c.className === 'ai-turn-fold');
+  assert.ok(fold, '有工具步骤 → 本轮收进折叠块');
+  assert.equal(fold.querySelector('.ai-step-list'), liveList, '折叠块直接用视窗里那个列表节点');
+  assert.equal(liveList.children.length, 5);
+  assert.ok(steps.every((s) => s.parentNode === liveList), '步骤行不重建');
+  assert.equal(th.containerEl.children.filter((c) => c.className === 'ai-live-steps').length, 0, '视窗空壳已摘掉');
+  assert.equal(th.liveStepsEl, null, '下一回合另起视窗');
+  assert.ok(!fold.contains(conclusion), '结论留在信息流');
+});
+
+test('#2b 22px 行高 / 18px 右槽 / 28px 圆钮 的样式契约（执行中与完成态同源）', async () => {
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const blockOf = (selector) => {
+    const i = css.indexOf(selector + ' {');
+    assert.ok(i > -1, selector + ' 规则存在');
+    return css.slice(i, css.indexOf('}', i));
+  };
+  assert.match(blockOf('.ai-step-head'), /height: 22px; min-height: 22px/, '步骤行 22px');
+  assert.match(blockOf('.ai-step-icon'), /width: 13px; height: 13px/, '图标 13px');
+  assert.match(blockOf('.ai-step-chev'), /width: 18px; height: 18px/, 'chevron 槽 18px');
+  assert.match(blockOf('.ai-step-stop'), /width: 18px; height: 18px/, '停止钮 18px（与 chevron 等宽）');
+  assert.match(blockOf('.ai-step-list'), /gap: 1px/, '共享列表行距 1px');
+  assert.match(blockOf('.ai-turn-summary-row'), /height: 22px; min-height: 22px/, '汇总行同为 22px');
+  const send = blockOf('.ai-input-row .ai-send');
+  assert.match(send, /width: 28px; height: 28px/, '发送钮 28px 正圆');
+  assert.match(send, /border-radius: var\(--radius-pill\)/, '正圆走 radius-pill token');
+  const viewportRule = '.ai-live-steps[data-overflow="true"][data-expanded="false"][data-confirm-exempt="false"] .ai-live-steps-viewport {';
+  const vi = css.indexOf(viewportRule);
+  assert.ok(vi > -1, '视窗锁高规则存在');
+  const viewportBlock = css.slice(vi, css.indexOf('}', vi));
+  assert.match(viewportBlock, /height: 103px; overflow: hidden/, '默认锁 4 步高');
+  // 顶部渐隐必须走 mask（画在元素自己的框上，不随 scrollTop 滚走，也不依赖任何底色 token）
+  assert.match(viewportBlock, /mask-image: linear-gradient\(to bottom, transparent 0, #000 20px, #000 100%\)/, '顶部 20px 渐隐走 mask');
+  assert.equal(/\.ai-live-steps-viewport::before/.test(css), false, '不再用会被滚出可视顶边的 ::before 遮罩');
+  assert.match(blockOf('.ai-live-steps-viewport'), /padding: 2px 0/, '视窗内距保留（103px = 4×22 + 3×1 + 4）');
+  // 发送钮宽度规则只应有两处：28px 基准 + 262px 极窄档 26px（旧的 380px 缩档已删）
+  assert.equal((css.match(/\.ai-input-row \.ai-send \{/g) || []).length, 2, '无遗留的 380px 缩档规则');
+  const narrow = css.slice(css.indexOf('@container composer (max-width: 262px)'));
+  assert.match(narrow, /\.ai-input-row \.ai-send \{ width: 26px; height: 26px; \}/, '极窄档 26px');
+});
+
+// ── #1 发送钮可用性：程序化写草稿（不走 input 事件）也必须重算 ────────────────
+test('#1 引导卡与引用回填程序化写草稿后重算发送钮可用性（空对话不再卡在禁用灰圆）', async () => {
+  const { ai, $, menus, composerSyncCalls } = await setup();
+  $('#ai-drawer').classList.add('hidden');
+  const th = ai.createAiThread({ title: '空态', scope: [] });
+  ai.switchAiThread(th.id);
+  ai.refreshAiEmptyGuide();
+
+  const guide = th.containerEl.children.find((c) => c.className === 'ai-empty-guide');
+  const prompts = guide.children.find((c) => c.className === 'ai-empty-prompts');
+  const beforeGuide = composerSyncCalls();
+  prompts.children[0].listeners.get('click')();
+  assert.equal(composerSyncCalls(), beforeGuide + 1, '引导卡写草稿后必须重算发送钮可用性');
+  assert.ok(String($('#ai-input').children[0].textContent).trim().length > 0, '草稿已填入');
+
+  const bubble = ai.renderAiMessage('assistant', '结论：容器网络不通', { thread: th });
+  ai.openAiBubbleMenu(bubble, 20, 30);
+  const quote = menus.at(-1).items.find((i) => i.label === '引用到输入框');
+  assert.ok(quote, '助手气泡菜单带「引用到输入框」');
+  const beforeQuote = composerSyncCalls();
+  quote.run();
+  assert.equal(composerSyncCalls(), beforeQuote + 1, '引用回填后同样要重算发送钮可用性');
+  assert.match($('#ai-input').children[0].textContent, /^> 结论：容器网络不通/, '引用块已回填');
 });

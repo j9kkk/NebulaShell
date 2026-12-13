@@ -275,6 +275,8 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
 
   const attachCard = (refs, card, focusTarget) => {
     refs.card.replaceChildren(card);
+    // 「还在等用户操作」的唯一标记：过程视窗靠它豁免 4 步裁剪（结算时摘掉）
+    refs.card.classList.add('ai-card-awaiting');
     refs.root.dataset.status = 'pending';
     onGrow?.();
     if (aiPanelFocused()) (focusTarget || card).focus?.();
@@ -284,8 +286,12 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
 
   const settleCard = (refs, note, cls = '') => {
     refs.card.replaceChildren(note ? el('div', 'ai-card-done' + (cls ? ' ' + cls : ''), note) : '');
+    // 卡片结算 = 不再等用户操作：摘掉等待标记，宿主据此恢复 4 步裁剪
+    refs.card.classList.remove('ai-card-awaiting');
     refs.root.dataset.status = 'running';
     setPending?.(false);
+    // 卡片结算后视窗的裁剪条件变了（confirm-exempt 要还原），交给宿主重算
+    onGrow?.();
   };
 
   const applyStepHostBadge = (hostBadge, step) => {
@@ -779,6 +785,8 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       refs.stopBtn?.remove();
       refs.root.dataset.status = 'ok';
       refs.root.dataset.confirm = 'false';
+      // 写入落定 = 不再等用户操作（撤销按钮不是阻塞式确认），过程视窗恢复裁剪
+      refs.card.classList.remove('ai-card-awaiting');
       stateText(refs, '已写入', 'ok');
       setPending?.(false);
       const bar = el('div', 'ai-rollback-bar');

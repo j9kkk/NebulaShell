@@ -162,8 +162,9 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     { context },
   );
 
-  const composer = new vm.SyntheticModule(['getComposerChips', 'refreshComposerChipsScope', 'removeOutChips'], function () {
+  const composer = new vm.SyntheticModule(['getComposerChips', 'getComposerText', 'refreshComposerChipsScope', 'removeOutChips'], function () {
     this.setExport('getComposerChips', () => []);
+    this.setExport('getComposerText', () => '');
     this.setExport('refreshComposerChipsScope', () => ({ outCount: 0, outLabels: [] }));
     this.setExport('removeOutChips', () => {});
   }, { context });
@@ -176,6 +177,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
     'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
+    'mountAgentStep', 'refreshLiveSteps',
     'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
@@ -192,6 +194,8 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('messageEntryOf', (text, opts) => ({ kind: 'message', role: opts?.role || 'user', text }));
     this.setExport('recordAgentEditWritten', () => null);
     this.setExport('recordAgentToolStep', () => null);
+    this.setExport('mountAgentStep', () => null);
+    this.setExport('refreshLiveSteps', () => {});
     this.setExport('recordThreadEntry', (t, entry) => {
       if (t && Array.isArray(t.entries)) t.entries.push(entry);
       return entry;
