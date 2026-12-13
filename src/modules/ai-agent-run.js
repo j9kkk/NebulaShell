@@ -13,7 +13,7 @@ import {
 import { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI } from '../shared/ai-tools-schema.js';
 import { hostMatchesQuery } from '../shared/ai-host-search.js';
 import {
-  getComposerChips, refreshComposerChipsScope, removeOutChips,
+  getComposerChips, getComposerText, refreshComposerChipsScope, removeOutChips,
 } from './ai-composer.js';
 import { readTerminalLines } from './terminal.js';
 import {
@@ -23,8 +23,9 @@ import {
 import {
   activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
   clearBubbleState, endAiTurn, focusAiInput, markBubblePending, messageEntryOf,
-  recordAgentEditWritten, recordAgentToolStep, recordThreadEntry, refreshThreadScopeChips,
-  refreshThreadUi, renderAiMessage, scheduleThreadPersist, setAiBusy, threadBusy, trimAiHistory,
+  mountAgentStep, recordAgentEditWritten, recordAgentToolStep, recordThreadEntry,
+  refreshLiveSteps, refreshThreadScopeChips, refreshThreadUi, renderAiMessage,
+  scheduleThreadPersist, setAiBusy, threadBusy, trimAiHistory,
 } from './ai.js';
 
 // sessionId → sudo 密码（用户勾选「本会话记住」时才写入，只在内存）。
@@ -219,7 +220,12 @@ export function syncComposerScopeCheck() {
     }
   }
   if (sendBtn && !state.aiReq && !threadBusy(thread) && !secretMode) {
-    sendBtn.disabled = outCount > 0;
+    // 空草稿也不给可点的蓝圆（T3 Code 的圆形钮空态就是禁用态）：纯 @主机 chip
+    // 也算有内容，因为它本身就是一条可发的指令上下文。
+    const input = $('#ai-input');
+    const hasDraft = String(getComposerText(input) || '').trim().length > 0
+      || getComposerChips(input).length > 0;
+    sendBtn.disabled = outCount > 0 || !hasDraft;
   }
   return outCount;
 }
@@ -1133,12 +1139,22 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     // 步骤行只在多机回合前置轻量 @主机 前缀：单机每一行都画一遍主机名是纯噪音。
     hostCount: () => (isMultiTurn ? Math.max(1, scopeEntries.length) : 1),
     mount: (node) => {
-      if (thread.agentRun && !thread.agentRun.firstStepEl && node?.classList?.contains?.('ai-step')) {
-        thread.agentRun.firstStepEl = node;
+      const isStep = !!node?.classList?.contains?.('ai-step');
+      if (!isStep) {
+        appendToThreadView(thread, node);
+        return;
       }
-      appendToThreadView(thread, node);
+      // 工具步骤统一进「执行中的过程视窗」：首个步骤建视窗，其余只往共享列表追加。
+      // 注记（作用域声明 / 断链）要插在视窗之前，不能插进步骤列表里 —— 所以
+      // firstStepEl 记的是视窗宿主节点。
+      const host = mountAgentStep(thread, node);
+      if (thread.agentRun && !thread.agentRun.firstStepEl) thread.agentRun.firstStepEl = host;
     },
-    onGrow: () => { if (isActive()) aiStickScroll(); },
+    onGrow: () => {
+      // 步骤状态变化 / 确认卡挂出或结算都会改高度与裁剪条件，重算一次视窗
+      refreshLiveSteps(thread);
+      if (isActive()) aiStickScroll();
+    },
     isActive,
     setPending: (on, background) => {
       thread.pendingConfirm = !!on;

@@ -286,6 +286,8 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     refs.card.replaceChildren(note ? el('div', 'ai-card-done' + (cls ? ' ' + cls : ''), note) : '');
     refs.root.dataset.status = 'running';
     setPending?.(false);
+    // 卡片结算后视窗的裁剪条件变了（confirm-exempt 要还原），交给宿主重算
+    onGrow?.();
   };
 
   const applyStepHostBadge = (hostBadge, step) => {

@@ -53,8 +53,9 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
     }
   }, { context });
 
-  const composer = new vm.SyntheticModule(['getComposerChips', 'refreshComposerChipsScope', 'removeOutChips'], function () {
+  const composer = new vm.SyntheticModule(['getComposerChips', 'getComposerText', 'refreshComposerChipsScope', 'removeOutChips'], function () {
     this.setExport('getComposerChips', () => []);
+    this.setExport('getComposerText', () => '');
     this.setExport('refreshComposerChipsScope', () => {});
     this.setExport('removeOutChips', () => {});
   }, { context });
@@ -83,6 +84,7 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
     'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
     'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
+    'mountAgentStep', 'refreshLiveSteps',
     'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
@@ -91,6 +93,7 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
       'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn', 'clearBubbleState',
       'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf', 'recordAgentEditWritten',
       'recordAgentToolStep', 'recordThreadEntry',
+      'mountAgentStep', 'refreshLiveSteps',
       'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage', 'scheduleThreadPersist',
       'setAiBusy', 'threadBusy', 'trimAiHistory',
     ]) this.setExport(name, () => {});
