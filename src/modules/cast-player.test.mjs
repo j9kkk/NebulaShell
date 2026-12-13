@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize, shouldToggleOnSpace, SPACE_EXEMPT_SELECTOR } from './cast-player.js';
+import { readFileSync } from 'node:fs';
+import {
+  compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize, shouldToggleOnSpace,
+  SPACE_EXEMPT_SELECTOR, castFileName, castRenameTarget, castDeleteClearsStage,
+} from './cast-player.js';
+
+const readSrc = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 
 test('compressTimeline: idleTimeLimit 把大间隔夹到上限', () => {
   const events = [
@@ -104,4 +110,96 @@ test('shouldToggleOnSpace: 仅当焦点不在可交互元素/列表项时才接�
   assert.equal(shouldToggleOnSpace('Enter', bare), false);
   // 没有 closest(target 为空)时安全回退为接管
   assert.equal(shouldToggleOnSpace('Space', null), true);
+});
+
+// —— 录像文件重命名与删除(#5) ——
+
+test('castFileName: 清掉目录成分与非法字符、自动补齐 .cast', () => {
+  assert.equal(castFileName('demo'), 'demo.cast');
+  assert.equal(castFileName('demo.cast'), 'demo.cast');
+  assert.equal(castFileName('demo.CAST'), 'demo.cast');
+  assert.equal(castFileName('  前端的会话  '), '前端的会话.cast');
+  // 路径成分被剥掉:只认最后一段,避免把目录带进新文件名
+  assert.equal(castFileName('../../etc/passwd'), 'passwd.cast');
+  assert.equal(castFileName('/var/log/web-1.cast'), 'web-1.cast');
+  // Windows 非法字符与控制符折成 `-`(注意 `\` 也算路径分隔,取最后一段)
+  assert.equal(castFileName('a/b\\c:d*e?f"g<h>i|j'), 'c-d-e-f-g-h-i-j.cast');
+  assert.equal(castFileName('a:b*c?d"e'), 'a-b-c-d-e.cast');
+  assert.equal(castFileName('a\u0000b'), 'a-b.cast');
+  // 连续空白折成一个空格
+  assert.equal(castFileName('a    b'), 'a b.cast');
+  // 非法字符换成的 `-` 不在首尾留残渣,也不进扩展名
+  assert.equal(castFileName('回放 *'), '回放.cast');
+  assert.equal(castFileName('<机密>'), '机密.cast');
+  assert.equal(castFileName('a*'), 'a.cast');
+  // 清洗后为空 → ''(表单拦下,不发请求)
+  assert.equal(castFileName(''), '');
+  assert.equal(castFileName('   '), '');
+  assert.equal(castFileName('.cast'), '');
+  assert.equal(castFileName('..'), '');
+  assert.equal(castFileName('///'), '');
+});
+
+test('castRenameTarget: 只有正在看被改名的那份才迁当前路径', () => {
+  // 正在看 A 且改了 A → 当前路径跟到新路径
+  assert.equal(castRenameTarget('/l/a.cast', '/l/a.cast', '/l/b.cast'), '/l/b.cast');
+  // 正在看 A 但改的是 B → 当前画面不动
+  assert.equal(castRenameTarget('/l/a.cast', '/l/b.cast', '/l/c.cast'), '/l/a.cast');
+  // 什么都没载入 → 仍是空
+  assert.equal(castRenameTarget('', '/l/b.cast', '/l/c.cast'), '');
+});
+
+test('castDeleteClearsStage: 删掉正在看的那份才回空舞台', () => {
+  assert.equal(castDeleteClearsStage('/l/a.cast', '/l/a.cast'), true);
+  assert.equal(castDeleteClearsStage('/l/a.cast', '/l/b.cast'), false);
+  // 没载入时删除任何文件都不该触发清台
+  assert.equal(castDeleteClearsStage('', '/l/a.cast'), false);
+  assert.equal(castDeleteClearsStage('/l/a.cast', ''), false);
+});
+
+test('#5 回放弹窗已回归放本职:录制按钮与其死代码全部下线', () => {
+  const html = readSrc('../index.html');
+  assert.ok(!html.includes('btn-cast-record'), 'index.html 不得再有「录制当前会话」按钮');
+  assert.ok(!html.includes('录制当前会话'), '按钮文案也要一并消失');
+  const player = readSrc('./cast-player.js');
+  for (const dead of ['btn-cast-record', 'recordBridge', 'setCastRecordBridge', 'updateRecordBtn', 'onRecordClick']) {
+    assert.ok(!player.includes(dead), `cast-player.js 不得残留 ${dead}`);
+  }
+  const entry = readSrc('./entry.js');
+  assert.ok(!entry.includes('setCastRecordBridge'), 'entry.js 不再注入录制桥接');
+  const terminal = readSrc('./terminal.js');
+  assert.ok(!terminal.includes('recordTarget'), 'terminal.js 不再给回放弹窗提供目标描述');
+});
+
+test('#5 录像列表:右键走统一 #ctx-menu,静默态不摆操作按钮', () => {
+  const entry = readSrc('./entry.js');
+  assert.ok(entry.includes("closest?.('#cast-list .cast-item')"), 'entry.js 全局 contextmenu 必须注册 .cast-item 分支');
+  assert.ok(entry.includes('openCastItemMenu'), '分支要复用 cast-player 导出的菜单构造');
+  const player = readSrc('./cast-player.js');
+  for (const label of ['重命名', '在文件夹中显示', '删除']) {
+    assert.ok(player.includes(`'${label}'`), `菜单必须提供「${label}」`);
+  }
+  assert.ok(player.includes("askPrompt("), '重命名走 askPrompt');
+  assert.ok(player.includes("askConfirm("), '删除走 askConfirm 二次确认');
+  assert.ok(player.includes("revealLocalPath"), '「在文件夹中显示」复用 revealLocalPath');
+  // 静默态 0 点教学按钮:⋯ 默认 opacity:0,hover/focus-within 才浮现
+  const css = readSrc('../style.css');
+  assert.match(css, /\.cast-item-more \{[^}]*opacity: 0;/, '⋯ 必须在静默态不可见');
+  assert.match(css, /\.cast-item:hover \.cast-item-more,[\s\S]{0,80}\.cast-item:focus-within \.cast-item-more/, '⋯ 由 hover/focus-within 唤出');
+  assert.ok(!css.includes('.cast-record-btn'), '录制按钮的专属样式一并删除');
+});
+
+test('#5 后端命令:renameCast/deleteCast 已注册且带路径穿越与录制中护栏', () => {
+  const cmds = readSrc('../../src-tauri/src/commands.rs');
+  assert.ok(cmds.includes('"sessionLog:renameCast"'));
+  assert.ok(cmds.includes('"sessionLog:deleteCast"'));
+  assert.ok(cmds.includes('该录像正在录制中，请先停止录制'));
+  assert.ok(cmds.includes('cast_in_log_dir'));
+  const log = readSrc('../../src-tauri/src/session_log.rs');
+  assert.ok(log.includes('pub fn sanitize_cast_name'));
+  assert.ok(log.includes('pub fn cast_in_log_dir'));
+  assert.ok(log.includes('pub fn rename_cast'));
+  assert.ok(log.includes('pub fn delete_cast'));
+  assert.ok(log.includes('只能操作录像目录内的文件'), '目录穿越必须被拦下');
+  assert.ok(log.includes('同名录像已存在'), '重名必须拒绝覆盖');
 });

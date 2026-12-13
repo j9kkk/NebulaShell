@@ -212,7 +212,7 @@
              可见入口(按 Enter 亦可)。窄窗口由容器查询收起,见 style.css。 -->
         <span id="status-hint" class="status-hint hidden"></span>
         <span id="ro-badge" class="ro-badge hidden">只读</span>
-        <button id="log-badge" class="log-badge hidden" type="button" data-command="session.log" title="会话日志记录中 — 点击停止"><i class="log-badge-dot" aria-hidden="true"></i><span id="log-badge-text">记录中</span></button>
+        <button id="log-badge" class="log-badge hidden" type="button" data-command="session.record" title="录制中 — 点击停止"><i class="log-badge-dot" aria-hidden="true"></i><span id="log-badge-text">录制中</span></button>
         <span class="spacer"></span>
         <span class="session-actions">
           <button id="btn-reconnect" class="btn small icon-tb session-act" disabled title="重连" aria-label="重连"><span class="mi" data-icon="rotate"></span></button>
@@ -794,12 +794,12 @@
           <label>连接后执行</label><input id="host-initcmd" type="text" placeholder="初始化命令（可选）" />
         </div>
         <div id="row-sessionlog" class="form-row">
-          <label for="host-sessionlog">会话日志</label>
+          <label for="host-sessionlog">会话录制</label>
           <div class="sessionlog-field">
             <select id="host-sessionlog">
               <option value="default">跟随全局设置</option>
-              <option value="always">总是自动记录</option>
-              <option value="never">从不自动记录</option>
+              <option value="always">总是自动录制</option>
+              <option value="never">从不自动录制</option>
             </select>
             <span id="host-sessionlog-hint" class="muted sessionlog-hint"></span>
           </div>
@@ -880,7 +880,7 @@
     </div>
   </div>
 
-  <!-- 设置窗口:左侧分区(终端 / AI / 云账号 / 会话日志 / 快捷键),右侧是当前分区的表单。
+  <!-- 设置窗口:左侧分区(终端 / AI / 云账号 / 会话录制 / 快捷键),右侧是当前分区的表单。
        终端与 AI 两个分区各自保存、各自取消(保存后关闭窗口);云账号分区即时生效;快捷键分区只读,
        内容取自 keymap(settings.js renderKeymapTable)。 -->
   <div id="modal-settings" class="modal hidden">
@@ -895,7 +895,7 @@
           <button id="settings-tab-terminal" class="settings-tab" type="button" role="tab" data-section="terminal" aria-controls="settings-sec-terminal"><span class="mi" data-icon="terminal"></span><span>终端</span></button>
           <button id="settings-tab-ai" class="settings-tab" type="button" role="tab" data-section="ai" aria-controls="settings-sec-ai"><span class="mi" data-icon="sparkles"></span><span>AI</span></button>
           <button id="settings-tab-cloud" class="settings-tab" type="button" role="tab" data-section="cloud" aria-controls="settings-sec-cloud"><span class="mi" data-icon="cloud"></span><span>云账号</span></button>
-          <button id="settings-tab-log" class="settings-tab" type="button" role="tab" data-section="log" aria-controls="settings-sec-log"><span class="mi" data-icon="circleDot"></span><span>会话日志</span></button>
+          <button id="settings-tab-log" class="settings-tab" type="button" role="tab" data-section="log" aria-controls="settings-sec-log"><span class="mi" data-icon="circleDot"></span><span>会话录制</span></button>
           <button id="settings-tab-keys" class="settings-tab" type="button" role="tab" data-section="keys" aria-controls="settings-sec-keys"><span class="mi" data-icon="keyboard"></span><span>快捷键</span></button>
         </nav>
         <section id="settings-sec-terminal" class="settings-sec" role="tabpanel" data-section="terminal" aria-labelledby="settings-tab-terminal">
@@ -1022,22 +1022,22 @@
         </section>
         <section id="settings-sec-log" class="settings-sec hidden" role="tabpanel" data-section="log" aria-labelledby="settings-tab-log">
           <div class="form-grid">
-            <label for="setlog-auto">自动记录</label>
+            <label for="setlog-auto">自动录制</label>
             <label class="switch" for="setlog-auto">
               <input id="setlog-auto" type="checkbox" />
               <span class="switch-slider"></span>
-              <span class="switch-label">连接主机时自动开始记录</span>
+              <span class="switch-label">连接主机时自动开始录制</span>
             </label>
-            <label for="setlog-dir">日志目录</label>
+            <label for="setlog-dir">录像目录</label>
             <div class="dir-field">
               <input id="setlog-dir" type="text" class="dir-path" placeholder="" spellcheck="false" autocomplete="off" />
-              <button id="setlog-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择日志目录"><span class="mi" data-icon="folder"></span></button>
+              <button id="setlog-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择录像目录"><span class="mi" data-icon="folder"></span></button>
             </div>
-            <label>内容格式</label>
+            <label>录制格式</label>
             <span class="setlog-radios">
-              <label class="form-radio" for="setlog-format-text"><input id="setlog-format-text" type="radio" name="setlog-format" value="text" checked /> <span>纯文本（推荐，可直接阅读和搜索）</span></label>
+              <label class="form-radio" for="setlog-format-cast"><input id="setlog-format-cast" type="radio" name="setlog-format" value="cast" checked /> <span>Asciicast 录像 (.cast)（默认，带时间轴，可在回放器里暂停 / 倍速 / 跳转）</span></label>
+              <label class="form-radio" for="setlog-format-text"><input id="setlog-format-text" type="radio" name="setlog-format" value="text" /> <span>纯文本（可直接阅读和搜索）</span></label>
               <label class="form-radio" for="setlog-format-raw"><input id="setlog-format-raw" type="radio" name="setlog-format" value="raw" /> <span>原始终端流（保留颜色，可用 cat / less -R 回放）</span></label>
-              <label class="form-radio" for="setlog-format-cast"><input id="setlog-format-cast" type="radio" name="setlog-format" value="cast" /> <span>Asciicast 录像 (.cast)（带时间轴，可在回放器里暂停 / 倍速 / 跳转）</span></label>
             </span>
             <label for="setlog-timestamps">时间戳</label>
             <label class="switch" for="setlog-timestamps">
@@ -1049,15 +1049,15 @@
             <label class="switch" for="setlog-screen">
               <input id="setlog-screen" type="checkbox" checked />
               <span class="switch-slider"></span>
-              <span class="switch-label">手动开始记录时，先写入屏幕上已有的内容</span>
+              <span class="switch-label">手动开始录制时，先写入屏幕上已有的内容</span>
             </label>
-            <label>录像回放</label>
+            <label>会话回放</label>
             <div class="cast-replay-row">
-              <button id="btn-cast-replay" class="btn" type="button"><span class="mi" data-icon="play"></span> 回放录像</button>
-              <span class="muted small-note">在回放器中查看日志目录内的 .cast 录像，或打开本地 .cast 文件</span>
+              <button id="btn-cast-replay" class="btn" type="button"><span class="mi" data-icon="play"></span> 会话回放</button>
+              <span class="muted small-note">在回放器中查看录像目录内的 .cast 录像，或打开本地 .cast 文件</span>
             </div>
           </div>
-          <p class="muted small-note">日志记录屏幕上显示的内容，包括输入后回显出来的命令；密码等不回显的输入不会被记录。单台主机可在「编辑主机」里单独设置自动记录。修改对之后开始的日志生效。</p>
+          <p class="muted small-note">录制会把屏幕上显示的内容写进文件，包括输入后回显出来的命令；密码等不显示在屏幕上的输入不会被录进去。单台主机可在「编辑主机」里单独设置自动录制。修改对之后开始的录制生效。</p>
           <div class="modal-actions">
             <button id="btn-log-cancel" class="btn">取消</button>
             <button id="btn-log-save" class="btn primary">保存</button>
@@ -1500,12 +1500,8 @@
             <span class="cast-list-title">录像</span>
             <button id="btn-cast-open" class="btn small" type="button" title="打开本地 .cast 文件">打开本地</button>
           </div>
-          <button id="btn-cast-record" class="btn small cast-record-btn" type="button" title="录制当前会话">
-            <span class="mi" data-icon="circleDot"></span>
-            <span id="btn-cast-record-text">录制当前会话</span>
-          </button>
           <ul id="cast-list" class="cast-list" role="listbox" aria-label="录像列表"></ul>
-          <div id="cast-list-empty" class="cast-list-empty muted hidden">日志目录内暂无 .cast 录像</div>
+          <div id="cast-list-empty" class="cast-list-empty muted hidden">录像文件夹内暂无 .cast 录像</div>
         </aside>
         <div class="cast-stage-wrap">
           <div id="cast-term" class="cast-term"></div>

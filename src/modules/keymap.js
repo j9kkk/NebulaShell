@@ -65,7 +65,9 @@ export const DEFAULT_KEYMAP = {
   'pane.reflow':     { mac: 'alt+cmd+R',       ...pc('ctrl+shift+alt+R'), label: '整理标签分屏' },
   'session.reconnect': { mac: 'cmd+shift+R',   ...pc('ctrl+shift+R'),     label: '重新连接' },
   'session.readonly': { mac: 'cmd+shift+L',    ...pc('ctrl+shift+L'),     label: '只读模式' },
-  'session.log':     { mac: 'cmd+shift+J',     ...pc('ctrl+shift+J'),     label: '会话日志' },
+  // 「会话录制」是唯一的录制入口(原 session.log 与 session.record 已合流),
+  // 键位沿用原「会话日志」的 ⌘⇧J / Ctrl+Shift+J。
+  'session.record':  { mac: 'cmd+shift+J',     ...pc('ctrl+shift+J'),     label: '录制会话' },
   'session.diagnose': { mac: 'alt+cmd+D',      ...pc('ctrl+shift+alt+D'), label: '用 AI 诊断报错' },
   'tools.broadcast': { mac: 'cmd+shift+G',     ...pc('ctrl+shift+G'),     label: '广播输入' },
   'tools.forwards':  { mac: 'alt+cmd+F',       ...pc('ctrl+shift+alt+F'), label: '端口转发' },
@@ -117,12 +119,18 @@ function parseSpec(spec) {
   return b.key ? b : null;
 }
 
+/// 老配置里用户给「会话日志」(session.log) 自配过键位:合流后该命令已不存在,
+/// 读取时把这条旧键位映射给 session.record,用户不用重配一次。
+const LEGACY_ACTION_IDS = { 'session.record': 'session.log' };
+
 /// 解析动作的全部键位。settings.keybindings 里的非法/未知条目一律忽略,
 /// 回落内置默认 —— 自定义数据损坏时不至于废掉快捷键。
 /// 没有默认键位的命令同样可以自定义(设置页允许给任意命令配键)。
 function resolveBindings(actionId) {
   const def = DEFAULT_KEYMAP[actionId];
-  const custom = state.settings && state.settings.keybindings && state.settings.keybindings[actionId];
+  const saved = (state.settings && state.settings.keybindings) || null;
+  const legacyId = LEGACY_ACTION_IDS[actionId];
+  const custom = saved && (saved[actionId] ?? (legacyId ? saved[legacyId] : undefined));
   const customList = (Array.isArray(custom) ? custom : [custom])
     .filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim());
   if (customList.length) return customList.map(parseSpec).filter(Boolean);

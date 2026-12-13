@@ -118,6 +118,18 @@ pub(crate) fn resolve_log_dir(state: &AppState) -> PathBuf {
     log_dir_from_setting(&dir, state.test_mode)
 }
 
+/// 该录像是否正被某个活跃录制写入。改名/删除前必须拦下:录制继续写旧句柄,
+/// 列表与回放却指向一个已经不存在的名字,是最难解释的一种数据丢失。
+/// `path` 由 `cast_in_log_dir` 规范化过,两边都是 canonical 形态才能可靠比较。
+fn cast_recording<R: tauri::Runtime>(app: &tauri::AppHandle<R>, path: &Path) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let logs = state.logs.lock().unwrap();
+    logs.values()
+        .any(|e| e.active() && e.file.canonicalize().map(|p| p == path).unwrap_or(false))
+}
+
 fn open_log_file_checked(
     dir: &Path,
     label: &str,
@@ -126,7 +138,7 @@ fn open_log_file_checked(
 ) -> Result<(PathBuf, std::fs::File), String> {
     crate::session_log::open_log_file_ext(dir, label, stamp, ext).map_err(|e| {
         format!(
-            "无法创建日志文件 {}_{}.{}：{}",
+            "无法创建录制文件 {}_{}.{}：{}",
             label,
             stamp,
             ext,
@@ -176,15 +188,15 @@ fn emit_log_state<R: tauri::Runtime>(
     );
 }
 
-/// `log:start` 的格式决策:payload 显式传 `format` 时优先(回放弹窗的「录制当前
-/// 会话」固定传 `cast`),否则沿用全局 `settings.sessionLog.format`。
+/// `log:start` 的格式决策:payload 显式传 `format` 时优先(测试与脚本用),
+/// 正常入口一律不传,沿用全局 `settings.sessionLog.format`(缺省 cast 录像)。
 fn resolve_start_format(requested: Option<&str>, global: &str) -> crate::session_log::LogFormat {
     crate::session_log::LogFormat::parse(requested.unwrap_or(global))
 }
 
-/// `log:start|stop|status` 三段共用的日志状态体:`format` 必须在内,前端据此把
-/// 状态栏徽标区分为「录像中」(cast)与「记录中」(text/raw),并在停止后决定是否
-/// 给「立即回放」入口。返回体里 `active` 之外只有展示用字段,不影响写入路径。
+/// `log:start|stop|status` 三段共用的录制状态体:`format` 必须在内,前端据此决定
+/// 停止后是否给「立即回放」入口(只有 cast 能回放);状态栏徽标文案不随格式分叉,
+/// 统一是「录制中」。返回体里 `active` 之外只有展示用字段,不影响写入路径。
 fn log_state_body(
     format: crate::session_log::LogFormat,
     active: bool,
@@ -392,7 +404,7 @@ async fn start_auto_log<R: tauri::Runtime>(
         let data = state.store.data.lock().unwrap();
         let sl = &data["settings"]["sessionLog"];
         (
-            crate::session_log::LogFormat::parse(sl["format"].as_str().unwrap_or("text")),
+            crate::session_log::LogFormat::parse(sl["format"].as_str().unwrap_or("cast")),
             sl["timestamps"].as_bool().unwrap_or(true),
         )
     };
@@ -1853,7 +1865,7 @@ pub async fn nebula_invoke(
             let dir = resolve_log_dir(state.inner());
             std::fs::create_dir_all(&dir).map_err(|e| {
                 format!(
-                    "无法创建日志目录 {}：{}",
+                    "无法创建录像目录 {}：{}",
                     dir.display(),
                     crate::session_log::friendly_io_error(&e)
                 )
@@ -2089,6 +2101,36 @@ pub async fn nebula_invoke(
                 Ok(v) => ok(v),
                 Err(e) => err_msg(e),
             }
+        }
+
+        // 重命名录像:只动录像目录内的 .cast,录制中拒绝,同名不覆盖。
+        // 名字清洗与目录校验都在 session_log 里,前端只负责给新名。
+        "sessionLog:renameCast" => {
+            let dir = resolve_log_dir(state.inner());
+            let raw = payload["path"].as_str().unwrap_or("");
+            let new_name = payload["newName"].as_str().unwrap_or("");
+            let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
+            if cast_recording(&app, &path) {
+                return err_msg("该录像正在录制中，请先停止录制".to_string());
+            }
+            match crate::session_log::rename_cast(&dir, &path.to_string_lossy(), new_name) {
+                Ok((to, name)) => ok(json!({
+                    "path": to.to_string_lossy(),
+                    "name": name,
+                })),
+                Err(e) => err_msg(e),
+            }
+        }
+        // 删除录像:同样只限录像目录内的 .cast,录制中拒绝。
+        "sessionLog:deleteCast" => {
+            let dir = resolve_log_dir(state.inner());
+            let raw = payload["path"].as_str().unwrap_or("");
+            let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
+            if cast_recording(&app, &path) {
+                return err_msg("该录像正在录制中，请先停止录制".to_string());
+            }
+            crate::session_log::delete_cast(&dir, &path.to_string_lossy())?;
+            ok(json!({ "deleted": true }))
         }
 
         "plugins:info" => ok(json!({

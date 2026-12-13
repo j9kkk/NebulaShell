@@ -654,7 +654,7 @@ export function syncProtocolSliderUI(val) {
 export function toggleProtocolRows() {
   const protocol = $('#host-protocol')?.value || 'ssh';
   const isRdp = protocol === 'rdp';
-  // RDP 没有 shell:认证方式(私钥)、连接后执行、会话日志、AI 访问全部不成立
+  // RDP 没有 shell:认证方式(私钥)、连接后执行、会话录制、AI 访问全部不成立
   for (const id of ['row-auth', 'row-initcmd', 'row-sessionlog', 'row-aiaccess']) {
     $('#' + id)?.classList.toggle('hidden', isRdp);
   }
@@ -868,7 +868,7 @@ export function updateSessionLogHint() {
   if (!sel || !hint) return;
   if (sel.value === 'default') {
     const auto = !!state.settings?.sessionLog?.auto;
-    hint.textContent = `当前全局：${auto ? '已开启自动记录' : '未开启自动记录'}`;
+    hint.textContent = `当前全局：${auto ? '已开启自动录制' : '未开启自动录制'}`;
   } else {
     hint.textContent = '';
   }

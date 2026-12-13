@@ -25,10 +25,12 @@ fn defaults() -> Value {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
             "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
             "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true },
-            // 会话日志:自动记录默认关;dir 空 = 主目录下 NebulaShell-logs;
-            // format: text(纯文本,可读) | raw(原始终端流,可回放);时间戳仅对 text 生效;
-            // includeScreen:手动开始记录时先写入屏幕上已有的内容
-            "sessionLog": { "auto": false, "dir": "", "format": "text", "timestamps": true, "includeScreen": true },
+            // 会话录制:自动录制默认关;dir 空 = 主目录下 NebulaShell-logs;
+            // format: cast(Asciicast 录像,默认,可在回放器里暂停/倍速/跳转) |
+            //         text(纯文本,可读可搜) | raw(原始终端流,保留颜色);时间戳仅对 text 生效;
+            // includeScreen:手动开始录制时先写入屏幕上已有的内容。
+            // 键名沿用 sessionLog:改键会作废已有用户的配置,不是本次重构的目标。
+            "sessionLog": { "auto": false, "dir": "", "format": "cast", "timestamps": true, "includeScreen": true },
             // 文件「双击打开」临时副本的缓存根目录;空 = 默认(系统临时目录/NebulaShell-open)
             "openTempDir": "",
             // 自定义键位:动作名 → 键位 spec 数组;空对象 = 全部走内置默认。
@@ -2854,7 +2856,7 @@ impl Store {
     }
 
     /// 校验并规范化 sessionLog 设置里需要先验证的字段:
-    /// 目录展开 `~` 并要求绝对路径,format 只接受 text/raw。
+    /// 目录展开 `~` 并要求绝对路径,format 只接受 cast/text/raw。
     /// 返回可安全合并的键值(其余布尔键原样放行)。
     fn sanitize_session_log_patch(patch: &Value) -> Result<Value, String> {
         let Some(sl) = patch["sessionLog"].as_object() else {
@@ -2884,7 +2886,7 @@ impl Store {
                     raw
                 };
                 if !dir.is_empty() && !std::path::Path::new(&dir).is_absolute() {
-                    return Err("日志目录必须是绝对路径".into());
+                    return Err("录像目录必须是绝对路径".into());
                 }
                 out.insert("dir".to_string(), json!(dir));
             }
@@ -2896,7 +2898,7 @@ impl Store {
                         out.insert("format".to_string(), v.clone())
                     }
                     _ => return Err(
-                        "内容格式只支持 text（纯文本）、raw（原始终端流）或 cast（Asciicast 录像）"
+                        "录制格式只支持 cast（Asciicast 录像）、text（纯文本）或 raw（原始终端流）"
                             .into(),
                     ),
                 };

@@ -663,7 +663,7 @@ export function newPaneId() { return 'pane-' + (++state.paneSeq); }
 // 管什么"的按钮。按作用域拆开后每个动作都只留一个常驻入口:
 //   文件分屏 · 重排 · 平铺 · 放大 → 标签行右侧 ▾(entry.js splitMenuItems)
 //   端口转发                     → 侧栏「⠇」/ 终端右键菜单
-//   会话日志 · 重连 · 广播        → 状态栏「⋯」更多菜单 + 命令注册表
+//   会话录制 · 重连 · 广播        → 状态栏「⋯」更多菜单 + 命令注册表
 //   关闭窗格 · 放大窗格           → 本工具条(多窗格时)+ 终端右键菜单
 const PANE_TOOLS = [];
 
@@ -720,7 +720,7 @@ function appendRecordBadge(el) {
   const badge = document.createElement('span');
   badge.className = 'pane-rec-badge';
   badge.setAttribute('aria-hidden', 'true');
-  badge.title = '正在记录会话日志';
+  badge.title = '正在启动会话录制';
   badge.innerHTML = icon('circleDot');
   el.appendChild(badge);
 }
@@ -2472,24 +2472,23 @@ export function updateStatusbar(session, error = session?.lastError) {
   const connecting = session.status === 'connecting';
   const logOn = !!session.logActive && connected;
   const logPaused = !!session.logActive && !connected;
-  // 录像(.cast)与文本日志共用徽标,只换文案与停止语义;红点指示保持一致
-  const logIsCast = session.logFormat === 'cast';
-  const logNoun = logIsCast ? '录像' : '会话日志';
-  const logName = String(session.logFile || '').replace(/\\/g, '/').split('/').pop();
-  const logSize = session.logBytes ? `（${fmtSize(session.logBytes)}）` : '';
-  const logTitle = session.logBusy ? '正在处理日志操作…'
-    : logOn ? `停止${logIsCast ? '录像' : '记录会话日志'}${logName ? ' · ' + logName : ''}${logSize}`
-    : logPaused ? `${logNoun}已暂停（未连接），重连后自动继续 · 点击停止`
-    : connected ? `开始${logIsCast ? '录像' : '记录会话日志'}` : `连接后才能记录${logNoun}`;
+  // 徽标是「会话录制」的统一出口:cast(录像)与 text/raw(文本)只是存储格式,
+  // 文案不再分两套;红点=正在录制,点击即停止(session.record 的第二个入口)。
+  const recName = String(session.logFile || '').replace(/\\/g, '/').split('/').pop();
+  const recSize = session.logBytes ? `（${fmtSize(session.logBytes)}）` : '';
+  const recTitle = session.logBusy ? '正在处理录制操作…'
+    : logOn ? `停止录制${recName ? ' · ' + recName : ''}${recSize}`
+    : logPaused ? '录制已暂停（未连接），重连后自动继续 · 点击停止'
+    : connected ? '开始录制会话' : '连接后才能录制会话';
   roBadge?.classList?.toggle?.('hidden', !session.readOnly);
-  setBtn(btnMore, true, '更多会话操作（日志 / 清屏 / 只读 / 广播 / 诊断）');
-  // 日志/清屏/只读三个动作的唯一入口是「⋯」更多菜单与命令注册表(含右键菜单);
+  setBtn(btnMore, true, '更多会话操作（录制 / 清屏 / 只读 / 广播 / 诊断）');
+  // 录制/清屏/只读三个动作的唯一入口是「⋯」更多菜单与命令注册表(含右键菜单);
   // 状态栏不再有隐藏代理按钮,这里也不再同步它们的 disabled / 录制配色。
   if (logBadge) {
     logBadge.classList?.toggle?.('hidden', !session.logActive);
     logBadge.classList?.toggle?.('paused', logPaused);
-    logBadge.title = logTitle;
-    if (logBadgeText) logBadgeText.textContent = logPaused ? (logIsCast ? '录像暂停' : '日志暂停') : (logIsCast ? '录像中' : '记录中');
+    logBadge.title = recTitle;
+    if (logBadgeText) logBadgeText.textContent = logPaused ? '录制暂停' : '录制中';
   }
   if (connected) {
     if (dot) dot.className = 'dot connected';
@@ -3256,7 +3255,7 @@ async function runSessionConnection(s, automatic = false) {
     if (s.status === 'connecting') handleSessionStatus({ sessionId: s.sessionId, state: 'connected' });
     if (s.status !== 'connected') return false;
     // 连接即录的日志文件建不了(权限/磁盘):连接本身不受影响,但要让用户看见
-    if (result?.logError) toast('自动记录会话日志失败：' + result.logError, 'error');
+    if (result?.logError) toast('自动录制会话失败：' + result.logError, 'error');
     if (s.readOnly) await api('ssh:setReadonly', { sessionId: s.sessionId, readOnly: true });
     // initcmd is lifecycle input, not modal-scoped user input. Epoch/status still gate it.
     if (s.host.initcmd && !s.initcmdExecuted && !s.readOnly && state.sessions.get(s.sessionId) === s && s.connectionEpoch === epoch && !s.manualDisconnect && s.status === 'connected') {
@@ -3595,14 +3594,15 @@ export function clearActiveTerm(sessionId = state.activeId) {
   }
 }
 
-/* ---------------- 会话日志(J1/J2) ----------------
-   日志属于会话,不属于某一次连接:断开(网络中断/远端退出/手动断开)只写标记
+/* ---------------- 会话录制(J1/J2) ----------------
+   录制属于会话,不属于某一次连接:断开(网络中断/远端退出/手动断开)只写标记
    并显示"已暂停",重连后继续写同一个文件;只有手动停止、关闭会话/标签、退出
    应用会结束录制。界面状态以后端 log:state 事件为准(entry.js 镜像),
-   这里的 api 调用是发起方,提示也由发起方弹,避免与事件重复。 */
+   这里的 api 调用是发起方,提示也由发起方弹,避免与事件重复。
+   格式(cast 录像 / text 纯文本 / raw 原始终端流)只在设置页选,命令入口唯一。 */
 
 /// 待提示的保存结果(停止/关闭会话产生):延时合并,closeTab 一次关掉多个
-/// 录制中的会话时只弹一条;单份带「在文件夹中显示」,多份带「打开日志文件夹」。
+/// 录制中的会话时只弹一条;单份带「在文件夹中显示」,多份带「打开录像文件夹」。
 const pendingLogSaves = [];
 let logSaveFlushTimer = null;
 
@@ -3612,11 +3612,11 @@ function flushLogSaves() {
   if (!saved.length) return;
   if (saved.length === 1) {
     const { file, name, bytes } = saved[0];
-    toast(`会话日志已保存：${name || file}（${fmtSize(bytes) || '0 B'}）`, 'success', {
+    toast(`会话录制已保存：${name || file}（${fmtSize(bytes) || '0 B'}）`, 'success', {
       action: { label: '在文件夹中显示', run: () => revealLocalPath(file) },
     });
   } else {
-    toast(`已保存 ${saved.length} 份会话日志`, 'success', { action: { label: '打开日志文件夹', run: openLogFolder } });
+    toast(`已保存 ${saved.length} 份会话录制`, 'success', { action: { label: '打开录像文件夹', run: openLogFolder } });
   }
 }
 
@@ -3625,7 +3625,7 @@ export async function openLogFolder() {
     const r = await api('log:dir', {});
     await api('local:open', { path: r.dir });
   } catch (e) {
-    toast('无法打开日志文件夹：' + (e?.message || e), 'error');
+    toast('无法打开录像文件夹：' + (e?.message || e), 'error');
   }
 }
 
@@ -3647,10 +3647,10 @@ function collectScreenLines(s) {
   return lines.slice(-5000);
 }
 
-/// 开始记录/录像。`format` 为空表示沿用全局 settings.sessionLog.format(菜单
-/// 「会话日志」的语义);传 'cast' 就是录像(回放弹窗与 session.record 走这条)。
-async function startLogFor(s, format) {
-  // 已有内容只对普通屏幕有效;全屏程序里开始记录 = 从退出全屏后开始
+/// 开始一次「会话录制」。格式不再由调用方指定:一律沿用设置页当前的
+/// settings.sessionLog.format(默认 cast 录像),后端是最终事实源并把结果回填。
+async function startLogFor(s) {
+  // 已有内容只对普通屏幕有效;全屏程序里开始录制 = 从退出全屏后开始
   const inAlt = !!s.inAltScreen;
   const includeScreen = !(state.settings && state.settings.sessionLog) || state.settings.sessionLog.includeScreen !== false;
   const payload = {
@@ -3662,23 +3662,21 @@ async function startLogFor(s, format) {
     rows: s.term?.rows || 24,
     preamble: !inAlt && includeScreen ? collectScreenLines(s) : [],
   };
-  if (format) payload.format = format;
   const r = await api('log:start', payload);
   s.logActive = true;
   s.logFile = r.file;
-  s.logFormat = (r && r.format) || format || 'text';
-  const isCast = s.logFormat === 'cast';
-  toast(`${isCast ? '开始录像' : '开始记录会话日志'}：${r.name || r.file || ''}`, 'success', {
+  s.logFormat = (r && r.format) || 'cast';
+  toast(`开始录制会话：${r.name || r.file || ''}`, 'success', {
     action: { label: '在文件夹中显示', run: () => revealLocalPath(r.file) },
   });
   return { file: r.file, name: r.name || '', format: s.logFormat };
 }
 
-/// 停止该会话的记录/录像并给出收尾提示。cast 录像单独给「立即回放」入口,
+/// 停止该会话的录制并给出收尾提示。录像(.cast)单独给「立即回放」入口,
 /// 不进汇总队列 —— 否则关标签时会被合并成「已保存 N 份」而丢掉回放入口。
 async function stopLogFor(s, reason) {
   const r = await api('log:stop', { sessionId: s.sessionId, reason });
-  const format = (r && r.format) || s.logFormat || 'text';
+  const format = (r && r.format) || s.logFormat || 'cast';
   s.logActive = false;
   s.logFormat = format;
   const file = (r && r.file) || null;
@@ -3694,67 +3692,27 @@ async function stopLogFor(s, reason) {
   return { file, name: r.name || '', format };
 }
 
-export async function toggleSessionLog(sessionId = state.activeId) {
+/// 「会话录制」的唯一入口(session.record):录制中→停止,否则按设置页当前格式
+/// 开始录制。cast 与 text/raw 只是同一动作的三种存储格式,不再有「日志在录所以
+/// 拒绝录像」的第二入口与互斥报错。
+export async function toggleSessionRecord(sessionId = state.activeId) {
   const s = state.sessions.get(sessionId);
   if (!s || s.logBusy) return null;
-  // 开始仍要求已连接;停止不要求 —— 断开期间按钮是唯一的停止入口。
+  // 开始仍要求已连接;停止不要求 —— 断开期间徽标是唯一的停止入口。
   if (!s.logActive && s.status !== 'connected') return toast('请先连接主机', 'error');
   s.logBusy = true;
   refreshCommandStates();
   try {
-    if (s.logActive) return await stopLogFor(s, 'manual');
-    return await startLogFor(s);
-  } catch (e) {
-    toast('会话日志操作失败：' + (e?.message || e), 'error');
-    return null;
-  } finally {
-    s.logBusy = false;
-    if (state.activeId === s.sessionId) updateStatusbar(s);
-    else refreshCommandStates();
-  }
-}
-
-/// 会话录像(Asciicast v2 .cast):显式传 format='cast',与「会话日志」共用同一套
-/// 状态机、忙碌闸门与状态栏徽标。返回 file/format/started|stopped 供回放弹窗衔接。
-/// 文本/原始日志运行中一律拒绝(报错返回 null,绝不调 log:stop)——「开始录像」
-/// 不能静默变成停掉文本日志的动作;只有 logFormat === 'cast' 时才停录。
-export async function toggleSessionRecord(sessionId = state.activeId) {
-  const s = state.sessions.get(sessionId);
-  if (!s || s.logBusy) return null;
-  if (s.logActive && s.logFormat !== 'cast') {
-    toast('会话日志正在记录中，请先停止日志再开始录像', 'error');
-    return null;
-  }
-  if (!s.logActive && s.status !== 'connected') {
-    toast('需先连接 SSH 会话才能录像', 'error');
-    return null;
-  }
-  s.logBusy = true;
-  refreshCommandStates();
-  try {
     if (s.logActive) return { ...(await stopLogFor(s, 'manual')), stopped: true };
-    return { ...(await startLogFor(s, 'cast')), started: true };
+    return { ...(await startLogFor(s)), started: true };
   } catch (e) {
-    toast('录像操作失败：' + (e?.message || e), 'error');
+    toast('会话录制操作失败：' + (e?.message || e), 'error');
     return null;
   } finally {
     s.logBusy = false;
     if (state.activeId === s.sessionId) updateStatusbar(s);
     else refreshCommandStates();
   }
-}
-
-/// 回放弹窗「录制当前会话」需要的当前会话快照。没有活动 SSH 会话(例如只有
-/// RDP 桌面)时返回 null,按钮据此置灰并提示「需先连接 SSH 会话」。
-export function recordTarget() {
-  const s = state.sessions.get(state.activeId);
-  if (!s) return null;
-  return {
-    sessionId: s.sessionId,
-    connected: s.status === 'connected',
-    recording: !!s.logActive && s.logFormat === 'cast',
-    logging: !!s.logActive && s.logFormat !== 'cast',
-  };
 }
 
 /// 停止该会话的日志(关闭会话/标签时调用)。不直接弹提示:结果进汇总队列,
@@ -3777,7 +3735,7 @@ export function loadSessionLogState(s) {
   api('log:status', { sessionId: s.sessionId }).then((r) => {
     s.logActive = !!r.active;
     if (r.file) s.logFile = r.file;
-    // 后端是格式的唯一事实源:据此决定徽标显示「录像中」还是「记录中」
+    // 后端是格式的唯一事实源(cast 录像 / text / raw),徽标文案不随格式分叉
     if (r.format) s.logFormat = r.format;
     if (state.activeId === s.sessionId && state.sessions.get(s.sessionId) === s) updateStatusbar(s);
   }).catch(() => {});

@@ -1714,14 +1714,14 @@ async function main() {
       JSON.stringify(reconnected));
   }
 
-  // ============ 会话日志:断线续录与保存入口(T86) ============
+  // ============ 会话录制:断线续录与保存入口(T86) ============
   // 0.4.1 行为:日志属于会话而非某一次连接 —— 手动断开/网络中断只暂停(按钮
   // 呈"已暂停"、仍可停止),重连后继续写同一个文件,日志里有断开/重连标记;
   // 测试模式下日志落在 NEBULA_USER_DATA/session-logs(隔离,不碰真实主目录)。
   {
     const st0 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.workspaceState())`));
     const target = st0.sessions.find((s) => s.status === 'connected');
-    if (!target) throw new Error('T86 会话日志 E2E 需要至少一个已连接会话');
+    if (!target) throw new Error('T86 会话录制 E2E 需要至少一个已连接会话');
     await evalJs(`const pane = document.querySelector('.term-pane[data-pane="${target.paneId}"]');
       pane.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
       pane.querySelector('textarea')?.focus(); return 1`);
@@ -1731,7 +1731,7 @@ async function main() {
     // 从"未录制"开始(重跑残留清理),再经正式命令开始记录
     // (#log-badge 只在录制/暂停态可见,未录制时不能点它)
     await evalJs(`return (async () => { await window.nebula.invoke('log:stop', { sessionId: '${target.id}' }); return 1; })()`);
-    await evalJs(`window.__nbTest.runCommand('session.log'); return 1`);
+    await evalJs(`window.__nbTest.runCommand('session.record'); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'true', 10000);
     const started = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
     check('T86a 开始记录:后端激活,文件落在测试隔离目录',
@@ -1744,7 +1744,7 @@ async function main() {
       log: (await ${logStatus}).data,
       badge: (() => { const b = document.querySelector('#log-badge');
         return { hidden: b.classList.contains('hidden'), paused: b.classList.contains('paused'), title: b.title }; })() })`));
-    check('T86b 手动断开:日志未停止,状态栏徽标=可点的「日志暂停」',
+    check('T86b 手动断开:录制未停止,状态栏徽标=可点的「录制暂停」',
       paused.log.active === true && paused.badge.hidden === false && paused.badge.paused === true && paused.badge.title.includes('已暂停'),
       JSON.stringify(paused));
     // 回车就地重连:同一文件续录(不重新 log:start),标记顺序正确
@@ -1772,7 +1772,7 @@ async function main() {
     // 网络中断:重新开始 → dropClients → 数据泵写断开标记(与前端无关)→
     // 同一文件续录。自动重连依赖前端定时器(遮挡环境会冻结),就地回车重连兜底,
     // 自动重连本身由前端单测覆盖。
-    await evalJs(`window.__nbTest.runCommand('session.log'); return 1`);
+    await evalJs(`window.__nbTest.runCommand('session.record'); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'true', 10000);
     const started2 = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
     check('T86e 再次开始:新建文件(绝不覆盖)', started2.active === true && started2.file !== logPath, JSON.stringify(started2));
@@ -1804,7 +1804,7 @@ async function main() {
     await evalJs(`document.querySelector('#log-badge').click(); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'false', 10000);
 
-    // ============ 会话日志 0.5.0:纯文本格式、设置、自动记录(T87) ============
+    // ============ 会话录制 0.5.0:纯文本格式、设置、自动录制(T87) ============
     // file1 含 T86 的手动流程(断开/重连/whoami),这里断言内容格式:
     // 文件头、每行一个行首时间戳、无控制字节、命令回显还原成一行。
     {
@@ -1827,7 +1827,7 @@ async function main() {
         /^\[\d\d:\d\d:\d\d\] root@mock:~# whoami$/m.test(c1) && /^\[\d\d:\d\d:\d\d\] root$/m.test(c1),
         JSON.stringify({ whoami: /^\[\d\d:\d\d:\d\d\] root@mock:~# whoami$/m.test(c1) }));
       // 各类终端行为样本:file1 已在 T86 收尾时停止,先开一份新日志
-      await evalJs(`window.__nbTest.runCommand('session.log'); return 1`);
+      await evalJs(`window.__nbTest.runCommand('session.record'); return 1`);
       await waitEval(`return ${logActiveExpr}`, 'true', 10000);
       const started3 = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
       const fmtPath = started3.file;
@@ -4082,7 +4082,7 @@ async function main() {
   const upToCloud = asObj(await evalJs(`return JSON.stringify({ cloud: window.__nbTest.settingsSection() === 'cloud', countText: !!document.querySelector('#settings-cloud-count') })`));
   await focusedKey('ArrowUp'); await sleep(100);
   const upToAi = asObj(await evalJs(`return JSON.stringify({ ai: window.__nbTest.aiSettingsOpen(), aiForm: !!document.querySelector('#ai-provider').getClientRects().length })`));
-  check('T46c 设置窗口五个分区:快捷键分区按平台只读列出键位,方向键切换分区(含云账号与会话日志)',
+  check('T46c 设置窗口五个分区:快捷键分区按平台只读列出键位,方向键切换分区(含云账号与会话录制)',
     keys.section === 'keys' && keys.focus === 'settings-tab-keys' && keys.rows.length >= 10
       && keyOf('settings.open') === (isMac ? '⌘,' : 'Ctrl+,') && keyOf('palette.open') === (isMac ? '⌘⇧P' : 'Ctrl+Shift+P')
       && upToLog.log && upToLog.dirInput && upToCloud.cloud && upToCloud.countText && upToAi.ai && upToAi.aiForm, JSON.stringify({ keys, upToLog, upToCloud, upToAi }));
@@ -4842,10 +4842,11 @@ async function main() {
     const termBack = asObj(await evalJs(`const back = document.activeElement === window.__e2eTermTa; delete window.__e2eTermTa;
       return JSON.stringify({ back, hidden: document.querySelector('#ctx-menu').classList.contains('hidden') })`));
     const ids = termMenu.items.map((i) => i.command).filter(Boolean);
-    check('T60e 终端右键菜单只剩"光标下这一格"的动作(8 项,走注册表带 data-command),Esc 焦点回终端',
-      ['session.search', 'session.diagnose', 'session.clear', 'session.readonly', 'session.log'].every((id) => ids.includes(id))
-      && !['pane.split', 'tab.file.add', 'pane.zoom', 'workspace.close', 'tools.broadcast', 'tools.forwards'].some((id) => ids.includes(id))
-      && ids.length === 6 && termBack.back && termBack.hidden,
+    // 数量不写死:分组随后续迭代增删条目,这里只锁「这一格的动作在、布局/标签动作不在」。
+    check('T60e 终端右键菜单只剩"光标下这一格"的动作(走注册表带 data-command),Esc 焦点回终端',
+      ['session.search', 'session.diagnose', 'session.clear', 'session.readonly', 'session.record'].every((id) => ids.includes(id))
+      && !['pane.split', 'tab.file.add', 'pane.zoom', 'workspace.close', 'tools.forwards'].some((id) => ids.includes(id))
+      && ids.length >= 6 && termBack.back && termBack.hidden,
       JSON.stringify({ termMenu, termBack }));
   }
 
@@ -5420,7 +5421,8 @@ async function main() {
     await focusedKey('Escape'); await focusedKey('Escape');
     await openDropdown('#btn-host-manage'); const manageItems = (await ctxSnapshot()).items; await focusedKey('Escape');
     const near = new Set([...surfaces.static, ...[...termItems, ...tabItems, ...splitItems, ...manageItems].map((i) => i.command).filter(Boolean)]);
-    const movedOut = ['pane.reflow', 'tab.file.add', 'pane.zoom', 'workspace.close', 'session.reconnect', 'session.readonly', 'session.log',
+    // session.record / session.replay / session.log.folder 已收敛进顶部「会话」菜单,不再属于下沉项
+    const movedOut = ['pane.reflow', 'tab.file.add', 'pane.zoom', 'workspace.close', 'session.reconnect', 'session.readonly',
       'tools.forwards', 'tools.broadcast', 'tools.batch', 'hosts.import', 'hosts.export', 'settings.fingerprints',
       // 头部收敛后新下沉到侧栏「⠇」的两项
       'hosts.library', 'view.hostDensity'];

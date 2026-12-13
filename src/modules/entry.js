@@ -5,7 +5,7 @@ import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
-import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, recordTarget, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, toggleSessionLog, updateStatusbar, updateTab } from './terminal.js';
+import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, setHostProtocol, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
@@ -35,7 +35,7 @@ import {
 } from './sftp.js';
 import { bindTransferUi, confirmTransferInterrupt, lastDownloadLocation, revealLastDownload } from './file-transfer.js';
 import { bindSettings, dismissSettings, openSettings, settingsOpen, settingsSection } from './settings.js';
-import { openCastPlayer, setCastRecordBridge } from './cast-player.js';
+import { openCastItemMenu, openCastPlayer } from './cast-player.js';
 import { bindRemoteEditor, ed as remoteEditorState, isEditorOpen, openRemoteEditor, saveRemoteEditor } from './remote-editor.js';
 import { bindRightPanel, rightPanelOpen, rightPanelTab, rightTabShown, setRightPanel, toggleRightTab } from './right-panel.js';
 import { bindBatchUi, bindHistoryPage, openBatchModal, openForwardModal, openHistoryModal, saveForwardRule } from './tools.js';
@@ -73,8 +73,8 @@ export function openTermCtxMenu(e, session) {
   showCtxMenu(e.clientX, e.clientY, ctxSections([
     // ① 常用编辑:光标这一格的内容操作
     [item('term.copy'), item('term.paste'), item('term.selectAll'), item('session.search')],
-    // ② 文件操作:本格会话的日志落盘
-    [item('session.log')],
+    // ② 文件操作:本格会话的录制落盘(录制/回放共用 session.record 这一个入口)
+    [item('session.record'), item('session.replay')],
     // ③ 视图/分屏:文件分屏与本格相关(它的远程目录就是这一格的 cwd)
     [item('tab.file.add'), item('pane.split'), item('session.clear'), item('session.readonly')],
     // ④ 复制/移动:输入与内容外送
@@ -111,11 +111,11 @@ function hostManageItems() {
   ]);
 }
 
-/// E2 会话条「⋯」更多菜单:收拢会话日志 / 清屏 / 只读 + 广播与 AI 诊断,
+/// E2 会话条「⋯」更多菜单:收拢会话录制 / 清屏 / 只读 + 广播与 AI 诊断,
 /// 会话条主面只留重连与断开,避免五颗灰按钮并排压迫终端区。
 function sessionMoreItems() {
   return ctxSections([
-    [commandMenuItem('session.log'), commandMenuItem('session.clear'), commandMenuItem('session.readonly')],
+    [commandMenuItem('session.record'), commandMenuItem('session.clear'), commandMenuItem('session.readonly')],
     [commandMenuItem('tools.broadcast'), commandMenuItem('session.diagnose')],
   ]);
 }
@@ -170,6 +170,12 @@ export function bindContextMenu() {
     const bubble = e.target.closest?.('.ai-msg');
     if (bubble && $('#ai-messages')?.contains(bubble)) {
       openAiBubbleMenu(bubble, e.clientX, e.clientY);
+      return false;
+    }
+    // 回放器录像列表项右键:重命名 / 在文件夹中显示 / 删除(同一支 #ctx-menu)
+    const castItem = e.target.closest?.('#cast-list .cast-item');
+    if (castItem) {
+      openCastItemMenu(e, castItem);
       return false;
     }
     const session = termFromEvent(e);
@@ -529,23 +535,19 @@ function setupWorkspaceCommands() {
     reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
     checked: (ctx) => (activeRdpPane() ? !!activeRdpPane().readOnly : !!session(ctx)?.readOnly),
     run: (ctx) => toggleReadonly(session(ctx)?.sessionId) });
-  registerCommand('session.log', { icon: 'fileText', tooltip: '开始或停止记录本次会话输出', label: '会话日志', category: 'session', keywords: ['log', 'record', 'jlrz', 'rizhi'],
+  // 会话录制:唯一入口。原「会话日志」(session.log) 与「开始录像」(session.record)
+  // 两条并列命令已合流 —— 录制格式(cast 录像 / text / raw)由设置页决定,
+  // 命令只负责「开始/停止」这一件事,不再出现互斥的第二条录制入口。
+  // 文案/可用性按目标会话(session(ctx))判定:窗格工具条与右栏传入的显式目标
+  // 不能被活动标签替换,否则别的会话在录时会显示错的「停止录制」。
+  registerCommand('session.record', { icon: 'video', tooltip: '开始或停止录制本次会话', label: (ctx) => (session(ctx)?.logActive ? '停止录制' : '录制会话'),
+    category: 'session', keywords: ['record', 'log', 'cast', 'video', 'luzhi', 'luxiang', 'rizhi'],
     enabled: (ctx) => { const s = session(ctx); return !!s && !s.logBusy && (s.status === 'connected' || !!s.logActive); },
-    reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; return '会话未连接'; },
-    checked: (ctx) => !!session(ctx)?.logActive, run: (ctx) => toggleSessionLog(session(ctx).sessionId) });
-  registerCommand('session.log.folder', { icon: 'folderOpen', tooltip: '打开会话日志所在文件夹', label: '打开日志文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi'], run: () => openLogFolder() });
-  registerCommand('session.replay', { icon: 'play', tooltip: '回放录制好的终端录像', label: '回放录像', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
-  // 会话录像(.cast):与「会话日志」共用一套录制状态,只是格式固定 cast。
-  // 已录像时 checked 且文案切「停止录像」,点一下就停(停止后 toast 给「立即回放」)。
-  // 文案/可用性都按目标会话(session(ctx))判定:窗格工具条与右栏传入的显式目标
-  // 不能被活动标签替换,否则别的会话在录时会显示错的「停止录像」。
-  // 文本/原始日志运行中一律禁用:「开始录像」绝不能变成静默停掉文本日志的动作。
-  registerCommand('session.record', { icon: 'video', tooltip: '开始或停止录制终端录像', label: (ctx) => { const s = session(ctx); return s && s.logActive && s.logFormat === 'cast' ? '停止录像' : '开始录像'; },
-    category: 'session', keywords: ['record', 'cast', 'video', 'luzhi', 'luxiang'],
-    enabled: (ctx) => { const s = session(ctx); if (!s || s.logBusy) return false; if (s.logActive && s.logFormat !== 'cast') return false; return s.status === 'connected' || !!s.logActive; },
-    reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理日志操作'; if (s.logActive && s.logFormat !== 'cast') return '会话日志正在记录中，请先停止日志'; return '会话未连接'; },
-    checked: (ctx) => !!session(ctx)?.logActive && session(ctx)?.logFormat === 'cast',
+    reason: (ctx) => { const s = session(ctx); if (!s) return noSession; if (s.logBusy) return '正在处理录制操作'; return '会话未连接'; },
+    checked: (ctx) => !!session(ctx)?.logActive,
     run: (ctx) => toggleSessionRecord(session(ctx).sessionId) });
+  registerCommand('session.replay', { icon: 'play', tooltip: '回放录制好的会话录像', label: '会话回放', category: 'session', kind: 'dialog', keywords: ['cast', 'replay', 'asciicast', 'huifang', 'luzhi'], run: () => openCastPlayer() });
+  registerCommand('session.log.folder', { icon: 'folderOpen', tooltip: '打开录像所在文件夹', label: '打开录像文件夹', category: 'session', keywords: ['log folder', 'logs', 'rzwjj', 'rizhi', 'luxiang'], run: () => openLogFolder() });
   registerCommand('session.diagnose', { icon: 'brain', tooltip: '把最近的报错交给 AI 诊断', label: '用 AI 诊断报错', category: 'session', keywords: ['diagnose', 'error', 'ai', 'zdbc', 'zhenduan'], enabled: (ctx) => !!session(ctx), reason: noSession, run: async (ctx) => { focusTarget(ctx); if (await aiDiagnose(ctx?.raw)) setRightPanel(true, 'ai'); } });
   // 广播:只有"开始(选会话)/停止"两个动作 —— 退出广播看横幅,成员中途不可改
   // (2026-11 明确:要改范围就停止再重选)。逐格加入/退出已从菜单移除,
@@ -893,9 +895,6 @@ export function bindEvents() {
   // 「诊断报错」按钮已移除:入口迁移至终端右键菜单(openTermCtxMenu)。
 
   setupWorkspaceCommands();
-  // 回放弹窗左侧「录制当前会话 / 停止录制」:把会话侧的状态与启停注入回放器,
-  // 避免 cast-player 反向 import terminal.js 形成循环依赖。
-  setCastRecordBridge({ target: () => recordTarget(), toggle: (id) => toggleSessionRecord(id) });
   $('#btn-fw-save').addEventListener('click', saveForwardRule);
   $('#btn-fw-close').addEventListener('click', () => closeModal('#modal-forward'));
   bindBatchUi();
@@ -1238,8 +1237,8 @@ export function bindEvents() {
     if (m.sessionId === state.activeId) renderMonitorBar();
     else scheduleMonitorRefresh();
   });
-  // 会话日志状态:后端是唯一事实源,这里只做镜像。started/stopped 由发起方
-  // (toggleSessionLog / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。
+  // 会话录制状态:后端是唯一事实源,这里只做镜像。started/stopped 由发起方
+  // (toggleSessionRecord / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。
   window.nebula.on('log:state', (st) => {
     const session = state.sessions.get(st.sessionId);
     // started/auto 是该会话新一轮录制(手动重开/重连自动接续)携带的新文件名,必须放行
@@ -1251,15 +1250,15 @@ export function bindEvents() {
       session.logActive = !!st.active;
       if (st.file) session.logFile = st.file;
       if (st.bytes != null) session.logBytes = st.bytes;
-      // 事件带 format:状态栏据此区分「录像中」与「记录中」
+      // 事件带 format:录制是否可回放(cast)决定停止后给不给「立即回放」,徽标文案不分叉
       if (st.format) session.logFormat = st.format;
       updateTab(session);
       if (state.activeId === st.sessionId) updateStatusbar(session);
     }
     if (st.reason === 'error') {
-      toast(`会话日志写入失败，已停止记录：${st.message || '未知原因'}${st.name ? `（${st.name}）` : ''}`, 'error', { action: { label: '打开日志文件夹', run: openLogFolder } });
+      toast(`会话录制写入失败，已停止录制：${st.message || '未知原因'}${st.name ? `（${st.name}）` : ''}`, 'error', { action: { label: '打开录像文件夹', run: openLogFolder } });
     } else if (st.reason === 'dropped') {
-      toast(`磁盘写入跟不上，会话日志丢失部分输出，已在日志里标注${st.name ? `（${st.name}）` : ''}`, 'warn');
+      toast(`磁盘写入跟不上，会话录制丢失部分输出，已在文件里标注${st.name ? `（${st.name}）` : ''}`, 'warn');
     }
   });
   // 会话条「⋯」更多菜单(E2:日志 / 清屏 / 只读 / 广播 / AI 诊断)
@@ -1349,7 +1348,7 @@ export function bindEvents() {
   });
   // 快切菜单的点外关闭与 Esc 统一交给全局 overlay-manager(单一弹层栈);
   // 窄屏 body.rp-overlay 下 Esc 先收菜单、再收监控抽屉。
-  // 会话日志按钮/录制徽标悬停:录制中时查一次后端,刷新已记录的大小(悬停提示)
+  // 录制徽标悬停:录制中时查一次后端,刷新已落盘的大小(悬停提示)
   const refreshLogHover = () => {
     const s = state.sessions.get(state.activeId);
     if (!s || !s.logActive || s.logBusy) return;
@@ -1681,7 +1680,7 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
         id: session.sessionId, host: session.host.id, tabId: session.tabId, paneId: session.paneId,
         status: session.status, readOnly: !!session.readOnly, mounted: !!session.pane?.isConnected, visible,
         cols: session.term.cols, rows: session.term.rows,
-        // 会话日志状态(断线续录的 e2e 断言用):logFile 是完整路径,日志只读字段
+        // 会话录制状态(断线续录的 e2e 断言用):logFile 是完整路径,只读字段
         logActive: !!session.logActive, logFile: session.logFile || null,
         ...(details ? { identity: identity(session), termIdentity: identity(session.term), fitIdentity: identity(session.fit), paneIdentity: identity(session.pane), surface: rect(session.pane?.querySelector('.term-surface')), proposed, buffer } : {}),
       };
@@ -1898,7 +1897,7 @@ if (window.__NB_E2E__ || window.nebula && window.nebula.testMode) {
       s.term.input('\r');
       return true;
     },
-    /// 向指定窗格的会话输入任意文本(会话日志 e2e 用:产生回显进入日志)
+    /// 向指定窗格的会话输入任意文本(会话录制 e2e 用:产生回显进入录像/日志)
     sendText: (paneId, text) => {
       const s = [...state.sessions.values()].find((x) => x.paneId === paneId);
       if (!s) return false;

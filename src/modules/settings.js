@@ -1,6 +1,6 @@
-// 设置窗口(#modal-settings):终端 / AI / 会话日志 / 快捷键 四个分区。
+// 设置窗口(#modal-settings):终端 / AI / 云账号 / 会话录制 / 快捷键 五个分区。
 // 四个分区各自保存、各自取消(保存后关闭窗口);快捷键分区支持录制与自定义。
-// 终端分区含文件双击打开的临时缓存目录;会话日志分区含目录/格式/时间戳/自动记录。
+// 终端分区含文件双击打开的临时缓存目录;会话录制分区含录制目录/格式/时间戳/自动录制。
 import { $, accel, api, applyAccelTitles, closeModal, state, toast } from './core.js';
 import { closeAiSettings, openAiSettings } from './ai.js';
 import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
@@ -52,7 +52,8 @@ function fillLogSettings() {
   const def = state.settings && state.settings.sessionLogDefaultDir;
   dir.value = sl.dir || def || '';
   dir.placeholder = '';
-  const format = ['raw', 'cast'].includes(sl.format) ? sl.format : 'text';
+  // 默认格式是 cast 录像:未知/缺失值一律回落到它(后端 config 的缺省同口径)
+  const format = ['text', 'raw'].includes(sl.format) ? sl.format : 'cast';
   document.querySelector(`input[name="setlog-format"][value="${format}"]`).checked = true;
   $('#setlog-timestamps').checked = sl.timestamps !== false;
   $('#setlog-screen').checked = sl.includeScreen !== false;
@@ -451,7 +452,7 @@ async function saveLogSettings() {
     sessionLog: {
       auto: $('#setlog-auto').checked,
       dir: $('#setlog-dir').value.trim(),
-      format: document.querySelector('input[name="setlog-format"]:checked')?.value || 'text',
+      format: document.querySelector('input[name="setlog-format"]:checked')?.value || 'cast',
       timestamps: $('#setlog-timestamps').checked,
       includeScreen: $('#setlog-screen').checked,
     },
@@ -459,7 +460,7 @@ async function saveLogSettings() {
   try {
     state.settings = await api('settings:save', patch);
     dismissSettings(); // 关窗口,同时回滚主题预览并丢弃其它分区未保存的草稿
-    toast('会话日志设置已保存（对之后开始的日志生效）', 'success');
+    toast('会话录制设置已保存（对之后开始的录制生效）', 'success');
   } catch (e) {
     toast(e?.message || '保存失败', 'error');
   }
