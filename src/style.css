@@ -1929,20 +1929,26 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .mon-card-axis-start, .mon-card-axis-end { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* 磁盘紧凑预警条(无 Y 轴、无均值/峰值:L1 只做容量预警) */
+/* 磁盘紧凑预警条(无 Y 轴、无均值/峰值:L1 只做容量预警)。
+   上排一行 = 磁盘 / + 百分比(≥70% warn / ≥90% hot) + 右侧 host:port 或 N 会话,
+   下排 4px 占比条;合计 22px,与其余行同一节奏。 */
 .mon-r4-disk { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.mon-mini-bar-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; line-height: 1.2; min-width: 0; }
+.mon-r4-disk-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  height: 15px; min-width: 0;
+}
+.mon-disk-pair { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.mon-disk-pct {
+  font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600;
+  color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.mon-disk-pct.warn { color: var(--warn-text); }
+.mon-disk-pct.hot { color: var(--danger); }
 .mon-thin-track { height: 4px; width: 100%; border-radius: var(--radius-pill); background: var(--progress-track); overflow: hidden; }
 .mon-thin-fill { height: 100%; border-radius: var(--radius-pill); background: var(--accent); }
 .mon-thin-fill.warn { background: var(--warn); }
 .mon-thin-fill.hot { background: var(--danger); }
 
-/* Row4:host:port / N 会话 */
-.mon-r4 {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px; height: 15px;
-  font-family: var(--font-mono); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums;
-  color: var(--muted); min-width: 0;
-}
 .mon-rx { color: var(--net-rx-color); }
 .mon-tx { color: var(--net-tx-color); }
 .mon-addr-meta { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }

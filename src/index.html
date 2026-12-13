@@ -423,12 +423,13 @@
               </div>
 
               <!-- 时间范围条:单主机时顶栏隐藏,但这行始终在(L1/L2 共用同一档) -->
-              <div class="rp-mon-l2-range-bar">
+              <div id="rp-mon-l2-range-bar" class="rp-mon-l2-range-bar">
                 <div id="rp-mon-l2-range" class="rp-mon-range-group" role="group" aria-label="时间范围">
                   <button class="rp-mon-range-btn" type="button" data-mon-range="1h" aria-pressed="true" title="最近 1 小时 · 3s 采样">1h</button>
                   <button class="rp-mon-range-btn" type="button" data-mon-range="12h" aria-pressed="false" title="最近 12 小时 · 30s 桶">12h</button>
                   <button class="rp-mon-range-btn" type="button" data-mon-range="1d" aria-pressed="false" title="最近 24 小时 · 5m 桶">1d</button>
                 </div>
+                <span id="rp-mon-l2-window-meta" class="rp-mon-window-meta">3s 采样 · 实时窗口</span>
               </div>
 
               <!-- 当前会话概览头卡 -->

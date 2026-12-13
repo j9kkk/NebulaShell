@@ -909,6 +909,14 @@ let l1HoverBound = false;
 
 function l1GradId(chartId) { return `mon-g-${String(chartId).replace(/[^a-zA-Z0-9_-]/g, '-')}`; }
 
+/// 稀疏右对齐吸附守卫(SPEC §2.3):只有指针落在真实曲线时间跨度
+/// [firstX - tol, lastX + tol] 内才允许吸附。左侧虚线空区没有样本,划过那里
+/// 强行吸到右端首点会让人误以为「那时候有数据」。L1 / L2 共用同一判定。
+export function hoverHitSpan(firstX, lastX, svgX, tol = 6) {
+  if (!Number.isFinite(firstX) || !Number.isFinite(lastX) || !Number.isFinite(svgX)) return false;
+  return svgX >= firstX - tol && svgX <= lastX + tol;
+}
+
 /// 断线保护底轨:0 点画全宽虚线;稀疏右对齐时只画 [padX, firstX] 并加起点竖标。
 function l1RailSvg(res, W, H) {
   const baseY = (H - L1_PAD_Y).toFixed(2);
@@ -956,7 +964,7 @@ function miniWaveCard(h, metricKey, labelText, valHtml) {
   const endPt = (res, r, extraCls) => `<circle class="mon-mini-pt ${extraCls}" cx="${res.lastPt ? res.lastPt.x.toFixed(2) : '-10'}" cy="${res.lastPt ? res.lastPt.y.toFixed(2) : '-10'}" r="${r}" visibility="${res.lastPt ? 'visible' : 'hidden'}" />`;
 
   return `
-    <div class="mon-mini-card${isNet ? ' is-net' : ''}" data-l1-chart="${esc(chartId)}">
+    <div class="mon-mini-card${isNet ? ' is-net' : ''}" data-l1-chart="${esc(chartId)}" data-mon="open-l2" data-host="${esc(h.hostKey)}">
       <div class="mon-mini-head">
         <span class="mon-mini-lbl">${labelText}</span>
         ${valHtml}
@@ -985,7 +993,10 @@ function miniWaveCard(h, metricKey, labelText, valHtml) {
 
 /// L1 卡脚共用时间轴:无点 → 等待采样… + 采样说明;稀疏 → 左「已采 X · HH:mm」。
 function l1CardAxis(series, spec, nowTs) {
-  const ts = (series.ts || []).filter((t) => Number.isFinite(t));
+  // 与 buildTimeAlignedSeries 同口径:只认窗口内 [now - windowMs, now] 的采样时刻。
+  // 环形桶容量可能按桶宽把更早的旧点也留着,不过滤会让轴标的起/终与曲线脱节。
+  const windowStart = nowTs - spec.windowMs;
+  const ts = (series.ts || []).filter((t) => Number.isFinite(t) && t >= windowStart);
   if (!ts.length) {
     return `<div class="mon-card-axis"><span class="mon-card-axis-start">等待采样…</span><span class="mon-card-axis-end">${spec.grainLabel}</span></div>`;
   }
@@ -1006,6 +1017,13 @@ function applyL1Hover(wrap, ratioU) {
   const wrapH = rect?.height || 0;
   if (!wrapW || !wrapH) return false;
   const svgX = Math.max(0, Math.min(1, ratioU)) * snap.W;
+  // 稀疏态左侧空区没有样本:划过虚线底轨不吸附,直接收起(SPEC §2.3)。
+  // 容差 = 绘图区左内边距 + 6px:指针落在容器边缘(曲线端点外那一小段 padding)
+  // 仍应吸到端点,不能因为端点距边 2px 就整段失效。
+  if (!hoverHitSpan(snap.pts[0].x, snap.pts[snap.pts.length - 1].x, svgX, L1_PAD_X + 6)) {
+    hideL1Hover(wrap);
+    return false;
+  }
   let best = null;
   for (const pt of snap.pts) {
     if (!best || Math.abs(pt.x - svgX) < Math.abs(best.x - svgX)) best = pt;
@@ -1141,10 +1159,15 @@ function renderOnlineCard(h) {
         ${miniWaveCard(h, 'net', '网络', netVal)}
         ${l1CardAxis(series, spec, Date.now())}
         <div class="mon-r4-disk">
-          <div class="mon-mini-bar-top"><span class="mon-mini-lbl">磁盘</span><span class="mon-mini-pct">${esc(fmtDrawerPct(m.diskPct))}</span></div>
+          <div class="mon-r4-disk-top">
+            <span class="mon-disk-pair">
+              <span class="mon-mini-lbl">磁盘 /</span>
+              <span class="mon-disk-pct ${diskCls}">${esc(fmtDrawerPct(m.diskPct))}</span>
+            </span>
+            ${hostRightMeta(h)}
+          </div>
           <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill ${diskCls}" style="width:${diskPct == null ? 0 : diskPct}%"></div></div>
         </div>
-        <div class="mon-r4">${hostRightMeta(h)}</div>
       </div>
     </div>`;
 }
@@ -1245,18 +1268,28 @@ function syncRangeButtons() {
   for (const btn of nodes) btn.setAttribute('aria-pressed', String(btn.dataset.monRange === range));
 }
 
-/// L1 范围条右侧说明:采样粒度 + 是否已采满窗口(与卡脚「已采 X」互补)。
-/// 搜索框出现时(>=5 台)这行让位给搜索,不两行叠着挤。
+/// 窗口说明文案(采样粒度 + 是否已采满窗口),L1 范围条与 L2 范围条共用。
+/// 只认窗口内 [now - windowMs, now] 的采样时刻,与 buildTimeAlignedSeries 同口径;
+/// 一台都还没有窗口内样本时如实说「等待采样…」,不假装实时在采。
+function windowMetaText(hosts, spec, now) {
+  let any = false;
+  let sparse = false;
+  for (const h of hosts) {
+    const ts = (seriesForRange(h.hist, spec.key).ts || []).filter((t) => Number.isFinite(t) && t >= now - spec.windowMs);
+    if (!ts.length) continue;
+    any = true;
+    if (now - ts[0] < spec.windowMs * 0.9) sparse = true;
+  }
+  if (!any) return `${spec.grainLabel} · 等待采样…`;
+  return `${spec.grainLabel} · ${sparse ? '不足窗口真实右对齐' : '实时窗口'}`;
+}
+
+/// L1 范围条右侧说明:搜索框出现时(>=5 台)这行让位给搜索,不两行叠着挤。
 function syncWindowMeta(hosts) {
   const el = $('#rp-mon-l1-window-meta');
   if (!el) return;
   const spec = monitorRangeSpec(currentMonitorRange());
-  const now = Date.now();
-  const sparse = hosts.some((h) => {
-    const ts = (seriesForRange(h.hist, spec.key).ts || []).filter((t) => Number.isFinite(t));
-    return ts.length > 0 && now - ts[0] < spec.windowMs * 0.9;
-  });
-  el.textContent = `${spec.grainLabel} · ${sparse ? '不足窗口真实右对齐' : '实时窗口'}`;
+  el.textContent = windowMetaText(hosts, spec, Date.now());
   el.classList?.toggle('hidden', hosts.length >= 5);
 }
 
@@ -1328,6 +1361,8 @@ function renderMonitorEmpty() {
   $('#rp-mon-l1')?.classList?.add('hidden');
   $('#rp-mon-l2')?.classList?.remove('hidden');
   $('#rp-mon-l2-bar')?.classList?.add('hidden');
+  // 范围条也跟着收:空态没有主机可切范围,留着就是一行死控件。
+  $('#rp-mon-l2-range-bar')?.classList?.add('hidden');
   $('#rp-mon-hero')?.classList?.add('hidden');
   $('#rp-diag-card')?.classList?.add('hidden');
   $('#rp-mon-unsupported')?.classList?.add('hidden');
@@ -1526,10 +1561,15 @@ function applyChartHover(key) {
   }
   // 右对齐后点距不再等分(稀疏时左半段根本没有点):按「最近采样点的 x」吸附,
   // 而不是按索引比例反算 —— 后者会让高亮点整体偏左、和指针脱节。
+  const svgX = Math.max(0, Math.min(1, (hs.clientX - rect.left) / rect.width)) * CHART_VIEW_W;
+  // 稀疏态左侧空区没有样本:划过虚线底轨不吸附,直接收起(SPEC §2.3)。
+  // 容差 = 绘图区内边距 + 6px(端点距容器边 8px,容器最右一列像素仍属最后一个点)。
+  if (!hoverHitSpan(coords[0][0], coords[coords.length - 1][0], svgX, CHART_PAD_X + 6)) {
+    hideChartHover(key);
+    return;
+  }
   let idx = 0;
   if (coords.length > 1) {
-    const u = Math.max(0, Math.min(1, (hs.clientX - rect.left) / rect.width));
-    const svgX = u * CHART_VIEW_W;
     let bestD = Infinity;
     for (let i = 0; i < coords.length; i++) {
       const d = Math.abs(coords[i][0] - svgX);
@@ -1916,7 +1956,9 @@ function renderL2(hosts, host) {
   const hasBar = hosts.length >= 2;
   $('#rp-mon-l2-bar')?.classList?.toggle('hidden', !hasBar);
   // 时间范围分段器独立成行(不随顶栏隐藏):单主机时 L2 也必须能切 1h/12h/1d
+  $('#rp-mon-l2-range-bar')?.classList?.remove('hidden');
   syncRangeButtons();
+  setText('#rp-mon-l2-window-meta', windowMetaText(host.hist ? [host] : [], monitorRangeSpec(currentMonitorRange()), Date.now()));
   if (!hasBar) { closeSwitcher(); } else {
     setText('#rp-mon-back-lbl', `全部主机 (${hosts.length})`);
     renderSwitcher(hosts, host);

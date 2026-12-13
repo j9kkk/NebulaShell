@@ -1401,3 +1401,148 @@ test('#3 L1 卡片:CPU / 内存双列波形 + 网络双线 + 共用时间轴 + �
   assert.ok(empty.includes('mon-empty-rail'), '无数据时留虚线底轨');
   assert.ok(!empty.includes('visibility="visible"'), '0 点不得有可见端点圆');
 });
+
+/* ---------------- R1 打回项回归(#3) ---------------- */
+
+// L1 悬停走 #rp-mon-grid 事件委托,wrap 是真实 DOM 里的 .mon-mini-chart-wrap;
+// 单测没有真实 DOM,用一个只实现被用到接口的替身驱动同一条代码路径。
+function fakeL1Wrap(chartId, { width = 120, height = 24 } = {}) {
+  const part = () => ({
+    style: {}, dataset: {}, textContent: '', offsetWidth: 40, offsetHeight: 18, attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.get(k) ?? ''; },
+  });
+  const parts = { cross: part(), dot: part(), dotTx: part(), tt: part() };
+  return {
+    parts,
+    dataset: { chartId, hasData: 'true' },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width, height }),
+    querySelector: (sel) => ({
+      '.mon-mini-crosshair': parts.cross,
+      '[data-role="hdot-main"]': parts.dot,
+      '[data-role="hdot-tx"]': parts.dotTx,
+      '.mon-mini-tt': parts.tt,
+    }[sel] || null),
+    querySelectorAll: () => [],
+    contains: () => false,
+  };
+}
+
+test('#3 R1 L1 波形区可点进 L2:每张迷你图都带 open-l2 委托与自己主机的 hostKey', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, getEl } = ctx;
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-1', hostId: 'h-c1' });
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-2', hostId: 'h-c2' });
+  ctx.state.monitorView = 'l1';
+  mod.renderMonitorDrawer();
+  const html = getEl('rp-mon-grid').innerHTML;
+
+  // .mon-mini-card 设了 pointer-events:auto 会压住整卡热区 .mon-host-hit,
+  // 所以它自己必须带上与热区同一动作的委托属性,否则点击波形区进不了 L2。
+  const cards = html.match(/<div class="mon-mini-card[^"]*" data-l1-chart="[^"]+" data-mon="open-l2" data-host="[^"]+">/g) || [];
+  assert.equal(cards.length, 6, '6 张迷你图(2 主机 × CPU/内存/网络)全部可点');
+  assert.ok(cards.every((c) => /data-host="h-c[12]"/.test(c)), '每张图带自己主机的 hostKey,不串台');
+  // 整卡热区按钮仍在(键盘/读屏入口),且是兄弟节点
+  assert.equal((html.match(/class="mon-host-hit" data-mon="open-l2"/g) || []).length, 2);
+});
+
+test('#3 R1 稀疏左空区不吸附:超出 [firstX-tol, lastX+tol] 收起准星/圆点/浮层', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, getEl } = ctx;
+  // 纯判定:端点外 6px 容差
+  assert.equal(mod.hoverHitSpan(200, 252, 100), false, '左空区不吸附');
+  assert.equal(mod.hoverHitSpan(200, 252, 195), true, 'firstX-6 之内仍吸附');
+  assert.equal(mod.hoverHitSpan(200, 252, 258), true, 'lastX+6 之内仍吸附');
+  assert.equal(mod.hoverHitSpan(200, 252, NaN), false, '没有几何信息就不吸附');
+
+  // L2:3 点只占 6s(1h 窗口右端),左半段是虚线空区
+  seedChartHost(ctx, { n: 3, win: 6000 });
+  mod.renderMonitorDrawer();
+  const wrap = getEl('rp-mon-cpu-wrap');
+  wrap.listeners.get('pointermove')({ clientX: 110 });
+  assert.equal(wrap.dataset.hover, 'false', '划过左侧空区不得吸到右端首点');
+  assert.equal(getEl('rp-mon-cpu-hdot').dataset.visible, 'false');
+  assert.equal(getEl('rp-mon-cpu-tt').getAttribute('aria-hidden'), 'true');
+  wrap.listeners.get('pointermove')({ clientX: 178 });
+  assert.equal(wrap.dataset.hover, 'true', '回到真实曲线跨度内恢复吸附');
+
+  // L1:同一份 6s 稀疏数据,走 #rp-mon-grid 委托
+  const ctx2 = await createMonitorModule();
+  seedChartHost(ctx2, { n: 3, sessionId: 'sess-1', hostId: 'h-c1', win: 6000 });
+  seedChartHost(ctx2, { n: 3, sessionId: 'sess-2', hostId: 'h-c2', win: 6000 });
+  ctx2.state.monitorView = 'l1';
+  ctx2.mod.renderMonitorDrawer();
+  const grid = ctx2.getEl('rp-mon-grid');
+  const fw = fakeL1Wrap(`${ctx2.mod.historyKeyOf('sess-1')}:cpu`);
+  const move = (clientX) => grid.listeners.get('pointermove')({
+    clientX,
+    target: { closest: (sel) => (sel === '.mon-mini-chart-wrap' ? fw : null) },
+  });
+  move(1);
+  assert.equal(fw.dataset.hover, 'false', 'L1 划过左侧虚线底轨必须收起浮层');
+  assert.equal(fw.parts.tt.getAttribute('aria-hidden'), 'true');
+  move(119);
+  assert.equal(fw.dataset.hover, 'true', 'L1 在真实曲线跨度内正常吸附');
+  assert.equal(fw.parts.dot.dataset.visible, 'true');
+});
+
+test('#3 R1 L1 轴标 / 窗口说明只认窗口内时间戳(全过期 → 等待采样…)', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  seedChartHost(ctx, { n: 2, sessionId: 'sess-1', hostId: 'h-c1' });
+  seedChartHost(ctx, { n: 2, sessionId: 'sess-2', hostId: 'h-c2' });
+  state.monitorView = 'l1';
+  // 环形桶容量按桶宽留点,可能比窗口更长:窗口外的旧点不得参与轴标/稀疏判定
+  const stale = BASE - WIN_1H - 120000;
+  const staleHist = () => hostHist([10, 20], [40, 50], [1024, 2048], [512, 512], [stale, stale + 3000], { memUsedMB: [8000, 8100], memTotalMB: 16384 });
+  state.metricHistory.set(mod.historyKeyOf('sess-1'), staleHist());
+  state.metricHistory.set(mod.historyKeyOf('sess-2'), staleHist());
+  mod.renderMonitorDrawer();
+  const html = getEl('rp-mon-grid').innerHTML;
+
+  assert.ok(html.includes('等待采样…'), '窗口内 0 点:轴标如实等待,不拿超窗旧点顶替');
+  assert.ok(!html.includes(mod.fmtTimeHM(stale)), '超窗旧时刻不得出现在轴标上');
+  assert.ok(getEl('rp-mon-l1-window-meta').textContent.includes('等待采样…'), '窗口说明与轴标同口径');
+});
+
+test('#3 R1 L2 范围条:空态隐藏,进 L2 恢复并给出粒度/跨度文案', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  // 0 主机空态:没有可切范围的对象,范围条必须收起
+  state.sessions.clear();
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-l2-range-bar').classList.contains('hidden'), true, '空态泄露范围条就是一行死控件');
+
+  // 有主机 → 进 L2 恢复
+  seedChartHost(ctx, { n: 5 });
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-l2-range-bar').classList.contains('hidden'), false);
+  assert.ok(getEl('rp-mon-l2-window-meta').textContent.includes('3s 采样'), 'L2 范围条要写采样粒度');
+  assert.ok(getEl('rp-mon-l2-window-meta').textContent.includes('实时窗口'), '采满 1h 窗口');
+
+  // 稀疏 → 文案如实说明右对齐
+  const ctx2 = await createMonitorModule();
+  seedChartHost(ctx2, { n: 3, win: 6000 });
+  ctx2.mod.renderMonitorDrawer();
+  assert.ok(ctx2.getEl('rp-mon-l2-window-meta').textContent.includes('不足窗口真实右对齐'));
+});
+
+test('#3 R1 L1 Row4:磁盘 / + 百分比(预警变色) + host:port 合成一行', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-1', hostId: 'h-c1' });
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-2', hostId: 'h-c2' });
+  state.metrics.get('sess-1').diskPct = 95;
+  state.metrics.get('sess-2').diskPct = 74;
+  state.monitorView = 'l1';
+  mod.renderMonitorDrawer();
+  const html = getEl('rp-mon-grid').innerHTML;
+
+  assert.ok(!/class="mon-r4"/.test(html), '不再有独立的 Row4 主机元数据行(不额外增高 ~21px)');
+  assert.equal((html.match(/mon-r4-disk-top/g) || []).length, 2, '每张卡一条磁盘顶行');
+  assert.equal((html.match(/mon-disk-pair/g) || []).length, 2);
+  assert.ok(/mon-disk-pct hot">95\.0%/.test(html), '≥90% 走 hot 预警色');
+  assert.ok(/mon-disk-pct warn">74\.0%/.test(html), '≥70% 走 warn 预警色');
+  // 磁盘读数与 host:port / N 会话同处顶行(磁盘对在前,地址在后)
+  assert.ok(/mon-disk-pair[\s\S]{0,240}mon-addr-meta/.test(html));
+});
