@@ -269,11 +269,13 @@ const SCENES = {
     return {step: document.querySelector('#io-steps li[aria-current=step]')?.dataset.step,
             rows: document.querySelectorAll('.io-import .io-item').length};
   `,
-  // 新建主机 → 分段控件选 RDP → 滚到底（显示与体验整块可见）
+  // 新建主机 → 协议卡选 RDP → 滚到底（显示与体验整块可见）
   'rdp-advanced': `
     document.getElementById('btn-add-host').click();
     await new Promise(r => setTimeout(r, 700));
-    document.querySelector('#host-protocol-slider .segmented-item[data-value=rdp]').click();
+    const rdpCard = document.querySelector('#host-protocol-cards .proto-card[data-proto=rdp]');
+    if (!rdpCard) throw new Error('协议卡 data-proto=rdp 不存在');
+    rdpCard.click();
     await new Promise(r => setTimeout(r, 500));
     const card = document.querySelector('#modal-host .modal-card');
     card.scrollTop = card.scrollHeight;
@@ -283,11 +285,13 @@ const SCENES = {
             port: document.getElementById('host-port').value,
             checks: document.querySelectorAll('.rdp-chk').length};
   `,
-  // 新建主机 → 协议选 RDP → 停在顶部（分段控件、字段、端口都在视口内）
+  // 新建主机 → 协议卡选 RDP → 停在顶部（协议卡、字段、端口都在视口内）
   'rdp-top': `
     document.getElementById('btn-add-host').click();
     await new Promise(r => setTimeout(r, 700));
-    document.querySelector('#host-protocol-slider .segmented-item[data-value=rdp]').click();
+    const rdpCard = document.querySelector('#host-protocol-cards .proto-card[data-proto=rdp]');
+    if (!rdpCard) throw new Error('协议卡 data-proto=rdp 不存在');
+    rdpCard.click();
     await new Promise(r => setTimeout(r, 500));
     const top = document.querySelector('#modal-host .modal-card');
     top.scrollTop = 0;
@@ -295,8 +299,8 @@ const SCENES = {
     await new Promise(r => setTimeout(r, 400));
     return {protocol: document.getElementById('host-protocol').value,
             port: document.getElementById('host-port').value,
-            sliderRadius: getComputedStyle(document.getElementById('host-protocol-slider')).borderRadius,
-            thumbRadius: getComputedStyle(document.querySelector('#host-protocol-slider .segmented-thumb')).borderRadius};
+            cardRadius: getComputedStyle(document.querySelector('#host-protocol-cards .proto-card')).borderRadius,
+            checkRadius: getComputedStyle(document.querySelector('#host-protocol-cards .proto-card.active .proto-card-check')).borderRadius};
   `,
   // 主机库（含分组栏、搜索框、行勾选）
   'host-library': `
