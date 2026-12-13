@@ -976,7 +976,7 @@ body.tab-dragging #tabs::before {
 .tab-dot.connecting { background: var(--warn); animation: pulse 1s infinite; }
 .tab-dot.connected { background: var(--accent2); }
 .tab-dot.exited, .tab-dot.error, .tab-dot.disconnected { background: var(--danger); }
-/* 会话日志录制标记:标签里任一会话在录时标题后小红点,已暂停时不闪 */
+/* 会话录制标记:标签里任一会话在录时标题后小红点,已暂停时不闪 */
 .tab.tab-rec .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); animation: pulse 1s infinite; }
 .tab.tab-rec-paused .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); }
 @keyframes pulse { 50% { opacity: 0.3; } }
@@ -1322,7 +1322,7 @@ body.is-fullscreen #win-controls { display: none; }
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
-/* 录制中实时徽标:仅在录制会话日志时浮现在会话条，点击即可停止 */
+/* 录制中实时徽标:仅在会话录制进行时浮现在会话条,点击即可停止 */
 .log-badge {
   display: inline-flex; align-items: center; gap: 5px;
   height: 20px; padding: 0 8px; border-radius: var(--radius-pill);
@@ -4442,7 +4442,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .secret-control > input:not([type="checkbox"]):not([type="radio"]) { flex: 1 1 120px; min-width: 0; }
 .secret-control > input:is([type="checkbox"], [type="radio"]) { flex: none; }
 .secret-control > .btn { flex: none; }
-/* 设置页会话日志分区:两个单选行纵向排列 */
+/* 设置页会话录制分区:两个单选行纵向排列 */
 .setlog-radios { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 0; }
 .form-radio {
   display: inline-flex; align-items: center; gap: 8px;
@@ -4497,7 +4497,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .key-status { color: var(--muted); font-size: var(--fs-sm); line-height: 1.5; overflow-wrap: anywhere; }
 .key-status:empty { display: none; }
 .key-path { color: var(--muted); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 目录字段(缓存目录/日志目录统一方案):等宽地址输入框,框内右侧内嵌文件夹图标按钮
+/* 目录字段(缓存目录/录像目录统一方案):等宽地址输入框,框内右侧内嵌文件夹图标按钮
    点击后选择新目录覆盖。路径是机器文本,按字体规范走 --font-mono */
 .dir-field { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; }
 .dir-field .dir-path { width: 100%; padding-right: 34px; font-family: var(--font-mono); font-size: var(--fs-sm); }
@@ -4781,7 +4781,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .tag-menu-add-new:hover { background: var(--active-bg); }
 .tag-menu-empty { padding: 8px 10px; font-size: var(--fs-sm); color: var(--muted); text-align: center; }
 
-/* 会话日志行 */
+/* 会话录制行(主机表单 / 设置页共用) */
 .sessionlog-field { display: flex; flex-direction: column; gap: 4px; width: 100%; min-width: 0; }
 .sessionlog-hint { font-size: var(--fs-xs); line-height: 1.3; color: var(--muted); padding-left: 2px; }
 
@@ -6131,7 +6131,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   font-size: var(--fs-xs); color: var(--accent); border: 1px solid var(--accent);
   border-radius: var(--radius-xs); padding: 0 8px; background: var(--bg2);
 }
-/* 会话日志录制中的窗格(2026-11):内描边呼吸 + 右下角图标同频闪。
+/* 会话录制中的窗格(2026-11):内描边呼吸 + 右下角图标同频闪。
    描边画在伪元素上 —— 不占 outline(焦点环是 outline:1px accent),也不会把
    终端文字一起闪:动画只作用于伪元素与角标两个盒子。
    角标节点常驻 DOM(默认 display:none),随 .pane-rec 同帧出现/起播,所以与
@@ -8088,15 +8088,24 @@ body.platform-darwin .tb-traffic { order: -2; }
   flex-direction: column;
   gap: 2px;
 }
+/* 单行录像项:静默态只有名字与时长/大小(0 个操作按钮),鼠标悬停或键盘焦点
+   落在行内时才浮现轻量「⋯」。行是横向 flex,文字块 .cast-item-main 竖排两行。 */
 .cast-item {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 4px;
   padding: 6px 8px;
   border-radius: var(--radius-xs);
   cursor: pointer;
   user-select: none;
   transition: background-color var(--dur-2) var(--ease-out-expo);
+}
+.cast-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .cast-item:hover {
   background: var(--row-hover);
@@ -8115,21 +8124,42 @@ body.platform-darwin .tb-traffic { order: -2; }
   font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
 }
+/* 「⋯」:静默态完全不可见(不占视觉重量),hover / focus-within 才淡入;
+   边框/圆角/焦点环一律沿用全局规则,这里只控制可见性与配色。 */
+.cast-item-more {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease-out-expo),
+    background-color var(--dur-2) var(--ease-out-expo),
+    color var(--dur-2) var(--ease-out-expo);
+}
+.cast-item:hover .cast-item-more,
+.cast-item:focus-within .cast-item-more,
+.cast-item-more:focus-visible {
+  opacity: 1;
+}
+.cast-item-more:hover {
+  color: var(--text);
+  background: var(--row-active);
+}
+.cast-item-more svg {
+  width: 14px;
+  height: 14px;
+}
 .cast-list-empty {
   padding: 10px 4px;
   font-size: var(--fs-sm);
-}
-/* 「录制当前会话 / 停止录制」:占满左栏宽度,复用全局 .btn 的边框/圆角/焦点环 */
-.cast-record-btn {
-  flex: none;
-  width: 100%;
-  justify-content: center;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-.cast-record-btn.recording {
-  border-color: var(--danger, var(--accent));
-  color: var(--danger, var(--accent));
 }
 /* 右:终端舞台 */
 .cast-stage-wrap {
@@ -8229,7 +8259,7 @@ body.platform-darwin .tb-traffic { order: -2; }
 .cast-idle {
   flex: none;
 }
-/* 设置 → 会话日志:回放按钮行(作为 form-grid 的值单元格) */
+/* 设置 → 会话录制:回放按钮行(作为 form-grid 的值单元格) */
 .cast-replay-row {
   display: flex;
   align-items: center;

@@ -149,12 +149,18 @@ pub enum LogFormat {
     Cast,
 }
 
+/// 缺省录制格式:cast(Asciicast 录像,回放器可直接播放)。
+/// config 默认值、设置页显示与 `log:start` 的缺省回落必须同口径 ——
+/// 否则会出现"设置页显示 cast、手动录制却落盘 .log 纯文本"。
+pub const DEFAULT_FORMAT: &str = "cast";
+
 impl LogFormat {
     pub fn parse(value: &str) -> Self {
         match value {
             "raw" => Self::Raw,
-            "cast" => Self::Cast,
-            _ => Self::Text,
+            "text" => Self::Text,
+            // "cast" 以及未知/缺失值一律回落到默认 cast(与 DEFAULT_FORMAT 同口径)
+            _ => Self::Cast,
         }
     }
 
@@ -167,7 +173,8 @@ impl LogFormat {
     }
 
     /// 反向映射:`text` / `raw` / `cast`。`log:start|stop|status` 的返回体与
-    /// `log:state` 事件都带它,前端据此把状态栏徽标区分为「录像中 / 记录中」。
+    /// `log:state` 事件都带它,前端据此判断停止后能否「立即回放」(只有 cast 能播);
+    /// 状态栏徽标文案不随格式分叉,统一是「录制中」。
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Text => "text",
@@ -1433,6 +1440,109 @@ pub fn read_cast(path: &Path) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// 播放列表里对录像做改名时,用户输入 -> 规范化文件名。
+/// 规则与前端 `castFileName()` 同口径:去掉目录成分与首尾空白、把路径分隔、
+/// 控制符与 Windows 非法字符折成 `-`、合并连续空白、补 `.cast` 后缀。
+/// 前端做即时校验避免白跑一次 IPC,这里才是最终裁决(不信任前端)。
+pub fn sanitize_cast_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut cleaned = String::with_capacity(base.len());
+    let mut last_space = false;
+    for ch in base.chars() {
+        let ch = if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            '-'
+        } else {
+            ch
+        };
+        if ch.is_whitespace() {
+            // 连续空白折成一个空格:文件名里的多空格既难读也易与全角空格混淆
+            if !last_space {
+                cleaned.push(' ');
+            }
+            last_space = true;
+        } else {
+            cleaned.push(ch);
+            last_space = false;
+        }
+    }
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let mut stem = cleaned
+        .strip_suffix(".cast")
+        .or_else(|| cleaned.strip_suffix(".CAST"))
+        .unwrap_or(cleaned);
+    // 非法字符换成 `-` 后不能在首尾留残渣(「回放 *」→「回放 -」看着像漏字)
+    stem = stem.trim_matches(|c: char| c == '-' || c.is_whitespace());
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return String::new();
+    }
+    format!("{stem}.cast")
+}
+
+/// 把前端传来的录像路径收窄成「日志目录内真实存在的 .cast 文件」。
+///
+/// 三道闸:扩展名白名单 → 目标存在且是普通文件 → `canonicalize` 之后父目录
+/// 必须与日志目录的 `canonicalize` 完全相等。后者一次拦掉 `..` 穿越、指向目录外
+/// 的符号链接、以及目录外任意路径,是 rename/delete 的唯一入口校验。
+/// 返回 canonical 路径,调用方据此做存在性判断与后续 IO(不二次信任入参)。
+pub fn cast_in_log_dir(dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("缺少录像路径".to_string());
+    }
+    let candidate = Path::new(raw);
+    let ext_ok = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cast"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("只能操作 .cast 录像文件".to_string());
+    }
+    let meta = std::fs::metadata(candidate).map_err(|_| "录像文件不存在".to_string())?;
+    if !meta.is_file() {
+        return Err("录像路径不是普通文件".to_string());
+    }
+    let real = candidate
+        .canonicalize()
+        .map_err(|e| friendly_io_error(&e))?;
+    std::fs::create_dir_all(dir).map_err(|e| friendly_io_error(&e))?;
+    let dir_real = dir.canonicalize().map_err(|e| friendly_io_error(&e))?;
+    if real.parent() != Some(dir_real.as_path()) {
+        return Err("只能操作录像目录内的文件".to_string());
+    }
+    Ok(real)
+}
+
+/// 重命名日志目录内的录像:入口校验沿用 `cast_in_log_dir`,名字清洗后
+/// 拒绝空名/同名/覆盖已存在的文件(绝不静默覆盖别人的录像)。
+/// 返回 (新路径, 新文件名) 供前端刷新列表并选中。
+pub fn rename_cast(dir: &Path, raw: &str, new_name: &str) -> Result<(PathBuf, String), String> {
+    let from = cast_in_log_dir(dir, raw)?;
+    let name = sanitize_cast_name(new_name);
+    if name.is_empty() {
+        return Err("录像文件名不能为空或只含非法字符".to_string());
+    }
+    let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
+    let to = parent.join(&name);
+    if to == from {
+        return Err("新文件名与原名相同".to_string());
+    }
+    if to.exists() {
+        return Err(format!("同名录像已存在：{name}"));
+    }
+    std::fs::rename(&from, &to).map_err(|e| friendly_io_error(&e))?;
+    Ok((to, name))
+}
+
+/// 删除日志目录内的录像。只接受 `cast_in_log_dir` 校验通过的路径,
+/// 目录外文件/非 .cast/不存在的目标一律拒绝。
+pub fn delete_cast(dir: &Path, raw: &str) -> Result<(), String> {
+    let path = cast_in_log_dir(dir, raw)?;
+    std::fs::remove_file(&path).map_err(|e| friendly_io_error(&e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2151,6 +2261,115 @@ mod tests {
             "边界切断多字节字符时时长仍应为 7.5,实际 {}",
             item.duration_sec
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- 录像重命名 / 删除(#5)----
+
+    fn cast_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("nebula-castops-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn write_cast(dir: &Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, b"{\"version\": 2}\n[0.0, \"o\", \"hi\"]\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn sanitize_cast_name_strips_paths_and_illegal_chars() {
+        assert_eq!(sanitize_cast_name("demo"), "demo.cast");
+        assert_eq!(sanitize_cast_name("demo.cast"), "demo.cast");
+        assert_eq!(sanitize_cast_name("  demo  "), "demo.cast");
+        // 目录成分只认最后一段:绝不能把 ../ 带进新文件名
+        assert_eq!(sanitize_cast_name("../../etc/passwd"), "passwd.cast");
+        assert_eq!(sanitize_cast_name("/var/log/web-1.cast"), "web-1.cast");
+        assert_eq!(sanitize_cast_name("a:b*c?d"), "a-b-c-d.cast");
+        assert_eq!(sanitize_cast_name("a    b"), "a b.cast");
+        // 非法字符换成的 `-` 不在首尾留残渣,也不进扩展名
+        assert_eq!(sanitize_cast_name("回放 *"), "回放.cast");
+        assert_eq!(sanitize_cast_name("<机密>"), "机密.cast");
+        assert_eq!(sanitize_cast_name("a*"), "a.cast");
+        // 清洗后为空 / 只剩点 → 空串(调用方据此拒绝)
+        assert_eq!(sanitize_cast_name(""), "");
+        assert_eq!(sanitize_cast_name("   "), "");
+        assert_eq!(sanitize_cast_name(".cast"), "");
+        assert_eq!(sanitize_cast_name(".."), "");
+    }
+
+    #[test]
+    fn cast_in_log_dir_blocks_traversal_and_non_cast() {
+        let dir = cast_dir();
+        let path = write_cast(&dir, "ok.cast");
+        assert!(cast_in_log_dir(&dir, &path.to_string_lossy()).is_ok());
+
+        // 目录外文件:即使扩展名是 .cast 也拒绝
+        let outside = write_cast(&std::env::temp_dir(), "outside.cast");
+        let err = cast_in_log_dir(&dir, &outside.to_string_lossy()).unwrap_err();
+        assert!(err.contains("录像目录内"), "应拦目录外文件:{err}");
+
+        // `..` 穿越:指向目录外
+        let sneaky = dir.join("..").join("outside.cast");
+        assert!(cast_in_log_dir(&dir, &sneaky.to_string_lossy()).is_err());
+
+        // 非 .cast 扩展名
+        let txt = write_cast(&dir, "note.txt");
+        assert!(cast_in_log_dir(&dir, &txt.to_string_lossy())
+            .unwrap_err()
+            .contains(".cast"));
+
+        // 不存在的文件
+        let missing = dir.join("nope.cast");
+        assert!(cast_in_log_dir(&dir, &missing.to_string_lossy()).is_err());
+
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_file(&txt).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_cast_cleans_name_and_refuses_overwrite() {
+        let dir = cast_dir();
+        let path = write_cast(&dir, "old.cast");
+        let (to, name) = rename_cast(&dir, &path.to_string_lossy(), "  新名字  ").unwrap();
+        assert_eq!(name, "新名字.cast");
+        assert!(to.exists(), "改名后新文件必须存在");
+        assert!(!path.exists(), "旧文件名必须消失");
+
+        // 同名冲突:绝不静默覆盖已有录像
+        let other = write_cast(&dir, "keeper.cast");
+        let err = rename_cast(&dir, &to.to_string_lossy(), "keeper").unwrap_err();
+        assert!(err.contains("同名录像已存在"), "应拒绝覆盖:{err}");
+        assert!(other.exists(), "被占用的目标文件必须原样保留");
+
+        // 改成自己:拒绝(避免误判成功)
+        assert!(rename_cast(&dir, &other.to_string_lossy(), "keeper.cast").is_err());
+
+        // 清洗后为空:拒绝
+        assert!(rename_cast(&dir, &other.to_string_lossy(), "   ").is_err());
+
+        std::fs::remove_file(&to).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_cast_only_touches_files_inside_the_dir() {
+        let dir = cast_dir();
+        let path = write_cast(&dir, "gone.cast");
+        delete_cast(&dir, &path.to_string_lossy()).unwrap();
+        assert!(!path.exists(), "删除后文件必须消失");
+
+        // 目录外文件即使扩展名正确也不能删
+        let outside = write_cast(&std::env::temp_dir(), "keep-me.cast");
+        assert!(delete_cast(&dir, &outside.to_string_lossy()).is_err());
+        assert!(outside.exists(), "目录外文件必须原样保留");
+
+        // 不存在 / 非 .cast 同样拒绝
+        assert!(delete_cast(&dir, &dir.join("nope.cast").to_string_lossy()).is_err());
+
+        std::fs::remove_file(&outside).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

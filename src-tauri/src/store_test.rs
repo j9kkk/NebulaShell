@@ -867,16 +867,20 @@ fn bookmarks_add_alias_reorder_are_host_scoped() {
     let _ = std::fs::remove_dir_all(&store.dir);
 }
 
-// ---------- 会话日志设置(0.5.0):默认值、校验、持久化、主机覆盖归一 ----------
+// ---------- 会话录制设置(0.5.0 引入,0.16 起默认 cast):默认值、校验、持久化、主机覆盖归一 ----------
 
 #[test]
 fn session_log_settings_validate_and_persist() {
     let store = tmp_store("sessionlog");
-    // 默认值:不自动记录、默认目录、纯文本、带时间戳、写入已有内容
+    // 默认值:不自动录制、默认目录、cast 录像(可直接在回放器里播)、带时间戳、写入已有内容
     let s = store.get_settings();
     assert_eq!(s["sessionLog"]["auto"], json!(false));
     assert_eq!(s["sessionLog"]["dir"], json!(""));
-    assert_eq!(s["sessionLog"]["format"], json!("text"));
+    assert_eq!(
+        s["sessionLog"]["format"],
+        json!("cast"),
+        "默认格式必须是 cast:文本日志没法在回放器里播"
+    );
     assert_eq!(s["sessionLog"]["timestamps"], json!(true));
     assert_eq!(s["sessionLog"]["includeScreen"], json!(true));
     // 相对路径被拒绝

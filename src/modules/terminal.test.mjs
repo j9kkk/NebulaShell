@@ -156,7 +156,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
       syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
       getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
       activateSession, activatePane, setActiveTabId, closeSession, createInputSession,
-      consumeCommandKeys, setAltScreen, toggleSessionLog, toggleSessionRecord, recordTarget, stopSessionLog, openLogFolder,
+      consumeCommandKeys, setAltScreen, toggleSessionRecord, stopSessionLog, openLogFolder,
       toggleReadonly, clearActiveTerm, refreshInlineSuggest};
   `, Object.assign(context, { closedTabs, addSession, paneElement }));
   function addSession(host = { id: 'host-a', host: 'example.invalid', username: 'root', port: 22 }) {
@@ -1250,13 +1250,13 @@ test('makePaneEl 构建文件分屏前已回填 pane.el', () => {
   assert.equal(pane.el.dataset.pane, 'pane-file');
 });
 
-// —— 会话日志(J1):日志属于会话 ——
+// —— 会话录制(J1):录制属于会话 ——
 // 断开(手动/网络/远端退出)只暂停,重连续录同一个文件;只有停止/关闭会话结束录制。
 test('session log: manual disconnect pauses recording, reconnect keeps the same file', async () => {
   const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   h.setAPI(async (name) => name === 'log:start' ? { file: '/l/web_1.log', name: 'web_1.log' } : {});
-  await h.toggleSessionLog(s.sessionId);
+  await h.toggleSessionRecord(s.sessionId);
   assert.equal(s.logActive, true);
   // 手动断开:不再停止日志(此前这里静默停录、界面却显示按钮不可用)
   await h.disconnectSession(s.sessionId);
@@ -1272,14 +1272,14 @@ test('session log: manual disconnect pauses recording, reconnect keeps the same 
   assert.equal(s.logActive, true);
   assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 1);
   assert.equal(badge.classes.has('paused'), false);
-  assert.equal(h.elements.get('#log-badge-text').textContent, '记录中');
+  assert.equal(h.elements.get('#log-badge-text').textContent, '录制中');
 });
 
 test('session log: network drop pauses instead of stopping, auto-reconnect resumes', async () => {
   const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected'; s.everConnected = true;
   h.setAPI(async (name) => name === 'log:start' ? { file: '/l/web_1.log', name: 'web_1.log' } : {});
-  await h.toggleSessionLog(s.sessionId);
+  await h.toggleSessionRecord(s.sessionId);
   h.handleSessionStatus({ sessionId: s.sessionId, state: 'disconnected', reason: 'network' });
   assert.equal(s.logActive, true);
   assert.equal(h.calls.some((c) => c.name === 'log:stop'), false, '网络断开不再静默停录');
@@ -1290,7 +1290,7 @@ test('session log: network drop pauses instead of stopping, auto-reconnect resum
   assert.equal(s.logActive, true);
   assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 1);
   assert.equal(h.elements.get('#log-badge').classes.has('paused'), false);
-  assert.equal(h.elements.get('#log-badge-text').textContent, '记录中');
+  assert.equal(h.elements.get('#log-badge-text').textContent, '录制中');
 });
 
 test('session log: rapid double toggle starts only one log', async () => {
@@ -1298,22 +1298,22 @@ test('session log: rapid double toggle starts only one log', async () => {
   s.status = 'connected';
   let release; const gate = new Promise((r) => { release = r; });
   h.setAPI(async (name) => { if (name === 'log:start') { await gate; return { file: '/l/a.log', name: 'a.log' }; } return {}; });
-  const first = h.toggleSessionLog(s.sessionId);
-  const second = h.toggleSessionLog(s.sessionId);
+  const first = h.toggleSessionRecord(s.sessionId);
+  const second = h.toggleSessionRecord(s.sessionId);
   release();
   await Promise.all([first, second]);
   assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 1);
   assert.equal(s.logActive, true);
 });
 
-test('session log: stopping shows a save toast with a reveal action', async () => {
+test('session log: stopping a text recording shows a save toast with a reveal action', async () => {
   const h = harness({ stubLog: false }), s = h.addSession();
-  s.status = 'connected'; s.logActive = true; s.logFile = '/l/web_1.log';
+  s.status = 'connected'; s.logActive = true; s.logFormat = 'text'; s.logFile = '/l/web_1.log';
   h.setAPI(async (name) => name === 'log:stop' ? { file: '/l/web_1.log', name: 'web_1.log', bytes: 2048 } : {});
-  await h.toggleSessionLog(s.sessionId);
+  await h.toggleSessionRecord(s.sessionId);
   assert.equal(s.logActive, false);
   while (h.timers.size) await h.tick();
-  const saved = h.notices.find((n) => String(n[0]).startsWith('会话日志已保存'));
+  const saved = h.notices.find((n) => String(n[0]).startsWith('会话录制已保存'));
   assert.ok(saved, JSON.stringify(h.notices));
   assert.match(saved[0], /web_1\.log（2\.0 KB）/);
   assert.equal(saved[2].action.label, '在文件夹中显示');
@@ -1333,9 +1333,9 @@ test('session log: closing a tab with several recording sessions aggregates the 
   assert.equal(h.calls.filter((x) => x.name === 'log:stop').length, 3);
   assert.ok(h.calls.every((x) => x.name !== 'log:stop' || x.payload.reason === 'closed'));
   while (h.timers.size) await h.tick();
-  const aggregate = h.notices.find((n) => n[0] === '已保存 3 份会话日志');
+  const aggregate = h.notices.find((n) => n[0] === '已保存 3 份会话录制');
   assert.ok(aggregate, JSON.stringify(h.notices));
-  assert.equal(aggregate[2].action.label, '打开日志文件夹');
+  assert.equal(aggregate[2].action.label, '打开录像文件夹');
 });
 
 test('session log: statusbar log badge covers recording, paused, busy and no-session states', async () => {
@@ -1349,29 +1349,29 @@ test('session log: statusbar log badge covers recording, paused, busy and no-ses
   h.updateStatusbar(s);
   assert.equal(badge.classes.has('hidden'), false);
   assert.equal(badge.classes.has('paused'), false);
-  assert.equal(badgeText.textContent, '记录中');
-  assert.match(badge.title, /^停止记录会话日志/);
+  assert.equal(badgeText.textContent, '录制中');
+  assert.match(badge.title, /^停止录制/);
   s.logBusy = true;
   h.updateStatusbar(s);
-  assert.match(badge.title, /^正在处理日志操作/);
+  assert.match(badge.title, /^正在处理录制操作/);
   s.logBusy = false;
   s.status = 'disconnected';
   h.updateStatusbar(s);
   assert.equal(badge.classes.has('paused'), true);
-  assert.equal(badgeText.textContent, '日志暂停');
+  assert.equal(badgeText.textContent, '录制暂停');
   assert.match(badge.title, /已暂停/);
   h.updateStatusbar(null);
   assert.equal(badge.classes.has('hidden'), true, '没有会话时徽标隐藏');
 });
 
-// —— 会话录像(.cast):录制→回放闭环的前端半边 ——
-test('session record: starts .cast explicitly with real cols/rows and mirrors format', async () => {
+// —— 会话录制(单一入口):cast 只是默认格式,格式由设置页决定 ——
+test('session record: starts recording with real cols/rows and follows the settings format', async () => {
   const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   h.setAPI(async (name) => (name === 'log:start' ? { file: '/l/web_1.cast', name: 'web_1.cast', format: 'cast' } : {}));
   const r = await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
-  assert.equal(start.payload.format, 'cast', '录像必须显式传 format=cast,不能依赖全局设置');
+  assert.equal(start.payload.format, undefined, '格式由设置页与后端裁决,命令不再固定传 cast');
   assert.equal(start.payload.cols, 80, '真实列宽要写进 .cast 文件头');
   assert.equal(start.payload.rows, 24);
   assert.deepEqual([s.logActive, s.logFormat, s.logFile], [true, 'cast', '/l/web_1.cast']);
@@ -1379,9 +1379,9 @@ test('session record: starts .cast explicitly with real cols/rows and mirrors fo
   assert.equal(r.name, 'web_1.cast');
   assert.equal(r.format, 'cast');
   assert.equal(r.started, true);
-  // 状态栏徽标切换为「录像中」,点击即停(标题给出停止语义)
-  assert.equal(h.elements.get('#log-badge-text').textContent, '录像中');
-  assert.match(h.elements.get('#log-badge').title, /^停止录像/);
+  // 徽标统一「录制中」:cast 与 text/raw 只在落盘格式上不同,不再分两套文案
+  assert.equal(h.elements.get('#log-badge-text').textContent, '录制中');
+  assert.match(h.elements.get('#log-badge').title, /^停止录制/);
 });
 
 test('session record: stopping a cast session offers 立即回放 instead of the aggregate toast', async () => {
@@ -1398,42 +1398,17 @@ test('session record: stopping a cast session offers 立即回放 instead of the
   assert.equal(notice[2].action.label, '立即回放');
 });
 
-test('session record: recordTarget describes the active session for the player button', async () => {
-  const h = harness({ stubLog: false });
-  const t0 = h.recordTarget();
-  assert.equal(t0, null, '没有活动会话时按钮应置灰');
-  const s = h.addSession();
-  s.status = 'connected';
-  const t = h.recordTarget();
-  assert.equal(t.sessionId, s.sessionId);
-  assert.equal(t.connected, true);
-  assert.equal(t.recording, false);
-  assert.equal(t.logging, false);
-  s.logActive = true; s.logFormat = 'cast';
-  assert.equal(h.recordTarget().recording, true);
-  assert.equal(h.recordTarget().logging, false);
-  s.logFormat = 'text';
-  assert.equal(h.recordTarget().recording, false);
-  assert.equal(h.recordTarget().logging, true, '文本日志在跑时录像按钮要提示先停日志');
-  s.status = 'disconnected';
-  assert.equal(h.recordTarget().connected, false);
-});
-
-test('session record: a running text log blocks recording instead of silently stopping it', async () => {
+test('session record: 同一个命令在录制中即停止,不再出现「日志在录所以拒绝录像」', async () => {
   const h = harness({ stubLog: false }), s = h.addSession();
   s.status = 'connected'; s.logActive = true; s.logFormat = 'text'; s.logFile = '/l/web_1.log';
   h.setAPI(async (name) => (name === 'log:stop' ? { file: '/l/web_1.log', name: 'web_1.log', format: 'text', bytes: 5 } : {}));
   const r = await h.toggleSessionRecord(s.sessionId);
-  assert.equal(r, null, '文本日志运行中不能开始录像');
-  assert.equal(h.calls.filter((c) => c.name === 'log:stop').length, 0, '「开始录像」绝不能静默调 log:stop 把文本日志停掉');
-  assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 0, '也不该顶掉正在写的文件去重新起录');
-  assert.deepEqual([s.logActive, s.logFormat, s.logFile], [true, 'text', '/l/web_1.log'], '会话日志状态必须原样保留');
-  assert.ok(!s.logBusy, '拒绝后不能留下忙碌闸门');
-  const notice = h.notices.find((n) => String(n[0]).includes('请先停止日志'));
-  assert.ok(notice, JSON.stringify(h.notices));
-  assert.equal(notice[1], 'error');
-  // 文本日志停掉后(用户自己停),录像恢复可用
-  s.logActive = false;
+  assert.equal(r && r.stopped, true, '单一命令在录制中就是「停止录制」,格式不制造第二条命令');
+  assert.equal(h.calls.filter((c) => c.name === 'log:stop').length, 1);
+  assert.equal(h.calls.filter((c) => c.name === 'log:start').length, 0, '停止不会再顶一个新文件');
+  assert.equal(s.logActive, false);
+  assert.ok(!s.logBusy, '停止后不能留下忙碌闸门');
+  // 停掉后立刻可以按设置页格式重新开始
   h.setAPI(async (name) => (name === 'log:start' ? { file: '/l/web_2.cast', name: 'web_2.cast', format: 'cast' } : {}));
   const started = await h.toggleSessionRecord(s.sessionId);
   assert.equal(started.started, true);
@@ -1456,7 +1431,7 @@ function logBufferHarness(lines, { inAlt = false, includeScreen = true } = {}) {
 
 test('session log: manual start includes existing screen content from the normal buffer', async () => {
   const { h, s } = logBufferHarness(['before-1', 'before-2', '   ']);
-  await h.toggleSessionLog(s.sessionId);
+  await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), JSON.stringify(['before-1', 'before-2']));
   assert.equal(start.payload.altScreen, false);
@@ -1464,7 +1439,7 @@ test('session log: manual start includes existing screen content from the normal
 
 test('session log: alt-screen sessions start without preamble and mark altScreen', async () => {
   const { h, s } = logBufferHarness(['vim content'], { inAlt: true });
-  await h.toggleSessionLog(s.sessionId);
+  await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), '[]');
   assert.equal(start.payload.altScreen, true);
@@ -1472,7 +1447,7 @@ test('session log: alt-screen sessions start without preamble and mark altScreen
 
 test('session log: includeScreen=false skips preamble', async () => {
   const { h, s } = logBufferHarness(['before-1'], { includeScreen: false });
-  await h.toggleSessionLog(s.sessionId);
+  await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), '[]');
 });

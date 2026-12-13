@@ -1,11 +1,11 @@
-// 设置窗口(#modal-settings):终端 / AI / 会话日志 / 快捷键 四个分区。
+// 设置窗口(#modal-settings):终端 / AI / 云账号 / 会话录制 / 快捷键 五个分区。
 // 四个分区各自保存、各自取消(保存后关闭窗口);快捷键分区支持录制与自定义。
-// 终端分区含文件双击打开的临时缓存目录;会话日志分区含目录/格式/时间戳/自动记录。
+// 终端分区含文件双击打开的临时缓存目录;会话录制分区含录制目录/格式/时间戳/自动录制。
 import { $, accel, api, applyAccelTitles, closeModal, state, toast } from './core.js';
 import { closeAiSettings, openAiSettings } from './ai.js';
 import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
 import { listCommands } from './commands.js';
-import { DEFAULT_KEYMAP, bindingSignature, defaultSpecsOf, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
+import { DEFAULT_KEYMAP, bindingSignature, customSpecsOf, defaultSpecsOf, editableActionIds, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
 import { applyTheme, fitAllVisible, scheduleResizeSync, visibleSessions } from './terminal.js';
 import { openCastPlayer } from './cast-player.js';
 
@@ -52,7 +52,8 @@ function fillLogSettings() {
   const def = state.settings && state.settings.sessionLogDefaultDir;
   dir.value = sl.dir || def || '';
   dir.placeholder = '';
-  const format = ['raw', 'cast'].includes(sl.format) ? sl.format : 'text';
+  // 默认格式是 cast 录像:未知/缺失值一律回落到它(后端 config 的缺省同口径)
+  const format = ['text', 'raw'].includes(sl.format) ? sl.format : 'cast';
   document.querySelector(`input[name="setlog-format"][value="${format}"]`).checked = true;
   $('#setlog-timestamps').checked = sl.timestamps !== false;
   $('#setlog-screen').checked = sl.includeScreen !== false;
@@ -65,16 +66,16 @@ function fillLogSettings() {
 export function renderKeymapTable() {
   const body = $('#settings-keys-tbody');
   body.innerHTML = '';
-  const custom = (state.settings && state.settings.keybindings) || {};
   const labels = new Map(listCommands().map((c) => [c.id, c.label]));
-  // 先按 DEFAULT_KEYMAP 的顺序,再补注册命令,最后补只在自定义里出现的孤儿动作
-  const ids = [...Object.keys(DEFAULT_KEYMAP), ...labels.keys(), ...Object.keys(custom)];
-  for (const id of [...new Set(ids)]) {
+  // 渲染哪些行由 keymap 统一决定:老配置里的已合流旧 id(session.log)不建行
+  const ids = editableActionIds([...labels.keys()]);
+  for (const id of ids) {
     const specs = specsOf(id);
     const defaults = defaultSpecsOf(id);
     const label = labels.get(id) || DEFAULT_KEYMAP[id]?.label || id;
-    const overridden = !!custom[id] && !sameBindingSet(
-      Array.isArray(custom[id]) && custom[id].length ? custom[id] : specs, defaults);
+    // 改过与否按"实际生效键位 vs 默认"判断:老配置只改过 session.log 时
+    // session.record 这一行同样要标成自定义。
+    const overridden = specs.length > 0 && !sameBindingSet(specs, defaults);
     const row = document.createElement('tr');
     row.dataset.action = id;
     if (overridden) row.classList.add('keys-custom');
@@ -120,8 +121,8 @@ function renderAccelCell(cell, id) {
     ? show.map((spec) => accel(spec).replace('1..9', '1–9')).join(' / ')
     : '未设置';
   if (!specs.length) cell.classList.add('keys-accel-empty');
-  const custom = (state.settings && state.settings.keybindings) || {};
-  const changed = custom[id] || (defaults.length && !specs.length);
+  // 是否改过:读生效的自定义键位(老配置改过 session.log 也算)
+  const changed = customSpecsOf(id).length > 0 || (defaults.length && !specs.length);
   if (changed && defaults.length && !sameBindingSet(specs, defaults)) {
     const hint = document.createElement('span');
     hint.className = 'keys-default';
@@ -451,7 +452,7 @@ async function saveLogSettings() {
     sessionLog: {
       auto: $('#setlog-auto').checked,
       dir: $('#setlog-dir').value.trim(),
-      format: document.querySelector('input[name="setlog-format"]:checked')?.value || 'text',
+      format: document.querySelector('input[name="setlog-format"]:checked')?.value || 'cast',
       timestamps: $('#setlog-timestamps').checked,
       includeScreen: $('#setlog-screen').checked,
     },
@@ -459,7 +460,7 @@ async function saveLogSettings() {
   try {
     state.settings = await api('settings:save', patch);
     dismissSettings(); // 关窗口,同时回滚主题预览并丢弃其它分区未保存的草稿
-    toast('会话日志设置已保存（对之后开始的日志生效）', 'success');
+    toast('会话录制设置已保存（对之后开始的录制生效）', 'success');
   } catch (e) {
     toast(e?.message || '保存失败', 'error');
   }

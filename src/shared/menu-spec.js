@@ -37,7 +37,10 @@ export const PC_MENU_SPEC = [
   ] },
   { submenu: '终端与会话', icon: 'terminal', tooltip: '终端复制、会话与录制回放', keywords: ['terminal', 'session', 'copy', 'zhongduan', 'huihua'], items: [
     cmd('session.search'), cmd('term.copy'), cmd('term.paste'), cmd('term.selectAll'), cmd('session.clear'), SEP,
-    cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), cmd('session.record'), SEP,
+    cmd('session.reconnect'), cmd('session.disconnect'), cmd('session.readonly'), SEP,
+    // 会话录制只有一个入口(session.record) + 回放(session.replay) + 录像文件夹,
+    // 原「会话日志 / 开始录像」两条并列命令已合流,这里不再出现第二个录制入口。
+    cmd('session.record'), cmd('session.replay'), cmd('session.log.folder'), SEP,
     cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
   { submenu: '主机与连接', icon: 'server', tooltip: '新建主机、主机库与云端导入导出', keywords: ['host', 'server', 'connect', 'zhuji', 'lianjie'], items: [
@@ -92,7 +95,9 @@ export const MAC_MENU_SPEC = [
   ] },
   { submenu: '会话', items: [
     cmd('session.reconnect'), cmd('session.disconnect'), SEP,
-    cmd('session.readonly'), cmd('session.log'), cmd('session.log.folder'), cmd('session.replay'), cmd('session.record'), SEP,
+    cmd('session.readonly'), SEP,
+    // 「会话」栏的录制闭环三件套:录制会话 → 会话回放 → 打开录像文件夹。
+    cmd('session.record'), cmd('session.replay'), cmd('session.log.folder'), SEP,
     cmd('tools.broadcast'), cmd('session.diagnose'),
   ] },
   { submenu: '主机', items: [

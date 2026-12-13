@@ -65,7 +65,9 @@ export const DEFAULT_KEYMAP = {
   'pane.reflow':     { mac: 'alt+cmd+R',       ...pc('ctrl+shift+alt+R'), label: '整理标签分屏' },
   'session.reconnect': { mac: 'cmd+shift+R',   ...pc('ctrl+shift+R'),     label: '重新连接' },
   'session.readonly': { mac: 'cmd+shift+L',    ...pc('ctrl+shift+L'),     label: '只读模式' },
-  'session.log':     { mac: 'cmd+shift+J',     ...pc('ctrl+shift+J'),     label: '会话日志' },
+  // 「会话录制」是唯一的录制入口(原 session.log 与 session.record 已合流),
+  // 键位沿用原「会话日志」的 ⌘⇧J / Ctrl+Shift+J。
+  'session.record':  { mac: 'cmd+shift+J',     ...pc('ctrl+shift+J'),     label: '录制会话' },
   'session.diagnose': { mac: 'alt+cmd+D',      ...pc('ctrl+shift+alt+D'), label: '用 AI 诊断报错' },
   'tools.broadcast': { mac: 'cmd+shift+G',     ...pc('ctrl+shift+G'),     label: '广播输入' },
   'tools.forwards':  { mac: 'alt+cmd+F',       ...pc('ctrl+shift+alt+F'), label: '端口转发' },
@@ -117,12 +119,41 @@ function parseSpec(spec) {
   return b.key ? b : null;
 }
 
+/// 老配置里用户给「会话日志」(session.log) 自配过键位:合流后该命令已不存在,
+/// 读取时把这条旧键位映射给 session.record,用户不用重配一次。
+/// 旧 id 只做读取兜底:设置页表格、冲突检测、保存补丁一律按新 id 折算,
+/// 否则老配置会在快捷键表里多出一行孤儿、并报「与新键位冲突」禁保存。
+const LEGACY_ACTION_IDS = { 'session.record': 'session.log' };
+
+const LEGACY_ONLY_IDS = new Set(Object.values(LEGACY_ACTION_IDS));
+
+/// 是否为已合流、只剩历史遗留的旧动作 id(不再有独立入口)。
+export function isLegacyOnlyAction(id) {
+  return LEGACY_ONLY_IDS.has(id);
+}
+
+/// 旧 id → 新 id(其它 id 原样返回)。
+function canonicalActionId(id) {
+  for (const [next, legacy] of Object.entries(LEGACY_ACTION_IDS)) if (legacy === id) return next;
+  return id;
+}
+
+/// 覆盖表里某动作的自定义值:新键位优先,缺省时读已合流旧键位。
+function customOf(overrides, id) {
+  if (!overrides) return undefined;
+  const own = overrides[id];
+  if (own !== undefined) return own;
+  const legacy = LEGACY_ACTION_IDS[id];
+  return legacy ? overrides[legacy] : undefined;
+}
+
 /// 解析动作的全部键位。settings.keybindings 里的非法/未知条目一律忽略,
 /// 回落内置默认 —— 自定义数据损坏时不至于废掉快捷键。
 /// 没有默认键位的命令同样可以自定义(设置页允许给任意命令配键)。
 function resolveBindings(actionId) {
   const def = DEFAULT_KEYMAP[actionId];
-  const custom = state.settings && state.settings.keybindings && state.settings.keybindings[actionId];
+  const saved = (state.settings && state.settings.keybindings) || null;
+  const custom = customOf(saved, actionId);
   const customList = (Array.isArray(custom) ? custom : [custom])
     .filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim());
   if (customList.length) return customList.map(parseSpec).filter(Boolean);
@@ -148,6 +179,25 @@ export function specOf(actionId) {
 /// 当前生效的全部 spec。
 export function specsOf(actionId) {
   return bindingsOf(actionId).map((b) => b.spec);
+}
+
+/// 已保存配置里的自定义键位(含已合流旧键位兜底);未自定义返回 []。
+/// 设置页据此判断"这一行被改过",老配置改过 session.log 也算改过 session.record。
+export function customSpecsOf(actionId) {
+  const saved = (state.settings && state.settings.keybindings) || null;
+  const custom = customOf(saved, actionId);
+  return (Array.isArray(custom) ? custom : [custom])
+    .filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim());
+}
+
+/// 设置页快捷键表要渲染的动作 id(顺序:默认表 → 已注册命令 → 只在自定义里出现的孤儿)。
+/// 已合流旧 id(`LEGACY_ONLY_IDS`)不进来:它们的键位读取时已折算给新 id,
+/// 再单独建行就是老配置里的孤儿行,还会与新行报"自己和自己冲突"而禁保存。
+export function editableActionIds(registered = []) {
+  const custom = (state.settings && state.settings.keybindings) || {};
+  const ids = [...Object.keys(DEFAULT_KEYMAP), ...registered, ...Object.keys(custom)]
+    .filter((id) => !isLegacyOnlyAction(id));
+  return [...new Set(ids)];
 }
 
 /// 内置默认键位(忽略自定义)。设置页用它显示"默认是什么"、判断某项是否被改过。
@@ -195,7 +245,7 @@ export function appShortcutOf(event) {
   if (!event || event.isComposing) return '';
   const custom = (state.settings && state.settings.keybindings) || null;
   const extra = custom
-    ? Object.keys(custom).filter((id) => !DEFAULT_KEYMAP[id] && isGlobalAction(id))
+    ? Object.keys(custom).filter((id) => !DEFAULT_KEYMAP[id] && !isLegacyOnlyAction(id) && isGlobalAction(id))
     : [];
   return [...APP_ACTIONS, ...extra].find((id) => matchAction(id, event)) || '';
 }
@@ -305,9 +355,9 @@ export function accelSpec(actionOrSpec) {
 // ===== 自定义键位的校验与补丁生成(纯函数,设置页与单测共用) =====
 
 /// 某份覆盖表里每个动作"实际生效"的 spec:覆盖值非空则用覆盖值,否则用默认。
-/// 空数组表示"恢复默认",跟没有覆盖项等价。
+/// 空数组表示"恢复默认",跟没有覆盖项等价。已合流旧 id 的覆盖项按新 id 读。
 function effectiveSpecs(overrides, id) {
-  const custom = overrides && overrides[id];
+  const custom = customOf(overrides, id);
   const list = (Array.isArray(custom) ? custom : custom ? [custom] : [])
     .filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim());
   return list.length ? list : defaultSpecsOf(id);
@@ -324,7 +374,13 @@ export function findKeyConflicts(overrides) {
   // scope → 该作用域内 签名 → 动作
   const owners = new Map();
   const issues = [];
-  const ids = new Set([...Object.keys(DEFAULT_KEYMAP), ...Object.keys(overrides || {})]);
+  // 已合流旧 id(session.log)不参与:它们的键位已经算给新动作,再按旧 id
+  // 建条目只会产生"自己和自己冲突"的假报错。
+  const ids = new Set();
+  for (const id of [...Object.keys(DEFAULT_KEYMAP), ...Object.keys(overrides || {})]) {
+    if (isLegacyOnlyAction(id)) continue;
+    ids.add(canonicalActionId(id));
+  }
   for (const id of ids) {
     const scope = bindingScope(id);
     if (!owners.has(scope)) owners.set(scope, new Map());
@@ -363,21 +419,44 @@ function sameSpecs(a, b) {
 /// 顺带清理"已保存但与默认相同"的历史项,保持存储干净。
 export function keybindingsPatchOf(saved, edited) {
   const patch = {};
-  for (const [id, value] of Object.entries(edited || {})) {
+  // 已保存配置先按新 id 归一:老配置里改过 session.log 的用户,保存后自定义键位
+  // 必须落在 session.record 上,同时把旧条目写成 null 一并清理 ——
+  // 否则清理完旧条目,用户的键位就一起丢了。
+  const baseline = {};
+  for (const [rawId, specs] of Object.entries(saved || {})) {
+    const id = canonicalActionId(rawId);
+    if (isLegacyOnlyAction(rawId)) {
+      patch[rawId] = null;
+      if (!(id in baseline)) baseline[id] = specs;
+    } else {
+      baseline[id] = specs;
+    }
+  }
+  const editedIds = new Set();
+  for (const [rawId, value] of Object.entries(edited || {})) {
+    if (isLegacyOnlyAction(rawId)) continue; // 已合流旧 id 不再写回
+    const id = canonicalActionId(rawId);
+    editedIds.add(id);
     const specs = effectiveSpecs({ [id]: value }, id);
     patch[id] = sameSpecs(specs, defaultSpecsOf(id)) ? null : specs;
   }
-  for (const [id, specs] of Object.entries(saved || {})) {
-    if (id in patch) continue;
-    if (sameSpecs(effectiveSpecs({ [id]: specs }, id), defaultSpecsOf(id))) patch[id] = null;
+  // 用户没动过、但已保存的项:与默认等价(大小写/顺序不同)的历史项顺手清理
+  for (const [id, specs] of Object.entries(baseline)) {
+    if (editedIds.has(id)) continue;
+    const effective = effectiveSpecs({ [id]: specs }, id);
+    patch[id] = sameSpecs(effective, defaultSpecsOf(id)) ? null : effective;
   }
   return patch;
 }
 
 /// 覆盖表是否包含任何非默认项(设置页据此判断能否"恢复全部默认")。
 export function hasCustomBindings(overrides) {
-  return Object.entries(overrides || {}).some(([id, value]) => {
-    const specs = effectiveSpecs({ [id]: value }, id);
+  const table = overrides || {};
+  return Object.keys(table).some((rawId) => {
+    // 新旧键位同时存在时以新键位为准,旧条目不算自定义
+    if (isLegacyOnlyAction(rawId) && Object.prototype.hasOwnProperty.call(table, canonicalActionId(rawId))) return false;
+    const id = canonicalActionId(rawId);
+    const specs = effectiveSpecs(table, id);
     return specs.length > 0 && !sameSpecs(specs, defaultSpecsOf(id));
   });
 }

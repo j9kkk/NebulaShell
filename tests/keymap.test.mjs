@@ -460,6 +460,53 @@ test('hasCustomBindings:只有真正偏离默认的覆盖项才算自定义', as
   assert.equal(keymap.hasCustomBindings({ 'tab.new': ['cmd+shift+y'] }), true);
 });
 
+test('旧键位 session.log:读取折算给 session.record,不建孤儿行、不报假冲突、保存时清理', async () => {
+  // 老用户在「会话日志」时代把 session.log 配成 ⌘⇧U;合流后必须继续生效,
+  // 但设置页不能多出一行裸 id(session.log),也不能和新键位报"自己和自己冲突"
+  // 把保存按钮锁死 —— 这是打回 R1 的 P1。
+  const saved = { 'session.log': ['cmd+shift+u'] };
+  const { keymap } = await setup('darwin', { keybindings: saved });
+
+  // 1) 读取:旧键位生效在新动作上
+  assert.deepEqual(keymap.customSpecsOf('session.record'), ['cmd+shift+u']);
+  assert.deepEqual(keymap.specsOf('session.record'), ['cmd+shift+u']);
+  assert.equal(keymap.accelOf('session.record'), '⌘⇧U');
+  assert.equal(keymap.appShortcutOf(evt('U', { metaKey: true, shiftKey: true, code: 'KeyU' })), 'session.record');
+  // 默认键位 ⌘⇧J 让位给用户自定义(不再双绑)
+  assert.equal(keymap.appShortcutOf(evt('J', { metaKey: true, shiftKey: true, code: 'KeyJ' })), '');
+
+  // 2) 设置页行集:不含已合流的旧 id
+  const ids = keymap.editableActionIds(['session.record', 'session.log']);
+  assert.equal(ids.includes('session.record'), true);
+  assert.equal(ids.includes('session.log'), false, '旧 id 不能单独建行');
+  assert.equal(new Set(ids).size, ids.length, '行集去重');
+
+  // 3) 冲突校验:老配置既不自撞,也不因为"新 id 还在默认键上"报冲突
+  assert.equal(keymap.findKeyConflicts(saved).length, 0);
+  assert.equal(keymap.findKeyConflicts({ 'session.log': ['cmd+shift+J'] }).length, 0,
+    '旧键位与 session.record 默认键同值也不算冲突');
+  assert.equal(keymap.findKeyConflicts({ 'session.log': ['cmd+shift+u'], 'host.new': ['cmd+t'] })
+    .map((i) => i.id).join(','), 'host.new', '真冲突照旧报出');
+
+  // 4) 保存补丁:旧键位折算写回新 id,旧条目置 null 清理
+  const patch = keymap.keybindingsPatchOf(saved, saved);
+  assert.equal(JSON.stringify(patch['session.record']), JSON.stringify(['cmd+shift+u']));
+  assert.equal(patch['session.log'], null, '旧条目必须顺手删掉');
+  // 老配置新旧并存时,以新 id 为准,旧条目仍然清理
+  const both = { 'session.log': ['cmd+shift+r'], 'session.record': ['cmd+shift+k'] };
+  assert.deepEqual(keymap.keybindingsPatchOf(both, both)['session.record'], ['cmd+shift+k']);
+  assert.equal(keymap.keybindingsPatchOf(both, both)['session.log'], null);
+  // 用户在新行上改回默认 → 写 null,同时清掉旧条目(不会把旧自定义又读回来)
+  const reset = keymap.keybindingsPatchOf(saved, { 'session.record': [] });
+  assert.equal(reset['session.record'], null);
+  assert.equal(reset['session.log'], null);
+
+  // 5) 自定义判定与"恢复默认"按钮:改过旧 id 也算改过新动作
+  assert.equal(keymap.hasCustomBindings({ 'session.log': ['cmd+shift+r'] }), true);
+  assert.equal(keymap.hasCustomBindings({ 'session.log': ['cmd+shift+J'] }), false);
+  assert.equal(keymap.hasCustomBindings(both), true);
+});
+
 test('防回归:思考强度滑块位移必须走 translate 属性,不能写进 transform', async () => {
   // 独立变换属性的合成顺序固定为 translate → rotate → scale → transform。
   // hover 的缩放写在 scale 上,若位移放在 transform 里,会被 scale 一起放大,

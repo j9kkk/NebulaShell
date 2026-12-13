@@ -118,6 +118,31 @@ pub(crate) fn resolve_log_dir(state: &AppState) -> PathBuf {
     log_dir_from_setting(&dir, state.test_mode)
 }
 
+/// 改名前/删除前的活跃录制护栏文案。
+const CAST_RECORDING_BUSY: &str = "该录像正在录制中，请先停止录制";
+
+/// 活跃录制判定(纯函数,便于单测):日志表里仍有**在写**的条目,其文件
+/// canonical 后等于 `path` 时即为正在录制。`path` 由 `cast_in_log_dir`
+/// 规范化过(目标文件必须存在),条目一侧现做 canonicalize 才能可靠比较。
+fn active_recording_of<'a, I>(entries: I, path: &Path) -> bool
+where
+    I: IntoIterator<Item = (&'a Path, bool)>,
+{
+    entries
+        .into_iter()
+        .any(|(file, active)| active && file.canonicalize().map(|p| p == path).unwrap_or(false))
+}
+
+/// 重命名 / 删除共用的护栏:命中活跃录制时返回中文拒绝理由,否则 None。
+/// 两个命令都必须先过这一关再动文件 —— 录制继续写旧句柄而列表已换名,
+/// 是最难解释的一种数据丢失。
+fn cast_busy_reason<'a, I>(entries: I, path: &Path) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a Path, bool)>,
+{
+    active_recording_of(entries, path).then(|| CAST_RECORDING_BUSY.to_string())
+}
+
 fn open_log_file_checked(
     dir: &Path,
     label: &str,
@@ -126,7 +151,7 @@ fn open_log_file_checked(
 ) -> Result<(PathBuf, std::fs::File), String> {
     crate::session_log::open_log_file_ext(dir, label, stamp, ext).map_err(|e| {
         format!(
-            "无法创建日志文件 {}_{}.{}：{}",
+            "无法创建录制文件 {}_{}.{}：{}",
             label,
             stamp,
             ext,
@@ -176,15 +201,24 @@ fn emit_log_state<R: tauri::Runtime>(
     );
 }
 
-/// `log:start` 的格式决策:payload 显式传 `format` 时优先(回放弹窗的「录制当前
-/// 会话」固定传 `cast`),否则沿用全局 `settings.sessionLog.format`。
+/// `log:start` 的格式决策:payload 显式传 `format` 时优先(测试与脚本用),
+/// 正常入口一律不传,沿用全局 `settings.sessionLog.format`(缺省 cast 录像)。
 fn resolve_start_format(requested: Option<&str>, global: &str) -> crate::session_log::LogFormat {
     crate::session_log::LogFormat::parse(requested.unwrap_or(global))
 }
 
-/// `log:start|stop|status` 三段共用的日志状态体:`format` 必须在内,前端据此把
-/// 状态栏徽标区分为「录像中」(cast)与「记录中」(text/raw),并在停止后决定是否
-/// 给「立即回放」入口。返回体里 `active` 之外只有展示用字段,不影响写入路径。
+/// `settings.sessionLog.format` 的读取口径:缺失/非字符串时回落默认 cast。
+/// 设置页显示的也是 cast(见 settings.js),两边必须同口径,否则手动录制
+/// 会在用户看来"设置是录像、落盘却是纯文本"。
+fn settings_log_format(sl: &Value) -> &str {
+    sl["format"]
+        .as_str()
+        .unwrap_or(crate::session_log::DEFAULT_FORMAT)
+}
+
+/// `log:start|stop|status` 三段共用的录制状态体:`format` 必须在内,前端据此决定
+/// 停止后是否给「立即回放」入口(只有 cast 能回放);状态栏徽标文案不随格式分叉,
+/// 统一是「录制中」。返回体里 `active` 之外只有展示用字段,不影响写入路径。
 fn log_state_body(
     format: crate::session_log::LogFormat,
     active: bool,
@@ -202,8 +236,9 @@ fn log_state_body(
 }
 
 /// 同一会话已有录制在跑时的错误文案(不静默顶掉旧文件,让用户先停)。
+/// 文案与状态栏徽标、回放器拒绝理由统一用「录制」口径(不再有「记录中」)。
 fn already_recording_message(name: &str) -> String {
-    format!("该会话已在记录中（{}），请先停止当前录制再试", name)
+    format!("该会话正在录制中（{}），请先停止当前录制再试", name)
 }
 
 /// `log:start` 的查重决策:只有**仍然活跃**(没写错、writer 还在)的条目才拒绝新录制。
@@ -392,7 +427,7 @@ async fn start_auto_log<R: tauri::Runtime>(
         let data = state.store.data.lock().unwrap();
         let sl = &data["settings"]["sessionLog"];
         (
-            crate::session_log::LogFormat::parse(sl["format"].as_str().unwrap_or("text")),
+            crate::session_log::LogFormat::parse(settings_log_format(sl)),
             sl["timestamps"].as_bool().unwrap_or(true),
         )
     };
@@ -1853,7 +1888,7 @@ pub async fn nebula_invoke(
             let dir = resolve_log_dir(state.inner());
             std::fs::create_dir_all(&dir).map_err(|e| {
                 format!(
-                    "无法创建日志目录 {}：{}",
+                    "无法创建录像目录 {}：{}",
                     dir.display(),
                     crate::session_log::friendly_io_error(&e)
                 )
@@ -1867,16 +1902,13 @@ pub async fn nebula_invoke(
                     .to_string(),
                 userhost: String::new(),
             });
-            // 录制格式:payload 显式指定优先(回放弹窗的「录制当前会话」固定传 cast),
-            // 未指定时沿用全局 settings.sessionLog.format
+            // 录制格式:payload 显式指定优先,未指定时沿用全局 settings.sessionLog.format;
+            // 两者都缺失时回落默认 cast(config 默认值与设置页显示同口径)。
             let (format, timestamps, include_screen) = {
                 let data = state.store.data.lock().unwrap();
                 let sl = &data["settings"]["sessionLog"];
                 (
-                    resolve_start_format(
-                        payload["format"].as_str(),
-                        sl["format"].as_str().unwrap_or("text"),
-                    ),
+                    resolve_start_format(payload["format"].as_str(), settings_log_format(sl)),
                     sl["timestamps"].as_bool().unwrap_or(true),
                     sl["includeScreen"].as_bool().unwrap_or(true),
                 )
@@ -2089,6 +2121,44 @@ pub async fn nebula_invoke(
                 Ok(v) => ok(v),
                 Err(e) => err_msg(e),
             }
+        }
+
+        // 重命名录像:只动录像目录内的 .cast,录制中拒绝,同名不覆盖。
+        // 名字清洗与目录校验都在 session_log 里,前端只负责给新名。
+        "sessionLog:renameCast" => {
+            let dir = resolve_log_dir(state.inner());
+            let raw = payload["path"].as_str().unwrap_or("");
+            let new_name = payload["newName"].as_str().unwrap_or("");
+            let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
+            let busy = {
+                let logs = state.logs.lock().unwrap();
+                cast_busy_reason(logs.values().map(|e| (e.file.as_path(), e.active())), &path)
+            };
+            if let Some(message) = busy {
+                return err_msg(message);
+            }
+            match crate::session_log::rename_cast(&dir, &path.to_string_lossy(), new_name) {
+                Ok((to, name)) => ok(json!({
+                    "path": to.to_string_lossy(),
+                    "name": name,
+                })),
+                Err(e) => err_msg(e),
+            }
+        }
+        // 删除录像:同样只限录像目录内的 .cast,录制中拒绝。
+        "sessionLog:deleteCast" => {
+            let dir = resolve_log_dir(state.inner());
+            let raw = payload["path"].as_str().unwrap_or("");
+            let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
+            let busy = {
+                let logs = state.logs.lock().unwrap();
+                cast_busy_reason(logs.values().map(|e| (e.file.as_path(), e.active())), &path)
+            };
+            if let Some(message) = busy {
+                return err_msg(message);
+            }
+            crate::session_log::delete_cast(&dir, &path.to_string_lossy())?;
+            ok(json!({ "deleted": true }))
         }
 
         "plugins:info" => ok(json!({
@@ -3210,7 +3280,7 @@ mod integration_tests {
     #[test]
     fn log_start_format_prefers_payload_then_falls_back_to_settings() {
         use crate::session_log::LogFormat;
-        // payload 显式传值优先(回放弹窗的「录制当前会话」固定传 cast)
+        // payload 显式传值优先(快捷键/命令面板可带 format)
         assert_eq!(resolve_start_format(Some("cast"), "text"), LogFormat::Cast);
         assert_eq!(resolve_start_format(Some("text"), "cast"), LogFormat::Text);
         assert_eq!(resolve_start_format(Some("raw"), "cast"), LogFormat::Raw);
@@ -3218,8 +3288,99 @@ mod integration_tests {
         assert_eq!(resolve_start_format(None, "cast"), LogFormat::Cast);
         assert_eq!(resolve_start_format(None, "raw"), LogFormat::Raw);
         assert_eq!(resolve_start_format(None, "text"), LogFormat::Text);
-        // 未知值退回纯文本,不 panic
-        assert_eq!(resolve_start_format(None, "weird"), LogFormat::Text);
+        // 未知值回落默认 cast(与设置页显示、config 默认值同口径),不 panic
+        assert_eq!(resolve_start_format(None, "weird"), LogFormat::Cast);
+    }
+
+    #[test]
+    fn log_start_settings_without_format_falls_back_to_cast() {
+        use crate::session_log::LogFormat;
+        // 老配置文件可能整个 sessionLog 对象缺 format 键:设置页显示 cast,
+        // 手动录制就必须落 .cast,不能悄悄退回 .log 纯文本。
+        assert_eq!(crate::session_log::DEFAULT_FORMAT, "cast");
+        assert_eq!(settings_log_format(&serde_json::json!({})), "cast");
+        assert_eq!(
+            settings_log_format(&serde_json::json!({ "format": null })),
+            "cast"
+        );
+        assert_eq!(
+            settings_log_format(&serde_json::json!({ "sessionLog": { "timestamps": true } })),
+            "cast"
+        );
+        assert_eq!(
+            resolve_start_format(None, settings_log_format(&serde_json::json!({}))),
+            LogFormat::Cast
+        );
+        // 显式选了 text / raw 的用户仍按自己的选择走
+        assert_eq!(
+            resolve_start_format(
+                None,
+                settings_log_format(&serde_json::json!({ "format": "text" }))
+            ),
+            LogFormat::Text
+        );
+        assert_eq!(
+            settings_log_format(&serde_json::json!({ "format": "raw" })),
+            "raw"
+        );
+    }
+
+    // ---- 会话录像重命名 / 删除:活跃录制护栏 ----
+
+    /// 建一个临时目录里的空文件,返回 canonical 路径(canonicalize 是护栏的比较基础)。
+    fn touch_cast(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("nebula-cast-guard-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{tag}.cast"));
+        std::fs::write(&file, "{\"version\": 2}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        (dir, canonical)
+    }
+
+    #[test]
+    fn cast_guard_rejects_rename_and_delete_while_recording() {
+        let (dir, playing) = touch_cast("playing");
+        let (_, other) = touch_cast("other");
+        // 活跃条目指向目标 → 两个命令共用的护栏给出同一句中文理由
+        let reason = cast_busy_reason([(playing.as_path(), true)], &playing);
+        assert_eq!(reason.as_deref(), Some(CAST_RECORDING_BUSY));
+        assert_eq!(reason.as_deref(), Some("该录像正在录制中，请先停止录制"));
+        // 非活跃条目(已停止录制)放行
+        assert_eq!(
+            cast_busy_reason([(playing.as_path(), false)], &playing),
+            None
+        );
+        // 活跃的是别的文件,目标不受牵连
+        assert_eq!(cast_busy_reason([(other.as_path(), true)], &playing), None);
+        // 空日志表(没在录)放行
+        let empty: [(&std::path::Path, bool); 0] = [];
+        assert_eq!(cast_busy_reason(empty, &playing), None);
+        std::fs::remove_file(&playing).ok();
+        std::fs::remove_file(&other).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_and_delete_both_pass_the_active_recording_guard() {
+        // 命令体里两条分支都必须先过护栏再动文件:漏一条就会让正在录的录像被改名/删掉。
+        let src = include_str!("commands.rs");
+        for branch in [
+            "\"sessionLog:renameCast\" =>",
+            "\"sessionLog:deleteCast\" =>",
+        ] {
+            let start = src.find(branch).expect("命令分支缺失");
+            // 跳过分支字面量本身,否则下面找下一分支时会在位置 0 命中自己
+            let rest = &src[start + branch.len()..];
+            let end = rest.find("\"sessionLog:").unwrap_or(rest.len());
+            let body = &rest[..end];
+            let guard = body.find("cast_busy_reason").expect("分支未过活跃录制护栏");
+            let action = body
+                .find("rename_cast(")
+                .or_else(|| body.find("delete_cast("))
+                .unwrap();
+            assert!(guard < action, "{branch} 先动文件后过护栏");
+        }
     }
 
     #[test]
@@ -3246,7 +3407,7 @@ mod integration_tests {
     #[test]
     fn duplicate_start_message_names_the_running_file() {
         let msg = already_recording_message("web_2026-12-12_10-00-00.cast");
-        assert!(msg.contains("已在记录中"), "错误文案没说明已在记录:{msg}");
+        assert!(msg.contains("正在录制中"), "错误文案没说明已在录制:{msg}");
         assert!(
             msg.contains("web_2026-12-12_10-00-00.cast"),
             "错误文案没带上正在写的文件:{msg}"
@@ -3261,7 +3422,7 @@ mod integration_tests {
         // 活跃条目(writer 还在写)→ 拒绝,并带上正在写的文件名
         let active = duplicate_start_reason(Some(("web_1.cast".to_string(), true)));
         let message = active.expect("活跃条目必须拒绝重复 log:start");
-        assert!(message.contains("已在记录中"), "拒绝文案缺说明:{message}");
+        assert!(message.contains("正在录制中"), "拒绝文案缺说明:{message}");
         assert!(message.contains("web_1.cast"), "拒绝文案缺文件名:{message}");
 
         // 失活残留(写错/收尾后条目没摘表)→ 放行,交给调用方清理后重建,

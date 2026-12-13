@@ -600,11 +600,11 @@ test('terminal state notifications refresh the real statusbar session button aft
   for (const id of ['btn-newtab', 'btn-reconnect', 'btn-disconnect',
     'btn-add-host', 'btn-welcome-add', 'btn-cloud-import', 'btn-welcome-cloud', 'btn-host-manage']) add(app, 'button', id);
   add(app, 'aside', 'sidebar'); add(app, 'aside', 'ai-panel', 'hidden');
-  // 状态栏的日志入口已收进「⋯ 更多会话操作」菜单(隐藏代理按钮已下线),这里用一颗
-  // data-command="session.log" 的常驻按钮验证同一件事:可用状态必须跟着
+  // 状态栏的录制入口已收进「⋯ 更多会话操作」菜单(隐藏代理按钮已下线),这里用一颗
+  // data-command="session.record" 的常驻按钮验证同一件事:可用状态必须跟着
   // nebula:state-change 刷新,而不是只在启动时算一次。
   const logBtn = add(app, 'button', 'status-session-log');
-  logBtn.dataset.command = 'session.log';
+  logBtn.dataset.command = 'session.record';
   const session = { status: 'connecting', logActive: false, logBusy: false };
   const state = { sessions: new Map([['session', session]]), activeId: 'session', panes: new Map(), tabs: new Map([['tab', {}]]), workspace: { mode: 'single' } };
   let runs = 0;
@@ -614,12 +614,12 @@ test('terminal state notifications refresh the real statusbar session button aft
     splitActive: () => {},
     toggleTabTiling: () => { state.workspace.mode = state.workspace.mode === 'single' ? 'tiled' : 'single'; },
   });
-  for (const name of ['newTabWithPicker', 'autoLayoutTab', 'closeCurrent', 'toggleFilePanel', 'reconnectSession', 'toggleReadonly', 'toggleSessionLog', 'clearActiveTerm', 'openTermSearch', 'openBroadcastPicker', 'openBatchModal', 'openForwardModal', 'openHistoryModal', 'openSnippetsModal', 'openSettings', 'openFingerprints', 'openAbout', 'toggleSidebar',
+  for (const name of ['newTabWithPicker', 'autoLayoutTab', 'closeCurrent', 'toggleFilePanel', 'reconnectSession', 'toggleReadonly', 'toggleSessionRecord', 'clearActiveTerm', 'openTermSearch', 'openBroadcastPicker', 'openBatchModal', 'openForwardModal', 'openHistoryModal', 'openSnippetsModal', 'openSettings', 'openFingerprints', 'openAbout', 'toggleSidebar',
     'openPalette', 'requestWindowClose', 'renameTab', 'aiDiagnose', 'openHostModal', 'openCloudImport', 'importHosts', 'exportHosts',
     'focusedPaneId', 'paneOwner', 'activateSession', 'hostManageItems', 'openTabList',
     'rightPanelOpen', 'rightTabShown', 'toggleRightPanel', 'toggleRightTab', 'setRightPanel',
     'activeRdpPane', 'disconnectRdpPane', 'reconnectRdpPane']) context[name] = () => {};
-  context.toggleSessionLog = () => { runs++; };
+  context.toggleSessionRecord = () => { runs++; };
   context.openHostLibrary = () => {};
   context.renderHosts = () => {};
   context.uiPrefs = () => ({ favoriteHostIds: [], collapsedGroups: [], hostDensity: 'comfortable' });
@@ -1150,34 +1150,31 @@ test('G-5 终端右键:只读/断连会话的粘贴禁用并给出对应原因',
 
 // ---- 会话录像命令(session.record):文案/可用性/原因都跟随目标会话 ----
 // 文本日志运行中必须禁用:否则「开始录像」会被点成一记静默的「停止文本日志」。
-test('G-5 会话录像命令:文案与可用性跟随 ctx 目标,文本日志运行中禁用并给中文原因', async () => {
+test('G-5 会话录制命令:文案与可用性跟随 ctx 目标,单一入口不再互斥', async () => {
   const h = await termMenuSetup();
   const cast = h.makeSession();
   cast.logActive = true; cast.logFormat = 'cast'; cast.logFile = '/l/web_1.cast';
   const text = h.makeSession();
   text.logActive = true; text.logFormat = 'text'; text.logFile = '/l/web_1.log';
-  // 活动标签是「文本日志在录」的会话:录像目标那条命令的文案仍按自己的状态给
+  // 活动标签是「文本格式在录」的会话:目标那条命令的文案仍按自己的状态给
   h.core.state.activeId = text.sessionId;
   const castState = h.commands.commandState('session.record', { sessionId: cast.sessionId });
-  assert.equal(castState.label, '停止录像', '文案必须跟随 ctx 目标会话,不能写死活动标签');
+  assert.equal(castState.label, '停止录制', '文案必须跟随 ctx 目标会话,不能写死活动标签');
   assert.equal(castState.checked, true);
-  assert.equal(castState.enabled, true, '录像中的会话自己可以停录');
+  assert.equal(castState.enabled, true, '录制中的会话自己可以停录');
   assert.equal(castState.reason, '');
 
+  // 文本格式在录同样是「停止录制」:格式只决定落盘内容,不再制造第二条互斥命令
   const textState = h.commands.commandState('session.record', { sessionId: text.sessionId });
-  assert.equal(textState.enabled, false, '文本日志运行中不能录像(否则点击会静默停掉文本日志)');
-  assert.equal(textState.label, '开始录像', '禁用时文案不能是「停止录像」——它没有停的语义');
-  assert.match(textState.reason, /请先停止日志/, `禁用原因要指向先停日志:${textState.reason}`);
-  assert.equal(
-    h.commands.commandState('session.record', { sessionId: text.sessionId }).checked,
-    false,
-    '文本日志不算录像,不能打勾',
-  );
+  assert.equal(textState.enabled, true);
+  assert.equal(textState.label, '停止录制');
+  assert.equal(textState.checked, true, '任何格式的录制都算在录');
+  assert.equal(textState.reason, '');
 
-  // 录像停掉后回到「开始录像」且仍可用(已连接)
+  // 停掉后回到「录制会话」且仍可用(已连接)
   cast.logActive = false;
   const idle = h.commands.commandState('session.record', { sessionId: cast.sessionId });
-  assert.equal(idle.label, '开始录像');
+  assert.equal(idle.label, '录制会话');
   assert.equal(idle.checked, false);
   assert.equal(idle.enabled, true);
 
