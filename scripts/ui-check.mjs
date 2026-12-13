@@ -233,9 +233,8 @@ async function cmdTheme(argv) {
     document.getElementById('modal-palette')?.classList.add('hidden');
     window.__nbTest.openSettings();
     await new Promise(r => setTimeout(r, 700));
-    const sel = document.getElementById('term-theme');
-    sel.value = ${JSON.stringify(value)};
-    sel.dispatchEvent(new Event('change', {bubbles:true}));
+    const seg = document.querySelector('#term-appearance-slider .segmented-item[data-value=' + JSON.stringify(${JSON.stringify(value)}) + ']');
+    seg.click();
     await new Promise(r => setTimeout(r, 400));
     document.getElementById('btn-term-save').click();
     await new Promise(r => setTimeout(r, 800));
@@ -318,7 +317,7 @@ const SCENES = {
     await new Promise(r => setTimeout(r, 800));
     document.activeElement && document.activeElement.blur && document.activeElement.blur();
     await new Promise(r => setTimeout(r, 250));
-    return {theme: document.getElementById('term-theme')?.value,
+    return {theme: document.getElementById('term-appearance-slider')?.dataset.value,
             open: !document.getElementById('modal-settings').classList.contains('hidden')};
   `,
   // AI 侧栏抽屉:验收阴影(--floating-shadow)、上下文条、能力徽章这些只在 AI 面板出现的 token 站点

@@ -1235,6 +1235,10 @@ impl SshService {
                 shut_down_channel(&channel).await;
                 return Err(format!("申请 PTY 失败: {}", e));
             }
+            // 真彩色:COLORTERM=truecolor 配合 xterm-256color,远端程序才知道能按 24bit 上色
+            // (否则多数 CLI 只敢用 256 色)。服务端没开 AcceptEnv 时这条请求会被拒绝,
+            // 属于正常情况:失败直接忽略,会话仍按 256 色建立,不因此中断连接。
+            let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
             if let Err(e) = channel.request_shell(true).await {
                 shut_down_channel(&channel).await;
                 return Err(format!("申请 shell 失败: {}", e));

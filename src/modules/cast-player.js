@@ -122,6 +122,7 @@ const P = {
 import { icon as iconByName } from '../shared/icons.js';
 
 let bound = false;
+let themeBound = false;
 
 function el(id) {
   return document.getElementById(id);
@@ -162,6 +163,7 @@ export async function openCastPlayer(opts = {}) {
     bound = true;
   }
   applyTheme();
+  bindThemeSync();
   await refreshList();
   core.openModal('#modal-cast-player');
   core.setModalDismissHandler('#modal-cast-player', () => stop());
@@ -193,13 +195,27 @@ function applyTheme() {
   }
 }
 
+/// 设置页改配色时,已经打开着的回放器要跟着换色(theme.js 的 applyTermTheme 会广播)。
+/// 事件里带的 21 键就是最终调色板,直接交给 xterm,不再二次解析。
+function bindThemeSync() {
+  if (themeBound) return;
+  themeBound = true;
+  window.addEventListener('nebula:term-theme', (event) => {
+    const colors = event && event.detail && event.detail.colors;
+    if (!P.term || !colors) return;
+    try { P.term.options.theme = colors; } catch (_) { /* 单次换色失败不打断回放 */ }
+  });
+}
+
 function ensureTerm() {
   if (P.term) return;
+  const ts = (P.core && P.core.state && P.core.state.settings && P.core.state.settings.terminal) || {};
   P.term = new P.Terminal({
     disableStdin: true,
     cursorBlink: false,
-    fontSize: 13,
-    fontFamily: '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
+    // 与主终端同一份字体配置:回放画面和真实终端长得一样才有参考价值
+    fontSize: Number(ts.fontSize) || 13,
+    fontFamily: ts.fontFamily || '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
     scrollback: 5000,
     theme: P.termTheme ? P.termTheme() : undefined,
   });

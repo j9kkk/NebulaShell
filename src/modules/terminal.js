@@ -25,9 +25,9 @@ import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { ImageAddon } from '@xterm/addon-image';
-import { THEMES, TERM_THEMES, termTheme, applyTheme, v } from './theme.js';
+import { THEMES, termTheme, applyTheme, v } from './theme.js';
 
-export { THEMES, TERM_THEMES, termTheme, applyTheme, v };
+export { THEMES, termTheme, applyTheme, v };
 
 /// 读剪贴板文本 —— 终端粘贴的唯一入口(快捷键与「粘贴」命令共用)。
 /// Tauri 下必须走原生通道 `clipboard:readText`:WKWebView 的
