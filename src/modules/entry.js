@@ -28,7 +28,7 @@ import {
   syncComposerScopeCheck, targetMenuHandlers,
 } from './ai-agent-run.js';
 import { aiLinkSession, clearThreadLinks, handleLinkSessionStatus, setLinkLatency, setLinksChangeHandler } from './ai-links.js';
-import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
+import { addSnippet, currentMonitorHost, openMonitorHost, openMonitorOverview, openSnippetsModal, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, renderSnippets, sessionIdForHost, setMonitorQuery, setMonitorRange, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from './monitor.js';
 import {
   filePaneBookmarks, filePaneFromEl, focusedFilePane, paneSnapshot, routeProgress,
   selectAllEntries, syncFilePanesForSession, uploadLocalPaths,
@@ -1305,6 +1305,9 @@ export function bindEvents() {
   monPage?.addEventListener('click', (event) => {
     const sortBtn = event.target?.closest?.('[data-mon-sort]');
     if (sortBtn) { setMonitorSort(sortBtn.dataset.monSort); return; }
+    // 时间范围分段器:改全局 state.monitorRange,setMonitorRange 内部重绘 L1+L2
+    const rangeBtn = event.target?.closest?.('[data-mon-range]');
+    if (rangeBtn) { setMonitorRange(rangeBtn.dataset.monRange); return; }
     const action = event.target?.closest?.('[data-mon]');
     if (!action || !monPage.contains(action)) return;
     const hostKey = action.dataset.host || '';

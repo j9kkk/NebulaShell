@@ -56,16 +56,21 @@ export const state = {
   cloudResults: [],
   aiThreads: new Map(),  // threadId -> { id, title, hostId, sessionId, history: [], containerEl, req, createdAt }
   activeThreadId: null,
-  metrics: new Map(), // sessionId -> 最近一次 ssh:metrics
-  // sessionId -> { cpu, mem, rx, tx, ts, memUsedMB, memTotalMB } 迷你趋势历史队列
-  // (等长对齐;ts 为每帧采样的 Unix 毫秒时间戳,memUsedMB 为每帧已用内存,
-  //  memTotalMB 为主机总内存 —— 供 X 轴时间刻度与悬停明细卡读取当帧读数)
+  // sessionId -> 最近一次 ssh:metrics
+  metrics: new Map(),
+  // hostKey -> { memTotalMB, raw3s, bucket30s, bucket5m } 三层环形时序(见 monitor.js)
+  // 按「主机」而非会话索引:同一台机器的多个标签页共用一条历史,关掉一个标签或
+  // 重连都不丢曲线。每层是等长对齐的 { cpu, mem, rx, tx, ts, memUsedMB }:
+  //  raw3s     3s 直采,1200 点(1h)
+  //  bucket30s 30s 算术均值桶,1440 点(12h)
+  //  bucket5m  5m 算术均值桶,288 点(1d)
   metricHistory: new Map(),
   // 监控面板的纯内存 UI 状态:与 state.activeId(主终端焦点)无关。
   // L1 总览看哪台、L2 看哪台,都不改变主区活动终端,只有显式「切到终端」才切。
   monitorView: 'auto',        // 'auto' | 'l1' | 'l2';auto 按主机数自适应路由
   monitorHostKey: null,       // L2 当前查看的主机(见 monitor.js hostKeyOf)
   monitorSort: 'current-first', // 'current-first' | 'error-first'
+  monitorRange: '1h',         // '1h' | '12h' | '1d';L1 与 L2 共用的时间范围
   monitorQuery: '',           // L1 搜索词(主机 >=5 台时才有搜索框)
   monitorManualExpanded: false, // 「已手动断开 (N)」折叠组是否展开
   // 标签页(E1)与窗格(E3):每个标签页持有独立的布局树与窗格集合,
