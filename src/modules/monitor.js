@@ -441,17 +441,67 @@ function setRing(id, pct) {
   ring.classList?.toggle('ring-danger', clamped >= 85);
 }
 
-function buildSplinePath(coords, W, H) {
-  if (!coords || !coords.length) return { dLine: '', dArea: '' };
-  let dLine = `M ${coords[0][0]} ${coords[0][1]}`;
-  for (let i = 0; i < coords.length - 1; i++) {
-    const [x0, y0] = coords[i];
-    const [x1, y1] = coords[i + 1];
-    const cx = Number(((x0 + x1) / 2).toFixed(1));
-    dLine += ` C ${cx} ${y0}, ${cx} ${y1}, ${x1} ${y1}`;
+/// Catmull-Rom → 三阶贝塞尔平滑:控制点取相邻点的 1/6 差分,过点且不越界。
+/// 只有 1 个点时不生成线段(dLine/dArea 为空)——端点圆单独画,绝不把单点平拉成
+/// 一条假横线(诚实绘图)。baselineY 是面积闭合基线(H - padY)。
+function buildSmoothPath(pts, baselineY) {
+  if (!pts || pts.length < 2) return { dLine: '', dArea: '' };
+  let dLine = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    dLine += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
   }
-  const dArea = `${dLine} L ${W} ${H} L 0 ${H} Z`;
-  return { dLine, dArea };
+  const lastX = pts[pts.length - 1].x.toFixed(2);
+  const firstX = pts[0].x.toFixed(2);
+  const base = baselineY.toFixed(2);
+  return { dLine, dArea: `${dLine} L ${lastX} ${base} L ${firstX} ${base} Z` };
+}
+
+/// 诚实时间映射的核心:L1 迷你图与 L2 详情图共用同一套算法(#3)。
+/// 把 [now - windowMs, now] 的窗口映射到图宽 —— 采集不足一整个窗口时曲线只占
+/// 右侧一段,左侧留白交给调用方画虚线底轨,绝不把历史拉伸铺满伪造「一直在采」。
+/// 无 ts 的旧队列退化为按索引铺满(时间轴另走 empty 分支,不伪造钟点)。
+export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, padY, maxVal = 100, nowTs = Date.now()) {
+  const spec = monitorRangeSpec(rangeKey);
+  const bucket = seriesForRange(hist, spec.key);
+  const vals = Array.isArray(bucket[metricKey]) ? bucket[metricKey] : [];
+  const tsArr = Array.isArray(bucket.ts) ? bucket.ts : [];
+  const memArr = Array.isArray(bucket.memUsedMB) ? bucket.memUsedMB : [];
+  const windowStart = nowTs - spec.windowMs;
+  const plotW = W - padX * 2;
+  const plotH = H - padY * 2;
+  const baselineY = H - padY;
+  const ceil = maxVal > 0 ? maxVal : 100;
+  const timed = tsArr.some((t) => Number.isFinite(t));
+
+  const pts = [];
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (v == null) continue;
+    const t = tsArr[i];
+    let x;
+    if (timed) {
+      if (!Number.isFinite(t) || t < windowStart) continue;
+      const u = Math.max(0, Math.min(1, (t - windowStart) / spec.windowMs));
+      x = padX + u * plotW;
+    } else {
+      x = vals.length === 1 ? padX + plotW : padX + (i / (vals.length - 1)) * plotW;
+    }
+    const norm = Math.max(0, Math.min(1, v / ceil));
+    pts.push({ x, y: padY + (1 - norm) * plotH, v, ts: Number.isFinite(t) ? t : null, memUsedMB: memArr[i] ?? null });
+  }
+
+  const { dLine, dArea } = buildSmoothPath(pts, baselineY);
+  const spanMs = pts.length && pts[0].ts != null ? nowTs - pts[0].ts : 0;
+  const isSparse = timed && pts.length > 0 && (pts[0].x > padX + 4 || spanMs < spec.windowMs * 0.9);
+  return { pts, dLine, dArea, isSparse, spanMs, firstX: pts.length ? pts[0].x : padX, lastPt: pts.length ? pts[pts.length - 1] : null, baselineY, ceil, timed };
 }
 
 export function calcNetCeiling(maxBps) {
@@ -485,6 +535,26 @@ export function fmtTimeHMS(ts) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/// 轴标用的短钟点 HH:mm(等宽数字,避免同列跳动;ts 缺失返回空串)。
+export function fmtTimeHM(ts) {
+  if (ts == null || !Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const pad = (x) => String(x).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/// 已采集时长的人读写法:45s / 12m / 5h / 3d —— 轴标左侧「已采 X」用。
+export function fmtSpanShort(ms) {
+  if (!(ms > 0)) return '0s';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+
 /// 明细卡里的内存量:总量 ≥1GB 整对换算 GB,否则 MB(与 fmtMemPair 同量纲)。
 function fmtMemSize(mb, totalMB) {
   if (mb == null || !Number.isFinite(mb)) return '';
@@ -492,52 +562,51 @@ function fmtMemSize(mb, totalMB) {
   return `${Math.round(mb)}MB`;
 }
 
-/// 折线绘制:空数据时把端点圆显式收起(不能只靠 cx=-10 —— overflow 可见时会
-/// 漏到卡片外并被 preserveAspectRatio=none 拉成横椭圆)。
-/// 返回真实样本点在 viewBox(260×64) 中的坐标,供悬停吸附的坐标快照复用。
-/// padX=8:viewBox 是固定 260,而图区宽度最小只有 210px(面板 260px 档),
-/// 折算后左/右端点距容器边 8/260*210 = 6.46px —— 必须 ≥ 高亮点半宽 4px + 1px
-/// 外环 = 5px,否则极窄档端点的高亮圆环会被削平(padX=5 时只有 4.04px)。
-function plotDrawerSeries(vals, maxVal, lineEl, areaEl, ptEl) {
-  const W = 260;
-  const H = 64;
-  const padX = 8;
-  const padY = 6;
-  const plotW = W - padX * 2;
-  const plotH = H - padY * 2;
-  if (!vals || !vals.length) {
-    if (lineEl) lineEl.setAttribute('d', '');
-    if (areaEl) areaEl.setAttribute('d', '');
-    if (ptEl) {
-      ptEl.setAttribute('visibility', 'hidden');
-      ptEl.setAttribute('cx', '-10');
-      ptEl.setAttribute('cy', '-10');
+/// L2 时间对齐绘制:与 L1 共用 buildTimeAlignedSeries,只换尺寸与目标元素。
+/// 曲线只画真实采集到的一段,不足窗口时左侧虚线底轨 + 起点竖标;0 点把端点圆
+/// 显式 visibility=hidden(不靠负坐标隐藏,overflow 可见时负坐标会被拉成横椭圆)。
+/// 返回 { coords, pts, res }。
+/// padX=8:viewBox 固定 260,而图区宽度最小只有 210px(面板 260px 档),折算后
+/// 端点距容器边 8/260*210 = 6.46px —— 必须 ≥ 高亮点半宽 4px + 1px 外环 = 5px,
+/// 否则极窄档的高亮圆环会被削平。
+function plotTimeSeries(hist, metricKey, maxVal, els, nowTs) {
+  const spec = monitorRangeSpec(currentMonitorRange());
+  const res = buildTimeAlignedSeries(hist, spec.key, metricKey, CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, maxVal, nowTs);
+  const multi = res.pts.length > 1;
+  if (els.line) els.line.setAttribute('d', multi ? res.dLine : '');
+  if (els.area) els.area.setAttribute('d', multi ? res.dArea : '');
+  if (els.pt) {
+    if (res.lastPt) {
+      els.pt.setAttribute('visibility', 'visible');
+      els.pt.setAttribute('cx', res.lastPt.x.toFixed(2));
+      els.pt.setAttribute('cy', res.lastPt.y.toFixed(2));
+    } else {
+      els.pt.setAttribute('visibility', 'hidden');
+      els.pt.setAttribute('cx', '-10');
+      els.pt.setAttribute('cy', '-10');
     }
-    return [];
   }
-  const pts = vals.length === 1 ? [vals[0], vals[0]] : vals;
-  const ceil = maxVal > 0 ? maxVal : 100;
-  const coords = pts.map((v, i) => {
-    const x = padX + (i / (pts.length - 1)) * plotW;
-    const clamped = Math.min(ceil, Math.max(0, v));
-    const y = H - padY - (clamped / ceil) * plotH;
-    return [Number(x.toFixed(1)), Number(y.toFixed(1))];
-  });
-  const { dLine } = buildSplinePath(coords, W, H);
-  const firstX = coords[0][0];
-  const lastX = coords[coords.length - 1][0];
-  const dArea = `${dLine} L ${lastX} ${H} L ${firstX} ${H} Z`;
-  if (lineEl) lineEl.setAttribute('d', dLine);
-  if (areaEl) areaEl.setAttribute('d', dArea);
-  if (ptEl) {
-    const last = coords[coords.length - 1];
-    ptEl.setAttribute('visibility', 'visible');
-    ptEl.setAttribute('cx', String(last[0]));
-    ptEl.setAttribute('cy', String(last[1]));
+  const baseY = (CHART_VIEW_H - 6).toFixed(2);
+  const setLine = (el, x1, x2, y1, y2) => {
+    if (!el) return;
+    el.setAttribute('x1', x1.toFixed(2));
+    el.setAttribute('x2', x2.toFixed(2));
+    el.setAttribute('y1', y1);
+    el.setAttribute('y2', y2);
+    el.setAttribute('visibility', 'visible');
+  };
+  const hide = (el) => { if (el) el.setAttribute('visibility', 'hidden'); };
+  if (!res.pts.length) {
+    setLine(els.rail, CHART_PAD_X, CHART_VIEW_W - CHART_PAD_X, baseY, baseY);
+    hide(els.tick);
+  } else if (res.isSparse && res.firstX > CHART_PAD_X + 4) {
+    setLine(els.rail, CHART_PAD_X, res.firstX, baseY, baseY);
+    setLine(els.tick, res.firstX, res.firstX, '6', baseY);
+  } else {
+    hide(els.rail);
+    hide(els.tick);
   }
-  // 单点也要与真实样本一一对应:曲线为了能画出线段把唯一值复制成两个点,
-  // 因此唯一物理样本落在右端末点。
-  return vals.length === 1 ? [coords[coords.length - 1]] : coords;
+  return { coords: res.pts.map((p) => [p.x, p.y]), pts: res.pts, res };
 }
 
 /* ---------------- 多主机监控:L1 总览 / L2 单机详情 ---------------- */
@@ -616,7 +685,7 @@ export function aggregateMonitoredHosts() {
       metrics: m,
       // 采样不支持的分辨率只看 metrics.supported:旧主机可能一条指标都没有
       supported: !m || m.supported !== false,
-      hist: state.metricHistory.get(metricsSession.sessionId) || { cpu: [], mem: [], rx: [], tx: [] },
+      hist: hostHistoryFor(metricsSession.sessionId),
       diagSummary: primary._diagSummary || primary.lastError || '',
       diagRaw: primary._diagRaw || primary.lastError || '',
     });
@@ -624,56 +693,177 @@ export function aggregateMonitoredHosts() {
   return hosts;
 }
 
-const MAX_HIST = 32;
-// 一条曲线的历史队列键:ts / memUsedMB 必须与 cpu 等长推进,悬停吸附索引才能
-// 同时索引到「这一帧的值」与「这一帧的时间」。
-const HIST_KEYS = ['cpu', 'mem', 'rx', 'tx', 'ts', 'memUsedMB'];
+/* ---------------- 时间范围 1h/12h/1d 与三层时序缓存(#3) ---------------- */
+
+/// 三档时间窗口的单一真值:窗口长度 / 桶粒度 / 环形上限 / 落哪一层 / 采样说明。
+/// 图例、卡片轴标、L2 标尺与裁剪上限全部从这里取 —— 渲染函数里不再另写窗口常量。
+export const MONITOR_RANGES = {
+  '1h': { key: '1h', windowMs: 3_600_000, bucketMs: 3_000, maxPts: 1200, bucketKey: 'raw3s', grainLabel: '3s 采样' },
+  '12h': { key: '12h', windowMs: 43_200_000, bucketMs: 30_000, maxPts: 1440, bucketKey: 'bucket30s', grainLabel: '30s 桶' },
+  '1d': { key: '1d', windowMs: 86_400_000, bucketMs: 300_000, maxPts: 288, bucketKey: 'bucket5m', grainLabel: '5m 桶' },
+};
+export function monitorRangeSpec(range) { return MONITOR_RANGES[range] || MONITOR_RANGES['1h']; }
+/// L1 与 L2 共用同一个全局范围态(与 monitorSort / monitorQuery 同列在 core.js)。
+export function currentMonitorRange() { return monitorRangeSpec(state.monitorRange).key; }
+export function setMonitorRange(range) {
+  if (!MONITOR_RANGES[range] || state.monitorRange === range) return;
+  state.monitorRange = range;
+  renderMonitorDrawer();
+}
+
+// 一条时序的列:值 / 时间戳 / 内存当帧读数,六列必须等长推进,否则悬停吸附
+// 会拿 A 帧的时间配 B 帧的取值。
+const SERIES_KEYS = ['cpu', 'mem', 'rx', 'tx', 'ts', 'memUsedMB'];
+export function emptyMetricSeries() { return { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] }; }
+function emptyHostHistory() {
+  return { memTotalMB: null, raw3s: emptyMetricSeries(), bucket30s: emptyMetricSeries(), bucket5m: emptyMetricSeries() };
+}
+export function isHostHistory(v) { return !!v && !Array.isArray(v) && !!(v.raw3s || v.bucket30s || v.bucket5m); }
+
+/// 主机级三层桶的 sessionId → hostKey 映射:会话关闭后仍要能定位它写过的那份历史。
+const sessionHostKeys = new Map();
+
+/// 历史键:有主机身份的会话按 hostKey 归并 —— 同一台机器的多个标签页共用一条历史,
+/// 关掉一个标签 / 重连都不丢曲线;没有 host 的会话(单测桩)退回 sessionId,否则所有
+/// 无主机会话会被塞进同一个 quick:@:22 桶里互相污染。
+export function historyKeyOf(sessionId) {
+  if (!sessionId) return '';
+  const session = state.sessions?.get?.(sessionId);
+  if (session && session.host) {
+    const key = hostKeyOf(session);
+    // 记住 sessionId → hostKey:会话关闭后 state.sessions 已经没这一条了,
+    // 清历史时还得靠这张表找回它写过的那份(否则按 sessionId 兜底会漏删)。
+    sessionHostKeys.set(sessionId, key);
+    return key;
+  }
+  return sessionHostKeys.get(sessionId) || String(sessionId);
+}
+
+/// 旧格式归一化:普通数组只存过 CPU;旧对象可能缺 ts / memUsedMB / mem / rx / tx。
+/// 缺的列一律按 cpu 长度补 null —— 六列不等长会让 append 的桶判定读到不存在的时间戳,
+/// 也会让悬停拿 A 帧的时间配 B 帧的取值。补 null 不补 0:缺帧不是「真的 0」。
+/// `_acc` 是桶内归并的样本计数,必须跟着走,否则每次采样都被当成桶内第 2 点。
+function normalizeSeries(raw) {
+  const out = emptyMetricSeries();
+  if (Array.isArray(raw)) {
+    out.cpu = raw.slice();
+    const n = out.cpu.length;
+    for (const key of ['mem', 'rx', 'tx', 'ts', 'memUsedMB']) out[key] = new Array(n).fill(null);
+    return out;
+  }
+  if (!raw || typeof raw !== 'object') return out;
+  for (const key of SERIES_KEYS) out[key] = Array.isArray(raw[key]) ? raw[key].slice() : [];
+  for (const key of SERIES_KEYS) {
+    while (out[key].length < out.cpu.length) out[key].unshift(null);
+  }
+  if (raw._acc && typeof raw._acc === 'object') out._acc = { ...raw._acc };
+  return out;
+}
+function normalizeHostHistory(raw) {
+  if (isHostHistory(raw)) {
+    return {
+      memTotalMB: raw.memTotalMB ?? null,
+      raw3s: normalizeSeries(raw.raw3s),
+      bucket30s: normalizeSeries(raw.bucket30s),
+      bucket5m: normalizeSeries(raw.bucket5m),
+    };
+  }
+  // 旧值(数组 / 扁平对象)只相当于 3s 直采这一层;另两层留给后续采样补
+  const host = emptyHostHistory();
+  host.raw3s = normalizeSeries(raw);
+  host.memTotalMB = raw && !Array.isArray(raw) ? (raw.memTotalMB ?? null) : null;
+  return host;
+}
+/// 只读取该会话所属主机的三层历史(不改写 Map);没有历史时返回空壳。
+export function hostHistoryFor(sessionId) {
+  return normalizeHostHistory(state.metricHistory.get(historyKeyOf(sessionId)));
+}
+/// 当前范围该画哪条时序:卡片与 L2 共用同一份取数逻辑。
+export function seriesForRange(hist, rangeKey) {
+  const spec = monitorRangeSpec(rangeKey);
+  if (isHostHistory(hist)) return hist[spec.bucketKey] || emptyMetricSeries();
+  return hist || emptyMetricSeries();
+}
+
+/// 把一次采样写进一层:raw3s 逐点直采(保留真实时间戳),30s / 5m 桶内按算术均值
+/// 归并(同桶只更新桶末位,跨桶才新增一点)。切范围因此不需要重采。
+function appendToSeries(series, sample, spec) {
+  const raw = spec.bucketKey === 'raw3s';
+  const bucketOf = (t) => Math.floor(t / spec.bucketMs) * spec.bucketMs;
+  const last = series.ts.length - 1;
+  // raw3s 是逐帧原始序列:同一条 ssh:metrics 只按对象身份去重(见 lastRecordedMetric),
+  // 不做桶内归并 —— 两次采样恰好落在同一个 3s 槽里也必须各留一点。
+  const sameBucket = !raw && last >= 0 && bucketOf(series.ts[last]) === bucketOf(sample.ts);
+  if (!sameBucket) {
+    series.cpu.push(sample.cpu);
+    series.mem.push(sample.mem);
+    series.rx.push(sample.rx);
+    series.tx.push(sample.tx);
+    series.ts.push(raw ? sample.ts : bucketOf(sample.ts));
+    series.memUsedMB.push(sample.memUsedMB);
+    series._acc = { n: 1 };
+    if (series.ts.length > spec.maxPts) {
+      const drop = series.ts.length - spec.maxPts;
+      for (const key of SERIES_KEYS) series[key].splice(0, drop);
+    }
+    return;
+  }
+  // 同桶归并:按桶内样本数取累计均值(不是「上一帧均值 + 新值」的二点平均,
+  // 那样第 3 点起权重就错了)。
+  const acc = series._acc && series._acc.n > 0 ? series._acc : { n: 1 };
+  const n = acc.n + 1;
+  acc.n = n;
+  series._acc = acc;
+  const mean = (arr, value) => {
+    const prev = arr[last];
+    if (value == null) return prev ?? null;
+    if (prev == null) return value;
+    return (prev * (n - 1) + value) / n;
+  };
+  series.cpu[last] = mean(series.cpu, sample.cpu);
+  series.mem[last] = mean(series.mem, sample.mem);
+  series.rx[last] = mean(series.rx, sample.rx);
+  series.tx[last] = mean(series.tx, sample.tx);
+  series.memUsedMB[last] = mean(series.memUsedMB, sample.memUsedMB);
+}
+
 // 同一条 ssh:metrics 可能既被 entry.js 的监听器入队、又被 renderMonitorBar 刷一次:
 // 按对象身份去重,避免同一个采样在曲线上画成两个点。
 const lastRecordedMetric = new Map();
 
-/// 把一次采样并入该会话的趋势队列(所有会话都要记,不只活动会话)。
+/// 把一次采样并入该主机(hostKey)的三层时序(所有会话都要记,不只活动会话)。
 export function recordSessionMetrics(sessionId, m) {
   if (!sessionId || !m) return null;
-  const prev = state.metricHistory.get(sessionId);
-  // 兼容旧格式(普通数组只存 CPU / 旧对象没有 ts、memUsedMB)
-  const hist = Array.isArray(prev)
-    ? { cpu: prev.slice(-MAX_HIST), mem: [], rx: [], tx: [], ts: [], memUsedMB: [], memTotalMB: null }
-    : {
-      cpu: [...(prev?.cpu || [])], mem: [...(prev?.mem || [])], rx: [...(prev?.rx || [])], tx: [...(prev?.tx || [])],
-      ts: [...(prev?.ts || [])], memUsedMB: [...(prev?.memUsedMB || [])], memTotalMB: prev?.memTotalMB ?? null,
-    };
-  if (m.memTotalMB != null) hist.memTotalMB = m.memTotalMB;
+  const key = historyKeyOf(sessionId);
+  const host = normalizeHostHistory(state.metricHistory.get(key));
+  if (m.memTotalMB != null) host.memTotalMB = m.memTotalMB;
   if (lastRecordedMetric.get(sessionId) !== m) {
     lastRecordedMetric.set(sessionId, m);
-    // 旧队列缺 ts / memUsedMB 时先按 cpu 长度补 null 对齐:否则时间轴与明细卡
-    // 会整体错位一格(时间戳对应到别的采样点的值)。
-    for (const key of ['ts', 'memUsedMB']) {
-      while (hist[key].length < hist.cpu.length) hist[key].unshift(null);
-    }
-    const push = (key, value) => {
-      hist[key].push(value);
-      if (hist[key].length > MAX_HIST) hist[key].splice(0, hist[key].length - MAX_HIST);
+    const sample = {
+      ts: Number.isFinite(m.ts) ? m.ts : Date.now(),
+      cpu: m.cpuPct == null ? 0 : m.cpuPct,
+      mem: m.memPct == null ? 0 : m.memPct,
+      rx: m.rxBps == null ? 0 : m.rxBps,
+      tx: m.txBps == null ? 0 : m.txBps,
+      memUsedMB: Number.isFinite(m.memUsedMB) ? m.memUsedMB : null,
     };
-    push('cpu', m.cpuPct == null ? 0 : m.cpuPct);
-    push('mem', m.memPct == null ? 0 : m.memPct);
-    push('rx', m.rxBps == null ? 0 : m.rxBps);
-    push('tx', m.txBps == null ? 0 : m.txBps);
-    push('ts', Number.isFinite(m.ts) ? m.ts : Date.now());
-    push('memUsedMB', Number.isFinite(m.memUsedMB) ? m.memUsedMB : null);
-  } else {
-    for (const key of HIST_KEYS) {
-      if (hist[key].length > MAX_HIST) hist[key] = hist[key].slice(-MAX_HIST);
-    }
+    for (const spec of Object.values(MONITOR_RANGES)) appendToSeries(host[spec.bucketKey], sample, spec);
   }
-  state.metricHistory.set(sessionId, hist);
-  return hist;
+  state.metricHistory.set(key, host);
+  // 返回值仍是「3s 直采这一条时序」:状态栏 spark 与既有调用方只读 cpu 队列
+  return host.raw3s;
 }
 
-/// 会话销毁时清掉曲线与去重条目,避免长时间开关会话留下空壳。
+/// 会话销毁时清掉曲线与去重条目:同一主机还有别的会话(多标签 / 重连中的新会话)
+/// 时保留历史 —— 关掉一个标签不该抹掉这台机器的 24h 曲线。
 export function dropSessionMetrics(sessionId) {
-  state.metricHistory.delete(sessionId);
   lastRecordedMetric.delete(sessionId);
+  const key = historyKeyOf(sessionId);
+  sessionHostKeys.delete(sessionId);
+  if (!key) return;
+  const shared = [...(state.sessions?.values?.() || [])]
+    .some((s) => s && s.sessionId !== sessionId && historyKeyOf(s.sessionId) === key);
+  if (!shared) state.metricHistory.delete(key);
 }
 
 /// 刷新右侧「监控」抽屉(E3):按聚合主机数自适应路由。
@@ -705,36 +895,213 @@ function latClass(ms) {
   return 'lat-bad';
 }
 
-/// L1 卡片内的迷你 CPU 走势线(120×22,只有一条折线 + 极淡面积,不画空网格)。
-function miniSparkSvg(hist) {
-  const CPU_MAX = 100;
-  const W = 120;
-  const H = 22;
-  const padX = 2;
-  const padY = 3;
-  const raw = (hist || []).slice(-16);
-  const vals = raw.length ? raw : [];
-  let path = '';
-  let area = '';
-  let last = null;
-  if (vals.length) {
-    const pts = vals.length === 1 ? [vals[0], vals[0]] : vals;
-    const coords = pts.map((v, i) => {
-      const x = padX + (i / (pts.length - 1)) * (W - padX * 2);
-      const clamped = Math.min(CPU_MAX, Math.max(0, v));
-      const y = H - padY - (clamped / CPU_MAX) * (H - padY * 2);
-      return [Number(x.toFixed(1)), Number(y.toFixed(1))];
-    });
-    const { dLine } = buildSplinePath(coords, W, H);
-    path = dLine;
-    area = `${dLine} L ${coords[coords.length - 1][0]} ${H} L ${coords[0][0]} ${H} Z`;
-    last = coords[coords.length - 1];
+/* ---------------- L1 迷你波形(CPU / 内存 / 网络)与轻量悬停 ---------------- */
+
+// L1 迷你图尺寸(与原型一致):CPU/内存 120×24 双列,网络 260×24 全宽。
+const L1_CELL_W = 120;
+const L1_NET_W = 260;
+const L1_H = 24;
+const L1_PAD_X = 2;
+const L1_PAD_Y = 3;
+// chartId -> 悬停快照(pts/txPts/尺寸);重绘时整体重建,不跨卡片复用
+const l1HoverStore = new Map();
+let l1HoverBound = false;
+
+function l1GradId(chartId) { return `mon-g-${String(chartId).replace(/[^a-zA-Z0-9_-]/g, '-')}`; }
+
+/// 稀疏右对齐吸附守卫(SPEC §2.3):只有指针落在真实曲线时间跨度
+/// [firstX - tol, lastX + tol] 内才允许吸附。左侧虚线空区没有样本,划过那里
+/// 强行吸到右端首点会让人误以为「那时候有数据」。L1 / L2 共用同一判定。
+export function hoverHitSpan(firstX, lastX, svgX, tol = 6) {
+  if (!Number.isFinite(firstX) || !Number.isFinite(lastX) || !Number.isFinite(svgX)) return false;
+  return svgX >= firstX - tol && svgX <= lastX + tol;
+}
+
+/// 断线保护底轨:0 点画全宽虚线;稀疏右对齐时只画 [padX, firstX] 并加起点竖标。
+function l1RailSvg(res, W, H) {
+  const baseY = (H - L1_PAD_Y).toFixed(2);
+  if (!res.pts.length) {
+    return `<line class="mon-empty-rail" x1="${L1_PAD_X}" y1="${baseY}" x2="${W - L1_PAD_X}" y2="${baseY}" />`;
   }
-  return `<svg class="mon-mini-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">`
-    + (area ? `<path fill="var(--accent)" fill-opacity="0.14" d="${area}" />` : '')
-    + (path ? `<path fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="${path}" />` : '')
-    + (last ? `<circle cx="${last[0]}" cy="${last[1]}" r="2" fill="var(--accent)" />` : '')
-    + '</svg>';
+  if (res.isSparse && res.firstX > L1_PAD_X + 4) {
+    const x = res.firstX.toFixed(2);
+    return `<line class="mon-empty-rail" x1="${L1_PAD_X}" y1="${baseY}" x2="${x}" y2="${baseY}" />`
+      + `<line class="mon-start-tick" x1="${x}" y1="${L1_PAD_Y}" x2="${x}" y2="${baseY}" />`;
+  }
+  return '';
+}
+
+/// 一张迷你波形(含 HTML 悬停层)。metricKey 为 'net' 时同时画 ↓rx / ↑tx 双线。
+/// 悬停层必须是 SVG 的兄弟节点:viewBox 用 preserveAspectRatio="none" 会被横向
+/// 拉伸,SVG 内的准星/圆点/文字会一起变形。
+function miniWaveCard(h, metricKey, labelText, valHtml) {
+  const spec = monitorRangeSpec(currentMonitorRange());
+  const isNet = metricKey === 'net';
+  const W = isNet ? L1_NET_W : L1_CELL_W;
+  const H = L1_H;
+  const series = seriesForRange(h.hist, spec.key);
+  const now = Date.now();
+  let ceil = 100;
+  if (isNet) {
+    ceil = calcNetCeiling(Math.max(
+      ...(series.rx || []).map((v) => (Number.isFinite(v) ? v : 0)),
+      ...(series.tx || []).map((v) => (Number.isFinite(v) ? v : 0)),
+    ));
+  }
+  const primary = buildTimeAlignedSeries(h.hist, spec.key, isNet ? 'rx' : metricKey, W, H, L1_PAD_X, L1_PAD_Y, ceil, now);
+  const secondary = isNet ? buildTimeAlignedSeries(h.hist, spec.key, 'tx', W, H, L1_PAD_X, L1_PAD_Y, ceil, now) : null;
+  const hasData = primary.pts.length > 0;
+  const chartId = `${h.hostKey}:${metricKey}`;
+  l1HoverStore.set(chartId, {
+    metricKey, W, H,
+    pts: primary.pts.map((p) => ({ x: p.x, y: p.y, v: p.v, ts: p.ts })),
+    txPts: secondary ? secondary.pts.map((p) => ({ x: p.x, y: p.y, v: p.v, ts: p.ts })) : null,
+  });
+
+  const cls = isNet ? 'is-rx' : metricKey === 'mem' ? 'is-mem' : 'is-cpu';
+  const gradColor = isNet ? 'var(--net-rx-color)' : metricKey === 'mem' ? 'var(--mem-color)' : 'var(--accent)';
+  const gradId = l1GradId(chartId);
+  const endPt = (res, r, extraCls) => `<circle class="mon-mini-pt ${extraCls}" cx="${res.lastPt ? res.lastPt.x.toFixed(2) : '-10'}" cy="${res.lastPt ? res.lastPt.y.toFixed(2) : '-10'}" r="${r}" visibility="${res.lastPt ? 'visible' : 'hidden'}" />`;
+
+  return `
+    <div class="mon-mini-card${isNet ? ' is-net' : ''}" data-l1-chart="${esc(chartId)}" data-mon="open-l2" data-host="${esc(h.hostKey)}">
+      <div class="mon-mini-head">
+        <span class="mon-mini-lbl">${labelText}</span>
+        ${valHtml}
+      </div>
+      <div class="mon-mini-chart-wrap" data-chart-id="${esc(chartId)}" data-has-data="${hasData}" data-hover="false">
+        <svg class="mon-mini-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="${gradColor}" stop-opacity="0.28" />
+              <stop offset="100%" stop-color="${gradColor}" stop-opacity="0.02" />
+            </linearGradient>
+          </defs>
+          ${l1RailSvg(primary, W, H)}
+          <path fill="url(#${gradId})" d="${primary.dArea}" />
+          <path class="mon-mini-line ${cls}" d="${primary.dLine}" />
+          ${endPt(primary, 2, cls)}
+          ${secondary ? `<path class="mon-mini-line is-tx" d="${secondary.dLine}" />${endPt(secondary, 1.8, 'is-tx')}` : ''}
+        </svg>
+        <div class="mon-mini-crosshair" aria-hidden="true"></div>
+        <span class="mon-mini-hdot ${cls}" data-role="hdot-main" data-visible="false" aria-hidden="true"></span>
+        ${secondary ? '<span class="mon-mini-hdot is-tx" data-role="hdot-tx" data-visible="false" aria-hidden="true"></span>' : ''}
+        <div class="mon-mini-tt" aria-hidden="true"></div>
+      </div>
+    </div>`;
+}
+
+/// L1 卡脚共用时间轴:无点 → 等待采样… + 采样说明;稀疏 → 左「已采 X · HH:mm」。
+function l1CardAxis(series, spec, nowTs) {
+  // 与 buildTimeAlignedSeries 同口径:只认窗口内 [now - windowMs, now] 的采样时刻。
+  // 环形桶容量可能按桶宽把更早的旧点也留着,不过滤会让轴标的起/终与曲线脱节。
+  const windowStart = nowTs - spec.windowMs;
+  const ts = (series.ts || []).filter((t) => Number.isFinite(t) && t >= windowStart);
+  if (!ts.length) {
+    return `<div class="mon-card-axis"><span class="mon-card-axis-start">等待采样…</span><span class="mon-card-axis-end">${spec.grainLabel}</span></div>`;
+  }
+  const startTs = ts[0];
+  const endTs = ts[ts.length - 1];
+  const spanMs = nowTs - startTs;
+  const sparse = spanMs < spec.windowMs * 0.9;
+  const left = sparse ? `已采 ${fmtSpanShort(spanMs)} · ${fmtTimeHM(startTs)}` : fmtTimeHM(startTs);
+  return `<div class="mon-card-axis"><span class="mon-card-axis-start">${left}</span><span class="mon-card-axis-end">${fmtTimeHM(endTs)}</span></div>`;
+}
+
+/// 悬停:按最近采样点吸附,准星 + 圆点 + 单行浮层(网络两行合一)。
+function applyL1Hover(wrap, ratioU) {
+  const snap = l1HoverStore.get(wrap?.dataset?.chartId);
+  if (!snap || !snap.pts.length) return false;
+  const rect = typeof wrap.getBoundingClientRect === 'function' ? wrap.getBoundingClientRect() : null;
+  const wrapW = rect?.width || 0;
+  const wrapH = rect?.height || 0;
+  if (!wrapW || !wrapH) return false;
+  const svgX = Math.max(0, Math.min(1, ratioU)) * snap.W;
+  // 稀疏态左侧空区没有样本:划过虚线底轨不吸附,直接收起(SPEC §2.3)。
+  // 容差 = 绘图区左内边距 + 6px:指针落在容器边缘(曲线端点外那一小段 padding)
+  // 仍应吸到端点,不能因为端点距边 2px 就整段失效。
+  if (!hoverHitSpan(snap.pts[0].x, snap.pts[snap.pts.length - 1].x, svgX, L1_PAD_X + 6)) {
+    hideL1Hover(wrap);
+    return false;
+  }
+  let best = null;
+  for (const pt of snap.pts) {
+    if (!best || Math.abs(pt.x - svgX) < Math.abs(best.x - svgX)) best = pt;
+  }
+  if (!best) return false;
+  const txPt = snap.txPts && snap.txPts.length ? snap.txPts.reduce((acc, pt) => (Math.abs(pt.x - best.x) < Math.abs(acc.x - best.x) ? pt : acc), snap.txPts[0]) : null;
+  const px = (best.x / snap.W) * wrapW;
+  const py = (best.y / snap.H) * wrapH;
+  wrap.dataset.hover = 'true';
+  const cross = wrap.querySelector('.mon-mini-crosshair');
+  const dot = wrap.querySelector('[data-role="hdot-main"]');
+  const dotTx = wrap.querySelector('[data-role="hdot-tx"]');
+  const tt = wrap.querySelector('.mon-mini-tt');
+  if (cross) cross.style.left = `${px.toFixed(1)}px`;
+  if (dot) {
+    dot.style.left = `${px.toFixed(1)}px`;
+    dot.style.top = `${py.toFixed(1)}px`;
+    dot.dataset.visible = 'true';
+  }
+  if (dotTx && txPt) {
+    dotTx.style.left = `${((txPt.x / snap.W) * wrapW).toFixed(1)}px`;
+    dotTx.style.top = `${((txPt.y / snap.H) * wrapH).toFixed(1)}px`;
+    dotTx.dataset.visible = 'true';
+  }
+  if (tt) {
+    const tStr = fmtTimeHM(best.ts);
+    tt.textContent = snap.metricKey === 'net'
+      ? `${tStr} · ↓${fmtBytes(best.v)} ↑${fmtBytes(txPt ? txPt.v : null)}`
+      : `${tStr} · ${fmtDrawerPct(best.v)}`;
+    tt.setAttribute('aria-hidden', 'false');
+    const tw = Number(tt.offsetWidth) || 80;
+    const GAP = 8;
+    let left = px + GAP;
+    if (left + tw > wrapW - 2) left = px - tw - GAP;
+    left = Math.max(2, Math.min(wrapW - tw - 2, left));
+    // 浮层放在图下方:向上会盖住卡头标签与瞬时读数
+    tt.style.left = `${left.toFixed(1)}px`;
+    tt.style.top = `${(wrapH + 3).toFixed(1)}px`;
+  }
+  return true;
+}
+
+function hideL1Hover(wrap) {
+  if (!wrap) return;
+  wrap.dataset.hover = 'false';
+  for (const el of wrap.querySelectorAll?.('[data-visible]') || []) el.dataset.visible = 'false';
+  const tt = wrap.querySelector('.mon-mini-tt');
+  if (tt) {
+    tt.style.left = '0px';
+    tt.style.top = '0px';
+    tt.setAttribute('aria-hidden', 'true');
+  }
+}
+
+/// 事件绑定只做一次(委托在 #rp-mon-grid 上):卡片 innerHTML 每次重绘都换新,
+/// 绑在卡片自身会随重绘丢失,而且会重复叠加监听器。
+export function bindL1WaveHover() {
+  if (l1HoverBound) return;
+  const grid = $('#rp-mon-grid');
+  if (!grid || typeof grid.addEventListener !== 'function') return;
+  l1HoverBound = true;
+  const wrapOf = (target) => (target && typeof target.closest === 'function' ? target.closest('.mon-mini-chart-wrap') : null);
+  grid.addEventListener('pointermove', (event) => {
+    const wrap = wrapOf(event.target);
+    if (!wrap || wrap.dataset.hasData !== 'true') return;
+    const rect = typeof wrap.getBoundingClientRect === 'function' ? wrap.getBoundingClientRect() : null;
+    if (!rect || !rect.width) return;
+    applyL1Hover(wrap, (event.clientX - rect.left) / rect.width);
+  });
+  grid.addEventListener('pointerout', (event) => {
+    const wrap = wrapOf(event.target);
+    if (!wrap) return;
+    if (event.relatedTarget && wrap.contains?.(event.relatedTarget)) return;
+    hideL1Hover(wrap);
+  });
+  grid.addEventListener('pointerleave', () => {
+    for (const wrap of grid.querySelectorAll?.('.mon-mini-chart-wrap') || []) hideL1Hover(wrap);
+  });
 }
 
 /// 卡片归类:在线 / 非支持 OS(降维 68px)/ 连接中 / 异常断开 / 手动断开。
@@ -760,9 +1127,20 @@ function jumpTermButton(h, { compact = false } = {}) {
 function renderOnlineCard(h) {
   const m = h.metrics || {};
   const ms = m.latencyMs;
-  const memPct = m.memPct == null ? 0 : Math.min(100, Math.max(0, m.memPct));
-  const diskPct = m.diskPct == null ? 0 : Math.min(100, Math.max(0, m.diskPct));
+  const spec = monitorRangeSpec(currentMonitorRange());
+  const series = seriesForRange(h.hist, spec.key);
+  // 当前值取「当前范围那一层」的末位:12h/1d 档就是该档最新桶的值,与曲线末点
+  // 严格对齐(卡上数字和波形末端必须是同一帧);该层还没写入时退回实时采样。
+  const lastVal = (key, fallback) => {
+    const arr = Array.isArray(series[key]) ? series[key] : [];
+    const v = arr.length ? arr[arr.length - 1] : null;
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const cpuPct = lastVal('cpu', m.cpuPct);
+  const memPctVal = lastVal('mem', m.memPct);
+  const diskPct = m.diskPct == null ? null : Math.min(100, Math.max(0, m.diskPct));
   const diskCls = m.diskPct == null ? '' : m.diskPct >= 90 ? 'hot' : m.diskPct >= 70 ? 'warn' : '';
+  const netVal = `<span class="mon-mini-net"><span class="mon-rx">↓</span>${esc(fmtBytes(lastVal('rx', m.rxBps)))}<span class="mon-tx">↑</span>${esc(fmtBytes(lastVal('tx', m.txBps)))}</span>`;
   return `
     <div class="mon-host-card" data-kind="online" data-current="${h.isCurrent}" data-host="${esc(h.hostKey)}">
       <button type="button" class="mon-host-hit" data-mon="open-l2" data-host="${esc(h.hostKey)}" aria-label="查看 ${esc(h.name)} 实时指标"></button>
@@ -774,23 +1152,21 @@ function renderOnlineCard(h) {
           <span class="mon-host-lat ${latClass(ms)}">${esc(fmtLat(ms))}</span>
           ${jumpTermButton(h)}
         </div>
-        <div class="mon-r2">
-          <span class="mon-cpu-pair"><span class="mon-k">CPU</span><span class="mon-cpu-v">${esc(fmtDrawerPct(m.cpuPct))}</span></span>
-          ${miniSparkSvg(h.hist?.cpu)}
+        <div class="mon-wave-grid">
+          ${miniWaveCard(h, 'cpu', 'CPU', `<span class="mon-mini-pct">${esc(fmtDrawerPct(cpuPct))}</span>`)}
+          ${miniWaveCard(h, 'mem', '内存', `<span class="mon-mini-pct">${esc(fmtDrawerPct(memPctVal))}</span>`)}
         </div>
-        <div class="mon-r3">
-          <div class="mon-mini-bar-col">
-            <div class="mon-mini-bar-top"><span class="mon-mini-lbl">内存</span><span class="mon-mini-pct">${esc(fmtDrawerPct(m.memPct))}</span></div>
-            <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill mem" style="width:${memPct}%"></div></div>
+        ${miniWaveCard(h, 'net', '网络', netVal)}
+        ${l1CardAxis(series, spec, Date.now())}
+        <div class="mon-r4-disk">
+          <div class="mon-r4-disk-top">
+            <span class="mon-disk-pair">
+              <span class="mon-mini-lbl">磁盘 /</span>
+              <span class="mon-disk-pct ${diskCls}">${esc(fmtDrawerPct(m.diskPct))}</span>
+            </span>
+            ${hostRightMeta(h)}
           </div>
-          <div class="mon-mini-bar-col">
-            <div class="mon-mini-bar-top"><span class="mon-mini-lbl">磁盘</span><span class="mon-mini-pct">${esc(fmtDrawerPct(m.diskPct))}</span></div>
-            <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill ${diskCls}" style="width:${diskPct}%"></div></div>
-          </div>
-        </div>
-        <div class="mon-r4">
-          <span class="mon-net-pair"><span class="mon-rx">↓</span>${esc(fmtBytes(m.rxBps))} · <span class="mon-tx">↑</span>${esc(fmtBytes(m.txBps))}</span>
-          ${hostRightMeta(h)}
+          <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill ${diskCls}" style="width:${diskPct == null ? 0 : diskPct}%"></div></div>
         </div>
       </div>
     </div>`;
@@ -884,6 +1260,39 @@ function syncSortButtons() {
   }
 }
 
+/// L1 / L2 两组分段器共用同一个 state.monitorRange:这里按当前范围统一刷 aria-pressed,
+/// 切换后两级视图永远显示同一档(不允许各画各的)。
+function syncRangeButtons() {
+  const range = currentMonitorRange();
+  const nodes = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('[data-mon-range]') : [];
+  for (const btn of nodes) btn.setAttribute('aria-pressed', String(btn.dataset.monRange === range));
+}
+
+/// 窗口说明文案(采样粒度 + 是否已采满窗口),L1 范围条与 L2 范围条共用。
+/// 只认窗口内 [now - windowMs, now] 的采样时刻,与 buildTimeAlignedSeries 同口径;
+/// 一台都还没有窗口内样本时如实说「等待采样…」,不假装实时在采。
+function windowMetaText(hosts, spec, now) {
+  let any = false;
+  let sparse = false;
+  for (const h of hosts) {
+    const ts = (seriesForRange(h.hist, spec.key).ts || []).filter((t) => Number.isFinite(t) && t >= now - spec.windowMs);
+    if (!ts.length) continue;
+    any = true;
+    if (now - ts[0] < spec.windowMs * 0.9) sparse = true;
+  }
+  if (!any) return `${spec.grainLabel} · 等待采样…`;
+  return `${spec.grainLabel} · ${sparse ? '不足窗口真实右对齐' : '实时窗口'}`;
+}
+
+/// L1 范围条右侧说明:搜索框出现时(>=5 台)这行让位给搜索,不两行叠着挤。
+function syncWindowMeta(hosts) {
+  const el = $('#rp-mon-l1-window-meta');
+  if (!el) return;
+  const spec = monitorRangeSpec(currentMonitorRange());
+  el.textContent = windowMetaText(hosts, spec, Date.now());
+  el.classList?.toggle('hidden', hosts.length >= 5);
+}
+
 function syncSearch(hosts) {
   const wrap = $('#rp-mon-search-wrap');
   const input = $('#rp-mon-search');
@@ -911,6 +1320,11 @@ function renderL1(hosts) {
   const grid = $('#rp-mon-grid');
   if (!grid) return;
   const { online, errors, manual, live } = monitorCounts(hosts);
+  syncRangeButtons();
+  syncWindowMeta(live);
+  bindL1WaveHover();
+  // 卡片重绘会换掉所有悬停节点:快照跟着重建,旧的 chartId 快照不能留
+  l1HoverStore.clear();
   const q = String(state.monitorQuery || '').trim().toLowerCase();
   const match = (h) => !q || `${h.name} ${h.addr}`.toLowerCase().includes(q);
 
@@ -947,6 +1361,8 @@ function renderMonitorEmpty() {
   $('#rp-mon-l1')?.classList?.add('hidden');
   $('#rp-mon-l2')?.classList?.remove('hidden');
   $('#rp-mon-l2-bar')?.classList?.add('hidden');
+  // 范围条也跟着收:空态没有主机可切范围,留着就是一行死控件。
+  $('#rp-mon-l2-range-bar')?.classList?.add('hidden');
   $('#rp-mon-hero')?.classList?.add('hidden');
   $('#rp-diag-card')?.classList?.add('hidden');
   $('#rp-mon-unsupported')?.classList?.add('hidden');
@@ -1039,9 +1455,8 @@ const CHART_DOM = {
 const CHART_KEYS = Object.keys(CHART_DOM);
 const CHART_VIEW_W = 260;
 const CHART_VIEW_H = 64;
-// 与 plotDrawerSeries 的 padX 必须一致:悬停吸附索引按同一套坐标换算。
+// 与 plotTimeSeries 的 padX 必须一致:稀疏底轨与起点竖标按同一套坐标画。
 const CHART_PAD_X = 8;
-const CHART_PLOT_W = CHART_VIEW_W - CHART_PAD_X * 2;
 
 // 每张图的坐标快照:{ count, ts, coords }(+ 内存当帧读数 / 网络双系列 rx,tx)
 const seriesSnapshots = new Map();
@@ -1072,20 +1487,10 @@ function hideChartHover(key) {
   }
 }
 
-/// 把一条历史队列末尾对齐到 len:源比目标长取末尾 len 项,源比目标短头部补 fill。
-/// ts / memUsedMB 必须配「这张图自己画了多少点」——旧 Array 队列升级后 cpu 被补齐到
-/// 3 帧而 mem 只有 1 帧,直接塞全局 tsHist 会让时间与取值整体错位一格。
-function tailAlign(arr, len, fill = null) {
-  if (!(len > 0)) return [];
-  const src = Array.isArray(arr) ? arr : [];
-  if (src.length >= len) return src.slice(src.length - len);
-  const head = new Array(len - src.length).fill(fill);
-  return [...head, ...src];
-}
-
-/// X 轴三档自适应:n=0 或无 ts → empty(隐藏,不伪造时间);n=1 只右端显示当前
-/// 时刻;n=2 起/止;n>=3 起/中/终(窄档由 @container 隐去中点)。
-function applyChartAxis(key, tsArr) {
+/// 三槽时间轴(与原型 renderL2AxisHtml 一致):n=0 或无 ts → empty(隐藏);
+/// n=1 只右端;n>=2 且不足一个窗口 → data-axis=two 且左槽写「不足窗口(已采 X)」;
+/// 采满窗口才 three(起/中/终,分钟精度)。
+function applyChartAxis(key, snap) {
   const dom = CHART_DOM[key];
   const axis = $(dom.axis);
   if (!axis) return;
@@ -1094,10 +1499,11 @@ function applyChartAxis(key, tsArr) {
   const endEl = $(dom.axisEnd);
   const setText = (el, txt) => { if (el) el.textContent = txt; };
   const clear = () => { setText(startEl, ''); setText(midEl, ''); setText(endEl, ''); };
-  const n = Array.isArray(tsArr) ? tsArr.length : 0;
-  const times = Array.from({ length: n }, (_, i) => fmtTimeHMS(tsArr[i]));
+  const tsArr = snap && Array.isArray(snap.ts) ? snap.ts : [];
+  const n = tsArr.length;
+  const valid = n > 0 && tsArr.some((t) => Number.isFinite(t));
 
-  if (!n || !times.some((t) => t)) {
+  if (!valid) {
     axis.dataset.axis = 'empty';
     clear();
     return;
@@ -1105,21 +1511,23 @@ function applyChartAxis(key, tsArr) {
   if (n === 1) {
     axis.dataset.axis = 'single';
     clear();
-    setText(endEl, times[0]);
+    setText(endEl, fmtTimeHMS(tsArr[0]));
     return;
   }
-  if (n === 2) {
+  const start = fmtTimeHM(tsArr[0]);
+  const mid = fmtTimeHM(tsArr[Math.floor((n - 1) / 2)]);
+  const end = fmtTimeHM(tsArr[n - 1]);
+  if (snap.sparse) {
     axis.dataset.axis = 'two';
-    clear();
-    setText(startEl, times[0]);
-    setText(endEl, times[1]);
+    setText(startEl, `不足窗口(已采 ${fmtSpanShort(snap.spanMs)}) · ${start}`);
+    setText(midEl, mid);
+    setText(endEl, end);
     return;
   }
   axis.dataset.axis = 'three';
-  // 起/中/终必须对应曲线左/中/右三个真实采样点,中点取中间样本的时刻
-  setText(startEl, times[0]);
-  setText(midEl, times[Math.floor((n - 1) / 2)]);
-  setText(endEl, times[n - 1]);
+  setText(startEl, start);
+  setText(midEl, mid);
+  setText(endEl, end);
 }
 
 /// 悬停刷新:按最近采样点吸附,画出 1px 准星 + 正圆高亮点(网络双系列同时高亮
@@ -1142,16 +1550,34 @@ function applyChartHover(key) {
     return;
   }
 
-  const n = snap.count;
-  let idx = 0;
-  if (n > 1) {
-    const u = Math.max(0, Math.min(1, (hs.clientX - rect.left) / rect.width));
-    const svgX = u * CHART_VIEW_W;
-    idx = Math.max(0, Math.min(n - 1, Math.round(((svgX - CHART_PAD_X) / CHART_PLOT_W) * (n - 1))));
+  const primaryCoords = key === 'net'
+    ? (snap.rxCoords && snap.rxCoords.length ? snap.rxCoords : snap.txCoords)
+    : snap.coords;
+  const coords = Array.isArray(primaryCoords) ? primaryCoords : [];
+  if (!coords.length) {
+    chartHoverState.delete(key);
+    hideChartHover(key);
+    return;
   }
-
-  const primaryCoords = key === 'net' ? snap.rxCoords : snap.coords;
-  const primaryPt = primaryCoords && primaryCoords[idx] ? primaryCoords[idx] : null;
+  // 右对齐后点距不再等分(稀疏时左半段根本没有点):按「最近采样点的 x」吸附,
+  // 而不是按索引比例反算 —— 后者会让高亮点整体偏左、和指针脱节。
+  const svgX = Math.max(0, Math.min(1, (hs.clientX - rect.left) / rect.width)) * CHART_VIEW_W;
+  // 稀疏态左侧空区没有样本:划过虚线底轨不吸附,直接收起(SPEC §2.3)。
+  // 容差 = 绘图区内边距 + 6px(端点距容器边 8px,容器最右一列像素仍属最后一个点)。
+  if (!hoverHitSpan(coords[0][0], coords[coords.length - 1][0], svgX, CHART_PAD_X + 6)) {
+    hideChartHover(key);
+    return;
+  }
+  let idx = 0;
+  if (coords.length > 1) {
+    let bestD = Infinity;
+    for (let i = 0; i < coords.length; i++) {
+      const d = Math.abs(coords[i][0] - svgX);
+      if (d < bestD) { bestD = d; idx = i; }
+    }
+  }
+  const n = coords.length;
+  const primaryPt = coords[idx];
   if (!primaryPt) {
     chartHoverState.delete(key);
     hideChartHover(key);
@@ -1282,44 +1708,50 @@ function clearChartHover() {
 function renderTrendCharts(host) {
   const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
   const m = host.metrics;
-  // 旧格式(普通数组只存 CPU)没有时间轴与内存当帧读数:整列按「无 ts」降级
-  const legacy = Array.isArray(host.hist);
-  const rawHist = legacy ? {} : (host.hist || {});
-  const cpuHist = (legacy ? host.hist : (rawHist.cpu || [])).slice(-24);
-  const memHist = (rawHist.mem || []).slice(-24);
-  const rxHist = (rawHist.rx || []).slice(-24);
-  const txHist = (rawHist.tx || []).slice(-24);
-  const tsHist = (rawHist.ts || []).slice(-24);
-  const memUsedHist = (rawHist.memUsedMB || []).slice(-24);
-  const memTotalMB = rawHist.memTotalMB ?? null;
+  const spec = monitorRangeSpec(currentMonitorRange());
+  // 三层桶里取当前范围那一层:切换 1h/12h/1d 只换取数,不重采、不重连。
+  const series = seriesForRange(host.hist, spec.key);
+  const now = Date.now();
+  const memTotalMB = host.hist?.memTotalMB ?? null;
+  const winVals = (pts) => pts.map((p) => p.v);
+  const winTs = (pts) => pts.map((p) => p.ts);
 
-  // 换了一台主机:旧的悬停坐标没有意义,先清干净再渲染
-  if (chartHostKey !== host.hostKey) {
+  // 换了一台主机 / 换了一档范围:旧的悬停坐标没有意义,先清干净再渲染
+  const hoverKey = `${host.hostKey}:${spec.key}`;
+  if (chartHostKey !== hoverKey) {
     chartHoverState.clear();
-    chartHostKey = host.hostKey;
+    chartHostKey = hoverKey;
   }
 
   // CPU 卡
   setText('#rp-mon-cpu-val', m ? fmtDrawerPct(m.cpuPct) : '–');
-  const cpuData = cpuHist.length && m?.cpuPct != null ? cpuHist : [];
-  if (cpuData.length) {
-    setText('#rp-mon-cpu-max', fmtDrawerPct(Math.max(...cpuData)));
-    setText('#rp-mon-cpu-avg', fmtDrawerPct(cpuData.reduce((a, b) => a + b, 0) / cpuData.length));
+  const cpu = plotTimeSeries(host.hist, 'cpu', 100, {
+    line: $('#rp-mon-cpu-line'), area: $('#rp-mon-cpu-area'), pt: $('#rp-mon-cpu-pt'),
+    rail: $('#rp-mon-cpu-rail'), tick: $('#rp-mon-cpu-tick'),
+  }, now);
+  const cpuVals = winVals(cpu.pts);
+  if (cpuVals.length) {
+    setText('#rp-mon-cpu-max', fmtDrawerPct(Math.max(...cpuVals)));
+    setText('#rp-mon-cpu-avg', fmtDrawerPct(cpuVals.reduce((a, b) => a + b, 0) / cpuVals.length));
   } else {
     setText('#rp-mon-cpu-max', '–');
     setText('#rp-mon-cpu-avg', '–');
   }
-  const cpuCoords = plotDrawerSeries(cpuData, 100, $('#rp-mon-cpu-line'), $('#rp-mon-cpu-area'), $('#rp-mon-cpu-pt'));
   seriesSnapshots.set('cpu', {
-    count: cpuData.length, vals: cpuData, ts: tailAlign(tsHist, cpuData.length), coords: cpuCoords,
+    count: cpu.pts.length, vals: cpuVals, ts: winTs(cpu.pts), coords: cpu.coords,
+    sparse: cpu.res.isSparse, spanMs: cpu.res.spanMs,
   });
 
   // 内存卡
   setText('#rp-mon-mem-val', m ? fmtDrawerPct(m.memPct) : '–');
   setText('#rp-mon-mem-det', m ? fmtMemPair(m.memUsedMB, m.memTotalMB) : '');
-  const memData = memHist.length && m?.memPct != null ? memHist : [];
-  if (memData.length) {
-    setText('#rp-mon-mem-max', fmtDrawerPct(Math.max(...memData)));
+  const mem = plotTimeSeries(host.hist, 'mem', 100, {
+    line: $('#rp-mon-mem-line'), area: $('#rp-mon-mem-area'), pt: $('#rp-mon-mem-pt'),
+    rail: $('#rp-mon-mem-rail'), tick: $('#rp-mon-mem-tick'),
+  }, now);
+  const memVals = winVals(mem.pts);
+  if (memVals.length) {
+    setText('#rp-mon-mem-max', fmtDrawerPct(Math.max(...memVals)));
     if (m.memUsedMB != null && m.memTotalMB != null) {
       const availMB = Math.max(0, m.memTotalMB - m.memUsedMB);
       setText('#rp-mon-mem-avail', m.memTotalMB >= 1024 ? `${trim1(availMB / 1024)}GB` : `${Math.round(availMB)}MB`);
@@ -1330,10 +1762,10 @@ function renderTrendCharts(host) {
     setText('#rp-mon-mem-max', '–');
     setText('#rp-mon-mem-avail', '–');
   }
-  const memCoords = plotDrawerSeries(memData, 100, $('#rp-mon-mem-line'), $('#rp-mon-mem-area'), $('#rp-mon-mem-pt'));
   seriesSnapshots.set('mem', {
-    count: memData.length, vals: memData, coords: memCoords,
-    ts: tailAlign(tsHist, memData.length), memUsedMB: tailAlign(memUsedHist, memData.length), memTotalMB,
+    count: mem.pts.length, vals: memVals, coords: mem.coords, ts: winTs(mem.pts),
+    memUsedMB: mem.pts.map((p) => p.memUsedMB), memTotalMB,
+    sparse: mem.res.isSparse, spanMs: mem.res.spanMs,
   });
 
   // 磁盘卡
@@ -1354,44 +1786,37 @@ function renderTrendCharts(host) {
     diskFill.classList.toggle('hot', pct >= 90);
   }
 
-  // 网络吞吐卡
+  // 网络吞吐卡:↓/↑ 共用同一把标尺,两条线按同一时间窗口右对齐
   setText('#rp-mon-net-rx', m ? fmtBytes(m.rxBps) : '–');
   setText('#rp-mon-net-tx', m ? fmtBytes(m.txBps) : '–');
-  const hasNet = (rxHist.length || txHist.length) && m && (m.rxBps != null || m.txBps != null);
-  let rxCoords = [];
-  let txCoords = [];
-  let rxData = [];
-  let txData = [];
-  // 明细卡用的对齐数组:整侧没有历史时补 null(显示「–」),不把补位的 0 当成
-  // 「这一帧其实是 0 B/s」。
-  let rxSeries = [];
-  let txSeries = [];
-  let netLen = 0;
-  if (hasNet) {
-    const maxRx = rxHist.length ? Math.max(...rxHist) : (m.rxBps || 0);
-    const maxTx = txHist.length ? Math.max(...txHist) : (m.txBps || 0);
-    const ceiling = calcNetCeiling(Math.max(maxRx, maxTx, m.rxBps || 0, m.txBps || 0));
-    setText('#rp-mon-net-max-rx', fmtBytes(maxRx));
-    setText('#rp-mon-net-max-tx', fmtBytes(maxTx));
+  const ceiling = calcNetCeiling(Math.max(
+    ...(series.rx || []).map((v) => (Number.isFinite(v) ? v : 0)),
+    ...(series.tx || []).map((v) => (Number.isFinite(v) ? v : 0)),
+  ));
+  const netRx = plotTimeSeries(host.hist, 'rx', ceiling, {
+    line: $('#rp-mon-net-rx-line'), area: $('#rp-mon-net-rx-area'), pt: $('#rp-mon-net-rx-pt'),
+    rail: $('#rp-mon-net-rail'), tick: $('#rp-mon-net-tick'),
+  }, now);
+  const netTx = plotTimeSeries(host.hist, 'tx', ceiling, {
+    line: $('#rp-mon-net-tx-line'), pt: $('#rp-mon-net-tx-pt'),
+  }, now);
+  if (netRx.pts.length || netTx.pts.length) {
+    setText('#rp-mon-net-max-rx', netRx.pts.length ? fmtBytes(Math.max(...winVals(netRx.pts))) : '–');
+    setText('#rp-mon-net-max-tx', netTx.pts.length ? fmtBytes(Math.max(...winVals(netTx.pts))) : '–');
     setText('#rp-mon-net-scale', `标尺 ${fmtBytes(ceiling)}`);
-    // ↓/↑ 两条历史长度可能不等(旧队列升级、只采到单侧字段):末尾对齐到长的一侧,
-    // 否则坐标数组长度被短的一侧锁死,悬停只能吸到第一个点、其余历史不可查。
-    netLen = Math.max(rxHist.length, txHist.length);
-    rxData = tailAlign(rxHist, netLen, 0);
-    txData = tailAlign(txHist, netLen, 0);
-    rxSeries = tailAlign(rxHist, netLen, null);
-    txSeries = tailAlign(txHist, netLen, null);
-    rxCoords = plotDrawerSeries(rxData, ceiling, $('#rp-mon-net-rx-line'), $('#rp-mon-net-rx-area'), $('#rp-mon-net-rx-pt'));
-    txCoords = plotDrawerSeries(txData, ceiling, $('#rp-mon-net-tx-line'), null, $('#rp-mon-net-tx-pt'));
   } else {
     setText('#rp-mon-net-max-rx', '–');
     setText('#rp-mon-net-max-tx', '–');
     setText('#rp-mon-net-scale', '标尺 –');
-    plotDrawerSeries([], 10240, $('#rp-mon-net-rx-line'), $('#rp-mon-net-rx-area'), $('#rp-mon-net-rx-pt'));
-    plotDrawerSeries([], 10240, $('#rp-mon-net-tx-line'), null, $('#rp-mon-net-tx-pt'));
   }
+  // 单侧历史(只采到 ↓ 或只采到 ↑)时,以有数据的一侧作为时间基准:
+  // 两边都空才算空态,否则悬停会锁死在空数组上、整段历史不可查。
+  const netPts = netRx.pts.length ? netRx.pts : netTx.pts;
+  const netRes = netRx.pts.length ? netRx.res : netTx.res;
   seriesSnapshots.set('net', {
-    count: netLen, rx: rxSeries, tx: txSeries, ts: tailAlign(tsHist, netLen), rxCoords, txCoords,
+    count: netPts.length, ts: winTs(netPts), rxCoords: netRx.coords, txCoords: netTx.coords,
+    rx: winVals(netRx.pts), tx: winVals(netTx.pts),
+    sparse: netRes.isSparse, spanMs: netRes.spanMs,
   });
 
   // 时间轴与可悬停标记跟着「这张图到底有没有样本点」走:空态隐藏时间刻度,
@@ -1400,9 +1825,8 @@ function renderTrendCharts(host) {
     const snap = seriesSnapshots.get(key);
     const wrap = $(CHART_DOM[key].wrap);
     if (wrap) wrap.dataset.hasData = String(!!(snap && snap.count));
-    // 时间刻度必须配这张图自己的末尾对齐 ts:旧 Array 队列升级后 cpu 3 帧而
-    // mem 只有 1 帧,塞全局 tsHist 会让刻度与曲线错位。
-    applyChartAxis(key, snap && snap.count ? snap.ts : []);
+    // 时间刻度必须配这张图自己的采样时刻(右对齐后点数与窗口一一对应)
+    applyChartAxis(key, snap || { ts: [] });
   }
 
   // 3s 新采样:曲线与快照刚更新完,就在同一同步调用栈里按保存的 clientX 重算
@@ -1531,6 +1955,10 @@ function renderL2(hosts, host) {
   // 顶栏只在 >=2 台主机时出现:1 台直落 L2 时"全部主机"没有落点
   const hasBar = hosts.length >= 2;
   $('#rp-mon-l2-bar')?.classList?.toggle('hidden', !hasBar);
+  // 时间范围分段器独立成行(不随顶栏隐藏):单主机时 L2 也必须能切 1h/12h/1d
+  $('#rp-mon-l2-range-bar')?.classList?.remove('hidden');
+  syncRangeButtons();
+  setText('#rp-mon-l2-window-meta', windowMetaText(host.hist ? [host] : [], monitorRangeSpec(currentMonitorRange()), Date.now()));
   if (!hasBar) { closeSwitcher(); } else {
     setText('#rp-mon-back-lbl', `全部主机 (${hosts.length})`);
     renderSwitcher(hosts, host);
