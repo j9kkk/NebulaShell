@@ -385,6 +385,25 @@ async function main() {
     return { count: document.querySelectorAll('#term-custom-grid .term-custom-card').length, text: card ? card.textContent : '' };
   });
   check('自定义主题出现在列表且可重命名', named.count === 1 && named.text.includes('夜航测试'), named.text.slice(0, 40));
+
+  // 新建:空白主题 + 直接进编辑器;删除:mini 按钮清掉它(不动已命名的自定义主题)
+  await page.locator('#btn-palette-new').click();
+  await page.waitForTimeout(240);
+  const created = await page.evaluate(() => ({
+    count: document.querySelectorAll('#term-custom-grid .term-custom-card').length,
+    editorOpen: !document.querySelector('#term-theme-editor').classList.contains('hidden'),
+    name: document.querySelector('#term-custom-name')?.value || '',
+  }));
+  check('新建主题进列表并打开编辑器', created.count === 2 && created.editorOpen && created.name.length > 0, JSON.stringify(created));
+  const deleted = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('#term-custom-grid .term-custom-card')];
+    const target = cards[cards.length - 1];
+    const id = target.dataset.customId;
+    target.querySelector('[data-del-custom]').click();
+    return { left: document.querySelectorAll('#term-custom-grid .term-custom-card').length, gone: id, names: [...document.querySelectorAll('#term-custom-grid .term-custom-card')].map((c) => c.textContent.trim().slice(0, 12)) };
+  });
+  await page.waitForTimeout(200);
+  check('删除自定义主题生效且保留其余主题', deleted.left === 1 && deleted.names.some((n) => n.includes('夜航测试')), JSON.stringify(deleted));
   await snap('03-editor-custom');
 
   // ---- 4. 导入导出 ----
