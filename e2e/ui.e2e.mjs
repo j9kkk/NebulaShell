@@ -2829,10 +2829,18 @@ async function main() {
   check('T54e-2 目录删除确认文案警示连同内容删除,不再要求目录为空',
     rmDirMsg.includes('rmroot') && rmDirMsg.includes('连同其全部内容删除') && !rmDirMsg.includes('必须为空'), rmDirMsg);
   await evalJs(`window.__nbTest.confirmClickOk(); return 1`);
-  // 删除成功后刷新,rmroot 从列表消失(等待列表变化,超时即失败)
+  // 删除成功后 `removeEntry` 走 loadFileDir(force) 刷新(见 src/modules/sftp.js
+  // removeEntry 末尾):该函数先把 .file-list 清成「加载中…」(names 暂时为空),
+  // 再回填。只等 names 不含 'rmroot' 会在空列表窗口 0ms 判定通过,随后读到
+  // names=[] 误报「其余文件丢了」—— 必须等这次加载结束(非 loading 且列表非空)
+  // 才判定 rmroot 是否消失。
   let rmrootGone = false;
   try {
-    await waitEval(`return String(window.__nbTest.filePanel(0).names.includes('rmroot'))`, 'false', 25000);
+    await waitEval(`return (function () {
+      const p = window.__nbTest.filePanel(0);
+      if (!p || p.loading || !p.names.length) return 'L' + (p ? String(p.loading) + '/' + p.names.length : 'null');
+      return p.names.includes('rmroot') ? 'STILL' : 'GONE';
+    })()`, 'GONE', 25000);
     rmrootGone = true;
   } catch { rmrootGone = false; }
   const namesAfter = asObj(await evalJs(`return JSON.stringify(window.__nbTest.filePanel(0).names)`));
@@ -2970,19 +2978,36 @@ async function main() {
 
   // FM5c 冲突覆盖:再拖 copy-src.txt → 选「覆盖」→ posix-rename 原子替换,
   // 目标文件时间更新(此前普通 RENAME 遇已存在目标被 OpenSSH 拒绝,
-  // 任务报「发布 xxx 失败: Failure」且目标文件未变)
+  // 任务报「发布 xxx 失败:Failure」且目标文件未变)
+  // 判据必须锚定「本次新增任务」:任务中心 tasks.unshift,新任务恒在索引 0;
+  // 前序 FM3/FM5b 已留下多条「已完成」行,按「任意一行含已完成」判定会在点击
+  // 覆盖后 0ms 早退到旧任务上。任务进入终态的同帧还会触发 refreshFilePanesFor →
+  // loadFileDir(force),先把 .file-list 清成「加载中…」再回填 —— 必须等这次
+  // 加载结束(!loading 且 names 非空)再读目标列表,否则读到空列表窗口。
+  const prevTasks = Number(await evalJs(`return String(window.__nbTest.fileTasks().tasks.length)`));
   await evalJs(`window.__nbTest.fileDragTo('copy-src.txt', 'pane:1'); return 1`);
   await waitEval(`return String(document.querySelector('#copy-conflict-dialog:not(.hidden)') !== null)`, 'true', 20000);
   await evalJs(`[...document.querySelectorAll('#copy-conflict-dialog .modal-foot .btn')].find((b) => b.textContent.includes('覆盖')).click(); return 1`);
-  await waitEval(`return (function(){ const rows = [...document.querySelectorAll('#file-task-list .fp-task')]; return rows.some((r) => r.querySelector('.fp-task-dot')?.title === '已完成') ? 'DONE' : 'WAIT'; })()`, 'DONE', 30000);
+  // 先等本次任务落定(终态含失败/取消),再断言必须是「已完成」:失败时用例带上
+  // 真实阶段立即失败,而不是等 30s 超时后只剩一句空列表。
+  await waitEval(`return (function () {
+    const ts = window.__nbTest.fileTasks().tasks;
+    if (ts.length <= ${prevTasks} || !ts[0]) return 'N' + ts.length;
+    const stage = ts[0].stage;
+    if (!['已完成', '完成(有跳过)', '部分完成', '失败', '已取消', '已中断'].includes(stage)) return 'R' + stage;
+    const p = window.__nbTest.filePanel(1);
+    if (!p || p.loading || !p.names.length) return 'L' + (p ? String(p.loading) + '/' + p.names.length : 'null');
+    return 'DONE';
+  })()`, 'DONE', 40000);
   const fm5c = asObj(await evalJs(`return JSON.stringify({
     tasks: window.__nbTest.fileTasks().tasks,
     names: window.__nbTest.filePanel(1).names,
+    prevTasks: ${prevTasks},
   })`));
-  const fm5cDone = (fm5c.tasks || []).find((x) => x.stage === '已完成' || x.stage === '失败');
   check('FM5c 冲突覆盖发布成功(无 Failure,目标列表仍含该文件)',
-    fm5cDone && fm5cDone.stage === '已完成' && (fm5c.names || []).includes('copy-src.txt'),
-    JSON.stringify(fm5c));
+    fm5c.tasks.length > fm5c.prevTasks && fm5c.tasks[0].stage === '已完成'
+      && (fm5c.names || []).includes('copy-src.txt'),
+    JSON.stringify({ prev: fm5c.prevTasks, task0: fm5c.tasks[0], names: fm5c.names }));
 
   // FM6 收尾:右下角「清除所有任务」一键清空 → 状态栏任务入口隐藏;
   // 关闭第二个文件分屏 → 布局自动回填,屏0 浏览状态保留
