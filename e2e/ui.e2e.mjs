@@ -4546,7 +4546,7 @@ async function main() {
     JSON.stringify(sbProbe),
   );
 
-  // T49b 延迟槽在各宽度档不被裁:'999ms' 是 #mon-lat 定宽槽(42px)的极端载荷,
+  // T49b 延迟槽在各宽度档不被裁:'999ms' 是 #mon-lat 定长槽(5.2ch,见 style.css)的极端载荷,
   // 曾在 14 寸收窄窗口下被槽位 overflow:hidden 裁掉 'ms' 尾巴 —— 容器级检查
   // (monClip)看不到槽内裁切,必须量元素自身的 scrollWidth。
   const latProbe = asObj(await evalJs(`return JSON.stringify(${JSON.stringify(sbWidths)}.map((w) => {
