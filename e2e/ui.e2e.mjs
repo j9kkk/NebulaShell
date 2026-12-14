@@ -4406,12 +4406,34 @@ async function main() {
 
   await evalJs(`document.querySelector('#rail-ai').click(); return 1`);
 
-  // 交互动效:#ctx-menu 是瞬态面板,不做入场动画(瞬时弹出,避免与会话抽屉/弹窗的
-  // 动效层级混淆);带入场动效的表面是会话抽屉(ai-drawer → drawer-in-right)。
-  // 同时必须存在 prefers-reduced-motion 兜底(无障碍)。
+  // #rail-ai 是 AI 面板开关:展开时面板 onShown 会异步把 #ai-messages 滚到底,
+  // 而 core.js:1318 在捕获阶段监听 scroll —— 任何滚动都会 closeCtxMenu()。
+  // 若开完面板立刻开标签菜单,#ctx-menu 会被这次异步 scroll 关掉,下一帧读到的
+  // 是 hidden(display:none)态的 animationName='none'(假结果)。
+  // 先把面板首帧滚动等落定(连续两次采样 scrollTop 一致),再开菜单。
+  await sleep(80);
+  const aiPanelShown = await evalJs(`return !document.querySelector('#ai-panel').classList.contains('hidden')`);
+  if (aiPanelShown) {
+    let prevTop = null;
+    let settled = false;
+    for (let i = 0; i < 40 && !settled; i++) {
+      const top = Number(await evalJs(`const b = document.querySelector('#ai-messages'); return b ? b.scrollTop : -1`));
+      settled = prevTop !== null && top === prevTop;
+      prevTop = top;
+      if (!settled) await sleep(120);
+    }
+    if (!settled) throw new Error('AI 面板首帧滚动未落定(40 次采样 scrollTop 仍在变)');
+    await sleep(160); // 越过最后一次 scroll 事件的派发窗口
+  }
+
+  // 交互动效:#ctx-menu 打开态带 pop-in 入场动效(style.css #ctx-menu:not(.hidden));
+  // 会话抽屉带 drawer-in-right。两者都必须有 prefers-reduced-motion 兜底(无障碍)。
   await openTabMenu();
   const anim = asObj(await evalJs(`return JSON.stringify((() => {
-    const menuAnim = getComputedStyle(document.querySelector('#ctx-menu')).animationName;
+    const menu = document.querySelector('#ctx-menu');
+    // 菜单必须仍处于打开态:若被 scroll 竞争误关,计算值会退化成 display:none 的 'none'
+    const menuOpen = !menu.classList.contains('hidden') && menu.getClientRects().length > 0;
+    const menuAnim = getComputedStyle(menu).animationName;
     // 抽屉平时 hidden(display:none 不产生动画名):临时摘掉 hidden 量计算值,量完还原
     const drawer = document.querySelector('#ai-drawer');
     const wasHidden = drawer.classList.contains('hidden');
@@ -4422,12 +4444,12 @@ async function main() {
     for (const s of document.styleSheets) {
       try { if ([...s.cssRules].some((r) => r.conditionText && r.conditionText.includes('prefers-reduced-motion'))) reduced = true; } catch { /* ignore */ }
     }
-    return { menuAnim, drawerAnim, reduced };
+    return { menuOpen, menuAnim, drawerAnim, reduced };
   })())`));
   check(
-    'T47 瞬态菜单无入场动画,会话抽屉等表面有入场动效且全局尊重 prefers-reduced-motion',
-    anim.menuAnim === 'none' && anim.drawerAnim === 'drawer-in-right' && anim.reduced === true,
-    JSON.stringify(anim),
+    'T47 标签菜单打开态带 pop-in 入场动效,会话抽屉 drawer-in-right,全局尊重 prefers-reduced-motion',
+    anim.menuOpen && anim.menuAnim === 'pop-in' && anim.drawerAnim === 'drawer-in-right' && anim.reduced === true,
+    JSON.stringify({ ...anim, aiPanelShown }),
   );
   await focusedKey('Escape');
 
