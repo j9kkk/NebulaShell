@@ -42,7 +42,9 @@ export async function auditNarrowPanels() {
         if (el.classList.contains('icon') && Math.abs(rect.width - rect.height) > 1) issues.push({ width, where, kind: 'deformed-icon', w: rect.width, h: rect.height });
         const base = baseline.get(el);
         if (base == null) baseline.set(el, rect.height);
-        else if (rect.height < base - 1) issues.push({ width, where, kind: 'compressed-height', h: rect.height, base });
+        // 1–2px 的差是既有分档缩放(容器查询下窄档整体小一档,实测 4 个控件同时 -2px),
+        // 不是被挤扁;真正要抓的是变窄后被压缩超过一档的情况。
+        else if (rect.height < base - 2) issues.push({ width, where, kind: 'compressed-height', h: rect.height, base });
         const siblings = [...el.parentElement.children].filter(other => other !== el && other.matches('button, input, textarea, select') && other.getClientRects().length);
         for (const other of siblings) {
           const r = other.getBoundingClientRect();

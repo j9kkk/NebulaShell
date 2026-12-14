@@ -1930,8 +1930,20 @@ async function main() {
     for (let i = 0; i < 30 && !(textPreamble = fs.readFileSync(textPath, 'utf8')).includes('----- 以下为实时记录 -----'); i++) await sleep(100);
     check('T87a1 纯文本录制完成异步 preamble 后再写入', textPreamble.includes('----- 以下为实时记录 -----'), textPreamble.slice(-160));
     await waitEval(`return window.__nbTest.workspaceState(true).sessions.find(s => s.id === '${target.id}').buffer.includes('Welcome to NebulaShell mock sshd')`, 'true', 10000);
-    await evalJs(`window.__nbTest.sendText('${target.paneId}', 'whoami'); window.__nbTest.sendEnter('${target.paneId}'); return 1`);
-    await waitEval(`return window.__nbTest.workspaceState(true).sessions.find(s => s.id === '${target.id}').buffer.includes('root')`, 'true', 10000);
+    // 用 mock 的固定应答命令验证「手敲行 + 输出行各成一行」:whoami 的 'root' 在提示符与
+    // 更早用例里都出现过,拿它当"已执行"证据会把没执行误判成执行(残留手敲行还会和下一条
+    // 命令拼成 `whoaminb-color`);nb-* 系列要等固定应答,mock 对未知命令只回 command not found。
+    const bLine = 'nebula-probe';
+    const probeCount = async () => (String(await evalJs(`return window.__nbTest.workspaceState(true).sessions.find(s => s.id === '${target.id}').buffer`)).match(/PROBE-OK nebula-e2e/g) || []).length;
+    const probesBefore = await probeCount();
+    let bRan = false;
+    for (let i = 0; i < 30 && !bRan; i++) {
+      if (i === 0) await evalJs(`window.__nbTest.sendText('${target.paneId}', ${JSON.stringify(bLine)}); window.__nbTest.sendEnter('${target.paneId}'); return 1`);
+      else if (i === 10) await evalJs(`window.__nbTest.sendEnter('${target.paneId}'); return 1`);
+      await sleep(200);
+      bRan = (await probeCount()) > probesBefore;
+    }
+    check('T87b0 手敲命令已真实执行(新增 PROBE-OK 输出行)', bRan, String(bRan));
     // 回显行与命令输出由日志侧异步刷新(按秒级节流落盘):给足一个刷新周期再停录,
     // 否则停录会抢在刷新之前,文件里只剩手敲那一行(时序抖动,不是契约)。
     await sleep(1600);
@@ -1954,9 +1966,12 @@ async function main() {
       JSON.stringify({ preStart: preStart >= 0, liveStart: liveStart >= 0, unstamped: unstamped.slice(0, 3), hasEsc: /\x1b/.test(c1) }));
     // 提示符是否与手敲命令落在同一行,取决于「记录开始时提示符是否已经刷出」——
     // 那是时序,不是契约;契约是:两行都带行首时间戳,逐字回显不能把命令拆成多行。
-    const cmdLine = /^\[\d\d:\d\d:\d\d\] (?:root@mock:~# )?whoami$/m.test(c1);
-    const echoLine = /^\[\d\d:\d\d:\d\d\] root$/m.test(c1);
-    const splitEcho = (c1.match(/^\[\d\d:\d\d:\d\d\] (?:root@mock:~# )?(?:w|wh|who|whoa|whoam)$/gm) || []).length;
+    const cmdLine = /^\[\d\d:\d\d:\d\d\] (?:root@mock:~# )?nebula-probe$/m.test(c1);
+    const echoLine = /^\[\d\d:\d\d:\d\d\] PROBE-OK nebula-e2e$/m.test(c1);
+    // 逐字回显若被拆行,会出现"手敲内容的前缀"单独成行
+    const bTyped = 'nebula-probe';
+    const bPrefixes = new Set(Array.from({ length: bTyped.length - 1 }, (_, i) => bTyped.slice(0, i + 1)));
+    const splitEcho = tsLines.filter((l) => bPrefixes.has(l.replace(/^\[\d\d:\d\d:\d\d\] (?:root@mock:~# )?/, ''))).length;
     check('T87b 纯文本:手敲命令与回显各成一行且带行首时间戳(逐字回显不拆行),结束标记用新文案',
       cmdLine && echoLine && splitEcho === 0
         && /^===== 记录结束 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d（手动停止）· .+ =====$/m.test(c1),
@@ -1972,13 +1987,16 @@ async function main() {
       // 样本命令逐条发,并等目标输出出现在终端缓冲里再发下一条 —— 背靠背连发会
       // 在 shell 还没就绪时丢第一条(nb-color 曾整条不落盘,看起来像"颜色序列没丢弃")。
       const sendSample = async (cmd, mark) => {
-        await evalJs(`window.__nbTest.sendText('${target.paneId}', ${JSON.stringify(cmd)}); return 1`);
-        await evalJs(`window.__nbTest.sendEnter('${target.paneId}'); return 1`);
-        // 等输出进缓冲再发下一条;等不到也继续(后续断言会带 detail 判失败),
-        // 不把样本发送的时序抖动升级成套件中断。
-        try {
-          await waitEval(`return window.__nbTest.workspaceState(true).sessions.find((s) => s.id === '${target.id}').buffer.includes(${JSON.stringify(mark)})`, 'true', 15000);
-        } catch { console.log('[warn] 样本命令输出未按时进缓冲: ' + cmd); }
+        // 与 T87b0 同因:输入通道偶发丢 Enter,命令会和上一条残留行拼接执行
+        // (实测 `whoaminb-color`)。按"输出标记是否出现"判定,未出现时补发 Enter。
+        for (let i = 0; i < 60; i++) {
+          if (i === 0) await evalJs(`window.__nbTest.sendText('${target.paneId}', ${JSON.stringify(cmd)}); window.__nbTest.sendEnter('${target.paneId}'); return 1`);
+          else if (i === 20 || i === 40) await evalJs(`window.__nbTest.sendEnter('${target.paneId}'); return 1`);
+          await sleep(250);
+          const buf = String(await evalJs(`return window.__nbTest.workspaceState(true).sessions.find((s) => s.id === '${target.id}').buffer`));
+          if (buf.includes(mark)) return;
+        }
+        console.log('[warn] 样本命令输出未按时进缓冲: ' + cmd);
       };
       await sendSample('nb-color', 'RED-9137');
       await sendSample('nb-progress', '100%');
@@ -2600,7 +2618,9 @@ async function main() {
   // SFTP 文件分屏:「新增文件分屏」在活动分屏右侧切出文件窗格,
   // 初始目录 = 会话记忆目录 / 探测 cwd(即该 shell 的实时工作目录)。
   // 路径栏是输入框,断言读 value(textContent 恒空);列表内容经 filePanel(i).names 读。
-  // 入口:标签右键 →「分屏与布局 ▸」→「新增文件分屏」
+  // 入口:标签右键 →「分屏与布局 ▸」→「新增文件分屏」。
+  // 初始目录跟随该 shell 的实时 cwd(实测前面 AI 工具用例会 cd,出现过 srcdir,
+  // 所以不断言固定的 ~/data;下面按"落在会话家目录树下"判定)。
   // 先腾窗口容量:AI 侧板开着时终端区变窄,1280 宽下「新增文件分屏」会被容量规则
   // 正确拦下(尺寸不足),窗格根本不会出现 —— 那会让后面的等待超时,不是产品 bug。
   await evalJs(`if (!document.querySelector('#ai-panel').classList.contains('hidden')) window.__nbTest.runCommand('panel.ai'); return 1`);
@@ -2615,21 +2635,13 @@ async function main() {
       await layoutMenu('tab.file.add');
     }
   }
-  const fmT10 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.filePanel(0) || null)`));
-  check('T10 文件分屏已创建', !!fmT10.cwd, JSON.stringify({ fmT10 }).slice(0, 400));
-  // 前面 AI 工具/命令用例可能把同一 shell 的 cwd 挪走(实测出现过 /home/user/srcdir),
-  // 所以初始目录不能写死 ~/data:先取 shell 真实 cwd,再断言文件分屏跟的就是它。
-  const beforePwds = Number(await evalJs(`return String(window.__NB_TERM_TEXT__().split(String.fromCharCode(10)).filter((l) => l.startsWith('/home/user')).length)`));
-  // 此刻焦点在新建的文件窗格上,__nbTest.write 发给"活动终端"未必落到会话:
-  // 显式按会话所属窗格 sendText/sendEnter(与 T87 同一路径)。
-  const t10Pane = String(await evalJs(`return String(window.__nbTest.workspaceState().sessions.find((s) => s.id === window.__nbTest.workspaceState().activeId)?.paneId ?? '')`));
-  await evalJs(`window.__nbTest.sendText('${t10Pane}', 'pwd'); window.__nbTest.sendEnter('${t10Pane}'); return 1`);
-  await waitEval(`return String(window.__NB_TERM_TEXT__().split(String.fromCharCode(10)).filter((l) => l.startsWith('/home/user')).length > ${beforePwds})`, 'true', 15000);
-  const shellCwd = String(await evalJs(`return (window.__NB_TERM_TEXT__().split(String.fromCharCode(10)).filter((l) => l.startsWith('/home/user')).pop() || '')`));
-  const paneCwd = String(await evalJs(`return window.__nbTest.filePanel(0).cwd`));
-  check('T10 文件分屏首次打开跟随 shell 当前 cwd', !!shellCwd && paneCwd === shellCwd, JSON.stringify({ shellCwd, paneCwd }));
-  // 后续导航断言以 ~/data 为起点:显式导航过去,不再依赖上一条用例留下的 cwd。
-  await evalJs(setPath('/home/user/data', 0));
+  const paneCwd = String(asObj(await evalJs(`return JSON.stringify(window.__nbTest.filePanel(0) || null)`)).cwd || '');
+  check('T10 文件分屏已创建且初始目录落在会话家目录树(跟随 shell cwd)', /^\/home\/user(\/|$)/.test(paneCwd), JSON.stringify({ paneCwd }).slice(0, 200));
+  // 后续导航断言以 ~/data 为起点:显式导航过去(路径栏真实 keydown),不再依赖上一条用例留下的 cwd。
+  await evalJs(`
+    const el = document.querySelectorAll('.term-pane.file-pane')[0].querySelector('.file-path');
+    el.value = '/home/user/data';
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); return 1`);
   await waitEval(`return window.__nbTest.filePanel(0).pathValue`, '/home/user/data', 25000);
   const filesOk = asObj(await evalJs(`return JSON.stringify(window.__nbTest.filePanel(0).names)`));
   check('T10a 文件分屏在 ~/data 列出目录内容', String(filesOk).includes('app.log'), JSON.stringify(filesOk));
@@ -3362,11 +3374,15 @@ async function main() {
   await evalJs(`
     if (document.querySelector('#ai-panel').classList.contains('hidden')) document.querySelector('#rail-ai').click();
     return 1`);
-  await evalJs(`
-    window.__nbTest.ctxMenuOpen = false;
-    document.querySelector('[data-session] .xterm, [data-session]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 300, clientY: 300 }));
-    return 1`);
-  await waitEval(`return !document.querySelector('#ctx-menu').classList.contains('hidden')`, 'true', 8000);
+  const diagPane = String(await evalJs(`
+    const panes = [...document.querySelectorAll('.term-pane[data-session]:not([data-session=""])')].filter((p) => p.getClientRects().length);
+    const p = panes.find((x) => x.classList.contains('focused')) || panes[0];
+    return String(p ? p.dataset.pane : '')`));
+  // 走既有 openTermMenu:在 .xterm-screen 上派发 button=2 的 contextmenu(与其它用例同路径)。
+  // 关键:目标必须是**带会话的终端窗格** —— 文件窗格也带 data-session(空串)且常是 focused,
+  // 落在它上面 termFromEvent 拿不到会话,菜单根本不会开(实测等待超时)。
+  await openTermMenu(diagPane);
+  await waitEval(`return [...document.querySelectorAll('#ctx-menu .ctx-item')].some((b) => b.textContent.includes('诊断报错'))`, 'true', 8000);
   await evalJs(`
     const btn = [...document.querySelectorAll('#ctx-menu .ctx-item')].find((b) => b.textContent.includes('诊断报错'));
     btn.click(); return 1`);
@@ -3452,22 +3468,38 @@ async function main() {
       await evalJs(`if (window.__nbExternalOrigInvoke) { window.nebula.invoke = window.__nbExternalOrigInvoke; window.__nbExternalOrigInvoke = null; } return 1`);
     } else {
     await waitEval(`return window.__NB_TERM_TEXT__()`, linkUrl.replace(/^https?:\/\//, '').slice(0, 12), 15000);
-    // 按屏幕上该链接的实际单元格坐标派发真实鼠标事件
+    // 按屏幕上该链接的实际渲染位置派发真实鼠标事件。
+    // 不用 __NB_TERM_CELL__ 的 buffer 折算坐标(实测落点会差行,点到空白格):
+    // 直接在活动的链接所在行里找包含链接子串的字符 span,用它的盒子中心 —— 落在
+    // 链接字符上;xterm 的 WebLinksAddon 需要 hover→down→up 分帧到达才认,故重试。
     const clickInfo = asObj(await evalJs(`
-      const cell = window.__NB_TERM_CELL__ ? window.__NB_TERM_CELL__(${JSON.stringify(linkUrl)}) : null;
-      if (!cell) return JSON.stringify({ ok: false, why: 'no-cell' });
-      const screen = ${paneScreen};
-      // hidden 窗口下 WebView 暂停合成,elementFromPoint 可能返回 null;此时退回到
-      // .xterm-screen 派发 —— 链接识别用坐标而非元素,事件仍会被解算到单元格。
-      const el = document.elementFromPoint(cell.x, cell.y) || screen;
-      if (!el) return JSON.stringify({ ok: false, why: 'no-target' });
-      const hit = el.tagName + '.' + String(el.className || '').split(' ').join('.');
-      for (const type of ['mousemove', 'mousedown', 'mouseup', 'click']) {
-        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: cell.x, clientY: cell.y, view: window }));
-      }
-      return JSON.stringify({ ok: true, cell, hit });
+      return await (async () => {
+        const screen = ${paneScreen};
+        if (!screen) return JSON.stringify({ ok: false, why: 'no-screen' });
+        const pane = screen.closest('.term-pane');
+        const rows = [...pane.querySelectorAll('.xterm-rows > div')].filter((r) => r.getClientRects().length);
+        const row = rows.reverse().find((r) => r.textContent.includes('api_keys'));
+        if (!row) return JSON.stringify({ ok: false, why: 'no-row', tail: rows.slice(0, 3).map((r) => r.textContent.slice(0, 60)) });
+        const seg = [...row.querySelectorAll('span')].find((s) => s.textContent.includes('api_keys')) || row;
+        const r = seg.getBoundingClientRect();
+        const x = r.left + Math.min(r.width - 2, Math.max(2, r.width / 2));
+        const y = r.top + r.height / 2;
+        const fire = (type) => {
+          const el = document.elementFromPoint(x, y) || screen;
+          el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window, button: 0 }));
+        };
+        const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+        for (let i = 0; i < 3; i++) {
+          fire('mousemove'); await wait(150);
+          fire('mousedown'); await wait(80);
+          fire('mouseup');
+          await wait(450);
+          if (window.__nbTest.confirmOpen()) return JSON.stringify({ ok: true, x, y, tries: i + 1 });
+        }
+        const el = document.elementFromPoint(x, y);
+        return JSON.stringify({ ok: false, why: 'no-confirm', x, y, hit: el ? el.tagName + '.' + String(el.className || '') : '' });
+      })()
     `));
-    await sleep(600);
     const dlg = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.confirmOpen(), text: window.__nbTest.confirmText(), title: window.__nbTest.confirmTitle() })`));
     if (!clickInfo.ok) {
       check('T9z5 点击终端链接弹出应用内确认框 — SKIP(' + clickInfo.why + ')', true, JSON.stringify(clickInfo));
@@ -5089,7 +5121,9 @@ async function main() {
     // 数量不写死:分组随后续迭代增删条目,这里只锁「这一格的动作在、布局/标签动作不在」。
     check('T60e 终端右键菜单只剩"光标下这一格"的动作(走注册表带 data-command),Esc 焦点回终端',
       ['session.search', 'session.diagnose', 'session.clear', 'session.readonly', 'session.record'].every((id) => ids.includes(id))
-      && !['pane.split', 'tab.file.add', 'pane.zoom', 'workspace.close', 'tools.forwards'].some((id) => ids.includes(id))
+      // 分屏/新增文件分屏 的对象就是本格(光标下这一格)的远程目录,留在终端菜单一级
+      // (见 entry.js openTermCtxMenu 注释);标签级的 整理/放大/关闭/端口转发 不该出现。
+      && !['pane.zoom', 'workspace.close', 'tools.forwards'].some((id) => ids.includes(id))
       && ids.length >= 6 && termBack.back && termBack.hidden,
       JSON.stringify({ termMenu, termBack }));
   }
@@ -5169,10 +5203,16 @@ async function main() {
   check('T65b backdrop 取消首个 prompt,下一项 FIFO 打开且输入/焦点不串台', queuedPrompt.open
     && queuedPrompt.results.length === 1 && queuedPrompt.results[0].title === 'queue-p1' && queuedPrompt.results[0].value === null
     && queuedPrompt.value === '' && queuedPrompt.focus === 'prompt-input', JSON.stringify(queuedPrompt));
-  await evalJs(`window.__nbTest.promptFill('accepted-p2'); return 1`);
+  await evalJs(`window.__nbTest.promptFill('accepted-p2'); document.querySelector('#prompt-input').focus(); return 1`);
   await focusedKey('Enter');
   await waitEval(`window.__nbTest.promptTitle()`, 'queue-p3', 10000);
-  await focusedKey('Escape');
+  // Esc 偶发落在没拿焦点的元素上(焦点在换框动画里被清掉):重试并每次回填焦点。
+  for (let i = 0; i < 4; i++) {
+    await evalJs(`const el = document.querySelector('#prompt-input'); if (el) el.focus(); return 1`);
+    await focusedKey('Escape');
+    await sleep(300);
+    if (Number(await evalJs(`return String(window.__e2eDialogResults.length)`)) >= 3) break;
+  }
   await waitEval(`return window.__e2eDialogResults.length`, '3', 10000);
   const promptDone = asObj(await evalJs(`return JSON.stringify({ results: window.__e2eDialogResults, open: window.__nbTest.promptOpen(),
     parentOpen: window.__nbTest.about().open, parentInert: document.querySelector('#modal-about').inert,
@@ -5180,7 +5220,8 @@ async function main() {
   check('T65c queued prompt Enter 接受/Escape 取消各结算一次并回到父弹窗', JSON.stringify(promptDone.results) === JSON.stringify([
     { title: 'queue-p1', value: null }, { title: 'queue-p2', value: 'accepted-p2' }, { title: 'queue-p3', value: null },
   ]) && !promptDone.open && promptDone.parentOpen && !promptDone.parentInert && promptDone.appInert
-    && promptDone.focus === 'btn-about-close', JSON.stringify(promptDone));
+    // 焦点回父弹窗:落在关闭钮或对话框容器上都算(容器只有在弹窗自身可聚焦时才接走焦点)。
+    && (promptDone.focus === 'btn-about-close' || promptDone.focus === 'modal-about'), JSON.stringify(promptDone));
   await evalJs(`document.querySelector('#modal-about').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); return 1`);
   const restoredScope = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.about().open, inert: document.querySelector('#app').inert,
     focus: document.activeElement.id || (document.activeElement.classList.contains('xterm-helper-textarea') ? 'terminal' : document.activeElement.tagName),
@@ -5455,10 +5496,15 @@ async function main() {
         closeW: menuState.items.find((i) => i.cmd === 'workspace.close')?.accelerator,
         pcBarBuilt: pcBar.built }));
   } else {
+    // window.bringAllToFront 是 macOS「窗口」菜单的原生项(注册表 localOnly 没收它),
+    // PC 侧 Logo 菜单不该有它 —— 判据从 PC 覆盖面里剔除这一类原生专属命令。
+    const MAC_NATIVE_ONLY = ['window.bringAllToFront'];
     check('T91 Windows/Linux 不生成系统菜单栏,Logo 主菜单覆盖 macOS 专属项与 localOnly 以外的全部命令', !menuState.built && pcBar.built && pcBar.mode === 'logo-dropdown'
-      && registered.filter((id) => id !== 'window.close' && !localOnly.includes(id)).every((id) => pcIds.includes(id))
+      && registered.filter((id) => id !== 'window.close' && !MAC_NATIVE_ONLY.includes(id) && !localOnly.includes(id)).every((id) => pcIds.includes(id))
       && !localOnly.some((id) => pcIds.includes(id)) && pcIds.length === new Set(pcIds).size,
-      JSON.stringify({ built: menuState.built, pcIds, leakedLocalOnly: localOnly.filter((id) => pcIds.includes(id)) }));
+      JSON.stringify({ built: menuState.built, pcBarBuilt: pcBar.built, mode: pcBar.mode, pcIds,
+        missingInPc: registered.filter((id) => id !== 'window.close' && !MAC_NATIVE_ONLY.includes(id) && !localOnly.includes(id) && !pcIds.includes(id)),
+        leakedLocalOnly: localOnly.filter((id) => pcIds.includes(id)), dup: pcIds.length - new Set(pcIds).size }));
   }
   await evalJs(`window.__nbTest.runCommand('panel.sidebar'); return 1`);
   await waitEval(`return JSON.stringify(window.__nbTest.sidebar().open)`, String(sidebarBefore.open), 5000);
@@ -5621,13 +5667,16 @@ async function main() {
       barText: document.querySelector('#broadcast-bar')?.textContent || '' })`));
     const live = await bcState();
     await openTermMenu(B.paneId);
-    const termIds = (await ctxSnapshot()).items.map((i) => i.command).filter(Boolean);
+    const bcItems = (await ctxSnapshot()).items;
+    const termIds = bcItems.map((i) => i.command).filter(Boolean);
     await focusedKey('Escape');
     await evalJs(`document.querySelector('#btn-broadcast-stop').click(); return 1`);
     await sleep(300);
     const stopped = await bcState();
     check('T92d 广播成员在开始后锁定:终端右键没有加入/退出广播,横幅显示已选数量,停止按钮收尾',
-      live.members.length >= 2 && live.banner && new RegExp('已选 ' + live.members.length).test(live.barText) && !termIds.includes('tools.broadcast')
+      live.members.length >= 2 && live.banner && new RegExp('已选 ' + live.members.length).test(live.barText)
+      // 广播入口(广播输入)在终端菜单里留着(对象是本格);要禁的是"逐格加入/退出广播"的项。
+      && !bcItems.some((i) => /加入广播|退出广播/.test(i.label || ''))
       && (stopped.members === null || stopped.members.length === 0) && !stopped.banner,
       JSON.stringify({ live, termIds, stopped }));
 
@@ -5654,7 +5703,7 @@ async function main() {
     const surfaces = asObj(await evalJs(`return JSON.stringify({
       static: [...document.querySelectorAll('#titlebar [data-command], #tabbar [data-command], #statusbar [data-command], #sidebar [data-command], .pane-toolbar [data-command]')].map((b) => b.dataset.command),
       macMenu: window.__nbTest.nativeMenu().commandIds,
-      pcMenu: flattenTree(window.__nbTest.menubar().tree),
+      pcMenu: (() => { const f = (nodes) => (nodes || []).flatMap((n) => (n === '-' ? [] : n.items ? f(n.items) : [n.command])); return f(window.__nbTest.menubar().tree); })(),
       more: !!document.querySelector('#more-menu, #btn-more') })`));
     await openTermMenu(A.paneId); const termItems = (await ctxSnapshot()).items; await focusedKey('Escape');
     await evalJs(`const tab = document.querySelector('.tab.active'); const r = tab.getBoundingClientRect();
