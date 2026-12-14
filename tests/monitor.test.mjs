@@ -1558,3 +1558,18 @@ test('#3 R2 .mon-addr-meta 排版走 mono/2xs/muted(与原型 index.html:641-644
   assert.ok(block.includes('color: var(--muted)'), '地址弱于主文本,不抢视觉层级');
   assert.ok(/max-width:\s*48%/.test(block), '与原型一致 max-width 48%');
 });
+
+test('renderMonitorBar/抽屉在 metrics 已删而 history 仍在(重连窗口)时不解引用 null', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  // 重连/断线窗口的真实形态:history 保留用于画曲线,metrics 已被 entry.js 删除。
+  // 旧实现在 renderTrendCharts 里直接读 m.memUsedMB → TypeError 打断整张监控抽屉渲染。
+  seedChartHost(ctx, { n: 3 });
+  state.metrics.delete('sess-1');
+  assert.equal(state.metricHistory.size, 1, 'history 仍在');
+
+  assert.doesNotThrow(() => mod.renderMonitorBar());
+  assert.equal(getEl('rp-mon-mem-avail').textContent, '–', '无当前采样时内存可用量降级为 –');
+  assert.equal(getEl('rp-mon-mem-max').textContent !== '', true, '历史点仍要画出内存峰值');
+  assert.equal(getEl('rp-mon-state-pill').dataset.state, 'connected');
+});

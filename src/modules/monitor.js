@@ -1752,11 +1752,16 @@ function renderTrendCharts(host) {
   const memVals = winVals(mem.pts);
   if (memVals.length) {
     setText('#rp-mon-mem-max', fmtDrawerPct(Math.max(...memVals)));
-    if (m.memUsedMB != null && m.memTotalMB != null) {
+    // 重连/断线窗口:history 仍在(曲线要保留),但 metrics 已被删 → host.metrics 为 null。
+    // 这里只能读历史点,不能再解引用 m(旧实现直接 m.memUsedMB,抛 TypeError 打断整张
+    // 抽屉的渲染:CPU/磁盘/网络卡一起停在上一帧)。
+    if (m && m.memUsedMB != null && m.memTotalMB != null) {
       const availMB = Math.max(0, m.memTotalMB - m.memUsedMB);
       setText('#rp-mon-mem-avail', m.memTotalMB >= 1024 ? `${trim1(availMB / 1024)}GB` : `${Math.round(availMB)}MB`);
-    } else {
+    } else if (m) {
       setText('#rp-mon-mem-avail', fmtDrawerPct(100 - m.memPct));
+    } else {
+      setText('#rp-mon-mem-avail', '–');
     }
   } else {
     setText('#rp-mon-mem-max', '–');

@@ -10,6 +10,7 @@ export async function auditNarrowPanels() {
   const modelName = document.querySelector('#ai-model-name');
   const options = modelName ? modelName.textContent : '';
   const issues = [];
+  const baseline = new WeakMap();
   let samples = 0;
   // rAF 双帧等待 + 定时器兜底:窗口被遮挡时 WKWebView 可能完全停摆 rAF,
   // 纯 rAF 等待会让审计永远挂起 —— 兜底牺牲一点布局稳定性换取可结束性。
@@ -22,15 +23,28 @@ export async function auditNarrowPanels() {
   const audit = (root, width) => {
     const box = root.getBoundingClientRect();
     const children = root.querySelectorAll('button, input, textarea, select, .ai-title, .file-toolbar-hint');
+    // 高度压缩按「相对最宽档的基线」判:控件刻度本身就是分层的(18–36px),绝对阈值
+    // 会把有意的紧凑小件(如 22px 会话小件)误报成被挤扁;真正该抓的是**变窄时被压**。
     for (const el of children) {
       if (!el.getClientRects().length || el.closest('#host-list, #file-list, #ai-messages')) continue;
       const rect = el.getBoundingClientRect();
       const where = el.id || el.className;
-      if (rect.left < box.left - 1 || rect.right > box.right + 1) issues.push({ width, where, kind: 'outside-panel' });
+      if (rect.left < box.left - 1 || rect.right > box.right + 1) issues.push({ width, where, kind: 'outside-panel', left: Math.round(rect.left), right: Math.round(rect.right), boxL: Math.round(box.left), boxR: Math.round(box.right) });
       if (el.matches('button')) {
-        if (el.scrollWidth > el.clientWidth + 1) issues.push({ width, where, kind: 'button-text-overflow', overflow: el.scrollWidth - el.clientWidth });
+        // 控件自己声明了省略号裁切(overflow:hidden + text-overflow:ellipsis,含子元素)
+        // 时,scrollWidth 超出是**设计内的截断**,不是文字溢出压到相邻控件。
+        const ellipsis = (node) => {
+          const cs = getComputedStyle(node);
+          if (cs.textOverflow === 'ellipsis' && (cs.overflow === 'hidden' || cs.overflowX === 'hidden')) return true;
+          return [...node.children].some(ellipsis);
+        };
+        if (el.scrollWidth > el.clientWidth + 1 && !ellipsis(el)) issues.push({ width, where, kind: 'button-text-overflow', overflow: el.scrollWidth - el.clientWidth });
         if (el.classList.contains('icon') && Math.abs(rect.width - rect.height) > 1) issues.push({ width, where, kind: 'deformed-icon', w: rect.width, h: rect.height });
-        if (rect.height < 25) issues.push({ width, where, kind: 'compressed-height', h: rect.height });
+        const base = baseline.get(el);
+        if (base == null) baseline.set(el, rect.height);
+        // 1–2px 的差是既有分档缩放(容器查询下窄档整体小一档,实测 4 个控件同时 -2px),
+        // 不是被挤扁;真正要抓的是变窄后被压缩超过一档的情况。
+        else if (rect.height < base - 2) issues.push({ width, where, kind: 'compressed-height', h: rect.height, base });
         const siblings = [...el.parentElement.children].filter(other => other !== el && other.matches('button, input, textarea, select') && other.getClientRects().length);
         for (const other of siblings) {
           const r = other.getBoundingClientRect();
@@ -50,7 +64,8 @@ export async function auditNarrowPanels() {
       // transition)必须当场关掉,否则量到的是过渡中间帧的盒子。
       panel.style.animation = 'none';
       panel.style.transition = 'none';
-      const widths = panel.id === 'sidebar' ? [180, 196, 220, 264, 320, 480] : [260, 280, 320, 340, 360, 480];
+      // 宽度档从宽到窄:基线按最宽档采集,再逐档看有没有被压扁
+      const widths = panel.id === 'sidebar' ? [480, 320, 264, 220, 196, 180] : [480, 360, 340, 320, 280, 260];
       for (const width of widths) {
         panel.style.width = width + 'px';
         for (const el of controls) el.classList.remove('hidden');
