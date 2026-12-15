@@ -225,6 +225,10 @@ export function syncTabPill() {
   const active = strip.querySelector?.('.tab.active');
   const w = typeof active?.offsetWidth === 'number' ? active.offsetWidth : 0;
   if (!active || !(w > 0)) {
+    // 无活动标签时药丸宽/位移也必须归零:只把 opacity 设 0,伪元素仍按旧宽度
+    // 撑开空 #tabs 的 scrollWidth(syncTabOverflow 就会误判溢出)。
+    strip.style.setProperty('--pill-w', '0px');
+    strip.style.setProperty('--pill-x', '0px');
     strip.style.setProperty('--pill-o', '0');
     if (strip.dataset) delete strip.dataset.pill;
     return;
@@ -266,7 +270,9 @@ function syncTabOverflow() {
   const strip = $('#tabs');
   const button = $('#btn-tab-list');
   if (!strip || !button) return;
-  const over = strip.scrollWidth > strip.clientWidth + 1;
+  // 0/1 个标签不存在"溢出"可言:即使 #tabs 的 ::before 药丸或测量误差把
+  // scrollWidth 撑大,也不能让「全部标签 0 ▾」按钮冒出来。
+  const over = state.tabs.size > 1 && strip.scrollWidth > strip.clientWidth + 1;
   strip.classList.toggle('overflowing', over);
   strip.classList.toggle('at-end', strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 1);
   button.classList.toggle('hidden', !over);
@@ -274,13 +280,19 @@ function syncTabOverflow() {
   syncTabPill();
 }
 
-/// 全部标签列表(「全部标签」按钮与 tabs.list 命令共用):活动项打勾,选中即切换。
+/// 全部标签列表(「全部标签」按钮与 tabs.list 命令共用):每行 = 状态圆点 + 标题
+/// + 活动勾选(右侧 ✓,同时保留 aria-checked 与 .on 激活色),选中即切换。
 export function tabListItems() {
-  return [...state.tabs.values()].map((tab) => ({
-    label: tab.el.querySelector('.tab-title')?.textContent || '新标签',
-    checked: tab.id === state.activeTabId,
-    run: () => activateTab(tab.id),
-  }));
+  return [...state.tabs.values()].map((tab) => {
+    const active = tab.id === state.activeTabId;
+    return {
+      label: tab.el.querySelector('.tab-title')?.textContent || '新标签',
+      icon: 'circleDot',
+      key: active ? '✓' : undefined,
+      checked: active,
+      run: () => activateTab(tab.id),
+    };
+  });
 }
 
 /// tabs.list 命令:按钮可见时锚在按钮下,否则锚在标签条左下;关闭后焦点回到终端。
@@ -486,7 +498,7 @@ export function bindTabStrip() {
   // 尺寸变化(窗口/侧栏/右侧栏)与标签增删、标题变化都会改变是否溢出
   if (typeof ResizeObserver !== 'undefined') new ResizeObserver(syncTabOverflow).observe(strip);
   if (typeof MutationObserver !== 'undefined') new MutationObserver(syncTabOverflow).observe(strip, { childList: true, subtree: true, characterData: true });
-  if (button) bindMenuButton(button, tabListItems, { label: '全部标签' });
+  if (button) bindMenuButton(button, tabListItems, { label: '全部标签', alignRight: true, emptyText: '没有打开的标签' });
   syncTabOverflow();
 }
 

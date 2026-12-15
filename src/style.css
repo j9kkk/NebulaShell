@@ -6542,8 +6542,25 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
 }
-#btn-tab-list { width: auto; min-width: var(--ctl-h); padding: 0 6px; gap: 2px; font-size: var(--fs-sm); color: var(--muted); }
-#btn-tab-list .tab-count { font-variant-numeric: tabular-nums; }
+/* 全部标签(标签条溢出时的幽灵胶囊):与 ＋ 同档 26px 无边框触发钮,默认透明底,
+   hover / 展开(aria-expanded)时浮出 --surface-hover,与标签行 hover 语言一致。 */
+#btn-tab-list {
+  --ctl-h: 26px;
+  width: auto; min-width: 0; padding: 0 4px 0 5px; gap: 3px;
+  border: 1px solid transparent; background: transparent;
+  border-radius: var(--radius-sm); color: var(--muted);
+}
+#btn-tab-list:hover,
+#btn-tab-list[aria-expanded="true"] { background: var(--surface-hover); color: var(--text); }
+#btn-tab-list .tab-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: var(--radius-pill); background: var(--surface-inset);
+  color: var(--muted); font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+#btn-tab-list:hover .tab-count,
+#btn-tab-list[aria-expanded="true"] .tab-count { color: var(--text); }
 #btn-tab-list svg { width: 12px; height: 12px; }
 .tab { flex: 0 0 auto; max-width: 190px; }
 /* ＋ 紧跟最后一个标签:与标签同高、同节奏(标签 gap 4),且不画描边/底色 ——

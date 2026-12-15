@@ -1,0 +1,195 @@
+// 标签条溢出按钮(#btn-tab-list)回归:0 标签药丸归零、0/1 标签绝不显示溢出钮、
+// 列表行带状态圆点 + 标题 + 勾选、按钮绑定右对齐与空态文案。
+// Run: node --experimental-vm-modules --test tests/tab-list.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import { webcrypto } from 'node:crypto';
+
+function classSet(initial = '') {
+  const set = new Set(initial.split(/\s+/).filter(Boolean));
+  return {
+    add: (...names) => names.forEach((name) => set.add(name)),
+    remove: (...names) => names.forEach((name) => set.delete(name)),
+    toggle: (name, force) => {
+      const on = force === undefined ? !set.has(name) : !!force;
+      if (on) set.add(name); else set.delete(name);
+      return on;
+    },
+    contains: (name) => set.has(name),
+  };
+}
+
+function styleStub(initial = {}) {
+  const vars = new Map(Object.entries(initial));
+  return {
+    vars,
+    setProperty(name, value) { vars.set(name, String(value)); },
+    getPropertyValue(name) { return vars.get(name) || ''; },
+  };
+}
+
+function stripStub({ active = null } = {}) {
+  return {
+    dataset: { pill: 'ready' },
+    style: styleStub({ '--pill-w': '150px', '--pill-x': '40px', '--pill-o': '1' }),
+    classList: classSet(),
+    querySelector: (selector) => (selector === '.tab.active' ? active : null),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    scrollWidth: 0,
+    clientWidth: 0,
+    scrollLeft: 0,
+  };
+}
+
+function buttonStub() {
+  const count = { textContent: '0' };
+  return {
+    classList: classSet('btn icon-tb hidden'),
+    querySelector: (selector) => (selector === '.tab-count' ? count : null),
+    count,
+  };
+}
+
+function tabStub(id, title) {
+  return { id, el: { querySelector: (selector) => (selector === '.tab-title' ? { textContent: title } : null) } };
+}
+
+async function fixture() {
+  const state = { tabs: new Map(), sessions: new Map(), activeTabId: null, activeId: null };
+  const strip = stripStub();
+  const button = buttonStub();
+  const captured = {};
+  const context = vm.createContext({
+    console, crypto: webcrypto, performance: { now: () => 0 },
+    window: {}, navigator: {},
+    document: { querySelector: () => null, createElement: () => ({}), addEventListener() {}, dispatchEvent() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+  });
+  const synthetic = (exports) => new vm.SyntheticModule(
+    Object.keys(exports),
+    function () { for (const [name, value] of Object.entries(exports)) this.setExport(name, value); },
+    { context },
+  );
+  const noop = () => {};
+  const asyncNoop = async () => ({});
+  const theme = { THEMES: {}, termTheme: noop, applyTheme: noop, v: noop };
+  const core = {
+    $: (selector) => (selector === '#tabs' ? strip : selector === '#btn-tab-list' ? button : null),
+    state,
+    activeTab: () => null,
+    api: asyncNoop,
+    askConfirm: async () => false,
+    askPrompt: async () => null,
+    bindMenuButton: (target, items, opts) => { captured.menuButton = { target, items, opts }; },
+    closeCtxMenu: noop,
+    closeModal: noop,
+    copyText: async () => true,
+    hasOpenModal: () => false,
+    openExternalLink: async () => false,
+    openModal: noop,
+    parseFpError: (x) => x,
+    showCtxMenu: (...args) => { captured.showCtxMenu = args; },
+    stripFpMark: (x) => x,
+    toast: noop,
+  };
+  const modules = new Map([
+    ['./core.js', synthetic(core)],
+    ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
+    ['../shared/menu-spec.js', synthetic({ ctxSections: (sections) => sections.flat() })],
+    ['./keymap.js', synthetic({ accelOf: () => '', appShortcutOf: () => false, matchAction: () => false })],
+    ['./commands.js', synthetic({ bindCommandButton: noop, commandMenuItem: () => ({}), refreshCommandStates: noop })],
+    ['./terminal-layout.js', synthetic({ DIVIDER_SIZE: 6, layoutMinSize: () => 0, paneCapacity: () => 4, paneMinSize: () => 0, planGrid: () => ({}) })],
+    ['./split-layout-renderer.js', synthetic({ renderSplitTree: noop, replaceLayoutContent: noop })],
+    ['./terminal-workspace.js', synthetic({ planWorkspace: () => ({}), renderWorkspaceTree: noop, syncWorkspaceChrome: noop, tabMinimum: () => 0, workspaceSignature: () => '' })],
+    ['./hosts.js', synthetic({ escapeHtml: (x) => x, groupOf: () => '' })],
+    ['../shared/palette-match.js', synthetic({ rankItems: (items) => items })],
+    ['./monitor.js', synthetic({ dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop })],
+    ['./sftp.js', synthetic({ buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({}), syncFilePanesForSession: noop })],
+    ['./rdp.js', synthetic({
+      RDP_COMBOS: [], activeRdpPane: () => null, buildRdpPane: noop, connectRdpPane: noop,
+      createRdpPaneState: () => ({}), disposeRdpPane: noop, rdpPanesIn: () => [], reconnectRdpPane: noop,
+      renderRdpOverlay: noop, sendRdpCombo: noop, setRdpReadOnly: noop, updateRdpStatusbar: noop,
+    })],
+    ['./file-transfer.js', synthetic({ confirmTransferInterrupt: async () => true, revealLocalPath: async () => true })],
+    ['./cast-player.js', synthetic({ openCastPlayer: noop })],
+    ['../shared/format.js', synthetic({ fmtSize: () => '' })],
+    ['../shared/cmdline.js', synthetic({ appendTrusted: noop, createLine: () => '', feed: noop, firstCommandLine: () => '', resetLine: noop })],
+    ['../shared/term-text.js', synthetic({ endsWithCommand: () => false, logicalLineEnd: () => 0, normalizeSpace: (x) => x, readCommandFromBuffer: () => '', stripTerminalNoise: (x) => x })],
+    ['../shared/term-suggest.js', synthetic({ findInlineSuggestion: () => null })],
+    ['../shared/drag.js', synthetic({ startMouseDrag: noop })],
+    ['@xterm/xterm', synthetic({ Terminal: class {} })],
+    ['@xterm/addon-fit', synthetic({ FitAddon: class {} })],
+    ['@xterm/addon-search', synthetic({ SearchAddon: class {} })],
+    ['@xterm/addon-web-links', synthetic({ WebLinksAddon: class {} })],
+    ['@xterm/addon-webgl', synthetic({ WebglAddon: class {} })],
+    ['@xterm/addon-image', synthetic({ ImageAddon: class {} })],
+    ['./theme.js', synthetic(theme)],
+  ]);
+  const terminal = new vm.SourceTextModule(
+    await readFile(new URL('../src/modules/terminal.js', import.meta.url), 'utf8'),
+    { context, identifier: 'terminal.js' },
+  );
+  await terminal.link((specifier) => modules.get(specifier));
+  await terminal.evaluate();
+  return { state, strip, button, captured, ...terminal.namespace };
+}
+
+test('无活动标签时 syncTabPill 归零药丸宽/位移/透明度,避免撑开空 #tabs', async () => {
+  const h = await fixture();
+  h.syncTabPill();
+  assert.equal(h.strip.style.vars.get('--pill-w'), '0px');
+  assert.equal(h.strip.style.vars.get('--pill-x'), '0px');
+  assert.equal(h.strip.style.vars.get('--pill-o'), '0');
+  assert.equal(h.strip.dataset.pill, undefined, 'ready 态清除,重新出现标签后首帧不带过渡');
+});
+
+test('0 或 1 个标签时 #btn-tab-list 严格 hidden;2 个以上且溢出才显示', async () => {
+  const h = await fixture();
+  const syncOverflow = () => h.bindTabStrip(); // bindTabStrip 末尾同步一次溢出态
+  h.strip.scrollWidth = 150; h.strip.clientWidth = 0;
+  syncOverflow();
+  assert.equal(h.button.classList.contains('hidden'), true, '0 标签不显示 0 ▾');
+  assert.equal(h.button.count.textContent, '0');
+
+  h.state.tabs.set('tab-a', tabStub('tab-a', 'A'));
+  syncOverflow();
+  assert.equal(h.button.classList.contains('hidden'), true, '1 个标签不显示溢出钮');
+  assert.equal(h.button.count.textContent, '1');
+
+  h.state.tabs.set('tab-b', tabStub('tab-b', 'B'));
+  syncOverflow();
+  assert.equal(h.button.classList.contains('hidden'), false, '≥2 个标签且确实溢出才显示');
+  assert.equal(h.button.count.textContent, '2');
+  assert.equal(h.strip.classList.contains('overflowing'), true);
+
+  h.strip.scrollWidth = 0; h.strip.clientWidth = 0;
+  syncOverflow();
+  assert.equal(h.button.classList.contains('hidden'), true, '不溢出时隐藏');
+});
+
+test('tabListItems 每行带状态圆点图标 + 标题 + 活动勾选', async () => {
+  const h = await fixture();
+  h.state.tabs.set('tab-a', tabStub('tab-a', '主机 A'));
+  h.state.tabs.set('tab-b', tabStub('tab-b', '主机 B'));
+  h.state.activeTabId = 'tab-b';
+  const items = h.tabListItems();
+  assert.deepEqual(Array.from(items, (item) => item.label), ['主机 A', '主机 B']);
+  assert.equal(items.every((item) => item.icon === 'circleDot'), true, '每行左侧都有状态圆点图标');
+  assert.equal(items[0].checked, false);
+  assert.equal(items[1].checked, true, '活动标签 checked');
+  assert.equal(items[0].key, undefined);
+  assert.equal(items[1].key, '✓', '活动行右侧显示勾选');
+  assert.equal(items.every((item) => typeof item.run === 'function'), true);
+});
+
+test('bindTabStrip 将 #btn-tab-list 绑定为右对齐下拉并带空标签文案', async () => {
+  const h = await fixture();
+  h.bindTabStrip();
+  assert.ok(h.captured.menuButton, '按钮已绑定菜单');
+  assert.equal(h.captured.menuButton.opts.label, '全部标签');
+  assert.equal(h.captured.menuButton.opts.alignRight, true);
+  assert.equal(h.captured.menuButton.opts.emptyText, '没有打开的标签');
+});
