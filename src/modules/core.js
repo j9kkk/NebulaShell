@@ -1033,11 +1033,21 @@ function menuRowNode(it, { hasChecks }) {
   return btn;
 }
 
-function appendMenuEmpty(host) {
+function appendMenuEmpty(host, menu) {
   const wrap = document.createElement('div');
   wrap.className = 'menu-empty';
-  menuPart(wrap, 'menu-empty-title', '无匹配菜单项');
-  menuPart(wrap, 'menu-empty-hint', '试试其它关键词,或清空搜索框');
+  const filtering = !!(menu && menu._filterQuery);
+  const custom = menu && typeof menu._emptyText === 'string' && menu._emptyText ? menu._emptyText : '';
+  if (!filtering && custom) {
+    // 调用方知道这组菜单为什么空(如「没有打开的标签」),比通用文案准确
+    menuPart(wrap, 'menu-empty-title', custom);
+  } else if (!menu?._searchable) {
+    // 没有搜索框的菜单不存在"关键词没匹配上":不能提示"清空搜索框"穿帮
+    menuPart(wrap, 'menu-empty-title', '暂无可用项');
+  } else {
+    menuPart(wrap, 'menu-empty-title', '无匹配菜单项');
+    menuPart(wrap, 'menu-empty-hint', '试试其它关键词,或清空搜索框');
+  }
   host.appendChild(wrap);
 }
 
@@ -1092,7 +1102,7 @@ function renderMenuRows(menu) {
     bindMenuRow(btn, it, menu);
     host.appendChild(btn);
   }
-  if (!entries.length) appendMenuEmpty(host);
+  if (!entries.length) appendMenuEmpty(host, menu);
   showMenuReason(menu, host.querySelector('.ctx-item'));
 }
 
@@ -1183,6 +1193,7 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu._menuItems = items;
   menu._menuHasChecks = items.some((it) => it && !isMenuSeparator(it) && it.checked !== undefined);
   menu._filterQuery = '';
+  menu._emptyText = typeof opts.emptyText === 'string' ? opts.emptyText : '';
   menu._jumpBuffer = '';
   menu._jumpAt = 0;
   if (!menu._rowsHost || !menu._rowsHost.isConnected) {
@@ -1264,8 +1275,11 @@ export function bindMenuButton(button, items, opts = {}) {
     if (opts.preferTerminalFocus && (!opener || !opener.isConnected)) opener = captureOpener();
     const back = returnTarget();
     const r = button.getBoundingClientRect();
+    // quickActions 与 items 一样按次求值:禁用态依赖当前上下文(是否已连接宿主),
+    // 若在 bind 时传数组,建链后「新增文件分屏」会永久停在 disabled(R1 P0)。
+    const quick = typeof opts.quickActions === 'function' ? opts.quickActions() : opts.quickActions;
     showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
-      trigger: button, label: opts.label, returnFocus: back,
+      trigger: button, label: opts.label, returnFocus: back, quickActions: quick, emptyText: opts.emptyText,
     });
     if (!menu || menu.classList.contains('hidden') || menu._trigger !== button) return;
     // 用 offsetHeight/offsetWidth(布局尺寸)而非 getBoundingClientRect:菜单弹出时挂着

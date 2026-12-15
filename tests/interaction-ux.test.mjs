@@ -1435,6 +1435,38 @@ test('三列菜单:过滤框输入后只留命中项,空组与首尾分隔线折
   core.closeCtxMenu();
 });
 
+test('菜单空态:无搜索框不提示清空搜索框,支持自定义 emptyText', async () => {
+  const { core, ctx, add, app } = await setup();
+  // 1) 有搜索框且关键词无命中:保留搜索提示
+  const items = Array.from({ length: 9 }, (_, i) => ({ label: `项 ${i}`, keywords: ['item'], run() {} }));
+  core.showCtxMenu(10, 10, items);
+  const box = ctx.querySelector('.menu-filter-input');
+  assert.ok(box, '9 项菜单带搜索框');
+  box.value = 'zzz';
+  box.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(ctx.querySelector('.menu-empty-title').textContent, '无匹配菜单项');
+  assert.equal(ctx.querySelector('.menu-empty-hint').textContent, '试试其它关键词,或清空搜索框');
+  core.closeCtxMenu();
+  // 2) 无搜索框的空菜单:不能穿帮提示「清空搜索框」
+  core.showCtxMenu(10, 10, []);
+  assert.equal(ctx.querySelector('.menu-empty-title').textContent, '暂无可用项');
+  assert.equal(ctx.querySelector('.menu-empty-hint'), null);
+  core.closeCtxMenu();
+  // 3) 调用方自定义空态文案(如全部标签列表无标签)
+  core.showCtxMenu(10, 10, [], { emptyText: '没有打开的标签' });
+  assert.equal(ctx.querySelector('.menu-empty-title').textContent, '没有打开的标签');
+  assert.equal(ctx.querySelector('.menu-empty-hint'), null);
+  core.closeCtxMenu();
+  // 4) bindMenuButton 透传 emptyText,按钮下拉同样落地
+  const btn = add(app, 'button', 'btn-empty');
+  core.bindMenuButton(btn, () => [], { label: '全部标签', alignRight: true, emptyText: '没有打开的标签' });
+  btn.click();
+  assert.equal(ctx.classList.contains('hidden'), false);
+  assert.equal(ctx.querySelector('.menu-empty-title').textContent, '没有打开的标签');
+  assert.equal(ctx.querySelector('.menu-empty-hint'), null);
+  core.closeCtxMenu();
+});
+
 // ---- M2 键盘路径护栏(R1 打回:方向键只在「搜索框 ↔ 命中行」之间走)----
 
 test('三列菜单:方向键只在「搜索框 ↔ 命中行」之间走,Home/End 归输入框', async () => {
