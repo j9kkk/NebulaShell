@@ -75,7 +75,14 @@ async function fixture() {
   );
   const noop = () => {};
   const asyncNoop = async () => ({});
-  const theme = { THEMES: {}, termTheme: noop, applyTheme: noop, v: noop };
+  const theme = {
+    THEMES: {}, termTheme: noop, applyTheme: noop, v: noop,
+    clampTermFontSize: (raw, fallback = 12) => {
+      const n = Math.round(Number(raw));
+      return Number.isFinite(n) && Number(raw) !== null && Number(raw) !== '' ? Math.min(20, Math.max(10, n)) : fallback;
+    },
+    termFontStack: (value) => (typeof value === 'string' ? value : ''),
+  };
   const core = {
     $: (selector) => (selector === '#tabs' ? strip : selector === '#btn-tab-list' ? button : null),
     state,
@@ -107,7 +114,7 @@ async function fixture() {
     ['./hosts.js', synthetic({ escapeHtml: (x) => x, groupOf: () => '' })],
     ['../shared/palette-match.js', synthetic({ rankItems: (items) => items })],
     ['./monitor.js', synthetic({ dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop })],
-    ['./sftp.js', synthetic({ buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({}), syncFilePanesForSession: noop })],
+    ['./sftp.js', synthetic({ buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({}), syncFilePanesForSession: noop, syncFilePaneTerminalEntries: noop, syncFilePaneTerminalEntry: noop })],
     ['./rdp.js', synthetic({
       RDP_COMBOS: [], activeRdpPane: () => null, buildRdpPane: noop, connectRdpPane: noop,
       createRdpPaneState: () => ({}), disposeRdpPane: noop, rdpPanesIn: () => [], reconnectRdpPane: noop,
