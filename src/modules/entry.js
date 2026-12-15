@@ -1,5 +1,5 @@
 // 应用入口:右键菜单、事件绑定、启动(被 app.js 引入)
-import { $, activeTab, api, applyAccelTitles, askConfirm, askPrompt, bindCtxMenuDismiss, bindExternalLinks, bindMenuButton, bindModalInteractions, closeCtxMenu, closeModal, copyText, hasOpenModal, openModal, PLATFORM, setModalDismissHandler, showCtxMenu, state, toast } from './core.js';
+import { $, activeTab, api, applyAccelTitles, askConfirm, askPrompt, bindCtxMenuDismiss, bindExternalLinks, bindHelpTips, bindMenuButton, bindModalInteractions, closeCtxMenu, closeModal, copyText, hasOpenModal, openModal, PLATFORM, setModalDismissHandler, showCtxMenu, state, toast } from './core.js';
 import { bindOverlayManager, closeAllOverlays } from './overlay-manager.js';
 import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
@@ -1573,6 +1573,7 @@ export async function boot() {
   bindModalInteractions();
   bindRemoteEditor();
   bindExternalLinks();
+  bindHelpTips();
   bindAiCodeActions();
   bindAiScroll();
   bindEvents();

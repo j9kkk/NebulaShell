@@ -1332,5 +1332,98 @@ export function bindExternalLinks() {
   }, true);
 }
 
+/* ---------------- 全站轻量 hover 提示 ---------------- */
+
+/// 全局单实例 #nb-tooltip + 事件委托:悬停或键盘聚焦 .nb-help-tip[data-help-tip]
+/// 即显示说明。浮层 fixed 挂 body(样式见 #nb-tooltip),不进入 .settings-sec 等
+/// 滚动/吸附容器,不会被子孙 overflow 或 sticky 层裁切;按触发元素 rect 自动避让
+/// 视口上下左右边界,滚动时跟随重算,触发元素滚出视口即收起。
+export function bindHelpTips() {
+  if (bindHelpTips._bound) return;
+  bindHelpTips._bound = true;
+  let tip = document.getElementById('nb-tooltip');
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.id = 'nb-tooltip';
+    tip.setAttribute('role', 'tooltip');
+    document.body.appendChild(tip);
+  }
+  let active = null;
+  const MARGIN = 8;
+  const GAP = 6;
+  const triggerOf = (target) => (target instanceof Element ? target.closest('.nb-help-tip[data-help-tip]') : null);
+  const hide = (trigger) => {
+    if (trigger && trigger !== active) return;
+    active = null;
+    tip.classList.remove('show');
+  };
+  const place = (trigger) => {
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    // 触发元素被滚出可视区/隐藏(含弹窗关闭)时直接收起,避免浮层停在视口边缘
+    if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
+      hide(trigger);
+      return;
+    }
+    // 先归零再测量尺寸(尺寸只由文本与视口宽度决定,与当前位置无关)
+    tip.style.left = '0px';
+    tip.style.top = '0px';
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    // 默认贴在触发元素下方;下方放不下优先翻到上方,上下都放不下则夹在视口内
+    let top = rect.bottom + GAP;
+    if (top + th > vh - MARGIN) {
+      const above = rect.top - GAP - th;
+      top = above >= MARGIN ? above : Math.max(MARGIN, Math.min(top, vh - MARGIN - th));
+    }
+    // 水平居中;左右越界分别夹到视口内边距
+    let left = rect.left + rect.width / 2 - tw / 2;
+    left = Math.max(MARGIN, Math.min(left, vw - MARGIN - tw));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  };
+  const show = (trigger) => {
+    if (!trigger || !trigger.isConnected) return;
+    const text = trigger.dataset.helpTip || '';
+    if (!text) return;
+    if (active !== trigger) {
+      active = trigger;
+      tip.textContent = text;
+      tip.classList.remove('show');
+    }
+    place(trigger);
+    tip.classList.add('show');
+  };
+  document.addEventListener('pointerover', (event) => {
+    const trigger = triggerOf(event.target);
+    if (!trigger || trigger.contains(event.relatedTarget)) return;
+    show(trigger);
+  });
+  document.addEventListener('pointerout', (event) => {
+    const trigger = triggerOf(event.target);
+    if (!trigger || trigger.contains(event.relatedTarget)) return;
+    hide(trigger);
+  });
+  document.addEventListener('focusin', (event) => {
+    const trigger = triggerOf(event.target);
+    if (trigger) show(trigger);
+  });
+  document.addEventListener('focusout', (event) => {
+    const trigger = triggerOf(event.target);
+    if (trigger) hide(trigger);
+  });
+  document.addEventListener('pointerdown', (event) => {
+    const trigger = triggerOf(event.target);
+    if (!trigger && active) hide(active);
+  }, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && active) hide(active);
+  }, true);
+  document.addEventListener('scroll', () => { if (active) place(active); }, true);
+  window.addEventListener('resize', () => { if (active) place(active); });
+  window.addEventListener('blur', () => hide());
+}
+
 /* ---------------- 主机列表 ---------------- */
 
