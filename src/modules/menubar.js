@@ -95,7 +95,14 @@ export function buildMenubar() {
   btn.title = '主菜单';
   const logo = document.createElement('span');
   logo.className = 'logo';
-  logo.textContent = '✦ ';
+  // 品牌星轨(方案 A)满铺矢量标,与 macOS 顶栏 .logo、欢迎页/关于页同源
+  const mark = document.createElement('img');
+  mark.className = 'logo-mark';
+  mark.setAttribute('src', './icon-windows.svg');
+  mark.setAttribute('alt', '');
+  mark.setAttribute('width', '20');
+  mark.setAttribute('height', '20');
+  logo.appendChild(mark);
   const logoText = document.createElement('span');
   logoText.className = 'logo-text';
   logoText.textContent = 'NebulaShell';
