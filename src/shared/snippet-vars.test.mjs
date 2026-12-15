@@ -43,11 +43,29 @@ test('带默认值:可含空格与常见符号,到首个 }} 结束', () => {
   assert.deepEqual(parseSnippetVars('awk {{prog:/a}b}} f'), [{ name: 'prog', defaultValue: '/a}b' }]);
 });
 
-test('变量名支持中文、下划线、点与连字符', () => {
+test('变量名支持中文、下划线、点与连字符,但禁止以点开头(放过 Go 模板)', () => {
   const cmd = 'docker logs --tail {{行数:100}} {{容器.名字}} {{pod-name}} {{a_b}}';
   assert.deepEqual(parseSnippetVars(cmd).map((v) => v.name), ['行数', '容器.名字', 'pod-name', 'a_b']);
   assert.equal(renderSnippetCmd(cmd, { '容器.名字': 'api', 'pod-name': 'web-1', a_b: 'x' }),
     'docker logs --tail 100 api web-1 x');
+
+  // Go 模板占位符以 `.` 开头,不是参数模板:解析为空、原样展开、不弹填参框
+  const goTemplates = [
+    'docker stats --no-stream --format "table {{.Name}}\\t{{.CPUPerc}}"',
+    'docker inspect --format "{{.State.Running}}" web',
+    'echo {{.Name}} {{.CPUPerc}} {{.ID:abc}}',
+  ];
+  for (const template of goTemplates) {
+    assert.deepEqual(parseSnippetVars(template), [], `${template} 不该解析出变量`);
+    assert.equal(hasSnippetVars(template), false, `${template} 不该被判为含变量`);
+    assert.equal(renderSnippetCmd(template, {}), template, `${template} 应原样展开`);
+  }
+  // 首字符合法、后续含点的变量名仍然保留
+  assert.deepEqual(parseSnippetVars('{{a.b}} {{A.B}} {{0.x}}'), [
+    { name: 'a.b', defaultValue: '' },
+    { name: 'A.B', defaultValue: '' },
+    { name: '0.x', defaultValue: '' },
+  ]);
 });
 
 test('重复变量:去重保序,默认值取首个非空', () => {
