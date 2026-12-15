@@ -77,7 +77,7 @@ class Element {
     return this.listeners.get(name)?.(event);
   }
   after() {}
-  focus() {}
+  focus(opts) { this.focused = true; this.focusOpts = opts; }
   select() {}
   close() {}
   remove() {
@@ -750,6 +750,46 @@ test('keyboard selection: arrows move, Shift+arrow extends from anchor, no wrap 
   h.module.moveFileSelection(pane, -1, false);
   assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt']));
   assert.equal(pane.cursorIdx, 0);
+});
+
+test('select-all returns focus to .file-list so Escape clears the selection', async () => {
+  const entries = [{ name: 'a.txt', dir: false, size: 1 }, { name: 'b.txt', dir: false, size: 2 }];
+  const h = await harness('sftp', { invoke: async (channel, payload) => channel === 'sftp:list' ? { path: payload.path, entries } : [] });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  h.module.buildFilePane(pane);
+  await h.module.loadFileDir(pane, '/d');
+  const box = pane.el.querySelector('.file-list');
+  const btn = pane.el.querySelector('.fp-selectall');
+  box.focused = false;
+  btn.click();
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt', 'b.txt']));
+  assert.equal(box.focused, true, '全选按钮点击后焦点必须回到 .file-list');
+  assert.deepEqual({ ...box.focusOpts }, { preventScroll: true });
+  await box.fire('keydown', {
+    key: 'Escape', defaultPrevented: false, isComposing: false,
+    preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(pane.selectedNames.length, 0, 'Esc 必须清空全选');
+  assert.equal(pane.anchorIdx, null);
+  assert.equal(pane.cursorIdx, null);
+  // 再点一次(已全选→清空)仍把焦点留在列表
+  btn.click();
+  assert.equal(pane.selectedNames.length, 2);
+  btn.click();
+  assert.equal(pane.selectedNames.length, 0);
+  assert.equal(box.focused, true);
+  // 右键菜单「全选文件」同样交回焦点
+  pane.selectedNames = ['a.txt', 'b.txt'];
+  h.module.openFileCtxMenu(10, 10, entries[0], pane);
+  const menu = h.ctxMenus.at(-1);
+  const item = menu.find((x) => x && typeof x === 'object' && x.label === '全选文件');
+  assert.ok(item, '多选组态菜单应含「全选文件」');
+  pane.selectedNames = [];
+  box.focused = false;
+  item.run();
+  assert.equal(pane.selectedNames.length, 2);
+  assert.equal(box.focused, true, '右键全选后焦点必须回到 .file-list');
 });
 
 test('同目录重绘保住 .file-list 滚动位置:选中/后台刷新不回顶部,换目录才归零', async () => {

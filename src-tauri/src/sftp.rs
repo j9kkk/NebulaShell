@@ -71,23 +71,25 @@ fn quoted_paths(paths: &[String]) -> String {
 }
 
 /// Linux/GNU 批量元信息命令：`%W` = 创建时间（birth time，秒；不支持时为 0）。
+/// `stat -c` 不解释 `\t` 转义，格式串里必须是真实 TAB(0x09)，否则输出字面量 `\t` 导致解析全丢。
 pub fn stat_meta_gnu_cmd(paths: &[String]) -> String {
     format!(
-        "stat -c '%W\\t%U:%G\\t%n' -- {} 2>/dev/null",
+        "stat -c '%W\t%U:%G\t%n' -- {} 2>/dev/null",
         quoted_paths(paths)
     )
 }
 
-/// BSD/macOS 批量元信息兜底命令：`%B` = birth time，`%N` = 路径。
+/// BSD/macOS 批量元信息兜底命令：`%B` = birth time，`%N` = 路径（同样使用真实 TAB）。
 pub fn stat_meta_bsd_cmd(paths: &[String]) -> String {
     format!(
-        "stat -f '%B\\t%Su:%Sg\\t%N' {} 2>/dev/null",
+        "stat -f '%B\t%Su:%Sg\t%N' {} 2>/dev/null",
         quoted_paths(paths)
     )
 }
 
-/// 解析 `stat` 三列输出（btime 秒 \t owner \t path）。非数字 btime（BusyBox 不认 `%W`
-/// 原样输出占位符）整行跳过，交由 BSD 兜底命令或前端优雅显示 `—`。
+/// 解析 `stat` 三列输出（btime 秒 \t owner \t path）。
+/// btime 用 i64 解析：`<= 0`（0 或 BSD 无创建时间时的 -1）映射为 `None` 但保留 owner；
+/// 非数字（BusyBox 不认 `%W` 原样输出占位符）整行跳过，交由 BSD 兜底命令或前端优雅显示 `—`。
 pub fn parse_stat_meta(out: &str) -> Vec<Value> {
     let mut entries = Vec::new();
     for line in out.lines() {
@@ -97,14 +99,14 @@ pub fn parse_stat_meta(out: &str) -> Vec<Value> {
         else {
             continue;
         };
-        let Ok(secs) = raw_btime.trim().parse::<u64>() else {
+        let Ok(secs) = raw_btime.trim().parse::<i64>() else {
             continue;
         };
         if path.is_empty() {
             continue;
         }
         let btime = if secs > 0 {
-            Some(secs.saturating_mul(1000))
+            Some((secs as u64).saturating_mul(1000))
         } else {
             None
         };
@@ -137,6 +139,13 @@ pub fn dir_size_bsd_cmd(path: &str) -> String {
 pub fn parse_du_number(out: &str) -> Option<u64> {
     out.lines()
         .find_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+}
+
+/// 单次 `du` 结果 → 字节数：只认 stdout 是否含有效数字，不要求退出码为 0
+/// （目录内含无权限子目录时 du 仍打印有效总计但退出码为 1）；单位 factor：
+/// `du -sb` = 1，`du -sk` = 1024。空/无输出返回 None 以触发下一档兜底。
+pub fn du_bytes_from_run(_exit_code: i64, out: &str, factor: u64) -> Option<u64> {
+    parse_du_number(out).map(|n| n.saturating_mul(factor))
 }
 
 const STAT_META_CHUNK: usize = 200;
@@ -211,12 +220,11 @@ pub async fn dir_size(
         )
         .await
     {
-        Ok((0, out, _, _)) => {
-            if let Some(bytes) = parse_du_number(&out) {
+        Ok((code, out, _, _)) => {
+            if let Some(bytes) = du_bytes_from_run(code, &out, 1) {
                 return Ok(bytes);
             }
         }
-        Ok(_) => {}
         Err(e) if e == crate::ssh::EXEC_TIMEOUT_MSG => {
             return Err("计算目录大小超时（目录可能过大）".to_string());
         }
@@ -231,12 +239,11 @@ pub async fn dir_size(
         )
         .await
     {
-        Ok((0, out, _, _)) => {
-            if let Some(kb) = parse_du_number(&out) {
-                return Ok(kb.saturating_mul(1024));
+        Ok((code, out, _, _)) => {
+            if let Some(bytes) = du_bytes_from_run(code, &out, 1024) {
+                return Ok(bytes);
             }
         }
-        Ok(_) => {}
         Err(e) if e == crate::ssh::EXEC_TIMEOUT_MSG => {
             return Err("计算目录大小超时（目录可能过大）".to_string());
         }
@@ -2043,8 +2050,8 @@ mod editor_tests {
 #[cfg(test)]
 mod meta_tests {
     use super::{
-        dir_size_bsd_cmd, dir_size_gnu_cmd, format_perms, parse_du_number, parse_stat_meta,
-        stat_meta_bsd_cmd, stat_meta_gnu_cmd, valid_remote_meta_path,
+        dir_size_bsd_cmd, dir_size_gnu_cmd, du_bytes_from_run, format_perms, parse_du_number,
+        parse_stat_meta, stat_meta_bsd_cmd, stat_meta_gnu_cmd, valid_remote_meta_path,
     };
     use serde_json::Value;
 
@@ -2074,19 +2081,53 @@ mod meta_tests {
     fn stat_meta_commands_quote_paths_and_keep_both_dialects() {
         let paths = vec!["/tmp/a b".to_string(), "/tmp/it's; rm -rf /".to_string()];
         let gnu = stat_meta_gnu_cmd(&paths);
-        assert!(gnu.starts_with("stat -c '%W\\t%U:%G\\t%n' -- "));
+        // 格式串内必须是真实 TAB(0x09):stat -c 不解释 \t 转义
+        assert!(gnu.starts_with("stat -c '%W\t%U:%G\t%n' -- "));
         assert!(gnu.contains("'/tmp/a b' '/tmp/it'\\''s; rm -rf /'"));
         assert!(gnu.ends_with(" 2>/dev/null"));
         let bsd = stat_meta_bsd_cmd(&paths);
-        assert!(bsd.starts_with("stat -f '%B\\t%Su:%Sg\\t%N' "));
+        assert!(bsd.starts_with("stat -f '%B\t%Su:%Sg\t%N' "));
         assert!(bsd.contains("'/tmp/a b' '/tmp/it'\\''s; rm -rf /'"));
     }
 
     #[test]
+    fn stat_meta_gnu_cmd_shell_output_roundtrips_through_parser() {
+        // 真实 shell 执行 GNU stat → parse_stat_meta:防止格式串再次退化成字面量 \t。
+        let path = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .to_string();
+        let cmd = stat_meta_gnu_cmd(&[path.clone()]);
+        let Ok(run) = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+        else {
+            return;
+        };
+        let out = String::from_utf8_lossy(&run.stdout).to_string();
+        if out.trim().is_empty() {
+            // 非 GNU stat 环境(BSD/BusyBox):由 stat_meta_bsd_cmd 兜底
+            return;
+        }
+        let rows = parse_stat_meta(&out);
+        assert_eq!(rows.len(), 1, "真实 stat 输出不可被解析: {out:?}");
+        assert_eq!(rows[0]["path"], path);
+        assert!(
+            rows[0]["owner"].as_str().is_some_and(|s| !s.is_empty()),
+            "属主必须回填"
+        );
+        assert!(
+            rows[0]["btime"].is_null() || rows[0]["btime"].as_u64().is_some_and(|t| t > 0),
+            "btime 只能是 null 或正毫秒时间戳"
+        );
+    }
+
+    #[test]
     fn parse_stat_meta_skips_non_numeric_and_maps_zero_to_null() {
-        let out = "1700000000\tuser:group\t/tmp/a b\n0\troot:root\t/var/x\n%W\tu:g\t/bad\n1700000001\tu:g\t/tmp/win\r\n";
+        let out = "1700000000\tuser:group\t/tmp/a b\n0\troot:root\t/var/x\n-1\tbsd:wheel\t/Volumes/d\n%W\tu:g\t/bad\n1700000001\tu:g\t/tmp/win\r\n";
         let rows = parse_stat_meta(out);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0]["path"], "/tmp/a b");
         assert_eq!(rows[0]["owner"], "user:group");
         assert_eq!(rows[0]["btime"], Value::from(1700000000000u64));
@@ -2096,8 +2137,12 @@ mod meta_tests {
             rows[1]["btime"].is_null(),
             "btime=0 必须回 null 让 UI 显示 —"
         );
-        assert_eq!(rows[2]["path"], "/tmp/win");
-        assert_eq!(rows[2]["btime"], Value::from(1700000001000u64));
+        // BSD 无创建时间时 %B=-1:整行不能用 u64 解析失败丢弃,owner 必须保留
+        assert_eq!(rows[2]["path"], "/Volumes/d");
+        assert_eq!(rows[2]["owner"], "bsd:wheel");
+        assert!(rows[2]["btime"].is_null(), "btime=-1 必须映射 null");
+        assert_eq!(rows[3]["path"], "/tmp/win");
+        assert_eq!(rows[3]["btime"], Value::from(1700000001000u64));
     }
 
     #[test]
@@ -2111,5 +2156,27 @@ mod meta_tests {
         assert_eq!(parse_du_number("oops\n42\t/tmp/y\n"), Some(42));
         assert_eq!(parse_du_number(""), None);
         assert_eq!(parse_du_number("not-a-number\n"), None);
+    }
+
+    #[test]
+    fn dir_size_accepts_nonzero_exit_with_bytes_and_falls_back_on_empty() {
+        // /etc 类目录含无权限子目录:du 退出码 1 但 stdout 仍有有效总计,必须采信
+        assert_eq!(
+            du_bytes_from_run(1, "2517739\t/etc\n", 1),
+            Some(2517739),
+            "非 0 退出码但 stdout 有数字时必须返回字节数"
+        );
+        assert_eq!(
+            du_bytes_from_run(0, "", 1),
+            None,
+            "空输出必须返回 None 以触发 BSD du -sk 兜底"
+        );
+        assert_eq!(du_bytes_from_run(1, "", 1), None);
+        assert_eq!(du_bytes_from_run(0, "du: illegal option\n", 1), None);
+        // BSD/BusyBox 兜底:du -sk 输出 KB × 1024
+        assert_eq!(
+            du_bytes_from_run(1, "2458\t/srv\n", 1024),
+            Some(2458 * 1024)
+        );
     }
 }

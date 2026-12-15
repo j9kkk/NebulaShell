@@ -5905,6 +5905,10 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 .file-path:focus { outline: none; box-shadow: none; border-color: var(--border); color: var(--text); background: var(--bg); }
 .file-path:disabled { opacity: 0.55; }
 .file-list { flex: 1; overflow: auto; min-height: 0; }
+/* 列表容器是可聚焦的键盘操作面(tabindex=0),但不自画焦点环:全局 [tabindex]:focus-visible
+   的 -2px 内嵌框会被吸顶 .file-head 盖住顶边,呈残缺 U 形三面框并与 .term-pane.focused
+   叠双框;焦点语义由窗格 inset 高亮 + 行 .selected 承担。 */
+.file-list:focus-visible { outline: none; }
 /* 表头与行共用同一套 .f-* 列宽与间距;表头吸顶并盖住滚动行,窄窗格按容器
    查询有序折叠次要列(创建时间 → 权限 → 修改时间)。 */
 .file-head {

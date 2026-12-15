@@ -217,6 +217,8 @@ export function buildFilePane(pane) {
     } else {
       selectAllEntries(pane);
     }
+    // 焦点交回列表:点工具栏/菜单触发全选后 Esc、↑↓、Shift+↓ 等键盘操作立即可用。
+    focusFileList(pane);
   });
   // ⋯:只收纳窄窗格里被收起的按钮(前进 / 新建文件夹 / 全选)。
   // 宽窗格工具栏全展开时菜单为空,按钮由容器查询自动隐藏(见 style.css)。
@@ -457,6 +459,11 @@ export function selectAllEntries(pane) {
   pane.anchorIdx = null;
   pane.cursorIdx = null;
   syncFileSelection(pane);
+}
+
+/// 焦点交回列表容器(不滚动复位),让 Esc / 方向键 / Shift 多选等键盘操作立刻生效。
+function focusFileList(pane) {
+  q(pane, '.file-list')?.focus?.({ preventScroll: true });
 }
 
 /// 清空选区(点空白 / Esc / 全不选共用),同时复位锚点与键盘游标。
@@ -957,7 +964,7 @@ export function openFileCtxMenu(x, y, en, pane) {
     // ③ 视图/选择:选区的整体操作
     [
       // 名称与键位同源:名称取 canonical(全选文件),键位进专用列(S4)
-      ...(group ? [{ label: '全选文件', icon: 'checkSquare', key: accelOf('files.selectAll'), tooltip: '选中当前目录的全部项', keywords: ['select all', 'qx', 'quanxuan'], run: () => selectAllEntries(pane) }] : []),
+      ...(group ? [{ label: '全选文件', icon: 'checkSquare', key: accelOf('files.selectAll'), tooltip: '选中当前目录的全部项', keywords: ['select all', 'qx', 'quanxuan'], run: () => { selectAllEntries(pane); focusFileList(pane); } }] : []),
     ],
     // ④ 复制/移动:目标位置与文本引用
     [
