@@ -111,6 +111,39 @@ test('settings.js 预览字号走钳制、字体/字号实时套到终端,取消
   assert.match(src, /applySavedTermFont\(\);\n\}/);
 });
 
+test('applyTermTheme: 后台已摘除标签的 .term-pane 仍随配色同步底色(单标签离屏窗格回归)', () => {
+  // 单标签模式下 renderLayout() 会把非活动标签的 .term-pane 摘出 DOM,
+  // 只查 document.querySelectorAll 会漏掉它们,切回标签后残留旧底色。
+  const activePane = { classList: { contains: () => false }, style: {} };
+  const detachedPane = { classList: { contains: () => false }, style: { background: 'rgb(7, 10, 17)' } };
+  const filePane = { classList: { contains: (c) => c === 'file-pane' }, style: { background: 'rgb(20, 20, 20)' } };
+  const rdpPane = { classList: { contains: (c) => c === 'rdp-pane' }, style: { background: 'rgb(30, 30, 30)' } };
+  globalThis.document = {
+    // DOM 里只有活动标签的窗格;离屏标签的窗格节点不在文档树中
+    querySelectorAll: (sel) => (sel === '.term-pane' ? [activePane] : []),
+  };
+  const session = (pane) => ({ pane, term: { options: { theme: null }, rows: 24 } });
+  const mockState = {
+    sessions: new Map([
+      ['active', session(activePane)],
+      ['detached', session(detachedPane)],
+      ['file', session(filePane)],
+      ['rdp', session(rdpPane)],
+    ]),
+    settings: { terminal: { theme: 'nebula' } },
+  };
+  const colors = termTheme('dracula');
+  try {
+    applyTermTheme(colors, mockState);
+    assert.equal(activePane.style.background, colors.background);
+    assert.equal(detachedPane.style.background, colors.background, '后台标签的 .term-pane 也要同步,否则切回出现异色边');
+    assert.equal(filePane.style.background, 'rgb(20, 20, 20)', '文件窗格保持自己的底色');
+    assert.equal(rdpPane.style.background, 'rgb(30, 30, 30)', 'RDP 窗格保持自己的底色');
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test('applyTermTheme: WebGL 终端清纹理图集并整屏刷新,.term-pane 背景跟随终端配色', () => {
   const panes = [
     { className: 'term-pane', classList: { contains: (c) => c === 'term-pane' }, style: {} },
