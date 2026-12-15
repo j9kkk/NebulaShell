@@ -3655,6 +3655,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "uuid",
+ "winreg",
  "x509-cert",
 ]
 

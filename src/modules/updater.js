@@ -43,6 +43,7 @@ const EMPTY_STATUS = {
   installer: 'unknown',
   hotUpdateSupported: false,
   currentVersion: null,
+  releaseDate: null,
   releaseUrl: RELEASE_PAGE,
   state: 'idle',
   update: null,
@@ -105,6 +106,20 @@ export function formatBytes(bytes) {
 
 const formatRate = (bytesPerSec) => (Number(bytesPerSec) > 0 ? `${formatBytes(bytesPerSec)}/s` : '');
 
+/// 任意日期串(ISO 8601 / 纯日期) → `YYYY-MM-DD`;解析不出返回空串。
+export function isoDateOf(value) {
+  const match = String(value ?? '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
+
+/// 版本号展示的唯一格式:`v{version} · {YYYY-MM-DD}`,没有日期时回退 `v{version}`。
+export function versionLabel(version, releaseDate) {
+  const clean = String(version ?? '').trim().replace(/^v/i, '');
+  if (!clean) return '';
+  const date = isoDateOf(releaseDate);
+  return date ? `v${clean} · ${date}` : `v${clean}`;
+}
+
 /// 后端状态快照 → 9 态视图模型。纯函数:单元测试直接断言这一份。
 export function aboutViewOf(snapshot = status, prog = progress) {
   const s = normalizeStatus(snapshot);
@@ -130,8 +145,10 @@ export function aboutViewOf(snapshot = status, prog = progress) {
 
     case 'available': {
       const hot = !!s.hotUpdateSupported;
+      const published = isoDateOf(s.update?.pubDate);
+      const title = published ? `发现新版本 v${version} · ${published}` : `发现新版本 v${version}`;
       view.pill = { text: `v${version} 可更新`, tone: 'is-accent' };
-      view.box = { ...view.box, visible: true, icon: 'arrowUpCircle', title: `发现新版本 v${version}`, meta: pkg };
+      view.box = { ...view.box, visible: true, icon: 'arrowUpCircle', title, meta: pkg };
       if (!hot) {
         // 帧 7:非热更包(.deb/.rpm、首发保守 macOS)只给下载页,绝不白下大包
         view.pill = { text: `v${version} 可用`, tone: 'is-accent' };
@@ -341,12 +358,16 @@ function renderButtons(buttons) {
 }
 
 export function renderAbout(snapshot = status, prog = progress) {
-  const view = aboutViewOf(snapshot, prog);
+  const normalized = normalizeStatus(snapshot);
+  const view = aboutViewOf(normalized, prog);
   renderPill(view.pill);
   renderBox(view.box);
   renderProgress(view.progress);
   renderDetails(view.details);
   renderButtons(view.buttons);
+  // 版本号 + 当前版本发布日期(SSOT 是后端 app:info/updater:status 的 releaseDate)
+  const label = versionLabel(normalized.currentVersion, normalized.releaseDate);
+  if (label) setText('#about-version', label);
   return view;
 }
 

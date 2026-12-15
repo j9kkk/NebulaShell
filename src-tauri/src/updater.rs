@@ -125,21 +125,338 @@ pub fn enabled_for(config: &tauri::Config) -> bool {
     configured_pubkey(config).is_some()
 }
 
-/// 代理选择:显式入参优先,其次 `HTTPS_PROXY` / `HTTP_PROXY`(含小写)。
-/// `tauri-plugin-updater 2.9` 没有 2.11+ 的 system-proxy 特性,只能这样透传。
-pub fn pick_proxy(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Option<String> {
-    if let Some(proxy) = explicit.map(str::trim).filter(|p| !p.is_empty()) {
-        return Some(proxy.to_string());
-    }
-    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
-        .iter()
-        .filter_map(|key| env(key))
-        .map(|value| value.trim().to_string())
-        .find(|value| !value.is_empty())
+/// 代理来源(写进错误详情,让用户一眼看出是直连还是走了哪一层代理)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySource {
+    Explicit,
+    Env,
+    System,
 }
 
-fn resolve_proxy(explicit: Option<&str>) -> Option<String> {
-    pick_proxy(explicit, |key| std::env::var(key).ok())
+impl ProxySource {
+    fn id(self) -> &'static str {
+        match self {
+            ProxySource::Explicit => "explicit",
+            ProxySource::Env => "env",
+            ProxySource::System => "system",
+        }
+    }
+}
+
+/// 解析后的代理:`url` 已规范化(缺 scheme 时补 `http://`),`display()` 脱敏不含账号密码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyChoice {
+    pub url: String,
+    pub source: ProxySource,
+}
+
+impl ProxyChoice {
+    fn new(raw: &str, source: ProxySource) -> Option<Self> {
+        normalize_proxy_url(raw).map(|url| Self { url, source })
+    }
+
+    /// `scheme://host:port`(剥掉 userinfo),只用于错误详情/日志。
+    pub fn display(&self) -> String {
+        proxy_display(&self.url)
+    }
+}
+
+/// 规范化代理地址:缺 scheme 的裸 `host:port` 补 `http://`,并要求有 host。
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let url = tauri::Url::parse(&candidate).ok()?;
+    url.host_str().filter(|host| !host.is_empty())?;
+    Some(url.to_string())
+}
+
+/// 脱敏展示:只保留 `scheme://host[:port]`,不含 `user:pass@`。
+pub fn proxy_display(url: &str) -> String {
+    let trimmed = url.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("http", trimmed),
+    };
+    let authority = rest
+        .split(|ch| matches!(ch, '/' | '?' | '#'))
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        scheme.to_string()
+    } else {
+        format!("{scheme}://{host_port}")
+    }
+}
+
+/// 代理选择:显式入参 → 环境变量(`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 及小写,
+/// 遵循 `NO_PROXY`)→ OS 系统代理(Windows 注册表 / macOS `scutil --proxy`)。
+/// `tauri-plugin-updater 2.9` 没有 2.11+ 的 system-proxy 特性,只能自己探测后透传。
+/// 显式入参非法返回 `Err(raw)`(前端要看到「代理地址无效」);环境变量/系统代理非法则跳过。
+pub fn pick_proxy_choice(
+    explicit: Option<&str>,
+    target_host: &str,
+    env: impl Fn(&str) -> Option<String>,
+    system: impl FnOnce() -> Option<String>,
+) -> Result<Option<ProxyChoice>, String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|proxy| !proxy.is_empty()) {
+        return ProxyChoice::new(raw, ProxySource::Explicit)
+            .map(Some)
+            .ok_or_else(|| raw.to_string());
+    }
+    if let Some(choice) = env_proxy_choice(&env, target_host) {
+        return Ok(Some(choice));
+    }
+    Ok(system().and_then(|raw| ProxyChoice::new(&raw, ProxySource::System)))
+}
+
+fn env_proxy_choice(
+    env: &impl Fn(&str) -> Option<String>,
+    target_host: &str,
+) -> Option<ProxyChoice> {
+    let no_proxy = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .filter_map(|key| env(key))
+        .find(|value| !value.trim().is_empty());
+    if let Some(no_proxy) = no_proxy {
+        if bypass_matches(target_host, &no_proxy, &[',']) {
+            return None;
+        }
+    }
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .filter_map(|key| env(key))
+    .find_map(|value| ProxyChoice::new(&value, ProxySource::Env))
+}
+
+fn resolve_proxy(explicit: Option<&str>, target_host: &str) -> Result<Option<ProxyChoice>, String> {
+    pick_proxy_choice(
+        explicit,
+        target_host,
+        |key| std::env::var(key).ok(),
+        || system_proxy(target_host),
+    )
+}
+
+/// 目标主机是否命中绕过规则(大小写不敏感,忽略末尾点号)。
+/// `separators` 区分来源:NO_PROXY 用逗号,Windows ProxyOverride 用分号。
+pub fn bypass_matches(target_host: &str, rules: &str, separators: &[char]) -> bool {
+    let host = target_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    rules
+        .split(|ch: char| separators.contains(&ch) || ch.is_whitespace())
+        .any(|entry| bypass_rule_matches(&host, entry))
+}
+
+/// 单条绕过规则:`*` 全匹配;`<local>` 匹配无点号的本地主机名;
+/// `example.com` / `.example.com` / `*.example.com` 均匹配该域与其子域;
+/// 允许带 `scheme://`、`:port` 或路径后缀。
+fn bypass_rule_matches(host: &str, raw_entry: &str) -> bool {
+    let entry = raw_entry.trim().to_ascii_lowercase();
+    if entry.is_empty() {
+        return false;
+    }
+    if entry == "<local>" {
+        return !host.contains('.');
+    }
+    if entry == "*" {
+        return true;
+    }
+    let entry = entry
+        .split_once("://")
+        .map_or(entry.as_str(), |(_, rest)| rest);
+    let entry = entry.split('/').next().unwrap_or(entry).trim();
+    let entry = if entry.matches(':').count() == 1 {
+        match entry.split_once(':') {
+            Some((name, port)) if !name.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                name
+            }
+            _ => entry,
+        }
+    } else {
+        entry
+    };
+    let suffix = entry.trim_start_matches("*.").trim_start_matches('.');
+    if suffix.is_empty() {
+        return false;
+    }
+    host == suffix || host.ends_with(&format!(".{suffix}"))
+}
+
+/// 解析 Windows 注册表 `Internet Settings` 三项值:
+/// `ProxyEnable=0` 视作未启用系统代理;`ProxyServer` 支持裸 `host:port` 与
+/// `https=host:port;http=host:port;socks=host:port`;`ProxyOverride` 分号分隔,
+/// 命中目标主机时直连。返回规范代理 URL 交给 `builder.proxy(url)`。
+pub fn windows_system_proxy(
+    proxy_enable: bool,
+    proxy_server: &str,
+    proxy_override: &str,
+    target_host: &str,
+) -> Option<String> {
+    if !proxy_enable {
+        return None;
+    }
+    if bypass_matches(target_host, proxy_override, &[';']) {
+        return None;
+    }
+    parse_windows_proxy_server(proxy_server)
+}
+
+/// 解析 `ProxyServer`:分协议条目按 https → http → socks → 裸地址 取一条,
+/// 统一返回带 scheme 的规范 URL(`http://` / `socks5://`)。
+pub fn parse_windows_proxy_server(server: &str) -> Option<String> {
+    let entries: Vec<(String, String)> = server
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((proto, addr)) => (proto.trim().to_ascii_lowercase(), addr.trim().to_string()),
+            None => (String::new(), part.to_string()),
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let find = |proto: &str| {
+        entries
+            .iter()
+            .find(|(name, addr)| name == proto && !addr.is_empty())
+            .map(|(_, addr)| addr.as_str())
+    };
+    let (addr, scheme) = if let Some(addr) = find("https") {
+        (addr, "http")
+    } else if let Some(addr) = find("http") {
+        (addr, "http")
+    } else if let Some(addr) = find("socks").or_else(|| find("socks5")) {
+        (addr, "socks5")
+    } else if let Some(addr) = find("socks4") {
+        (addr, "socks4")
+    } else if let Some(addr) = find("") {
+        (addr, "http")
+    } else {
+        return None;
+    };
+    if addr.contains("://") {
+        normalize_proxy_url(addr)
+    } else {
+        normalize_proxy_url(&format!("{scheme}://{addr}"))
+    }
+}
+
+fn scutil_value<'a>(output: &'a str, key: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == key).then(|| value.trim())
+    })
+}
+
+/// 解析 `scutil --proxy` 输出:按 HTTPS → HTTP → SOCKS 优先级取已启用的一项。
+pub fn parse_scutil_proxy(output: &str) -> Option<String> {
+    let build =
+        |enable_key: &str, host_key: &str, port_key: &str, scheme: &str| -> Option<String> {
+            if scutil_value(output, enable_key) != Some("1") {
+                return None;
+            }
+            let host = scutil_value(output, host_key)?;
+            if host.is_empty() {
+                return None;
+            }
+            let host_port =
+                match scutil_value(output, port_key).and_then(|port| port.parse::<u16>().ok()) {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                };
+            normalize_proxy_url(&format!("{scheme}://{host_port}"))
+        };
+    build("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http")
+        .or_else(|| build("HTTPEnable", "HTTPProxy", "HTTPPort", "http"))
+        .or_else(|| build("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"))
+}
+
+/// 读取当前 OS 的系统代理(仅 Windows / macOS;其它平台没有统一的系统代理源)。
+fn system_proxy(target_host: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_system_proxy(target_host)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = target_host;
+        read_macos_system_proxy()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = target_host;
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_system_proxy(target_host: &str) -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            KEY_READ,
+        )
+        .ok()?;
+    let enable: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    let server: String = key.get_value("ProxyServer").unwrap_or_default();
+    let override_list: String = key.get_value("ProxyOverride").unwrap_or_default();
+    windows_system_proxy(enable != 0, &server, &override_list, target_host)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_system_proxy() -> Option<String> {
+    let output = std::process::Command::new("scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 去掉文本里所有 `scheme://userinfo@host` 的 userinfo 段,避免代理账号密码进错误详情。
+pub fn redact_credentials(text: &str) -> String {
+    const ENDS: [char; 7] = ['/', ' ', '\n', '\t', ')', '"', '?'];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("://") {
+        out.push_str(&rest[..index + 3]);
+        rest = &rest[index + 3..];
+        let end = rest
+            .find(|ch: char| ENDS.contains(&ch) || ch == '#' || ch == '\'')
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        out.push_str(host_port);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 会话保护的统一判定:下载(Windows)与重启都走 lib.rs 的 `should_block_close`,
@@ -344,6 +661,7 @@ pub fn snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
         "installer": installer.id(),
         "hotUpdateSupported": installer.hot_update_supported(),
         "currentVersion": env!("CARGO_PKG_VERSION"),
+        "releaseDate": env!("NEBULA_RELEASE_DATE"),
         "releaseUrl": RELEASE_LATEST_URL,
         "update": update.map(|info| info.to_json()),
         "skippedVersion": skipped_version(&state.store),
@@ -452,7 +770,8 @@ pub fn percent_of(downloaded: u64, total: Option<u64>) -> Option<f64> {
 }
 
 /// 把插件错误翻译成「可读中文摘要 + 原始详情」。摘要只按大类给,详情永远带原文。
-fn describe(error: &tauri_plugin_updater::Error) -> (String, String) {
+/// 详情展开 `source()` 根因链并附上本次请求的代理命中状态(脱敏,不含账号密码)。
+fn describe(error: &tauri_plugin_updater::Error, proxy: Option<&ProxyChoice>) -> (String, String) {
     use tauri_plugin_updater::Error as E;
     let summary = match error {
         E::Minisign(_) | E::Base64(_) | E::SignatureUtf8(_) => "更新包签名校验失败",
@@ -464,7 +783,43 @@ fn describe(error: &tauri_plugin_updater::Error) -> (String, String) {
         E::UnsupportedArch | E::UnsupportedOs => "当前平台不支持自动更新",
         _ => "检查更新失败",
     };
-    (summary.to_string(), error.to_string())
+    (summary.to_string(), error_detail(error, proxy))
+}
+
+/// 错误详情:错误原文 + `source()` 根因链 + 代理命中状态(直连 / `scheme://host:port`)。
+/// 所有 `scheme://userinfo@host` 一律脱敏,代理账号密码绝不进 UI/日志。
+fn error_detail(error: &dyn std::error::Error, proxy: Option<&ProxyChoice>) -> String {
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !detail.contains(&text) {
+            detail.push_str("\n  caused by: ");
+            detail.push_str(&text);
+        }
+        source = cause.source();
+    }
+    detail.push_str("\n代理: ");
+    match proxy {
+        Some(choice) => detail.push_str(&format!("{} ({})", choice.display(), choice.source.id())),
+        None => detail.push_str("直连"),
+    }
+    redact_credentials(&detail)
+}
+
+/// 更新源主机(取 `plugins.updater.endpoints` 第一条的 host),用于 NO_PROXY / 系统代理绕过匹配。
+fn update_target_host(config: &tauri::Config) -> String {
+    config
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|updater| updater.get("endpoints"))
+        .and_then(Value::as_array)
+        .and_then(|endpoints| endpoints.first())
+        .and_then(Value::as_str)
+        .and_then(|endpoint| tauri::Url::parse(endpoint).ok())
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "github.com".to_string())
 }
 
 /// Windows 安装器拉起前的最后落盘。`on_before_exit` 是同步钩子,只能做不 await 的收尾:
@@ -485,17 +840,23 @@ pub fn flush_before_plugin_exit(app: &tauri::AppHandle) {
 fn build_updater(
     app: &tauri::AppHandle,
     proxy: Option<&str>,
-) -> Result<tauri_plugin_updater::Updater, String> {
+) -> Result<(tauri_plugin_updater::Updater, Option<ProxyChoice>), String> {
     let mut builder = app.updater_builder().timeout(NET_TIMEOUT);
     // Windows 上 `download_and_install` 由插件自己 `std::process::exit(0)` 退出进程,
     // 取消不了,所以 on_before_exit 是唯一能落盘的时机;会话拦截必须更早(见 download)。
     let handle = app.clone();
     builder = builder.on_before_exit(move || flush_before_plugin_exit(&handle));
-    if let Some(proxy) = resolve_proxy(proxy) {
-        let url = tauri::Url::parse(&proxy).map_err(|error| format!("代理地址无效:{error}"))?;
+    let target_host = update_target_host(app.config());
+    let choice = resolve_proxy(proxy, &target_host).map_err(|raw| format!("代理地址无效:{raw}"))?;
+    if let Some(choice) = &choice {
+        let url =
+            tauri::Url::parse(&choice.url).map_err(|error| format!("代理地址无效:{error}"))?;
         builder = builder.proxy(url);
     }
-    builder.build().map_err(|error| describe(&error).1)
+    let updater = builder
+        .build()
+        .map_err(|error| describe(&error, choice.as_ref()).1)?;
+    Ok((updater, choice))
 }
 
 /// 当前活跃会话数(SSH 已建立 + RDP)与进行中传输数。
@@ -540,8 +901,8 @@ async fn check(app: &tauri::AppHandle, state: &AppState, payload: &Value) -> Res
     if !state.updater.begin_check_if_idle() {
         return Ok(snapshot(app, state));
     }
-    let updater = match build_updater(app, payload["proxy"].as_str()) {
-        Ok(updater) => updater,
+    let (updater, proxy_choice) = match build_updater(app, payload["proxy"].as_str()) {
+        Ok(built) => built,
         Err(detail) => {
             // 代理地址非法 / 插件构建失败:仍以快照回给前端(state=error),
             // check 的返回结构与 status 保持一致,前端不必为这类失败单独分支。
@@ -559,7 +920,7 @@ async fn check(app: &tauri::AppHandle, state: &AppState, payload: &Value) -> Res
             Ok(snapshot(app, state))
         }
         Err(error) => {
-            let (summary, detail) = describe(&error);
+            let (summary, detail) = describe(&error, proxy_choice.as_ref());
             state.updater.fail(summary, detail);
             // 检查失败以快照形式回给前端(状态栏/设置页都要能显示 error 态),
             // 只有真正无法继续的操作才用业务错误。
@@ -591,6 +952,9 @@ async fn download(
         return Err("没有待安装的更新，请先检查更新".to_string());
     };
     state.updater.set_phase(Phase::Downloading);
+    let proxy_choice = resolve_proxy(None, &update_target_host(app.config()))
+        .ok()
+        .flatten();
     let mut progress = ProgressEmitter::new(app, update.version.clone());
     let bytes = match update
         .download(|len, total| progress.chunk(len, total), || {})
@@ -598,7 +962,7 @@ async fn download(
     {
         Ok(bytes) => bytes,
         Err(error) => {
-            let (summary, detail) = describe(&error);
+            let (summary, detail) = describe(&error, proxy_choice.as_ref());
             state.updater.fail(summary, detail.clone());
             progress.emit("error");
             return Err(detail);
@@ -608,7 +972,7 @@ async fn download(
     state.updater.set_phase(Phase::Installing);
     // Windows:install 拉起 NSIS 后进程即退出(不返回);Linux AppImage:替换包体后返回。
     if let Err(error) = update.install(&bytes) {
-        let (summary, detail) = describe(&error);
+        let (summary, detail) = describe(&error, proxy_choice.as_ref());
         state.updater.fail(summary, detail.clone());
         progress.emit("error");
         return Err(detail);
@@ -808,23 +1172,353 @@ mod tests {
     }
 
     #[test]
-    fn proxy_prefers_explicit_then_environment() {
+    fn proxy_priority_is_explicit_then_env_then_system() {
         let env = |key: &str| match key {
             "HTTPS_PROXY" => Some("  http://127.0.0.1:7890 ".to_string()),
             "http_proxy" => Some("http://127.0.0.1:1080".to_string()),
+            "ALL_PROXY" => Some("socks5://127.0.0.1:1081".to_string()),
+            _ => None,
+        };
+        let system = || Some("10.0.0.9:3128".to_string());
+
+        // 显式入参优先,且规范化掉首尾空白
+        let explicit = pick_proxy_choice(Some(" 10.0.0.1:3128 "), "github.com", env, system)
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit.source, ProxySource::Explicit);
+        assert_eq!(explicit.url, "http://10.0.0.1:3128/");
+
+        // 显式入参非法必须报错,不能静默回退到环境变量/系统代理
+        let invalid = pick_proxy_choice(Some("http://"), "github.com", env, system);
+        assert_eq!(invalid, Err("http://".to_string()));
+
+        // 空白显式入参回退环境变量:HTTPS_PROXY 优先于 HTTP_PROXY / ALL_PROXY
+        let from_env = pick_proxy_choice(Some("   "), "github.com", env, system)
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_env.source, ProxySource::Env);
+        assert_eq!(from_env.url, "http://127.0.0.1:7890/");
+
+        // 小写 http_proxy 与 ALL_PROXY 依次兜底
+        let lower = |key: &str| match key {
+            "http_proxy" => Some("http://127.0.0.1:1080".to_string()),
+            "ALL_PROXY" => Some("socks5://127.0.0.1:1081".to_string()),
             _ => None,
         };
         assert_eq!(
-            pick_proxy(Some("http://10.0.0.1:3128"), env).as_deref(),
-            Some("http://10.0.0.1:3128"),
-            "显式入参优先"
+            pick_proxy_choice(None, "github.com", lower, system)
+                .unwrap()
+                .unwrap()
+                .url,
+            "http://127.0.0.1:1080/"
+        );
+        let all_only = |key: &str| (key == "all_proxy").then(|| "127.0.0.1:1081".to_string());
+        let all = pick_proxy_choice(None, "github.com", all_only, system)
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.source, ProxySource::Env);
+        assert_eq!(all.url, "http://127.0.0.1:1081/");
+
+        // 没有任何环境变量时回退 OS 系统代理
+        let from_system = pick_proxy_choice(None, "github.com", |_| None, system)
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_system.source, ProxySource::System);
+        assert_eq!(from_system.url, "http://10.0.0.9:3128/");
+        assert_eq!(
+            pick_proxy_choice(None, "github.com", |_| None, || None).unwrap(),
+            None
+        );
+
+        // 环境变量值非法时跳过,继续看系统代理
+        let bad_env = |key: &str| (key == "HTTPS_PROXY").then(|| "http://".to_string());
+        let fallback = pick_proxy_choice(None, "github.com", bad_env, system)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.source, ProxySource::System);
+    }
+
+    #[test]
+    fn no_proxy_bypasses_environment_proxy() {
+        let env = |key: &str| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            "NO_PROXY" => Some("localhost, .internal.example.com,*.github.com".to_string()),
+            _ => None,
+        };
+        // 命中 *.github.com → 不走环境代理(这里系统代理也未配置 → 直连)
+        assert_eq!(
+            pick_proxy_choice(None, "github.com", env, || None).unwrap(),
+            None
         );
         assert_eq!(
-            pick_proxy(Some("   "), env).as_deref(),
-            Some("http://127.0.0.1:7890"),
-            "空白入参回退到环境变量,并去掉首尾空白"
+            pick_proxy_choice(None, "api.github.com", env, || None).unwrap(),
+            None
         );
-        assert_eq!(pick_proxy(None, |_| None), None);
+        // 未命中的目标主机仍走环境代理
+        assert_eq!(
+            pick_proxy_choice(None, "example.org", env, || None)
+                .unwrap()
+                .unwrap()
+                .url,
+            "http://127.0.0.1:7890/"
+        );
+        // 命中 NO_PROXY 时回退到 OS 系统代理(系统代理不是环境代理)
+        let system = pick_proxy_choice(None, "github.com", env, || Some("10.0.0.2:8080".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(system.source, ProxySource::System);
+        // 小写 no_proxy 与 `*` 全绕过
+        let all_bypass = |key: &str| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            "no_proxy" => Some("*".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            pick_proxy_choice(None, "github.com", all_bypass, || None).unwrap(),
+            None
+        );
+        assert!(bypass_matches("intranet", "<local>", &[',']));
+        assert!(!bypass_matches("github.com", "<local>", &[',']));
+    }
+
+    #[test]
+    fn windows_registry_proxy_server_formats() {
+        // 裸 host:port → http://host:port
+        assert_eq!(
+            windows_system_proxy(true, "127.0.0.1:7890", "", "github.com").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        // 分协议:https 优先于 http / socks
+        assert_eq!(
+            windows_system_proxy(
+                true,
+                "https=10.0.0.1:8443;http=10.0.0.1:8080;socks=10.0.0.1:1080",
+                "",
+                "github.com",
+            )
+            .as_deref(),
+            Some("http://10.0.0.1:8443/")
+        );
+        // 没有 https 条目时取 http
+        assert_eq!(
+            windows_system_proxy(
+                true,
+                "http=10.0.0.1:8080;socks=10.0.0.1:1080",
+                "",
+                "github.com",
+            )
+            .as_deref(),
+            Some("http://10.0.0.1:8080/")
+        );
+        // 只有 socks 条目 → socks5://
+        let socks = windows_system_proxy(true, "socks=10.0.0.1:1080", "", "github.com").unwrap();
+        assert!(socks.starts_with("socks5://10.0.0.1:1080"), "{socks}");
+        // 空白 / 只有空条目 → None
+        assert_eq!(windows_system_proxy(true, "  ", "", "github.com"), None);
+        assert_eq!(
+            windows_system_proxy(true, "https=;http=", "", "github.com"),
+            None
+        );
+        // 大小写协议名与多余空白都认
+        assert_eq!(
+            parse_windows_proxy_server(" HTTPS = 10.0.0.1:8443 ; HTTP=10.0.0.1:8080 ").as_deref(),
+            Some("http://10.0.0.1:8443/")
+        );
+    }
+
+    #[test]
+    fn windows_registry_proxy_enable_and_override() {
+        // ProxyEnable=0:系统代理未启用,即使有 ProxyServer 也直连
+        assert_eq!(
+            windows_system_proxy(false, "127.0.0.1:7890", "", "github.com"),
+            None
+        );
+        let overrides = "*.github.com;localhost;<local>;10.0.0.1:443";
+        // 命中绕过规则 → 直连
+        assert_eq!(
+            windows_system_proxy(true, "127.0.0.1:7890", overrides, "github.com"),
+            None
+        );
+        assert_eq!(
+            windows_system_proxy(
+                true,
+                "127.0.0.1:7890",
+                overrides,
+                "objects.githubusercontent.com"
+            ),
+            Some("http://127.0.0.1:7890/".to_string()),
+            "通配符只匹配对应域及其子域"
+        );
+        assert_eq!(
+            windows_system_proxy(true, "127.0.0.1:7890", overrides, "localhost"),
+            None
+        );
+        assert_eq!(
+            windows_system_proxy(true, "127.0.0.1:7890", overrides, "printer"),
+            None,
+            "<local> 匹配无点号的本地主机名"
+        );
+        assert_eq!(
+            windows_system_proxy(true, "127.0.0.1:7890", "github.com:443", "github.com"),
+            None,
+            "带端口的绕过条目按主机匹配"
+        );
+        assert_eq!(
+            windows_system_proxy(true, "127.0.0.1:7890", "example.com", "github.com"),
+            Some("http://127.0.0.1:7890/".to_string()),
+            "未命中绕过规则时走系统代理"
+        );
+    }
+
+    #[test]
+    fn macos_scutil_proxy_priority() {
+        let scutil = |https: bool, http: bool, socks: bool| {
+            format!(
+                "<dictionary> {{\n  ExceptionsList : <array> {{\n    0 : *.local\n  }}\n  HTTPEnable : {}\n  HTTPPort : 8080\n  HTTPProxy : 10.0.0.1\n  HTTPSEnable : {}\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : {}\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}}\n",
+                u8::from(http),
+                u8::from(https),
+                u8::from(socks),
+            )
+        };
+        assert_eq!(
+            parse_scutil_proxy(&scutil(true, true, false)).as_deref(),
+            Some("http://127.0.0.1:7890/"),
+            "HTTPS 优先"
+        );
+        assert_eq!(
+            parse_scutil_proxy(&scutil(false, true, false)).as_deref(),
+            Some("http://10.0.0.1:8080/"),
+            "HTTPS 关闭时用 HTTP"
+        );
+        let socks = parse_scutil_proxy(&scutil(false, false, true)).unwrap();
+        assert!(socks.starts_with("socks5://127.0.0.1:1080"), "{socks}");
+        assert_eq!(parse_scutil_proxy(&scutil(false, false, false)), None);
+        assert_eq!(parse_scutil_proxy(""), None);
+    }
+
+    #[derive(Debug)]
+    struct ChainError {
+        message: &'static str,
+        source: Option<Box<dyn std::error::Error>>,
+    }
+
+    impl std::fmt::Display for ChainError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for ChainError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|err| err as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn error_detail_expands_source_chain_and_redacts_proxy_credentials() {
+        let top = ChainError {
+            message: "error sending request for url (https://github.com/j9kkk/NebulaShell/releases/latest/download/latest.json)",
+            source: Some(Box::new(ChainError {
+                message: "client error (Connect)",
+                source: Some(Box::new(ChainError {
+                    message: "tcp connect error: Connection refused (os error 111)",
+                    source: None,
+                })),
+            })),
+        };
+        let proxy = ProxyChoice {
+            url: "http://alice:s3cr3t@127.0.0.1:7890/".to_string(),
+            source: ProxySource::System,
+        };
+        let detail = error_detail(&top, Some(&proxy));
+        assert!(detail.contains("error sending request for url"), "{detail}");
+        assert!(
+            detail.contains("caused by: client error (Connect)"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("caused by: tcp connect error: Connection refused (os error 111)"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("代理: http://127.0.0.1:7890 (system)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("alice"), "不得泄露代理账号: {detail}");
+        assert!(!detail.contains("s3cr3t"), "不得泄露代理密码: {detail}");
+
+        let direct = error_detail(&top, None);
+        assert!(direct.contains("代理: 直连"), "{direct}");
+
+        // 错误原文里若自带带凭据的代理 URL,同样会被脱敏
+        let leaked = "proxy connect http://bob:hunter2@proxy.corp:8080/ failed";
+        assert_eq!(
+            redact_credentials(leaked),
+            "proxy connect http://proxy.corp:8080/ failed"
+        );
+        assert_eq!(
+            proxy_display("socks5://user:pass@10.0.0.1:1080"),
+            "socks5://10.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn network_failure_detail_keeps_reqwest_cause_chain_and_proxy_mode() {
+        // 离线可复现的真实网络失败:代理指向 127.0.0.1:1(立即 ECONNREFUSED),
+        // 断言 reqwest 的底层 cause 链与代理命中状态都进了 detail。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let request_error = runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            client
+                .get("https://github.com/j9kkk/NebulaShell/releases/latest/download/latest.json")
+                .send()
+                .await
+                .unwrap_err()
+        });
+        let error = tauri_plugin_updater::Error::Reqwest(request_error);
+        let proxy = ProxyChoice {
+            url: "http://127.0.0.1:1/".to_string(),
+            source: ProxySource::System,
+        };
+        let (summary, detail) = describe(&error, Some(&proxy));
+        assert_eq!(summary, "无法连接更新服务器（请检查网络或代理设置）");
+        assert!(
+            detail.contains("caused by:"),
+            "必须展开底层 cause 链: {detail}"
+        );
+        assert!(
+            detail.contains("代理: http://127.0.0.1:1 (system)"),
+            "必须附带代理命中状态: {detail}"
+        );
+    }
+
+    #[test]
+    fn release_date_is_injected_from_changelog() {
+        let date = env!("NEBULA_RELEASE_DATE");
+        let bytes = date.as_bytes();
+        assert!(
+            bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-',
+            "build.rs 应从 CHANGELOG 注入 YYYY-MM-DD,实际: {date:?}"
+        );
+        let changelog = std::fs::read_to_string("../CHANGELOG.md").expect("读 CHANGELOG.md");
+        let heading = format!("## [{}]", env!("CARGO_PKG_VERSION"));
+        let line = changelog
+            .lines()
+            .find(|line| line.trim().starts_with(&heading))
+            .expect("CHANGELOG 缺少当前版本条目");
+        assert!(
+            line.contains(date),
+            "注入的发布日期应与 CHANGELOG 对应版本一致: {line}"
+        );
     }
 
     #[test]

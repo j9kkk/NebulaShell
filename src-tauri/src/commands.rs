@@ -727,9 +727,10 @@ pub async fn nebula_invoke(
         payload
     };
     match channel.as_str() {
-        // 版本取自 Cargo.toml(编译期常量),避免与 manifest 手写值漂移
+        // 版本与发布日期取自 Cargo.toml / CHANGELOG.md(编译期注入),避免与手写值漂移
         "app:info" => ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "releaseDate": env!("NEBULA_RELEASE_DATE"),
             "platform": std::env::consts::OS
         })),
         // 导出卡的默认路径要显示完整绝对路径(而不是"下载文件夹"这种占位),
