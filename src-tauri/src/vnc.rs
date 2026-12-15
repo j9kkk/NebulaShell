@@ -14,7 +14,7 @@
 //!   剪贴板（方案 A，仅 ASCII/Latin-1）由 `vncClipboard` 开关控制双向收发。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use vnc::{
 
 use crate::config::Store;
 use crate::remote_frame::{
-    encode_frame_packet_rgb24, FrameSink, FRAME_KIND_DIRTY, FRAME_KIND_FULL,
+    encode_frame_packet_rgb24_mode, FrameSink, FRAME_KIND_DIRTY, FRAME_KIND_FULL,
 };
 use crate::ssh::{BoxStream, SetupHandles, SshService};
 
@@ -236,6 +236,8 @@ pub struct FrameBuffer {
     tile_rows: usize,
     dirty: Vec<bool>,
     last_flush: Option<Instant>,
+    /// 是否允许 deflate（前端传 `compression: "deflate"` 时为 true）。
+    compress: bool,
 }
 
 impl FrameBuffer {
@@ -248,9 +250,19 @@ impl FrameBuffer {
             tile_rows: 0,
             dirty: Vec::new(),
             last_flush: None,
+            compress: true,
         };
         fb.resize(width, height);
         fb
+    }
+
+    /// 按前端能力设置帧压缩开关；`false` 时所有帧固定为未压缩 v3。
+    pub fn set_compression(&mut self, compress: bool) {
+        self.compress = compress;
+    }
+
+    pub fn compression(&self) -> bool {
+        self.compress
     }
 
     pub fn width(&self) -> u16 {
@@ -438,7 +450,7 @@ impl FrameBuffer {
             .into_iter()
             .map(|(x, y, w, h)| {
                 let rgb = self.crop_rgb24(x, y, w, h);
-                encode_frame_packet_rgb24(
+                encode_frame_packet_rgb24_mode(
                     FRAME_KIND_DIRTY,
                     x,
                     y,
@@ -447,6 +459,7 @@ impl FrameBuffer {
                     self.width,
                     self.height,
                     &rgb,
+                    self.compress,
                 )
             })
             .collect()
@@ -454,7 +467,7 @@ impl FrameBuffer {
 
     /// 整桌面一帧（连接建立、分辨率变化时）。
     pub fn full_packet(&self) -> Vec<u8> {
-        encode_frame_packet_rgb24(
+        encode_frame_packet_rgb24_mode(
             FRAME_KIND_FULL,
             0,
             0,
@@ -463,6 +476,7 @@ impl FrameBuffer {
             self.width,
             self.height,
             &self.pixels,
+            self.compress,
         )
     }
 }
@@ -582,6 +596,9 @@ pub struct VncService {
     ssh: Arc<SshService>,
     sessions: AsyncMutex<HashMap<String, VncSession>>,
     active: AtomicUsize,
+    /// 同主机 SSH 隧道（`vncSshTunnel=true` 且无跳板机）连接的 SSH 端口。
+    /// 生产恒为 22；单测注入 mock sshd 端口验证真实加密转发链路。
+    ssh_tunnel_port: AtomicU16,
 }
 
 impl VncService {
@@ -591,7 +608,14 @@ impl VncService {
             ssh,
             sessions: AsyncMutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
+            ssh_tunnel_port: AtomicU16::new(SshService::SAME_HOST_SSH_PORT),
         })
+    }
+
+    /// 单测注入同主机 SSH 隧道端口（生产路径不调用，保持 22）。
+    #[cfg(test)]
+    pub(crate) fn set_ssh_tunnel_port(&self, port: u16) {
+        self.ssh_tunnel_port.store(port, Ordering::Relaxed);
     }
 
     pub async fn session_ids(&self) -> Vec<String> {
@@ -654,13 +678,26 @@ impl VncService {
                         .any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
                 })
                 .unwrap_or(false);
-            // 跨公网或显式开启 SSH 隧道时统一走 SshService（多级跳板 direct_tcpip）；
-            // 直连也先用 SshService 覆盖有 jumpIds 的普通主机，回落到 TcpStream 仅在无跳板时。
-            let use_ssh = has_jumps || settings.ssh_tunnel;
-            let (stream, setup_handles) = if use_ssh {
+            // 隧道策略：
+            // - 配置了 jumpIds：经跳板机 SSH direct_tcpip 加密转发（open_target_stream）；
+            // - 仅勾选 vncSshTunnel：经目标主机自身 SSH 22 端口 direct_tcpip 到本机 VNC 端口，
+            //   SSH 不可达/认证失败直接报错，绝不降级明文；
+            // - 否则直连 5900。
+            // tunneled 一律按真实建立的 SSH 句柄判断，绝不按配置项谎报。
+            let ssh_tunnel_port = self.ssh_tunnel_port.load(Ordering::Relaxed);
+            let (stream, setup_handles) = if has_jumps {
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, self.ssh.open_target_stream(&host, 5900))
                     .await
                     .map_err(|_| format!("{host_addr}:{port} 连接超时"))??
+            } else if settings.ssh_tunnel {
+                tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    self.ssh
+                        .open_same_host_tunnel_on(&host, port, ssh_tunnel_port),
+                )
+                .await
+                .map_err(|_| format!("同主机 SSH 隧道 {host_addr}:{ssh_tunnel_port} 连接超时"))?
+                .map_err(|e| format!("{host_addr} 无法建立同主机 SSH 隧道: {e}"))?
             } else {
                 let addr = format!("{host_addr}:{port}");
                 let sock = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&addr))
@@ -670,7 +707,7 @@ impl VncService {
                 let _ = sock.set_nodelay(true);
                 (Box::new(sock) as BoxStream, SetupHandles::default())
             };
-            let tunneled = use_ssh;
+            let tunneled = !setup_handles.0.is_empty();
             self.start_session(
                 host,
                 session_id.clone(),
@@ -714,7 +751,6 @@ impl VncService {
         emit: VncEmitter,
         tunneled: bool,
     ) -> Result<Value, String> {
-        let _ = compress_frames; // NBFR RGB24 大于 4KB 自动走 deflate，与 RDP 帧通道一致
         let username = host["username"]
             .as_str()
             .map(str::trim)
@@ -768,7 +804,9 @@ impl VncService {
         }
         let desktop_name = client.server_name().to_string();
 
-        let fb = FrameBuffer::new(width, height);
+        let mut fb = FrameBuffer::new(width, height);
+        // 前端声明支持 deflate 才压缩（v4）；否则固定发未压缩 v3 裸 RGB24。
+        fb.set_compression(compress_frames);
         let mut ctx = SessionCtx {
             session_id: session_id.clone(),
             settings: settings.clone(),

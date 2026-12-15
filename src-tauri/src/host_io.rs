@@ -83,7 +83,10 @@ impl ImportIssue {
             "username" => "E_USER",
             "name" => "E_NAME",
             "authType" => "E_AUTH",
-            "protocol" | "sessionLog" | "aiAccess" => "E_ENUM",
+            "protocol" | "sessionLog" | "aiAccess" | "vncAuth" | "vncQuality" | "vncColorDepth"
+            | "vncSshTunnel" | "vncClipboard" | "vncViewOnly" | "vncScaleFit" | "vncRetina" => {
+                "E_ENUM"
+            }
             "domain" => "E_DOMAIN",
             "tags" => "E_TAGS",
             "opsNote" => "E_NOTE",

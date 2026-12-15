@@ -13,6 +13,8 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyIn
 use aes::Aes128;
 use md5::{Digest as _, Md5};
 use num_bigint::BigUint;
+use russh::server::{Auth, Msg as ServerMsg, Session as ServerSession};
+use russh::Channel as ServerChannel;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use vnc::Rect;
@@ -434,6 +436,93 @@ fn test_service() -> Arc<VncService> {
     VncService::new(store, ssh)
 }
 
+/// 带真实 Store 的 VncService：用于从主机配置走完整 `connect_with_emitter` 链路。
+fn service_with_store() -> (Arc<Store>, Arc<VncService>) {
+    let dir = std::env::temp_dir().join(format!(
+        "nebula-vnc-store-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let store = Arc::new(Store::load_plain(dir));
+    let ssh = Arc::new(SshService::new(store.clone(), Default::default()));
+    let service = VncService::new(store.clone(), ssh);
+    (store, service)
+}
+
+/// mock sshd：只接受密码认证，收到 `direct_tcpip` 后在该通道里跑 mock RFB 服务端。
+/// 用来验证 VNC 经真实 SSH 加密转发（同主机 22 或跳板机）而不降级明文。
+struct TunnelSshd {
+    seen: Arc<std::sync::Mutex<Vec<(String, u32)>>>,
+}
+
+#[async_trait::async_trait]
+impl russh::server::Handler for TunnelSshd {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: ServerChannel<ServerMsg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut ServerSession,
+    ) -> Result<bool, Self::Error> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((host_to_connect.to_string(), port_to_connect));
+        tokio::spawn(async move {
+            let mut io = channel.into_stream();
+            ard_server_handshake(&mut io, "nebula", "p@ss-中文", 512).await;
+            server_init(&mut io, 320, 240, "mac-tunneled").await;
+            read_client_setup(&mut io, 3).await;
+            send_raw_frame(
+                &mut io,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                &pixels_2x2(),
+            )
+            .await;
+            drain_until_eof(&mut io).await;
+        });
+        Ok(true)
+    }
+}
+
+async fn start_tunnel_sshd() -> (u16, Arc<std::sync::Mutex<Vec<(String, u32)>>>) {
+    let config = Arc::new(russh::server::Config {
+        keys: vec![russh::keys::key::KeyPair::generate_ed25519()],
+        auth_rejection_time: Duration::from_millis(0),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_loop = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = TunnelSshd {
+                seen: seen_loop.clone(),
+            };
+            tokio::spawn(russh::server::run_stream(config.clone(), socket, handler));
+        }
+    });
+    (port, seen)
+}
+
 async fn start_test_session(
     service: &Arc<VncService>,
     host: Value,
@@ -441,6 +530,7 @@ async fn start_test_session(
     stream: BoxStream,
     emit: VncEmitter,
     frames: Option<&Frames>,
+    compress: bool,
 ) -> Result<Value, String> {
     let settings = VncSettings::from_host(&host);
     service
@@ -450,7 +540,7 @@ async fn start_test_session(
             stream,
             SetupHandles::default(),
             settings,
-            true,
+            compress,
             frames.map(|f| f.sink()),
             emit,
             false,
@@ -504,6 +594,7 @@ async fn ard_type30_4096bit_connects_and_emits_nbfr_frames() {
             Box::new(client_io),
             events.emitter(),
             Some(&frames),
+            true,
         )
         .await
         .expect("ARD 4096-bit 握手应成功");
@@ -541,6 +632,10 @@ async fn ard_type30_4096bit_connects_and_emits_nbfr_frames() {
         let packets = frames.wait_for(|p| p.len() >= 2).await;
         let full = decode_or_panic(&packets[0]);
         assert_eq!(full.kind, FRAME_KIND_FULL);
+        assert_eq!(
+            full.version, FRAME_VERSION_RGB24_DEFLATE,
+            "compress_frames=true 时大帧应走 v4 deflate"
+        );
         assert_eq!((full.width, full.height), (1024, 768));
         assert_eq!((full.desktop_width, full.desktop_height), (1024, 768));
 
@@ -614,6 +709,7 @@ async fn vnc_password_type2_connects_and_streams_frame() {
             Box::new(client_io),
             events.emitter(),
             Some(&frames),
+            true,
         )
         .await
         .expect("VNC Type 2 密码握手应成功");
@@ -703,6 +799,7 @@ async fn zrle_tiles_in_one_tick_merge_into_single_dirty_frame() {
             Box::new(client_io),
             events.emitter(),
             Some(&frames),
+            true,
         )
         .await
         .expect("ARD 握手应成功");
@@ -787,6 +884,7 @@ async fn view_only_drops_pointer_and_key_but_allows_clipboard() {
             Box::new(client_io),
             events.emitter(),
             None,
+            true,
         )
         .await
         .expect("ARD 握手应成功");
@@ -890,6 +988,7 @@ async fn input_mapping_and_clipboard_roundtrip_both_directions() {
             Box::new(client_io),
             events.emitter(),
             None,
+            true,
         )
         .await
         .expect("ARD 握手应成功");
@@ -942,6 +1041,303 @@ async fn input_mapping_and_clipboard_roundtrip_both_directions() {
     .expect("剪贴板回环超时");
 }
 
+/// `compression` 开关在会话链路上的版本区分：false 时整帧/脏帧都必须是未压缩 v3，
+/// 前端没有 `DecompressionStream` 也能直接读 RGB24。
+#[tokio::test]
+async fn compression_disabled_emits_uncompressed_v3_frames() {
+    tokio::time::timeout(TIMEOUT, async {
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            ard_server_handshake(&mut server_io, "nebula", "p@ss-中文", 512).await;
+            server_init(&mut server_io, 1024, 768, "mac-nocompress").await;
+            read_client_setup(&mut server_io, 3).await;
+            send_raw_frame(
+                &mut server_io,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                &pixels_2x2(),
+            )
+            .await;
+            drain_until_eof(&mut server_io).await;
+        });
+
+        let service = test_service();
+        let events = Events::default();
+        let frames = Frames::default();
+        start_test_session(
+            &service,
+            ard_host(),
+            "vnc-nocompress-1",
+            Box::new(client_io),
+            events.emitter(),
+            Some(&frames),
+            false,
+        )
+        .await
+        .expect("压缩关闭时应正常握手");
+
+        let packets = frames.wait_for(|p| p.len() >= 2).await;
+        let full = decode_or_panic(&packets[0]);
+        assert_eq!(full.kind, FRAME_KIND_FULL);
+        assert_eq!(
+            full.version, FRAME_VERSION_RGB24,
+            "compress=false 必须发未压缩 v3"
+        );
+        assert_eq!(full.pixels.len(), 1024 * 768 * 3);
+        let dirty = decode_or_panic(&packets[1]);
+        assert_eq!(dirty.kind, FRAME_KIND_DIRTY);
+        assert_eq!(dirty.version, FRAME_VERSION_RGB24);
+        assert_eq!(dirty.pixels.len(), 64 * 64 * 3);
+
+        service.disconnect("vnc-nocompress-1").await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("压缩开关回环超时");
+}
+
+#[test]
+fn frame_buffer_compression_switch_controls_nbfr_version() {
+    let mut fb = FrameBuffer::new(128, 128);
+    assert!(fb.compression(), "默认允许 deflate");
+    // 整屏纯色 ≥4KB：开压缩时压缩后显著变小 → v4
+    fb.blit_rgba(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 128,
+        },
+        &solid_rgba(128, 128, [7, 8, 9]),
+    );
+    let full_v4 = decode_or_panic(&fb.full_packet());
+    assert_eq!(full_v4.kind, FRAME_KIND_FULL);
+    assert_eq!(full_v4.version, FRAME_VERSION_RGB24_DEFLATE);
+    let dirty_v4 = decode_or_panic(&fb.take_dirty_packets()[0]);
+    assert_eq!(dirty_v4.version, FRAME_VERSION_RGB24_DEFLATE);
+
+    // 关压缩 → 所有帧固定 v3 裸 RGB24
+    fb.set_compression(false);
+    assert!(!fb.compression());
+    let full_v3 = decode_or_panic(&fb.full_packet());
+    assert_eq!(full_v3.version, FRAME_VERSION_RGB24);
+    assert_eq!(full_v3.pixels.len(), 128 * 128 * 3);
+    fb.blit_rgba(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        },
+        &solid_rgba(64, 64, [1, 2, 3]),
+    );
+    let dirty_v3 = decode_or_panic(&fb.take_dirty_packets()[0]);
+    assert_eq!(dirty_v3.version, FRAME_VERSION_RGB24);
+    assert_eq!(dirty_v3.pixels.len(), 64 * 64 * 3);
+}
+
+// ───────────────────────── SSH 隧道（真实加密转发） ─────────────────────────
+
+/// `vncSshTunnel=true` 且无 `jumpIds`：必须经同主机自身 SSH 的 `direct_tcpip`
+/// 转发到 127.0.0.1:vnc_port，且 `tunneled` 按真实 SSH 句柄返回 true。
+#[tokio::test]
+async fn vnc_ssh_tunnel_without_jump_uses_same_host_ssh_forwarding() {
+    tokio::time::timeout(TIMEOUT, async {
+        let (ssh_port, seen) = start_tunnel_sshd().await;
+        let (store, service) = service_with_store();
+        let saved = store
+            .save_host(&json!({
+                "name": "mac-tunnel",
+                "host": "127.0.0.1",
+                "port": 5999,
+                "protocol": "vnc",
+                "username": "nebula",
+                "password": "p@ss-中文",
+                "authType": "password",
+                "vncSshTunnel": true
+            }))
+            .unwrap();
+        let host_id = saved["id"].as_str().unwrap().to_string();
+        service.set_ssh_tunnel_port(ssh_port);
+
+        let events = Events::default();
+        let frames = Frames::default();
+        let result = service
+            .connect_with_emitter(
+                &host_id,
+                Some("vnc-tun-1".to_string()),
+                true,
+                Some(frames.sink()),
+                events.emitter(),
+            )
+            .await
+            .expect("同主机 SSH 隧道应建立并完成 VNC 握手");
+        assert_eq!(result["sessionId"], json!("vnc-tun-1"));
+        assert_eq!(result["tunneled"], json!(true));
+        assert_eq!(result["desktopName"], json!("mac-tunneled"));
+        assert_eq!(result["width"], json!(320));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("127.0.0.1".to_string(), 5999u32)],
+            "同主机隧道必须 direct_tcpip 到本机配置的 VNC 端口"
+        );
+        let connected = events
+            .states("vnc-tun-1")
+            .into_iter()
+            .find(|s| s["state"] == json!("connected"))
+            .expect("应发出 connected 状态");
+        assert_eq!(connected["tunneled"], json!(true));
+
+        frames.wait_for(|p| p.len() >= 2).await;
+        service.disconnect("vnc-tun-1").await.unwrap();
+    })
+    .await
+    .expect("同主机 SSH 隧道用例超时");
+}
+
+/// 有 `jumpIds` 时走跳板机 `direct_tcpip` 隧道，`tunneled` 同样按真实句柄返回 true。
+#[tokio::test]
+async fn vnc_ssh_jump_tunnel_is_encrypted_and_end_to_end() {
+    tokio::time::timeout(TIMEOUT, async {
+        let (ssh_port, seen) = start_tunnel_sshd().await;
+        let (store, service) = service_with_store();
+        let jump = store
+            .save_host(&json!({
+                "name": "jump",
+                "host": "127.0.0.1",
+                "port": ssh_port,
+                "protocol": "ssh",
+                "username": "nebula",
+                "password": "***",
+                "authType": "password"
+            }))
+            .unwrap();
+        let jump_id = jump["id"].as_str().unwrap().to_string();
+        let target = store
+            .save_host(&json!({
+                "name": "mac-via-jump",
+                "host": "10.9.9.9",
+                "port": 5900,
+                "protocol": "vnc",
+                "username": "nebula",
+                "password": "p@ss-中文",
+                "authType": "password",
+                "jumpIds": [jump_id]
+            }))
+            .unwrap();
+        let host_id = target["id"].as_str().unwrap().to_string();
+
+        let events = Events::default();
+        let frames = Frames::default();
+        let result = service
+            .connect_with_emitter(
+                &host_id,
+                Some("vnc-jump-1".to_string()),
+                true,
+                Some(frames.sink()),
+                events.emitter(),
+            )
+            .await
+            .expect("跳板 SSH 隧道应建立并完成 VNC 握手");
+        assert_eq!(result["tunneled"], json!(true));
+        assert_eq!(result["desktopName"], json!("mac-tunneled"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("10.9.9.9".to_string(), 5900u32)],
+            "跳板机应对目标 VNC 主机:端口建立 direct_tcpip"
+        );
+
+        frames.wait_for(|p| p.len() >= 2).await;
+        service.disconnect("vnc-jump-1").await.unwrap();
+    })
+    .await
+    .expect("跳板 SSH 隧道用例超时");
+}
+
+/// `vncSshTunnel=true` 但 SSH 不可达时必须明确报错，绝不降级明文直连 VNC 端口。
+#[tokio::test]
+async fn vnc_ssh_tunnel_failure_never_falls_back_to_plaintext() {
+    tokio::time::timeout(TIMEOUT, async {
+        // 明文 VNC 监听：若代码错误降级直连，这里会收到连接并成功握手
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_port = plain.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_loop = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = plain.accept().await else {
+                    break;
+                };
+                accepted_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::spawn(async move {
+                    ard_server_handshake(&mut sock, "nebula", "p@ss-中文", 512).await;
+                    server_init(&mut sock, 320, 240, "plain-fallback").await;
+                    read_client_setup(&mut sock, 3).await;
+                    drain_until_eof(&mut sock).await;
+                });
+            }
+        });
+        // 取一个已关闭的端口作为同主机 SSH 端口：连接应立刻被拒
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let (store, service) = service_with_store();
+        let saved = store
+            .save_host(&json!({
+                "name": "mac-no-fallback",
+                "host": "127.0.0.1",
+                "port": plain_port,
+                "protocol": "vnc",
+                "username": "nebula",
+                "password": "***",
+                "authType": "password",
+                "vncSshTunnel": true
+            }))
+            .unwrap();
+        let host_id = saved["id"].as_str().unwrap().to_string();
+        service.set_ssh_tunnel_port(closed_port);
+        let events = Events::default();
+        let err = service
+            .connect_with_emitter(
+                &host_id,
+                Some("vnc-nofb-1".into()),
+                true,
+                None,
+                events.emitter(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("SSH") || err.contains("隧道"),
+            "错误应说明 SSH 隧道建立失败: {err}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "SSH 隧道失败不得降级明文直连 VNC 端口"
+        );
+        assert_eq!(service.active_sessions(), 0);
+        assert!(service.session_ids().await.is_empty());
+        assert!(
+            events.states("vnc-nofb-1").iter().any(|s| {
+                s["state"] == json!("error")
+                    && s["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("SSH") || m.contains("隧道"))
+            }),
+            "应发出带明确原因的 error 状态"
+        );
+    })
+    .await
+    .expect("隧道失败防降级用例超时");
+}
+
 // ───────────────────────── 凭据 64B 校验 ─────────────────────────
 
 #[test]
@@ -980,6 +1376,7 @@ async fn start_session_rejects_overlong_ard_credentials_before_handshake() {
             Box::new(_client_io),
             Events::default().emitter(),
             None,
+            true,
         )
         .await
         .unwrap_err();
@@ -1379,6 +1776,123 @@ fn host_io_accepts_vnc_protocol_and_rejects_invalid_vnc_fields() {
             .any(|i| i.field == "host" && i.reason.contains("重复")),
         "同配置 VNC 条目应判重复: {issues:?}"
     );
+}
+
+/// 仅改 VNC 字段的两台主机判 conflict 时，diff 必须逐项列出 8 个 `vnc*` 变化，
+/// 不能给用户一个空 diff（与 `fields_identical` 一一对应）。
+#[test]
+fn vnc_import_conflict_diff_lists_all_vnc_fields() {
+    let dir = std::env::temp_dir().join(format!(
+        "nebula-vnc-diff-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let store = Store::load_plain(dir);
+    let saved = store
+        .save_host(&json!({
+            "name": "mac-diff",
+            "host": "192.168.1.50",
+            "port": 5900,
+            "protocol": "vnc",
+            "username": "nebula",
+            "password": "***"
+        }))
+        .unwrap();
+    let id = saved["id"].as_str().unwrap().to_string();
+    let doc = json!({
+        "version": 4,
+        "hosts": [{
+            "id": id,
+            "name": "mac-diff",
+            "host": "192.168.1.50",
+            "port": 5900,
+            "protocol": "vnc",
+            "username": "nebula",
+            "vncAuth": "vnc-password",
+            "vncQuality": "high",
+            "vncColorDepth": 16,
+            "vncSshTunnel": true,
+            "vncClipboard": false,
+            "vncViewOnly": true,
+            "vncScaleFit": false,
+            "vncRetina": false
+        }]
+    });
+    let text = serde_json::to_string(&doc).unwrap();
+    let out = store.inspect_hosts_detailed(&text, None).unwrap();
+    assert_eq!(
+        out["rows"][0]["kind"],
+        json!("conflict"),
+        "仅 VNC 字段不同的同 id 主机应判 conflict: {out}"
+    );
+    let diff = out["rows"][0]["diff"]
+        .as_array()
+        .expect("conflict 应有 diff 数组");
+    let joined = diff
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for label in [
+        "VNC 认证",
+        "VNC 画质",
+        "VNC 色深",
+        "VNC SSH 隧道",
+        "VNC 剪贴板",
+        "VNC 只读",
+        "VNC 适应窗口",
+        "VNC Retina",
+    ] {
+        assert!(joined.contains(label), "冲突 diff 缺 {label}: {joined}");
+    }
+    assert!(
+        diff.len() >= 8,
+        "8 个 vnc* 字段变化应逐项列出（实际 {} 项）: {joined}",
+        diff.len()
+    );
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+/// `host_io` 中 VNC 枚举/布尔字段的校验问题必须稳定映射到 `E_ENUM`，
+/// 不能落入兜底 `E_ROW`（前端按错误码分类）。
+#[test]
+fn host_io_vnc_field_issues_map_to_enum_codes() {
+    let invalid = json!({
+        "id": "vnc-code-1",
+        "name": "mac-code",
+        "host": "10.0.0.20",
+        "protocol": "vnc",
+        "vncAuth": "kerberos",
+        "vncQuality": "ultra",
+        "vncColorDepth": 12,
+        "vncSshTunnel": "yes",
+        "vncClipboard": 1,
+        "vncViewOnly": "no",
+        "vncScaleFit": 0,
+        "vncRetina": 0
+    });
+    let issues = host_io::validate_items("{\"hosts\":[]}", &[invalid], 4);
+    for field in [
+        "vncAuth",
+        "vncQuality",
+        "vncColorDepth",
+        "vncSshTunnel",
+        "vncClipboard",
+        "vncViewOnly",
+        "vncScaleFit",
+        "vncRetina",
+    ] {
+        let issue = issues
+            .iter()
+            .find(|i| i.field == field)
+            .unwrap_or_else(|| panic!("缺少 {field} 的校验问题: {issues:?}"));
+        assert_eq!(
+            issue.code(),
+            "E_ENUM",
+            "{field} 的问题应映射为 E_ENUM（实际 {}）",
+            issue.code()
+        );
+    }
 }
 
 /// 浮点/局部测试辅助避免未使用告警：DuplexStream 仅用于类型标注。

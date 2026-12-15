@@ -1105,6 +1105,56 @@ impl SshService {
         Ok((prev_sock.expect("jump_ids non-empty"), setup))
     }
 
+    /// 同主机 SSH 隧道的默认 SSH 端口（目标主机自身监听 22）。
+    pub const SAME_HOST_SSH_PORT: u16 = 22;
+
+    /// 经目标主机自身 SSH（默认 22 端口）建立到其本机 `dest_port` 的
+    /// `direct_tcpip` 加密隧道。
+    ///
+    /// 用于 VNC 勾选 `vncSshTunnel` 但未配跳板机的场景（RFB 协议无传输层加密）：
+    /// 用同一主机凭据完成 SSH 认证后直连 `127.0.0.1:dest_port`；SSH 不可达或
+    /// 认证失败直接返回错误，绝不降级明文 TCP。
+    pub async fn open_same_host_tunnel(
+        &self,
+        host_full: &Value,
+        dest_port: u16,
+    ) -> Result<(BoxStream, SetupHandles), String> {
+        self.open_same_host_tunnel_on(host_full, dest_port, Self::SAME_HOST_SSH_PORT)
+            .await
+    }
+
+    /// 同 [`open_same_host_tunnel`](Self::open_same_host_tunnel)，可指定 SSH 端口
+    ///（单测注入 mock sshd 端口；生产一律走 22）。
+    pub async fn open_same_host_tunnel_on(
+        &self,
+        host_full: &Value,
+        dest_port: u16,
+        ssh_port: u16,
+    ) -> Result<(BoxStream, SetupHandles), String> {
+        let host_addr = host_full["host"].as_str().unwrap_or("").trim();
+        if host_addr.is_empty() {
+            return Err("未配置目标主机地址".into());
+        }
+        // connect_one 以 host["port"] 作为 SSH 端口；这里不能改原主机配置里的
+        // VNC 端口，构造一份只替换端口的副本。
+        let mut ssh_host = host_full.clone();
+        ssh_host["port"] = json!(ssh_port);
+        let handle = self
+            .connect_one(self.store.clone(), &ssh_host, None)
+            .await
+            .map_err(|e| format!("同主机 SSH 隧道 {}:{} 失败: {}", host_addr, ssh_port, e))?;
+        let mut setup = SetupHandles::default();
+        setup.0.push(handle);
+        let ch = setup
+            .0
+            .last()
+            .unwrap()
+            .channel_open_direct_tcpip("127.0.0.1", u32::from(dest_port), "127.0.0.1", 0)
+            .await
+            .map_err(|e| format!("同主机 SSH 隧道建立直连失败: {}", e))?;
+        Ok((Box::new(ch.into_stream()), setup))
+    }
+
     /// 连接(支持跳板链 host.jumpIds):返回 (sessionId, 跳板连接数)
     pub async fn connect<R: tauri::Runtime>(
         self: &Arc<Self>,

@@ -571,6 +571,33 @@ fn auth_label(value: &Value) -> &'static str {
     }
 }
 
+/// VNC 认证方式 diff 文案（存枚举，给用户看中文）。
+fn vnc_auth_label(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("vnc-password") => "VNC 密码",
+        Some("ard") | None | Some("") => "ARD",
+        _ => "未知",
+    }
+}
+
+/// VNC 画质档位 diff 文案。
+fn vnc_quality_label(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("high") => "高",
+        Some("medium") => "中",
+        Some("low") => "低",
+        _ => "自动",
+    }
+}
+
+fn bool_label(value: bool) -> &'static str {
+    if value {
+        "开"
+    } else {
+        "关"
+    }
+}
+
 /// 云身份比较:文件没给 cloud = 不参与;provider/instanceId 必须一致,
 /// accountId/region 为空视为通配(与 cloud_match 的语义一致)。
 fn cloud_identity_same(local: &Value, item: &Value) -> bool {
@@ -2417,6 +2444,45 @@ impl Store {
                             staged[i]["aiAccess"].as_str().unwrap_or("default"),
                             item["aiAccess"].as_str().unwrap_or("default")
                         ));
+                    }
+                    // VNC 字段（与 fields_identical 一一对应）：仅改 VNC 参数也必须
+                    // 让用户看到覆盖会改什么，否则 conflict 的 diff 会是空列表。
+                    if !same_enum(&staged[i], item, "vncAuth", "ard") {
+                        diff.push(format!(
+                            "VNC 认证 {} → {}",
+                            vnc_auth_label(&staged[i]["vncAuth"]),
+                            vnc_auth_label(&item["vncAuth"])
+                        ));
+                    }
+                    if !same_enum(&staged[i], item, "vncQuality", "auto") {
+                        diff.push(format!(
+                            "VNC 画质 {} → {}",
+                            vnc_quality_label(&staged[i]["vncQuality"]),
+                            vnc_quality_label(&item["vncQuality"])
+                        ));
+                    }
+                    if !same_i64(&staged[i], item, "vncColorDepth", 24) {
+                        diff.push(format!(
+                            "VNC 色深 {} → {}",
+                            staged[i]["vncColorDepth"].as_i64().unwrap_or(24),
+                            item["vncColorDepth"].as_i64().unwrap_or(24)
+                        ));
+                    }
+                    for (key, label, default) in [
+                        ("vncSshTunnel", "VNC SSH 隧道", false),
+                        ("vncClipboard", "VNC 剪贴板", true),
+                        ("vncViewOnly", "VNC 只读", false),
+                        ("vncScaleFit", "VNC 适应窗口", true),
+                        ("vncRetina", "VNC Retina", true),
+                    ] {
+                        if !same_bool(&staged[i], item, key, default) {
+                            diff.push(format!(
+                                "{} {} → {}",
+                                label,
+                                bool_label(staged[i][key].as_bool().unwrap_or(default)),
+                                bool_label(item[key].as_bool().unwrap_or(default))
+                            ));
+                        }
                     }
                     // F-07:merge_host 会连带覆盖认证方式/私钥路径/初始化命令/标签/跳板,
                     // 这些也必须出现在「覆盖后会发生什么」里,否则用户看不见。

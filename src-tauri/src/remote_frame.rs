@@ -116,6 +116,47 @@ pub fn encode_frame_packet_rgb24(
     )
 }
 
+/// 按前端能力开关编码 RGB24 帧：`compress == true` 时能压就压成 v4，
+/// `compress == false` 时固定输出未压缩的 v3 裸 RGB24 —— 前端没有
+/// `DecompressionStream` 时不能收到 v4，否则无法解压黑屏。
+#[allow(clippy::too_many_arguments)]
+pub fn encode_frame_packet_rgb24_mode(
+    kind: u16,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    desktop_width: u16,
+    desktop_height: u16,
+    pixels: &[u8],
+    compress: bool,
+) -> Vec<u8> {
+    if compress {
+        encode_frame_packet_rgb24(
+            kind,
+            x,
+            y,
+            width,
+            height,
+            desktop_width,
+            desktop_height,
+            pixels,
+        )
+    } else {
+        build_packet(
+            FRAME_VERSION_RGB24,
+            kind,
+            x,
+            y,
+            width,
+            height,
+            desktop_width,
+            desktop_height,
+            pixels,
+        )
+    }
+}
+
 /// 编码一帧：能压缩就压（解压不了再退回原样）。
 #[allow(clippy::too_many_arguments)]
 pub fn encode_frame_packet_deflate(
