@@ -1256,7 +1256,7 @@ export function bindEvents() {
   });
   // 会话条「⋯」更多菜单(E2:日志 / 清屏 / 只读 / 广播 / AI 诊断)
   if ($('#btn-session-more')) {
-    bindMenuButton($('#btn-session-more'), sessionMoreItems, { label: '更多会话操作' });
+    bindMenuButton($('#btn-session-more'), sessionMoreItems, { label: '更多会话操作', placement: 'top', alignRight: true });
   }
   // 会话底条的遥测胶囊(整颗是一个按钮)打开/切换右侧「监控」抽屉
   $('#monitor-bar')?.addEventListener('click', () => toggleRightTab('monitor'));

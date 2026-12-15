@@ -1,15 +1,15 @@
 // Windows/Linux 的收拢式应用主菜单(E4):按 shared/menu-spec.js 的 PC 声明树收进顶栏
-// Logo 点击下拉(#btn-app-menu)。根层是 3 条高频直达命令 + 4 个领域子菜单 + 设置/关于
-// + 唯一退出,全部由声明树直接映射 —— 这里不手写任何一条菜单项,也不额外拼接 app.quit。
+// Logo 点击下拉(#btn-app-menu)。根层严格 7 项(5 个领域子菜单 + 设置直达 + 更多 ▸),
+// 全部由声明树直接映射 —— 这里不手写任何一条菜单项,也不额外拼接 app.quit。
 // 复用 #ctx-menu + #ctx-sub + core.bindMenuButton(完整保留快捷键、勾选态、禁用原因与键盘导航)。
 // macOS 仍走原生系统菜单栏(native-menu.js),不受影响。
 //
 // 不绑定 Alt 助记键与 F10:终端里 Alt+F 是 readline 按词前移、F10 是 htop/mc 的
 // 退出键;键盘用户用命令面板或直接聚焦 Logo 下拉按钮。
 import { $, bindMenuButton, topModal } from './core.js';
-import { commandMenuItem, commandState, executeCommand, menuLabelOf } from './commands.js';
+import { commandMenuItem } from './commands.js';
 import { icon } from '../shared/icons.js';
-import { PC_QUICK_ACTIONS, SEP, specFor } from '../shared/menu-spec.js';
+import { SEP, specFor } from '../shared/menu-spec.js';
 
 const PC_SPEC = specFor('pc');
 const triggerBtn = () => $('#menubar .menubar-trigger');
@@ -55,29 +55,6 @@ function snapshotNodes(items) {
   });
 }
 
-/// 顶部高频快捷芯片(镜像快捷槽):4 枚 1 击直达,不占一级列表名额。
-/// 名称/图标/键位/禁用态全部取自注册表,这里只决定顺序与归属(PC_QUICK_ACTIONS)。
-/// 芯片文案与菜单项同一份 canonical:省略号已全面移除,不再需要在这里剥后缀(E7)。
-/// 键位写进 title 而非芯片正文:内联完整快捷键(如 Ctrl+Shift+Alt+N)会把一级菜单
-/// 撑到 691px,挤偏二级子菜单(R1 实测);芯片只保留图标 + 短名称。
-export function quickActionItems() {
-  return PC_QUICK_ACTIONS.map((id) => {
-    const info = commandState(id);
-    const listed = commandMenuItem(id, undefined, {});
-    if (!info || !listed) return null;
-    const shortcut = listed.key || '';
-    const label = menuLabelOf(id);
-    return {
-      command: id,
-      icon: info.icon,
-      label,
-      title: shortcut ? `${info.tooltip || label} (${shortcut})` : info.tooltip,
-      disabled: !info.enabled,
-      onClick: () => executeCommand(id),
-    };
-  }).filter(Boolean);
-}
-
 function syncDisabled() {
   const btn = triggerBtn();
   if (btn) btn.disabled = !!topModal();
@@ -111,9 +88,6 @@ export function buildMenubar() {
     label: 'NebulaShell 主菜单',
     ignoreFocusClosest: '#menubar, #ctx-menu, #ctx-sub',
     preferTerminalFocus: true,
-    // 传函数引用而非求值结果:禁用态随上下文(是否已连接宿主)变化,必须每次开菜单重算。
-    // 启动时静态求值会让「新增文件分屏」在建链后仍永久停在 disabled(R1 P0)。
-    quickActions: quickActionItems,
   });
 
   bar.appendChild(btn);
@@ -136,7 +110,5 @@ export function menubarSnapshot() {
     trigger: btn ? { id: btn.id, text: 'NebulaShell', expanded, disabled } : null,
     titles: tree.filter((node) => node.items).map((node) => ({ text: node.label, expanded, disabled })),
     tree,
-    // 高频快捷区(镜像快捷槽):一级列表之外的另一条直达路径,每枚芯片都要能追到命令
-    quick: built ? quickActionItems() : [],
   };
 }

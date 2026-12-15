@@ -756,8 +756,6 @@ export function showMenuReason(menu, item) {
 }
 
 /// 菜单面板里当前可见的行(过滤后只剩命中项;空态没有任何行)。
-/// 快捷芯片不进这张表:它是顶部那一排一次性动作,混进竖直环会让 ↓/↑ 从搜索框
-/// 反着跳到芯片上(R1 实测的焦点错乱)。
 function menuSurfaceRows(menu) {
   return [...menu.querySelectorAll('.menu-items-host .ctx-item')]
     .filter((el) => el.getClientRects().length && !el.closest('.hidden'));
@@ -779,15 +777,14 @@ export function bindMenuKeyboard(menu, close, back = null) {
     const rows = menuSurfaceRows(menu);
     const filterInput = menu.querySelector('.menu-filter-input');
     const index = rows.indexOf(active);
-    const onChip = !!active?.closest?.('.menu-quick-chip');
     let next = null;
     if (event.key === 'ArrowDown') {
-      if (rows.length) next = (onChip || index < 0) ? rows[0] : rows[(index + 1) % rows.length];
+      if (rows.length) next = index < 0 ? rows[0] : rows[(index + 1) % rows.length];
     }
     // 过滤框在场时,首行按 ↑ 回到搜索框(↑/↓ 在「搜索框 ↔ 命中项」之间无缝来回);
-    // 焦点还在芯片上或掉到 body 时同样先回搜索框,没有搜索框才落到末行
+    // 焦点掉到 body 时同样先回搜索框,没有搜索框才落到末行
     if (event.key === 'ArrowUp') {
-      if (filterInput && (onChip || index <= 0)) next = filterInput;
+      if (filterInput && index <= 0) next = filterInput;
       else if (rows.length) next = index < 0 ? rows.at(-1) : rows[(index - 1 + rows.length) % rows.length];
     }
     if (event.key === 'Home' && rows.length) next = rows[0];
@@ -966,8 +963,6 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
 /// tooltip / keywords 供 title 提示与搜索、首字母跳转使用(M3 从命令注册表透传)。
 /// opts.trigger:由按钮打开的下拉菜单(分屏下拉、主机管理),同步 aria-expanded;
 /// opts.returnFocus:关闭后焦点的去处(缺省为打开前的焦点);
-/// opts.quickActions:顶部高频快捷芯片 [{ icon, label, title, shortcut, disabled, onClick }],
-///   不占一级列表名额,点完即关菜单;
 /// opts.searchable:'auto'(缺省,可见项 > 8 才显示过滤框)/ true / false。
 
 /* ---------------- 三列菜单行 ---------------- */
@@ -1087,36 +1082,6 @@ function clearMenuFilter(menu) {
   return true;
 }
 
-/// 顶部高频快捷芯片区(M3 主菜单):一行紧凑按钮,不占一级列表名额。
-function buildQuickBar(menu, quickItems) {
-  const bar = document.createElement('div');
-  bar.className = 'menu-quick-bar';
-  for (const q of quickItems) {
-    if (!q) continue;
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = `menu-quick-chip${q.disabled ? ' disabled' : ''}`;
-    const ico = menuPart(chip, 'chip-ico');
-    if (q.icon) ico.innerHTML = icon(q.icon, { size: MENU_ICON_SIZE });
-    menuPart(chip, 'chip-label', q.label || '');
-    chip.title = q.shortcut ? `${q.title || q.label} (${q.shortcut})` : (q.title || q.label || '');
-    chip.setAttribute('aria-label', chip.title);
-    if (q.shortcut) menuPart(chip, 'chip-key', q.shortcut);
-    if (q.disabled) {
-      chip.setAttribute('aria-disabled', 'true');
-      chip.addEventListener('click', (event) => event.stopPropagation());
-    } else {
-      chip.addEventListener('click', (event) => {
-        event.stopPropagation();
-        closeCtxMenu();
-        Promise.resolve().then(() => q.onClick?.()).catch((error) => toast(error.message || '操作失败', 'error'));
-      });
-    }
-    bar.appendChild(chip);
-  }
-  return bar;
-}
-
 /// 顶部过滤框:> 8 项才有价值,少于此数直接扫读更快(见 shouldShowMenuFilter)。
 /// close:Esc 且查询词已清空时要关的是哪个面板 —— 一级关整个菜单,二级只收二级
 /// (否则在子菜单搜索框里按 Esc 会把父菜单一起关掉)。
@@ -1196,10 +1161,6 @@ export function showCtxMenu(x, y, items, opts = {}) {
     menu._rowsHost = document.createElement('div');
     menu._rowsHost.className = 'menu-items-host';
   }
-  const quick = Array.isArray(opts.quickActions) ? opts.quickActions.filter(Boolean) : [];
-  // 快捷芯片带文字,菜单要留出三枚并排的宽度,否则芯片标签会被压成「新…」
-  menu.classList.toggle('has-quick', quick.length > 0);
-  if (quick.length) menu.appendChild(buildQuickBar(menu, quick));
   // 过滤框只在项多到需要时出现:'auto' 按可见项数(> 8)判定,也可由调用方强制开关
   menu._searchable = shouldShowMenuFilter(visibleMenuCount(items), opts.searchable ?? 'auto');
   if (menu._searchable) menu.appendChild(buildFilterBar(menu));
@@ -1221,7 +1182,7 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu.style.left = `${Math.max(8, px)}px`;
   menu.style.top = `${Math.max(8, py)}px`;
   // 没有可用项(如未连接时的「会话」菜单)也把焦点放进菜单,方向键与 Esc 才有落点。
-  // 有列表时优先落在第一行,而不是顶部的快捷芯片
+  // 有列表时优先落在第一行
   (menu.querySelector('.menu-items-host .ctx-item:not([aria-disabled="true"])')
     || menu.querySelector('.menu-items-host .ctx-item')
     || menu.querySelector('button:not([aria-disabled="true"])')
@@ -1230,6 +1191,8 @@ export function showCtxMenu(x, y, items, opts = {}) {
 
 /// 按钮触发的下拉菜单:点击 / Enter / Space / ↓ 打开,挂在按钮下方(右边缘对齐
 /// 时向左回推);再点一次关闭。items 每次打开时重新求值,状态总是最新的。
+/// opts.placement:'auto'(缺省)/ 'top' / 'bottom'。'top' 或 'auto' 且下方空间不足时,
+/// 菜单底边抬到触发器上方;触发器在 #statusbar 内则锚定状态栏顶边,零遮挡整个状态栏。
 /// 焦点归还与 ⋯ 一致:用鼠标打开时还给打开前的位置(通常是终端,接着打字
 /// 不丢),用键盘打开时还给按钮。
 export function bindMenuButton(button, items, opts = {}) {
@@ -1273,15 +1236,24 @@ export function bindMenuButton(button, items, opts = {}) {
     if (opts.preferTerminalFocus && (!opener || !opener.isConnected)) opener = captureOpener();
     const back = returnTarget();
     const r = button.getBoundingClientRect();
-    // quickActions 与 items 一样按次求值:禁用态依赖当前上下文(是否已连接宿主),
-    // 若在 bind 时传数组,建链后「新增文件分屏」会永久停在 disabled(R1 P0)。
-    const quick = typeof opts.quickActions === 'function' ? opts.quickActions() : opts.quickActions;
     showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
-      trigger: button, label: opts.label, returnFocus: back, quickActions: quick,
+      trigger: button, label: opts.label, returnFocus: back,
     });
-    if (opts.alignRight && menu) {
-      const width = menu.getBoundingClientRect().width;
-      menu.style.left = `${Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8))}px`;
+    if (!menu) return;
+    // 用 offsetHeight/offsetWidth(布局尺寸)而非 getBoundingClientRect:菜单弹出时挂着
+    // pop-in 动画(scale 0.98 + translateY(-6px)),首帧 rect 会被 transform 缩小/上移,
+    // 拿它算翻转与右对齐会偏几个 px(实测底边只抬高 1.6px、右缘越出按钮 5px)。
+    const menuH = menu.offsetHeight;
+    const menuW = menu.offsetWidth;
+    const placement = opts.placement === 'top' || opts.placement === 'bottom' ? opts.placement : 'auto';
+    const spaceBelow = window.innerHeight - r.bottom - 4;
+    if (placement === 'top' || (placement === 'auto' && spaceBelow < menuH + 8)) {
+      const bar = button.closest?.('#statusbar');
+      const barTop = bar && bar.getClientRects().length ? bar.getBoundingClientRect().top : r.top;
+      menu.style.top = `${Math.max(8, Math.round(barTop - menuH - 6))}px`;
+    }
+    if (opts.alignRight) {
+      menu.style.left = `${Math.max(8, Math.min(r.right - menuW, window.innerWidth - menuW - 8))}px`;
     }
   };
   button.addEventListener('click', open);
