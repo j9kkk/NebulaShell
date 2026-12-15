@@ -41,7 +41,9 @@ const ICONS = {
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
   keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01"/><path d="M10 9h.01"/><path d="M14 9h.01"/><path d="M18 9h.01"/><path d="M8 13h.01"/><path d="M12 13h.01"/><path d="M16 13h.01"/><path d="M7 16h10"/>',
   command: '<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/>',
-  sparkles: '<path d="m12 3 1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3z"/>',
+  // 品牌星轨(方案 A · Orbit Terminal):开放星轨弧 + 四芒星核 + 脉冲卫星点。
+  // 与桌面应用图标同源(钴蓝弧 + 离子青绿卫星点),14–16px 下轮廓仍清晰。
+  sparkles: '<path d="M19.5 14A8.2 8.2 0 1 1 10 4.5"/><path d="m11 7.8 1.15 3.65 3.65 1.15-3.65 1.15L11 17.4l-1.15-3.65L6.2 12.6l3.65-1.15z"/><circle cx="18.6" cy="5.4" r="1.25" fill="currentColor" stroke="none"/>',
   messageSquare: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   zap: '<path d="M13 2 4 14h6l-1 8 9-12h-6z"/>',

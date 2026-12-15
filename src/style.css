@@ -1005,7 +1005,11 @@ body.tab-dragging #tabs::before {
    绿灯 11pt;全屏时系统收起红绿灯,占位一并收起 */
 .tb-traffic { flex: none; width: 78px; align-self: stretch; }
 .tb-brand { flex: none; display: flex; align-items: center; align-self: stretch; padding: 0 4px 0 0; white-space: nowrap; cursor: default; }
-.tb-brand .logo { font-size: var(--fs-lg); font-weight: 700; }
+/* 品牌标(方案 A · 星轨终端满铺矢量)与字标同排:20px 星轨砖 + 渐变字。
+   macOS 顶栏(.tb-brand .logo)与 Windows/Linux 主菜单钮(.tb-brand-btn .logo)同一规则。 */
+.tb-brand .logo,
+.tb-brand-btn .logo { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-lg); font-weight: 700; }
+.logo-mark { display: block; width: 20px; height: 20px; flex: none; pointer-events: none; }
 .logo-text {
   background: linear-gradient(90deg, var(--accent), var(--accent2));
   -webkit-background-clip: text;
@@ -1104,15 +1108,8 @@ body.is-fullscreen #win-controls { display: none; }
   gap: 16px; flex-wrap: wrap;
 }
 .launch-hero-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
-.launch-emblem {
-  width: 42px; height: 42px; flex: none;
-  border-radius: var(--radius);
-  background: var(--panel);
-  box-shadow: var(--shadow-xs), inset 0 1px 0 var(--border-subtle);
-  display: flex; align-items: center; justify-content: center;
-  font-size: var(--fs-2xl); line-height: 1;
-  color: var(--accent);
-}
+.launch-emblem { width: 42px; height: 42px; flex: none; }
+.launch-emblem img { display: block; width: 100%; height: 100%; }
 .launch-hero-copy { min-width: 0; text-align: left; }
 #welcome h2 { font-size: var(--fs-xl); font-weight: 600; color: var(--text); letter-spacing: -0.2px; }
 #welcome .launch-hero-copy p { color: var(--muted); font-size: var(--fs-sm); margin-top: 3px; }
@@ -2849,7 +2846,8 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-msg.assistant .ai-row { padding-left: 32px; }
 .ai-msg.user .ai-row { padding-right: 32px; }
 .ai-avatar { flex: 0 0 auto; width: 24px; text-align: center; font-size: var(--fs-md); line-height: 1.4; user-select: none; }
-/* 应用图标与文字头像同占 24px 列,块级显示避免基线空隙;logo 16px 时细节糊 */
+/* AI 对话精调头像(dist/ai-avatar.svg,粗描边 48 网格)与文字头像同占 24px 列,
+   块级显示避免基线空隙;16px 时 logo 细节会糊 */
 .ai-avatar img { display: block; width: 24px; height: 24px; }
 .ai-msg.user .ai-avatar { color: var(--muted); font-weight: 600; }
 /* 气泡本体是 .ai-col。position:relative 是复制按钮(.ai-copy)的锚定上下文。
@@ -5480,7 +5478,8 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 
 /* 关于弹窗:版本号、平台、技术栈 */
 .about-card { width: 400px; text-align: center; }
-.about-logo { font-size: var(--fs-hero); line-height: 1; color: var(--accent); margin-bottom: 6px; }
+.about-logo { width: 56px; height: 56px; margin: 0 auto 8px; }
+.about-logo img { display: block; width: 100%; height: 100%; }
 .about-name { margin-bottom: 4px; }
 .about-tag { font-size: var(--fs-sm); margin-bottom: 14px; }
 .about-grid {

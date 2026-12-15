@@ -2898,16 +2898,16 @@ export function renderAiMessage(role, text, opts) {
     const index = Number(button.closest('.ai-code-block').dataset.codeIndex);
     handleAiCodeAction(el, index, button.dataset.aiCodeAction);
   });
-  // 头像上移到元信息行(气泡外、气泡正上方)标来源:助手应用图标
-  // (dist/icon.svg,build.mjs 从 src-tauri/icons/icon.svg 复制)在行首,
-  // 用户"我"由 CSS row-reverse 渲染到行尾。图标 24px(16px 太小,logo 细节
+  // 头像上移到元信息行(气泡外、气泡正上方)标来源:AI 对话专用精调头像
+  // (dist/ai-avatar.svg,build.mjs 从 src-tauri/icons/ai-avatar.svg 复制)。
+  // 行首,用户"我"由 CSS row-reverse 渲染到行尾。图标 24px(16px 太小,logo 细节
   // 糊在一起);时间文字从头像旁起到气泡边缘,24px 头像 + 8px 间距正好落在
   // 气泡对齐缘(见 style.css .ai-meta / .ai-row 的 32px 缩进)。
   const avatar = document.createElement('span');
   avatar.className = 'ai-avatar';
   avatar.setAttribute('aria-hidden', 'true');
   if (role === 'assistant') {
-    avatar.innerHTML = '<img src="./icon.svg" alt="" width="24" height="24">';
+    avatar.innerHTML = '<img src="./ai-avatar.svg" alt="" width="24" height="24">';
   } else {
     avatar.textContent = '我';
   }

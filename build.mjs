@@ -42,7 +42,12 @@ await writeFile(path.join(dist, 'index.html'), source.replace(placeholder, `<bod
 // src/style.css 覆盖它 —— 那会把 xterm.css 剪掉(现象:终端 textarea/测宽
 // 元素失去 absolute 定位,把 .xterm-rows 往下顶约 40px,整屏内容压边错乱)。
 await cp(path.join(root, 'src/nebula-shim.js'), path.join(dist, 'nebula-shim.js'));
-// AI 头像引用的应用图标(单一来源:src-tauri/icons/icon.svg,勿在 JS 里复制)
-await cp(path.join(root, 'src-tauri/icons/icon.svg'), path.join(dist, 'icon.svg'));
+// 品牌图标与 AI 头像(单一来源:src-tauri/icons/*.svg,勿在 JS/HTML 里复制路径数据)
+// - icon.svg         macOS 824/1024 网格矢量源(桌面应用图标母版)
+// - icon-windows.svg 满铺圆角矢量源:应用内标题栏/欢迎页/关于页品牌标与 Windows/Linux 图标同源
+// - ai-avatar.svg    AI 对话 24×24 精调头像(粗描边版,48 网格)
+for (const name of ['icon.svg', 'icon-windows.svg', 'ai-avatar.svg']) {
+  await cp(path.join(root, 'src-tauri/icons', name), path.join(dist, name));
+}
 
 console.log(`[build] frontend -> dist/ (platform: ${uiPlatform})`);
