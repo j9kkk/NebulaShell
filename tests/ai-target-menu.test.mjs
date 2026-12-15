@@ -192,10 +192,11 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   }, { context });
 
   const ai = new vm.SyntheticModule([
-    'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
+    'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendLiveNote',
+    'appendLiveThinking', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
     'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
-    'mountAgentStep', 'refreshLiveSteps',
+    'mountAgentStep', 'refreshLiveSteps', 'setTurnScope',
     'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
@@ -203,7 +204,10 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('aiRequest', async () => {});
     this.setExport('aiSend', async () => {});
     this.setExport('aiStickScroll', () => {});
+    this.setExport('appendLiveNote', () => {});
+    this.setExport('appendLiveThinking', () => {});
     this.setExport('appendToThreadView', () => {});
+    this.setExport('setTurnScope', () => {});
     this.setExport('beginAiTurn', () => {});
     this.setExport('clearBubbleState', () => {});
     this.setExport('endAiTurn', () => {});

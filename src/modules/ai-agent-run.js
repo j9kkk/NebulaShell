@@ -21,11 +21,12 @@ import {
   linkedSessionIds, linksForThread, probeConnectedLinks, reviveLink, unlinkHost,
 } from './ai-links.js';
 import {
-  activeAiThread, aiRequest, aiSend, aiStickScroll, appendToThreadView, beginAiTurn,
-  clearBubbleState, endAiTurn, focusAiInput, markBubblePending, messageEntryOf,
-  mountAgentStep, recordAgentEditWritten, recordAgentToolStep, recordThreadEntry,
-  refreshLiveSteps, refreshThreadScopeChips, refreshThreadUi, renderAiMessage,
-  scheduleThreadPersist, setAiBusy, threadBusy, trimAiHistory,
+  activeAiThread, aiRequest, aiSend, aiStickScroll, appendLiveNote, appendLiveThinking,
+  appendToThreadView, beginAiTurn, clearBubbleState, endAiTurn, focusAiInput,
+  markBubblePending, messageEntryOf, mountAgentStep, recordAgentEditWritten,
+  recordAgentToolStep, recordThreadEntry, refreshLiveSteps, refreshThreadScopeChips,
+  refreshThreadUi, renderAiMessage, scheduleThreadPersist, setAiBusy, setTurnScope, threadBusy,
+  trimAiHistory,
 } from './ai.js';
 
 // sessionId → sudo 密码（用户勾选「本会话记住」时才写入，只在内存）。
@@ -849,11 +850,33 @@ async function agentChat(thread, { messages, tools, scopeHosts, isMultiTurn }) {
       ...(r.thinkingMs != null ? { durationMs: r.thinkingMs } : {}),
       at: Date.now(),
     });
+    // 单时间线：思考立即展平成 22px 原子行，气泡里不再留旧版思考胶囊
+    appendLiveThinking(thread, { text: thinking, durationMs: r.thinkingMs });
   }
+  bubble.querySelector?.('.ai-thinking')?.remove?.();
   if (r?.text) {
-    const entry = messageEntryOf(r.text, { role: 'assistant' });
-    if (!hasCalls && thread.turnStartedAt) entry.turnDurationMs = Math.max(0, Date.now() - thread.turnStartedAt);
-    recordThreadEntry(thread, entry);
+    if (hasCalls) {
+      // 中间说明不再留重型气泡：收成时间线里的轻量说明行，按时间顺序与步骤混排
+      recordThreadEntry(thread, { kind: 'note', text: r.text, at: Date.now() });
+      appendLiveNote(thread, r.text);
+    } else {
+      const entry = messageEntryOf(r.text, { role: 'assistant' });
+      entry.agentTurn = true;
+      if (thread.turnStartedAt) entry.turnDurationMs = Math.max(0, Date.now() - thread.turnStartedAt);
+      const sc = thread.agentRun?.scopeInfo;
+      if (sc) {
+        entry.scopeText = sc.text;
+        entry.scopeMulti = !!sc.multi;
+        entry.scopeModeLabel = sc.modeLabel || '';
+        entry.scopeHosts = Array.isArray(sc.hosts) ? sc.hosts.slice() : [];
+        entry.scopeTip = sc.tip || '';
+      }
+      recordThreadEntry(thread, entry);
+    }
+  }
+  if (hasCalls) {
+    // 仅调用工具的一轮：思考与说明已转成时间线行，气泡本身不再保留
+    bubble.remove?.();
   }
   if (isMultiTurn && !hasCalls && r?.text) {
     appendClarifyHostPicks(bubble, thread, scopeHosts, r.text);
@@ -942,15 +965,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     }
   };
 
-  // 多机回合：消息区顶部 1 行作用域声明（单机不占地方）。
-  if (runScope.length > 1) {
-    const modeLabel = EXEC_MODE_LABELS[runExecMode] || '手动确认';
-    const bar = document.createElement('div');
-    bar.className = 'ai-scope-bar';
-    bar.textContent = `作用域：${runScope.map((k) => '@' + (hostLabelOf(hostForKey(k)) || k)).join('、')}（${runScope.length} 台·${modeLabel}）`;
-    appendToThreadView(thread, bar);
-  }
-
+  // 作用域不再另占一行声明条：多机/单机都并入回合头第 2 行（去框），
+  // 首个工具调用时再由 recordTouchedHost 把已触达主机补进 tip。
   renderAiMessage('user', display, { md, thread, mentions });
 
   // L19：发送前/回合启动不可达主机预检黄条
@@ -1082,24 +1098,19 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     thread.agentRun.touchedHosts.add(hostName);
     const names = [...thread.agentRun.touchedHosts];
     const modeLabel = EXEC_MODE_LABELS[getTurnMode()] || '手动确认';
-    const text = `作用域 ${names.join(' → ')} · ${modeLabel}`;
-    if (!thread.agentRun.targetNoticeEl) {
-      const noticeEl = createAiNoticeElement({
-        kind: 'target-scope',
-        level: 'info',
-        iconName: 'zap',
-        text,
-      });
-      thread.agentRun.targetNoticeEl = noticeEl;
-      const firstStep = thread.agentRun.firstStepEl;
-      if (firstStep && firstStep.parentNode) {
-        firstStep.before(noticeEl);
-      } else {
-        appendToThreadView(thread, noticeEl);
-      }
-    } else if (thread.agentRun.targetNoticeEl.__label) {
-      thread.agentRun.targetNoticeEl.__label.textContent = text;
-    }
+    const totalHosts = Math.max(1, runScope.length);
+    const multi = totalHosts > 1;
+    const scopeInfo = {
+      hosts: names,
+      totalHosts,
+      modeLabel,
+      multi,
+      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0]} · ${modeLabel}`,
+      tip: names.join('、'),
+    };
+    thread.agentRun.scopeInfo = scopeInfo;
+    // 正常作用域并入回合头第 2 行（去框），不再插入独立带框 .ai-notice
+    setTurnScope(thread, scopeInfo);
   };
 
   // 回合执行中链接断掉（合盖睡眠后 keepalive 到期、服务端主动踢）：先把这台从*本轮*
@@ -1350,6 +1361,23 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   };
 
   const turnToken = beginAiTurn(thread);
+  // 回合一开始就在第 2 行挂上作用域（主机数 + 执行模式），不再等首个工具调用才出现。
+  {
+    const names = runScope.map((k) => hostLabelOf(hostForKey(k)) || k);
+    const totalHosts = Math.max(1, runScope.length);
+    const modeLabel = EXEC_MODE_LABELS[runExecMode] || '手动确认';
+    const multi = totalHosts > 1;
+    const initialScope = {
+      hosts: names,
+      totalHosts,
+      modeLabel,
+      multi,
+      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0] || hostLabelOf(host) || '本机'} · ${modeLabel}`,
+      tip: names.join('、'),
+    };
+    thread.agentRun.scopeInfo = initialScope;
+    setTurnScope(thread, initialScope);
+  }
 
   try {
     await runAgentTurn({

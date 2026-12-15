@@ -146,6 +146,9 @@ class El {
 
 async function setup(extra = {}, { api } = {}) {
   const container = new El('div');
+  // 确认卡底部锚定槽：生产 index.html 常驻 #ai-confirm-anchor
+  const anchor = new El('div');
+  anchor.className = 'ai-confirm-anchor hidden';
   // 计时器注册表：requestConfirm/requestSudoPassword 收口后必须为空，否则步骤头会一直
   // 假报「运行中 N 秒」（1s setInterval 还在跑）。
   const timers = new Map();
@@ -168,7 +171,7 @@ async function setup(extra = {}, { api } = {}) {
   await icons.link(() => { throw new Error('icons 不应有依赖'); });
   await icons.evaluate();
   const core = new vm.SyntheticModule(['$', 'api', 'copyText'], function () {
-    this.setExport('$', () => null);
+    this.setExport('$', (sel) => (sel === '#ai-confirm-anchor' ? anchor : null));
     this.setExport('api', api || (async () => ({ ok: true })));
     this.setExport('copyText', async () => true);
   }, { context });
@@ -196,8 +199,12 @@ async function setup(extra = {}, { api } = {}) {
     './popover.js': popover,
   }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await ui.evaluate();
-  const adapter = ui.namespace.createAgentAdapter({ mount: (node) => container.append(node), ...extra });
-  return { adapter, container, timers };
+  const { tagNode, ...adapterOpts } = extra;
+  const adapter = ui.namespace.createAgentAdapter({
+    mount: (node) => { tagNode?.(node); container.append(node); },
+    ...adapterOpts,
+  });
+  return { adapter, container, anchor, timers };
 }
 
 const step = (id) => ({ id, tool: 'exec', args: { cmd: 'sudo apt-get install -y nginx' }, status: 'running' });
@@ -238,7 +245,7 @@ test('不再提供「已连续执行 N 步，是否继续」这张卡', async ()
 });
 
 test('P6 多机回合步骤行渲染轻量 @host 前缀，并在确认卡支持切换目标主机（B1/B3）', async () => {
-  const { adapter, container } = await setup({ hostCount: () => 3 });
+  const { adapter, container, anchor } = await setup({ hostCount: () => 3 });
   const s = {
     id: 's-host',
     tool: 'exec',
@@ -267,16 +274,19 @@ test('P6 多机回合步骤行渲染轻量 @host 前缀，并在确认卡支持�
     ],
   });
 
-  const hostBtn = container.querySelector('.ai-confirm-host-btn');
-  assert.ok(hostBtn, '多台可达范围时确认卡头部应渲染目标主机切换按钮');
+  assert.equal(anchor.querySelector('.ai-confirm-context-text').textContent,
+    '步骤 #1 · @web-prod-01 systemctl reload nginx',
+    '@host 前缀与命令正文之间必须有空格，不能粘成「@web-prod-01systemctl」');
+  const hostBtn = anchor.querySelector('.ai-confirm-host-btn');
+  assert.ok(hostBtn, '确认卡挂在底部锚定槽，多台可达范围时渲染目标主机切换按钮');
   assert.match(hostBtn.textContent, /@web-prod-01/);
 
-  const opts = container.querySelectorAll('.ai-confirm-host-opt');
+  const opts = anchor.querySelectorAll('.ai-confirm-host-opt');
   assert.equal(opts.length, 2);
   opts[1].dispatchEvent({ type: 'click' });
   assert.equal(badge.textContent, '@db-prod-02', '切换确认卡目标主机后步骤行胶囊应同步更新');
 
-  const runBtn = container.querySelector('.primary');
+  const runBtn = anchor.querySelector('.primary');
   runBtn.dispatchEvent({ type: 'click' });
   const decision = await confirmPromise;
   assert.equal(decision.decision, 'run');
@@ -349,7 +359,7 @@ const stopAncestorButton = (stop) => {
 };
 
 test('确认态：摘下停止按钮与计时器、状态「待确认」，点执行后重新起表并挂回按钮', async () => {
-  const { adapter, container, timers } = await setup();
+  const { adapter, container, anchor, timers } = await setup();
   const s = step('s-confirm');
   adapter.stepStart(s);
   adapter.stepRun(s, 'run-c1');
@@ -364,7 +374,7 @@ test('确认态：摘下停止按钮与计时器、状态「待确认」，点�
   assert.equal(container.querySelector('.ai-step').dataset.status, 'pending');
 
   // 用户点「执行」→ ai-agent 用新 toolRunId 再进一轮 stepRun
-  container.querySelector('.primary').dispatchEvent({ type: 'click' });
+  anchor.querySelector('.primary').dispatchEvent({ type: 'click' });
   assert.equal((await pending).decision, 'run');
   adapter.stepRun(s, 'run-c2');
 
@@ -376,7 +386,7 @@ test('确认态：摘下停止按钮与计时器、状态「待确认」，点�
 });
 
 test('sudo 密码态：摘下停止按钮与计时器，状态「待输入密码」', async () => {
-  const { adapter, container, timers } = await setup();
+  const { adapter, container, anchor, timers } = await setup();
   const s = step('s-sudo');
   adapter.stepStart(s);
   adapter.stepRun(s, 'run-s1');
@@ -389,8 +399,8 @@ test('sudo 密码态：摘下停止按钮与计时器，状态「待输入密码
   assert.equal(container.querySelector('.ai-step').dataset.status, 'pending');
 
   // 收尾：填密码确定，把 Promise 结束掉
-  container.querySelector('.ai-confirm-input').value = 'pw';
-  container.querySelector('.ai-sudo').querySelector('.primary').dispatchEvent({ type: 'click' });
+  anchor.querySelector('.ai-confirm-input').value = 'pw';
+  anchor.querySelector('.ai-sudo').querySelector('.primary').dispatchEvent({ type: 'click' });
   const got = await pending;
   assert.equal(got.password, 'pw', '确定后把密码交回调用方，Promise 正常收束');
 });
@@ -398,7 +408,7 @@ test('sudo 密码态：摘下停止按钮与计时器，状态「待输入密码
 // 过程视窗靠 .ai-step-card 上的 .ai-card-awaiting 判定「还在等用户操作」：
 // 挂出就打标记（豁免 4 步裁剪），结算（哪怕卡片里留下 .ai-card-done）必须摘掉。
 test('等待标记：审批卡挂出打 .ai-card-awaiting，结算留 .ai-card-done 后摘掉', async () => {
-  const { adapter, container } = await setup();
+  const { adapter, container, anchor } = await setup();
   const s = step('s-await');
   adapter.stepStart(s);
   adapter.stepRun(s, 'run-a1');
@@ -413,8 +423,9 @@ test('等待标记：审批卡挂出打 .ai-card-awaiting，结算留 .ai-card-d
     diff: [{ kind: 'del', ln: 3, text: 'worker 1;' }, { kind: 'add', ln: 3, text: 'worker 2;' }],
   });
   assert.ok(host.classList.contains('ai-card-awaiting'), '审批卡挂出 → 打等待标记');
+  assert.ok(anchor.querySelector('.ai-confirm-diff'), 'Diff 卡挂到底部锚定槽');
 
-  container.querySelector('.primary').dispatchEvent({ type: 'click' });
+  anchor.querySelector('.primary').dispatchEvent({ type: 'click' });
   assert.equal((await pending).decision, 'run');
   const done = host.querySelector('.ai-card-done');
   assert.ok(done, '结算后卡片里留下 .ai-card-done（子节点仍非空）');
@@ -423,15 +434,17 @@ test('等待标记：审批卡挂出打 .ai-card-awaiting，结算留 .ai-card-d
 });
 
 test('等待标记：确认卡在步骤结束时结算（卡片清空）同样摘掉标记', async () => {
-  const { adapter, container } = await setup();
+  const { adapter, container, anchor } = await setup();
   const s = step('s-await2');
   adapter.stepStart(s);
   adapter.stepRun(s, 'run-a2');
   const host = container.querySelector('.ai-step-card');
   const pending = adapter.requestConfirm({ step: s, tier: 'normal', cmd: s.args.cmd });
   assert.ok(host.classList.contains('ai-card-awaiting'), '确认卡挂出 → 打等待标记');
-  container.querySelector('.primary').dispatchEvent({ type: 'click' });
+  assert.ok(anchor.querySelector('.ai-confirm'), '确认卡挂到底部锚定槽');
+  anchor.querySelector('.primary').dispatchEvent({ type: 'click' });
   await pending;
+  assert.equal(anchor.classList.contains('hidden'), true, '结算后锚定槽清空隐藏');
   assert.equal(host.querySelector('.ai-card-done').textContent, '已确认执行', '点执行后卡片结算为一行结果说明');
   adapter.stepEnd(s, { status: 'done', exitCode: 0, durationMs: 20 });
   assert.ok(host.querySelector('.ai-card-done'), '步骤结束后卡片仍留 .ai-card-done');
@@ -439,7 +452,7 @@ test('等待标记：确认卡在步骤结束时结算（卡片清空）同样�
 });
 
 test('批量确认态：批次内每一行（不只第一行）都摘下停止按钮与计时器', async () => {
-  const { adapter, container, timers } = await setup();
+  const { adapter, container, anchor, timers } = await setup();
   const batch = ['b1', 'b2', 'b3'].map((id) => step(id));
   for (const s of batch) {
     adapter.stepStart(s);
@@ -458,10 +471,11 @@ test('批量确认态：批次内每一行（不只第一行）都摘下停止�
     assert.equal(row.dataset.status, 'pending');
     assert.equal(row.querySelector('.ai-step-status').textContent, '待确认');
   }
-  assert.equal(container.querySelectorAll('.ai-batch-confirm').length, 1, '批量卡只挂一张');
-  assert.ok(rows[0].querySelector('.ai-batch-confirm'), '批量卡挂在本轮首条步骤行');
+  assert.equal(anchor.querySelectorAll('.ai-batch-confirm').length, 1, '批量卡只挂一张在底部锚定槽');
+  assert.equal(container.querySelectorAll('.ai-batch-confirm').length, 0, '批量卡不再塞进步骤行');
+  assert.ok(anchor.querySelector('.ai-confirm-context-text').textContent.includes('步骤 #1'));
 
-  container.querySelector('.ai-batch-confirm').querySelector('.primary').dispatchEvent({ type: 'click' });
+  anchor.querySelector('.ai-batch-confirm').querySelector('.primary').dispatchEvent({ type: 'click' });
   const decision = await pending;
   assert.equal(decision.decision, 'run');
   assert.deepEqual(decision.hosts, ['web-01', 'web-02', 'db-01']);
@@ -494,6 +508,35 @@ test('真实运行态点停止：发 ai:tool-cancel、禁用按钮、状态「�
   assert.equal(stateOf(container).textContent, '正在停止…');
   stop.dispatchEvent({ type: 'click' });
   assert.equal(calls.length, 1, '重复点击不再发取消请求');
+});
+
+// 底部确认卡锚定槽按线程登记：后台线程（isActive=false）只入表不挂槽，结算/中止后释放登记。
+test('确认卡按线程登记：非活动线程不挂槽、结算后清掉登记', async () => {
+  const { adapter, container, anchor } = await setup({
+    hostCount: () => 1,
+    isActive: () => false,
+    tagNode: (node) => { node.__threadId = 'th-bg'; node.__turn = 'tok-bg'; },
+  });
+  const s = step('s-bg');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-bg');
+  const pending = adapter.requestConfirm({ step: s, tier: 'normal', cmd: s.args.cmd });
+  assert.equal(anchor.classList.contains('hidden'), true, '后台线程的确认卡不得挂到当前活动线程的槽位');
+  assert.equal(anchor.children.length, 0, '槽位里不能出现后台线程的卡片');
+  assert.ok(anchor.__pending?.has('th-bg'), '后台线程待确认卡按线程 id 登记保留');
+  const entry = anchor.__pending.get('th-bg');
+  assert.equal(entry.threadId, 'th-bg');
+  assert.equal(entry.nodes.length, 2);
+  const hostCard = container.querySelector('.ai-step-card');
+  assert.equal(hostCard.__anchorKey, 'th-bg');
+  // 直接点登记里保留的卡片主按钮：结算后该线程登记与卡上的锚点引用一起清空
+  entry.nodes[1].querySelector('.primary').dispatchEvent({ type: 'click' });
+  assert.equal((await pending).decision, 'run');
+  assert.equal(anchor.__pending.has('th-bg'), false, '结算后释放该线程登记');
+  assert.equal(hostCard.__anchor, null, '步骤卡不再引用锚定槽');
+  assert.equal(hostCard.__anchorKey, null);
+  assert.equal(anchor.children.length, 0, '结算不触碰/不塞入槽位');
+  assert.equal(anchor.classList.contains('hidden'), true);
 });
 
 // 悬停底色只能画一层。--hover-bg 是半透明 rgba：父行 .ai-step-row:hover 与

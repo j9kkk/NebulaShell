@@ -349,30 +349,64 @@ export function trimAiHistory(targetThread) {
 }
 
 /// 工具步骤、确认卡等非气泡元素挂到指定线程的消息列表（后台线程也挂到自己那里）。
+/// 有活动助手回合（thread.turnGroupEl）时统一收进 .ai-turn-group：
+/// 过程视窗、中间说明、通知与结论都按时间顺序落在这一个回合容器里，不再散落到信息流。
 export function appendToThreadView(thread, el) {
   const container = ensureThreadContainer(thread) || $('#ai-messages');
   markTurnNode(thread, el);
-  container.appendChild(el);
-  // 中间气泡一旦插进信息流，当前过程视窗就结扎：后续步骤另起一个视窗，
-  // 否则后续步骤会被塞进气泡上方那个旧容器里，时间顺序就乱了。
-  if (thread && el?.classList?.contains('ai-msg')) thread.liveStepsEl = null;
+  const group = thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null;
+  const isUser = el?.classList?.contains('ai-msg') && el.classList.contains('user');
+  const isGroup = el?.classList?.contains('ai-turn-group');
+  const isStep = el?.classList?.contains('ai-step');
+  const isNote = el?.classList?.contains('ai-live-note');
+  if (group && isStep && !isGroup) {
+    // 直接调用 appendToThreadView 挂步骤（兼容路径）：同样并入单时间线，不散落信息流
+    const root = ensureLiveSteps(thread);
+    markTurnNode(thread, el);
+    root.__list.appendChild(el);
+    if (group.dataset.hasTools !== 'true') {
+      group.dataset.hasTools = 'true';
+      paintTurnMeta(group);
+    }
+    refreshLiveSteps(thread);
+    if (thread?.id === state.activeThreadId) aiStickScroll();
+    return;
+  }
+  if (group && isNote && !isGroup) {
+    const root = ensureLiveSteps(thread);
+    markTurnNode(thread, el);
+    root.__list.appendChild(el);
+    refreshLiveSteps(thread);
+    if (thread?.id === state.activeThreadId) aiStickScroll();
+    return;
+  }
+  if (group && !isUser && !isGroup && !isStep && !isNote
+    && !el?.classList?.contains('ai-live-steps')) {
+    group.appendChild(el);
+  } else {
+    container.appendChild(el);
+  }
   while (container.children.length > AI_DOM_LIMIT) container.removeChild(container.firstChild);
   if (thread?.id === state.activeThreadId) aiStickScroll();
 }
 
-// ── 执行中的过程视窗（#2a）───────────────────────────────────────────────
-// 一回合跑十几步时全平铺会把结论顶出屏幕：首个工具步骤挂载即建一个固定视窗
-// 容器（顶部状态条 + 只露最新 4 步的列表），点状态条原地展开看全部。
+// ── 单时间线过程视窗（180px + 20px 顶部 mask + 自动贴底）────────────────────
+// 一回合跑十几步时全平铺会把结论顶出屏幕：首个步骤挂载即建一个固定视窗
+// 容器（顶部 22px 状态条 + 单滚动时间线），按时间顺序混排思考行、
+// 轻量中间说明行与 22px 步骤行；点状态条原地展开全部。
 // 收口时把这里的 .ai-step-list 原样交给折叠区（节点不重建）→ 行高一致、0px 跳变。
-const LIVE_STEPS_VISIBLE = 4;
+const LIVE_STEPS_MAX_H = 180;
 
-/// 过程视窗的汇总状态条文案。hasConfirm 时锁成「待确认」，不再提供收起动作。
 function liveStepsLabel({ done, failed, hasConfirm, expanded, overflow }) {
+  const status = hasConfirm ? '待确认' : '正在执行';
+  const shortStatus = hasConfirm ? '待确认' : '执行中';
   return {
-    label: hasConfirm ? `待确认 · 已执行 ${done} 步` : `正在执行 · 已完成 ${done} 步`,
+    label: `${status} · 已完成 ${done} 步`,
+    labelShort: `${shortStatus} · ${done} 步`,
     fail: failed ? `· ${failed} 失败` : '',
-    toggle: hasConfirm ? '已自动展开' : expanded ? '收起' : '展开全部',
-    showToggle: hasConfirm || overflow,
+    toggle: expanded ? '收起' : '展开全部',
+    toggleShort: expanded ? '收起' : '展开',
+    showToggle: overflow || hasConfirm,
   };
 }
 
@@ -381,22 +415,22 @@ export function ensureLiveSteps(thread) {
   const root = mkEl('div', 'ai-live-steps');
   root.dataset.overflow = 'false';
   root.dataset.expanded = 'false';
-  root.dataset.confirmExempt = 'false';
   const head = mkEl('button', 'ai-live-steps-head');
   head.type = 'button';
   head.setAttribute('aria-expanded', 'false');
   const dot = mkEl('span', 'ai-live-steps-dot');
   const label = mkEl('span', 'ai-live-steps-label');
+  const labelShort = mkEl('span', 'ai-live-label-short');
   const fail = mkEl('span', 'ai-live-steps-fail');
   fail.hidden = true;
   const toggle = mkEl('span', 'ai-live-steps-toggle');
+  const toggleShort = mkEl('span', 'ai-live-toggle-short');
   toggle.hidden = true;
+  toggleShort.hidden = true;
   const chev = mkEl('span', 'ai-live-steps-chev');
   chev.innerHTML = icon('chevronRight', { size: 12 });
-  head.append(dot, label, fail, toggle, chev);
+  head.append(dot, label, labelShort, fail, toggle, toggleShort, chev);
   head.addEventListener('click', () => {
-    // 有待确认卡时视窗已豁免裁剪并锁开，点击头不收起（避免把要确认的命令藏起来）
-    if (root.dataset.confirmExempt === 'true') return;
     root.__userExpanded = !root.__userExpanded;
     refreshLiveSteps(thread);
     if (thread?.id === state.activeThreadId) aiStickScroll();
@@ -406,12 +440,96 @@ export function ensureLiveSteps(thread) {
   viewport.append(list);
   root.append(head, viewport);
   root.__list = list;
-  appendToThreadView(thread, root);
+  root.__viewport = viewport;
+  // 视觉顺序：放在回合头之后、其他内容之前；收口前一直留在回合容器里。
+  const group = thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null;
+  if (group) {
+    const afterHead = group.querySelector('.ai-turn-head');
+    if (afterHead && group.children[0] === afterHead) group.insertBefore(root, group.children[1] || null);
+    else group.appendChild(root);
+    markTurnNode(thread, root);
+  } else {
+    appendToThreadView(thread, root);
+  }
   if (thread) thread.liveStepsEl = root;
   return root;
 }
 
-/// 过程视窗的状态重算：步骤计数、是否超 4 步、是否有确认卡（豁免裁剪）。
+/// 确认卡是否正挂在底部锚定槽（且属于当前过程视窗的线程×回合）。
+function confirmAnchorAwaiting(root) {
+  const anchor = $('#ai-confirm-anchor');
+  if (!anchor || anchor.classList.contains('hidden')) return false;
+  if (!anchor.querySelector?.('.ai-confirm-context')) return false;
+  // 新登记表按线程归属判定（旧式单测直接挂 DOM 时 ownerKey 未设，退回回合 token 判定）
+  if (anchor.__ownerKey != null) {
+    const rootKey = root?.__threadId || '__global__';
+    if (anchor.__ownerKey !== rootKey) return false;
+  }
+  const owner = anchor.__turn;
+  return !owner || !root?.__turn || owner === root.__turn;
+}
+
+const CONFIRM_ANCHOR_GLOBAL = '__global__';
+const confirmAnchorKey = (threadId) => threadId || CONFIRM_ANCHOR_GLOBAL;
+
+/// 切会话后同步底部确认卡槽：只挂当前活动线程登记的待确认卡，其余线程的留在登记表里
+/// （节点保留事件监听，切回仍可继续审批；切走不串台）。
+export function syncConfirmAnchorForActiveThread() {
+  const anchor = $('#ai-confirm-anchor');
+  if (!anchor) return;
+  const pending = anchor.__pending;
+  if (!pending || typeof pending.get !== 'function') return;
+  const key = confirmAnchorKey(state.activeThreadId);
+  const entry = pending.get(key);
+  if (entry && Array.isArray(entry.nodes) && entry.nodes.length) {
+    anchor.replaceChildren(...entry.nodes);
+    anchor.__ownerKey = key;
+    anchor.__threadId = entry.threadId || null;
+    anchor.__turn = entry.turn || null;
+    anchor.classList.remove('hidden');
+  } else {
+    anchor.replaceChildren();
+    anchor.classList.add('hidden');
+    anchor.__ownerKey = null;
+    anchor.__threadId = null;
+    anchor.__turn = null;
+  }
+}
+
+/// 清空 / 删除会话时彻底释放它名下的待确认卡（不影响其他线程当前挂着的卡）。
+export function releaseConfirmAnchor(threadId = null) {
+  const anchor = $('#ai-confirm-anchor');
+  if (!anchor) return;
+  const pending = anchor.__pending;
+  const key = confirmAnchorKey(threadId);
+  if (pending && typeof pending.delete === 'function') pending.delete(key);
+  if (anchor.__ownerKey === key || (threadId && anchor.__threadId === threadId)) {
+    anchor.replaceChildren();
+    anchor.classList.add('hidden');
+    anchor.__ownerKey = null;
+    anchor.__threadId = null;
+    anchor.__turn = null;
+  }
+}
+
+/// 时间线内容高度：真实浏览器读 scrollHeight，假 DOM 用行高估算，统一以 180px 为阈值。
+function timelineHeight(list, viewport) {
+  const sh = Number(viewport?.scrollHeight) || 0;
+  if (sh > 0) return sh;
+  let h = 0;
+  for (const n of list?.children || []) {
+    if (n.classList?.contains('ai-live-note')) h += 26;
+    else if (n.classList?.contains('ai-step')) {
+      h += 22;
+      const panel = n.querySelector?.('.ai-step-detail-panel');
+      if (panel && !panel.hidden) h += 84;
+    } else h += 22;
+  }
+  const count = list?.children?.length || 0;
+  return h + Math.max(0, count - 1) * 2;
+}
+
+/// 过程视窗的状态重算：步骤计数、是否超出 180px、是否待确认（底部锚定槽）。
 /// 每次步骤挂载/状态变化/卡片出现或结算后调用，纯读 DOM，幂等。
 export function refreshLiveSteps(thread) {
   const root = thread?.liveStepsEl;
@@ -422,28 +540,77 @@ export function refreshLiveSteps(thread) {
   const steps = [...list.children].filter((n) => n.classList.contains('ai-step'));
   const done = steps.filter((n) => !['running', 'pending'].includes(n.dataset.status || '')).length;
   const failed = steps.filter((n) => n.dataset.status === 'error').length;
-  // 确认卡 / sudo 密码卡 / Diff 审批卡 / 批量确认卡都挂在步骤的 .ai-step-card 里，
-  // 由 attachCard 打上 .ai-card-awaiting、settleCard/stepWritten 摘掉：只认「还在等
-  // 用户操作」的卡片，结算后卡片里留下的 .ai-card-done / .ai-rollback-bar 不算待确认。
-  const hasConfirm = !!list.querySelector('.ai-card-awaiting');
-  const overflow = steps.length > LIVE_STEPS_VISIBLE;
-  // 展开状态 = 用户手动展开（__userExpanded）或待确认卡强制锁开；结算后自动回到收起
-  const expanded = hasConfirm || !!root.__userExpanded;
+  const hasConfirm = confirmAnchorAwaiting(root);
+  const overflow = timelineHeight(list, viewport) > LIVE_STEPS_MAX_H;
+  const expanded = !!root.__userExpanded;
   root.dataset.overflow = String(overflow);
-  root.dataset.confirmExempt = String(hasConfirm);
   root.dataset.expanded = String(expanded);
   const head = root.querySelector('.ai-live-steps-head');
   const text = liveStepsLabel({ done, failed, hasConfirm, expanded, overflow });
-  root.querySelector('.ai-live-steps-label').textContent = text.label;
+  const label = root.querySelector('.ai-live-steps-label');
+  label.textContent = text.label;
+  const labelShort = root.querySelector('.ai-live-label-short');
+  labelShort.textContent = text.labelShort;
   const fail = root.querySelector('.ai-live-steps-fail');
   fail.textContent = text.fail;
   fail.hidden = !text.fail;
   const toggle = root.querySelector('.ai-live-steps-toggle');
   toggle.textContent = text.toggle;
   toggle.hidden = !text.showToggle;
+  const toggleShort = root.querySelector('.ai-live-toggle-short');
+  toggleShort.textContent = text.toggleShort;
+  toggleShort.hidden = !text.showToggle;
+  root.dataset.awaiting = String(hasConfirm);
   head?.setAttribute('aria-expanded', String(expanded));
-  // 锁高时把视窗滚到底：只露最新几步，顶部渐隐提示上面还有内容
+  // 锁高时把视窗滚到底：只露最新内容，顶部渐隐提示上面还有内容
   viewport.scrollTop = overflow && !expanded ? (viewport.scrollHeight || 0) : 0;
+}
+
+/// 轻量中间说明行：无头像、无元信息、无气泡，2px accent 左竖条 + 单行正文。
+export function createLiveNote(text = '') {
+  const note = mkEl('div', 'ai-live-note');
+  const bar = mkEl('span', 'ai-live-note-bar');
+  bar.setAttribute('aria-hidden', 'true');
+  const body = mkEl('div', 'ai-live-note-text');
+  const raw = String(text || '').trim();
+  if (!raw.includes('`')) {
+    body.textContent = raw;
+  } else {
+    const parts = raw.split('`');
+    parts.forEach((part, i) => {
+      if (!part) return;
+      if (i % 2 === 1) body.appendChild(mkEl('code', null, part));
+      else body.appendChild(document.createTextNode(part));
+    });
+  }
+  if (!body.children?.length && !body.textContent) body.textContent = raw;
+  note.append(bar, body);
+  return note;
+}
+
+/// 向当前回合时间线追加一条轻量中间说明（agent 轮次调用工具前的说明）。
+export function appendLiveNote(thread, text) {
+  const root = ensureLiveSteps(thread);
+  markTurnNode(thread, root);
+  const note = createLiveNote(text);
+  note.__turn = thread?.turnToken || undefined;
+  root.__list.appendChild(note);
+  refreshLiveSteps(thread);
+  if (thread?.id === state.activeThreadId) aiStickScroll();
+  return note;
+}
+
+/// 向当前回合时间线追加一条思考行（agent 每轮思考结束后由 ai-agent-run 调用）。
+export function appendLiveThinking(thread, { text = '', durationMs = null } = {}) {
+  if (!String(text || '').trim()) return null;
+  const root = ensureLiveSteps(thread);
+  markTurnNode(thread, root);
+  const item = createThinkingItem({ text, durationMs });
+  item.__turn = thread?.turnToken || undefined;
+  root.__list.appendChild(item);
+  refreshLiveSteps(thread);
+  if (thread?.id === state.activeThreadId) aiStickScroll();
+  return item;
 }
 
 /// 工具步骤挂载入口（ai-agent-run 用）：首个工具步骤建过程视窗，其余只往共享列表追加。
@@ -452,6 +619,12 @@ export function mountAgentStep(thread, step) {
   const root = ensureLiveSteps(thread);
   markTurnNode(thread, step);
   root.__list.append(step);
+  // 回合头元信息：有工具步骤的回合第 1 行省略末尾单步耗时
+  const group = thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null;
+  if (group && group.dataset.hasTools !== 'true') {
+    group.dataset.hasTools = 'true';
+    paintTurnMeta(group);
+  }
   refreshLiveSteps(thread);
   if (thread?.id === state.activeThreadId) aiStickScroll();
   return root;
@@ -461,7 +634,9 @@ export function mountAgentStep(thread, step) {
 // 收口时按 token 收集。比"锚点节点 + 遍历兄弟"稳——DOM 上限裁剪掉旧节点时
 // 锚点可能先被裁掉，token 标记则只影响被裁掉的那些节点。
 function markTurnNode(thread, el) {
-  if (thread?.turnToken && el) el.__turn = thread.turnToken;
+  if (!el || !thread) return;
+  if (thread.turnToken) el.__turn = thread.turnToken;
+  if (thread.id) el.__threadId = thread.id;
 }
 
 // ── 两级渐进披露折叠块（T3 Code 风格）─────────────────────────────────────
@@ -635,10 +810,11 @@ export function buildTurnFoldFragment({
   steps = null,
   nodes = null,
   countNodes = null,
+  stepList = null,
   hostCount = 1,
   onToggle = null,
 } = {}) {
-  const counts = foldCounts({ steps, nodes: nodes || countNodes });
+  const counts = foldCounts({ steps, nodes: nodes || countNodes || (stepList ? [...stepList.children] : null) });
   const failCount = counts.failCount;
 
   const head = mkEl('button', 'ai-turn-fold-head');
@@ -672,21 +848,28 @@ export function buildTurnFoldFragment({
 
   // 单机（hostCount <= 1）回放不渲染 @主机 前缀：与流式态 hostsInTurn() > 1 同一条判定。
   const showHost = hostCount > 1;
-  const list = steps
-    ? steps.map((s) => (s && s.kind === 'thinking'
-      ? createThinkingItem(s)
-      : createStepItem(s, { showHost }))).filter(Boolean)
-    : (nodes || []);
+  const mapStep = (s) => {
+    if (!s) return null;
+    if (s.kind === 'note') return createLiveNote(s.text || '');
+    if (s.kind === 'thinking') return createThinkingItem(s);
+    return createStepItem(s, { showHost });
+  };
+  const list = steps ? steps.map(mapStep).filter(Boolean) : (nodes || []);
   // 步骤行统一进共享列表容器：执行中视窗（.ai-live-steps）与收口后的折叠区用的是
-  // 同一个 .ai-step-list（gap 1px / 22px 行高），收口只是换父容器，像素零跳变。
-  let stepList = null;
+  // 同一个 .ai-step-list（gap 2px / 22px 行高），收口只是换父容器，像素零跳变。
+  let listEl = stepList || null;
+  const ensureList = () => {
+    if (!listEl) {
+      listEl = mkEl('div', 'ai-step-list');
+      body.append(listEl);
+    }
+    return listEl;
+  };
+  if (stepList) body.append(stepList);
   for (const node of list) {
-    if (node?.classList?.contains('ai-step')) {
-      if (!stepList) {
-        stepList = mkEl('div', 'ai-step-list');
-        body.append(stepList);
-      }
-      stepList.append(node);
+    if (!node) continue;
+    if (node.classList?.contains('ai-step') || node.classList?.contains('ai-live-note')) {
+      ensureList().append(node);
       continue;
     }
     body.append(node);
@@ -700,15 +883,6 @@ export function buildTurnFoldFragment({
   return { head, body };
 }
 
-/// 折叠块本体：一级头 + 展开区，两条路径统一从这里出。
-export function createTurnFold(opts = {}) {
-  const fold = mkEl('div', 'ai-turn-fold');
-  const { head, body } = buildTurnFoldFragment(opts);
-  fold.append(head, body);
-  fold.__body = body;
-  return fold;
-}
-
 /// 折叠区的统计口径：命令行数 / 环境识别 / 失败数 / 步骤数。
 /// 传节点时按 `.ai-step`（含后代）数，传数据时按 kind 数 —— 同一个口径。
 function foldCounts({ steps, nodes } = {}) {
@@ -719,6 +893,7 @@ function foldCounts({ steps, nodes } = {}) {
   if (Array.isArray(steps)) {
     for (const s of steps) {
       if (!s) continue;
+      if (s.kind === 'note') continue;
       stepCount += 1;
       if (s.kind === 'thinking') continue;
       const tool = String(s.tool || s.name || '');
@@ -732,6 +907,7 @@ function foldCounts({ steps, nodes } = {}) {
     return { stepCount, cmdCount, envCount, failCount };
   }
   for (const n of nodes || []) {
+    if (!n || n.classList?.contains?.('ai-live-note')) continue;
     const list = n?.matches?.('.ai-step') ? [n] : [...(n?.querySelectorAll?.('.ai-step') || [])];
     for (const item of list) {
       stepCount += 1;
@@ -820,6 +996,139 @@ export function createThinkingItem({ text = '', durationMs = null, at = null } =
   return item;
 }
 
+/// 一次性 AI 回合容器：唯一 Logo + 2 行统一回合头（第 1 行元信息、第 2 行折叠入口 + 去框作用域）。
+export function createTurnGroup({ thread = null, stamp = null } = {}) {
+  const group = mkEl('div', 'ai-turn-group');
+  group.dataset.state = 'running';
+  group.dataset.hasTools = 'false';
+  const head = mkEl('div', 'ai-turn-head');
+  const meta = mkEl('div', 'ai-meta');
+  const avatar = mkEl('span', 'ai-avatar');
+  avatar.setAttribute('aria-hidden', 'true');
+  avatar.innerHTML = '<img src="./ai-avatar.svg" alt="" width="24" height="24">';
+  const metaText = makeMetaText(stamp || fmtClock(Date.now()));
+  const copy = mkEl('button', 'ai-copy');
+  copy.type = 'button';
+  copy.title = '复制本轮回答';
+  copy.setAttribute('aria-label', '复制本轮回答');
+  copy.innerHTML = icon('copy', { size: 11 });
+  copy.hidden = true;
+  copy.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const ok = await copyText(group.__copyPayload ?? '');
+    if (!ok) { toast('复制失败：剪贴板不可用', 'error'); return; }
+    copy.classList.add('copied');
+    copy.innerHTML = icon('check') + '<span>已复制</span>';
+    setTimeout(() => {
+      copy.classList.remove('copied');
+      copy.innerHTML = icon('copy', { size: 11 });
+    }, 1500);
+  });
+  meta.append(avatar, metaText, copy);
+  const subhead = mkEl('div', 'ai-turn-subhead');
+  head.append(meta, subhead);
+  group.append(head);
+  group.__head = head;
+  group.__subhead = subhead;
+  group.__metaText = metaText;
+  group.__copy = copy;
+  group.__stamp = stamp || fmtClock(Date.now());
+  if (thread) markTurnNode(thread, group);
+  return group;
+}
+
+/// 元信息行分段：时间/模型/思考档位/tokens 各为独立 nowrap span（整段折行）。
+function writeMetaParts(metaEl, parts) {
+  if (!metaEl) return;
+  const seg = (Array.isArray(parts) ? parts : []).filter((x) => x != null && x !== '').map((x) => String(x));
+  if (!metaEl.__segmented && !(metaEl.children?.length)) {
+    // 兼容桩对象/旧结构：没有分段标记且没有子节点时退回纯文本
+    metaEl.textContent = seg.join(' · ');
+    return;
+  }
+  metaEl.__segmented = true;
+  const nodes = seg.map((part, i) => mkEl('span', 'ai-meta-seg', i === 0 ? part : ` · ${part}`));
+  if (typeof metaEl.replaceChildren === 'function') metaEl.replaceChildren(...nodes);
+  else {
+    metaEl.children = nodes;
+    metaEl.textContent = seg.join(' · ');
+  }
+}
+
+function makeMetaText(stamp) {
+  const el = mkEl('span', 'ai-meta-text');
+  el.__segmented = true;
+  writeMetaParts(el, [stamp]);
+  return el;
+}
+
+function turnGroupOf(el) {
+  if (!el) return null;
+  if (el.__turnGroup) return el.__turnGroup;
+  try { return el.closest?.('.ai-turn-group') || null; } catch { return null; }
+}
+
+/// 回合头第 1 行元信息重绘：
+/// - 有工具步骤且执行中：`时间 · 模型 · 思考:档位 · 执行中`
+/// - 有工具步骤且完成：`时间 · 模型 · 思考:档位 · tokens …`（省略末尾单步耗时）
+/// - 无工具步骤：保留 tokens 与单次耗时（纯问答）
+function paintTurnMeta(group) {
+  if (!group) return;
+  const metaEl = group.__metaText || group.querySelector?.('.ai-meta-text');
+  if (!metaEl) return;
+  const d = group.__metaData || {};
+  const parts = [group.__stamp || fmtClock(Date.now())];
+  if (d.model) parts.push(d.model);
+  if (d.effortLabel) parts.push(`思考:${d.effortLabel}`);
+  if (d.trimmed) parts.push(d.trimmed);
+  const hasTools = group.dataset.hasTools === 'true';
+  const running = group.dataset.state !== 'done';
+  if (hasTools && running) {
+    parts.push('执行中');
+  } else {
+    if (d.tokens) parts.push(d.tokens);
+    if (!hasTools && d.elapsedMs != null) parts.push((d.elapsedMs / 1000).toFixed(1) + 's');
+  }
+  writeMetaParts(metaEl, parts);
+}
+
+function setTurnScopeOnGroup(group, { text = '', hosts = [], totalHosts = 1, modeLabel = '手动确认', tip = '' } = {}) {
+  if (!group) return null;
+  const subhead = group.__subhead || group.querySelector?.('.ai-turn-subhead');
+  if (!subhead) return null;
+  const multi = Number(totalHosts) > 1;
+  const names = (Array.isArray(hosts) ? hosts : []).filter(Boolean);
+  const scopeText = text || (multi
+    ? `${Number(totalHosts)} 台主机 · ${modeLabel}`
+    : `${names[0] || '本机'} · ${modeLabel}`);
+  const tipText = multi ? (tip || names.join('、')) : '';
+  let scope = subhead.querySelector('.ai-turn-scope');
+  if (!scope) {
+    scope = mkEl('span', 'ai-turn-scope');
+    const ico = mkEl('span', 'ai-turn-scope-ico');
+    ico.innerHTML = icon('zap', { size: 11 });
+    const txt = mkEl('span', 'ai-turn-scope-text');
+    const tipEl = mkEl('span', 'ai-turn-scope-tip');
+    scope.append(ico, txt, tipEl);
+    subhead.append(scope);
+  }
+  scope.dataset.multi = String(multi);
+  scope.setAttribute('tabindex', multi ? '0' : '-1');
+  scope.querySelector('.ai-turn-scope-text').textContent = scopeText;
+  const tipEl = scope.querySelector('.ai-turn-scope-tip');
+  tipEl.textContent = tipText;
+  tipEl.hidden = !tipText;
+  scope.title = multi ? `${names.join('、')} · ${modeLabel}` : `作用域：${scopeText}`;
+  return scope;
+}
+
+/// 运行中更新本轮第 2 行去框作用域（由 recordTouchedHost 调用，不再插入独立 .ai-notice）。
+export function setTurnScope(thread, info = {}) {
+  const group = thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null;
+  if (!group) return null;
+  return setTurnScopeOnGroup(group, info);
+}
+
 /// 工具回合开始：换新 token 并记录回合起点（endAiTurn 用它们认本轮节点、算耗时）。
 export function beginAiTurn(thread) {
   const token = {};
@@ -828,15 +1137,21 @@ export function beginAiTurn(thread) {
     thread.turnStartedAt = Date.now();
     // 新回合的第一步必须另起过程视窗，不能续到上一轮那个（可能还没收口）
     thread.liveStepsEl = null;
+    const group = createTurnGroup({ thread, stamp: fmtClock(thread.turnStartedAt) });
+    group.__turn = token;
+    const container = ensureThreadContainer(thread) || $('#ai-messages');
+    if (container) container.appendChild(group);
+    thread.turnGroupEl = group;
+    if (thread.id === state.activeThreadId) aiStickScroll();
   }
   return token;
 }
 
-/// 回合收口：本轮的最后一条助手正文（结论）留在原位，其余中间过程一起收进
-/// 默认收起的「两级折叠块」——
-///   一级：`工作了 X 分 Y 秒 · N 失败 ›`（无底色无边框，紧贴结论上方）
-///   二级：汇总行 + 原子步骤单行（思考片段 / 命令 / 工具），点开原地看详情
-/// 折叠区内不再有头像、不再铺模型/token 元信息行：辅助过程退居低噪背景。
+/// 回合收口：本轮的最后一条助手正文（结论）留在 .ai-turn-conclusion，
+/// 过程步骤与轻量说明移入同一回合容器的折叠区（默认收起）——
+///   第 2 行：`工作了 X 分 Y 秒 · N 失败 ›  ·  ⚡ 作用域`
+///   折叠区：汇总行 + 共享 .ai-step-list（节点不重建，22px 行高 / 2px 行距）
+/// 有工具步骤的回合第 1 行元信息省略单次耗时。
 export function endAiTurn(thread, token) {
   if (thread && thread.turnToken === token) thread.turnToken = null;
   const container = thread?.containerEl || $('#ai-messages');
@@ -844,136 +1159,159 @@ export function endAiTurn(thread, token) {
   const endedAt = Date.now();
   const startedAt = Number(thread?.turnStartedAt) || 0;
   if (thread) thread.turnStartedAt = 0;
-  const nodes = [...container.children].filter((n) => n.__turn === token);
-  // 结论 = 最后一条有正文的助手气泡。没有结论（被中止且无输出）时保留原样：
-  // 全收起来会让这一轮看起来凭空消失。
+  let group = thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null;
+  if (group && group.__turn !== token) group = null;
+  if (thread) {
+    thread.turnGroupEl = null;
+    thread.liveStepsEl = null;
+  }
+  if (!group) {
+    const legacy = [...container.children].filter((n) => n.__turn === token);
+    if (!legacy.length) return;
+    group = createTurnGroup({ stamp: fmtClock(startedAt || endedAt) });
+    group.__turn = token;
+    container.insertBefore(group, legacy[0]);
+    for (const n of legacy) group.appendChild(n);
+  }
+  const active = thread?.id === state.activeThreadId;
+  const box = $('#ai-messages');
+  // 结论 = 最后一条有正文的助手气泡。没有结论（被中止且无输出）时保留原样。
+  const allMsgs = [...(group.querySelectorAll?.('.ai-msg') || [])];
   let keep = null;
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    const n = nodes[i];
-    if (!n.classList.contains('ai-msg') || n.dataset.role !== 'assistant') continue;
+  for (let i = allMsgs.length - 1; i >= 0; i--) {
+    const n = allMsgs[i];
+    if (n.dataset?.role !== 'assistant') continue;
     if ((n.querySelector('.ai-body')?.textContent || '').trim()) { keep = n; break; }
   }
   if (!keep) return;
-  // 失败的一轮保持原样：错误气泡的「重发」要靠相邻用户气泡定位，收进折叠
-  // 会让它找不到来源；失败现场也应当直接可见。
-  if (keep.dataset.responseState === 'failed') return;
-  // 没有真正的结论（只剩「已停止生成」这类占位）时也不折叠。
+  if (keep.dataset.responseState === 'failed') {
+    group.dataset.state = 'done';
+    paintTurnMeta(group);
+    return;
+  }
   const conclusion = (keep.querySelector('.ai-body')?.textContent || '').trim();
-  if (/^（(已停止生成|AI 未返回内容)）$/.test(conclusion)) return;
-  // 状态注记（作用域声明、「已移出主机范围」这类）不进折叠块：它们是这一轮
-  // 发生了什么的结论性信息，收进默认收起的执行过程里就等于没提示。
-  const pinned = nodes.filter((n) => n !== keep && n.classList.contains('ai-notice'));
-  const others = nodes.filter((n) => n !== keep && !n.classList.contains('ai-notice'));
-  const countIn = (sel) => others.reduce((n, x) => n + (x.matches(sel) ? 1 : x.querySelectorAll(sel).length), 0);
-  const collectIn = (sel) => others.flatMap((x) => (x.matches(sel) ? [x] : [...x.querySelectorAll(sel)]));
-  const stepCount = countIn('.ai-step');
-  // 没有工具步骤（模型直接作答）不折叠：一轮只有一条回复时，折叠块只是噪音。
-  if (!stepCount) return;
-  // 多机回合：主机数取步骤行上的 @主机 前缀去重，作用域声明条声明了几台取较大值
-  // （有主机一步都没跑成时，前缀只能数到跑过的那些）。
-  const observedHosts = new Set(
-    collectIn('.ai-step-host-prefix')
-      .map((b) => String(b.textContent || '').replace(/^@/, '').trim().toLowerCase())
-      .filter(Boolean),
-  ).size;
-  const scopeBar = collectIn('.ai-scope-bar')[0];
-  const declaredHosts = Number((/(\d+)\s*台/.exec(scopeBar?.textContent || '') || [])[1] || 0);
-  const hostCount = Math.max(observedHosts, declaredHosts);
+  if (/^（(已停止生成|AI 未返回内容)）$/.test(conclusion)) {
+    group.dataset.state = 'done';
+    paintTurnMeta(group);
+    return;
+  }
 
-  // 展平：中间助手气泡只保留它的思考（转成原子思考行）与正文；空气泡直接丢弃。
-  // 折叠区内零头像、零重复元信息行 —— 头像与模型/token 行只在最终结论上出现一次。
-  // 锚点就是结论气泡：展平过程会把其它节点摘走或挪进折叠区，
-// 折叠块始终落在这条结论之前（过程在上、结论在下）。
-  const anchor = keep;
-  const flat = [];
-  // 思考片段耗时 = 思考真结束时刻 − 思考开始时刻。用整轮 endedAt 会把后续命令
-  // 执行时间也算进思考（首轮 3s 思考 + 40s 命令 → 「思考片段 · 43 秒」）。
-  const thinkDuration = (box) => {
-    const started = Number(box?.__startedAt) || 0;
+  const liveShell = [...group.children].find((n) => n.classList?.contains('ai-live-steps')) || null;
+  const liveList = liveShell?.__list || liveShell?.querySelector?.('.ai-step-list') || null;
+  const pinned = [...group.children].filter((n) => n !== keep && n.classList?.contains('ai-notice'));
+  const otherChildren = [...group.children].filter((n) => n !== keep
+    && !n.classList?.contains('ai-turn-head')
+    && !n.classList?.contains('ai-notice')
+    && n !== liveShell);
+
+  const thinkDuration = (thinkBox) => {
+    const started = Number(thinkBox?.__startedAt) || 0;
     if (!started) return null;
-    return Math.max(0, (Number(box?.__endedAt) || endedAt) - started);
+    return Math.max(0, (Number(thinkBox?.__endedAt) || endedAt) - started);
   };
-  for (const n of others) {
+  const extra = [];
+  for (const n of otherChildren) {
     if (n.classList?.contains('ai-msg') && n.dataset?.role === 'assistant') {
-      const think = n.querySelector('.ai-thinking');
-      const thinkText = (think?.querySelector('.ai-thinking-text')?.textContent || '').trim();
-      if (thinkText) {
-        flat.push(createThinkingItem({
-          text: thinkText,
-          durationMs: thinkDuration(think),
-        }));
-        think.remove?.();
-      }
+      // 兜底清场：中间助手气泡不再留在时间线，思考/正文转为过程行
+      const thinkBox = n.querySelector('.ai-thinking');
+      const thinkText = (thinkBox?.querySelector('.ai-thinking-text')?.textContent || '').trim();
+      if (thinkText) extra.push(createThinkingItem({ text: thinkText, durationMs: thinkDuration(thinkBox) }));
       const bodyText = (n.querySelector('.ai-body')?.textContent || '').trim();
-      if (!bodyText) {
-        // 只调用工具的中间气泡：思考已展平为原子行，空气泡本身不进折叠区、也不留在信息流里。
-        n.remove?.();
-        continue;
-      }
-      n.querySelector('.ai-meta')?.remove?.();
-      n.querySelector('.ai-avatar')?.remove?.();
-      flat.push(n);
+      if (bodyText) extra.push(createLiveNote(bodyText));
+      n.remove?.();
       continue;
     }
-    flat.push(n);
+    if (n.classList?.contains('ai-step') || n.classList?.contains('ai-live-note')) {
+      extra.push(n);
+    }
   }
-  // 过程视窗只是「执行中」的形态：收口时把它内部的共享列表原样交给折叠区，头部与
-  // 视窗壳一并丢弃。节点不重建、类名不变 → 22px 行高原地衔接，收口 0px 跳变。
-  const liveShells = [];
-  for (let i = flat.length - 1; i >= 0; i--) {
-    const n = flat[i];
-    if (!n?.classList?.contains('ai-live-steps')) continue;
-    const list = n.querySelector('.ai-step-list');
-    if (list) flat.splice(i, 1, list);
-    else flat.splice(i, 1);
-    liveShells.push(n);
-  }
-  // 结论气泡自己带的思考（最后一轮思考挂在正文之前）同样收进折叠块：
-  // 折叠区外只留最终结论，否则流式收口后结论上方还残留一个旧版「已深度思考」胶囊，
-  // 与历史回放（把该思考当原子行回放）不同构。
+  // 结论气泡里残留的旧版思考胶囊同样收进时间线
   const keepThink = keep.querySelector('.ai-thinking');
   const keepThinkText = (keepThink?.querySelector('.ai-thinking-text')?.textContent || '').trim();
   if (keepThinkText) {
-    flat.push(createThinkingItem({ text: keepThinkText, durationMs: thinkDuration(keepThink) }));
+    extra.push(createThinkingItem({ text: keepThinkText, durationMs: thinkDuration(keepThink) }));
     keepThink.remove?.();
   }
-  if (!flat.length) return;
 
-  // 收起会从信息流里抽掉一截高度。用户正往上翻阅读时，被抽掉的若是视口上方
-  // 的内容，就得按实际高度补偿 scrollTop，否则正在读的段落会整体跳走。
-  const box = $('#ai-messages');
-  const active = thread?.id === state.activeThreadId;
+  let list = liveList;
+  if (!list) list = mkEl('div', 'ai-step-list');
+  for (const n of extra) {
+    if (n.classList?.contains('ai-step') || n.classList?.contains('ai-live-note')) list.append(n);
+  }
+  const items = [...(list.children || [])];
+  const hasTimeline = items.some((n) => n.classList?.contains('ai-step') || n.classList?.contains('ai-live-note'));
+  if (!hasTimeline) {
+    if (liveShell) liveShell.remove?.();
+    finalizeTurnConclusion(group, keep, conclusion);
+    group.dataset.state = 'done';
+    paintTurnMeta(group);
+    return;
+  }
+
+  // 多机回合主机数：步骤行 @主机 前缀去重 + 第 2 行作用域声明
+  const observedHosts = new Set(items
+    .filter((n) => n.classList?.contains('ai-step'))
+    .flatMap((n) => [...(n.querySelectorAll?.('.ai-step-host-prefix') || [])])
+    .map((b) => String(b.textContent || '').replace(/^@/, '').trim().toLowerCase())
+    .filter(Boolean)).size;
+  const scopeEl = group.querySelector('.ai-turn-scope');
+  const scopeTxt = scopeEl?.querySelector?.('.ai-turn-scope-text')?.textContent || '';
+  const declaredHosts = Number((/(\d+)\s*台/.exec(scopeTxt) || [])[1] || 0);
+  const hostCount = Math.max(observedHosts, declaredHosts, scopeEl?.dataset?.multi === 'true' ? 2 : 0) || 1;
+
   let shrinkAbove = 0;
   if (active && box && !aiPinned) {
-    const viewTop = box.getBoundingClientRect().top;
-    for (const n of others) {
-      const r = n.getBoundingClientRect?.();
+    const viewTop = box.getBoundingClientRect?.().top;
+    for (const n of [liveShell, ...otherChildren]) {
+      const r = n?.getBoundingClientRect?.();
       if (r && r.bottom <= viewTop) shrinkAbove += r.height;
     }
   }
-  const fold = createTurnFold({
+
+  const { head: foldHead, body } = buildTurnFoldFragment({
     durationMs: startedAt ? Math.max(0, endedAt - startedAt) : null,
     time: fmtClock(endedAt),
     hostCount,
-    // 节点此时还挂在信息流里（折叠块必须先插到锚点之前才能移动它们），
-    // 所以统计走 countNodes，追加在插入之后。
-    countNodes: flat,
+    stepList: list,
+    nodes: [...(list.children || [])],
     onToggle: () => { if (active) aiStickScroll(); },
   });
-  // 折叠块落在结论气泡之前，保持「过程在上、结论在下」的时间顺序。
-  container.insertBefore(fold, anchor);
-  const body = fold.__body;
-  for (const n of flat) body.append(n);
-  // 列表交接完，过程视窗的空壳（状态条 + 空视窗）必须摘掉，否则信息流里留一行空头。
-  for (const shell of liveShells) shell.remove?.();
-  if (thread) thread.liveStepsEl = null;
-  // 注记留在折叠块之上、按原顺序紧贴折叠块，保证始终可见。
-  for (const n of pinned) container.insertBefore(n, fold);
+  attachTurnFoldHead(group, foldHead);
+  finalizeTurnConclusion(group, keep, conclusion);
+  const wrap = group.__conclusionWrap;
+  group.insertBefore(body, wrap);
+  for (const n of pinned) group.insertBefore(n, wrap);
+  if (liveShell) liveShell.remove?.();
+  group.dataset.state = 'done';
+  group.dataset.hasTools = 'true';
+  paintTurnMeta(group);
   if (active) {
-    if (shrinkAbove && box) {
-      box.scrollTop = Math.max(0, box.scrollTop - shrinkAbove);
-    }
+    if (shrinkAbove && box) box.scrollTop = Math.max(0, box.scrollTop - shrinkAbove);
     aiStickScroll();
+  }
+}
+
+function attachTurnFoldHead(group, head) {
+  const subhead = group.__subhead || group.querySelector?.('.ai-turn-subhead');
+  if (!subhead || !head) return;
+  const scope = subhead.querySelector?.('.ai-turn-scope');
+  if (scope) subhead.insertBefore(head, scope);
+  else subhead.append(head);
+}
+
+function finalizeTurnConclusion(group, keep, conclusion) {
+  if (!group || !keep) return;
+  keep.querySelector?.('.ai-meta')?.remove?.();
+  keep.querySelector?.('.ai-avatar')?.remove?.();
+  const wrap = mkEl('div', 'ai-turn-conclusion');
+  wrap.append(keep);
+  group.append(wrap);
+  group.__conclusionWrap = wrap;
+  group.__copyPayload = keep.__raw ?? conclusion ?? '';
+  const copy = group.__copy;
+  if (copy) {
+    copy.hidden = false;
+    copy.classList.add('always-visible');
   }
 }
 
@@ -1057,6 +1395,8 @@ export async function flushThreadPersist() {
         // 对话被淘汰 = 它对这些主机的引用消失，必须回收 ailink 连接，
         // 否则池里留下一个没有主人、也永远不会被断开的后台会话。
         clearThreadLinks(victim);
+        releaseConfirmAnchor(evictedId);
+        victim.pendingConfirm = false;
         victim.containerEl?.remove?.();
         state.aiThreads.delete(evictedId);
         if (state.activeThreadId === evictedId) {
@@ -1108,6 +1448,7 @@ export async function loadAiThreadsFromDisk() {
       state.aiThreads.delete(cur.id);
     }
     state.activeThreadId = latest.id;
+    syncConfirmAnchorForActiveThread();
   }
   refreshThreadUi();
   return loaded.length;
@@ -1216,10 +1557,53 @@ export function messageEntryOf(text, { role = 'user', mentions = [], chips = [],
 }
 
 /// 历史会话切回时按 entries 懒渲染（容器首次创建时才跑；不触发生成、不建连）。
-/// entries 是完整 UI 时间线：消息气泡 + 思考片段 + 工具步骤 + chip 元信息，逐条按原
-/// 顺序还原。思考/工具条目不再散落进气泡 `.ai-col`，而是按「轮」收进与流式收口
-/// **同构**的两级折叠块，挂在对应结论气泡之前；一轮没有结论（末尾只剩过程）时补一个
-/// 空助手气泡承接，绝不丢条目。
+/// entries 是完整 UI 时间线：消息气泡 + 思考片段 + 工具步骤 + 轻量说明 + chip 元信息。
+/// 有过程条目的助手回复与流式收口共用 .ai-turn-group / .ai-turn-head / .ai-turn-subhead /
+/// .ai-turn-fold-body / .ai-turn-conclusion 同一套 DOM 构造，回放与实时完全同构。
+function historyScopeHostCount(entry, pendingSteps) {
+  const hosts = new Set((pendingSteps || [])
+    .map((s) => String(s.host || '').replace(/^@/, '').trim().toLowerCase())
+    .filter(Boolean));
+  let count = hosts.size;
+  if (entry?.scopeMulti) {
+    const declared = Number((/(\d+)\s*台/.exec(entry.scopeText || '') || [])[1] || 0);
+    count = Math.max(count, declared, 2);
+  }
+  return count || 1;
+}
+
+function buildHistoryTurnGroup(thread, entries, pendingSteps, container) {
+  const last = entries[entries.length - 1] || {};
+  const at = last.at || entries[0]?.at || Date.now();
+  const stamp = fmtClock(at);
+  const group = createTurnGroup({ stamp });
+  const hasTimeline = pendingSteps.length > 0;
+  group.dataset.hasTools = hasTimeline ? 'true' : 'false';
+  if (last.scopeText) {
+    setTurnScopeOnGroup(group, {
+      text: last.scopeText,
+      hosts: Array.isArray(last.scopeHosts) ? last.scopeHosts : [],
+      totalHosts: last.scopeMulti ? (historyScopeHostCount(last, pendingSteps) || 2) : 1,
+      modeLabel: last.scopeModeLabel || '',
+      tip: last.scopeTip || '',
+    });
+  }
+  if (hasTimeline) {
+    const { head, body } = buildTurnFoldFragment({
+      durationMs: Number.isFinite(Number(last.turnDurationMs)) && last.turnDurationMs != null
+        ? Number(last.turnDurationMs) : null,
+      time: last.at ? fmtClock(last.at) : '',
+      steps: pendingSteps,
+      hostCount: historyScopeHostCount(last, pendingSteps),
+    });
+    attachTurnFoldHead(group, head);
+    group.append(body);
+  }
+  group.dataset.state = 'done';
+  if (container) container.appendChild(group);
+  return { group, at, stamp };
+}
+
 function renderThreadEntries(thread) {
   const container = thread?.containerEl;
   if (!container || container.__entriesRendered) return;
@@ -1229,48 +1613,77 @@ function renderThreadEntries(thread) {
   const entries = threadEntriesOf(thread);
   if (!entries.length) return;
   let pending = [];
-  const foldFor = (bubble, durationMs, time) => {
-    if (!pending.length) return;
-    const steps = pending;
+  const flushTurn = (entry) => {
+    const pendingSteps = pending;
     pending = [];
-    const hosts = new Set(steps.map((s) => String(s.host || '').replace(/^@/, '').trim().toLowerCase()).filter(Boolean));
-    const fold = createTurnFold({
-      durationMs: Number.isFinite(Number(durationMs)) && durationMs != null ? Number(durationMs) : null,
-      time: time || '',
-      steps,
-      hostCount: hosts.size,
+    const { group } = buildHistoryTurnGroup(thread, entry ? [entry] : [], pendingSteps, container);
+    const bubble = renderAiMessage('assistant', entry?.text || '', {
+      thread,
+      md: true,
+      silent: true,
+      turnGroup: group,
     });
-    // 过程在上、结论在下：折叠块挂在结论气泡之前。
-    if (bubble && bubble.parentNode === container) container.insertBefore(fold, bubble);
-    else container.appendChild(fold);
+    if (bubble) {
+      bubble.classList.add('ai-msg-history');
+      finalizeTurnConclusion(group, bubble, entry?.text || '');
+      if (entry) {
+        finalizeTurnScopeMode(group, entry);
+      }
+    }
+    paintTurnMeta(group);
+    // 行内文本历史回放也带 chip（用户消息在别处处理）
+    return group;
   };
   for (const entry of entries) {
-    if (entry.kind === 'thinking' || entry.kind === 'tool') {
+    if (entry.kind === 'thinking' || entry.kind === 'tool' || entry.kind === 'note') {
       pending.push(entry);
       continue;
     }
     if (entry.kind !== 'message' && entry.kind !== 'text') continue;
     const role = entry.role === 'assistant' ? 'assistant' : 'user';
-    const el = renderAiMessage(role, entry.text || '', {
+    if (role === 'assistant') {
+      if (pending.length || entry.agentTurn) {
+        flushTurn(entry);
+        continue;
+      }
+      const el = renderAiMessage('assistant', entry.text || '', {
+        thread,
+        mentions: entry.mentions || [],
+        md: true,
+        silent: true,
+      });
+      if (!el) continue;
+      el.classList.add('ai-msg-history');
+      continue;
+    }
+    const el = renderAiMessage('user', entry.text || '', {
       thread,
       mentions: entry.mentions || [],
-      md: role === 'assistant',
+      md: false,
       silent: true,
     });
     if (!el) continue;
     el.classList.add('ai-msg-history');
-    if (role === 'assistant') foldFor(el, entry.turnDurationMs, entry.at ? fmtClock(entry.at) : '');
-    else attachHistoryChips(el, entry.chips);
+    attachHistoryChips(el, entry.chips);
   }
   if (pending.length) {
-    const tail = renderAiMessage('assistant', '', { thread, silent: true });
-    if (tail) {
-      tail.classList.add('ai-msg-history');
-      foldFor(tail, null, '');
-    }
+    // 一轮没有结论（末尾只剩过程）：仍用同构回合容器承接，绝不丢条目。
+    flushTurn(null);
   }
   const box = $('#ai-messages');
   if (box && thread.id === state.activeThreadId) restoreThreadScroll(thread);
+}
+
+/// 历史回合作用域：作用域文本已由 setTurnScopeOnGroup 写入；modeLabel 用于 title 拼装。
+function finalizeTurnScopeMode(group, entry) {
+  if (!group || !entry?.scopeText) return;
+  const scope = group.querySelector('.ai-turn-scope');
+  if (!scope) return;
+  if (entry.scopeHosts?.length) {
+    scope.title = entry.scopeMulti
+      ? `${entry.scopeHosts.join('、')} · ${entry.scopeModeLabel || ''}`
+      : `作用域：${entry.scopeText}`;
+  }
 }
 
 /// 用户消息里的轻量引用 chip（文件/目录/终端选区/指标快照）在历史回看时也要可见。
@@ -1329,6 +1742,8 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
         toast(`对话已达上限（${limit} 条），已移除较早的「${victim.title || '对话'}」`, 'info');
       }
       clearThreadLinks(victim);
+      releaseConfirmAnchor(victim.id);
+      victim.pendingConfirm = false;
       if (victim.containerEl) victim.containerEl.remove();
       state.aiThreads.delete(victim.id);
       persistThreadsDelete([victim.id]);
@@ -1447,6 +1862,7 @@ export function switchAiThread(threadId) {
   state.activeThreadId = threadId;
   target.unread = false;
   ensureThreadContainer(target);
+  syncConfirmAnchorForActiveThread();
 
   if (box && box.children) {
     for (const child of box.children) {
@@ -1476,6 +1892,8 @@ export function clearCurrentAiThread() {
     setAiBusy(false);
   }
   thread.agentRun?.ctrl.abort();
+  releaseConfirmAnchor(thread.id);
+  thread.pendingConfirm = false;
   thread.history = [];
   thread.entries = [];
   // 清空会话同时清掉上一段的速率/命中率统计:新对话没有请求记录,
@@ -1513,6 +1931,8 @@ export function deleteAiThread(threadId) {
     thread.req = null;
   }
   thread.agentRun?.ctrl.abort();
+  releaseConfirmAnchor(threadId);
+  thread.pendingConfirm = false;
   // 删除对话要连带断开它自己的无头链接;别人引着的池条目由引用计数保留。
   clearThreadLinks(thread);
   if (thread.containerEl) {
@@ -1956,6 +2376,8 @@ function softDeleteThreads(ids, { label = '删除', force = false } = {}) {
       th.req = null;
     }
     th.agentRun?.ctrl.abort();
+    releaseConfirmAnchor(th.id);
+    th.pendingConfirm = false;
     clearThreadLinks(th);
     th.containerEl?.remove?.();
     state.aiThreads.delete(th.id);
@@ -2876,6 +3298,12 @@ export function renderAiMessage(role, text, opts) {
   el.className = 'ai-msg ' + role;
   el.dataset.role = role;
   el.dataset.responseState = 'completed';
+  // 有活动助手回合（或历史同构回放显式指定）时，气泡不再自带头像/元信息/复制钮：
+  // 唯一 Logo 与单行元信息集中在 .ai-turn-head，结论只保留正文气泡。
+  const turnGroup = role === 'assistant'
+    ? (opts?.turnGroup || (thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null))
+    : null;
+  if (turnGroup) el.__turnGroup = turnGroup;
   const activeSess = state.sessions?.get?.(state.activeId);
   const originHostId = hostKeyOf(activeSess?.host) || thread?.hostId || null;
   const originHostName = hostLabelOf(activeSess?.host) || thread?.hostName || null;
@@ -2903,46 +3331,46 @@ export function renderAiMessage(role, text, opts) {
   // 行首,用户"我"由 CSS row-reverse 渲染到行尾。图标 24px(16px 太小,logo 细节
   // 糊在一起);时间文字从头像旁起到气泡边缘,24px 头像 + 8px 间距正好落在
   // 气泡对齐缘(见 style.css .ai-meta / .ai-row 的 32px 缩进)。
-  const avatar = document.createElement('span');
-  avatar.className = 'ai-avatar';
-  avatar.setAttribute('aria-hidden', 'true');
-  if (role === 'assistant') {
-    avatar.innerHTML = '<img src="./ai-avatar.svg" alt="" width="24" height="24">';
-  } else {
-    avatar.textContent = '我';
-  }
   const col = document.createElement('div');
   col.className = 'ai-col';
   const time = new Date();
   const stamp = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
-  const meta = document.createElement('div');
-  meta.className = 'ai-meta';
-  const metaText = document.createElement('span');
-  metaText.className = 'ai-meta-text';
-  metaText.textContent = stamp;
-  meta.appendChild(avatar);
-  meta.appendChild(metaText);
-  // 复制按钮落在元信息行最右侧(与 .ai-thinking 折叠头零碰撞):hover 才显现,
-  // 点一下换 ✓ 1.5s 再回到图标,给"确实复制了"的即时反馈。
-  const copy = document.createElement('button');
-  copy.type = 'button';
-  copy.className = 'ai-copy';
-  copy.title = '复制这条内容';
-  copy.setAttribute('aria-label', '复制这条内容');
-  copy.innerHTML = icon('copy');
-  copy.addEventListener('click', async (ev) => {
-    ev.stopPropagation();
-    const ok = await copyText(el.__raw ?? '');
-    if (!ok) { toast('复制失败：剪贴板不可用', 'error'); return; }
-    copy.classList.add('copied');
-    copy.innerHTML = icon('check') + '<span>已复制</span>';
-    setTimeout(() => {
-      copy.classList.remove('copied');
-      copy.innerHTML = icon('copy');
-    }, 1500);
-  });
-  meta.appendChild(copy);
-  el.appendChild(meta);
+  if (!turnGroup) {
+    const avatar = document.createElement('span');
+    avatar.className = 'ai-avatar';
+    avatar.setAttribute('aria-hidden', 'true');
+    if (role === 'assistant') {
+      avatar.innerHTML = '<img src="./ai-avatar.svg" alt="" width="24" height="24">';
+    } else {
+      avatar.textContent = '我';
+    }
+    const meta = document.createElement('div');
+    meta.className = 'ai-meta';
+    const metaText = makeMetaText(stamp);
+    meta.appendChild(avatar);
+    meta.appendChild(metaText);
+    // 复制按钮落在元信息行最右侧(与 .ai-thinking 折叠头零碰撞):hover 才显现,
+    // 点一下换 ✓ 1.5s 再回到图标,给"确实复制了"的即时反馈。
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'ai-copy';
+    copy.title = '复制这条内容';
+    copy.setAttribute('aria-label', '复制这条内容');
+    copy.innerHTML = icon('copy');
+    copy.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const ok = await copyText(el.__raw ?? '');
+      if (!ok) { toast('复制失败：剪贴板不可用', 'error'); return; }
+      copy.classList.add('copied');
+      copy.innerHTML = icon('check') + '<span>已复制</span>';
+      setTimeout(() => {
+        copy.classList.remove('copied');
+        copy.innerHTML = icon('copy');
+      }, 1500);
+    });
+    meta.appendChild(copy);
+    el.appendChild(meta);
+  }
   const body = document.createElement('div');
   body.className = 'ai-body';
   col.appendChild(body);
@@ -2966,7 +3394,8 @@ export function renderAiMessage(role, text, opts) {
   setAiBody(el, text, opts);
   const container = ensureThreadContainer(thread) || $('#ai-messages');
   markTurnNode(thread, el);
-  container.appendChild(el);
+  if (turnGroup) turnGroup.appendChild(el);
+  else container.appendChild(el);
   const box = $('#ai-messages');
   // DOM 上限:裁掉最旧的气泡。用户在上方阅读(未贴底)时,裁剪会让内容整体
   // 上移,按被裁高度补偿 scrollTop 保住阅读位置;贴底时反正要回底,无需补偿。
@@ -3057,10 +3486,29 @@ export function cacheHitRateOf(stats, protocol = 'openai') {
 /// effortLabels 是请求发出时的档位显示名快照(见 aiRequest),缺省走内置中文名。
 export function setAiMeta(bubble, { model, effort, effortLabels, usage, elapsedMs, trimmedCount } = {}) {
   if (!bubble) return;
+  const group = turnGroupOf(bubble);
+  if (group) {
+    const tok = [];
+    if (usage) {
+      if (usage.promptTokens != null) tok.push(`${formatTokenCount(usage.promptTokens)}入`);
+      if (usage.completionTokens != null) tok.push(`${formatTokenCount(usage.completionTokens)}出`);
+    }
+    group.__metaData = {
+      model: model || '',
+      effortLabel: effort && effort !== 'disabled' ? reasoningLevelLabel(effort, effortLabels) : '',
+      tokens: tok.length ? 'tokens ' + tok.join('/') : '',
+      trimmed: trimmedCount ? `已裁剪${trimmedCount}条旧消息` : '',
+      elapsedMs,
+    };
+    paintTurnMeta(group);
+    return;
+  }
   const meta = bubble.querySelector('.ai-meta-text');
   if (!meta) return;
   const parts = [];
-  const t = meta.textContent;
+  const t = meta.__segmented
+    ? (meta.children?.[0]?.textContent || '')
+    : meta.textContent;
   if (t) parts.push(t);
   if (model) parts.push(model);
   if (effort && effort !== 'disabled') parts.push(`思考:${reasoningLevelLabel(effort, effortLabels)}`);
@@ -3072,7 +3520,7 @@ export function setAiMeta(bubble, { model, effort, effortLabels, usage, elapsedM
     if (tok.length) parts.push('tokens ' + tok.join('/'));
   }
   if (elapsedMs != null) parts.push((elapsedMs / 1000).toFixed(1) + 's');
-  meta.textContent = parts.join(' · ');
+  writeMetaParts(meta, parts);
 }
 
 /// 等待首个 token 期间的气泡形态:转圈 + "正在思考…"。
@@ -4046,9 +4494,13 @@ async function aiSendInner(rawText, mode, opts) {
 function retryFailedMessage(bubble) {
   const thread = activeAiThread();
   if (!thread || threadBusy(thread)) return toast('AI 正在处理中，请稍候或先停止', 'error');
-  // 找到失败 assistant 气泡前面最近的用户气泡作为重发源
+  // 失败助手气泡可能包在 .ai-turn-group 里：先找到容器级节点，再向前找用户气泡
+  let rootNode = bubble;
+  while (rootNode?.parentNode && rootNode.parentNode !== thread.containerEl) {
+    rootNode = rootNode.parentNode;
+  }
   let userBubble = null;
-  let node = bubble.previousElementSibling;
+  let node = rootNode?.previousElementSibling;
   while (node) {
     if (node.dataset?.role === 'user') { userBubble = node; break; }
     node = node.previousElementSibling;
@@ -4059,8 +4511,8 @@ function retryFailedMessage(bubble) {
   // 截断历史:去掉失败回合的 user 消息,以及失败时可能落进来的部分 assistant 正文
   const idx = thread.history.map((m) => m.role).lastIndexOf('user');
   if (idx >= 0 && thread.history[idx]?.content != null) thread.history.length = idx;
-  bubble.remove();
-  userBubble.remove();
+  rootNode?.remove?.();
+  if (userBubble && userBubble !== rootNode) userBubble.remove();
   aiSend(raw, userBubble.dataset.aiMode || '', {
     md: userBubble.dataset.aiMd === '1',
     title: userBubble.dataset.aiTitle || undefined,
@@ -4251,12 +4703,7 @@ function lastUserBubbleOf(thread) {
 /// 执行过程留在原地,随后 aiSend 再渲染一条用户气泡,视觉上就重复了。
 function turnStartNode(bubble) {
   if (!bubble) return null;
-  let node = bubble;
-  let prev = node.previousElementSibling;
-  while (prev && prev.classList?.contains?.('ai-scope-bar')) {
-    node = prev;
-    prev = node.previousElementSibling;
-  }
+  const node = bubble;
   return node;
 }
 

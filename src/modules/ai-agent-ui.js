@@ -136,6 +136,7 @@ export function createAiNoticeElement({ kind = '', level = 'info', iconName = 'z
 
 export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunAndAuto, canAllow, onAllowAlways, audit, canUseSaved, onReconnectHost, onRollbackEdit, hostCount }) {
   const steps = new Map();
+  let stepOrdinal = 0;
   // 单机回合不画 @主机：一个会话里每行都重复主机名是纯噪音。
   const hostsInTurn = () => (typeof hostCount === 'function' ? Number(hostCount()) || 1 : 1);
 
@@ -273,11 +274,46 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     stateText(refs, label, 'muted');
   };
 
-  const attachCard = (refs, card, focusTarget) => {
-    refs.card.replaceChildren(card);
-    // 「还在等用户操作」的唯一标记：过程视窗靠它豁免 4 步裁剪（结算时摘掉）
+  const stepPreviewSummary = (refs) => {
+    const host = String(refs.hostPrefix?.textContent || '').trim();
+    const box = refs.previewBox;
+    const parts = [...(box?.children || [])].filter((n) => n && n !== refs.hostPrefix).map((n) => String(n.textContent || ''));
+    let body = (parts.length ? parts.join('') : String(box?.textContent || '')).trim();
+    if (host && body.startsWith(host)) body = body.slice(host.length).trim();
+    return [host, body].filter(Boolean).join(' ');
+  };
+
+  const attachCard = (refs, card, focusTarget, { context = '', iconName = 'info' } = {}) => {
     refs.card.classList.add('ai-card-awaiting');
     refs.root.dataset.status = 'pending';
+    const anchor = $('#ai-confirm-anchor');
+    // 确认卡不再塞在步骤行里撑高/被过程视窗裁剪：统一挂到底部锚定槽（输入框正上方），
+    // 卡顶一行 .ai-confirm-context 说明它对应哪一步；结算后清空锚点，步骤回流时间线。
+    const ctx = el('div', 'ai-confirm-context');
+    const ic = el('span', 'ai-confirm-context-ico');
+    ic.setAttribute('aria-hidden', 'true');
+    ic.innerHTML = icon(iconName, { size: 12 });
+    const txt = el('span', 'ai-confirm-context-text',
+      context || `步骤 #${refs.ordinal || 1} · ${stepPreviewSummary(refs)}`);
+    ctx.append(ic, txt);
+    ctx.title = txt.textContent;
+    // 按线程登记待确认卡：切会话只挂当前线程那张，切回仍可继续审批，清空/删除时释放。
+    const ownerId = refs.root?.__threadId || null;
+    const key = ownerId || '__global__';
+    if (!(anchor.__pending instanceof Map)) anchor.__pending = new Map();
+    anchor.__pending.set(key, { threadId: ownerId, turn: refs.root?.__turn || null, nodes: [ctx, card] });
+    refs.card.__anchor = anchor;
+    refs.card.__anchorKey = key;
+    if (isActive?.() === false) {
+      // 后台线程只登记不挂载：不让它的确认卡串到当前活动线程输入框上方
+      if (!anchor.children?.length) anchor.classList.add('hidden');
+    } else {
+      anchor.replaceChildren(ctx, card);
+      anchor.__ownerKey = key;
+      anchor.__turn = refs.root?.__turn || null;
+      anchor.__threadId = ownerId;
+      anchor.classList.remove('hidden');
+    }
     onGrow?.();
     if (aiPanelFocused()) (focusTarget || card).focus?.();
     if (!isActive?.()) setPending?.(true, true);
@@ -286,11 +322,25 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
 
   const settleCard = (refs, note, cls = '') => {
     refs.card.replaceChildren(note ? el('div', 'ai-card-done' + (cls ? ' ' + cls : ''), note) : '');
-    // 卡片结算 = 不再等用户操作：摘掉等待标记，宿主据此恢复 4 步裁剪
     refs.card.classList.remove('ai-card-awaiting');
+    const anchor = refs.card.__anchor || $('#ai-confirm-anchor');
+    if (anchor) {
+      const key = refs.card.__anchorKey || '__global__';
+      anchor.__pending?.delete?.(key);
+      const owns = anchor.__ownerKey != null ? anchor.__ownerKey === key : refs.card.__anchor === anchor;
+      if (owns) {
+        anchor.replaceChildren();
+        anchor.classList.add('hidden');
+        anchor.__ownerKey = null;
+        anchor.__turn = null;
+        anchor.__threadId = null;
+      }
+      refs.card.__anchor = null;
+      refs.card.__anchorKey = null;
+    }
     refs.root.dataset.status = 'running';
     setPending?.(false);
-    // 卡片结算后视窗的裁剪条件变了（confirm-exempt 要还原），交给宿主重算
+    // 卡片结算后视窗的裁剪条件变了，交给宿主重算（并恢复贴底滚动）
     onGrow?.();
   };
 
@@ -310,6 +360,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       root.dataset.status = 'running';
       // 头部是「容器 + 两个并列按钮」：展开/收起的 .ai-step-head 与运行中的 .ai-step-stop。
       // 停止按钮绝不能塞进 .ai-step-head —— button 里套 button 是非法 DOM（点击/焦点语义都乱）。
+      stepOrdinal += 1;
       const row = el('div', 'ai-step-row');
       const head = btn(null, 'ai-step-head');
       head.setAttribute('aria-expanded', 'false');
@@ -352,7 +403,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
 
       const refs = {
         root, row, head, hostPrefix, hostBadge: hostPrefix, previewBox, state, chev, errEl, card, panel,
-        metaLeft, log, copy, tail,
+        metaLeft, log, copy, tail, step, ordinal: stepOrdinal,
         started: Date.now(), timer: 0, onGrow, runId: null, stopBtn: null, copyPayload: '',
       };
       head.addEventListener('click', () => {
@@ -475,7 +526,9 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         refs.panel.hidden = true;
         refs.head.setAttribute('aria-expanded', 'false');
       }
-      if (refs.card.querySelector('.ai-confirm, .ai-sudo')) settleCard(refs, '');
+      if (refs.card.querySelector('.ai-confirm, .ai-sudo') || (refs.card.__anchor && refs.card.__anchorKey != null)) {
+        settleCard(refs, '');
+      }
       onGrow?.();
     },
 
@@ -672,7 +725,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         });
         // 进入确认态：摘下绑在已失效预检 toolRunId 上的停止按钮与计时器。
         pauseStepForCard(refs, '待确认');
-        attachCard(refs, card, tier === 'normal' ? run : card);
+        attachCard(refs, card, tier === 'normal' ? run : card, {
+          context: `步骤 #${refs.ordinal} · ${stepPreviewSummary(refs)}`,
+          iconName: tier === 'danger' ? 'alert' : 'terminal',
+        });
         grow();
       });
     },
@@ -767,7 +823,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         card.addEventListener('keydown', (e) => {
           if (e.key === 'Escape') { e.preventDefault(); done({ decision: 'skip' }, '已跳过'); }
         });
-        attachCard(refs, card, run);
+        attachCard(refs, card, run, {
+          context: `步骤 #${refs.ordinal} · 写入配置文件前需人工审阅 Diff`,
+          iconName: 'file',
+        });
         // 卡片挂上后才量得到 overflow；面板拉宽/收窄同样要重算横滚提示。
         syncScrollHint();
         if (typeof ResizeObserver === 'function') {
@@ -880,7 +939,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
           if (e.key === 'Escape') { e.preventDefault(); done(null, '已取消'); }
         });
         pauseStepForCard(refs, '待输入密码');
-        attachCard(refs, card, input);
+        attachCard(refs, card, input, {
+          context: `步骤 #${refs.ordinal} · 需要提权输入 sudo 密码后继续`,
+          iconName: 'lock',
+        });
       });
     },
 
@@ -964,7 +1026,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         // 批次内每一行都要收口（不只是挂卡的第一行）：否则其余主机行会继续假计时，
         // 且行尾留下点了也无效的停止按钮。
         for (const item of refsList) pauseStepForCard(item, '待确认');
-        attachCard(refsList[0], card, runAll);
+        attachCard(refsList[0], card, runAll, {
+          context: `步骤 #${refsList[0].ordinal} · ${String(p.cmd || '').trim()}`,
+          iconName: 'server',
+        });
       });
     },
 

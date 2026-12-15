@@ -233,7 +233,8 @@ test('多主机：只读并发上限 5 / 批量确认卡 / prod 拆独立卡', (
 });
 
 test('多主机：作用域条 / 合并不可达黄条 / @全部主机 / 空态 3 卡', () => {
-  assert.match(agentRun, /ai-scope-bar/, '多机回合顶部作用域条');
+  assert.match(agentRun, /ai-turn-scope|setTurnScope/, '多机作用域并入回合头第 2 行');
+  assert.ok(!/ai-scope-bar/.test(agentRun), '旧版独立作用域声明条已移除');
   assert.match(agentRun, /unreachable-hosts/, '不可达主机合并为一条黄条');
   assert.ok(!/kind: 'unreachable-host'/.test(agentRun), '旧的逐台黄条已移除');
   assert.match(composer, /全部主机/, '@ 候选首行提供全部主机');
