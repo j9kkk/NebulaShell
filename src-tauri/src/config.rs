@@ -3063,10 +3063,16 @@ impl Store {
                 .iter()
                 .filter(|s| !s["name"].as_str().unwrap_or("").trim().is_empty())
                 .map(|s| {
-                    json!({
+                    let mut item = json!({
                         "name": s["name"].as_str().unwrap_or("").trim().chars().take(50).collect::<String>(),
                         "cmd": s["cmd"].as_str().unwrap_or("").chars().take(2000).collect::<String>()
-                    })
+                    });
+                    // 参数模板开关按条显式持久化;旧数据缺字段时前端按命令内容推断,
+                    // 因此只有调用方明确给了布尔值才写入该字段。
+                    if let Some(p) = s.get("parameterized").and_then(Value::as_bool) {
+                        item["parameterized"] = json!(p);
+                    }
+                    item
                 })
                 .collect();
             data["snippets"] = json!(cleaned);

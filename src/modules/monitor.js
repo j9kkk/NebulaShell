@@ -3,7 +3,7 @@ import { $, api, askPrompt, closeModal, openModal, setModalDismissHandler, state
 import { closeOverlay, isOverlayOpen, openOverlay } from './overlay-manager.js';
 import { feedTrusted } from './terminal.js';
 import { icon } from '../shared/icons.js';
-import { hasSnippetVars, parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared/snippet-vars.js';
+import { parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared/snippet-vars.js';
 
 // 状态栏数值一律定长展示:最多 1 位小数、去掉无意义的尾 .0(100.0→100)。
 // 多位小数既挤占槽位也让数字难以速读,这里统一收口。
@@ -53,14 +53,37 @@ export function fmtLat(ms) {
 
 /// 常用命令(独立弹窗 #modal-snippets)。行内三按钮:
 /// ▶ 执行(主操作) / ✏ 编辑 / 🗑 删除,三者常显。整行点击不执行 ——
-/// 避免在远程主机上误触;执行只认 ▶。命令里的 {{变量:默认值}} 交给 snippet-vars.js
-/// 解析:含变量的条目点 ▶ 先弹填参弹窗(#modal-snippet-vars),展开后的命令再走同一条
-/// 发送(带回车)/ 填入(不回车)路径,静态命令的体验完全不变;行尾只挂一枚
-/// 「含 N 个参数」角标,不新增第二个操作入口。
+/// 避免在远程主机上误触;执行只认 ▶。默认原样直出,只有显式开启参数模板
+/// (`parameterized === true`)且命令里含合法 {{变量:默认值}} 时,点 ▶ 才先弹
+/// 填参弹窗(#modal-snippet-vars),展开后的命令再走同一条发送(带回车)/
+/// 填入(不回车)路径;行尾只挂一枚「含 N 个参数」角标,不新增第二个操作入口。
 /// 编辑在行内原地把名称/命令文本换成
 /// 输入框(单行,与展示行同构),同一时间只允许一行处于编辑态:
 /// inputs 只存在于 DOM,开始另一行的编辑即丢弃未保存的修改。
 let editingSnippet = null;
+
+/// 是否按参数模板执行:显式 `parameterized` 布尔优先;存量旧数据缺字段时按
+/// 「命令里含合法变量」推断 —— Go 模板 {{.Name}} 已被 parseSnippetVars 排除,
+/// 不会把 docker stats --format 误判成必填参数。
+export function snippetIsParameterized(snippet) {
+  if (!snippet) return false;
+  if (typeof snippet.parameterized === 'boolean') return snippet.parameterized;
+  return parseSnippetVars(snippet.cmd).length > 0;
+}
+
+/// 当前条目实际要询问的参数:未开启参数模板或没有合法变量时为空(原样直出)。
+export function snippetVarsFor(snippet) {
+  if (!snippetIsParameterized(snippet)) return [];
+  return parseSnippetVars(snippet.cmd);
+}
+
+/// 删除一条常用命令:始终从完整数组 state.settings.snippets 过滤,不能从搜索
+/// 过滤后的子集过滤(否则搜索态下删除一条会把未匹配的其他命令一并抹掉)。
+export function removeSnippet(snippet) {
+  const all = (state.settings && state.settings.snippets) || [];
+  state.settings.snippets = all.filter((x) => x !== snippet);
+  return state.settings.snippets;
+}
 
 /// 收藏自命令历史时的默认名称:全文截 16 字符(超出加 …),用户可用 ✏ 改名。
 export function snippetNameFor(cmd) {
@@ -101,16 +124,56 @@ export async function addSnippetFromCmd(cmd) {
   if (raw == null) return false;
   let name = raw.trim();
   for (let n = 2; items.some((s) => s.name === name); n++) name = `${name}(${n})`;
-  items.push({ name, cmd: t.slice(0, 2000) });
+  items.push({ name, cmd: t.slice(0, 2000), parameterized: false });
   state.settings.snippets = items;
   await saveSnippets();
   toast(`已加入常用命令：${name}`, 'success');
   return true;
 }
 
+/// 标题栏 hover 说明:全局 #nb-tooltip 已接入时由它统一渲染;本弹窗在独立分支
+/// 基线里还没有全局浮层时,用同一契约(.nb-help-tip[data-help-tip])提供轻量提示。
+function bindSnippetHelpTip() {
+  const modal = $('#modal-snippets');
+  const trigger = modal?.querySelector?.('.nb-help-tip[data-help-tip]');
+  if (!modal || !trigger || trigger._snippetTipBound) return;
+  if (typeof document !== 'undefined' && document.getElementById?.('nb-tooltip')) return;
+  trigger._snippetTipBound = true;
+  const tip = document.createElement('div');
+  tip.className = 'modal-snippets-tip';
+  tip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tip);
+  const place = () => {
+    const r = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    tip.style.left = '0px';
+    tip.style.top = '0px';
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - tw / 2, vw - 8 - tw));
+    let top = r.bottom + 6;
+    if (top + th > vh - 8) top = Math.max(8, r.top - 6 - th);
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  };
+  const show = () => {
+    if (!trigger.isConnected) return;
+    tip.textContent = trigger.dataset.helpTip || '';
+    tip.classList.add('show');
+    place();
+  };
+  const hide = () => tip.classList.remove('show');
+  trigger.addEventListener('pointerenter', show);
+  trigger.addEventListener('pointerleave', hide);
+  trigger.addEventListener('focus', show);
+  trigger.addEventListener('blur', hide);
+}
+
 export function openSnippetsModal() {
   closeModal('#modal-history');   // 两个管理弹窗互斥:同时叠开会互相遮挡且焦点游移
   openModal('#modal-snippets');
+  bindSnippetHelpTip();
   renderSnippets();
   const search = $('#snippet-search');
   if (search) {
@@ -141,10 +204,10 @@ export function renderSnippets() {
       row.className = 'snippet-row editing';
       renderSnippetEditor(row, s);
     } else {
-      const vars = parseSnippetVars(s.cmd);
+      const vars = snippetVarsFor(s);
       row.className = 'snippet-row';
-      // 含变量的条目只挂一个轻量角标(参数个数 + 名字进 title),不堆第二个执行按钮 ——
-      // 行内操作位仍是 ▶/✏/🗑 三格,参数编辑发生在执行时的填参弹窗里。
+      // 仅显式开启参数模板且含合法变量的条目挂轻量角标(参数个数 + 名字进 title),
+      // 不堆第二个执行按钮 —— 行内操作位仍是 ▶/✏/🗑 三格,参数编辑发生在执行时的填参弹窗里。
       const badge = vars.length
         ? `<span class="s-var-badge" title="含 ${vars.length} 个参数：${vars.map((v) => v.name).join('、')}">含 ${vars.length} 个参数</span>`
         : '';
@@ -169,7 +232,7 @@ export function renderSnippets() {
       row.querySelector('.s-del').addEventListener('click', async (e) => {
         e.stopPropagation();
         if (editingSnippet === s) editingSnippet = null;
-        state.settings.snippets = items.filter((x) => x !== s);
+        removeSnippet(s);
         await saveSnippets();
       });
     }
@@ -182,13 +245,16 @@ export function renderSnippets() {
 /// Enter 保存、Esc 取消(preventDefault 挡住右侧栏根节点的 Esc 处理器)。
 function renderSnippetEditor(row, s) {
   row.innerHTML = `<input class="s-edit-name" type="text" maxlength="50" placeholder="请输入名称" aria-label="命令名称" />`
-    + `<input class="s-edit-cmd" type="text" maxlength="2000" placeholder="命令内容，支持 {{变量:默认值}}" aria-label="命令内容" />`
+    + `<input class="s-edit-cmd" type="text" maxlength="2000" placeholder="命令内容，例如：df -h" aria-label="命令内容" />`
+    + `<label class="s-param-toggle" title="启用参数模板：执行前按 {{变量:默认值}} 询问参数"><input class="s-edit-param" type="checkbox" aria-label="启用参数模板" /><span>{{}}</span></label>`
     + `<button class="s-save" type="button" title="保存" aria-label="保存">${icon('check', { size: 14 })}</button>`
     + `<button class="s-cancel" type="button" title="取消" aria-label="取消">${icon('x', { size: 14 })}</button>`;
   const nameInput = row.querySelector('.s-edit-name');
   const cmdInput = row.querySelector('.s-edit-cmd');
+  const paramInput = row.querySelector('.s-edit-param');
   nameInput.value = s.name;
   cmdInput.value = s.cmd;
+  paramInput.checked = snippetIsParameterized(s);
   const close = () => { editingSnippet = null; renderSnippets(); };
   const save = async () => {
     const name = nameInput.value.trim();
@@ -196,6 +262,10 @@ function renderSnippetEditor(row, s) {
     if (!name || !cmd) return toast('请填写名称和命令', 'error');
     s.name = name;
     s.cmd = cmd;
+    // 显式开/关都落布尔;纯命令关着时省略字段(与存量旧数据一致,推断结果同样是 false)。
+    if (paramInput.checked) s.parameterized = true;
+    else if (parseSnippetVars(cmd).length) s.parameterized = false;
+    else delete s.parameterized;
     close();
     await saveSnippets();
   };
@@ -221,11 +291,14 @@ export async function addSnippet() {
   const name = $('#snippet-name').value.trim();
   const cmd = $('#snippet-cmd').value.trim();
   if (!name || !cmd) return toast('请填写名称和命令', 'error');
+  const paramToggle = $('#snippet-param-toggle');
+  const parameterized = !!paramToggle?.checked;
   const items = (state.settings && state.settings.snippets) || [];
-  items.push({ name, cmd });
+  items.push({ name, cmd, parameterized });
   state.settings.snippets = items;
   $('#snippet-name').value = '';
   $('#snippet-cmd').value = '';
+  if (paramToggle) paramToggle.checked = false;
   await saveSnippets();
 }
 
@@ -399,7 +472,7 @@ function askSnippetVars(snippet) {
 /// execute=true → 回车执行;false → 只填入不回车(填参弹窗的「填入终端」)。
 async function runSnippetCommand(snippet, { execute = true } = {}) {
   const cmd = String(snippet?.cmd || '');
-  if (!hasSnippetVars(cmd)) {
+  if (!snippetVarsFor(snippet).length) {
     const r = await feedTrusted(cmd, { execute });
     if (!r.ok) toast(r.reason, 'error');
     return r;

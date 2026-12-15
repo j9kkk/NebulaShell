@@ -4483,7 +4483,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
 }
-.modal-snippet-add input {
+.modal-snippet-add input[type="text"] {
   height: 28px;
   padding: 0 8px;
   font-size: var(--fs-sm);
@@ -4501,6 +4501,64 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   min-width: 0;
   font-family: var(--font-mono);
 }
+/* 标题栏 hover 说明:与全局 .nb-help-tip 契约同源(14px info 图标,无边框透明底,
+   muted → text;焦点环交给全局规则)。 */
+.modal-snippets-card .nb-help-tip {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: var(--radius-xs); background: transparent;
+  color: var(--muted); cursor: help;
+  transition: color var(--dur-2) var(--ease);
+}
+.modal-snippets-card .nb-help-tip .mi,
+.modal-snippets-card .nb-help-tip .mi svg { width: 14px; height: 14px; }
+.modal-snippets-card .nb-help-tip:hover,
+.modal-snippets-card .nb-help-tip:focus-visible { color: var(--text); }
+/* 说明浮层:全局 #nb-tooltip 接入时由它统一渲染,此处为弹窗自包含的同视觉浮层 */
+.modal-snippets-tip {
+  position: fixed; left: 0; top: 0;
+  z-index: var(--z-tooltip);
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--titlebar-bg);
+  border: 1px solid var(--border-hover);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.modal-snippets-tip.show { opacity: 1; visibility: visible; }
+/* {{}} 参数模板开关:新增栏与行内编辑共用同一枚轻量复选盒 + 等宽字形,
+   关闭时原样直出,开启后才在含合法变量时弹填参框。 */
+.modal-snippet-add .snippet-param-toggle,
+.snippet-row.editing .s-param-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.modal-snippet-add .snippet-param-toggle:hover,
+.snippet-row.editing .s-param-toggle:hover { color: var(--text); }
+.modal-snippet-add .snippet-param-toggle:has(input:checked),
+.snippet-row.editing .s-param-toggle:has(input:checked) { color: var(--accent); }
 .modal-foot {
   margin-top: 12px;
   padding-top: 8px;

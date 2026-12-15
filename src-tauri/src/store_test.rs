@@ -319,11 +319,37 @@ fn snippets_persist() {
     let store = tmp_store("snips");
     store
         .save_settings(&json!({
-            "snippets": [ { "name": "df", "cmd": "df -h" }, { "name": "", "cmd": "bad" } ]
+            "snippets": [
+                { "name": "df", "cmd": "df -h" },
+                { "name": "tail", "cmd": "tail -n {{lines:100}} {{file}}", "parameterized": true },
+                { "name": "stats", "cmd": "docker stats --format \"{{.Name}}\"", "parameterized": false },
+                { "name": "bad-type", "cmd": "echo hi", "parameterized": "yes" },
+                { "name": "", "cmd": "bad" }
+            ]
         }))
         .unwrap();
     let s = store.get_settings();
-    assert_eq!(s["snippets"].as_array().unwrap().len(), 1, "空名片段被过滤");
+    let arr = s["snippets"].as_array().unwrap();
+    assert_eq!(arr.len(), 4, "空名片段被过滤");
+    assert_eq!(arr[0]["name"], json!("df"));
+    assert!(
+        arr[0].get("parameterized").is_none(),
+        "未提供 parameterized 时不得凭空补字段"
+    );
+    assert_eq!(
+        arr[1]["parameterized"],
+        json!(true),
+        "显式开启参数模板要持久化"
+    );
+    assert_eq!(
+        arr[2]["parameterized"],
+        json!(false),
+        "显式关闭参数模板要持久化 false"
+    );
+    assert!(
+        arr[3].get("parameterized").is_none(),
+        "非布尔 parameterized 视为未提供"
+    );
 }
 
 #[test]

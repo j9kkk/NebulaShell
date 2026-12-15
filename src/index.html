@@ -1863,6 +1863,7 @@
     <div class="modal-card wide modal-snippets-card">
       <div class="modal-head">
         <h3>常用命令</h3>
+        <button type="button" class="nb-help-tip" data-help-tip="点击 ▶ 在当前终端直接执行 · 点击 ✏ 编辑名称或命令 · 开启 {{}} 参数模板后，执行前按 {{变量:默认值}} 询问参数 · Esc 关闭" aria-label="常用命令说明"><span class="mi" data-icon="info"></span></button>
         <span class="spacer"></span>
         <button id="btn-snippet-close" class="btn icon" type="button" title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
       </div>
@@ -1875,17 +1876,17 @@
       <div id="snippet-list" class="rp-list modal-snippet-list"></div>
       <div class="modal-snippet-add">
         <input id="snippet-name" type="text" placeholder="名称，例如：磁盘占用" aria-label="命令名称" />
-        <input id="snippet-cmd" type="text" placeholder="命令内容，支持 {{变量:默认值}}，例如：df -h" aria-label="命令内容" />
+        <input id="snippet-cmd" type="text" placeholder="命令内容，例如：df -h" aria-label="命令内容" />
+        <label class="snippet-param-toggle" title="启用参数模板：执行前按 {{变量:默认值}} 询问参数">
+          <input id="snippet-param-toggle" type="checkbox" aria-label="启用参数模板" />
+          <span class="snippet-param-glyph">{{}}</span>
+        </label>
         <button id="btn-snippet-add" class="btn small primary" type="button">＋ 添加</button>
-      </div>
-      <div class="modal-actions modal-foot">
-        <span class="muted small-note">提示：点击 ▶ 在当前终端直接执行 · 点击 ✏ 编辑名称或命令 · 命令里的 {{变量:默认值}} 会在执行前询问参数 · Esc 关闭</span>
-        <span class="spacer"></span>
       </div>
     </div>
   </div>
 
-  <!-- 常用命令变量填参:含 {{变量}} 的命令在触发时弹出,填一项预览一次。
+  <!-- 常用命令变量填参:开启参数模板且含 {{变量}} 的命令在触发时弹出,填一项预览一次。
        复用全局 .modal / .modal-card / .inp / .btn,焦点环/边框/圆角全走全局规则。 -->
   <div id="modal-snippet-vars" class="modal hidden">
     <div class="modal-card snippet-vars-card">
