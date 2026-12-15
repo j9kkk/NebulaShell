@@ -302,7 +302,7 @@ export function refreshAgentHostBar() {
     hosts: state.hosts,
     settings: state.settings,
     busy: threadBusy(thread),
-    links: thread ? linksForThread(thread) : [],
+    links: scopedDisplayLinks(thread),
   });
 
   updateTargetBar(view);
@@ -345,6 +345,23 @@ export function refreshAgentHostBar() {
 /// 构建输入框左下角「主机范围选择器」的数据结构（P5：按目录分组 + 三态方框 + 搜索扁平化，A6 / D1–D4）。
 const expandedFoldersByThread = new Map();
 let lastDefaultedThreadId = null;
+/// 「全部重连」进行中标记：重连中重绘菜单时按钮保持禁用，防连点。
+let reconnectAllBusy = false;
+
+/// 展示态归一化：scope 里有主机但连接池还没有条目（status=idle，典型是重启后
+/// 加载历史对话）时，底栏 / 胶囊 / 目录行一律按 disconnected 展示（deny 主机除外）。
+/// 底栏 resolveAiTarget 与选择器 getTargetMenuData 读同一份归一化结果，三处状态才对齐。
+function scopedDisplayLinks(thread) {
+  if (!thread) return [];
+  const scopeSet = new Set(threadScope(thread, state.hosts));
+  return linksForThread(thread).map((link) => {
+    const key = link.hostKey || link.hostId;
+    if (!key || !scopeSet.has(key) || link.status !== 'idle') return link;
+    const h = hostForKey(key);
+    if (h && h.aiAccess === 'deny') return link;
+    return { ...link, status: 'disconnected' };
+  });
+}
 
 function getExpandedFolderSet(thread, groups, scopeSet) {
   const tid = thread?.id || '__default__';
@@ -375,7 +392,7 @@ export function getTargetMenuData() {
     hosts: state.hosts,
     settings: state.settings,
     busy: isBusy,
-    links: thread ? linksForThread(thread) : [],
+    links: scopedDisplayLinks(thread),
   });
 
   const scopeSet = new Set(view.scope);
@@ -396,21 +413,25 @@ export function getTargetMenuData() {
     const user = h.username || 'root';
     const aiAccess = h.aiAccess || 'allowed';
     const denied = aiAccess === 'deny';
+    const inScope = scopeSet.has(key);
+    // 7 态渲染只认 linkState：idle / connecting / connected / disconnecting /
+    // disconnected / error，deny 是叠加在 idle 上的访问控制。
+    // 历史对话恢复时 scope 里有主机、连接池还没有条目（idle）：展示态统一归一化为
+    // disconnected，否则行内会渲染误导性的「连接」，点了还会走 toggle 把主机移出范围。
+    const linkState = denied ? 'idle' : ((inScope && link.status === 'idle') ? 'disconnected' : link.status);
     return {
       hostId: key,
       name: h.name || h.host || key,
       group: h.group || '我的主机',
       address: hostAddr ? `${hostAddr} · ${user}` : user,
-      checked: scopeSet.has(key),
-      // 7 态渲染只认 linkState：idle / connecting / connected / disconnecting /
-      // disconnected / error，deny 是叠加在 idle 上的访问控制。
-      linkState: denied ? 'idle' : link.status,
+      checked: inScope,
+      linkState,
       // deny 行的点击在 UI 侧被拦下（弹提示），这里只给判定。
       denied,
-      connected: link.status === 'connected',
-      connecting: link.status === 'connecting',
-      disconnecting: link.status === 'disconnecting',
-      disconnected: link.status === 'disconnected',
+      connected: linkState === 'connected',
+      connecting: linkState === 'connecting',
+      disconnecting: linkState === 'disconnecting',
+      disconnected: linkState === 'disconnected',
       latencyMs: link.latencyMs,
       justConnected: link.justConnected,
       errorText: denied ? '' : (link.error || ''),
@@ -467,6 +488,7 @@ export function getTargetMenuData() {
     totalCount: allHosts.length,
     connectingCount: view.connectingCount,
     disconnectedCount: view.disconnectedCount,
+    reconnectingAll: reconnectAllBusy,
   };
 }
 
@@ -550,7 +572,7 @@ export function targetMenuHandlers() {
         hosts: state.hosts,
         settings: state.settings,
         busy: true,
-        links: linksForThread(t),
+        links: scopedDisplayLinks(t),
       });
       const text = `已调整主机范围为「${view.hostSummary}」，将从下一轮消息起生效（当前轮继续按原范围执行）`;
       if (t.agentRun.scopeChangeNoticeEl && t.agentRun.scopeChangeNoticeEl.__label) {
@@ -595,20 +617,44 @@ export function targetMenuHandlers() {
     return false;
   };
 
+  /// 原位重连（行内「重连」/ 胶囊 ↻ / 对话流提示条共用）：强制换一条新 ailink 会话。
+  /// 已在范围内 → reviveLink 保住引用；error 态主机从未进过范围（refs=0），
+  /// 必须回到 linkHost 建链并写入范围，否则行变绿而底栏仍是「未选主机」，
+  /// 池里留下一条没人引用的孤儿连接。
+  const reconnectOne = async (t, hostKey) => {
+    const res = await reviveLink(t, hostKey, { force: true }).catch(() => null);
+    const ok = !!res?.ok;
+    if (ok) {
+      // error 态主机是「这次才真正进入范围」（res.added）→ 复位档位；
+      // 已在范围内的断链主机原位重连没动 scope，必须保住用户已选的档位。
+      if (res?.added) resetScopeGuards(t);
+      syncAfterScopeChange(t, { focusHostId: hostKey });
+    } else {
+      redrawTargetMenu({ focusHostId: hostKey });
+      toast(`${hostLabelOf(hostForKey(hostKey)) || hostKey} 重连失败：${res?.error || '连接失败'}`, 'error');
+    }
+    return ok;
+  };
+
   return {
-    // 行内主动作：未在范围内 → 连接；已在范围内 → 解除引用（断开）。
-    // 连接态本身只由 ai-links 维护，这里绝不写 host.connectState / unreachable。
-    onToggleHost: async (hostKey) => {
+    // 行内「连接」：只建链并加入范围，绝不走 unlink 分支。
+    // 已在范围内（典型：历史对话恢复后连接池为空）→ 原位重连，绝不误删范围。
+    onConnectHost: async (hostKey) => {
+      const t = thread();
+      if (!t || !hostKey) return false;
+      const cur = threadScope(t, state.hosts);
+      if (cur.includes(hostKey)) return reconnectOne(t, hostKey);
+      return connectOne(t, hostKey);
+    },
+    // 行内「断开」/ 行尾 ×：只有显式移除才执行 unlink（引用归零才真断）。
+    onDisconnectHost: async (hostKey) => {
       const t = thread();
       if (!t || !hostKey) return;
       const cur = threadScope(t, state.hosts);
-      if (cur.includes(hostKey)) {
-        await unlinkHost(t, hostKey);
-        resetScopeGuards(t);
-        syncAfterScopeChange(t, { focusHostId: hostKey });
-        return;
-      }
-      await connectOne(t, hostKey);
+      if (!cur.includes(hostKey)) return;
+      await unlinkHost(t, hostKey);
+      resetScopeGuards(t);
+      syncAfterScopeChange(t, { focusHostId: hostKey });
     },
     // 双击整行 = 单机快切：只剩这一台并收起弹框。
     onSelectOnlyHost: async (hostKey) => {
@@ -627,26 +673,39 @@ export function targetMenuHandlers() {
       focusAiInput();
     },
     // 行内 / 胶囊 / 对话流提示条的「重连」：强制换一条新 ailink 会话。
-    // 已在范围内 → reviveLink 保住引用；error 态主机从未进过范围（refs=0），
-    // 必须回到 connectOne 建链并写入范围，否则行变绿而底栏仍是「未选主机」，
-    // 池里留下一条没人引用的孤儿连接。
     onReconnectHost: async (hostKey) => {
       const t = thread();
       if (!t || !hostKey) return false;
-      // 范围内外都由 reviveLink 处理（不在范围的会走 linkHost 顺带入范围），
-      // 这里不再重写一份「是否在范围」的分流逻辑。
-      const res = await reviveLink(t, hostKey, { force: true }).catch(() => null);
-      const ok = !!res?.ok;
-      if (ok) {
-        // error 态主机是「这次才真正进入范围」（res.added）→ 复位档位；
-        // 已在范围内的断链主机原位重连没动 scope，必须保住用户已选的档位。
-        if (res?.added) resetScopeGuards(t);
-        syncAfterScopeChange(t, { focusHostId: hostKey });
-      } else {
-        redrawTargetMenu({ focusHostId: hostKey });
-        toast(`${hostLabelOf(hostForKey(hostKey)) || hostKey} 重连失败：${res?.error || '连接失败'}`, 'error');
+      return reconnectOne(t, hostKey);
+    },
+    // 胶囊条「全部重连」：并行恢复范围内全部断链主机（原位重连，不改 scope / 档位）。
+    // reconnectAllBusy 期间直接忽略后续点击，菜单重绘也保持按钮禁用。
+    onReconnectAllHosts: async () => {
+      const t = thread();
+      if (!t || reconnectAllBusy) return false;
+      const targets = threadScope(t, state.hosts).filter((key) => {
+        const h = hostForKey(key);
+        if (h && h.aiAccess === 'deny') return false;
+        const st = getLinkState(key).status;
+        return st === 'idle' || st === 'disconnected' || st === 'error';
+      });
+      if (!targets.length) return true;
+      reconnectAllBusy = true;
+      redrawTargetMenu();
+      try {
+        const results = await Promise.all(
+          targets.map((key) => reviveLink(t, key, { force: true }).catch(() => null)),
+        );
+        const failed = targets.filter((_key, i) => !results[i]?.ok);
+        if (failed.length) {
+          const names = failed.map((key) => hostLabelOf(hostForKey(key)) || key).join('、');
+          toast(`${names} 重连失败`, 'error');
+        }
+        return failed.length === 0;
+      } finally {
+        reconnectAllBusy = false;
+        syncAfterScopeChange(t);
       }
-      return ok;
     },
     onToggleFolderExpand: (folderName) => {
       const t = thread();

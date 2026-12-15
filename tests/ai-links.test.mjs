@@ -282,6 +282,23 @@ test('reviveLink 对健康连接不做无谓重建', async () => {
   assert.equal(links.connectedAiSessionForKey('h1'), sid);
 });
 
+test('历史对话恢复：scope 有主机但池无条目，reviveLink(force) 原位建链并保留引用', async () => {
+  const { links, calls } = await bootAiLinks();
+  const thread = { scope: ['h1'] };
+  assert.equal(links.getLinkState('h1').status, 'idle', '重启后池里还没有条目');
+
+  const res = await links.reviveLink(thread, 'h1', { force: true });
+  assert.equal(res.ok, true);
+  assert.deepEqual(sc(thread), ['h1'], '原位重连不改范围');
+  assert.equal(links.getLinkState('h1').status, 'connected');
+  assert.equal(links.getLinkState('h1').refs, 1, '引用兜底为 1，后续 unlink 才能真断');
+  assert.equal(connects(calls).length, 1, '只建一条 ailink- 连接');
+
+  await links.unlinkHost(thread, 'h1');
+  assert.deepEqual(sc(thread), [], '显式移除才出范围');
+  assert.equal(links.getLinkState('h1').status, 'idle', '引用归零回收池条目');
+});
+
 test('linkHosts 批量：并发上限 5，逐台各自成败', async () => {
   const many = Array.from({ length: 8 }, (_, i) => ({
     id: `bulk-${i}`, name: `bulk-${i}`, host: `10.1.0.${i + 1}`, user: 'root', port: 22,

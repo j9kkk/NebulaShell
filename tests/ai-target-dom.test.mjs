@@ -273,19 +273,23 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   assert.equal(trigger.dataset.count, '3');
   assert.equal(trigger.dataset.empty, 'false');
 
-  let toggledHost = null;
+  let connectedHost = null;
+  let disconnectedHost = null;
   let onlyHost = null;
   let cleared = false;
   let reconnected = null;
+  let reconnectAllCalls = 0;
   let dirCall = null;
   let toggledFolder = null;
   let selectedSearchKeys = null;
   let clearedSearch = false;
   const handlers = {
-    onToggleHost: (id) => { toggledHost = id; },
+    onConnectHost: (id) => { connectedHost = id; },
+    onDisconnectHost: (id) => { disconnectedHost = id; },
     onSelectOnlyHost: (id) => { onlyHost = id; },
     onClearHosts: () => { cleared = true; },
     onReconnectHost: (id) => { reconnected = id; },
+    onReconnectAllHosts: async () => { reconnectAllCalls += 1; },
     onDirAction: (keys, mode) => { dirCall = { keys: [...keys], mode }; },
     onToggleFolderExpand: (f) => { toggledFolder = f; },
     onSelectSearchResults: (keys) => { selectedSearchKeys = keys; },
@@ -337,7 +341,15 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   chips[1].querySelector('.ai-pick-chip-re').click();
   assert.equal(reconnected, 'h5', '胶囊 ↻ 触发重连');
   chips[0].querySelector('.ai-pick-chip-x').click();
-  assert.equal(toggledHost, 'h1', '胶囊 × 移出范围');
+  assert.equal(disconnectedHost, 'h1', '胶囊 × 显式移出范围');
+  const reAll = bar.querySelector('.ai-pick-reconnect-all');
+  assert.ok(reAll, '存在断链主机 → 胶囊条给「全部重连」');
+  assert.equal(reAll.dataset.scopeAction, 'reconnect-all');
+  assert.ok(bar.children.indexOf(reAll) < bar.children.indexOf(bar.querySelector('.ai-pick-clear')), '「全部重连」在「清空」左侧');
+  reAll.click();
+  assert.equal(reconnectAllCalls, 1, '点「全部重连」触发并行重连');
+  assert.equal(reAll.disabled, true, '点击后立刻禁用防连点');
+  assert.equal(reAll.textContent, '重连中…');
   bar.querySelector('.ai-pick-clear').click();
   assert.equal(cleared, true, '行尾「清空」清空范围');
 
@@ -372,6 +384,12 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   assert.equal(rowOf('h5').dataset.linkState, 'disconnected');
   assert.equal(rowOf('h5').querySelector('.ai-pick-host-meta').textContent, '已断开');
   assert.ok(rowOf('h5').querySelector('.ai-pick-row-x'), '断链且仍在范围内 → 行尾给 × 移出');
+  assert.equal(rowOf('h5').querySelector('.ai-pick-retry').textContent, '重连', '断链行常显「重连」');
+  assert.equal(rowOf('h5').querySelectorAll('.ai-pick-row-act').length, 0, '断链行不再渲染误导性的「连接」悬停按钮');
+  rowOf('h5').querySelector('.ai-pick-row-x').click();
+  assert.equal(disconnectedHost, 'h5', '行尾 × 显式移出范围');
+  assert.equal(connectedHost, null, '× 绝不走连接分支');
+  disconnectedHost = null;
 
   assert.equal(rowOf('h6').dataset.linkState, 'disconnecting');
   assert.ok(rowOf('h6').querySelector('.ai-pick-spin'), '断开中走 12px 中性灰环');
@@ -406,23 +424,31 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
   assert.equal(dirRows[1].querySelectorAll('.ai-pick-retry').length, 0);
 
   // 单击行 = 连接/断开，双击 = 仅选这一台；deny 行点了没反应
+  rowOf('h2').querySelector('.ai-pick-row-act').click();
+  assert.equal(connectedHost, 'h2', '悬停「连接」只走连接处理器，绝不移除范围');
+  assert.equal(disconnectedHost, null);
+  connectedHost = null;
   rowOf('h2').click();
-  assert.equal(toggledHost, 'h2', '单击空闲行触发连接');
+  assert.equal(connectedHost, 'h2', '单击空闲行触发连接');
   rowOf('h2').dblclick();
   assert.equal(onlyHost, 'h2', '双击整行 = 单机快切');
-  toggledHost = null;
+  connectedHost = null;
+  disconnectedHost = null;
   rowOf('h7').click();
-  assert.equal(toggledHost, null, '禁止 AI 的行点击无效');
+  assert.equal(connectedHost, null, '禁止 AI 的行点击无效');
+  assert.equal(disconnectedHost, null);
 
   // 已连接行也必须能断开（旧实现里 connected 行点了完全没反应）
   rowOf('h1').click();
-  assert.equal(toggledHost, 'h1', '已连接行单击 = 断开');
+  assert.equal(disconnectedHost, 'h1', '已连接行单击 = 显式断开');
+  assert.equal(connectedHost, null);
   // 断链行点击 = 重连；绝不能走 toggle 把主机从范围里删掉
-  toggledHost = null;
+  disconnectedHost = null;
   reconnected = null;
   rowOf('h5').click();
   assert.equal(reconnected, 'h5', '断链行单击 = 重连');
-  assert.equal(toggledHost, null, '断链行点击不会误删范围');
+  assert.equal(disconnectedHost, null, '断链行点击不会误删范围');
+  assert.equal(connectedHost, null);
 
   // 键盘导航只落在可操作主机行上，跳过 deny
   const pressKey = (k) => ui.onTargetMenuKeydown({ key: k, preventDefault() {}, stopPropagation() {} });
@@ -439,7 +465,8 @@ test('renderTargetMenu（v2 单行连接语义）：搜索行 / 条件胶囊条 
 test('renderTargetMenu（v2）：0 台空态 / 搜索态 / 刚连上 1.5s 回执', async () => {
   const { ui, root } = await mountUi();
   const handlers = {
-    onToggleHost: () => {},
+    onConnectHost: () => {},
+    onDisconnectHost: () => {},
     onSelectOnlyHost: () => {},
     onClearHosts: () => {},
     onToggleFolderExpand: () => {},
@@ -527,4 +554,90 @@ test('底栏单机已连接：延迟读数进 #ai-scope-lat，状态点仍无文
   assert.equal(triggerLat.textContent, '28ms');
   assert.match(triggerLat.className, /lat-ok/);
   assert.equal(triggerStatus.textContent, '');
+});
+
+test('历史断链主机：胶囊带 ↻/×、「全部重连」可用且重连中禁用，行内无「连接」误导', async () => {
+  const { ui, root } = await mountUi();
+  let reconnectAllCalls = 0;
+  let reconnected = null;
+  let disconnectedHost = null;
+  let connectedHost = null;
+  const handlers = {
+    onConnectHost: (id) => { connectedHost = id; },
+    onDisconnectHost: (id) => { disconnectedHost = id; },
+    onSelectOnlyHost: () => {},
+    onClearHosts: () => {},
+    onReconnectHost: (id) => { reconnected = id; },
+    onReconnectAllHosts: async () => { reconnectAllCalls += 1; },
+    onDirAction: () => {},
+    onToggleFolderExpand: () => {},
+    onSelectSearchResults: () => {},
+    onClearSearch: () => {},
+  };
+  const hosts = [
+    row('amd', 'amd-server', { checked: true, linkState: 'disconnected', errorText: '网络中断' }),
+    row('h2', 'web-b', { checked: true, linkState: 'disconnected', errorText: '网络中断' }),
+  ];
+  const groups = [{
+    name: '生产环境', keys: ['amd', 'h2'], hosts, totalCount: 2, selectedCount: 2,
+    connectedCount: 0, pickableCount: 2, allConnected: false, action: 'connect', expanded: true,
+  }];
+  ui.renderTargetMenu({
+    scope: ['amd', 'h2'], scopeCount: 2, totalCount: 2, query: '',
+    hosts, groups, disconnectedCount: 2, reconnectingAll: false,
+  }, handlers);
+
+  const bar = root.querySelector('.ai-pick-selected-bar');
+  const chip = bar.querySelector('.ai-pick-chip');
+  assert.ok(chip.classList.contains('is-lost'), '断链胶囊 is-lost（红点）');
+  assert.ok(chip.querySelector('.ai-pick-chip-re'), '断链胶囊带 ↻');
+  assert.ok(chip.querySelector('.ai-pick-chip-x'), '断链胶囊带 ×');
+  chip.querySelector('.ai-pick-chip-re').click();
+  assert.equal(reconnected, 'amd', '胶囊 ↻ 触发原位重连');
+  assert.equal(disconnectedHost, null, '↻ 绝不误删范围');
+
+  const reAll = bar.querySelector('.ai-pick-reconnect-all');
+  assert.equal(reAll.textContent, '全部重连');
+  assert.equal(reAll.disabled, false);
+  reAll.click();
+  assert.equal(reconnectAllCalls, 1);
+  assert.equal(reAll.disabled, true, '点击后立刻禁用');
+  assert.equal(reAll.textContent, '重连中…');
+
+  const r = root.querySelector('.ai-pick-host-v2[data-host-id="amd"]');
+  assert.equal(r.dataset.linkState, 'disconnected');
+  assert.ok(r.querySelector('.ai-pick-dot').classList.contains('err'), '行内红点');
+  assert.equal(r.querySelector('.ai-pick-host-meta').textContent, '已断开');
+  assert.equal(r.querySelector('.ai-pick-retry').textContent, '重连', '行内常显「重连」');
+  assert.ok(r.querySelector('.ai-pick-row-x'), '行内常显 × 移除');
+  assert.equal(r.querySelector('.ai-pick-row-act'), null, 'disconnected 行不渲染「连接」按钮');
+  r.querySelector('.ai-pick-retry').click();
+  assert.equal(reconnected, 'amd', '行内「重连」触发重连');
+  assert.equal(connectedHost, null);
+  r.querySelector('.ai-pick-row-x').click();
+  assert.equal(disconnectedHost, 'amd', '行内 × 显式移除');
+  assert.equal(connectedHost, null);
+
+  // 重连中重绘：菜单数据带 reconnectingAll → 按钮保持禁用 + 重连中…
+  ui.renderTargetMenu({
+    scope: ['amd', 'h2'], scopeCount: 2, totalCount: 2, query: '',
+    hosts, groups, disconnectedCount: 2, reconnectingAll: true,
+  }, handlers);
+  const busy = root.querySelector('.ai-pick-reconnect-all');
+  assert.equal(busy.disabled, true, '重连中按钮禁用防连点');
+  assert.equal(busy.textContent, '重连中…');
+  busy.click();
+  assert.equal(reconnectAllCalls, 1, '禁用态点击不会重复触发');
+
+  // 点击后池条目进入 connecting：按钮必须仍在（重连中… 禁用），不能消失
+  const connectingHosts = hosts.map((h) => ({ ...h, linkState: 'connecting', disconnected: false }));
+  ui.renderTargetMenu({
+    scope: ['amd', 'h2'], scopeCount: 2, totalCount: 2, query: '',
+    hosts: connectingHosts, groups: [{ ...groups[0], hosts: connectingHosts, action: 'connect' }],
+    disconnectedCount: 0, reconnectingAll: true,
+  }, handlers);
+  const stillBusy = root.querySelector('.ai-pick-reconnect-all');
+  assert.ok(stillBusy, '重连进行中（linkState=connecting）按钮不消失');
+  assert.equal(stillBusy.disabled, true);
+  assert.equal(stillBusy.textContent, '重连中…');
 });
