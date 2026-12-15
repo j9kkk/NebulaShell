@@ -5904,6 +5904,19 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
    其余文本输入一律描边变 accent + 3px 光晕。 */
 .file-path:focus { outline: none; box-shadow: none; border-color: var(--border); color: var(--text); background: var(--bg); }
 .file-path:disabled { opacity: 0.55; }
+/* 断链提示条:明确展示断链状态并提供可点击的「重连」入口(焦点在文件分屏
+   按 Enter 也走同一重连路径)。只影响 stale 态,不改变文件列表/工具栏布局。 */
+.file-stale-bar {
+  display: flex; flex: none; align-items: center; gap: 8px;
+  padding: 6px 10px; border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-inset-dim); font-size: var(--fs-xs);
+}
+.file-stale-bar.hidden { display: none; }
+.file-stale-bar .file-stale-text {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--text);
+}
+.file-stale-bar .fp-reconnect { flex: none; --ctl-h: 24px; height: 24px; padding: 0 10px; font-size: var(--fs-xs); }
 .file-list { flex: 1; overflow: auto; min-height: 0; }
 .file-row { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: var(--fs-md); cursor: pointer; color: var(--text); }
 .file-row:hover { background: var(--hover-bg); }
@@ -5958,6 +5971,9 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
   .file-toolbar :is(.file-pane-badge, .fp-mkdir, .fp-selectall, .file-toolbar-hint) { display: none; }
 }
 @container (max-width: 330px) {
+  .file-toolbar { gap: 2px; }
+  .file-toolbar .btn.icon,
+  .file-toolbar .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { width: 24px; min-width: 24px; }
   .file-toolbar .fp-forward { display: none; }
 }
 .term-pane.file-pane .file-drop-hint { z-index: var(--z-pane-overlay); }

@@ -53,6 +53,7 @@ export function createFilePaneState() {
     anchorIdx: null,
     loading: false,
     stale: false,
+    staleReason: '',
     statusText: '',
     lastSessionId: null,
     reqGen: 0,
@@ -73,6 +74,64 @@ function ownerOf(pane) {
     if (tab.panes.get(pane.id) === pane) return tab;
   }
   return null;
+}
+
+function tabHasTerminalPane(tab) {
+  return !!tab && [...tab.panes.values()].some((p) => p.kind !== 'file' && p.kind !== 'rdp');
+}
+
+/// 纯文件分屏(标签内没有终端窗格)时,在文件工具栏提供「打开终端」入口。
+/// 终端窗格存在时移除该入口 —— 普通分屏仍用标签右键/命令面板新增终端分屏。
+export function syncFilePaneTerminalEntry(pane) {
+  const elp = pane?.el;
+  if (!elp) return;
+  const tab = ownerOf(pane);
+  const show = !!tab && !tabHasTerminalPane(tab);
+  const bar = elp.querySelector('.file-toolbar');
+  let btn = bar?.querySelector?.('.fp-open-terminal') || null;
+  if (show && !btn) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn icon fp-open-terminal';
+    btn.title = '打开终端';
+    btn.setAttribute('aria-label', '打开终端');
+    btn.innerHTML = icon('terminal');
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      import('./terminal.js').then((m) => m.openTerminalPane(tab.id)).catch(() => {});
+    });
+    const anchor = bar?.querySelector?.('.fp-refresh');
+    if (anchor?.parentElement === bar && anchor.after) anchor.after(btn);
+    else bar?.appendChild?.(btn);
+  } else if (!show && btn?.remove) {
+    btn.remove();
+  }
+}
+
+/// 标签内窗格集合变化(终端窗格关闭/恢复、RDP 新增)后同步所有文件分屏的入口。
+export function syncFilePaneTerminalEntries(tab) {
+  if (!tab?.panes) return;
+  for (const pane of tab.panes.values()) {
+    if (pane.kind === 'file') syncFilePaneTerminalEntry(pane);
+  }
+}
+
+/// 断链态「重连」/Enter:真正触发该标签主机的重连(终端的 reconnectSession),
+/// 连上后由 syncFilePanesForTab 解除 stale 并强制刷新目录。
+export async function reconnectFilePane(pane) {
+  if (!pane) return false;
+  const tab = ownerOf(pane);
+  if (!tab) return false;
+  const candidates = [...state.sessions.values()].filter((s) => s.tabId === tab.id);
+  const s = state.sessions.get(tab.sessionId)
+    || candidates.find((x) => x.status !== 'connected')
+    || candidates[0];
+  if (!s) return false;
+  try {
+    const m = await import('./terminal.js');
+    return await m.reconnectSession(s.sessionId);
+  } catch { return false; }
 }
 
 export function filePanesIn(tab) {
@@ -189,9 +248,14 @@ export function buildFilePane(pane) {
     </div>
     <!-- 路径栏是输入框:回车跳转、Esc/失焦还原;右键可收藏 / 取消收藏当前目录 -->
     <input class="file-path" type="text" spellcheck="false" autocomplete="off" />
+    <div class="file-stale-bar hidden" role="status">
+      <span class="file-stale-text">连接已断开 — 重连后自动恢复</span>
+      <button type="button" class="btn fp-reconnect" title="重新连接当前标签主机">重连</button>
+    </div>
     <div class="file-list"></div>
     <div class="file-drop-hint hidden">松开即上传到当前目录</div>
   `;
+  elp.tabIndex = -1;
   // 提示里的快捷键按平台渲染(动作名查 keymap):buildFilePane 是动态创建,
   // boot 的 applyAccelTitles 扫不到,必须在模板写入后补一次。
   applyAccelTitles(elp);
@@ -350,12 +414,41 @@ export function buildFilePane(pane) {
     finally { okBtn.disabled = false; }
   });
   q('.fp-chmod-cancel').addEventListener('click', () => q('.fp-chmod-row').classList.add('hidden'));
+  // 断链提示条的「重连」:真正重连当前标签主机;连上后由 syncFilePanesForTab
+  // 解除 stale 并强制刷新目录。
+  q('.fp-reconnect').addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    reconnectFilePane(pane);
+  });
+  // 焦点在文件分屏时按 Enter = 重连(与状态栏「按 Enter 重连」同一语义)。
+  // 输入框/按钮里的 Enter 保留各自的原生行为(改路径/提交表单)。
+  elp.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (e.target?.closest?.('input, textarea, button, select, [contenteditable="true"]')) return;
+    if (!pane.stale) return;
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    reconnectFilePane(pane);
+  });
+  // 纯文件分屏没有终端 textarea 可聚焦:点击空白/行时把焦点留在文件窗格上,
+  // 这样 Enter 重连与后续键盘操作都有明确归属。混合分屏不抢终端焦点。
+  elp.addEventListener('mousedown', (e) => {
+    if (e.target?.closest?.('input, textarea, button, select, .file-path')) return;
+    const tab = ownerOf(pane);
+    if (tab && !tabHasTerminalPane(tab)) { try { elp.focus?.({ preventScroll: true }); } catch { /* ignore */ } }
+  });
 }
 
 /// 新窗格初始加载:会话记忆目录优先,无则探测 cwd(见设计 7-3)。
 export async function initFilePane(pane) {
   const s = paneSession(pane);
-  if (!s) { pane.stale = true; renderFilePane(pane); return; }
+  if (!s) {
+    pane.stale = true;
+    pane.staleReason = '当前没有已连接的会话 — 请先连接主机或重连';
+    renderFilePane(pane);
+    return;
+  }
   const remembered = s.lastFileDir || await initialFileDir(s);
   if (!paneSession(pane)) return;
   await loadFileDir(pane, remembered).catch(() => {});
@@ -380,7 +473,19 @@ export function renderFilePane(pane) {
   pane.el.classList.toggle('stale', !!pane.stale);
   renderFileList(pane);
   renderFileNav(pane);
+  renderFileStaleBar(pane);
   renderFileBookmarks(pane).catch(() => {});
+}
+
+function renderFileStaleBar(pane) {
+  const bar = q(pane, '.file-stale-bar');
+  if (!bar) return;
+  bar.classList.toggle('hidden', !pane.stale);
+  if (!pane.stale) return;
+  const text = q(pane, '.file-stale-text');
+  if (text) text.textContent = pane.staleReason || '连接已断开 — 重连后自动恢复';
+  const btn = q(pane, '.fp-reconnect');
+  if (btn) { btn.disabled = false; btn.title = '重新连接当前标签主机'; }
 }
 
 function renderFileNav(pane) {
@@ -565,6 +670,7 @@ function applyListing(pane, path, entries, { record, historyIndex }, session) {
     anchorIdx: null,
     loading: false,
     stale: false,
+    staleReason: '',
     statusText: '',
     renameMode: null,
     chmodTarget: null,
@@ -1343,15 +1449,20 @@ export function syncFilePanesForTab(tab) {
     if (s) {
       if (pane.stale || !pane.cwd) {
         pane.stale = false;
+        pane.staleReason = '';
         const dir = pane.cwd || s.lastFileDir || null;
         // 重连恢复强制走网络:断线期间远端可能已变,不吃缓存
-        if (dir) loadFileDir(pane, dir, { force: true }).catch(() => {});
-        else { pane.statusText = ''; renderFilePane(pane); }
+        if (dir) {
+          loadFileDir(pane, dir, { force: true }).catch(() => {});
+          renderFilePane(pane);
+        } else { pane.statusText = ''; renderFilePane(pane); }
       }
-    } else if (!pane.stale) {
+    } else {
+      const changed = !pane.stale || !pane.staleReason;
       pane.stale = true;
-      pane.statusText = '已断开 — 重连后自动恢复';
-      renderFilePane(pane);
+      pane.staleReason = '连接已断开 — 重连后自动恢复';
+      pane.statusText = pane.staleReason;
+      if (changed) renderFilePane(pane);
     }
   }
 }

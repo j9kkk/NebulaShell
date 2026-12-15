@@ -141,6 +141,8 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     dropSessionView = () => {};
     syncActiveSessionView = () => {};
     syncFilePanesForSession = () => {};
+    syncFilePaneTerminalEntry = () => {};
+    syncFilePaneTerminalEntries = () => {};
     const realMakePaneEl = makePaneEl;
     globalThis.__buildFilePaneCalls = [];
     buildFilePane = (paneObj) => { globalThis.__buildFilePaneCalls.push(!!(paneObj && paneObj.el)); };
@@ -155,7 +157,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
       isRetryableNetworkError, closeActivePane, syncPaneButtons, visibleSessions, fitActive, updateStatusbar,
       syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
       getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
-      activateSession, activatePane, setActiveTabId, closeSession, createInputSession,
+      activateSession, activatePane, activateTab, openTerminalPane, setActiveTabId, closeSession, createInputSession,
       consumeCommandKeys, setAltScreen, toggleSessionRecord, stopSessionLog, openLogFolder,
       toggleReadonly, clearActiveTerm, refreshInlineSuggest};
   `, Object.assign(context, { closedTabs, addSession, paneElement }));
@@ -1612,4 +1614,103 @@ test('Ghost:刚执行的命令立即进缓存(不等 30s TTL,不重新拉历史)
   await settle();
   assert.equal(ghostText(s), 'atus --short');
   assert.equal(historyCalls(), 1, '命中本机缓存,不该再拉一次 history:list');
+});
+
+/* ---------------- 纯文件分屏保活 / 真断链重连 ---------------- */
+
+function addMockFilePane(h, { stale = false } = {}) {
+  const id = `file-${h.tab.panes.size}`;
+  const el = h.paneElement();
+  const pane = {
+    id, kind: 'file', el, sessionId: null, stale, staleReason: stale ? '连接已断开 — 重连后自动恢复' : '',
+    statusText: stale ? '连接已断开 — 重连后自动恢复' : '', cwd: '/srv', entries: [], hist: [], selectedNames: [],
+  };
+  h.tab.panes.set(id, pane);
+  const leaf = { type: 'leaf', paneId: id };
+  h.tab.layout = h.tab.layout ? { type: 'h', ratio: 0.62, a: h.tab.layout, b: leaf } : leaf;
+  return pane;
+}
+
+test('文件分屏保活:关闭最后一个终端窗格不调用 ssh:disconnect,会话转 headless 继续供文件传输', async () => {
+  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  const fp = addMockFilePane(h);
+  h.tab.activePaneId = s.paneId;
+  await h.closeSession(s.sessionId, { checkTransfers: false });
+
+  assert.equal(h.calls.some((c) => c.name === 'ssh:disconnect'), false, '保活路径不能断链');
+  assert.equal(h.state.sessions.get(s.sessionId), s, '会话仍留在 state.sessions');
+  assert.equal(s.headless, true);
+  assert.equal(s.paneId, null);
+  assert.equal(s.pane, null);
+  assert.equal(h.tab.panes.has(fp.id), true, '文件分屏保留');
+  assert.equal(h.tab.panes.size, 1, '终端窗格已摘除');
+  assert.equal(h.tab.sessionId, s.sessionId, '标签主会话仍是后台传输会话');
+  assert.equal(h.tab.activePaneId, fp.id);
+  assert.equal(h.elements.get('#status-text').textContent, '已连接 root@example.invalid:22 · 仅文件');
+});
+
+test('纯文件分屏关闭 headless 会话(关闭标签/最后文件分屏)时真正断链并从 state.sessions 清理', async () => {
+  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  const fp = addMockFilePane(h);
+  h.tab.activePaneId = s.paneId;
+  await h.closeSession(s.sessionId, { checkTransfers: false });
+  assert.equal(s.headless, true);
+
+  // 场景 A:最后一个文件分屏关闭后由 closeActivePane 清理 headless 会话
+  // 再造一个空终端窗格,避免 leafCount<=1 走到被 harness stub 的 closeTab
+  const emptyEl = h.paneElement();
+  h.tab.panes.set('empty-1', { id: 'empty-1', sessionId: null, el: emptyEl });
+  h.tab.layout = { type: 'h', ratio: 0.5, a: h.tab.layout, b: { type: 'leaf', paneId: 'empty-1' } };
+  h.state.activeId = s.sessionId;
+  h.closeActivePane(fp.id, h.tab.id);
+
+  assert.equal(h.calls.filter((c) => c.name === 'ssh:disconnect').length, 1, '必须真正断开 SSH');
+  assert.equal(h.state.sessions.has(s.sessionId), false, '会话从 state.sessions 删除');
+  assert.equal(h.tab.panes.has(fp.id), false);
+});
+
+test('纯文件分屏标签切换/重连:activeId 指向 headless 会话,状态栏与 reconnect 可用', async () => {
+  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  addMockFilePane(h);
+  h.tab.activePaneId = s.paneId;
+  await h.closeSession(s.sessionId, { checkTransfers: false });
+  assert.equal(s.headless, true);
+
+  // 切到另一个标签再切回纯文件分屏:activeId 必须回到 headless 会话
+  const tabB = { id: 'tab-b', el: h.paneElement(), panes: new Map(), layout: null };
+  h.state.tabs.set(tabB.id, tabB);
+  const sb = h.addSession({ id: 'host-b', host: 'other.invalid', username: 'dev', port: 22 });
+  h.state.activeTabId = tabB.id; h.state.activeId = sb.sessionId;
+  h.activateTab(h.tab.id, false);
+  assert.equal(h.state.activeId, s.sessionId, '切回纯文件标签后 activeId 指向后台会话');
+  assert.equal(h.state.activeTabId, h.tab.id);
+  assert.equal(h.elements.get('#status-text').textContent, '已连接 root@example.invalid:22 · 仅文件');
+
+  // 断链:状态栏显示断链 + 重连按钮启用;重连后恢复已连接(仅文件)
+  s.status = 'disconnected';
+  h.updateStatusbar(s);
+  assert.ok(h.elements.get('#status-text').textContent.startsWith('已断开 root@example.invalid:22'));
+  assert.equal(h.elements.get('#btn-reconnect').disabled, false);
+  h.setAPI(async () => ({}));
+  assert.equal(await h.reconnectSession(s.sessionId), true);
+  assert.equal(s.status, 'connected');
+  assert.equal(s.headless, true);
+  assert.equal(h.elements.get('#status-text').textContent, '已连接 root@example.invalid:22 · 仅文件');
+});
+
+test('打开终端:纯文件标签为当前主机新建终端窗格并接管会话', async () => {
+  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  addMockFilePane(h);
+  h.tab.activePaneId = s.paneId;
+  await h.closeSession(s.sessionId, { checkTransfers: false });
+  assert.equal(s.headless, true);
+  h.setAPI(async (name) => ({}));
+  // harness 的 createSession 走 addSession stub(只创建会话,不真正连接);验证入口会创建新终端窗格
+  const created = await h.openTerminalPane(h.tab.id);
+  assert.ok(created && created.sessionId !== s.sessionId, '新建了终端会话');
+  assert.ok([...h.tab.panes.values()].some((p) => p.sessionId === created.sessionId), '标签内重新出现终端窗格');
 });

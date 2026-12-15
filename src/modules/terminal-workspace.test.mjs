@@ -166,6 +166,7 @@ async function fixture() {
       activeConnectedSession: () => { const s = state.sessions.get(state.activeId); return s?.status === 'connected' ? s : null; },
       filePaneFromEl: () => null, findFilePane: () => null, paneSession: () => null, refreshFilePanesFor() {},
       syncFilePanesForSession() {},
+      syncFilePaneTerminalEntry() {}, syncFilePaneTerminalEntries() {},
       buildFilePane() {}, initFilePane: async () => {}, createFilePaneState: () => ({}),
       initialFileDir: async () => '/', loadFileDir: async () => {}, renderFileTarget() {},
     },
