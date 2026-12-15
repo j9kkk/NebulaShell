@@ -3512,6 +3512,84 @@ test('#2a 状态条文案随步骤状态变化：完成数、失败数与待确�
   assert.equal(live.querySelector('.ai-live-steps-fail').hidden, true, '无失败时不占位');
 });
 
+test('#3 底部确认卡锚定槽按线程隔离：切走不串台、切回继续待确认、清空/删除释放', async () => {
+  const { ai, doc, $ } = await setup();
+  const anchor = $('#ai-confirm-anchor');
+  const thA = ai.createAiThread({ title: 'A' });
+  const thB = ai.createAiThread({ title: 'B' });
+  ai.switchAiThread(thA.id);
+  ai.beginAiTurn(thA);
+  const stepA = doc.createElement('div');
+  stepA.className = 'ai-step';
+  stepA.dataset.status = 'pending';
+  ai.mountAgentStep(thA, stepA);
+  const mkCard = (label, turn) => {
+    const ctx = doc.createElement('div');
+    ctx.className = 'ai-confirm-context';
+    ctx.textContent = label;
+    const card = doc.createElement('div');
+    card.className = 'ai-confirm';
+    return { ctx, card, turn };
+  };
+  const mountPending = (thread, p) => {
+    if (!(anchor.__pending instanceof Map)) anchor.__pending = new Map();
+    anchor.__pending.set(thread.id, { threadId: thread.id, turn: p.turn, nodes: [p.ctx, p.card] });
+    anchor.replaceChildren(p.ctx, p.card);
+    anchor.__ownerKey = thread.id;
+    anchor.__threadId = thread.id;
+    anchor.__turn = p.turn;
+    anchor.classList.remove('hidden');
+  };
+  const aPending = mkCard('步骤 #1 · 待确认 A', stepA.__turn);
+  mountPending(thA, aPending);
+  ai.refreshLiveSteps(thA);
+  assert.equal(thA.liveStepsEl.dataset.awaiting, 'true');
+
+  // 切到 B（空历史线程）：A 的卡立即摘除且槽位隐藏，B 上方不显示
+  ai.switchAiThread(thB.id);
+  assert.equal(anchor.classList.contains('hidden'), true, '切到 B 后 A 的待确认卡隐藏');
+  assert.equal(anchor.children.length, 0, 'A 的确认卡从槽位摘除');
+  assert.ok(anchor.__pending.has(thA.id), 'A 的卡保留在登记表，切回可恢复');
+
+  // 切回 A：恢复挂载，状态条与等待判定继续成立
+  ai.switchAiThread(thA.id);
+  assert.equal(anchor.classList.contains('hidden'), false, '切回 A 恢复待确认卡');
+  assert.equal(anchor.querySelector('.ai-confirm-context'), aPending.ctx);
+  assert.equal(anchor.__threadId, thA.id);
+  ai.refreshLiveSteps(thA);
+  assert.equal(thA.liveStepsEl.dataset.awaiting, 'true', '切回后仍判定待确认');
+
+  // 两个线程同时有待确认卡：各自登记，来回切只挂活动线程那张
+  ai.switchAiThread(thB.id);
+  ai.beginAiTurn(thB);
+  const stepB = doc.createElement('div');
+  stepB.className = 'ai-step';
+  stepB.dataset.status = 'pending';
+  ai.mountAgentStep(thB, stepB);
+  const bPending = mkCard('步骤 #2 · 待确认 B', stepB.__turn);
+  mountPending(thB, bPending);
+  ai.switchAiThread(thA.id);
+  assert.equal(anchor.querySelector('.ai-confirm-context'), aPending.ctx, '切回 A 挂 A 的卡');
+  ai.switchAiThread(thB.id);
+  assert.equal(anchor.querySelector('.ai-confirm-context'), bPending.ctx, '切回 B 挂 B 的卡');
+  assert.equal(anchor.__pending.size, 2, '两张待确认卡各自保留');
+
+  // 清空活动线程 B：释放 B 的登记与挂载，A 的登记不受影响
+  ai.clearCurrentAiThread();
+  assert.equal(anchor.classList.contains('hidden'), true, '清空后槽位隐藏');
+  assert.equal(anchor.children.length, 0);
+  assert.equal(anchor.__pending.has(thB.id), false, '清空释放 B 的待确认卡');
+  assert.ok(anchor.__pending.has(thA.id), '不误删 A 的登记');
+
+  // 删除线程 A：清掉 A 的登记与卡，槽位保持隐藏
+  ai.switchAiThread(thA.id);
+  assert.equal(anchor.querySelector('.ai-confirm-context'), aPending.ctx);
+  ai.deleteAiThread(thA.id);
+  assert.equal(anchor.classList.contains('hidden'), true, '删除后槽位隐藏');
+  assert.equal(anchor.children.length, 0);
+  assert.equal(anchor.__pending.has(thA.id), false, '删除释放 A 的待确认卡');
+});
+
 // ── #2b 收口：共享列表原样交接，22px 行高零跳变 ──────────────────────────────
 test('#2b 收口把视窗里的共享列表原样交给折叠块，节点不重建也不留空壳', async () => {
   const { ai, state, doc } = await setup();
@@ -3575,6 +3653,33 @@ test('#2b 22px 行高 / 18px 右槽 / 28px 圆钮 的样式契约（执行中与
   assert.ok(css.includes('.ai-confirm-anchor {') && css.includes('.ai-confirm-context {'), '确认卡锚定槽样式存在');
   const narrow = css.slice(css.indexOf('@container composer (max-width: 262px)'));
   assert.match(narrow, /\.ai-input-row \.ai-send \{ width: 26px; height: 26px; \}/, '极窄档 26px');
+});
+
+test('R1 阻塞项 CSS 契约：结论单缩进/焦点规则/tip 内收/subhead 无 min-height', async () => {
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const blockOf = (selector) => {
+    const i = css.indexOf(selector + ' {');
+    assert.ok(i > -1, selector + ' 规则存在');
+    return css.slice(i, css.indexOf('}', i));
+  };
+  // 1) 结论气泡只在 .ai-turn-conclusion 缩进一次，内部 .ai-row 归零
+  assert.match(blockOf('.ai-turn-conclusion .ai-msg.assistant .ai-row'), /padding-left: 0;/);
+  // 2) 作用域完全继承全局焦点环：不关 outline、不私画 :focus-visible box-shadow
+  const scope = blockOf('.ai-turn-scope');
+  assert.equal(/outline:\s*none/.test(scope), false, '.ai-turn-scope 不得关闭原生 outline');
+  assert.equal(/\.ai-turn-scope[^{}]*:focus[^{}]*\{[^}]*box-shadow/.test(css), false, '不得私画 :focus-visible box-shadow');
+  // 4) 260 窄档短文案与长文案共用 flex/省略及 accent 500 样式
+  assert.match(blockOf('.ai-live-steps-label, .ai-live-label-short'),
+    /flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/);
+  assert.match(blockOf('.ai-live-steps-toggle, .ai-live-toggle-short'),
+    /flex: none; font-size: var\(--fs-xs\); color: var\(--accent\); font-weight: 500; white-space: nowrap;/);
+  // 5) 提示浮层以第 2 行为定位上下文并向容器内收，不向左/右溢出
+  const sub = blockOf('.ai-turn-subhead');
+  assert.match(sub, /position: relative;/);
+  assert.equal(/min-height:\s*32px/.test(sub), false, '第 2 行不再有 32px min-height 断层');
+  const tip = blockOf('.ai-turn-scope-tip');
+  assert.match(tip, /position: absolute; left: 32px; right: auto;/);
+  assert.match(tip, /max-width: min\(260px, calc\(100% - 32px\)\)/);
 });
 
 // ── #1 发送钮可用性：程序化写草稿（不走 input 事件）也必须重算 ────────────────

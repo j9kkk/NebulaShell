@@ -3419,12 +3419,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: var(--accent); animation: ai-breathe 1.6s var(--ease-in-out) infinite;
 }
 .ai-live-steps[data-awaiting="true"] .ai-live-steps-dot { background: var(--warn); animation: none; }
-.ai-live-steps-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-live-steps-label, .ai-live-label-short { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-live-steps-fail { flex: none; color: var(--danger); font-weight: 500; white-space: nowrap; }
 .ai-live-steps-fail[hidden] { display: none; }
 .ai-live-label-short, .ai-live-toggle-short { display: none; }
 .ai-live-label-short[hidden], .ai-live-toggle-short[hidden] { display: none; }
-.ai-live-steps-toggle { flex: none; font-size: var(--fs-xs); color: var(--accent); font-weight: 500; white-space: nowrap; }
+.ai-live-steps-toggle, .ai-live-toggle-short { flex: none; font-size: var(--fs-xs); color: var(--accent); font-weight: 500; white-space: nowrap; }
 .ai-live-steps-toggle[hidden] { display: none; }
 .ai-live-steps-chev {
   flex: none; width: 12px; height: 12px; display: inline-flex; align-items: center; justify-content: center;
@@ -3765,8 +3765,9 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 
 /* 第 2 行：32px 左对齐（24px Logo + 8px gap），折叠入口 + 去框作用域 */
 .ai-turn-subhead {
+  position: relative;
   display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0;
-  padding-left: 32px; min-height: 32px; min-width: 0;
+  padding-left: 32px; min-width: 0;
   font-size: var(--fs-sm); line-height: 1.45; color: var(--muted);
 }
 .ai-turn-fold-head {
@@ -3789,11 +3790,11 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 
 /* 正常 target-scope：去框去底，融入第 2 行；异常通知仍保留带框 .ai-notice */
 .ai-turn-scope {
-  position: relative; display: inline-flex; align-items: center; gap: 4px;
+  display: inline-flex; align-items: center; gap: 4px;
   flex: 0 1 auto; min-width: 0; max-width: 100%;
   font-size: var(--fs-xs); color: var(--muted); line-height: 1.4;
   background: transparent; border: none; padding: 0;
-  border-radius: 0; outline: none;
+  border-radius: var(--radius-xs);
 }
 .ai-turn-fold-head + .ai-turn-scope::before {
   content: '·'; margin: 0 6px 0 2px; color: var(--muted); opacity: 0.7; flex: none;
@@ -3802,10 +3803,11 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .ai-turn-scope-ico svg { width: 11px; height: 11px; }
 .ai-turn-scope-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-turn-scope[data-multi="true"] { cursor: help; }
-.ai-turn-scope:focus-visible { box-shadow: 0 0 0 2px var(--focus-ring); }
+/* 提示浮层以第 2 行为定位上下文：left:32px 对齐文本列，宽度按容器内收，
+   窄栏/折叠头在前时都不会向左或向右越出 #ai-messages 被裁剪。 */
 .ai-turn-scope-tip {
-  position: absolute; right: 0; top: calc(100% + 4px); z-index: var(--z-tooltip);
-  min-width: 180px; max-width: 260px; padding: 6px 8px;
+  position: absolute; left: 32px; right: auto; top: calc(100% + 4px); z-index: var(--z-tooltip);
+  min-width: 180px; max-width: min(260px, calc(100% - 32px)); padding: 6px 8px;
   border-radius: var(--radius-xs); border: 1px solid var(--border-hover);
   background: var(--titlebar-bg); color: var(--text); box-shadow: var(--shadow-pop);
   font-size: var(--fs-xs); line-height: 1.45; white-space: normal;
@@ -3863,6 +3865,9 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 }
 .ai-turn-conclusion { padding-left: 32px; min-width: 0; }
 .ai-turn-conclusion .ai-msg { max-width: 100%; }
+/* 结论气泡不再叠全局 .ai-row 的 32px 缩进：外层 .ai-turn-conclusion 已是唯一缩进，
+   否则 380px 下左偏 64px、260px 下偏 56px（与第 2 行/过程区错位）。 */
+.ai-turn-conclusion .ai-msg.assistant .ai-row { padding-left: 0; }
 .ai-turn-conclusion .ai-col {
   background: var(--bg2); border: 1px solid var(--border);
   border-radius: var(--radius-lg); border-top-left-radius: 0;

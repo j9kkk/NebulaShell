@@ -455,13 +455,61 @@ export function ensureLiveSteps(thread) {
   return root;
 }
 
-/// 确认卡是否正挂在底部锚定槽（且属于当前过程视窗的回合）。
+/// 确认卡是否正挂在底部锚定槽（且属于当前过程视窗的线程×回合）。
 function confirmAnchorAwaiting(root) {
   const anchor = $('#ai-confirm-anchor');
   if (!anchor || anchor.classList.contains('hidden')) return false;
   if (!anchor.querySelector?.('.ai-confirm-context')) return false;
+  // 新登记表按线程归属判定（旧式单测直接挂 DOM 时 ownerKey 未设，退回回合 token 判定）
+  if (anchor.__ownerKey != null) {
+    const rootKey = root?.__threadId || '__global__';
+    if (anchor.__ownerKey !== rootKey) return false;
+  }
   const owner = anchor.__turn;
   return !owner || !root?.__turn || owner === root.__turn;
+}
+
+const CONFIRM_ANCHOR_GLOBAL = '__global__';
+const confirmAnchorKey = (threadId) => threadId || CONFIRM_ANCHOR_GLOBAL;
+
+/// 切会话后同步底部确认卡槽：只挂当前活动线程登记的待确认卡，其余线程的留在登记表里
+/// （节点保留事件监听，切回仍可继续审批；切走不串台）。
+export function syncConfirmAnchorForActiveThread() {
+  const anchor = $('#ai-confirm-anchor');
+  if (!anchor) return;
+  const pending = anchor.__pending;
+  if (!pending || typeof pending.get !== 'function') return;
+  const key = confirmAnchorKey(state.activeThreadId);
+  const entry = pending.get(key);
+  if (entry && Array.isArray(entry.nodes) && entry.nodes.length) {
+    anchor.replaceChildren(...entry.nodes);
+    anchor.__ownerKey = key;
+    anchor.__threadId = entry.threadId || null;
+    anchor.__turn = entry.turn || null;
+    anchor.classList.remove('hidden');
+  } else {
+    anchor.replaceChildren();
+    anchor.classList.add('hidden');
+    anchor.__ownerKey = null;
+    anchor.__threadId = null;
+    anchor.__turn = null;
+  }
+}
+
+/// 清空 / 删除会话时彻底释放它名下的待确认卡（不影响其他线程当前挂着的卡）。
+export function releaseConfirmAnchor(threadId = null) {
+  const anchor = $('#ai-confirm-anchor');
+  if (!anchor) return;
+  const pending = anchor.__pending;
+  const key = confirmAnchorKey(threadId);
+  if (pending && typeof pending.delete === 'function') pending.delete(key);
+  if (anchor.__ownerKey === key || (threadId && anchor.__threadId === threadId)) {
+    anchor.replaceChildren();
+    anchor.classList.add('hidden');
+    anchor.__ownerKey = null;
+    anchor.__threadId = null;
+    anchor.__turn = null;
+  }
 }
 
 /// 时间线内容高度：真实浏览器读 scrollHeight，假 DOM 用行高估算，统一以 180px 为阈值。
@@ -586,7 +634,9 @@ export function mountAgentStep(thread, step) {
 // 收口时按 token 收集。比"锚点节点 + 遍历兄弟"稳——DOM 上限裁剪掉旧节点时
 // 锚点可能先被裁掉，token 标记则只影响被裁掉的那些节点。
 function markTurnNode(thread, el) {
-  if (thread?.turnToken && el) el.__turn = thread.turnToken;
+  if (!el || !thread) return;
+  if (thread.turnToken) el.__turn = thread.turnToken;
+  if (thread.id) el.__threadId = thread.id;
 }
 
 // ── 两级渐进披露折叠块（T3 Code 风格）─────────────────────────────────────
@@ -1345,6 +1395,8 @@ export async function flushThreadPersist() {
         // 对话被淘汰 = 它对这些主机的引用消失，必须回收 ailink 连接，
         // 否则池里留下一个没有主人、也永远不会被断开的后台会话。
         clearThreadLinks(victim);
+        releaseConfirmAnchor(evictedId);
+        victim.pendingConfirm = false;
         victim.containerEl?.remove?.();
         state.aiThreads.delete(evictedId);
         if (state.activeThreadId === evictedId) {
@@ -1396,6 +1448,7 @@ export async function loadAiThreadsFromDisk() {
       state.aiThreads.delete(cur.id);
     }
     state.activeThreadId = latest.id;
+    syncConfirmAnchorForActiveThread();
   }
   refreshThreadUi();
   return loaded.length;
@@ -1689,6 +1742,8 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
         toast(`对话已达上限（${limit} 条），已移除较早的「${victim.title || '对话'}」`, 'info');
       }
       clearThreadLinks(victim);
+      releaseConfirmAnchor(victim.id);
+      victim.pendingConfirm = false;
       if (victim.containerEl) victim.containerEl.remove();
       state.aiThreads.delete(victim.id);
       persistThreadsDelete([victim.id]);
@@ -1807,6 +1862,7 @@ export function switchAiThread(threadId) {
   state.activeThreadId = threadId;
   target.unread = false;
   ensureThreadContainer(target);
+  syncConfirmAnchorForActiveThread();
 
   if (box && box.children) {
     for (const child of box.children) {
@@ -1836,6 +1892,8 @@ export function clearCurrentAiThread() {
     setAiBusy(false);
   }
   thread.agentRun?.ctrl.abort();
+  releaseConfirmAnchor(thread.id);
+  thread.pendingConfirm = false;
   thread.history = [];
   thread.entries = [];
   // 清空会话同时清掉上一段的速率/命中率统计:新对话没有请求记录,
@@ -1873,6 +1931,8 @@ export function deleteAiThread(threadId) {
     thread.req = null;
   }
   thread.agentRun?.ctrl.abort();
+  releaseConfirmAnchor(threadId);
+  thread.pendingConfirm = false;
   // 删除对话要连带断开它自己的无头链接;别人引着的池条目由引用计数保留。
   clearThreadLinks(thread);
   if (thread.containerEl) {
@@ -2316,6 +2376,8 @@ function softDeleteThreads(ids, { label = '删除', force = false } = {}) {
       th.req = null;
     }
     th.agentRun?.ctrl.abort();
+    releaseConfirmAnchor(th.id);
+    th.pendingConfirm = false;
     clearThreadLinks(th);
     th.containerEl?.remove?.();
     state.aiThreads.delete(th.id);

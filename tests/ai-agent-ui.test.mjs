@@ -199,7 +199,11 @@ async function setup(extra = {}, { api } = {}) {
     './popover.js': popover,
   }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await ui.evaluate();
-  const adapter = ui.namespace.createAgentAdapter({ mount: (node) => container.append(node), ...extra });
+  const { tagNode, ...adapterOpts } = extra;
+  const adapter = ui.namespace.createAgentAdapter({
+    mount: (node) => { tagNode?.(node); container.append(node); },
+    ...adapterOpts,
+  });
   return { adapter, container, anchor, timers };
 }
 
@@ -270,6 +274,9 @@ test('P6 多机回合步骤行渲染轻量 @host 前缀，并在确认卡支持�
     ],
   });
 
+  assert.equal(anchor.querySelector('.ai-confirm-context-text').textContent,
+    '步骤 #1 · @web-prod-01 systemctl reload nginx',
+    '@host 前缀与命令正文之间必须有空格，不能粘成「@web-prod-01systemctl」');
   const hostBtn = anchor.querySelector('.ai-confirm-host-btn');
   assert.ok(hostBtn, '确认卡挂在底部锚定槽，多台可达范围时渲染目标主机切换按钮');
   assert.match(hostBtn.textContent, /@web-prod-01/);
@@ -501,6 +508,35 @@ test('真实运行态点停止：发 ai:tool-cancel、禁用按钮、状态「�
   assert.equal(stateOf(container).textContent, '正在停止…');
   stop.dispatchEvent({ type: 'click' });
   assert.equal(calls.length, 1, '重复点击不再发取消请求');
+});
+
+// 底部确认卡锚定槽按线程登记：后台线程（isActive=false）只入表不挂槽，结算/中止后释放登记。
+test('确认卡按线程登记：非活动线程不挂槽、结算后清掉登记', async () => {
+  const { adapter, container, anchor } = await setup({
+    hostCount: () => 1,
+    isActive: () => false,
+    tagNode: (node) => { node.__threadId = 'th-bg'; node.__turn = 'tok-bg'; },
+  });
+  const s = step('s-bg');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-bg');
+  const pending = adapter.requestConfirm({ step: s, tier: 'normal', cmd: s.args.cmd });
+  assert.equal(anchor.classList.contains('hidden'), true, '后台线程的确认卡不得挂到当前活动线程的槽位');
+  assert.equal(anchor.children.length, 0, '槽位里不能出现后台线程的卡片');
+  assert.ok(anchor.__pending?.has('th-bg'), '后台线程待确认卡按线程 id 登记保留');
+  const entry = anchor.__pending.get('th-bg');
+  assert.equal(entry.threadId, 'th-bg');
+  assert.equal(entry.nodes.length, 2);
+  const hostCard = container.querySelector('.ai-step-card');
+  assert.equal(hostCard.__anchorKey, 'th-bg');
+  // 直接点登记里保留的卡片主按钮：结算后该线程登记与卡上的锚点引用一起清空
+  entry.nodes[1].querySelector('.primary').dispatchEvent({ type: 'click' });
+  assert.equal((await pending).decision, 'run');
+  assert.equal(anchor.__pending.has('th-bg'), false, '结算后释放该线程登记');
+  assert.equal(hostCard.__anchor, null, '步骤卡不再引用锚定槽');
+  assert.equal(hostCard.__anchorKey, null);
+  assert.equal(anchor.children.length, 0, '结算不触碰/不塞入槽位');
+  assert.equal(anchor.classList.contains('hidden'), true);
 });
 
 // 悬停底色只能画一层。--hover-bg 是半透明 rgba：父行 .ai-step-row:hover 与

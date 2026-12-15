@@ -274,6 +274,15 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     stateText(refs, label, 'muted');
   };
 
+  const stepPreviewSummary = (refs) => {
+    const host = String(refs.hostPrefix?.textContent || '').trim();
+    const box = refs.previewBox;
+    const parts = [...(box?.children || [])].filter((n) => n && n !== refs.hostPrefix).map((n) => String(n.textContent || ''));
+    let body = (parts.length ? parts.join('') : String(box?.textContent || '')).trim();
+    if (host && body.startsWith(host)) body = body.slice(host.length).trim();
+    return [host, body].filter(Boolean).join(' ');
+  };
+
   const attachCard = (refs, card, focusTarget, { context = '', iconName = 'info' } = {}) => {
     refs.card.classList.add('ai-card-awaiting');
     refs.root.dataset.status = 'pending';
@@ -285,13 +294,26 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     ic.setAttribute('aria-hidden', 'true');
     ic.innerHTML = icon(iconName, { size: 12 });
     const txt = el('span', 'ai-confirm-context-text',
-      context || `步骤 #${refs.ordinal || 1} · ${(refs.previewBox?.textContent || '').trim()}`);
+      context || `步骤 #${refs.ordinal || 1} · ${stepPreviewSummary(refs)}`);
     ctx.append(ic, txt);
     ctx.title = txt.textContent;
-    anchor.replaceChildren(ctx, card);
-    anchor.__turn = refs.root.__turn;
-    anchor.classList.remove('hidden');
+    // 按线程登记待确认卡：切会话只挂当前线程那张，切回仍可继续审批，清空/删除时释放。
+    const ownerId = refs.root?.__threadId || null;
+    const key = ownerId || '__global__';
+    if (!(anchor.__pending instanceof Map)) anchor.__pending = new Map();
+    anchor.__pending.set(key, { threadId: ownerId, turn: refs.root?.__turn || null, nodes: [ctx, card] });
     refs.card.__anchor = anchor;
+    refs.card.__anchorKey = key;
+    if (isActive?.() === false) {
+      // 后台线程只登记不挂载：不让它的确认卡串到当前活动线程输入框上方
+      if (!anchor.children?.length) anchor.classList.add('hidden');
+    } else {
+      anchor.replaceChildren(ctx, card);
+      anchor.__ownerKey = key;
+      anchor.__turn = refs.root?.__turn || null;
+      anchor.__threadId = ownerId;
+      anchor.classList.remove('hidden');
+    }
     onGrow?.();
     if (aiPanelFocused()) (focusTarget || card).focus?.();
     if (!isActive?.()) setPending?.(true, true);
@@ -301,12 +323,20 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
   const settleCard = (refs, note, cls = '') => {
     refs.card.replaceChildren(note ? el('div', 'ai-card-done' + (cls ? ' ' + cls : ''), note) : '');
     refs.card.classList.remove('ai-card-awaiting');
-    const anchor = $('#ai-confirm-anchor');
-    if (anchor && refs.card.__anchor === anchor) {
-      anchor.replaceChildren();
-      anchor.classList.add('hidden');
-      anchor.__turn = null;
+    const anchor = refs.card.__anchor || $('#ai-confirm-anchor');
+    if (anchor) {
+      const key = refs.card.__anchorKey || '__global__';
+      anchor.__pending?.delete?.(key);
+      const owns = anchor.__ownerKey != null ? anchor.__ownerKey === key : refs.card.__anchor === anchor;
+      if (owns) {
+        anchor.replaceChildren();
+        anchor.classList.add('hidden');
+        anchor.__ownerKey = null;
+        anchor.__turn = null;
+        anchor.__threadId = null;
+      }
       refs.card.__anchor = null;
+      refs.card.__anchorKey = null;
     }
     refs.root.dataset.status = 'running';
     setPending?.(false);
@@ -496,7 +526,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         refs.panel.hidden = true;
         refs.head.setAttribute('aria-expanded', 'false');
       }
-      if (refs.card.querySelector('.ai-confirm, .ai-sudo') || (refs.card.__anchor && refs.card.__anchor.children.length)) {
+      if (refs.card.querySelector('.ai-confirm, .ai-sudo') || (refs.card.__anchor && refs.card.__anchorKey != null)) {
         settleCard(refs, '');
       }
       onGrow?.();
@@ -696,7 +726,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         // 进入确认态：摘下绑在已失效预检 toolRunId 上的停止按钮与计时器。
         pauseStepForCard(refs, '待确认');
         attachCard(refs, card, tier === 'normal' ? run : card, {
-          context: `步骤 #${refs.ordinal} · ${String(refs.previewBox?.textContent || '').trim()}`,
+          context: `步骤 #${refs.ordinal} · ${stepPreviewSummary(refs)}`,
           iconName: tier === 'danger' ? 'alert' : 'terminal',
         });
         grow();
