@@ -10,7 +10,7 @@ import { planWorkspace, renderWorkspaceTree, syncWorkspaceChrome, tabMinimum, wo
 import { escapeHtml, groupOf } from './hosts.js';
 import { rankItems } from '../shared/palette-match.js';
 import { dropSessionMetrics, renderMonitorBar, renderMonitorDrawer } from './monitor.js';
-import { buildFilePane, initFilePane, createFilePaneState, syncFilePanesForSession } from './sftp.js';
+import { buildFilePane, initFilePane, createFilePaneState, syncFilePanesForSession, syncFilePaneTerminalEntries, syncFilePaneTerminalEntry } from './sftp.js';
 import { RDP_COMBOS, activeRdpPane, buildRdpPane, connectRdpPane, createRdpPaneState, disposeRdpPane, rdpPanesIn, reconnectRdpPane, renderRdpOverlay, sendRdpCombo, setRdpReadOnly, updateRdpStatusbar } from './rdp.js';
 import { confirmTransferInterrupt, revealLocalPath } from './file-transfer.js';
 import { openCastPlayer } from './cast-player.js';
@@ -490,6 +490,40 @@ export function bindTabStrip() {
   syncTabOverflow();
 }
 
+/// 纯文件分屏标签:后台 SSH 会话(headless)没有终端窗格,标签焦点落在文件分屏上。
+/// 状态栏/重连仍以该会话为代言人(activeId 保持指向它),但不碰已释放的 xterm。
+function activateHeadlessSession(s, { focus = false } = {}) {
+  const tab = s && state.tabs.get(s.tabId);
+  if (!s || !tab) return;
+  const changed = state.activeTabId !== tab.id;
+  const selectionChanged = changed || state.activeId !== s.sessionId;
+  setActiveTabId(tab.id);
+  if (tab.zoomPaneId && !tab.panes.has(tab.zoomPaneId)) tab.zoomPaneId = null;
+  else if (changed && state.workspace?.mode !== 'tiled') renderLayout();
+  if (selectionChanged) focusRevision++;
+  state.activeId = s.sessionId;
+  tab.sessionId = s.sessionId;
+  const fp = (tab.zoomPaneId && tab.panes.get(tab.zoomPaneId)?.kind === 'file' ? tab.zoomPaneId : null)
+    || (tab.activePaneId && tab.panes.get(tab.activePaneId)?.kind === 'file' ? tab.activePaneId : null)
+    || [...tab.panes.values()].find((p) => p.kind === 'file')?.id
+    || firstLeafPaneId(tab.layout);
+  if (fp && tab.activePaneId !== fp) tab.activePaneId = fp;
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('nb:active-session'));
+  }
+  syncFocusedPane(tab.id, fp);
+  syncTabChrome();
+  updateStatusbar(s);
+  syncAllPaneStatusBanners();
+  if (selectionChanged) loadSessionLogState(s);
+  renderMonitorBar();
+  syncWebglForVisibility();
+  if (focus && fp) {
+    const el = tab.panes.get(fp)?.el;
+    if (el?.isConnected && !hasOpenModal()) { try { el.focus?.({ preventScroll: true }); } catch { /* ignore */ } }
+  }
+}
+
 /// 切换标签:只挂载目标标签的窗格,其余标签的终端保留在内存中不销毁
 let focusRevision = 0;
 
@@ -504,9 +538,12 @@ export function activateTab(tabId, focus = true) {
   const empty = tab.activePaneId && tab.panes.get(tab.activePaneId);
   if (empty && !empty.sessionId && empty.kind !== 'file') activatePane(tab.id, empty.id, false);
   else {
+    // Headless transport sessions have no pane of their own; a zoomed file pane
+    // must not hide the tab's session from activateTab.
     const session = state.sessions.get(tab.sessionId)
-      || [...state.sessions.values()].find((s) => s.tabId === tab.id && (!tab.zoomPaneId || s.paneId === tab.zoomPaneId));
-    if (session) activateSession(session.sessionId, { focus });
+      || [...state.sessions.values()].find((s) => s.tabId === tab.id && (s.headless || !tab.zoomPaneId || s.paneId === tab.zoomPaneId));
+    if (session?.headless) activateHeadlessSession(session, { focus });
+    else if (session) activateSession(session.sessionId, { focus });
     else activatePane(tab.id, firstLeafPaneId(tab.layout), false);
   }
   // Focus can scroll xterm's textarea to the bottom of an oversized tile. Reveal
@@ -809,11 +846,20 @@ export function togglePaneZoom(paneId, tabId) {
     if (leafCount(tab.layout) <= 1) return toast('当前只有一个窗格,无需放大', 'error');
     tab.zoomPaneId = paneId;
     // Remember a visible local target without changing the active workspace tile.
-    tab.sessionId = pane.sessionId;
-    tab.activePaneId = null;
+    // File panes carry no session: keep the tab's main (possibly headless) session.
+    if (pane.sessionId) {
+      tab.sessionId = pane.sessionId;
+      tab.activePaneId = null;
+    } else if (pane.kind === 'file') {
+      tab.activePaneId = paneId;
+    }
   }
   if (tab.id === state.activeTabId || state.workspace?.mode === 'tiled') renderLayout();
-  if (tab.id === state.activeTabId && tab.zoomPaneId) activateSession(tab.panes.get(tab.zoomPaneId).sessionId, { focus: false });
+  if (tab.id === state.activeTabId && tab.zoomPaneId) {
+    const zoomed = tab.panes.get(tab.zoomPaneId);
+    if (zoomed?.sessionId) activateSession(zoomed.sessionId, { focus: false });
+    else if (zoomed?.kind === 'file') activateFilePane(tab.id, zoomed.id);
+  }
 }
 
 export function rebalanceRatios(node) {
@@ -1430,6 +1476,34 @@ export function splitActive(dir) {
   return runSessionConnection(session);
 }
 
+/// 纯文件分屏标签「打开终端」:为当前标签主机重新开一个终端窗格。
+/// 复用标签里保活的后台 SSH 会话的主机/连接描述;新终端连上后关掉旧 headless
+/// 会话,避免同一主机留下两条 SSH 连接。连接失败则保留旧会话继续供文件分屏使用。
+export async function openTerminalPane(tabId) {
+  const tab = tabId ? state.tabs.get(tabId) : activeTab();
+  if (!tab) return null;
+  const existing = [...tab.panes.values()].find((p) => p.kind !== 'file' && p.kind !== 'rdp');
+  if (existing) {
+    if (existing.sessionId) activateSession(existing.sessionId, { focus: true });
+    else activatePane(tab.id, existing.id, true);
+    return state.sessions.get(existing.sessionId) || null;
+  }
+  const keep = state.sessions.get(tab.sessionId)
+    || [...state.sessions.values()].find((s) => s.tabId === tab.id && s.status === 'connected')
+    || [...state.sessions.values()].find((s) => s.tabId === tab.id);
+  if (!keep) return toast('当前标签没有可复用的主机连接', 'error');
+  const cap = maxPaneCapacity();
+  if (tab.panes.size + 1 > cap) return toast(`当前窗口最多容纳 ${cap} 个分屏窗格`, 'error');
+  const session = createSession({ ...keep.host }, null, tab.id, keep.lastFileDir || keep.remoteCwd || undefined);
+  if (!session) return null;
+  if (keep.connection) session.connection = { ...keep.connection, host: keep.connection.host ? { ...keep.connection.host } : undefined };
+  const connected = await runSessionConnection(session);
+  if (connected && keep !== session && keep.headless && state.sessions.get(keep.sessionId) === keep) {
+    closeSessionNow(keep.sessionId);
+  }
+  return session;
+}
+
 /// 新增文件分屏:文件管理是标签内的分屏之一,与「新增分屏」(终端)完全对称。
 /// 前置(标签内有已连接会话)、容量、布局(活动分屏右侧分割 + 自动整理)同规则;
 /// 不创建会话 —— 传输通道在每次操作提交时解析(见 sftp.js paneSession)。
@@ -1453,6 +1527,7 @@ export function addFilePane(tabId, anchorPaneId) {
   const pane = { id: paneId, kind: 'file', ...createFilePaneState() };
   pane.el = makePaneEl(paneId, tab.id, 'file', pane);
   tab.panes.set(paneId, pane);
+  syncFilePaneTerminalEntry(pane);
   if (!tab.layout) {
     tab.layout = leaf(paneId);
   } else {
@@ -1649,10 +1724,18 @@ export function closeActivePane(targetPaneId, tabId) {
   if (pane.sessionId) { closeSession(pane.sessionId); return; }
   // RDP 桌面 / 文件分屏:先回收自己的资源(后端会话、观察者),再从布局树摘除
   if (pane.kind === 'rdp') disposeRdpPane(pane);
+  const wasFile = pane.kind === 'file';
   // 空窗格:直接从布局树与窗格表摘除
   removePaneFromTab(tab, paneId);
   tab.panes.delete(paneId);
   if (tab.zoomPaneId === paneId) tab.zoomPaneId = null;
+  // 标签最后一个文件分屏关掉后,仅用于保活文件传输的 headless SSH 会话必须真正断开,
+  // 否则连接会泄漏到标签关闭才释放。
+  if (wasFile && ![...tab.panes.values()].some((p) => p.kind === 'file')) {
+    for (const s of [...state.sessions.values()].filter((x) => x.tabId === tab.id && x.headless)) {
+      closeSessionNow(s.sessionId);
+    }
+  }
   const wasFocused = tab.id === state.activeTabId && tab.activePaneId === paneId;
   if (tab.activePaneId === paneId) tab.activePaneId = null;
   reflowIfSplitting(undefined, tab);
@@ -1949,6 +2032,8 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
     }
   }
   tab.panes.get(targetPaneId).sessionId = sessionId;
+  // 标签从纯文件分屏恢复出终端窗格:收起文件工具栏的「打开终端」入口。
+  syncFilePaneTerminalEntries(tab);
   // 走到这里说明"该标签原本没有空窗格"(否则会在上面复用),即刚刚新增了一格。
   // 新格是在活动格旁一刀切出来的,布局随之偏斜;与 splitActive 一致地整理成
   // 等分网格。reflow 内部已调用 renderLayout,故不再重复渲染。
@@ -2263,6 +2348,7 @@ export function activateSession(sessionId, { focus = true } = {}) {
   const s = state.sessions.get(sessionId);
   const tab = s && state.tabs.get(s.tabId);
   if (!s || !tab) return;
+  if (s.headless) return activateHeadlessSession(s, { focus });
   const changed = state.activeTabId !== tab.id;
   const selectionChanged = changed || state.activeId !== sessionId;
   setActiveTabId(tab.id);
@@ -2319,34 +2405,96 @@ export function closeSession(sessionId, opts = {}) {
 function closeSessionNow(sessionId) {
   const s = state.sessions.get(sessionId);
   if (!s) return;
+  const tab = s.tabId ? state.tabs.get(s.tabId) : null;
+  const paneId = s.paneId;
+  const pane = tab && paneId ? tab.panes.get(paneId) : null;
+  // 关闭的是标签内最后一个终端窗格,且还有文件分屏在借用这条连接:只释放前端
+  // xterm/WebGL,保留底层 SSH 会话作为文件传输通道(headless),避免文件分屏跟着
+  // 断链。标签关闭或最后一个文件分屏关闭时会走下面的正常路径真正断开。
+  const hasFilePane = !!tab && [...tab.panes.values()].some((p) => p.kind === 'file');
+  const remainingTermPanes = tab
+    ? [...tab.panes.values()].filter((p) => p.id !== paneId && p.kind !== 'file' && p.kind !== 'rdp')
+    : [];
+  const keepAsTransport = !!tab && !tab.closing && !!pane && !s.headless
+    && s.status === 'connected' && hasFilePane && remainingTermPanes.length === 0;
+  if (keepAsTransport) {
+    void stopSessionLog(sessionId);
+    if (s._paintTimer) { clearInterval(s._paintTimer); s._paintTimer = null; }
+    resetCommandCapture(s);
+    // 先卸 WebGL 并显式 loseContext:term.dispose() 只会摘 canvas,
+    // GL 上下文会滞留在 GPU 进程里不归还(见 attachWebgl 注释)。
+    detachWebgl(s);
+    try { s.term?.dispose(); } catch { /* ignore */ }
+    s.headless = true;
+    s.paneId = null;
+    s.pane = null;
+    pane.sessionId = null;
+    pane.el.innerHTML = '';
+    pane.el.dataset.session = '';
+    removePaneFromTab(tab, paneId);
+    tab.panes.delete(paneId);
+    pane.el.remove?.();
+    if (tab.zoomPaneId === paneId) tab.zoomPaneId = null;
+    if (state.broadcast?.has?.(sessionId)) {
+      state.broadcast.delete(sessionId);
+      if (!state.broadcast.size) setBroadcast(null); else refreshBroadcast();
+    }
+    tab.sessionId = sessionId;
+    const filePane = (tab.activePaneId && tab.panes.get(tab.activePaneId)?.kind === 'file' ? tab.panes.get(tab.activePaneId) : null)
+      || [...tab.panes.values()].find((p) => p.kind === 'file');
+    if (filePane) tab.activePaneId = filePane.id;
+    syncFilePaneTerminalEntries(tab);
+    syncTabChrome();
+    if (tab.id === state.activeTabId || state.workspace?.mode === 'tiled') renderLayout();
+    if (tab.id === state.activeTabId) {
+      state.activeId = sessionId;
+      syncFocusedPane(tab.id, filePane?.id || tab.activePaneId);
+      updateStatusbar(s);
+      syncAllPaneStatusBanners();
+      renderMonitorBar();
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('nb:active-session'));
+      }
+      // 终端窗格已从 DOM 移除:焦点落到文件分屏,断链时无需再点一下就能按 Enter 重连。
+      if (filePane?.el?.isConnected && !hasOpenModal()) {
+        try { filePane.el.focus?.({ preventScroll: true }); } catch { /* ignore */ }
+      }
+    }
+    refreshBroadcast();
+    renderMonitorDrawer();
+    updateWelcome();
+    return;
+  }
   disconnectSession(sessionId);
   void stopSessionLog(sessionId);
   if (s._paintTimer) { clearInterval(s._paintTimer); s._paintTimer = null; }
   resetCommandCapture(s);
-  // 先卸 WebGL 并显式 loseContext:term.dispose() 只会摘 canvas,
-  // GL 上下文会滞留在 GPU 进程里不归还(见 attachWebgl 注释)。
-  detachWebgl(s);
-  s.term.dispose();
+  if (!s.headless) {
+    // 先卸 WebGL 并显式 loseContext:term.dispose() 只会摘 canvas,
+    // GL 上下文会滞留在 GPU 进程里不归还(见 attachWebgl 注释)。
+    detachWebgl(s);
+    try { s.term?.dispose(); } catch { /* ignore */ }
+  }
   // 只在"所属标签"里摘除窗格(可能同时有多个标签各自的分屏)
-  const tab = s.tabId ? state.tabs.get(s.tabId) : null;
-  const pane = tab ? tab.panes.get(s.paneId) : null;
   if (tab && pane) {
     pane.sessionId = null;
     pane.el.innerHTML = '';
     pane.el.dataset.session = '';
     // 用该标签的布局树做摘除(闭包内操作 tab.layout,避免误动当前标签)
-    removePaneFromTab(tab, s.paneId);
-    tab.panes.delete(s.paneId);
+    removePaneFromTab(tab, paneId);
+    tab.panes.delete(paneId);
+    pane.el.remove?.();
   }
   state.broadcast && state.broadcast.delete(sessionId);
   if (!state.broadcast || !state.broadcast.size) setBroadcast(null);
-  if (tab && tab.zoomPaneId === s.paneId) tab.zoomPaneId = null;
+  if (tab && tab.zoomPaneId === paneId) tab.zoomPaneId = null;
   state.metrics.delete(sessionId);
   dropSessionMetrics(sessionId);
   state.sessions.delete(sessionId);
   // 少了一台主机:总览/L2 与页签告警点都要立刻重算(面板关着也无妨,改动很轻)
   renderMonitorDrawer();
   if (tab?.closing) return;
+  if (tab) syncFilePaneTerminalEntries(tab);
   if (tab && tab.layout) reflowIfSplitting(undefined, tab);
   if (tab && tab.sessionId === sessionId) {
     // 该标签的主会话被关闭:改为挂载标签内其余会话,无则保留空标签
@@ -2503,7 +2651,8 @@ export function updateStatusbar(session, error = session?.lastError) {
   if (connected) {
     if (dot) dot.className = 'dot connected';
     if (text) {
-      text.textContent = `已连接 ${label}` + (state.broadcast && state.broadcast.has(session.sessionId) ? ' · 广播中' : '');
+      const fileOnly = session.headless ? ' · 仅文件' : '';
+      text.textContent = `已连接 ${label}${fileOnly}` + (state.broadcast && state.broadcast.has(session.sessionId) ? ' · 广播中' : '');
       text.title = '';
     }
     setBtn(btnRe, false, '已连接');
@@ -3344,6 +3493,9 @@ export function handleSessionStatus({ sessionId, state: status, error, reason, c
     s.everConnected = true;
     s.reconnectAttempt = 0;
     scheduleResizeSync();
+    // 后台/手动重连成功不一定会再收到 ssh:status 事件:在这里主动解除文件分屏
+    // 的 stale 并强制刷新目录(含纯文件分屏的 headless 传输会话)。
+    syncFilePanesForSession(sessionId);
   } else if (status === 'disconnected' || status === 'error' || status === 'exited') {
     hideGhost(s);
     // 日志跟会话走:断开只写标记并显示"已暂停",不停止录制,重连后继续写
@@ -3454,7 +3606,10 @@ export function openTermSearch() {
 export function closeTermSearch() {
   $('#term-search').classList.add('hidden');
   const s = state.sessions.get(state.activeId);
-  if (s) { try { s.search.clearDecorations(); } catch { /* ignore */ } s.term.focus(); }
+  if (s) {
+    try { s.search?.clearDecorations?.(); } catch { /* ignore */ }
+    if (!s.headless) { try { s.term?.focus(); } catch { /* ignore */ } }
+  }
   $('#term-search-count').textContent = '';
 }
 

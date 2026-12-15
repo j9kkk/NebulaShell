@@ -62,6 +62,8 @@ class Element {
     // 行必须是真实子节点:桩不能凭空造,否则 renderFileList 会以为列表里
     // 还有行,「用 scroll 留底值还原滚动位置」的分支永远测不到。
     if (selector.startsWith('.file-row')) return this.children.find((c) => c.classes.has('file-row')) || null;
+    // 「打开终端」入口同样按真实子节点查:显隐切换靠它判断是否已插入。
+    if (selector === '.fp-open-terminal') return this.children.find((c) => c.classes.has('fp-open-terminal')) || null;
     if (!this.elements.has(selector)) this.elements.set(selector, new Element());
     return this.elements.get(selector);
   }
@@ -159,7 +161,11 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>`, ICON_NAMES: ['stub'] },
     '../shared/menu-spec.js': { ctxSections },
     // 历史填入 / 常用命令执行走 feedTrusted(可信输入,与 AI 命令块同一条发送路径)
-    './terminal.js': { writeSessionInput: write, feedTrusted: trusted },
+    './terminal.js': {
+      writeSessionInput: write, feedTrusted: trusted,
+      reconnectSession: async (sessionId) => { calls.push({ channel: 'terminal:reconnect', payload: { sessionId } }); return true; },
+      openTerminalPane: async (tabId) => { calls.push({ channel: 'terminal:openTerminalPane', payload: { tabId } }); return {}; },
+    },
     // file-transfer.js 由 e2e 覆盖真实链路;单测里用记录型桩,断言任务注册发生过
     './file-transfer.js': {
       registerUploadTask: ({ names }) => {
@@ -206,7 +212,19 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
       paneSession: () => null, refreshFilePanesFor: () => {},
     },
   };
-  const module = new vm.SourceTextModule(await readFile(new URL(`../src/modules/${moduleName}.js`, import.meta.url), 'utf8'), { context });
+  const module = new vm.SourceTextModule(await readFile(new URL(`../src/modules/${moduleName}.js`, import.meta.url), 'utf8'), {
+    context,
+    importModuleDynamically: async (specifier) => {
+      const values = imports[specifier];
+      assert.ok(values, `Unexpected dynamic import ${specifier}`);
+      const synthetic = new vm.SyntheticModule(Object.keys(values), function () {
+        for (const [name, value] of Object.entries(values)) this.setExport(name, value);
+      }, { context });
+      await synthetic.link(() => {});
+      await synthetic.evaluate();
+      return synthetic;
+    },
+  });
   await module.link(async (specifier) => {
     const values = imports[specifier];
     assert.ok(values, `Unexpected import ${specifier}`);
@@ -917,4 +935,83 @@ test('task center: batch download accumulates bytes across downloadTree calls an
   assert.match(r.info.textContent, /^3 个文件 · 跳过 1 · 1\.4 KB · 用时 /);
   await r.actions.children[0].click();
   assert.deepEqual(h.calls.filter((c) => c.channel.startsWith('local:')).map((c) => [c.channel, c.payload.path]), [['local:open', '/tmp/dl']]);
+});
+
+/* ---------------- 纯文件分屏断链恢复 / 打开终端入口 ---------------- */
+
+test('纯文件分屏断链:stale 提示条可见且提供重连,恢复后清 stale 并强制刷新目录', async () => {
+  const h = await harness('sftp', { invoke: async (channel) => channel === 'sftp:list' ? { path: '/d', entries: [] } : [] });
+  const s = h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d', stale: true });
+  h.module.buildFilePane(pane);
+  const tab = h.state.tabs.get('tab-a');
+  s.status = 'disconnected';
+  h.module.syncFilePanesForTab(tab);
+  assert.equal(pane.stale, true);
+  assert.match(pane.staleReason, /连接已断开/);
+  assert.equal(pane.statusText, pane.staleReason);
+  const bar = pane.el.querySelector('.file-stale-bar');
+  const text = pane.el.querySelector('.file-stale-text');
+  const btn = pane.el.querySelector('.fp-reconnect');
+  assert.equal(bar.classes.has('hidden'), false, 'stale 提示条必须显示');
+  assert.equal(text.textContent, pane.staleReason);
+
+  // 点「重连」→ 调用 terminal.js reconnectSession(标签主机会话)
+  await btn.fire('click', { preventDefault() {}, stopPropagation() {}, target: btn });
+  await new Promise(setImmediate);
+  assert.ok(h.calls.some((c) => c.channel === 'terminal:reconnect' && c.payload.sessionId === 'a'));
+
+  // 连上后:解除 stale、提示条隐藏、强制刷新目录
+  s.status = 'connected';
+  h.module.syncFilePanesForTab(tab);
+  assert.equal(pane.stale, false);
+  assert.equal(pane.staleReason, '');
+  assert.equal(bar.classes.has('hidden'), true);
+  await new Promise(setImmediate);
+  assert.ok(h.calls.some((c) => c.channel === 'sftp:list' && c.payload.path === '/d' && c.payload.sessionId === 'a'));
+});
+
+test('焦点在文件分屏按 Enter 触发重连;输入框/按钮里的 Enter 不劫持', async () => {
+  const h = await harness('sftp');
+  const s = h.connect('a', '/d');
+  s.status = 'disconnected';
+  const pane = h.mkPane('a', { cwd: '/d', stale: true });
+  h.module.buildFilePane(pane);
+  const key = (target) => ({ key: 'Enter', isComposing: false, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
+    target, preventDefault() {}, stopPropagation() {} });
+
+  // 焦点在窗格/文件列表(非交互元素):Enter 重连
+  await pane.el.fire('keydown', key({ closest: () => null }));
+  await new Promise(setImmediate);
+  assert.ok(h.calls.some((c) => c.channel === 'terminal:reconnect' && c.payload.sessionId === 'a'));
+
+  // 焦点在路径输入框或按钮:保留原生 Enter 行为,不触发重连
+  const before = h.calls.filter((c) => c.channel === 'terminal:reconnect').length;
+  await pane.el.fire('keydown', key({ closest: (sel) => sel.includes('input') ? {} : null }));
+  await pane.el.fire('keydown', key({ closest: (sel) => sel.includes('button') ? {} : null }));
+  await new Promise(setImmediate);
+  assert.equal(h.calls.filter((c) => c.channel === 'terminal:reconnect').length, before);
+});
+
+test('纯文件分屏工具栏提供「打开终端」入口;终端窗格存在时移除入口', async () => {
+  const h = await harness('sftp');
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  h.module.buildFilePane(pane);
+  const tab = h.state.tabs.get('tab-a');
+  h.module.syncFilePaneTerminalEntries(tab);
+  const bar = pane.el.querySelector('.file-toolbar');
+  const btn = bar.querySelector('.fp-open-terminal');
+  assert.ok(btn, '纯文件分屏应出现打开终端按钮');
+  assert.match(btn.className, /\bfp-open-terminal\b/);
+  assert.equal(btn.title, '打开终端');
+
+  await btn.fire('click', { preventDefault() {}, stopPropagation() {}, target: btn });
+  await new Promise(setImmediate);
+  assert.ok(h.calls.some((c) => c.channel === 'terminal:openTerminalPane' && c.payload.tabId === 'tab-a'));
+
+  // 终端窗格出现后:入口自动收起
+  tab.panes.set('term-1', { id: 'term-1', sessionId: 'a', el: new h.Element() });
+  h.module.syncFilePaneTerminalEntries(tab);
+  assert.equal(bar.querySelector('.fp-open-terminal'), null);
 });
