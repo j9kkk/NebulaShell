@@ -80,12 +80,12 @@ test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 
   // 单击语义：connected 必须能断开；disconnected 只能重连，不能误删范围
   assert.match(agentUi, /state === 'disconnected' \|\| state === 'error'\) targetHandlers\.onReconnectHost/,
     '断链/失败行单击 = 重连');
-  assert.match(agentUi, /else if \(state === 'connected'\) targetHandlers\.onDisconnectHost/,
-    'connected 行单击 = 显式断开');
+  assert.match(agentUi, /if \(inScope\) targetHandlers\.onDisconnectHost\?\.\(h\.hostId\);\s*else targetHandlers\.onConnectHost\?\.\(h\.hostId\)/,
+    'connected 行单击：在本轮范围内才显式断开，不在范围则加入本轮范围');
   assert.match(agentUi, /else targetHandlers\.onConnectHost\?\.\(h\.hostId\)/,
     'idle 行单击 = 连接（onConnectHost）');
-  assert.match(agentUi, /if \(state === 'connected'\) targetHandlers\.onDisconnectHost\?\.\(h\.hostId\);\s*else targetHandlers\.onConnectHost/,
-    '悬停动作按钮：连接/断开各自显式路由');
+  assert.match(agentUi, /if \(connectedInScope\) targetHandlers\.onDisconnectHost\?\.\(h\.hostId\);\s*else targetHandlers\.onConnectHost/,
+    '悬停动作按钮：连接/断开各自显式路由（全局已连但不在范围时仍走连接）');
   assert.ok(!/onToggleHost/.test(agentUi), '选择器不再走语义混杂的 onToggleHost（连接绝不误删范围）');
   // 历史对话恢复：scope 内有主机但连接池为空 → 展示态归一化为 disconnected（三处同源）
   assert.match(agentRun, /scopedDisplayLinks/, '底栏与选择器读同一份展示态归一化结果');

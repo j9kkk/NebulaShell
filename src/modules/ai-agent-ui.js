@@ -1472,8 +1472,12 @@ function createHostRow(h, { isSearch = false } = {}) {
   else if (state === 'disconnected' || state === 'error') row.setAttribute('aria-label', `${h.name || h.hostId}，${state === 'error' ? '连接失败' : '已断开'}，回车重连`);
 
   const name = h.name || h.hostId;
+  // in-scope 且已连接才显示/执行「断开」；全局链路还连着但不在本对话范围里
+  // （例如新建对话后旧对话仍持有连接）时，点该行应把主机加入本对话范围。
+  const inScope = !!h.checked;
+  const connectedInScope = state === 'connected' && inScope;
   const clickHint = state === 'disconnected' ? '单击重连，双击仅用这一台'
-    : state === 'connected' ? '单击断开，双击仅用这一台'
+    : connectedInScope ? '单击断开，双击仅用这一台'
       : '单击连接，双击仅用这一台';
   row.title = deny
     ? `${name}：已禁止 AI 访问`
@@ -1543,14 +1547,14 @@ function createHostRow(h, { isSearch = false } = {}) {
 
   // 悬停主动作：只有 idle（连接）与 connected（断开）两态有；connecting / disconnecting /
   // error / disconnected / deny 一律不渲染，彻底排除「按钮压在文字上」的可能。
-  const act = (state === 'idle' || state === 'connected') ? btn(state === 'connected' ? '断开' : '连接', 'ai-pick-row-act') : null;
+  const act = (state === 'idle' || state === 'connected') ? btn(connectedInScope ? '断开' : '连接', 'ai-pick-row-act') : null;
   if (act) {
-    act.dataset.hostAct = state === 'connected' ? 'disconnect' : 'connect';
-    act.title = state === 'connected' ? `断开 ${name} 的 AI 连接` : `为 ${name} 建立 AI 连接并加入范围`;
+    act.dataset.hostAct = connectedInScope ? 'disconnect' : 'connect';
+    act.title = connectedInScope ? `断开 ${name} 的 AI 连接` : `为 ${name} 建立 AI 连接并加入范围`;
     act.tabIndex = -1;
     act.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (state === 'connected') targetHandlers.onDisconnectHost?.(h.hostId);
+      if (connectedInScope) targetHandlers.onDisconnectHost?.(h.hostId);
       else targetHandlers.onConnectHost?.(h.hostId);
     });
   }
@@ -1567,8 +1571,10 @@ function createHostRow(h, { isSearch = false } = {}) {
     if (deny) return;
     if (state === 'connecting' || state === 'disconnecting') return;
     if (state === 'disconnected' || state === 'error') targetHandlers.onReconnectHost?.(h.hostId);
-    else if (state === 'connected') targetHandlers.onDisconnectHost?.(h.hostId);
-    else targetHandlers.onConnectHost?.(h.hostId);
+    else if (state === 'connected') {
+      if (inScope) targetHandlers.onDisconnectHost?.(h.hostId);
+      else targetHandlers.onConnectHost?.(h.hostId);
+    } else targetHandlers.onConnectHost?.(h.hostId);
   });
   row.addEventListener('dblclick', (e) => {
     e.preventDefault?.();

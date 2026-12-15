@@ -1658,7 +1658,11 @@ async function main() {
   await evalJs(`window.__nbTest.runCommand('app.about'); return 1`);
   await waitEval(`window.__nbTest.about().open`, 'true', 10000);
   const about = asObj(await evalJs(`return JSON.stringify(window.__nbTest.about())`));
-  check('T2 欢迎页 + 关于弹窗显示版本号', about.version === `v${APP_VERSION}` && !!about.platform, JSON.stringify(about));
+  const aboutVer = String(about.version || '');
+  const aboutVerPrefix = `v${APP_VERSION} · `;
+  const aboutVerOk = aboutVer.startsWith(aboutVerPrefix)
+    && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(aboutVer.slice(aboutVerPrefix.length));
+  check('T2 欢迎页 + 关于弹窗显示版本号', aboutVerOk && !!about.platform, JSON.stringify(about));
   await evalJs(`document.querySelector('#btn-about-close').click(); return 1`);
   const footer = asObj(await evalJs(`return JSON.stringify(window.__nbTest.footer())`));
   check(

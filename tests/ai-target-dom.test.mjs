@@ -641,3 +641,42 @@ test('历史断链主机：胶囊带 ↻/×、「全部重连」可用且重连�
   assert.equal(stillBusy.disabled, true);
   assert.equal(stillBusy.textContent, '重连中…');
 });
+
+test('全局已连接但不在本轮范围：行显示「连接」并点击走 onConnectHost，不误走断开空转', async () => {
+  const { ui, root } = await mountUi();
+  let connectedHost = null;
+  let disconnectedHost = null;
+  let reconnected = null;
+  const handlers = {
+    onConnectHost: (id) => { connectedHost = id; },
+    onDisconnectHost: (id) => { disconnectedHost = id; },
+    onSelectOnlyHost: () => {},
+    onClearHosts: () => {},
+    onReconnectHost: (id) => { reconnected = id; },
+    onReconnectAllHosts: async () => {},
+    onDirAction: () => {},
+    onToggleFolderExpand: () => {},
+    onSelectSearchResults: () => {},
+    onClearSearch: () => {},
+  };
+  const hosts = [
+    row('h9', 'shared-09', { checked: false, linkState: 'connected', latencyMs: 12 }),
+  ];
+  const groups = [{
+    name: '生产环境', keys: ['h9'], hosts, totalCount: 1, selectedCount: 0,
+    connectedCount: 1, pickableCount: 1, allConnected: true, action: 'disconnect', expanded: true,
+  }];
+  ui.renderTargetMenu({ scope: [], scopeCount: 0, totalCount: 1, query: '', hosts, groups }, handlers);
+
+  const r = root.querySelector('.ai-pick-host-v2[data-host-id="h9"]');
+  const act = r.querySelector('.ai-pick-row-act');
+  assert.equal(act.textContent, '连接', '不在本轮范围时主动作是「连接」而不是「断开」');
+  act.click();
+  assert.equal(connectedHost, 'h9', '悬停「连接」走 onConnectHost');
+  assert.equal(disconnectedHost, null);
+  connectedHost = null;
+  r.click();
+  assert.equal(connectedHost, 'h9', '单击整行也走 onConnectHost 加入本轮范围');
+  assert.equal(disconnectedHost, null);
+  assert.equal(reconnected, null);
+});
