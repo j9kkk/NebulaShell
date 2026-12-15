@@ -138,6 +138,19 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     matchAction = () => false;
     activeRdpPane = () => null;
     setRdpReadOnly = () => {};
+    activeVncPane = () => null;
+    setVncReadOnly = () => {};
+    vncPanesIn = () => [];
+    MAC_VNC_SHORTCUTS = [];
+    createVncPaneState = () => ({});
+    buildVncPane = () => {};
+    connectVncPane = async () => {};
+    disposeVncPane = (paneObj) => { globalThis.__disposedDesktop.push(['vnc', paneObj?.id]); };
+    disposeRdpPane = (paneObj) => { globalThis.__disposedDesktop.push(['rdp', paneObj?.id]); };
+    globalThis.__disposedDesktop = [];
+    reconnectVncPane = async () => {};
+    updateVncStatusbar = () => {};
+    sendVncShortcut = () => {};
     followFilePanel = () => {};
     dropSessionView = () => {};
     syncActiveSessionView = () => {};
@@ -179,6 +192,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
   return { ...context.subject, state, tab, calls, timers, notices, closedTabs, confirmations, elements, reveals, addSession, paneElement,
     drawerRenders,
     __buildFilePaneCalls: context.__buildFilePaneCalls,
+    disposedDesktop: context.__disposedDesktop,
     setModal: (value) => modal = value, setPassword: (value) => password = value,
     setConfirm: (value) => confirm = value,
     setAPI: (fn) => implementation = fn,
@@ -1758,4 +1772,61 @@ test('纯文件分屏放大后切换标签再切回:tab.sessionId 保留,headles
   h.state.activeId = sb.sessionId;
   h.activateTab(h.tab.id, false);
   assert.equal(h.state.activeId, s.sessionId, 'headless 会话不受 zoomPaneId 过滤');
+});
+
+/* ---------------- VNC/RDP 桌面窗格:聚焦切屏与分屏关闭(R1 回归) ---------------- */
+
+function addMockDesktopPane(h, tab, kind, sessionId) {
+  const id = `${kind}-${tab.panes.size + 1}`;
+  const el = h.paneElement();
+  const surface = { focusCount: 0, focus() { this.focusCount++; } };
+  const pane = { id, kind, el, surface, sessionId, phase: sessionId ? 'connected' : 'idle',
+    host: { id: 'host-mac', host: 'mac.local', port: 5900 }, pressedKeys: new Set() };
+  tab.panes.set(id, pane);
+  const leaf = { type: 'leaf', paneId: id };
+  tab.layout = tab.layout ? { type: 'h', ratio: 0.5, a: tab.layout, b: leaf } : leaf;
+  return pane;
+}
+
+test('已连接 VNC 桌面窗格:activatePane/activateTab 走桌面焦点,不被 pane.sessionId 误路由进 SSH', () => {
+  const h = harness(), s = h.addSession();
+  s.status = 'connected';
+  const tabV = { id: 'tab-v', el: h.paneElement(), panes: new Map(), layout: null };
+  h.state.tabs.set(tabV.id, tabV);
+  const vncPane = addMockDesktopPane(h, tabV, 'vnc', 'vnc-s1');
+  h.state.activeTabId = h.tab.id;
+  h.state.activeId = s.sessionId;
+
+  // 点击分屏 VNC 窗格标题栏:焦点落到画布,activeId 清空(不把桌面 sessionId 当 SSH 会话)
+  h.activatePane(tabV.id, vncPane.id, true);
+  assert.equal(h.state.activeTabId, tabV.id);
+  assert.equal(tabV.activePaneId, vncPane.id);
+  assert.equal(h.state.activeId, null);
+  assert.equal(vncPane.surface.focusCount, 1, '焦点显式落到 VNC 画布');
+
+  // 切去 SSH 标签再切回 VNC 标签:仍激活 VNC 窗格而不是找不到会话直接 return
+  h.activateTab(h.tab.id, false);
+  assert.equal(h.state.activeTabId, h.tab.id);
+  assert.equal(h.state.activeId, s.sessionId);
+  h.activateTab(tabV.id, false);
+  assert.equal(h.state.activeTabId, tabV.id);
+  assert.equal(tabV.activePaneId, vncPane.id, '切回标签后 VNC 窗格仍是活动窗格');
+  assert.equal(h.state.activeId, null);
+});
+
+test('关闭分屏中的已连接 VNC/RDP 窗格:走 disposeDesktopPane 摘除,不被 SSH closeSession 吞掉', () => {
+  for (const kind of ['vnc', 'rdp']) {
+    const h = harness(), s = h.addSession();
+    s.status = 'connected';
+    const desktop = addMockDesktopPane(h, h.tab, kind, `${kind}-s1`);
+    h.tab.activePaneId = desktop.id;
+    h.state.activeId = null;
+    assert.equal(h.tab.panes.size, 2);
+    h.closeActivePane(desktop.id, h.tab.id);
+    assert.equal(h.tab.panes.has(desktop.id), false, `${kind} 窗格已从标签摘除`);
+    assert.equal(h.tab.panes.size, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.disposedDesktop)), [[kind, desktop.id]], '先回收桌面窗格的后端会话再摘除');
+    assert.equal(h.state.sessions.has(s.sessionId), true, 'SSH 会话不受影响');
+    assert.equal(h.calls.some((c) => c.name === 'ssh:disconnect'), false, '不误伤 SSH 会话');
+  }
 });

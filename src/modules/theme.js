@@ -456,7 +456,7 @@ export function applyTermTheme(colors, stateRef = state) {
   const bg = colors && colors.background;
   const paintPane = (pane) => {
     if (!bg || !pane || !pane.style) return;
-    if (pane.classList && (pane.classList.contains('file-pane') || pane.classList.contains('rdp-pane'))) return;
+    if (pane.classList && (pane.classList.contains('file-pane') || pane.classList.contains('rdp-pane') || pane.classList.contains('vnc-pane'))) return;
     pane.style.background = bg;
   };
   if (stateRef && stateRef.sessions) {

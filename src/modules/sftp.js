@@ -81,7 +81,7 @@ function ownerOf(pane) {
 }
 
 function tabHasTerminalPane(tab) {
-  return !!tab && [...tab.panes.values()].some((p) => p.kind !== 'file' && p.kind !== 'rdp');
+  return !!tab && [...tab.panes.values()].some((p) => p.kind !== 'file' && p.kind !== 'rdp' && p.kind !== 'vnc');
 }
 
 /// 纯文件分屏(标签内没有终端窗格)时,在文件工具栏提供「打开终端」入口。

@@ -201,16 +201,102 @@ test('VNC 选中:提示条显示、VNC 区块可见、SSH 专属行收起', asyn
   assert.equal($('#rdp-advanced').classList.contains('hidden'), true);
 });
 
-test('保存 VNC 主机被拦截:不进 hosts:save,弹窗不关,横幅给明确原因', async () => {
+test('保存 VNC 主机:解除拦截,进 hosts:save 且携带全部 VNC 字段', async () => {
   const { $, hosts, calls, toasted } = await fixture();
   $('#host-protocol').value = 'vnc';
   $('#host-host').value = 'mac-studio.local';
   $('#host-port').value = '5900';
+  $('#host-name').value = 'Mac Studio';
+  $('#host-username').value = 'macos';
+  $('#host-password').value = 'secret';
+  $('#host-auth').value = 'password';
+  $('#vnc-auth').value = 'vnc-password';
+  $('#vnc-ssh-tunnel').checked = true;
+  $('#vnc-quality').value = 'high';
+  $('#vnc-color-depth').value = '16';
+  $('#vnc-clipboard').checked = false;
+  $('#vnc-view-only').checked = true;
+  $('#vnc-scale-fit').checked = false;
+  $('#vnc-retina').checked = false;
+  await hosts.saveHostModal();
+  const saved = calls.filter((c) => c.channel === 'hosts:save');
+  assert.equal(saved.length, 1);
+  const p = saved[0].payload;
+  assert.equal(p.protocol, 'vnc');
+  assert.equal(p.port, 5900);
+  assert.equal(p.domain, '');
+  assert.equal(p.initcmd, '');
+  assert.equal(p.authType, 'password');
+  assert.equal(p.vncAuth, 'vnc-password');
+  assert.equal(p.username, '', 'VNC 密码模式不写用户名');
+  assert.equal(p.vncSshTunnel, true);
+  assert.equal(p.vncQuality, 'high');
+  assert.equal(p.vncColorDepth, 16);
+  assert.equal(p.vncClipboard, false);
+  assert.equal(p.vncViewOnly, true);
+  assert.equal(p.vncScaleFit, false);
+  assert.equal(p.vncRetina, false);
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), true);
+});
+
+test('VNC 密码模式允许用户名为空;ARD 模式回填默认 macos', async () => {
+  const { $, hosts, calls } = await fixture();
+  $('#host-protocol').value = 'vnc';
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  $('#vnc-auth').value = 'vnc-password';
+  $('#host-username').value = '   ';
+  $('#host-password').value = 'pw';
+  await hosts.saveHostModal();
+  let p = calls.filter((c) => c.channel === 'hosts:save').at(-1).payload;
+  assert.equal(p.username, '');
+  assert.equal(p.vncAuth, 'vnc-password');
+
+  $('#vnc-auth').value = 'ard';
+  $('#host-username').value = '   ';
+  $('#host-password').value = '';
+  $('#host-id').value = 'h1';
+  await hosts.saveHostModal();
+  p = calls.filter((c) => c.channel === 'hosts:save').at(-1).payload;
+  assert.equal(p.username, 'macos');
+  assert.equal(p.vncAuth, 'ard');
+});
+
+test('VNC ARD 凭据 64 字节校验:用户名/密码超长拦在保存前', async () => {
+  const { $, hosts, calls } = await fixture();
+  // 纯函数边界:64 字节通过,65 字节(含中文按 3 字节/字)拦截
+  assert.equal(hosts.utf8ByteLength('a'.repeat(64)), 64);
+  assert.equal(hosts.utf8ByteLength('中'.repeat(22)), 66);
+  assert.equal(hosts.vncArdCredentialErrors({ authMode: 'vnc-password', username: 'a'.repeat(99) }).length, 0);
+  assert.equal(hosts.vncArdCredentialErrors({ authMode: 'ard', username: 'a'.repeat(64) }).length, 0);
+  assert.equal(hosts.vncArdCredentialErrors({ authMode: 'ard', username: 'a'.repeat(65) }).map((e) => e.field).join(), 'username');
+  assert.equal(hosts.vncArdCredentialErrors({ authMode: 'ard', username: 'macos', password: '中'.repeat(22) }).map((e) => e.field).join(), 'password');
+
+  // 表单路径:超长不进 hosts:save,横幅明确写 64 字节
+  $('#host-protocol').value = 'vnc';
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  $('#vnc-auth').value = 'ard';
+  $('#host-username').value = 'a'.repeat(65);
+  $('#host-password').value = 'ok';
   await hosts.saveHostModal();
   assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
   assert.equal($('#host-form-error-banner').classList.contains('hidden'), false);
-  assert.match($('#host-form-error-text').textContent, /VNC 远程桌面正在接入中/);
-  assert.equal(toasted.at(-1).type, 'error');
+  assert.match($('#host-form-error-text').textContent, /64 字节/);
+});
+
+test('VNC 勾选 SSH 隧道后隐藏直连安全提示条', async () => {
+  const { $, hosts } = await fixture();
+  $('#host-protocol').value = 'vnc';
+  $('#vnc-ssh-tunnel').checked = false;
+  hosts.toggleProtocolRows();
+  assert.equal($('#row-vnc-notice').classList.contains('hidden'), false);
+  $('#vnc-ssh-tunnel').checked = true;
+  hosts.toggleProtocolRows();
+  assert.equal($('#row-vnc-notice').classList.contains('hidden'), true);
+  $('#host-protocol').value = 'ssh';
+  hosts.toggleProtocolRows();
+  assert.equal($('#row-vnc-notice').classList.contains('hidden'), true);
 });
 
 test('校验失败:字段内联错误 + 总览条 + 焦点送达首个错误字段', async () => {
@@ -422,4 +508,76 @@ test('端口错误:窄列内联短文案 1–65535,总览条保留完整句', as
   await hosts.saveHostModal();
   assert.equal(msg.textContent, '1–65535');
   assert.match($('#host-form-error-text').textContent, /端口须为 1–65535 的整数/);
+});
+
+/* ---------------- R1 回归:VNC 保存解禁、ARD 内联报错与空用户名地址 ---------------- */
+
+function wireErrorField($, selector) {
+  const box = $(selector);
+  const msg = new Element();
+  msg.className = 'field-error-text';
+  box.appendChild(msg);
+  const input = new Element();
+  input.tag = 'input';
+  box.appendChild(input);
+  return { box, msg };
+}
+
+test('VNC ARD 64B 报错走字段内联红字 + has-error 红框,切换认证方式清空残留报错', async () => {
+  const { $, hosts, calls } = await fixture();
+  const userField = wireErrorField($, '#field-username');
+  const passField = wireErrorField($, '#field-password');
+  $('#host-protocol').value = 'vnc';
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  $('#vnc-auth').value = 'ard';
+  $('#host-username').value = 'a'.repeat(65);
+  $('#host-password').value = 'ok';
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal(userField.box.classList.contains('has-error'), true, '用户名字段红框走全局 .field-stack.has-error');
+  assert.equal(userField.msg.textContent, '用户名须 ≤ 64 字节', '内联短文案,不把整句塞进窄列');
+  assert.equal(passField.box.classList.contains('has-error'), false);
+  // 切换认证方式:残留报错立即清空
+  hosts.setVncAuthMode('vnc-password');
+  assert.equal(userField.box.classList.contains('has-error'), false);
+  assert.equal(userField.msg.textContent, '');
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), true);
+
+  // 密码超长:密码字段内联红字
+  hosts.setVncAuthMode('ard');
+  $('#host-username').value = 'macos';
+  $('#host-password').value = '中'.repeat(22);
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal(passField.box.classList.contains('has-error'), true);
+  assert.equal(passField.msg.textContent, '密码须 ≤ 64 字节');
+  assert.match($('#host-form-error-text').textContent, /密码超过 64 字节/);
+});
+
+test('SSH 私钥态切到 VNC 后保存:强制 authType=password、initcmd 置空,不再被私钥校验拦截', async () => {
+  const { $, hosts, calls, toasted } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-auth').value = 'key';
+  $('#host-initcmd').value = 'echo hi';
+  hosts.setHostProtocol('vnc');
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  $('#host-username').value = 'macos';
+  $('#host-password').value = 'secret';
+  $('#vnc-auth').value = 'ard';
+  await hosts.saveHostModal();
+  const saves = calls.filter((c) => c.channel === 'hosts:save');
+  assert.equal(saves.length, 1, '切到 VNC 后必须能保存');
+  assert.equal(saves[0].payload.protocol, 'vnc');
+  assert.equal(saves[0].payload.authType, 'password');
+  assert.equal(saves[0].payload.initcmd, '');
+  assert.equal(toasted.some((t) => /私钥/.test(t.msg)), false, '不再被私钥校验拦截');
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), true);
+});
+
+test('空用户名地址显示:VNC 密码模式主机不出现前导 @', async () => {
+  const { hosts } = await fixture();
+  assert.equal(hosts.hostAddressLabel({ username: '', host: '192.168.31.51', port: 5900 }), '192.168.31.51:5900');
+  assert.equal(hosts.hostAddressLabel({ username: 'macos', host: '192.168.31.51', port: 5900 }), 'macos@192.168.31.51:5900');
 });

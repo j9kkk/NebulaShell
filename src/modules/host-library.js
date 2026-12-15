@@ -389,14 +389,16 @@ export function renderLibrary() {
     const isFav = fav.has(h.id);
     const needCred = !h.hasPassword && !h.hasKey;
     const port = Number(h.port) || 22;
+    // VNC 密码模式没有用户名:显示 - 而不是误标成 root
+    const userLabel = h.username || (h.protocol === 'vnc' ? '-' : 'root');
     const tags = (h.tags || []).map((t) => `<span class="hl-tag">${escapeHtml(t)}</span>`).join('');
     tr.innerHTML = `
       <td class="hl-c-h"><span class="hl-grip" title="拖动调整顺序">${icon('gripVertical', { size: 12 })}</span></td>
       <td class="hl-c-chk"><span class="hl-box${selected.has(h.id) ? ' on' : ''}">${
         selected.has(h.id) ? icon('check', { size: 9 }) : ''
       }</span></td>
-      <td class="hl-c-name" title="${escapeHtml(h.name || '')}">${escapeHtml(h.name || h.host)}${h.protocol === 'rdp' ? '<span class="proto-badge rdp">RDP</span>' : ''}</td>
-      <td class="hl-c-user">${escapeHtml(h.username || 'root')}</td>
+      <td class="hl-c-name" title="${escapeHtml(h.name || '')}">${escapeHtml(h.name || h.host)}${h.protocol === 'rdp' ? '<span class="proto-badge rdp">RDP</span>' : ''}${h.protocol === 'vnc' ? '<span class="proto-badge vnc">VNC</span>' : ''}</td>
+      <td class="hl-c-user">${escapeHtml(userLabel)}</td>
       <td class="hl-c-addr" title="${escapeHtml(h.host)}:${port}">${escapeHtml(h.host)}<span class="hl-port">:${port}</span></td>
       <td class="hl-c-grp" title="${escapeHtml(groupOf(h))}">${escapeHtml(groupOf(h))}</td>
       <td class="hl-c-tags">${tags}</td>

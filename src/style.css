@@ -4889,7 +4889,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   transform: scale(1);
 }
 
-/* VNC 未落地后端的显式提示条(选中 VNC 时出现,保存被拦截) */
+/* VNC 直连安全 / ASCII 剪贴板提示条:仅未勾选 SSH 隧道时显示,开了隧道即隐藏 */
 #modal-host .host-proto-notice {
   display: flex;
   align-items: center;
@@ -7303,7 +7303,8 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
   .term-pane.pane-rec::after,
   .term-pane.pane-rec .pane-rec-badge { animation: none; opacity: 0.85; }
   .fp-task-bar.is-running > i { animation: none; }
-  .rdp-radar > span { animation: none; opacity: 0.5; }
+  .rdp-radar > span,
+  .vnc-radar > span { animation: none; opacity: 0.5; }
 }
 
 /* ===== 主机库弹窗(百台级批量管理) ===== */
@@ -8264,7 +8265,8 @@ body.platform-darwin .tb-traffic { order: -2; }
 /* ─────────── 远程桌面(RDP)窗格 ───────────
    .pane-toolbar 与文件分屏不同:RDP 画布是满格内容,工具条按全局规则悬浮在
    右上角(多窗格时才出现,单窗格整条隐匿)。画布本身铺满窗格,不留内边距。 */
-.term-pane.rdp-pane {
+.term-pane.rdp-pane,
+.term-pane.vnc-pane {
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -8272,7 +8274,7 @@ body.platform-darwin .tb-traffic { order: -2; }
   background: var(--field);
 }
 /* 标题行:高度与标签栏一致(--tabbar-h),✕⤢ 落在行尾;不覆盖远端画面 */
-.rdp-bar {
+:is(.rdp-bar, .vnc-bar) {
   display: flex;
   flex: none;
   align-items: center;
@@ -8282,7 +8284,7 @@ body.platform-darwin .tb-traffic { order: -2; }
   background: var(--panel);
   border-bottom: 1px solid var(--border-subtle);
 }
-.rdp-bar-title {
+:is(.rdp-bar-title, .vnc-bar-title) {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -8292,7 +8294,7 @@ body.platform-darwin .tb-traffic { order: -2; }
   font-weight: 600;
   color: var(--text);
 }
-.rdp-bar-addr {
+:is(.rdp-bar-addr, .vnc-bar-addr) {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -8301,18 +8303,18 @@ body.platform-darwin .tb-traffic { order: -2; }
   font-size: var(--fs-xs);
   color: var(--muted);
 }
-.rdp-bar-state {
+:is(.rdp-bar-state, .vnc-bar-state) {
   flex: none;
   font-size: var(--fs-xs);
   color: var(--muted);
 }
-.rdp-bar-state[data-phase="connected"] { color: var(--accent2); }
-.rdp-bar-state[data-phase="connecting"],
-.rdp-bar-state[data-phase="cert"] { color: var(--warn); }
-.rdp-bar-state[data-phase="down"] { color: var(--danger); }
-.rdp-bar .pane-toolbar { position: static; flex: none; margin-left: auto; gap: 4px; pointer-events: auto; }
-.rdp-bar .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
-.rdp-surface {
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="connected"] { color: var(--accent2); }
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="connecting"],
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="cert"] { color: var(--warn); }
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="down"] { color: var(--danger); }
+:is(.rdp-bar, .vnc-bar) .pane-toolbar { position: static; flex: none; margin-left: auto; gap: 4px; pointer-events: auto; }
+:is(.rdp-bar, .vnc-bar) .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
+:is(.rdp-surface, .vnc-surface) {
   position: relative;
   flex: 1;
   min-height: 0;
@@ -8321,15 +8323,15 @@ body.platform-darwin .tb-traffic { order: -2; }
   overflow: hidden;
   cursor: default;
 }
-.rdp-surface:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
-.rdp-canvas { display: block; width: 100%; height: 100%; }
+:is(.rdp-surface, .vnc-surface):focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
+:is(.rdp-canvas, .vnc-canvas) { display: block; width: 100%; height: 100%; }
 /* 光标由前端画:remote = 用服务端下发的形状(--rdp-cursor 由 JS 以 PNG dataURL 写入),
    local = 系统箭头,hidden = 不显示。三个图层都吃同一个变量,免得叠出双鼠标。 */
-.rdp-surface[data-pointer],
-.rdp-surface[data-pointer] .rdp-canvas,
-.rdp-surface[data-pointer] .rdp-overlay { cursor: var(--rdp-cursor, auto); }
+:is(.rdp-surface, .vnc-surface)[data-pointer],
+:is(.rdp-surface, .vnc-surface)[data-pointer] :is(.rdp-canvas, .vnc-canvas),
+:is(.rdp-surface, .vnc-surface)[data-pointer] :is(.rdp-overlay, .vnc-overlay) { cursor: var(--rdp-cursor, auto); }
 /* 浮层只盖画面,不吃键鼠事件;卡片自己再收回事件 */
-.rdp-overlay {
+:is(.rdp-overlay, .vnc-overlay) {
   position: absolute;
   inset: 0;
   display: none;
@@ -8339,10 +8341,10 @@ body.platform-darwin .tb-traffic { order: -2; }
   background: var(--modal-backdrop);
   pointer-events: none;
 }
-.rdp-overlay:not([data-state="connected"]) { display: flex; }
-.rdp-overlay[data-state="connecting"] { background: var(--modal-backdrop-stack); }
+:is(.rdp-overlay, .vnc-overlay):not([data-state="connected"]) { display: flex; }
+:is(.rdp-overlay, .vnc-overlay)[data-state="connecting"] { background: var(--modal-backdrop-stack); }
 
-.rdp-card {
+:is(.rdp-card, .vnc-card) {
   pointer-events: auto;
   display: flex;
   flex-direction: column;
@@ -8355,7 +8357,7 @@ body.platform-darwin .tb-traffic { order: -2; }
   border-radius: var(--radius);
   box-shadow: var(--card-shadow);
 }
-.rdp-card-title {
+:is(.rdp-card-title, .vnc-card-title) {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -8363,9 +8365,9 @@ body.platform-darwin .tb-traffic { order: -2; }
   font-weight: 600;
   color: var(--text);
 }
-.rdp-card-title svg { flex: none; width: 16px; height: 16px; color: var(--warn); }
-.rdp-card-sub { font-size: var(--fs-sm); color: var(--muted); }
-.rdp-chain {
+:is(.rdp-card-title, .vnc-card-title) svg { flex: none; width: 16px; height: 16px; color: var(--warn); }
+:is(.rdp-card-sub, .vnc-card-sub) { font-size: var(--fs-sm); color: var(--muted); }
+:is(.rdp-chain, .vnc-chain) {
   font-size: var(--fs-xs);
   color: var(--muted);
   padding: 6px 8px;
@@ -8406,25 +8408,25 @@ body.platform-darwin .tb-traffic { order: -2; }
 .rdp-cert-meta dt { color: var(--muted); }
 .rdp-cert-meta dd { margin: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rdp-card-note { font-size: var(--fs-sm); color: var(--muted); }
-.rdp-card-err {
+:is(.rdp-card-err, .vnc-card-err) {
   font-size: var(--fs-sm);
   color: var(--danger);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.rdp-card-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.rdp-card-actions .btn { min-width: 84px; }
-.rdp-card-btn { align-self: center; }
+:is(.rdp-card-actions, .vnc-card-actions) { display: flex; justify-content: flex-end; gap: 8px; }
+:is(.rdp-card-actions, .vnc-card-actions) .btn { min-width: 84px; }
+:is(.rdp-card-btn, .vnc-card-btn) { align-self: center; }
 
 /* 连接中的雷达环:三层同心圆错相位扩散,只用 transform/opacity,不碰布局 */
-.rdp-radar {
+:is(.rdp-radar, .vnc-radar) {
   position: relative;
   width: 44px;
   height: 44px;
   align-self: center;
   margin: 2px 0 4px;
 }
-.rdp-radar > span {
+:is(.rdp-radar, .vnc-radar) > span {
   position: absolute;
   inset: 0;
   border: 1px solid var(--accent);
@@ -8432,8 +8434,8 @@ body.platform-darwin .tb-traffic { order: -2; }
   opacity: 0;
   animation: rdp-radar 2.1s ease-out infinite;
 }
-.rdp-radar > span:nth-child(2) { animation-delay: 0.7s; }
-.rdp-radar > span:nth-child(3) { animation-delay: 1.4s; }
+:is(.rdp-radar, .vnc-radar) > span:nth-child(2) { animation-delay: 0.7s; }
+:is(.rdp-radar, .vnc-radar) > span:nth-child(3) { animation-delay: 1.4s; }
 @keyframes rdp-radar {
   0% { transform: scale(0.28); opacity: 0.85; }
   100% { transform: scale(1); opacity: 0; }
@@ -8459,6 +8461,12 @@ body.platform-darwin .tb-traffic { order: -2; }
   flex: none;
 }
 .proto-badge.rdp { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.proto-badge.vnc { color: var(--accent2); border-color: color-mix(in srgb, var(--accent2) 45%, transparent); }
+
+/* VNC 专属:关闭「自适应窗口缩放」时画布 1:1 撑开(尺寸由 JS 按桌面写内联样式),超出滚动 */
+.vnc-surface.is-native { overflow: auto; }
+.vnc-surface.is-native .vnc-canvas { margin: 0 auto; }
+.vnc-shortcut-btn { flex: none; }
 
 /* 协议分段控件的滑块位移:与认证方式(第二档 = key)同一套机制 */
 .segmented-slider[data-value="rdp"] .segmented-thumb { transform: translateX(100%); }

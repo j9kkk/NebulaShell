@@ -702,10 +702,10 @@
         <option value="vnc">macOS / VNC</option>
       </select>
 
-      <!-- VNC 后端白名单接入前,选中即在此显式告知,保存按钮拦截,绝不静默丢字段 -->
+      <!-- 直连没有传输层加密:未勾选 SSH 隧道时给出安全与剪贴板能力提示 -->
       <div id="row-vnc-notice" class="host-proto-notice hidden" role="status">
         <span class="mi" data-icon="info"></span>
-        <span>macOS / VNC 远程桌面正在接入中，即将开放保存与连接</span>
+        <span>RFB 直连不含传输层加密，建议勾选「经 SSH 隧道加密转发」；剪贴板仅支持 ASCII / Latin-1 文本，中文需在远端输入法输入</span>
       </div>
 
       <div id="host-core-grid" class="form-grid">
@@ -740,7 +740,10 @@
         </div>
         <div id="row-username" class="form-row">
           <label for="host-username">用户名</label>
-          <input id="host-username" type="text" value="root" autocomplete="off" spellcheck="false" />
+          <div id="field-username" class="field-stack">
+            <input id="host-username" type="text" value="root" autocomplete="off" spellcheck="false" />
+            <span class="field-error-msg"><span class="mi" data-icon="alert"></span><span class="field-error-text"></span></span>
+          </div>
         </div>
         <div id="row-domain" class="form-row hidden">
           <label for="host-domain">域</label>

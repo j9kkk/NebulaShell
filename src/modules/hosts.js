@@ -18,6 +18,13 @@ export function groupOf(h) {
   return h.group || (h.cloud ? PROVIDER_LABEL[h.cloud.provider] || h.cloud.provider : '') || DEFAULT_GROUP;
 }
 
+/// 主机地址显示:VNC 密码模式等无名主机(空用户名)不显示前导 `@`。
+export function hostAddressLabel(h) {
+  const host = String(h?.host ?? '');
+  const port = h?.port ?? '';
+  return h?.username ? `${h.username}@${host}:${port}` : `${host}:${port}`;
+}
+
 /// 界面偏好(收藏/折叠/密度)存在 settings.ui。读写都经这里,前端各处不必判空。
 export function uiPrefs() {
   const ui = state.settings?.ui;
@@ -331,7 +338,7 @@ export function renderHosts() {
     item.dataset.id = h.id;
     const port = Number(h.port) === 22 ? '' : `:${h.port}`;
     const user = h.username && h.username !== 'root' ? `${h.username}@` : '';
-    const addr = `${h.username}@${h.host}:${h.port}`;
+    const addr = hostAddressLabel(h);
     const subAddr = `${user}${h.host}${port}`;
     const regionCode = h.cloud && h.cloud.region ? h.cloud.region : '';
     const region = regionLabel(regionCode);
@@ -340,7 +347,7 @@ export function renderHosts() {
     item.innerHTML = `
       <span class="host-st"><i class="host-dot ${st}"></i></span>
       <div class="host-main">
-        <div class="host-name"><span class="t">${escapeHtml(h.name)}</span>${h.protocol === 'rdp' ? '<span class="proto-badge rdp">RDP</span>' : ''}${credMissing
+        <div class="host-name"><span class="t">${escapeHtml(h.name)}</span>${h.protocol === 'rdp' ? '<span class="proto-badge rdp">RDP</span>' : ''}${h.protocol === 'vnc' ? '<span class="proto-badge vnc">VNC</span>' : ''}${credMissing
           ? `<span class="key" title="缺少凭据，编辑主机补全">${icon('key')}</span>` : ''}</div>
         <div class="host-sub"><span class="ip">${escapeHtml(subAddr)}</span>${region
           ? `<span class="sep">·</span><span class="reg">${escapeHtml(region)}</span>` : ''}</div>
@@ -582,11 +589,12 @@ export function renderWelcomeLaunchpad() {
     card.className = 'launch-card';
     card.dataset.hostId = h.id;
     card.innerHTML = `
-      <span class="lc-icon">${icon(h.protocol === 'rdp' ? 'layout' : 'server', { size: 16 })}</span>
+      <span class="lc-icon">${icon(h.protocol === 'rdp' ? 'layout' : h.protocol === 'vnc' ? 'osApple' : 'server', { size: 16 })}</span>
       <span class="lc-body">
         <span class="lc-title-row">
           <span class="lc-title">${escapeHtml(h.name)}</span>
           ${h.protocol === 'rdp' ? '<span class="proto-badge rdp">RDP</span>' : ''}
+          ${h.protocol === 'vnc' ? '<span class="proto-badge vnc">VNC</span>' : ''}
           ${isStar ? `<span class="lc-star" aria-hidden="true">${icon('star', { size: 11 })}</span>` : ''}
           ${st !== 'idle' ? `<i class="host-dot ${st}" aria-hidden="true"></i>` : ''}
         </span>
@@ -680,11 +688,12 @@ export function toggleProtocolRows() {
   $('#row-domain')?.classList.toggle('hidden', !isRdp);
   $('#row-frame-rate')?.classList.toggle('hidden', !isRdp);
   $('#rdp-advanced')?.classList.toggle('hidden', !isRdp);
-  // VNC 区块按原型完整落盘(认证方式/屏幕共享),后端白名单接入后直接复用
+  // VNC 区块(认证方式 / 屏幕共享),后端已接入 vnc:connect 等 IPC
   const vncPasswordMode = isVnc && ($('#vnc-auth')?.value || 'ard') === 'vnc-password';
   $('#row-vnc-auth')?.classList.toggle('hidden', !isVnc);
   $('#vnc-advanced')?.classList.toggle('hidden', !isVnc);
-  $('#row-vnc-notice')?.classList.toggle('hidden', !isVnc);
+  // 直连没有传输层加密:提示条只在 VNC 且未开 SSH 隧道时显示,开了隧道就没有这条安全提醒
+  $('#row-vnc-notice')?.classList.toggle('hidden', !isVnc || !!$('#vnc-ssh-tunnel')?.checked);
   // VNC 走「VNC 密码」时用户名无意义,收起整行
   $('#row-username')?.classList.toggle('hidden', vncPasswordMode);
   // 密码字段是同一个输入框,标签与占位符随协议/VNC 模式同步语义
@@ -726,7 +735,7 @@ export function setHostProtocol(val) {
   syncHostAccordionBadges();
 }
 
-/// VNC 认证方式(ARD / VNC 密码):表单区块先行落盘,#11 接入后端后直接复用
+/// VNC 认证方式(ARD / VNC 密码):ARD 需要 macOS 账号密码,VNC 密码模式隐藏用户名行
 export function setVncAuthMode(val) {
   const next = val === 'vnc-password' ? 'vnc-password' : 'ard';
   const sel = $('#vnc-auth');
@@ -742,6 +751,8 @@ export function setVncAuthMode(val) {
   }
   toggleProtocolRows();
   syncHostAccordionBadges();
+  // 切换认证方式后旧的 ARD 64 字节报错立刻作废,不让残留红字挂在隐藏/已改的行上
+  clearHostFormErrors();
 }
 
 export function syncAuthSliderUI(val) {
@@ -1284,6 +1295,9 @@ export function bindHostModalExtras() {
     });
   }
 
+  // 隧道开关决定 VNC 直连安全提示条的显隐
+  $('#vnc-ssh-tunnel')?.addEventListener('change', () => toggleProtocolRows());
+
   // 任一字段变动:清掉该字段的错误态并重算折叠头摘要与徽标
   const onFieldChange = (e) => {
     const box = e.target?.closest?.('.field-stack');
@@ -1435,7 +1449,7 @@ export function syncHostAccordionBadges() {
       advCount += 1;
       advParts.push('显示与体验');
     }
-  } else {
+  } else if (protocol === 'vnc') {
     advDefault = 'SSH 隧道 · 画质 · 键鼠';
     if ($('#vnc-ssh-tunnel')?.checked) {
       advCount += 1;
@@ -1469,9 +1483,60 @@ export function syncHostAccordionBadges() {
 const HOST_ERROR_FIELDS = {
   host: '#field-host',
   port: '#field-port',
+  username: '#field-username',
   password: '#field-password',
   key: '#field-key',
 };
+
+/// ARD 认证协议限制:macOS 用户名与密码 UTF-8 字节长度均不得超过 64(后端同样校验)。
+export const VNC_ARD_MAX_BYTES = 64;
+
+/// UTF-8 字节长度(不依赖 TextEncoder:单测 vm 上下文没有该全局)。
+export function utf8ByteLength(value) {
+  let bytes = 0;
+  for (const ch of String(value ?? '')) {
+    const cp = ch.codePointAt(0);
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+/// 纯函数:ARD 模式下的 64 字节凭据校验(返回与内联错误同构的数组)。
+export function vncArdCredentialErrors({ authMode, username, password }) {
+  if (authMode !== 'ard') return [];
+  const bytes = (value) => utf8ByteLength(value);
+  const errors = [];
+  if (bytes(username) > VNC_ARD_MAX_BYTES) {
+    errors.push({
+      field: 'username',
+      message: `macOS 用户名超过 ${VNC_ARD_MAX_BYTES} 字节(ARD 认证限制)`,
+      inline: `用户名须 ≤ ${VNC_ARD_MAX_BYTES} 字节`,
+    });
+  }
+  if (bytes(password) > VNC_ARD_MAX_BYTES) {
+    errors.push({
+      field: 'password',
+      message: `密码超过 ${VNC_ARD_MAX_BYTES} 字节(ARD 认证限制)`,
+      inline: `密码须 ≤ ${VNC_ARD_MAX_BYTES} 字节`,
+    });
+  }
+  return errors;
+}
+
+/// 从主机弹窗收集 VNC 专属字段;非 VNC 协议返回 undefined(不写入 payload)。
+export function collectVncPayload(protocol) {
+  if (protocol !== 'vnc') return undefined;
+  return {
+    vncAuth: $('#vnc-auth')?.value === 'vnc-password' ? 'vnc-password' : 'ard',
+    vncSshTunnel: !!$('#vnc-ssh-tunnel')?.checked,
+    vncQuality: $('#vnc-quality')?.value || 'auto',
+    vncColorDepth: Number($('#vnc-color-depth')?.value) || 24,
+    vncClipboard: $('#vnc-clipboard')?.checked !== false,
+    vncViewOnly: !!$('#vnc-view-only')?.checked,
+    vncScaleFit: $('#vnc-scale-fit')?.checked !== false,
+    vncRetina: $('#vnc-retina')?.checked !== false,
+  };
+}
 
 export function clearHostFormErrors() {
   for (const [field, sel] of Object.entries(HOST_ERROR_FIELDS)) {
@@ -1606,17 +1671,8 @@ function collectRdpNetwork() {
 export async function saveHostModal() {
   const id = $('#host-id').value;
   const protocol = normalizeProtocol($('#host-protocol')?.value);
-  // VNC 后端协议与 config.rs host 白名单未接入(#11):显式拒绝保存,
-  // 绝不把 protocol:'vnc' 与 VNC 认证字段静默丢弃成一台 SSH 主机。
-  if (protocol === 'vnc') {
-    clearHostFormErrors();
-    const text = $('#host-form-error-text');
-    if (text) text.textContent = 'macOS / VNC 远程桌面正在接入中，即将开放保存与连接';
-    $('#host-form-error-banner')?.classList.remove('hidden');
-    $('#row-vnc-notice')?.classList.remove('hidden');
-    toast('macOS / VNC 远程桌面正在接入中，即将开放保存与连接', 'error');
-    return;
-  }
+  const vnc = collectVncPayload(protocol);
+  const vncPasswordMode = vnc?.vncAuth === 'vnc-password';
   const payload = {
     id: id || undefined,
     name: $('#host-name').value.trim(),
@@ -1629,14 +1685,19 @@ export async function saveHostModal() {
     rdpNetwork: protocol === 'rdp' ? collectRdpNetwork() : undefined,
     rdpLaunch: protocol === 'rdp' ? collectRdpLaunch() : undefined,
     port: Number($('#host-port').value) || Number(HOST_PROTOCOLS[protocol].port),
-    username: $('#host-username').value.trim() || HOST_PROTOCOLS[protocol].user,
-    authType: protocol === 'rdp' ? 'password' : $('#host-auth').value,
+    // VNC 密码模式没有用户名:用户名行被隐藏,输入框里残留的默认值不能写进保存载荷
+    username: vncPasswordMode
+      ? ''
+      : ($('#host-username').value.trim() || HOST_PROTOCOLS[protocol].user),
+    // RDP / VNC 只走密码认证:即使弹窗还残留着 SSH 的「私钥」态,保存载荷也必须是 password
+    authType: protocol === 'rdp' || protocol === 'vnc' ? 'password' : $('#host-auth').value,
     group: $('#host-group').value.trim(),
     jumpIds: [...currentJumpIds],
-    initcmd: protocol === 'rdp' ? '' : $('#host-initcmd').value.trim(),
+    initcmd: protocol === 'rdp' || protocol === 'vnc' ? '' : $('#host-initcmd').value.trim(),
     opsNote: ($('#host-ops-note')?.value || '').trim(),
     sessionLog: $('#host-sessionlog') ? $('#host-sessionlog').value : 'default',
     aiAccess: $('#host-aiaccess') ? $('#host-aiaccess').value : undefined,
+    ...(vnc || {}),
   };
 
   const clearSecrets = [];
@@ -1706,6 +1767,14 @@ export async function saveHostModal() {
     } else {
       errors.push({ field: 'key', message: '请选择私钥文件' });
     }
+  }
+  if (protocol === 'vnc' && vnc?.vncAuth === 'ard') {
+    // ARD 协议把用户名/密码限制在 64 字节内:超长在发请求前就拦下,不让后端报一个笼统错误
+    errors.push(...vncArdCredentialErrors({
+      authMode: 'ard',
+      username: payload.username,
+      password: payload.password || '',
+    }));
   }
   if (errors.length > 0) {
     showHostFormErrors(errors);
