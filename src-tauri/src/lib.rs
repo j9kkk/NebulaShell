@@ -12,6 +12,7 @@ pub mod host_io;
 mod monitor;
 pub mod rdp;
 pub mod rdp_clipboard;
+pub mod remote_frame;
 mod session_log;
 pub mod sftp;
 pub mod signing;
@@ -21,6 +22,7 @@ mod term_text;
 mod traffic_lights;
 pub mod transfer;
 pub mod updater;
+pub mod vnc;
 mod win32;
 
 #[cfg(test)]
@@ -37,6 +39,8 @@ mod signing_test;
 mod ssh_test;
 #[cfg(test)]
 mod store_test;
+#[cfg(test)]
+mod vnc_test;
 
 #[cfg(test)]
 mod front_tests {
@@ -117,6 +121,7 @@ pub fn run() {
     let remote_targets = ssh::RemoteTargets::default();
     let ssh = Arc::new(ssh::SshService::new(store.clone(), remote_targets.clone()));
     let rdp = rdp::RdpService::new(store.clone(), ssh.clone());
+    let vnc = vnc::service(&store, &ssh);
     let test_results: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let state = AppState {
@@ -192,7 +197,10 @@ pub fn run() {
                     .try_lock()
                     .ok()
                     .map(|m| m.len())
-                    .map(|n| n + state.rdp.active_sessions());
+                    .map(|n| {
+                        n + state.rdp.active_sessions()
+                            + vnc::service(&state.store, &state.ssh).active_sessions()
+                    });
                 if should_block_close(force, transfers, sessions) {
                     api.prevent_close();
                     ai::emit_evt(
@@ -254,8 +262,11 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { .. } => {
                 if let Some(state) = app.try_state::<AppState>() {
                     stop_session_logs(&state);
-                    // RDP 会话没有 SSH 那样的优雅关闭路径,退出前统一发断开信号
+                    // RDP / VNC 会话没有 SSH 那样的优雅关闭路径,退出前统一发断开信号
                     tauri::async_runtime::block_on(state.rdp.disconnect_all());
+                    tauri::async_runtime::block_on(
+                        vnc::service(&state.store, &state.ssh).disconnect_all(),
+                    );
                     state.store.flush_now();
                     // AI 会话历史独立文件:退出前无条件写一次,避免去抖窗口内丢失
                     state.ai_threads.flush_now();

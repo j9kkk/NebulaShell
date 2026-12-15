@@ -449,7 +449,7 @@ fn stage1_protocol_and_domain_contract_roundtrip_and_validation() {
     // A3: Invalid protocol or RDP with key auth is rejected with E_ENUM / E_AUTH
     let bad_proto = json!({
         "version": 4,
-        "hosts": [{ "id": "h1", "host": "10.0.0.9", "protocol": "vnc" }]
+        "hosts": [{ "id": "h1", "host": "10.0.0.9", "protocol": "telnet" }]
     });
     let detail = dest
         .0

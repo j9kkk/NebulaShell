@@ -55,6 +55,9 @@ ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
 flate2 = "1"
 x509-cert = "0.3"
+# macOS Screen Sharing（Apple ARD / RFB 003.889 / Type 30）与 VNC 密码认证（Type 2）。
+# 库名 vnc，crate 名 vnc-rs；仅 crates.io 版本，无 vendor patch。
+vnc = { package = "vnc-rs", version = "0.6.1" }
 
 # 系统代理探测:Windows 下读 Internet Settings(ProxyEnable/ProxyServer/ProxyOverride)。
 # Cargo.lock 里本就由传递依赖带着 0.55,这里只是把已锁版本提成直接依赖。
@@ -99,3 +102,9 @@ russh-sftp = { path = "vendor/russh-sftp" }
 # 验签器(examples/verify_bundle_sig.rs)与对应单测专用:不进 release 生产二进制。
 [dev-dependencies]
 minisign-verify = "0.2"
+# VNC 回环测试的 mock 服务端需自行解 AES-128-ECB 凭据块、VNC DES 挑战与 DH 大数，验证
+# 「客户端发出的东西服务端真能解开」。四个 crate 均已在 Cargo.lock 依赖树中，仅供测试。
+aes = "0.8"
+des = "0.8"
+num-bigint = "0.4"
+md-5 = "0.10"

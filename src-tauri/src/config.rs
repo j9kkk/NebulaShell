@@ -458,6 +458,69 @@ fn same_i64(local: &Value, item: &Value, key: &str, default: i64) -> bool {
     }
 }
 
+/// 布尔枚举比较:文件没给 = 不参与;本地缺失按默认值算。
+fn same_bool(local: &Value, item: &Value, key: &str, default: bool) -> bool {
+    match item[key].as_bool() {
+        Some(v) => v == local[key].as_bool().unwrap_or(default),
+        None => true,
+    }
+}
+
+/// 协议默认端口与默认用户名:ssh / rdp / vnc 三套口径统一从这里取。
+fn protocol_defaults(protocol: &str) -> (i64, &'static str) {
+    match protocol {
+        "rdp" => (3389, "Administrator"),
+        "vnc" => (5900, "macos"),
+        _ => (22, "root"),
+    }
+}
+
+/// 归一 VNC 主机字段：输入给了值就按白名单归一，缺省时对 VNC 主机补默认值。
+/// 非法枚举/类型回落到默认档，不把保存卡死；非 VNC 主机缺省时保持原样。
+fn apply_vnc_fields(host: &mut Value, input: &Value) {
+    let is_vnc = host["protocol"].as_str() == Some("vnc");
+    let pick_enum = |host: &mut Value, key: &str, allowed: &[&str], default: &str| {
+        let incoming = &input[key];
+        if let Some(v) = incoming.as_str() {
+            host[key] = json!(if allowed.contains(&v) { v } else { default });
+        } else if !incoming.is_null() {
+            host[key] = json!(default);
+        } else if is_vnc && !host[key].as_str().is_some_and(|v| allowed.contains(&v)) {
+            host[key] = json!(default);
+        }
+    };
+    pick_enum(host, "vncAuth", &["ard", "vnc-password"], "ard");
+    pick_enum(
+        host,
+        "vncQuality",
+        &["auto", "high", "medium", "low"],
+        "auto",
+    );
+    let incoming_depth = &input["vncColorDepth"];
+    if !incoming_depth.is_null() {
+        let depth = match incoming_depth.as_i64() {
+            Some(v @ (24 | 16 | 8)) => v,
+            _ => 24,
+        };
+        host["vncColorDepth"] = json!(depth);
+    } else if is_vnc && !matches!(host["vncColorDepth"].as_i64(), Some(24 | 16 | 8)) {
+        host["vncColorDepth"] = json!(24);
+    }
+    for (key, default) in [
+        ("vncSshTunnel", false),
+        ("vncClipboard", true),
+        ("vncViewOnly", false),
+        ("vncScaleFit", true),
+        ("vncRetina", true),
+    ] {
+        if !input[key].is_null() {
+            host[key] = json!(input[key].as_bool().unwrap_or(default));
+        } else if is_vnc && !host[key].is_boolean() {
+            host[key] = json!(default);
+        }
+    }
+}
+
 /// 枚举字段比较:文件没给 = 不参与;本地缺失/空串按默认值算,避免旧配置一导入就全变冲突。
 fn same_enum(local: &Value, item: &Value, key: &str, default: &str) -> bool {
     let Some(value) = item[key].as_str() else {
@@ -535,15 +598,11 @@ fn fields_identical(local: &Value, item: &Value) -> bool {
             tags.len() == local_tags.len() && tags.iter().all(|t| local_tags.contains(t))
         }
     };
-    let default_port = if item["protocol"]
+    let proto = item["protocol"]
         .as_str()
         .or_else(|| local["protocol"].as_str())
-        == Some("rdp")
-    {
-        3389
-    } else {
-        22
-    };
+        .unwrap_or("ssh");
+    let default_port = protocol_defaults(proto).0;
     same_str(local, item, "name")
         && same_str(local, item, "host")
         && same_enum(local, item, "protocol", "ssh")
@@ -557,15 +616,22 @@ fn fields_identical(local: &Value, item: &Value) -> bool {
         && same_enum(local, item, "sessionLog", "default")
         && same_enum(local, item, "aiAccess", "default")
         && same_str(local, item, "opsNote")
+        && same_enum(local, item, "vncAuth", "ard")
+        && same_enum(local, item, "vncQuality", "auto")
+        && same_i64(local, item, "vncColorDepth", 24)
+        && same_bool(local, item, "vncSshTunnel", false)
+        && same_bool(local, item, "vncClipboard", true)
+        && same_bool(local, item, "vncViewOnly", false)
+        && same_bool(local, item, "vncScaleFit", true)
+        && same_bool(local, item, "vncRetina", true)
         && cloud_identity_same(local, item)
         && tags_same
 }
 
 /// 凭据与主机的对应键(导出/导入两侧必须一致)
 fn cred_key(v: &Value) -> String {
-    let is_rdp = v["protocol"].as_str() == Some("rdp");
-    let default_port = if is_rdp { 3389 } else { 22 };
-    let default_user = if is_rdp { "Administrator" } else { "root" };
+    let proto = v["protocol"].as_str().unwrap_or("ssh");
+    let (default_port, default_user) = protocol_defaults(proto);
     format!(
         "{}:{}:{}",
         v["host"].as_str().unwrap_or("").to_lowercase(),
@@ -1323,14 +1389,10 @@ impl Store {
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let proto = match input["protocol"].as_str() {
                     Some("rdp") => "rdp",
+                    Some("vnc") => "vnc",
                     _ => "ssh",
                 };
-                let default_port = if proto == "rdp" { 3389 } else { 22 };
-                let default_user = if proto == "rdp" {
-                    "Administrator"
-                } else {
-                    "root"
-                };
+                let (default_port, default_user) = protocol_defaults(proto);
                 let domain = input["domain"].as_str().unwrap_or("").trim();
                 (
                     json!({
@@ -1395,8 +1457,14 @@ impl Store {
                 }
             }
             if let Some(p) = input["protocol"].as_str() {
-                host["protocol"] = json!(if p == "rdp" { "rdp" } else { "ssh" });
+                host["protocol"] = json!(match p {
+                    "rdp" => "rdp",
+                    "vnc" => "vnc",
+                    _ => "ssh",
+                });
             }
+            // VNC 主机的全部 vnc* 字段：白名单归一，缺省补默认值
+            apply_vnc_fields(&mut host, input);
             if let Some(d) = input["domain"].as_str() {
                 host["domain"] = json!(d.trim());
             }
@@ -1868,7 +1936,8 @@ impl Store {
                     } else {
                         json!("")
                     };
-                    json!({
+                    let is_vnc = h["protocol"].as_str() == Some("vnc");
+                    let mut out = json!({
                         "id": h["id"], "name": h["name"], "host": h["host"],
                         "protocol": h["protocol"].as_str().filter(|s| !s.is_empty()).unwrap_or("ssh"),
                         "port": h["port"], "username": h["username"],
@@ -1878,7 +1947,19 @@ impl Store {
                         "jumpIds": h["jumpIds"], "initcmd": h["initcmd"], "cloud": h["cloud"],
                         "sessionLog": h["sessionLog"].as_str().unwrap_or("default"),
                         "aiAccess": h["aiAccess"].as_str().unwrap_or("default"),
-                    })
+                    });
+                    // VNC 主机导出全部 vnc* 字段；SSH/RDP 导出结构保持原样零回归
+                    if is_vnc {
+                        out["vncAuth"] = h["vncAuth"].as_str().unwrap_or("ard").into();
+                        out["vncSshTunnel"] = h["vncSshTunnel"].as_bool().unwrap_or(false).into();
+                        out["vncQuality"] = h["vncQuality"].as_str().unwrap_or("auto").into();
+                        out["vncColorDepth"] = h["vncColorDepth"].as_i64().unwrap_or(24).into();
+                        out["vncClipboard"] = h["vncClipboard"].as_bool().unwrap_or(true).into();
+                        out["vncViewOnly"] = h["vncViewOnly"].as_bool().unwrap_or(false).into();
+                        out["vncScaleFit"] = h["vncScaleFit"].as_bool().unwrap_or(true).into();
+                        out["vncRetina"] = h["vncRetina"].as_bool().unwrap_or(true).into();
+                    }
+                    out
                 })
                 .collect();
             // 凭据块只装密码:私钥正文与 passphrase 不归任何开关管,一律不写。
@@ -2288,14 +2369,12 @@ impl Store {
                             item["protocol"].as_str().unwrap_or("ssh").to_uppercase()
                         ));
                     }
-                    let def_port = if item["protocol"]
-                        .as_str()
-                        .or_else(|| staged[i]["protocol"].as_str())
-                        == Some("rdp")
-                    {
-                        3389
-                    } else {
-                        22
+                    let def_port = {
+                        let proto = item["protocol"]
+                            .as_str()
+                            .or_else(|| staged[i]["protocol"].as_str())
+                            .unwrap_or("ssh");
+                        protocol_defaults(proto).0
                     };
                     if !same_i64(&staged[i], item, "port", def_port) {
                         diff.push(format!(
