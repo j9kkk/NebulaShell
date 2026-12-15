@@ -111,7 +111,7 @@ async function fixture() {
     ['./terminal-layout.js', synthetic({ DIVIDER_SIZE: 6, layoutMinSize: () => 0, paneCapacity: () => 4, paneMinSize: () => 0, planGrid: () => ({}) })],
     ['./split-layout-renderer.js', synthetic({ renderSplitTree: noop, replaceLayoutContent: noop })],
     ['./terminal-workspace.js', synthetic({ planWorkspace: () => ({}), renderWorkspaceTree: noop, syncWorkspaceChrome: noop, tabMinimum: () => 0, workspaceSignature: () => '' })],
-    ['./hosts.js', synthetic({ escapeHtml: (x) => x, groupOf: () => '' })],
+    ['./hosts.js', synthetic({ escapeHtml: (x) => x, groupOf: () => '', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
     ['../shared/palette-match.js', synthetic({ rankItems: (items) => items })],
     ['./monitor.js', synthetic({ dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop })],
     ['./sftp.js', synthetic({ buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({}), syncFilePanesForSession: noop, syncFilePaneTerminalEntries: noop, syncFilePaneTerminalEntry: noop })],

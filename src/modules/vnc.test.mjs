@@ -65,7 +65,7 @@ class FakeElement {
   focus() { this.focused = true; }
 }
 
-async function fixture() {
+async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
   const calls = [];
   const toasts = [];
   const copies = [];
@@ -78,7 +78,7 @@ async function fixture() {
     setTimeout,
     clearTimeout,
     document: { createElement: (tag) => (tag === 'canvas' ? new FakeCanvas() : new FakeElement()) },
-    navigator: { clipboard: { readText: async () => 'from-local' } },
+    navigator: { clipboard: { readText: async () => clipboardText } },
     ImageData: class ImageData {
       constructor(data, width, height) { this.data = data; this.width = width; this.height = height; }
     },
@@ -90,7 +90,7 @@ async function fixture() {
     state,
     api: (channel, payload) => {
       calls.push({ channel, payload });
-      return Promise.resolve({});
+      return apiImpl ? apiImpl(channel, payload) : Promise.resolve({});
     },
     copyText: (text) => { copies.push(text); return Promise.resolve(true); },
     parseFpError: (e) => e,
@@ -367,4 +367,116 @@ test('NBFR 帧渲染:关闭自适应缩放(scaleFit=false)时 1:1 撑开画布,s
   assert.equal(fit.scale, 2);
   assert.equal(fit.ox, 0);
   assert.equal(fit.oy, 0);
+});
+
+/* ---------------- R1 回归:断开刷新 / 粘贴顺序 / 连接取消 ---------------- */
+
+function wireOverlay(pane) {
+  const overlay = new FakeElement();
+  const el = new FakeElement();
+  el.querySelector = (sel) => (sel === '.vnc-overlay' ? overlay : null);
+  pane.el = el;
+  pane.surface = new FakeElement();
+  return overlay;
+}
+
+test('disconnectVncPane:断开后立即刷新 UI 为 idle(遮罩/状态栏/重连),并调用 vnc:disconnect', async () => {
+  const { vnc, calls } = await fixture();
+  const pane = vnc.createVncPaneState({ id: 'h1', host: 'm.local', port: '5900' });
+  const overlay = wireOverlay(pane);
+  pane.sessionId = 's1';
+  pane.phase = 'connected';
+  overlay.dataset.state = 'connected';
+  pane.surface.dataset.pointer = 'remote';
+  await vnc.disconnectVncPane(pane);
+  assert.equal(pane.sessionId, null);
+  assert.equal(pane.phase, 'idle');
+  assert.equal(overlay.dataset.state, 'idle', '遮罩立即离开 connected 假死态');
+  assert.equal(pane.surface.dataset.pointer, 'local');
+  assert.equal(overlay.innerHTML, '', 'overlay 节点被重建为 idle 卡片');
+  assert.equal(overlay.children.length, 1);
+  assert.match(overlay.children[0].innerHTML, /尚未连接/);
+  assert.match(overlay.children[0].children.at(-1).children[0].textContent, /关闭窗格/);
+  assert.match(overlay.children[0].children.at(-1).children[1].textContent, /立即重连/);
+  const disc = calls.filter((c) => c.channel === 'vnc:disconnect');
+  assert.equal(disc.length, 1);
+  assert.equal(disc[0].payload.sessionId, 's1');
+});
+
+test('连接中取消:迟到的 vnc:connect 结果立即回收会话,不把窗格拉回已连接', async () => {
+  let resolveConnect;
+  const { vnc, calls } = await fixture({
+    apiImpl: (channel) => (channel === 'vnc:connect'
+      ? new Promise((resolve) => { resolveConnect = resolve; })
+      : Promise.resolve({})),
+  });
+  const pane = vnc.createVncPaneState({ id: 'h1', host: 'm.local' });
+  const overlay = wireOverlay(pane);
+  const connecting = vnc.connectVncPane(pane);
+  assert.equal(pane.phase, 'connecting');
+  assert.equal(pane.connecting, true);
+  await vnc.disconnectVncPane(pane);
+  assert.equal(pane.phase, 'idle');
+  assert.equal(overlay.dataset.state, 'idle');
+  resolveConnect({ sessionId: 'late-s1', width: 100, height: 50 });
+  await connecting;
+  assert.equal(pane.sessionId, null, '迟到的会话不落到窗格上');
+  assert.equal(pane.phase, 'idle');
+  assert.equal(pane.connecting, false);
+  const disc = calls.filter((c) => c.channel === 'vnc:disconnect');
+  assert.equal(disc.length, 1);
+  assert.equal(disc[0].payload.sessionId, 'late-s1');
+});
+
+test('⌘V / Ctrl+V:先等剪贴板上行再发按键,keyup 按序补发', async () => {
+  const { vnc, calls } = await fixture({ clipboardText: 'paste-me' });
+  const pane = vnc.createVncPaneState({ id: 'h1', host: 'm.local' });
+  pane.sessionId = 's1';
+  const ev = keyEvent('KeyV', 'v', { metaKey: true });
+  const pending = vnc.dispatchVncKeyDown(pane, ev);
+  assert.equal(pane.pendingPaste !== null, true, '粘贴键进入等待剪贴板状态');
+  vnc.dispatchVncKeyUp(pane, ev);
+  assert.equal(calls.filter((c) => c.channel === 'vnc:input').length, 0, '剪贴板落地前不发任何 key');
+  await pending;
+  const sent = calls.filter((c) => c.channel === 'vnc:input').map((c) => c.payload.input);
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [
+    { kind: 'clipboard', text: 'paste-me' },
+    { kind: 'key', keysym: 0x76, down: true },
+    { kind: 'key', keysym: 0x76, down: false },
+  ], '顺序必须是 clipboard → key down → key up');
+  assert.equal(pane.pendingPaste, null);
+
+  // 不抬起:await 后只发 down;随后 keyup 正常发出
+  const p2 = vnc.createVncPaneState({ id: 'h2', host: 'm.local' });
+  p2.sessionId = 's2';
+  const before = calls.length;
+  await vnc.dispatchVncKeyDown(p2, keyEvent('KeyV', 'v', { ctrlKey: true }));
+  assert.deepEqual(calls.slice(before).filter((c) => c.channel === 'vnc:input').map((c) => c.payload.input.kind), ['clipboard', 'key']);
+  vnc.dispatchVncKeyUp(p2, keyEvent('KeyV', 'v', { ctrlKey: true }));
+  assert.equal(calls.at(-1).payload.input.down, false);
+  assert.equal(calls.at(-1).payload.input.keysym, 0x76);
+});
+
+test('⌘V:非 Latin-1 剪贴板给温和提示但仍发按键;只读时不发任何键鼠', async () => {
+  const { vnc, calls, toasts } = await fixture({ clipboardText: '中文内容' });
+  const pane = vnc.createVncPaneState({ id: 'h1', host: 'm.local' });
+  pane.sessionId = 's1';
+  await vnc.dispatchVncKeyDown(pane, keyEvent('KeyV', 'v', { metaKey: true }));
+  const inputs = calls.filter((c) => c.channel === 'vnc:input').map((c) => c.payload.input);
+  assert.equal(inputs.some((i) => i.kind === 'clipboard'), false, '非 Latin-1 不上行剪贴板');
+  assert.equal(toasts.at(-1).type, 'warn');
+  assert.match(toasts.at(-1).msg, /ASCII \/ Latin-1/);
+  assert.equal(inputs.at(-1).kind, 'key');
+  assert.equal(inputs.at(-1).keysym, 0x76);
+  assert.equal(inputs.at(-1).down, true);
+
+  const ro = vnc.createVncPaneState({ id: 'h2', host: 'm.local', vncViewOnly: true });
+  ro.sessionId = 's2';
+  const before = calls.length;
+  const ev = keyEvent('KeyV', 'v', { metaKey: true });
+  const pending = vnc.dispatchVncKeyDown(ro, ev);
+  vnc.dispatchVncKeyUp(ro, ev);
+  await pending;
+  assert.equal(calls.filter((c) => c.channel === 'vnc:input' && c.payload.sessionId === 's2').length, 0, '只读拦截粘贴键');
+  assert.equal(before, calls.length);
 });

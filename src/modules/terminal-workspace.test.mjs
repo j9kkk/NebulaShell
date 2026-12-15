@@ -160,7 +160,7 @@ async function fixture() {
     requestAnimationFrame: (fn) => { const id = ++sequence; frames.set(id, fn); return id; }, cancelAnimationFrame: (id) => frames.delete(id),
   });
   const adapters = {
-    './hosts.js': { escapeHtml: String, groupOf: (h) => h.group || '我的主机', refreshPickers() {} },
+    './hosts.js': { escapeHtml: String, groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`), refreshPickers() {} },
     './monitor.js': { closeSnippetMenu() {}, dropSessionMetrics() {}, renderMonitorBar() {}, renderMonitorDrawer() {} },
     './sftp.js': {
       activeConnectedSession: () => { const s = state.sessions.get(state.activeId); return s?.status === 'connected' ? s : null; },

@@ -18,6 +18,13 @@ export function groupOf(h) {
   return h.group || (h.cloud ? PROVIDER_LABEL[h.cloud.provider] || h.cloud.provider : '') || DEFAULT_GROUP;
 }
 
+/// 主机地址显示:VNC 密码模式等无名主机(空用户名)不显示前导 `@`。
+export function hostAddressLabel(h) {
+  const host = String(h?.host ?? '');
+  const port = h?.port ?? '';
+  return h?.username ? `${h.username}@${host}:${port}` : `${host}:${port}`;
+}
+
 /// 界面偏好(收藏/折叠/密度)存在 settings.ui。读写都经这里,前端各处不必判空。
 export function uiPrefs() {
   const ui = state.settings?.ui;
@@ -331,7 +338,7 @@ export function renderHosts() {
     item.dataset.id = h.id;
     const port = Number(h.port) === 22 ? '' : `:${h.port}`;
     const user = h.username && h.username !== 'root' ? `${h.username}@` : '';
-    const addr = `${h.username}@${h.host}:${h.port}`;
+    const addr = hostAddressLabel(h);
     const subAddr = `${user}${h.host}${port}`;
     const regionCode = h.cloud && h.cloud.region ? h.cloud.region : '';
     const region = regionLabel(regionCode);
@@ -744,6 +751,8 @@ export function setVncAuthMode(val) {
   }
   toggleProtocolRows();
   syncHostAccordionBadges();
+  // 切换认证方式后旧的 ARD 64 字节报错立刻作废,不让残留红字挂在隐藏/已改的行上
+  clearHostFormErrors();
 }
 
 export function syncAuthSliderUI(val) {
@@ -1474,7 +1483,7 @@ export function syncHostAccordionBadges() {
 const HOST_ERROR_FIELDS = {
   host: '#field-host',
   port: '#field-port',
-  username: '#row-username',
+  username: '#field-username',
   password: '#field-password',
   key: '#field-key',
 };
@@ -1498,10 +1507,18 @@ export function vncArdCredentialErrors({ authMode, username, password }) {
   const bytes = (value) => utf8ByteLength(value);
   const errors = [];
   if (bytes(username) > VNC_ARD_MAX_BYTES) {
-    errors.push({ field: 'username', message: `macOS 用户名超过 ${VNC_ARD_MAX_BYTES} 字节(ARD 认证限制)` });
+    errors.push({
+      field: 'username',
+      message: `macOS 用户名超过 ${VNC_ARD_MAX_BYTES} 字节(ARD 认证限制)`,
+      inline: `用户名须 ≤ ${VNC_ARD_MAX_BYTES} 字节`,
+    });
   }
   if (bytes(password) > VNC_ARD_MAX_BYTES) {
-    errors.push({ field: 'password', message: `密码超过 ${VNC_ARD_MAX_BYTES} 字节(ARD 认证限制)` });
+    errors.push({
+      field: 'password',
+      message: `密码超过 ${VNC_ARD_MAX_BYTES} 字节(ARD 认证限制)`,
+      inline: `密码须 ≤ ${VNC_ARD_MAX_BYTES} 字节`,
+    });
   }
   return errors;
 }
@@ -1672,10 +1689,11 @@ export async function saveHostModal() {
     username: vncPasswordMode
       ? ''
       : ($('#host-username').value.trim() || HOST_PROTOCOLS[protocol].user),
-    authType: protocol === 'rdp' ? 'password' : $('#host-auth').value,
+    // RDP / VNC 只走密码认证:即使弹窗还残留着 SSH 的「私钥」态,保存载荷也必须是 password
+    authType: protocol === 'rdp' || protocol === 'vnc' ? 'password' : $('#host-auth').value,
     group: $('#host-group').value.trim(),
     jumpIds: [...currentJumpIds],
-    initcmd: protocol === 'rdp' ? '' : $('#host-initcmd').value.trim(),
+    initcmd: protocol === 'rdp' || protocol === 'vnc' ? '' : $('#host-initcmd').value.trim(),
     opsNote: ($('#host-ops-note')?.value || '').trim(),
     sessionLog: $('#host-sessionlog') ? $('#host-sessionlog').value : 'default',
     aiAccess: $('#host-aiaccess') ? $('#host-aiaccess').value : undefined,

@@ -4889,7 +4889,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   transform: scale(1);
 }
 
-/* VNC 未落地后端的显式提示条(选中 VNC 时出现,保存被拦截) */
+/* VNC 直连安全 / ASCII 剪贴板提示条:仅未勾选 SSH 隧道时显示,开了隧道即隐藏 */
 #modal-host .host-proto-notice {
   display: flex;
   align-items: center;
@@ -7303,7 +7303,8 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
   .term-pane.pane-rec::after,
   .term-pane.pane-rec .pane-rec-badge { animation: none; opacity: 0.85; }
   .fp-task-bar.is-running > i { animation: none; }
-  .rdp-radar > span { animation: none; opacity: 0.5; }
+  .rdp-radar > span,
+  .vnc-radar > span { animation: none; opacity: 0.5; }
 }
 
 /* ===== 主机库弹窗(百台级批量管理) ===== */

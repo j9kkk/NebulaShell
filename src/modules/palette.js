@@ -51,8 +51,8 @@ function tabRows() {
 function hostRows() {
   return (state.hosts || []).map((host) => ({
     type: 'host', id: host.id, name: host.name || host.host,
-    keywords: [host.host, host.username, `${host.username}@${host.host}`, host.group].filter(Boolean),
-    meta: `${host.username}@${host.host}:${host.port}`,
+    keywords: [host.host, host.username, host.username ? `${host.username}@${host.host}` : '', host.group].filter(Boolean),
+    meta: host.username ? `${host.username}@${host.host}:${host.port}` : `${host.host}:${host.port}`,
   }));
 }
 

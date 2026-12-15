@@ -7,7 +7,7 @@ import { bindCommandButton, commandMenuItem, refreshCommandStates } from './comm
 import { DIVIDER_SIZE, layoutMinSize, paneCapacity, paneMinSize, planGrid } from './terminal-layout.js';
 import { renderSplitTree, replaceLayoutContent } from './split-layout-renderer.js';
 import { planWorkspace, renderWorkspaceTree, syncWorkspaceChrome, tabMinimum, workspaceSignature } from './terminal-workspace.js';
-import { escapeHtml, groupOf } from './hosts.js';
+import { escapeHtml, groupOf, hostAddressLabel } from './hosts.js';
 import { rankItems } from '../shared/palette-match.js';
 import { dropSessionMetrics, renderMonitorBar, renderMonitorDrawer } from './monitor.js';
 import { buildFilePane, initFilePane, createFilePaneState, syncFilePanesForSession, syncFilePaneTerminalEntries, syncFilePaneTerminalEntry } from './sftp.js';
@@ -170,7 +170,7 @@ export function openTabCtxMenu(x, y, tabId) {
         disabled: !firstSession,
         run: () => {
           const h = firstSession.host;
-          copyText(`${h.username}@${h.host}:${h.port}`).then((ok) => toast(ok ? '已复制主机地址' : '复制失败', ok ? 'success' : 'error'));
+          copyText(hostAddressLabel(h)).then((ok) => toast(ok ? '已复制主机地址' : '复制失败', ok ? 'success' : 'error'));
         },
       },
       // 广播:不传 ctx —— 传了 tabId 会让注册表把它当成"这一格的加入/退出",
@@ -601,7 +601,9 @@ export function activatePane(tabId, paneId, focus = false) {
   // 文件分屏:只取"焦点窗格"身份(⌘A/上传/关闭作用于它),
   // 不抢终端焦点、不动 activeId —— 两条焦点线完全解耦(见设计 7-1)。
   if (pane?.kind === 'file') return activateFilePane(tabId, paneId);
-  if (pane?.sessionId) return activateSession(pane.sessionId, { focus });
+  // 桌面窗格(RDP / VNC)也有 pane.sessionId,但它不在 state.sessions 里;
+  // 走 activateSession 会找不到会话提前 return,焦点切屏就失效了。
+  if (pane?.sessionId && !isDesktopKind(pane.kind)) return activateSession(pane.sessionId, { focus });
   if (!tab) return;
   const changed = state.activeTabId !== tabId;
   setActiveTabId(tabId);
@@ -1271,7 +1273,7 @@ export function renderPickers(tab = activeTab()) {
       item.type = 'button';
       item.className = 'pp-item';
       item.setAttribute('role', 'option');
-      item.title = `${h.name} · ${h.username}@${h.host}:${h.port}`;
+      item.title = `${h.name} · ${hostAddressLabel(h)}`;
       const main = document.createElement('span');
       main.className = 'pp-main';
       const name = document.createElement('span');
@@ -1288,7 +1290,7 @@ export function renderPickers(tab = activeTab()) {
       }
       const addr = document.createElement('span');
       addr.className = 'pp-addr';
-      addr.textContent = `${h.username}@${h.host}:${h.port}` + (h.cloud?.region ? ` · ${h.cloud.region}` : '');
+      addr.textContent = `${hostAddressLabel(h)}` + (h.cloud?.region ? ` · ${h.cloud.region}` : '');
       main.appendChild(name);
       main.appendChild(addr);
       const go = document.createElement('span');
@@ -1792,9 +1794,10 @@ export function closeActivePane(targetPaneId, tabId) {
   const pane = paneId ? tab.panes.get(paneId) : null;
   if (!pane) return toast('找不到当前窗格', 'error');
   // 有会话的窗格走 closeSession:它会断开连接、释放终端并从布局树摘除
-  if (pane.sessionId) { closeSession(pane.sessionId); return; }
-  // RDP 桌面 / 文件分屏:先回收自己的资源(后端会话、观察者),再从布局树摘除
-  if (pane.kind === 'rdp' || pane.kind === 'vnc') disposeDesktopPane(pane);
+  // (桌面窗格同样有 sessionId 但不在 state.sessions 里,必须走 disposeDesktopPane)
+  if (pane.sessionId && !isDesktopKind(pane.kind)) { closeSession(pane.sessionId); return; }
+  // RDP/VNC 桌面 / 文件分屏:先回收自己的资源(后端会话、观察者),再从布局树摘除
+  if (isDesktopKind(pane.kind)) disposeDesktopPane(pane);
   const wasFile = pane.kind === 'file';
   // 空窗格:直接从布局树与窗格表摘除
   removePaneFromTab(tab, paneId);

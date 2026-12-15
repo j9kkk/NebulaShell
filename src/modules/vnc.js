@@ -198,6 +198,8 @@ export function createVncPaneState(host) {
     lastPos: { x: 0, y: 0 },
     buttonMask: 0,
     pressedKeys: new Set(),
+    pendingPaste: null,
+    connectToken: 0,
     connecting: false,
     frameChannel: null,
     frameQueue: [],
@@ -417,7 +419,7 @@ export function renderVncOverlay(pane) {
     cancel.type = 'button';
     cancel.className = 'btn vnc-card-btn';
     cancel.textContent = '取消连接';
-    cancel.addEventListener('click', () => { disconnectVncPane(pane); pane.phase = 'idle'; renderVncOverlay(pane); });
+    cancel.addEventListener('click', () => { disconnectVncPane(pane); });
     card.appendChild(cancel);
   } else {
     const down = pane.phase === 'down';
@@ -532,30 +534,77 @@ function bindVncInput(pane) {
     vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: base });
   }, { passive: false });
   surface.addEventListener('keydown', (event) => {
-    if (event.metaKey && event.key === 'Tab') return; // ⌘Tab 留给系统
-    const keysym = keysymForEvent(event);
-    if (keysym === null) return;
-    event.preventDefault();
-    // ⌘V / Ctrl+V 先走方案 A 的 RFB 剪贴板上行,再下发按键让远端执行粘贴
-    if ((event.metaKey || event.ctrlKey) && keysym === 0x76 && !event.repeat) {
-      syncVncClipboardFromLocal(pane).catch(() => {});
-    }
-    sendVncKey(pane, event, true);
+    dispatchVncKeyDown(pane, event);
   });
   surface.addEventListener('keyup', (event) => {
-    const keysym = keysymForEvent(event);
-    if (keysym === null) return;
-    event.preventDefault();
-    sendVncKey(pane, event, false);
+    dispatchVncKeyUp(pane, event);
   });
   surface.addEventListener('blur', () => {
     // 失焦释放所有按下的键与鼠标按键:否则远端 ⌘/⌃/Alt 会卡住(macOS 切窗口尤其明显)
+    pane.pendingPaste = null;
     releaseVncKeys(pane);
     if (pane.buttonMask) {
       pane.buttonMask = 0;
       vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: 0 });
     }
   });
+}
+
+// 粘贴键等待剪贴板上行的兜底超时:本地剪贴板读取异常时按键也不能永远卡住。
+export const VNC_PASTE_CLIPBOARD_TIMEOUT_MS = 400;
+
+const isVncPasteEvent = (event, keysym) => !!event && (event.metaKey || event.ctrlKey) && keysym === 0x76;
+
+/// keydown 分发(导出供单测):⌘V / Ctrl+V 必须先等方案 A 的 RFB 剪贴板上行完成,
+/// 再下发按键让远端执行粘贴 —— 否则远端粘到的还是旧剪贴板。
+/// 本地读取失败 / 超时 / 非 Latin-1 都不阻塞按键(剪贴板发送自己给温和提示)。
+export function dispatchVncKeyDown(pane, event) {
+  if (!pane || !event) return null;
+  if (event.metaKey && event.key === 'Tab') return null; // ⌘Tab 留给系统
+  const keysym = keysymForEvent(event);
+  if (keysym === null) return null;
+  event.preventDefault?.();
+  if (isVncPasteEvent(event, keysym)) {
+    if (event.repeat || pane.pendingPaste) return null; // 粘贴键已在等待剪贴板上行
+    const pending = { keysym, released: false };
+    pane.pendingPaste = pending;
+    const wait = (async () => {
+      let timer = null;
+      try {
+        await Promise.race([
+          syncVncClipboardFromLocal(pane).catch(() => false),
+          new Promise((resolve) => { timer = setTimeout(resolve, VNC_PASTE_CLIPBOARD_TIMEOUT_MS); }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    })();
+    return wait.then(() => {
+      // 等待期间失焦 / 断开 / 切只读时 pendingPaste 已被清空:不再补发按键
+      if (pane.pendingPaste !== pending) return null;
+      pane.pendingPaste = null;
+      sendVncKey(pane, event, true);
+      if (pending.released) sendVncKey(pane, event, false);
+      return keysym;
+    });
+  }
+  sendVncKey(pane, event, true);
+  return keysym;
+}
+
+/// keyup 分发(导出供单测):粘贴键的 keydown 还压在剪贴板等待里时,
+/// 先记下「已抬起」,等 keydown 发出后按顺序补发 keyup,绝不让远端先收到抬起。
+export function dispatchVncKeyUp(pane, event) {
+  if (!pane || !event) return null;
+  const keysym = keysymForEvent(event);
+  if (keysym === null) return null;
+  event.preventDefault?.();
+  if (pane.pendingPaste && pane.pendingPaste.keysym === keysym) {
+    pane.pendingPaste.released = true;
+    return keysym;
+  }
+  sendVncKey(pane, event, false);
+  return keysym;
 }
 
 /* ---------------- 帧绘制 ---------------- */
@@ -576,10 +625,12 @@ function bindVncResize(pane) {
 export async function connectVncPane(pane) {
   if (!pane || pane.connecting) return;
   if (!pane.host?.id) return toast('找不到 VNC 主机', 'error');
+  const token = (pane.connectToken = (pane.connectToken || 0) + 1);
   pane.connecting = true;
   pane.sessionId = null;
   pane.phase = 'connecting';
   pane.reason = '';
+  pane.pendingPaste = null;
   pane.frames = 0;
   pane.badFrames = 0;
   pane.bytesIn = 0;
@@ -598,27 +649,28 @@ export async function connectVncPane(pane) {
       frameChannel: channel || undefined,
     });
     if (!data?.sessionId) throw new Error('后端未返回会话');
+    // 等待期间被取消 / 关闭 / 重连:刚建好的后端会话立刻回收,不能把窗格拉回已连接
+    if (pane.connectToken !== token || pane.phase === 'down') {
+      pane.sessionId = null;
+      api('vnc:disconnect', { sessionId: data.sessionId }).catch(() => {});
+      return;
+    }
     pane.sessionId = data.sessionId;
     pane.desktopName = data.desktopName || '';
     pane.tunneled = !!data.tunneled;
     pane.authMode = data.authMode || '';
     if (data.width && data.height) pane.desktop = { width: data.width, height: data.height };
-    // 等待期间若已收到 disconnected/error 事件(phase 已落 down),不再把它盖回 connected
-    if (pane.phase === 'down') {
-      api('vnc:disconnect', { sessionId: pane.sessionId }).catch(() => {});
-      pane.sessionId = null;
-      return;
-    }
     pane.phase = 'connected';
     sizeVisibleCanvas(pane);
     renderVncOverlay(pane);
     pane.surface?.focus?.({ preventScroll: true });
   } catch (error) {
+    if (pane.connectToken !== token) return;
     pane.phase = 'down';
     pane.reason = String(error?.message || error || '连接失败');
     renderVncOverlay(pane);
   } finally {
-    pane.connecting = false;
+    if (pane.connectToken === token) pane.connecting = false;
   }
 }
 
@@ -628,8 +680,13 @@ export async function disconnectVncPane(pane) {
   pane.sessionId = null;
   pane.phase = 'idle';
   pane.connecting = false;
+  // 作废仍在等待的 vnc:connect 结果(见 connectVncPane 的 token 校验)
+  pane.connectToken = (pane.connectToken || 0) + 1;
+  pane.pendingPaste = null;
   pane.buttonMask = 0;
   pane.pressedKeys?.clear?.();
+  // 断开后必须立刻刷新标题栏/遮罩/状态栏/标签状态点,否则 UI 停在「已连接」假死
+  renderVncOverlay(pane);
   if (!sessionId) return;
   try { await api('vnc:disconnect', { sessionId }); } catch { /* 已断开 */ }
 }
@@ -640,7 +697,10 @@ export function disposeVncPane(pane) {
   try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
   pane.resizeObserver = null;
   pane.pressedKeys?.clear?.();
+  pane.pendingPaste = null;
   pane.buttonMask = 0;
+  pane.connecting = false;
+  pane.connectToken = (pane.connectToken || 0) + 1;
   const sessionId = pane.sessionId;
   pane.sessionId = null;
   pane.phase = 'idle';

@@ -740,7 +740,10 @@
         </div>
         <div id="row-username" class="form-row">
           <label for="host-username">用户名</label>
-          <input id="host-username" type="text" value="root" autocomplete="off" spellcheck="false" />
+          <div id="field-username" class="field-stack">
+            <input id="host-username" type="text" value="root" autocomplete="off" spellcheck="false" />
+            <span class="field-error-msg"><span class="mi" data-icon="alert"></span><span class="field-error-text"></span></span>
+          </div>
         </div>
         <div id="row-domain" class="form-row hidden">
           <label for="host-domain">域</label>

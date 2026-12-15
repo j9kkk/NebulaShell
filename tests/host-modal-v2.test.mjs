@@ -509,3 +509,75 @@ test('端口错误:窄列内联短文案 1–65535,总览条保留完整句', as
   assert.equal(msg.textContent, '1–65535');
   assert.match($('#host-form-error-text').textContent, /端口须为 1–65535 的整数/);
 });
+
+/* ---------------- R1 回归:VNC 保存解禁、ARD 内联报错与空用户名地址 ---------------- */
+
+function wireErrorField($, selector) {
+  const box = $(selector);
+  const msg = new Element();
+  msg.className = 'field-error-text';
+  box.appendChild(msg);
+  const input = new Element();
+  input.tag = 'input';
+  box.appendChild(input);
+  return { box, msg };
+}
+
+test('VNC ARD 64B 报错走字段内联红字 + has-error 红框,切换认证方式清空残留报错', async () => {
+  const { $, hosts, calls } = await fixture();
+  const userField = wireErrorField($, '#field-username');
+  const passField = wireErrorField($, '#field-password');
+  $('#host-protocol').value = 'vnc';
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  $('#vnc-auth').value = 'ard';
+  $('#host-username').value = 'a'.repeat(65);
+  $('#host-password').value = 'ok';
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal(userField.box.classList.contains('has-error'), true, '用户名字段红框走全局 .field-stack.has-error');
+  assert.equal(userField.msg.textContent, '用户名须 ≤ 64 字节', '内联短文案,不把整句塞进窄列');
+  assert.equal(passField.box.classList.contains('has-error'), false);
+  // 切换认证方式:残留报错立即清空
+  hosts.setVncAuthMode('vnc-password');
+  assert.equal(userField.box.classList.contains('has-error'), false);
+  assert.equal(userField.msg.textContent, '');
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), true);
+
+  // 密码超长:密码字段内联红字
+  hosts.setVncAuthMode('ard');
+  $('#host-username').value = 'macos';
+  $('#host-password').value = '中'.repeat(22);
+  await hosts.saveHostModal();
+  assert.equal(calls.filter((c) => c.channel === 'hosts:save').length, 0);
+  assert.equal(passField.box.classList.contains('has-error'), true);
+  assert.equal(passField.msg.textContent, '密码须 ≤ 64 字节');
+  assert.match($('#host-form-error-text').textContent, /密码超过 64 字节/);
+});
+
+test('SSH 私钥态切到 VNC 后保存:强制 authType=password、initcmd 置空,不再被私钥校验拦截', async () => {
+  const { $, hosts, calls, toasted } = await fixture();
+  $('#host-protocol').value = 'ssh';
+  $('#host-auth').value = 'key';
+  $('#host-initcmd').value = 'echo hi';
+  hosts.setHostProtocol('vnc');
+  $('#host-host').value = 'mac-studio.local';
+  $('#host-port').value = '5900';
+  $('#host-username').value = 'macos';
+  $('#host-password').value = 'secret';
+  $('#vnc-auth').value = 'ard';
+  await hosts.saveHostModal();
+  const saves = calls.filter((c) => c.channel === 'hosts:save');
+  assert.equal(saves.length, 1, '切到 VNC 后必须能保存');
+  assert.equal(saves[0].payload.protocol, 'vnc');
+  assert.equal(saves[0].payload.authType, 'password');
+  assert.equal(saves[0].payload.initcmd, '');
+  assert.equal(toasted.some((t) => /私钥/.test(t.msg)), false, '不再被私钥校验拦截');
+  assert.equal($('#host-form-error-banner').classList.contains('hidden'), true);
+});
+
+test('空用户名地址显示:VNC 密码模式主机不出现前导 @', async () => {
+  const { hosts } = await fixture();
+  assert.equal(hosts.hostAddressLabel({ username: '', host: '192.168.31.51', port: 5900 }), '192.168.31.51:5900');
+  assert.equal(hosts.hostAddressLabel({ username: 'macos', host: '192.168.31.51', port: 5900 }), 'macos@192.168.31.51:5900');
+});
