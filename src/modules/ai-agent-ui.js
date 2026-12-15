@@ -1452,6 +1452,8 @@ function shortReason(text, limit = 40) {
 /// 单条主机行（7 态，原位不跳行）。
 /// 结构：状态点 · 名称 · 徽标 · 次要信息(地址/原因/连接中) · 延迟读数 · 行尾动作。
 /// 单击 = 连接（或断开已在范围内的）；双击 = 单机快切；error/disconnected 行尾给「重连」。
+/// 动作语义解耦：「连接」只走 onConnectHost，「重连」只走 onReconnectHost，
+/// 只有「断开」/ 行尾 × 才走 onDisconnectHost 移除范围 —— 连接/重连绝不误删范围。
 function createHostRow(h, { isSearch = false } = {}) {
   const deny = h.aiAccess === 'deny';
   const state = deny ? 'deny' : (h.linkState || 'idle');
@@ -1470,11 +1472,14 @@ function createHostRow(h, { isSearch = false } = {}) {
   else if (state === 'disconnected' || state === 'error') row.setAttribute('aria-label', `${h.name || h.hostId}，${state === 'error' ? '连接失败' : '已断开'}，回车重连`);
 
   const name = h.name || h.hostId;
+  const clickHint = state === 'disconnected' ? '单击重连，双击仅用这一台'
+    : state === 'connected' ? '单击断开，双击仅用这一台'
+      : '单击连接，双击仅用这一台';
   row.title = deny
     ? `${name}：已禁止 AI 访问`
     : (state === 'error'
       ? `${name}：${h.errorText || '连接失败'}（点击重连）`
-      : `${name}\n单击连接/断开，双击仅用这一台`);
+      : `${name}\n${clickHint}`);
 
   const dotCls = state === 'connected' ? 'ai-pick-dot connected'
     : state === 'error' || state === 'disconnected' ? 'ai-pick-dot err'
@@ -1530,7 +1535,7 @@ function createHostRow(h, { isSearch = false } = {}) {
       x.innerHTML = icon('x', { size: 10 });
       x.addEventListener('click', (e) => {
         e.stopPropagation();
-        targetHandlers.onToggleHost?.(h.hostId);
+        targetHandlers.onDisconnectHost?.(h.hostId);
       });
       acts.append(x);
     }
@@ -1545,15 +1550,16 @@ function createHostRow(h, { isSearch = false } = {}) {
     act.tabIndex = -1;
     act.addEventListener('click', (e) => {
       e.stopPropagation();
-      targetHandlers.onToggleHost?.(h.hostId);
+      if (state === 'connected') targetHandlers.onDisconnectHost?.(h.hostId);
+      else targetHandlers.onConnectHost?.(h.hostId);
     });
   }
 
   row.append(dot, nameEl, hostBadges(h), meta, lat, acts);
   if (act) row.append(act);
   // 单击语义按状态分流，任何一态都不能「点空白等于移出范围」：
-  //   idle        → 连接并入范围
-  //   connected   → 断开（行本身就是 toggle，回车走同一条 click）
+  //   idle        → 连接并入范围（onConnectHost）
+  //   connected   → 断开（onDisconnectHost，行本身就是 toggle，回车走同一条 click）
   //   disconnected/error → 重连；error 从未进范围，重连会顺带写入范围
   //   connecting/disconnecting/deny → 不响应（连点/误触）
   row.addEventListener('click', (e) => {
@@ -1561,7 +1567,8 @@ function createHostRow(h, { isSearch = false } = {}) {
     if (deny) return;
     if (state === 'connecting' || state === 'disconnecting') return;
     if (state === 'disconnected' || state === 'error') targetHandlers.onReconnectHost?.(h.hostId);
-    else targetHandlers.onToggleHost?.(h.hostId);
+    else if (state === 'connected') targetHandlers.onDisconnectHost?.(h.hostId);
+    else targetHandlers.onConnectHost?.(h.hostId);
   });
   row.addEventListener('dblclick', (e) => {
     e.preventDefault?.();
@@ -1619,17 +1626,22 @@ function createDirRow(g) {
 }
 
 /// 已选胶囊条：范围 ≥ 1 台且无搜索词时出现。
-/// 断链胶囊带 ↻ 重连图标（与 × 拉开间距，防误触），行尾一枚轻量「清空」。
+/// 断链胶囊带 ↻ 重连图标（与 × 拉开间距，防误触），行尾一枚轻量「清空」；
+/// 存在断链主机时在「清空」左侧多一枚「全部重连」（并行恢复，重连中禁用防连点）。
 /// 胶囊包进自己的 .ai-pick-chips 承担换行，「清空」固定在首行行尾（260px 面板
 /// 两枚胶囊就占满整行，它一旦跟着换行会把整条撑高）。
-function createChipsBar(selected) {
+function createChipsBar(selected, { reconnectingAll = false } = {}) {
   const bar = el('div', 'ai-pick-selected-bar');
   const chips = el('div', 'ai-pick-chips');
+  const lost = [];
   for (const h of selected) {
     const chip = el('span', 'ai-pick-chip');
     const chipName = h.name || h.hostId;
     if (h.linkState === 'connected') chip.classList.add('is-on');
-    if (h.linkState === 'disconnected' || h.linkState === 'error') chip.classList.add('is-lost');
+    if (h.linkState === 'disconnected' || h.linkState === 'error') {
+      chip.classList.add('is-lost');
+      lost.push(h);
+    }
     // 胶囊被 max-width 截断时，title 是唯一能看到全名与实时读数的地方。
     const chipState = h.linkState === 'disconnected' ? '已断开'
       : h.linkState === 'error' ? '连接失败'
@@ -1659,7 +1671,7 @@ function createChipsBar(selected) {
     x.innerHTML = icon('x', { size: 10 });
     x.addEventListener('click', (e) => {
       e.stopPropagation();
-      targetHandlers.onToggleHost?.(h.hostId);
+      targetHandlers.onDisconnectHost?.(h.hostId);
     });
     chip.append(x);
     chips.append(chip);
@@ -1671,7 +1683,22 @@ function createChipsBar(selected) {
     e.stopPropagation();
     targetHandlers.onClearHosts?.();
   });
-  bar.append(chips, clear);
+  if (lost.length || reconnectingAll) {
+    const reconnectAll = btn(reconnectingAll ? '重连中…' : '全部重连', 'ai-pick-reconnect-all');
+    reconnectAll.dataset.scopeAction = 'reconnect-all';
+    reconnectAll.disabled = !!reconnectingAll;
+    reconnectAll.title = `并行重连范围内全部 ${lost.length || selected.filter((h) => h.linkState === 'connecting').length} 台断链主机`;
+    reconnectAll.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (reconnectAll.disabled) return;
+      reconnectAll.disabled = true;
+      reconnectAll.textContent = '重连中…';
+      try { await targetHandlers.onReconnectAllHosts?.(); } catch { /* 失败由处理器统一提示 */ }
+    });
+    bar.append(chips, reconnectAll, clear);
+  } else {
+    bar.append(chips, clear);
+  }
   return bar;
 }
 
@@ -1738,7 +1765,7 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
 
   // 2. 已选胶囊条（仅范围 ≥ 1 台且未搜索时出现；0 台整条隐藏）
   if (!hasQuery && scopeCount >= 1 && selected.length) {
-    list.append(createChipsBar(selected));
+    list.append(createChipsBar(selected, { reconnectingAll: !!data.reconnectingAll }));
   }
 
   // 3. 列表区

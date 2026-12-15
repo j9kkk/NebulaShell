@@ -48,6 +48,7 @@ test('主机选择器 v2：单行连接语义、无快捷行/提示条/复选框
   assert.match(agentUi, /ai-pick-selected-bar/, '存在条件已选胶囊条');
   assert.match(agentUi, /ai-pick-chip-re/, '断链胶囊带 ↻ 重连图标');
   assert.match(agentUi, /ai-pick-clear/, '胶囊条行尾有「清空」');
+  assert.match(agentUi, /ai-pick-reconnect-all/, '存在断链主机时胶囊条给「全部重连」');
   assert.match(agentUi, /ai-pick-host-v2/, '主机行走 2 层极简行');
   assert.match(agentUi, /dir-toggle-all/, '目录行右侧是「全连 / 全断」');
   assert.match(agentUi, /ai-pick-badge prod/, 'prod 徽标');
@@ -79,7 +80,17 @@ test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 
   // 单击语义：connected 必须能断开；disconnected 只能重连，不能误删范围
   assert.match(agentUi, /state === 'disconnected' \|\| state === 'error'\) targetHandlers\.onReconnectHost/,
     '断链/失败行单击 = 重连');
-  assert.match(agentUi, /else targetHandlers\.onToggleHost\?\.\(h\.hostId\)/, 'idle/connected 行单击 = 连接/断开');
+  assert.match(agentUi, /else if \(state === 'connected'\) targetHandlers\.onDisconnectHost/,
+    'connected 行单击 = 显式断开');
+  assert.match(agentUi, /else targetHandlers\.onConnectHost\?\.\(h\.hostId\)/,
+    'idle 行单击 = 连接（onConnectHost）');
+  assert.match(agentUi, /if \(state === 'connected'\) targetHandlers\.onDisconnectHost\?\.\(h\.hostId\);\s*else targetHandlers\.onConnectHost/,
+    '悬停动作按钮：连接/断开各自显式路由');
+  assert.ok(!/onToggleHost/.test(agentUi), '选择器不再走语义混杂的 onToggleHost（连接绝不误删范围）');
+  // 历史对话恢复：scope 内有主机但连接池为空 → 展示态归一化为 disconnected（三处同源）
+  assert.match(agentRun, /scopedDisplayLinks/, '底栏与选择器读同一份展示态归一化结果');
+  assert.match(agentRun, /inScope && link\.status === 'idle'\) \? 'disconnected' : link\.status/,
+    'getTargetMenuData 将范围内 idle 归一化为 disconnected');
 });
 
 test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（防回流）', () => {
@@ -106,8 +117,12 @@ test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（�
   // error 态「重连」= 重新建链并写入范围（否则留 refs=0 孤儿连接）
   assert.match(links, /if \(force && !inScope\) \{[\s\S]{0,200}await linkHost\(thread, key\)/,
     '不在范围内的主机重连必须顺带进入范围');
-  assert.match(agentRun, /onReconnectHost: async \(hostKey\) => \{[\s\S]{0,400}reviveLink\(t, hostKey, \{ force: true \}\)/,
-    'onReconnectHost 只有一条重连路径（不再重写范围分流）');
+  assert.match(agentRun, /const reconnectOne = async \(t, hostKey\) => \{[\s\S]{0,400}reviveLink\(t, hostKey, \{ force: true \}\)/,
+    '原位重连只有一条 reviveLink(force) 路径（不再重写范围分流）');
+  assert.match(agentRun, /onReconnectHost: async \(hostKey\) => \{[\s\S]{0,200}reconnectOne\(t, hostKey\)/,
+    'onReconnectHost 复用 reconnectOne');
+  assert.match(agentRun, /onReconnectAllHosts: async[\s\S]{0,900}?Promise\.all\([\s\S]{0,200}?reviveLink\(t, key, \{ force: true \}\)/,
+    '「全部重连」并行 reviveLink，不改 scope');
   // 底栏：单机状态字独立成 span（名字可截、状态字不可截）+ <1ms 格式化
   assert.match(agentUi, /if \(singleLink\.status === 'disconnected'\) \{ latText = '已断开';/, '底栏断链文案');
   assert.match(agentUi, /fmtLinkLatency\(singleLink\.latencyMs\)/, '底栏单机延迟读数');
@@ -151,8 +166,11 @@ test('B-1：批量勾选统一走 linkHosts / unlinkHost / clearThreadLinks', ()
     assert.ok(body, `${fn} 必须走 applyScopeSelection`);
   }
   // 单台勾选是「建链 / 摘引用」而不是批量路径：连接走 connectOne，移除走 unlinkHost
-  assert.match(agentRun, /onToggleHost: async[\s\S]{0,700}?await unlinkHost\(t, hostKey\)/, '单台移除走 unlinkHost');
-  assert.match(agentRun, /onToggleHost: async[\s\S]{0,700}?await connectOne\(t, hostKey\)/, '单台新增走 connectOne → linkHost');
+  assert.match(agentRun, /onDisconnectHost: async[\s\S]{0,700}?await unlinkHost\(t, hostKey\)/, '单台移除走 unlinkHost');
+  assert.match(agentRun, /onConnectHost: async[\s\S]{0,700}?return connectOne\(t, hostKey\)/, '单台新增走 connectOne → linkHost');
+  assert.match(agentRun, /onConnectHost: async[\s\S]{0,500}?if \(cur\.includes\(hostKey\)\) return reconnectOne\(t, hostKey\)/,
+    '已在范围内的主机走 onConnectHost 也只重连，绝不 unlink');
+  assert.ok(!/onToggleHost/.test(agentRun), 'onToggleHost 已拆分为 onConnectHost / onDisconnectHost');
 });
 
 test('B-5：窄档底栏恒右对齐 / 连接中呼吸点 / 胶囊条单行行尾「清空」（防回流）', () => {
@@ -170,6 +188,9 @@ test('B-5：窄档底栏恒右对齐 / 连接中呼吸点 / 胶囊条单行行�
   // 260px 弹框：胶囊自己换行，清空固定在首行行尾
   assert.match(agentUi, /const chips = el\('div', 'ai-pick-chips'\)/, '胶囊包进 .ai-pick-chips');
   assert.match(agentUi, /bar\.append\(chips, clear\)/, '清空与胶囊同处一行');
+  assert.match(agentUi, /bar\.append\(chips, reconnectAll, clear\)/, '「全部重连」排在「清空」左侧');
+  assert.match(agentUi, /ai-pick-reconnect-all/, '「全部重连」按钮');
+  assert.match(css, /\.ai-pick-reconnect-all \{/, '「全部重连」样式');
   assert.match(agentUi, /clear\.dataset\.scopeAction = 'clear'/, '清空钮带 data-scope-action="clear"');
   assert.match(css, /\.ai-pick-chips \{ flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap;/, '胶囊容器承担换行');
   assert.match(css, /\.ai-pick-selected-bar \{[^}]*flex-wrap: nowrap; align-items: flex-start;/, '胶囊条本身不换行');

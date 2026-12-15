@@ -25,6 +25,7 @@ async function evaluate(module, context, linkMap = {}) {
 /// unlink 摘掉,clear 清空;池条目同时写进 state.aiLinks,因为 getTargetMenuData 的 7 态
 /// 严格由连接池驱动,不能用测试自己的猜测代替。
 function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
+  const reviveStats = { active: 0, maxActive: 0 };
   const pool = () => (state.aiLinks ||= new Map());
   const entryFor = (key) => {
     const existing = pool().get(key);
@@ -87,24 +88,33 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
       });
       this.setExport('reviveLink', async (t, key) => {
         linkCalls.push({ op: 'revive', key });
-        if (connectFails) return { ok: false, error: 'connect failed' };
-        // 与真实 ai-links 一致：不在范围里的主机「重连」顺带进入范围并回 added，
-        // 范围内的断链主机原位重连只把池条目标回 connected（scope 不动）。
-        if (!scopeOf(t).includes(key)) {
-          add(t, key);
-          return { ok: true, hostId: key, added: true };
+        reviveStats.active += 1;
+        reviveStats.maxActive = Math.max(reviveStats.maxActive, reviveStats.active);
+        try {
+          // 让出一次微任务：并行重连时两台主机的 revive 会同时处于飞行中。
+          await Promise.resolve();
+          if (connectFails) return { ok: false, error: 'connect failed' };
+          // 与真实 ai-links 一致：不在范围里的主机「重连」顺带进入范围并回 added，
+          // 范围内的断链主机原位重连只把池条目标回 connected（scope 不动）。
+          if (!scopeOf(t).includes(key)) {
+            add(t, key);
+            return { ok: true, hostId: key, added: true };
+          }
+          const entry = entryFor(key);
+          entry.status = 'connected';
+          entry.error = null;
+          return { ok: true, hostId: key, sessionId: entry.sessionId };
+        } finally {
+          reviveStats.active -= 1;
         }
-        const entry = entryFor(key);
-        entry.status = 'connected';
-        entry.error = null;
-        return { ok: true, hostId: key, sessionId: entry.sessionId };
       });
       this.setExport('linkedSessionIds', () => [...pool().values()]
         .filter((l) => l.status === 'connected' && l.sessionId)
         .map((l) => l.sessionId));
       this.setExport('linksForThread', (t) => (Array.isArray(t?.scope) ? t.scope : [])
-        .map((key) => pool().get(key))
-        .filter(Boolean));
+        .map((key) => pool().get(key) || {
+          hostKey: key, hostId: key, status: 'idle', error: null, sessionId: null, refs: 0,
+        }));
       this.setExport('getLinkState', (key) => pool().get(key)
         || { hostKey: key, status: 'idle', error: null, sessionId: null, refs: 0 });
       this.setExport('aiLinkSession', (key) => {
@@ -115,10 +125,10 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
     },
     { context },
   );
-  return linkMod;
+  return { linkMod, reviveStats };
 }
 
-async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null } = {}) {
+async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false } = {}) {
   const state = {
     hosts,
     sessions: new Map(sessions.map((s) => [s.id, s])),
@@ -133,7 +143,12 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const linkCalls = [];
   const refreshCalls = [];
   const persistCalls = [];
-  const context = vm.createContext({ console, Date, performance, setTimeout, clearTimeout });
+  const barViews = [];
+  const noticeCalls = [];
+  const turnCalls = [];
+  const context = vm.createContext({
+    console, Date, performance, setTimeout, clearTimeout, AbortController,
+  });
 
   const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm', 'copyText'], function () {
     this.setExport('$', () => null);
@@ -146,7 +161,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
 
   const agent = new vm.SyntheticModule(['buildHostSystemPrompt', 'runAgentTurn'], function () {
     this.setExport('buildHostSystemPrompt', () => '');
-    this.setExport('runAgentTurn', async () => {});
+    this.setExport('runAgentTurn', async (args) => { turnCalls.push(args); });
   }, { context });
 
   const agentUi = new vm.SyntheticModule(
@@ -154,10 +169,13 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     function () {
       this.setExport('closeTargetMenu', () => {});
       this.setExport('createAgentAdapter', () => ({}));
-      this.setExport('createAiNoticeElement', () => ({}));
+      this.setExport('createAiNoticeElement', (opts) => {
+        noticeCalls.push(opts);
+        return { __notice: opts };
+      });
       this.setExport('renderTargetMenu', () => {});
       this.setExport('updateModePicker', () => {});
-      this.setExport('updateTargetBar', () => {});
+      this.setExport('updateTargetBar', (view) => barViews.push(view));
     },
     { context },
   );
@@ -209,7 +227,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('trimAiHistory', (h) => h);
   }, { context });
 
-  const linkMod = installLinkStubs(context, { state, linkCalls });
+  const { linkMod, reviveStats } = installLinkStubs(context, { state, linkCalls, connectFails });
   const scope = await loadModule('../src/shared/ai-scope.js', context);
   const scopeNs = await evaluate(scope, context);
   const targetState = await loadModule('../src/shared/ai-target-state.js', context);
@@ -232,7 +250,10 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     './ai-links.js': linkMod,
     './ai.js': ai,
   });
-  return { run: runNs, state, thread, toasts, linkCalls, refreshCalls, persistCalls, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs };
+  return {
+    run: runNs, state, thread, toasts, linkCalls, refreshCalls, persistCalls,
+    barViews, noticeCalls, turnCalls, reviveStats, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs,
+  };
 }
 
 /// 一台库主机(带标签),选择器里看到的是 name / 地址 / 目录 / 标签。
@@ -288,14 +309,14 @@ test('主机行 7 态与范围同源:连接态只认连接池,禁止 AI 的主�
   assert.equal(byId.h1.linkState, 'idle');
   assert.equal(byId.h3.denied, true, '禁止 AI 的主机渲染成 deny 态');
 
-  // 勾选一台 → 建链 + 进范围
-  await run.targetMenuHandlers().onToggleHost('h1');
+  // 连接一台 → 建链 + 进范围
+  await run.targetMenuHandlers().onConnectHost('h1');
   assert.deepEqual([...thread.scope].sort(), ['h1', 'h2']);
   assert.ok(linkCalls.some((c) => c.op === 'link' && c.key === 'h1'), '新加入的主机走建链');
   assert.equal(state.aiLinks.get('h1').status, 'connected');
 
-  // 取消勾选 → 摘引用,池条目归零即回收
-  await run.targetMenuHandlers().onToggleHost('h1');
+  // 显式断开/移除 → 摘引用,池条目归零即回收
+  await run.targetMenuHandlers().onDisconnectHost('h1');
   assert.deepEqual([...thread.scope], ['h2']);
   assert.ok(!state.aiLinks.has('h1'), '引用归零后池里不留条目');
 });
@@ -316,7 +337,7 @@ test('目录行「全连 / 全断」只按非 deny 主机计算', async () => {
   assert.equal(dir.allConnected, false);
   assert.equal(dir.action, 'connect');
 
-  await run.targetMenuHandlers().onToggleHost('h2');
+  await run.targetMenuHandlers().onConnectHost('h2');
   const dir2 = run.getTargetMenuData().groups[0];
   assert.equal(dir2.connectedCount, 2);
   assert.equal(dir2.action, 'disconnect', '全部可用主机已连时目录行给「全断」');
@@ -336,19 +357,19 @@ test('清空范围必须回收连接池', async () => {
   assert.ok(linkCalls.some((c) => c.op === 'clear'), '清空走 clearThreadLinks 而不是逐台摘');
 });
 
-test('onToggleHost 兜底:禁止 AI 的主机即使被程序化触发也不建链', async () => {
+test('onConnectHost 兜底:禁止 AI 的主机即使被程序化触发也不建链；已进范围的允许显式移除', async () => {
   const hosts = [host('h1', 'web-a', '10.0.0.1'), { ...host('h4', 'locked-d', '10.0.0.4'), aiAccess: 'deny' }];
   const thread = threadWith(['h1']);
   const { run, toasts, linkCalls } = await setup({ hosts, thread });
 
-  await run.targetMenuHandlers().onToggleHost('h4');
+  await run.targetMenuHandlers().onConnectHost('h4');
   assert.deepEqual(thread.scope, ['h1'], '范围不变');
   assert.ok(!linkCalls.some((c) => c.op === 'link' && c.key === 'h4'), '不建链');
   assert.ok(toasts.some((t) => /已禁止 AI 访问/.test(t.message)), '提示原因');
 
-  // 已经在范围里的(主机后来被标记为禁止 AI)仍允许关掉引用,否则摘不掉。
+  // 已经在范围里的(主机后来被标记为禁止 AI)仍允许显式关掉引用,否则摘不掉。
   thread.scope = ['h1', 'h4'];
-  await run.targetMenuHandlers().onToggleHost('h4');
+  await run.targetMenuHandlers().onDisconnectHost('h4');
   assert.deepEqual(thread.scope, ['h1'], '已在范围内时允许摘除');
 });
 
@@ -369,7 +390,7 @@ test('单点新增/移除主机：授权与污点清零、档位退回 manual �
   };
   const { run, persistCalls } = await setup({ hosts, links, thread });
 
-  await run.targetMenuHandlers().onToggleHost('h2');
+  await run.targetMenuHandlers().onConnectHost('h2');
   assert.deepEqual([...thread.scope].sort(), ['h1', 'h2'], '单点新增真的进范围');
   assert.equal(thread.execMode, 'manual', '范围变了 → 必须退回手动确认');
   // 数组由 vm 沙箱内的模块重建，跨 realm 不能 deepStrictEqual（原型不同），按长度断言。
@@ -384,7 +405,7 @@ test('单点新增/移除主机：授权与污点清零、档位退回 manual �
   thread.execMode = 'full';
   thread.allowlist = [{ pattern: 'x' }];
   thread.taint = ['t'];
-  await run.targetMenuHandlers().onToggleHost('h1');
+  await run.targetMenuHandlers().onDisconnectHost('h1');
   assert.deepEqual([...thread.scope], ['h2'], '单点移除真的出范围');
   assert.equal(thread.execMode, 'manual');
   assert.equal(thread.allowlist.length, 0, '移除主机同样清授权');
@@ -419,4 +440,114 @@ test('失败主机重连成功才首次入范围，此时同样复位档位', as
   assert.deepEqual([...thread.scope].sort(), ['h1', 'h2'], 'error 主机重连成功必须真正入范围');
   assert.equal(thread.execMode, 'manual', '新主机入范围 → 退回手动');
   assert.equal(thread.allowlist.length, 0, '新主机入范围 → 旧授权清零');
+});
+
+// ---- #15 历史对话断链主机状态归一 / 动作语义解耦 / 一键重连 ----
+
+test('历史对话恢复：scope 内有主机但连接池为空 → 展示态归一化为 disconnected（三处同源）', async () => {
+  const hosts = [
+    host('amd-server', 'amd-server', '192.168.31.200'),
+    { ...host('locked', 'locked-d', '10.0.0.9'), aiAccess: 'deny' },
+  ];
+  const thread = {
+    ...threadWith(['amd-server', 'locked']),
+    execMode: 'full',
+    allowlist: [{ pattern: 'uptime' }],
+  };
+  const { run, barViews, persistCalls } = await setup({ hosts, thread });
+
+  const data = run.getTargetMenuData();
+  const byId = Object.fromEntries(data.hosts.map((h) => [h.hostId, h]));
+  assert.equal(byId['amd-server'].checked, true, '仍在范围内');
+  assert.equal(byId['amd-server'].linkState, 'disconnected', '池里没有条目 → 展示成已断开');
+  assert.equal(byId['amd-server'].disconnected, true);
+  assert.equal(byId['amd-server'].connected, false);
+  assert.equal(byId.locked.linkState, 'idle', 'deny 主机保持 idle（叠加访问控制）');
+  assert.equal(data.disconnectedCount, 1, '断链计数与胶囊/底栏同源');
+
+  run.refreshAgentHostBar();
+  const view = barViews.at(-1);
+  assert.equal(view.tone, 'warn');
+  assert.equal(view.statusText, '1 台已断开');
+  assert.equal(view.disconnectedCount, 1);
+  assert.equal(view.singleLink, null, '多机不取单机读数');
+  assert.equal(view.links.find((l) => l.hostKey === 'amd-server').status, 'disconnected');
+
+  // 原位重连：成功后留在范围，档位与授权保留，不落盘
+  const ok = await run.targetMenuHandlers().onReconnectHost('amd-server');
+  assert.equal(ok, true);
+  assert.deepEqual([...thread.scope], ['amd-server', 'locked'], '重连成功不动范围');
+  assert.equal(thread.execMode, 'full', 'scope 没变 → 档位保留');
+  assert.equal(thread.allowlist.length, 1, '授权保留');
+  assert.equal(persistCalls.length, 0);
+  assert.equal(run.getTargetMenuData().hosts.find((h) => h.hostId === 'amd-server').linkState, 'connected');
+});
+
+test('onConnectHost 对已在范围内的历史断链主机走原位重连，绝不 unlink 移出范围', async () => {
+  const hosts = [host('amd-server', 'amd-server', '192.168.31.200')];
+  const thread = { ...threadWith(['amd-server']), execMode: 'full', allowlist: [{ pattern: 'uptime' }] };
+  const { run, linkCalls, persistCalls } = await setup({ hosts, thread });
+
+  const ok = await run.targetMenuHandlers().onConnectHost('amd-server');
+  assert.equal(ok, true);
+  assert.deepEqual([...thread.scope], ['amd-server'], '连接误删修复：范围必须还在');
+  assert.ok(linkCalls.some((c) => c.op === 'revive' && c.key === 'amd-server'), '走原位重连');
+  assert.ok(!linkCalls.some((c) => c.op === 'unlink'), '绝不 unlink');
+  assert.equal(thread.execMode, 'full', '原位重连保住档位');
+  assert.equal(thread.allowlist.length, 1);
+  assert.equal(persistCalls.length, 0);
+});
+
+test('全部重连：并行恢复范围内多台断链主机，不改 scope / 档位，重连中防连点', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'web-b', '10.0.0.2')];
+  const thread = {
+    ...threadWith(['h1', 'h2']),
+    execMode: 'full',
+    allowlist: [{ pattern: 'uptime' }],
+  };
+  const { run, state, linkCalls, reviveStats, persistCalls } = await setup({ hosts, thread });
+
+  const handlers = run.targetMenuHandlers();
+  const p1 = handlers.onReconnectAllHosts();
+  assert.equal(run.getTargetMenuData().reconnectingAll, true, '重连中菜单数据带 busy 标记');
+  const p2 = handlers.onReconnectAllHosts();
+  assert.equal(await p2, false, '重连中再次点击直接忽略（防连点）');
+  assert.equal(await p1, true);
+  assert.equal(reviveStats.maxActive, 2, '两台主机并行重连，而不是串行');
+  assert.deepEqual(
+    linkCalls.filter((c) => c.op === 'revive').map((c) => c.key).sort(),
+    ['h1', 'h2'],
+  );
+  assert.equal(state.aiLinks.get('h1').status, 'connected');
+  assert.equal(state.aiLinks.get('h2').status, 'connected');
+  assert.deepEqual([...thread.scope], ['h1', 'h2'], '范围不变');
+  assert.equal(thread.execMode, 'full', '档位保留');
+  assert.equal(thread.allowlist.length, 1, '授权保留');
+  assert.equal(persistCalls.length, 0, '范围没变不落盘');
+  assert.equal(run.getTargetMenuData().reconnectingAll, false, '结束后释放 busy');
+});
+
+test('历史对话直接发消息：范围内 idle 主机自动 revive 无感续连，不弹不可达提示', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1')];
+  const thread = { ...threadWith(['h1']), history: [], execMode: 'full' };
+  const { run, linkCalls, noticeCalls, turnCalls } = await setup({ hosts, thread });
+
+  await run.runAgentSend(thread, { session: null }, { content: '查看负载', display: '查看负载', md: false });
+  assert.ok(linkCalls.some((c) => c.op === 'revive' && c.key === 'h1'), '发消息前自动续连');
+  assert.equal(turnCalls.length, 1, '续连成功继续执行本轮');
+  assert.equal(noticeCalls.filter((n) => n.kind === 'unreachable-hosts').length, 0, '成功时不弹提示条');
+  assert.deepEqual([...thread.scope], ['h1']);
+});
+
+test('自动续连失败：对话流给出清晰的「重连 / 移出范围」操作提示条', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1')];
+  const thread = { ...threadWith(['h1']), history: [], execMode: 'full' };
+  const { run, noticeCalls, turnCalls } = await setup({ hosts, thread, connectFails: true });
+
+  await run.runAgentSend(thread, { session: null }, { content: '查看负载', display: '查看负载', md: false });
+  const notice = noticeCalls.find((n) => n.kind === 'unreachable-hosts');
+  assert.ok(notice, '续连失败时插入不可达提示条');
+  assert.deepEqual([...notice.actions].map((a) => a.label), ['重连', '移出范围']);
+  assert.equal(turnCalls.length, 0, '失败不发起注定失败的工具请求');
+  assert.deepEqual([...thread.scope], ['h1'], '失败不自动移出范围，交给用户决定');
 });

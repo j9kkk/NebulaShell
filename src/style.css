@@ -2510,6 +2510,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   cursor: pointer; white-space: nowrap;
 }
 .ai-pick-clear:hover { color: var(--danger); background: var(--danger-hover-bg); }
+.ai-pick-reconnect-all {
+  flex: none; height: 20px; padding: 0 5px;
+  border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--danger); font-size: var(--fs-2xs);
+  font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.ai-pick-reconnect-all:hover:not(:disabled) { background: var(--danger-hover-bg); }
+.ai-pick-reconnect-all:disabled { opacity: 0.6; cursor: progress; }
 
 /* 列表区：统一目录树（主机库原序，连接成功/失败都不重排） */
 .ai-pick-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 6px; display: flex; flex-direction: column; gap: 1px; }
@@ -2736,6 +2744,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   .ai-pick-chip { max-width: 92px; padding: 0 1px 0 4px; gap: 2px; }
   .ai-pick-chip-x, .ai-pick-chip-re { width: 14px; height: 14px; }
   .ai-pick-clear { padding: 0 3px; }
+  .ai-pick-reconnect-all { padding: 0 3px; }
   .ai-pick-host-v2 { gap: 4px; padding: 2px 6px; }
   .ai-pick-host-name { flex: 0 1 auto; max-width: 104px; }
   .ai-pick-host-meta { max-width: 78px; }
