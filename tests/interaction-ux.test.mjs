@@ -1100,6 +1100,68 @@ test('dropdown: placement top/auto 把菜单底边抬到触发器上方,#statusb
     'entry.js 必须给 #btn-session-more 显式传 placement:top + alignRight:true');
 });
 
+test('dropdown: 上翻菜单悬停禁用项加出 .menu-reason 后向上生长,底边仍不盖住 #statusbar', async () => {
+  const { core, add, app, ctx } = await setup({ platform: 'windows', width: 800, height: 600 });
+  const statusbar = add(app, 'div', 'statusbar');
+  statusbar.rect = { left: 0, top: 572, right: 800, bottom: 600, width: 800, height: 28 };
+  const more = add(statusbar, 'button', 'btn-session-more');
+  more.rect = { left: 760, top: 575, right: 790, bottom: 597, width: 30, height: 22 };
+  ctx.rect = { left: 0, top: 0, right: 180, bottom: 120, width: 180, height: 120 };
+  const items = () => [
+    { label: '清屏', run() {} },
+    { label: '广播', disabled: true, reason: '没有可写入的已连接会话（只读会话不参与广播）', run() {} },
+  ];
+  core.bindMenuButton(more, items, { label: '更多会话操作', placement: 'top', alignRight: true });
+  more.click();
+  assert.equal(ctx._anchorBottom, statusbar.rect.top - 6, '上翻打开时锁定底边锚点');
+  assert.equal(parseFloat(ctx.style.top), ctx._anchorBottom - ctx.offsetHeight, '初始 top 由底边锚点决定');
+  const disabled = ctx.querySelector('.ctx-item[aria-disabled="true"]');
+  assert.ok(disabled, '禁用项存在');
+  // 聚焦/悬停禁用项:showMenuReason 在底部加出 .menu-reason,面板被撑高(复现 R1 遮挡回归)
+  ctx.rect.height = 165;
+  disabled.focus();
+  assert.ok(ctx.querySelector('.menu-reason').textContent.includes('只读会话'), '禁用原因提示栏已出现');
+  const grownTop = parseFloat(ctx.style.top);
+  assert.equal(grownTop, ctx._anchorBottom - ctx.offsetHeight, '高度增长时按底边锚点重算 top(向上生长)');
+  assert.ok(grownTop + ctx.offsetHeight <= statusbar.rect.top - 4,
+    `加出原因栏后底边 ${grownTop + ctx.offsetHeight} 不得遮挡状态栏顶边 ${statusbar.rect.top}`);
+  assert.equal(ctx.style.width, '180px', '上翻菜单打开时锁宽,原因栏不会把面板撑宽');
+  core.closeCtxMenu();
+  assert.equal(ctx._anchorBottom, null, '关闭菜单清空底边锚点');
+});
+
+test('dropdown: 上翻菜单布局位移后合成的 mouseover 被忽略,不会在行间抖动', async () => {
+  const { core, add, app, ctx } = await setup({ platform: 'windows', width: 800, height: 600 });
+  const statusbar = add(app, 'div', 'statusbar');
+  statusbar.rect = { left: 0, top: 572, right: 800, bottom: 600, width: 800, height: 28 };
+  const more = add(statusbar, 'button', 'btn-session-more');
+  more.rect = { left: 760, top: 575, right: 790, bottom: 597, width: 30, height: 22 };
+  ctx.rect = { left: 0, top: 0, right: 180, bottom: 120, width: 180, height: 120 };
+  const items = () => [
+    { label: '清屏', run() {} },
+    { label: '广播', disabled: true, reason: '只读会话不参与广播', run() {} },
+    { label: '诊断', disabled: true, reason: '没有活动会话', run() {} },
+  ];
+  core.bindMenuButton(more, items, { label: '更多会话操作', placement: 'top', alignRight: true });
+  more.click();
+  const [, broadcast, diagnose] = ctx.querySelectorAll('.ctx-item');
+  const hover = (el, x, y) => el.dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: x, clientY: y }));
+  const move = (x, y) => ctx.dispatchEvent(new DomEvent('mousemove', { bubbles: true, clientX: x, clientY: y }));
+  // 真实浏览器事件顺序:指针移到新行时 mouseover 先于 mousemove
+  hover(broadcast, 100, 500);
+  move(100, 500);
+  assert.equal(ctx.querySelector('.menu-reason').textContent, '只读会话不参与广播');
+  // 上翻菜单加出原因栏后向上生长,行整体上移;浏览器会在鼠标没动(坐标不变)时补发
+  // 新落点的 mouseover —— 必须忽略,否则菜单在「长高 → 换行 → 缩回」间逐帧抖动
+  hover(diagnose, 100, 500);
+  assert.equal(ctx.querySelector('.menu-reason').textContent, '只读会话不参与广播', '合成 mouseover 不改原因栏');
+  // 指针真的移动了:坐标变化立刻跟随新行
+  hover(diagnose, 100, 520);
+  move(100, 520);
+  assert.equal(ctx.querySelector('.menu-reason').textContent, '没有活动会话', '指针移动后跟随新行');
+  core.closeCtxMenu();
+});
+
 // ---- 终端右键(G-5):复制/粘贴走命令注册表 ----
 // 用真实 entry.js 的 setupWorkspaceCommands() 注册 44 条命令,再把真实的
 // openTermCtxMenu() 取出来执行 —— 右键菜单项、禁用态与原因都是生产代码给的。

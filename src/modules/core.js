@@ -738,21 +738,32 @@ export async function openExternalLink(url) {
 /// 菜单项是否不可用:菜单里用 aria-disabled(保持可聚焦),也兼容原生 disabled。
 export const isMenuItemDisabled = (item) => !!item && (item.disabled || item.getAttribute('aria-disabled') === 'true');
 
+/// 上翻锚定的菜单(状态栏「更多操作」这类)底边必须钉在 _anchorBottom 上:悬停禁用项
+/// 加出 .menu-reason、过滤重建行导致高度变化时向上生长,不允许向下撑开盖住
+/// 锚点下方的状态栏或溢出视口下缘。
+function reflowAnchoredMenu(menu) {
+  if (!menu || menu.classList.contains('hidden')) return;
+  if (typeof menu._anchorBottom !== 'number') return;
+  menu.style.top = `${Math.max(8, Math.round(menu._anchorBottom - menu.offsetHeight))}px`;
+}
+
 /// 菜单底部的禁用原因:焦点或鼠标停在禁用项上时显示。原因取自
 /// aria-description(命令注册表与右键菜单都写在这里),读屏已从菜单项本身
 /// 读到,所以这一行对读屏隐藏。右键菜单每次重建内容,这里按需重新创建。
 export function showMenuReason(menu, item) {
   const text = isMenuItemDisabled(item) ? item.getAttribute('aria-description') || '' : '';
   let footer = menu.querySelector('.menu-reason');
-  if (!footer) {
-    if (!text) return;
+  if (!footer && text) {
     footer = document.createElement('div');
     footer.className = 'menu-reason hidden';
     footer.setAttribute('aria-hidden', 'true');
     menu.appendChild(footer);
   }
-  footer.textContent = text;
-  footer.classList.toggle('hidden', !text);
+  if (footer) {
+    footer.textContent = text;
+    footer.classList.toggle('hidden', !text);
+  }
+  reflowAnchoredMenu(menu);
 }
 
 /// 菜单面板里当前可见的行(过滤后只剩命中项;空态没有任何行)。
@@ -835,11 +846,23 @@ export function bindMenuKeyboard(menu, close, back = null) {
   // 点组标题、分隔线、空白处不挪焦点(否则焦点掉到 body)
   menu.addEventListener('mousedown', (event) => { if (!event.target.closest?.('button')) event.preventDefault(); });
   menu.addEventListener('focusin', (event) => showMenuReason(menu, event.target.closest?.('button')));
+  // 上翻锚定的菜单(状态栏「更多操作」)悬停禁用项加出原因栏时会向上生长,行整体上移;
+  // 浏览器随后会在鼠标没动的情况下对新落点补发 mouseover。照单全收会让菜单在
+  // 「长高 → 指针落到下一行 → 原因变短 → 缩回 → 指针又回到原行」之间逐帧抖动。
+  // 只认真正移动过指针的 mouseover(坐标与上一次 mousemove 不同),合成边界事件忽略;
+  // 指针一动立刻恢复跟随。鼠标离开菜单时清空坐标,下次进入照常生效。
+  let pointerX = NaN;
+  let pointerY = NaN;
+  menu.addEventListener('mousemove', (event) => { pointerX = event.clientX; pointerY = event.clientY; });
   menu.addEventListener('mouseover', (event) => {
+    if (event.clientX === pointerX && event.clientY === pointerY) return;
     const item = event.target.closest?.('button');
     if (item) showMenuReason(menu, item);
   });
-  menu.addEventListener('mouseleave', () => showMenuReason(menu, menu.contains(document.activeElement) ? document.activeElement : null));
+  menu.addEventListener('mouseleave', () => {
+    pointerX = NaN; pointerY = NaN;
+    showMenuReason(menu, menu.contains(document.activeElement) ? document.activeElement : null);
+  });
 }
 
 /// restore === false:关闭但不挪焦点(按在菜单外、或开新菜单前先关旧的)。
@@ -853,6 +876,7 @@ export function closeCtxMenu(restore = true) {
   m.classList.add('hidden');
   const trigger = m._trigger;
   m._trigger = null;
+  m._anchorBottom = null;
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
   // 关闭钩子:菜单的宿主(如抽屉里那行)要靠它复位 hover/焦点留下的临时样式。
   // 不管怎么关(选中项、点外、Esc)都要走到这里。
@@ -1144,6 +1168,10 @@ export function showCtxMenu(x, y, items, opts = {}) {
   closeCtxMenu(false);
   menu._returnFocus = opts.returnFocus || opts.trigger || document.activeElement;
   menu._trigger = opts.trigger || null;
+  // 每次打开都重新判定翻转锚点(普通右键菜单 / placement bottom 保持 null)
+  menu._anchorBottom = null;
+  // 上翻菜单在 open() 里会锁宽;其它菜单恢复按内容自适应,别继承上一次的宽度
+  menu.style.width = '';
   // 关闭钩子(可选):宿主用它复位 ⋯ 的常显态 / aria 等。见 closeCtxMenu。
   menu._onClose = typeof opts.onClose === 'function' ? opts.onClose : null;
   menu.setAttribute('aria-label', opts.label || '上下文菜单');
@@ -1239,7 +1267,7 @@ export function bindMenuButton(button, items, opts = {}) {
     showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
       trigger: button, label: opts.label, returnFocus: back,
     });
-    if (!menu) return;
+    if (!menu || menu.classList.contains('hidden') || menu._trigger !== button) return;
     // 用 offsetHeight/offsetWidth(布局尺寸)而非 getBoundingClientRect:菜单弹出时挂着
     // pop-in 动画(scale 0.98 + translateY(-6px)),首帧 rect 会被 transform 缩小/上移,
     // 拿它算翻转与右对齐会偏几个 px(实测底边只抬高 1.6px、右缘越出按钮 5px)。
@@ -1247,10 +1275,17 @@ export function bindMenuButton(button, items, opts = {}) {
     const menuW = menu.offsetWidth;
     const placement = opts.placement === 'top' || opts.placement === 'bottom' ? opts.placement : 'auto';
     const spaceBelow = window.innerHeight - r.bottom - 4;
+    menu._anchorBottom = null;
     if (placement === 'top' || (placement === 'auto' && spaceBelow < menuH + 8)) {
       const bar = button.closest?.('#statusbar');
       const barTop = bar && bar.getClientRects().length ? bar.getBoundingClientRect().top : r.top;
-      menu.style.top = `${Math.max(8, Math.round(barTop - menuH - 6))}px`;
+      // 锁底边锚点:后续高度变化(.menu-reason 提示栏、过滤重建行)由 reflowAnchoredMenu 往上生长
+      menu._anchorBottom = barTop - 6;
+      // 同时锁宽:固定定位元素按 left 后的剩余宽度 shrink-to-fit,原因栏文案更长时
+      // 面板会被撑宽,而宽度重算会延后一两帧才生效,高度跟着换行变化导致底边半帧错位。
+      // 锁宽后原因栏只在原宽度内换行,高度变化同步生效,底边与右缘都稳。
+      menu.style.width = `${menuW}px`;
+      menu.style.top = `${Math.max(8, Math.round(menu._anchorBottom - menuH))}px`;
     }
     if (opts.alignRight) {
       menu.style.left = `${Math.max(8, Math.min(r.right - menuW, window.innerWidth - menuW - 8))}px`;
