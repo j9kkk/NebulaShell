@@ -120,6 +120,11 @@ async function fixture() {
       createRdpPaneState: () => ({}), disposeRdpPane: noop, rdpPanesIn: () => [], reconnectRdpPane: noop,
       renderRdpOverlay: noop, sendRdpCombo: noop, setRdpReadOnly: noop, updateRdpStatusbar: noop,
     })],
+    ['./vnc.js', synthetic({
+      MAC_VNC_SHORTCUTS: [], activeVncPane: () => null, buildVncPane: noop, connectVncPane: noop,
+      createVncPaneState: () => ({}), disposeVncPane: noop, sendVncShortcut: noop, setVncReadOnly: noop,
+      updateVncStatusbar: noop, vncPanesIn: () => [],
+    })],
     ['./file-transfer.js', synthetic({ confirmTransferInterrupt: async () => true, revealLocalPath: async () => true })],
     ['./cast-player.js', synthetic({ openCastPlayer: noop })],
     ['../shared/format.js', synthetic({ fmtSize: () => '' })],

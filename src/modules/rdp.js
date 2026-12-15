@@ -603,19 +603,37 @@ function ensureFramebuffer(pane, width, height) {
   sizeVisibleCanvas(pane);
 }
 
-function sizeVisibleCanvas(pane) {
+/// 设备像素比(单测环境没有 window,退回 globalThis)。
+/// pane.view.retina === false 时(远程桌面主机可关 HiDPI)固定按 1 倍渲染,省带宽。
+function deviceScale(pane) {
+  if (pane?.view?.retina === false) return 1;
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio : globalThis.devicePixelRatio;
+  return Math.min(2, dpr || 1);
+}
+
+export function sizeVisibleCanvas(pane) {
   const canvas = pane.canvas;
   const rect = pane.surface?.getBoundingClientRect?.();
   if (!canvas || !rect) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const width = Math.max(1, Math.round(rect.width * dpr));
-  const height = Math.max(1, Math.round(rect.height * dpr));
+  const dpr = deviceScale(pane);
+  // 关闭「自适应窗口缩放」时 1:1 显示远端桌面(等比,只放大到设备像素比),画布按桌面尺寸撑开,超出由 surface 滚动
+  const native = pane.view?.scaleFit === false && pane.desktop?.width > 0 && pane.desktop?.height > 0;
+  let width = Math.max(1, Math.round(rect.width * dpr));
+  let height = Math.max(1, Math.round(rect.height * dpr));
+  if (native) {
+    width = Math.max(1, Math.round(pane.desktop.width * dpr));
+    height = Math.max(1, Math.round(pane.desktop.height * dpr));
+    canvas.style.width = `${pane.desktop.width}px`;
+    canvas.style.height = `${pane.desktop.height}px`;
+  } else {
+    canvas.style.width = `${Math.round(rect.width)}px`;
+    canvas.style.height = `${Math.round(rect.height)}px`;
+  }
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
   }
-  canvas.style.width = `${Math.round(rect.width)}px`;
-  canvas.style.height = `${Math.round(rect.height)}px`;
+  if (pane.surface && pane.surface.classList) pane.surface.classList.toggle('is-native', native);
   pane.ctx.imageSmoothingEnabled = true;
   pane.ctx.imageSmoothingQuality = 'high';
   blitFull(pane);
@@ -624,11 +642,15 @@ function sizeVisibleCanvas(pane) {
 /// 画面按「等比适应」画进可见画布:远端分辨率与窗格比例不一致时(分屏、后端还没
 /// 跟上 resize)在两侧留背景色,绝不横向/纵向拉伸 —— 拉伸会让窗口与文字比例失真,
 /// 用户看到的桌面就是错的比例。返回 {scale, ox, oy} 供脏矩形复用同一套变换。
+/// pane.view.scaleFit === false 时改为 1:1(native):画布已按桌面尺寸撑开,不缩放不留边。
 export function fitRect(pane) {
   const dw = Math.max(1, pane.desktop?.width || 0);
   const dh = Math.max(1, pane.desktop?.height || 0);
   const cw = Math.max(1, pane.canvas?.width || 1);
   const ch = Math.max(1, pane.canvas?.height || 1);
+  if (pane.view?.scaleFit === false) {
+    return { scale: Math.max(cw / dw, ch / dh), ox: 0, oy: 0 };
+  }
   const scale = Math.min(cw / dw, ch / dh);
   return { scale, ox: (cw - dw * scale) / 2, oy: (ch - dh * scale) / 2 };
 }
@@ -730,12 +752,6 @@ function bindRdpResize(pane) {
   pane.resizeObserver = observer;
 }
 
-/// 设备像素比(单测环境没有 window,退回 globalThis)
-function deviceScale() {
-  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio : globalThis.devicePixelRatio;
-  return Math.min(2, dpr || 1);
-}
-
 /// 可见尺寸变化后把远端桌面分辨率推过去。整两个偶数像素(后端还会再规整)。
 export function remoteSizeFor(pane) {
   // 主机钉死了分辨率就照它连,窗格怎么拖都不改远端
@@ -777,7 +793,7 @@ function scheduleRemoteResize(pane) {
 
 /* ---------------- 连接 / 断开 ---------------- */
 
-function makeFrameChannel(pane) {
+export function makeFrameChannel(pane) {
   const api2 = window.__TAURI__?.core;
   if (!api2 || typeof api2.Channel !== 'function') return null;
   const channel = new api2.Channel((message) => {

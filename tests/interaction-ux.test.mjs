@@ -618,7 +618,8 @@ test('terminal state notifications refresh the real statusbar session button aft
     'openPalette', 'requestWindowClose', 'renameTab', 'aiDiagnose', 'openHostModal', 'openCloudImport', 'importHosts', 'exportHosts',
     'focusedPaneId', 'paneOwner', 'activateSession', 'hostManageItems', 'openTabList',
     'rightPanelOpen', 'rightTabShown', 'toggleRightPanel', 'toggleRightTab', 'setRightPanel',
-    'activeRdpPane', 'disconnectRdpPane', 'reconnectRdpPane']) context[name] = () => {};
+    'activeRdpPane', 'disconnectRdpPane', 'reconnectRdpPane',
+    'activeVncPane', 'disconnectVncPane', 'reconnectVncPane']) context[name] = () => {};
   context.toggleSessionRecord = () => { runs++; };
   context.openHostLibrary = () => {};
   context.renderHosts = () => {};

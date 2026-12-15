@@ -12,6 +12,18 @@ import { rankItems } from '../shared/palette-match.js';
 import { dropSessionMetrics, renderMonitorBar, renderMonitorDrawer } from './monitor.js';
 import { buildFilePane, initFilePane, createFilePaneState, syncFilePanesForSession, syncFilePaneTerminalEntries, syncFilePaneTerminalEntry } from './sftp.js';
 import { RDP_COMBOS, activeRdpPane, buildRdpPane, connectRdpPane, createRdpPaneState, disposeRdpPane, rdpPanesIn, reconnectRdpPane, renderRdpOverlay, sendRdpCombo, setRdpReadOnly, updateRdpStatusbar } from './rdp.js';
+import { MAC_VNC_SHORTCUTS, activeVncPane, buildVncPane, connectVncPane, createVncPaneState, disposeVncPane, sendVncShortcut, setVncReadOnly, updateVncStatusbar, vncPanesIn } from './vnc.js';
+
+/// 远程桌面窗格(RDP / VNC)共用同一套布局、焦点、关闭与回收规则,
+/// 只有"连接语义与输入映射"按 kind 分叉到 rdp.js / vnc.js。
+const isDesktopKind = (kind) => kind === 'rdp' || kind === 'vnc';
+function desktopPanesIn(tab) {
+  return tab ? [...tab.panes.values()].filter((p) => isDesktopKind(p.kind)) : [];
+}
+function disposeDesktopPane(pane) {
+  if (pane?.kind === 'vnc') disposeVncPane(pane);
+  else if (pane?.kind === 'rdp') disposeRdpPane(pane);
+}
 import { confirmTransferInterrupt, revealLocalPath } from './file-transfer.js';
 import { openCastPlayer } from './cast-player.js';
 import { fmtSize } from '../shared/format.js';
@@ -131,13 +143,13 @@ export function openTabCtxMenu(x, y, tabId) {
     commandMenuItem('pane.reflow', { tabId }),
     commandMenuItem('workspace.tile'),
     commandMenuItem('pane.zoom', layoutCtx),
-    ...(rdpPanesIn(tab).length ? [{
+    ...(desktopPanesIn(tab).length ? [{
       label: '新增远程桌面分屏',
       icon: 'monitor',
       tooltip: '在这个标签里再开一个远程桌面窗格',
-      keywords: ['rdp', 'remote desktop', 'zmm', 'zhuomian'],
-      disabled: !!rdpPaneBlocker(tab.id),
-      run: () => addRdpPane(null, tab.id, anchorPane),
+      keywords: ['rdp', 'vnc', 'remote desktop', 'zmm', 'zhuomian'],
+      disabled: !!desktopPaneBlocker(tab.id, desktopPanesIn(tab)[0].kind),
+      run: () => addDesktopPane(desktopPanesIn(tab)[0].kind, null, tab.id, anchorPane),
     }] : []),
     ...(paneCount > 1 ? [commandMenuItem('workspace.close', layoutCtx, { danger: true })] : []),
   ];
@@ -178,6 +190,18 @@ export function openTabCtxMenu(x, y, tabId) {
           label: item.label,
           hint: item.hint,
           run: () => sendRdpCombo(rdpPanesIn(tab)[0], item.combo),
+        })),
+      }] : []),
+      // VNC(macOS)快捷键:⌘Space / ⌘C / ⌘V / ⌃⌘Q,低频高危组合只放二级菜单
+      ...(vncPanesIn(tab).length ? [{
+        label: '发送 macOS 快捷键',
+        icon: 'command',
+        tooltip: '向 macOS 远程桌面发送 Spotlight、复制、粘贴等系统快捷键',
+        keywords: ['mac shortcut', 'combo', 'anjian', 'vnc'],
+        submenu: MAC_VNC_SHORTCUTS.map((item) => ({
+          label: item.label,
+          hint: item.hint,
+          run: () => sendVncShortcut(vncPanesIn(tab)[0], item.id),
         })),
       }] : []),
       ...(firstSession ? [live ? commandMenuItem('session.disconnect', { tabId }) : commandMenuItem('session.reconnect', { tabId })] : []),
@@ -587,10 +611,12 @@ export function activatePane(tabId, paneId, focus = false) {
   state.activeId = null;
   syncFocusedPane(tab.id, paneId);
   syncTabChrome();
-  // 桌面窗格没有 SSH 会话,状态栏要按它自己的四态写,否则底部会显示「尚未建立连接」
-  if (pane?.kind === 'rdp') updateRdpStatusbar(pane); else updateStatusbar(null);
-  // RDP 桌面没有 SSH 会话:焦点要显式落到画布上,键盘事件才收得到
-  if (pane?.kind === 'rdp' && focus) pane.surface?.focus?.({ preventScroll: true });
+  // 桌面窗格没有 SSH 会话,状态栏要按它自己的状态写,否则底部会显示「尚未建立连接」
+  if (pane?.kind === 'rdp') updateRdpStatusbar(pane);
+  else if (pane?.kind === 'vnc') updateVncStatusbar(pane);
+  else updateStatusbar(null);
+  // 桌面窗格没有 SSH 会话:焦点要显式落到画布上,键盘事件才收得到
+  if (isDesktopKind(pane?.kind) && focus) pane.surface?.focus?.({ preventScroll: true });
   // 没有活动会话 = 状态栏不再代言任何窗格,断开的窗格都要亮出横幅
   syncAllPaneStatusBanners();
   renderMonitorBar();
@@ -634,8 +660,8 @@ export async function closeTab(tabId) {
   const wasActive = state.activeTabId === tabId;
   tab.closing = true;
   for (const sid of ids) closeSession(sid, { checkTransfers: false });
-  // RDP 窗格没有 SSH 会话:关标签时必须显式断开,否则后端会话会留到进程退出
-  for (const pane of rdpPanesIn(tab)) disposeRdpPane(pane);
+  // 桌面窗格没有 SSH 会话:关标签时必须显式断开,否则后端会话会留到进程退出
+  for (const pane of desktopPanesIn(tab)) disposeDesktopPane(pane);
   tab.el.remove();
   tab.workspaceTile?.remove();
   state.tabs.delete(tabId);
@@ -679,10 +705,10 @@ export function syncTabChrome() {
     if (s) {
       title.textContent = tab.customTitle || s.host.name;
       dot.className = 'tab-dot ' + s.status;
-    } else if (rdpPanesIn(tab).length) {
-      // RDP 标签没有 SSH 会话:标题与状态点由第一个桌面窗格代言
-      const pane = rdpPanesIn(tab)[0];
-      title.textContent = tab.customTitle || `${pane.host?.name || pane.host?.host || '远程桌面'} [RDP]`;
+    } else if (desktopPanesIn(tab).length) {
+      // 桌面标签没有 SSH 会话:标题与状态点由第一个桌面窗格代言
+      const pane = desktopPanesIn(tab)[0];
+      title.textContent = tab.customTitle || `${pane.host?.name || pane.host?.host || '远程桌面'} [${pane.kind === 'vnc' ? 'VNC' : 'RDP'}]`;
       dot.className = 'tab-dot ' + (pane.phase === 'connected' ? 'connected' : pane.phase === 'connecting' ? 'connecting' : 'disconnected');
     } else {
       title.textContent = tab.customTitle || '新标签';
@@ -757,7 +783,8 @@ export function appendPaneButtons(el, paneId, tabId = paneOwner(paneId)?.id) {
   // 桌面窗格同理:工具条进 .rdp-bar,不叠在远端画面上。
   const host = el.classList?.contains?.('file-pane') ? el.querySelector('.file-toolbar') || el
     : el.classList?.contains?.('rdp-pane') ? el.querySelector('.rdp-bar') || el
-      : el;
+      : el.classList?.contains?.('vnc-pane') ? el.querySelector('.vnc-bar') || el
+        : el;
   host.appendChild(bar);
   appendRecordBadge(el);
 }
@@ -784,7 +811,7 @@ export function syncPaneButtons(tab = activeTab()) {
     const bar = pane.el.querySelector('.pane-toolbar');
     if (!bar) continue;
     const session = pane.sessionId ? state.sessions.get(pane.sessionId) : null;
-    bar.dataset.kind = pane.kind === 'file' ? 'file' : pane.kind === 'rdp' ? 'rdp' : session ? 'term' : 'empty';
+    bar.dataset.kind = pane.kind === 'file' ? 'file' : isDesktopKind(pane.kind) ? pane.kind : session ? 'term' : 'empty';
     bar.dataset.conn = session ? (['connected', 'connecting'].includes(session.status) ? session.status : 'down') : '';
     bar.dataset.solo = solo ? '1' : '0';
     // 录制中的窗格:内描边呼吸 + 右下角图标(只是状态,入口在状态栏)
@@ -820,9 +847,9 @@ export function bindPaneToolbars() {
 
 export function makePaneEl(paneId, tabId = state.activeTabId, kind = 'term', paneObj = null) {
   const el = document.createElement('div');
-  // 文件分屏 / RDP 桌面复用 .term-pane 的焦点/激活/布局契约,各自再加一层类名
+  // 文件分屏 / RDP / VNC 桌面复用 .term-pane 的焦点/激活/布局契约,各自再加一层类名
   // 承载内容与最小尺寸
-  el.className = kind === 'file' ? 'term-pane file-pane' : kind === 'rdp' ? 'term-pane rdp-pane' : 'term-pane';
+  el.className = kind === 'file' ? 'term-pane file-pane' : kind === 'rdp' ? 'term-pane rdp-pane' : kind === 'vnc' ? 'term-pane vnc-pane' : 'term-pane';
   el.dataset.pane = paneId;
   el.dataset.tab = tabId;
   const activate = (event) => {
@@ -836,6 +863,7 @@ export function makePaneEl(paneId, tabId = state.activeTabId, kind = 'term', pan
   // 否则 buildFilePane 读到 window.pane.el 为空直接返回,分屏永远空白。
   if (kind === 'file' && paneObj) { paneObj.el = el; buildFilePane(paneObj); }
   if (kind === 'rdp' && paneObj) { paneObj.el = el; buildRdpPane(paneObj); }
+  if (kind === 'vnc' && paneObj) { paneObj.el = el; buildVncPane(paneObj); }
   appendPaneButtons(el, paneId, tabId);
   return el;
 }
@@ -854,7 +882,7 @@ export function togglePaneZoom(paneId, tabId) {
   if (tab.zoomPaneId === paneId) tab.zoomPaneId = null;
   else {
     const pane = tab.panes.get(paneId);
-    if (!pane?.sessionId && pane?.kind !== 'file' && pane?.kind !== 'rdp') return toast('空窗格无需放大', 'error');
+    if (!pane?.sessionId && pane?.kind !== 'file' && !isDesktopKind(pane?.kind)) return toast('空窗格无需放大', 'error');
     if (leafCount(tab.layout) <= 1) return toast('当前只有一个窗格,无需放大', 'error');
     tab.zoomPaneId = paneId;
     // Remember a visible local target without changing the active workspace tile.
@@ -918,8 +946,8 @@ export function firstEmptyLeaf(node, tab = activeTab()) {
   if (!node || !tab) return null;
   if (isLeaf(node)) {
     const pane = tab.panes.get(node.paneId);
-    // 文件分屏 / RDP 桌面不是"空窗格":新会话绝不复用它们的格子
-    return pane && !pane.sessionId && pane.kind !== 'file' && pane.kind !== 'rdp' ? node.paneId : null;
+    // 文件分屏 / 桌面窗格不是"空窗格":新会话绝不复用它们的格子
+    return pane && !pane.sessionId && pane.kind !== 'file' && !isDesktopKind(pane.kind) ? node.paneId : null;
   }
   return firstEmptyLeaf(node.a, tab) || firstEmptyLeaf(node.b, tab);
 }
@@ -1138,7 +1166,7 @@ export function renderPickers(tab = activeTab()) {
   if (!tab) return;
   const tabId = tab.id;
   for (const [paneId, pane] of tab.panes) {
-    if (pane.sessionId || pane.kind === 'file' || pane.kind === 'rdp' || pane.pickerRendered) continue;
+    if (pane.sessionId || pane.kind === 'file' || isDesktopKind(pane.kind) || pane.pickerRendered) continue;
     pane.pickerRendered = true;
     const picker = document.createElement('div');
     picker.className = 'pane-picker';
@@ -1445,7 +1473,7 @@ export function refreshPickers() {
   lastPickerSignature = signature;
   for (const tab of state.tabs.values()) {
     for (const pane of tab.panes.values()) {
-      if (pane.sessionId || pane.kind === 'file' || pane.kind === 'rdp' || !pane.pickerRendered) continue;
+      if (pane.sessionId || pane.kind === 'file' || isDesktopKind(pane.kind) || !pane.pickerRendered) continue;
       pane.pickerRendered = false;
       pane.el.querySelector('.pane-picker')?.remove();
     }
@@ -1494,7 +1522,7 @@ export function splitActive(dir) {
 export async function openTerminalPane(tabId) {
   const tab = tabId ? state.tabs.get(tabId) : activeTab();
   if (!tab) return null;
-  const existing = [...tab.panes.values()].find((p) => p.kind !== 'file' && p.kind !== 'rdp');
+  const existing = [...tab.panes.values()].find((p) => p.kind !== 'file' && !isDesktopKind(p.kind));
   if (existing) {
     if (existing.sessionId) activateSession(existing.sessionId, { focus: true });
     else activatePane(tab.id, existing.id, true);
@@ -1567,19 +1595,20 @@ export function addFilePane(tabId, anchorPaneId) {
   return pane;
 }
 
-/// 新建一个 RDP 桌面窗格。与文件分屏对称:落点、容量、自动整理规则相同;
-/// 区别是它自己持有一条后端 RDP 会话(不是借用标签内的 SSH 连接)。
-export function addRdpPane(host, tabId, anchorPaneId) {
+/// 新建一个远程桌面窗格(RDP / VNC)。与文件分屏对称:落点、容量、自动整理规则相同;
+/// 区别是它自己持有一条后端远程桌面会话(不是借用标签内的 SSH 连接)。
+export function addDesktopPane(kind, host, tabId, anchorPaneId) {
   const tab = tabId ? state.tabs.get(tabId) : activeTab();
   if (!tab) return toast('没有打开的标签', 'error');
-  const source = host || rdpPanesIn(tab)[0]?.host;
+  const peers = desktopPanesIn(tab).filter((p) => p.kind === kind);
+  const source = host || peers[0]?.host;
   if (!source) return toast('找不到远程桌面主机', 'error');
   const cap = maxPaneCapacity();
   if (tab.panes.size + 1 > cap) return toast(`当前窗口最多容纳 ${cap} 个分屏窗格`, 'error');
   const paneId = newPaneId();
-  const pane = { id: paneId, ...createRdpPaneState(source) };
+  const pane = { id: paneId, ...(kind === 'vnc' ? createVncPaneState(source) : createRdpPaneState(source)) };
   pane.onClose = () => closeActivePane(paneId, tab.id);
-  pane.el = makePaneEl(paneId, tab.id, 'rdp', pane);
+  pane.el = makePaneEl(paneId, tab.id, kind, pane);
   tab.panes.set(paneId, pane);
   if (!tab.layout) {
     tab.layout = leaf(paneId);
@@ -1599,17 +1628,28 @@ export function addRdpPane(host, tabId, anchorPaneId) {
   if (tab.panes.size > 1) reflowIfSplitting(undefined, tab);
   else renderLayout();
   activatePane(tab.id, paneId, true);
-  connectRdpPane(pane);
+  if (kind === 'vnc') connectVncPane(pane); else connectRdpPane(pane);
   notifyTerminalStateChange();
   return pane;
 }
 
-/// 打开一台 RDP 主机:复用空白标签(与 SSH 默认行为一致),否则新建标签。
-export function openRdpHost(host, opts = {}) {
+/// RDP 分屏入口:沿用旧签名,内部走通用桌面窗格落点。
+export function addRdpPane(host, tabId, anchorPaneId) {
+  return addDesktopPane('rdp', host, tabId, anchorPaneId);
+}
+
+/// VNC(macOS 屏幕共享)分屏入口。
+export function addVncPane(host, tabId, anchorPaneId) {
+  return addDesktopPane('vnc', host, tabId, anchorPaneId);
+}
+
+/// 打开一台远程桌面主机:复用空白标签(与 SSH 默认行为一致),否则新建标签。
+function openDesktopHost(kind, host, opts = {}) {
   if (!host) return null;
+  const panesOf = (tab) => desktopPanesIn(tab).filter((p) => p.kind === kind);
   if (opts.reuseExisting) {
     for (const tab of state.tabs.values()) {
-      const pane = rdpPanesIn(tab).find((p) => p.host?.id === host.id);
+      const pane = panesOf(tab).find((p) => p.host?.id === host.id);
       if (pane) { activateTab(tab.id); return pane; }
     }
   }
@@ -1617,7 +1657,7 @@ export function openRdpHost(host, opts = {}) {
   let paneId = null;
   if (tab && tab.panes.size === 1 && !tab.sessionId) {
     const only = [...tab.panes.values()][0];
-    if (only && !only.sessionId && only.kind !== 'file' && only.kind !== 'rdp') {
+    if (only && !only.sessionId && only.kind !== 'file' && !isDesktopKind(only.kind)) {
       tab.panes.clear();
       tab.activePaneId = null;
       only.el?.remove?.();
@@ -1630,28 +1670,47 @@ export function openRdpHost(host, opts = {}) {
     paneId = newPaneId();
     tab.layout = leaf(paneId);
   }
-  const pane = { id: paneId, ...createRdpPaneState(host) };
+  const pane = { id: paneId, ...(kind === 'vnc' ? createVncPaneState(host) : createRdpPaneState(host)) };
   pane.onClose = () => closeActivePane(paneId, tab.id);
-  pane.el = makePaneEl(paneId, tab.id, 'rdp', pane);
+  pane.el = makePaneEl(paneId, tab.id, kind, pane);
   tab.panes.set(paneId, pane);
   setActiveTabId(tab.id);
   renderLayout();
   activatePane(tab.id, paneId, true);
   updateWelcome();
-  connectRdpPane(pane);
+  if (kind === 'vnc') connectVncPane(pane); else connectRdpPane(pane);
   notifyTerminalStateChange();
   return pane;
 }
 
-/// 该标签能否新增一个 RDP 桌面窗格:能返回 '',不能返回原因。
-/// 入口(pane.rdp.add)与执行共用同一判定,可用状态与拦截不会各说各话。
-export function rdpPaneBlocker(tabId) {
+/// 打开一台 RDP 主机。
+export function openRdpHost(host, opts = {}) {
+  return openDesktopHost('rdp', host, opts);
+}
+
+/// 打开一台 VNC(macOS 屏幕共享)主机。
+export function openVncHost(host, opts = {}) {
+  return openDesktopHost('vnc', host, opts);
+}
+
+/// 该标签能否新增一个远程桌面窗格:能返回 '',不能返回原因。
+/// 入口(命令 / 菜单)与执行共用同一判定,可用状态与拦截不会各说各话。
+export function desktopPaneBlocker(tabId, kind = 'rdp') {
   const tab = tabId ? state.tabs.get(tabId) : activeTab();
   if (!tab) return '没有打开的标签';
-  if (!rdpPanesIn(tab).length) return '该标签没有远程桌面';
+  const peers = kind === 'vnc' ? vncPanesIn(tab) : rdpPanesIn(tab);
+  if (!peers.length) return '该标签没有远程桌面';
   const cap = maxPaneCapacity();
   if (tab.panes.size + 1 > cap) return `当前窗口最多容纳 ${cap} 个分屏窗格`;
   return '';
+}
+
+export function rdpPaneBlocker(tabId) {
+  return desktopPaneBlocker(tabId, 'rdp');
+}
+
+export function vncPaneBlocker(tabId) {
+  return desktopPaneBlocker(tabId, 'vnc');
 }
 
 export function reflowIfSplitting(dir, tab = activeTab()) {
@@ -1684,7 +1743,7 @@ export function activeLeafPaneId() {
   if (state.activePaneId) {
     const p = state.panes.get(state.activePaneId);
     // "空窗格复用"只认终端空窗格;文件分屏 / RDP 桌面有自己的内容,绝不能被新会话顶掉
-    if (p && !p.sessionId && p.kind !== 'file' && p.kind !== 'rdp') return state.activePaneId;
+    if (p && !p.sessionId && p.kind !== 'file' && !isDesktopKind(p.kind)) return state.activePaneId;
   }
   const s = state.sessions.get(state.activeId);
   if (s && s.paneId) return s.paneId;
@@ -1735,7 +1794,7 @@ export function closeActivePane(targetPaneId, tabId) {
   // 有会话的窗格走 closeSession:它会断开连接、释放终端并从布局树摘除
   if (pane.sessionId) { closeSession(pane.sessionId); return; }
   // RDP 桌面 / 文件分屏:先回收自己的资源(后端会话、观察者),再从布局树摘除
-  if (pane.kind === 'rdp') disposeRdpPane(pane);
+  if (pane.kind === 'rdp' || pane.kind === 'vnc') disposeDesktopPane(pane);
   const wasFile = pane.kind === 'file';
   // 空窗格:直接从布局树与窗格表摘除
   removePaneFromTab(tab, paneId);
@@ -2425,7 +2484,7 @@ function closeSessionNow(sessionId) {
   // 断链。标签关闭或最后一个文件分屏关闭时会走下面的正常路径真正断开。
   const hasFilePane = !!tab && [...tab.panes.values()].some((p) => p.kind === 'file');
   const remainingTermPanes = tab
-    ? [...tab.panes.values()].filter((p) => p.id !== paneId && p.kind !== 'file' && p.kind !== 'rdp')
+    ? [...tab.panes.values()].filter((p) => p.id !== paneId && p.kind !== 'file' && !isDesktopKind(p.kind))
     : [];
   const keepAsTransport = !!tab && !tab.closing && !!pane && !s.headless
     && s.status === 'connected' && hasFilePane && remainingTermPanes.length === 0;
@@ -3532,8 +3591,10 @@ export function handleSessionStatus({ sessionId, state: status, error, reason, c
 export async function connectHost(hostId, paneId, opts = {}) {
   const host = state.hosts.find((h) => h.id === hostId);
   if (!host) return;
-  // RDP 主机走图形桌面窗格,不创建 SSH 会话(协议在主机库里就是唯一分叉点)
-  if (String(host.protocol || 'ssh') === 'rdp') return openRdpHost(host, opts);
+  // 远程桌面主机走图形桌面窗格,不创建 SSH 会话(协议在主机库里就是唯一分叉点)
+  const proto = String(host.protocol || 'ssh');
+  if (proto === 'rdp') return openRdpHost(host, opts);
+  if (proto === 'vnc') return openVncHost(host, opts);
   // 仅当显式传入 reuseExisting 时才切到已有会话;默认行为直接新建标签(或就地复用当前空白标签)
   if (opts.reuseExisting && !opts.force) {
     const existing = [...state.sessions.values()].find((s) => s.host.id === hostId && ['connected', 'connecting'].includes(s.status));
@@ -3545,7 +3606,7 @@ export async function connectHost(hostId, paneId, opts = {}) {
     const curTab = activeTab();
     if (curTab && curTab.panes.size === 1 && !curTab.sessionId) {
       const onlyPane = [...curTab.panes.values()][0];
-      if (onlyPane && !onlyPane.sessionId && onlyPane.kind !== 'file' && !onlyPane.fileView) {
+      if (onlyPane && !onlyPane.sessionId && onlyPane.kind !== 'file' && !isDesktopKind(onlyPane.kind) && !onlyPane.fileView) {
         targetTabId = curTab.id;
         targetPaneId = onlyPane.id;
       }
@@ -3736,11 +3797,17 @@ export function openBroadcastPicker(opts = {}) {
 /* ---------------- 批量执行(F6) ---------------- */
 
 export async function toggleReadonly(sessionId = state.activeId) {
-  // RDP 桌面没有 SSH 会话:只读开关作用于"当前焦点桌面窗格",在输入出口拦截
+  // RDP / VNC 桌面没有 SSH 会话:只读开关作用于"当前焦点桌面窗格",在输入出口拦截
   const rdpPane = activeRdpPane();
   if (!sessionId && rdpPane) {
     setRdpReadOnly(rdpPane, !rdpPane.readOnly);
     toast(rdpPane.readOnly ? '已开启只读模式' : '已关闭只读模式', 'success');
+    return;
+  }
+  const vncPane = activeVncPane();
+  if (!sessionId && vncPane) {
+    setVncReadOnly(vncPane, !vncPane.readOnly);
+    toast(vncPane.readOnly ? '已开启只读模式' : '已关闭只读模式', 'success');
     return;
   }
   const s = state.sessions.get(sessionId);

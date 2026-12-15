@@ -5,10 +5,11 @@ import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
-import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, updateStatusbar, updateTab } from './terminal.js';
+import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, syncTabChrome, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
+import { activeVncPane, bindVncEvents, disconnectVncPane, reconnectVncPane } from './vnc.js';
 import { openExportDialog, openImportDialog, setupTransfer } from './transfer.js';
 import { bindRailCards, closeRailCard, refreshRailState } from './rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, refreshCloudAccounts, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from './cloud.js';
@@ -470,7 +471,7 @@ function setupWorkspaceCommands() {
   enabled: (ctx) => {
     const t = targetOf(ctx);
     if (t.explicit && t.tab?.zoomPaneId === t.paneId && t.paneId) return true;
-    return count(ctx) > 1 && (!!t.pane?.sessionId || (t.explicit && t.pane?.kind === 'file'));
+    return count(ctx) > 1 && (!!t.pane?.sessionId || (t.explicit && (t.pane?.kind === 'file' || t.pane?.kind === 'rdp' || t.pane?.kind === 'vnc')));
   },
   reason: (ctx) => (count(ctx) <= 1 ? '当前标签只有一个窗格' : targetOf(ctx).explicit ? '连接后可放大' : '焦点窗格不是终端会话'),
   checked: (ctx) => (targetOf(ctx).explicit ? undefined : !!state.zoomPaneId),
@@ -510,30 +511,35 @@ function setupWorkspaceCommands() {
   registerCommand('tools.snippets', { icon: 'listChecks', tooltip: '管理常用命令片段', label: '常用命令', category: 'session', kind: 'dialog', modalSwitch: true, keywords: ['snippets', '片段', 'cyml', 'changyong', 'cypd', 'pianduan'], run: openSnippetsModal });
   registerCommand('session.search', { icon: 'search', tooltip: '在当前终端里查找文本', label: '在终端中查找', category: 'session', kind: 'dialog', keywords: ['find', 'search', 'cz', 'chazhao', 'sousuo'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => { focusTarget(ctx); return openTermSearch(); } });
   registerCommand('session.clear', { icon: 'eraser', tooltip: '清空终端可视区域', label: '清屏', category: 'session', keywords: ['clear', 'cls', 'qp', 'qingping'], enabled: (ctx) => !!session(ctx), reason: noSession, run: (ctx) => clearActiveTerm(session(ctx).sessionId) });
-  // 桌面窗格没有 SSH 会话对象:这三条命令对 RDP 走自己的分支,
+  // 桌面窗格没有 SSH 会话对象:这几条命令对远程桌面(RDP / VNC)走自己的分支,
   // 否则按钮永远是禁用态(状态栏明明写着已连接,断开却点不动)。
-  const rdpLive = () => ['connected', 'connecting', 'cert'].includes(activeRdpPane()?.phase);
-  const rdpRetryable = () => ['down', 'idle'].includes(activeRdpPane()?.phase);
+  const activeDesktop = () => activeRdpPane() || activeVncPane();
+  const desktopLive = (pane) => ['connected', 'connecting', 'cert'].includes(pane?.phase);
+  const desktopRetryable = (pane) => ['down', 'idle'].includes(pane?.phase);
   // 显式目标(监控面板传入 sessionId / 窗格工具条传入 paneId)优先于「活动窗格」:
-  // 活动窗格是 RDP 时,重连 SSH 主机的请求不能被 RDP 分支劫持。
-  const rdpTarget = (ctx) => (targetOf(ctx).explicit ? null : activeRdpPane());
+  // 活动窗格是桌面时,重连 SSH 主机的请求不能被桌面分支劫持。
+  const desktopTarget = (ctx) => (targetOf(ctx).explicit ? null : activeDesktop());
   registerCommand('session.reconnect', { icon: 'rotate', tooltip: '重新连接当前会话', label: '重新连接', category: 'session', keywords: ['reconnect', 'cl', 'chonglian'],
-    enabled: (ctx) => (rdpTarget(ctx) ? rdpRetryable() : !!session(ctx) && !live(session(ctx))),
-    reason: (ctx) => (rdpTarget(ctx) ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
-    run: (ctx) => { const rdp = rdpTarget(ctx); return rdp ? reconnectRdpPane(rdp) : reconnectSession(session(ctx).sessionId); } });
+    enabled: (ctx) => (desktopTarget(ctx) ? desktopRetryable(desktopTarget(ctx)) : !!session(ctx) && !live(session(ctx))),
+    reason: (ctx) => (desktopTarget(ctx) ? '远程桌面仍在连接中' : !session(ctx) ? noSession : session(ctx).status === 'connecting' ? '会话正在连接' : '会话已连接'),
+    run: (ctx) => {
+      const pane = desktopTarget(ctx);
+      if (!pane) return reconnectSession(session(ctx).sessionId);
+      return pane.kind === 'vnc' ? reconnectVncPane(pane) : reconnectRdpPane(pane);
+    } });
   registerCommand('session.disconnect', { icon: 'plug', tooltip: '断开当前会话', label: '断开连接', category: 'session', keywords: ['disconnect', 'dk', 'duankai'],
-    enabled: (ctx) => (activeRdpPane() ? rdpLive() : live(session(ctx)) || !!session(ctx)?.reconnectScheduled),
-    reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
+    enabled: (ctx) => (activeDesktop() ? desktopLive(activeDesktop()) : live(session(ctx)) || !!session(ctx)?.reconnectScheduled),
+    reason: (ctx) => (activeDesktop() ? '远程桌面未连接' : sessionReason(ctx)),
     run: async (ctx) => {
-      const rdp = activeRdpPane();
-      if (rdp) return disconnectRdpPane(rdp);
+      const pane = activeDesktop();
+      if (pane) return pane.kind === 'vnc' ? disconnectVncPane(pane) : disconnectRdpPane(pane);
       const id = session(ctx).sessionId;
       if (await confirmTransferInterrupt([id])) disconnectSession(id);
     } });
   registerCommand('session.readonly', { icon: 'lock', tooltip: '切换只读模式，防止误输入', label: '只读模式', category: 'session', keywords: ['read only', 'readonly', 'zd', 'zhidu'],
-    enabled: (ctx) => (activeRdpPane() ? activeRdpPane().phase === 'connected' : session(ctx)?.status === 'connected'),
-    reason: (ctx) => (activeRdpPane() ? '远程桌面未连接' : sessionReason(ctx)),
-    checked: (ctx) => (activeRdpPane() ? !!activeRdpPane().readOnly : !!session(ctx)?.readOnly),
+    enabled: (ctx) => (activeDesktop() ? activeDesktop().phase === 'connected' : session(ctx)?.status === 'connected'),
+    reason: (ctx) => (activeDesktop() ? '远程桌面未连接' : sessionReason(ctx)),
+    checked: (ctx) => (activeDesktop() ? !!activeDesktop().readOnly : !!session(ctx)?.readOnly),
     run: (ctx) => toggleReadonly(session(ctx)?.sessionId) });
   // 会话录制:唯一入口。原「会话日志」(session.log) 与「开始录像」(session.record)
   // 两条并列命令已合流 —— 录制格式(cast 录像 / text / raw)由设置页决定,
@@ -1582,6 +1588,9 @@ export async function boot() {
   bindPalette();
   bindPaneToolbars();
   bindRdpEvents();
+  bindVncEvents();
+  // 桌面窗格 phase 变化后同步标签标题与状态点(连上/断开经过 renderVncOverlay)
+  window.addEventListener('nebula:desktop-state', () => syncTabChrome());
   bindTabStrip();
   setupResizers();
   bindContextMenu();

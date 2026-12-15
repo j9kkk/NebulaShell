@@ -138,6 +138,17 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     matchAction = () => false;
     activeRdpPane = () => null;
     setRdpReadOnly = () => {};
+    activeVncPane = () => null;
+    setVncReadOnly = () => {};
+    vncPanesIn = () => [];
+    MAC_VNC_SHORTCUTS = [];
+    createVncPaneState = () => ({});
+    buildVncPane = () => {};
+    connectVncPane = async () => {};
+    disposeVncPane = () => {};
+    reconnectVncPane = async () => {};
+    updateVncStatusbar = () => {};
+    sendVncShortcut = () => {};
     followFilePanel = () => {};
     dropSessionView = () => {};
     syncActiveSessionView = () => {};
