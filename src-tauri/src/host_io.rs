@@ -83,7 +83,10 @@ impl ImportIssue {
             "username" => "E_USER",
             "name" => "E_NAME",
             "authType" => "E_AUTH",
-            "protocol" | "sessionLog" | "aiAccess" => "E_ENUM",
+            "protocol" | "sessionLog" | "aiAccess" | "vncAuth" | "vncQuality" | "vncColorDepth"
+            | "vncSshTunnel" | "vncClipboard" | "vncViewOnly" | "vncScaleFit" | "vncRetina" => {
+                "E_ENUM"
+            }
             "domain" => "E_DOMAIN",
             "tags" => "E_TAGS",
             "opsNote" => "E_NOTE",
@@ -470,25 +473,28 @@ pub fn validate_items(text: &str, items: &[Value], version: u64) -> Vec<ImportIs
             }
         }
 
-        let is_rdp = if !item["protocol"].is_null() {
+        let protocol = if !item["protocol"].is_null() {
             match item["protocol"].as_str() {
-                Some("ssh") | Some("") => false,
-                Some("rdp") => true,
+                Some("ssh") | Some("") => "ssh",
+                Some("rdp") => "rdp",
+                Some("vnc") => "vnc",
                 Some(other) => {
                     push(
                         "protocol",
-                        format!("连接协议只能是 ssh 或 rdp，当前为 {}", other),
+                        format!("连接协议只能是 ssh、rdp 或 vnc，当前为 {}", other),
                     );
-                    false
+                    "ssh"
                 }
                 None => {
                     push("protocol", "连接协议必须是字符串".to_string());
-                    false
+                    "ssh"
                 }
             }
         } else {
-            false
+            "ssh"
         };
+        let is_rdp = protocol == "rdp";
+        let is_vnc = protocol == "vnc";
 
         if is_rdp {
             if let Some(auth) = item["authType"].as_str() {
@@ -496,6 +502,71 @@ pub fn validate_items(text: &str, items: &[Value], version: u64) -> Vec<ImportIs
                     push(
                         "authType",
                         format!("RDP 协议仅支持 password（密码）认证，当前为 {}", auth),
+                    );
+                }
+            }
+        }
+
+        // ---- VNC/ARD 字段 ----
+        match &item["vncAuth"] {
+            Value::Null => {}
+            Value::String(s) if s == "ard" || s == "vnc-password" => {}
+            Value::String(other) => push(
+                "vncAuth",
+                format!("VNC 认证方式只能是 ard 或 vnc-password，当前为 {}", other),
+            ),
+            _ => push("vncAuth", "VNC 认证方式必须是字符串".to_string()),
+        }
+        match &item["vncQuality"] {
+            Value::Null => {}
+            Value::String(s) if matches!(s.as_str(), "auto" | "high" | "medium" | "low") => {}
+            Value::String(other) => push(
+                "vncQuality",
+                format!(
+                    "VNC 画质只能是 auto / high / medium / low，当前为 {}",
+                    other
+                ),
+            ),
+            _ => push("vncQuality", "VNC 画质必须是字符串".to_string()),
+        }
+        if !item["vncColorDepth"].is_null() {
+            match item["vncColorDepth"].as_i64() {
+                Some(24 | 16 | 8) => {}
+                Some(v) => push(
+                    "vncColorDepth",
+                    format!("VNC 色深只能是 24 / 16 / 8，当前为 {}", v),
+                ),
+                None => push(
+                    "vncColorDepth",
+                    "VNC 色深必须是 24 / 16 / 8 的整数".to_string(),
+                ),
+            }
+        }
+        for key in [
+            "vncSshTunnel",
+            "vncClipboard",
+            "vncViewOnly",
+            "vncScaleFit",
+            "vncRetina",
+        ] {
+            if !item[key].is_null() && !item[key].is_boolean() {
+                push(key, "必须是布尔值".to_string());
+            }
+        }
+        if is_vnc && item["vncAuth"].as_str().unwrap_or("ard") == "ard" {
+            if let Some(user) = item["username"].as_str() {
+                if user.len() > 64 {
+                    push(
+                        "username",
+                        format!("ARD 用户名超过 64 字节上限（当前 {} 字节）", user.len()),
+                    );
+                }
+            }
+            if let Some(pass) = item["password"].as_str() {
+                if pass.len() > 64 {
+                    push(
+                        "password",
+                        format!("ARD 密码超过 64 字节上限（当前 {} 字节）", pass.len()),
                     );
                 }
             }
@@ -699,18 +770,18 @@ fn location_text(record: usize, line: Option<usize>) -> String {
 }
 
 fn default_port_of(item: &Value) -> i64 {
-    if item["protocol"].as_str() == Some("rdp") {
-        3389
-    } else {
-        22
+    match item["protocol"].as_str() {
+        Some("rdp") => 3389,
+        Some("vnc") => 5900,
+        _ => 22,
     }
 }
 
 fn default_user_of(item: &Value) -> &'static str {
-    if item["protocol"].as_str() == Some("rdp") {
-        "Administrator"
-    } else {
-        "root"
+    match item["protocol"].as_str() {
+        Some("rdp") => "Administrator",
+        Some("vnc") => "macos",
+        _ => "root",
     }
 }
 
@@ -756,7 +827,7 @@ fn duplicate_key(item: &Value) -> Option<String> {
         names.join("\u{1f}")
     };
     Some(format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         endpoint,
         item["protocol"].as_str().unwrap_or("ssh"),
         item["domain"].as_str().unwrap_or("").trim(),
@@ -770,7 +841,15 @@ fn duplicate_key(item: &Value) -> Option<String> {
         item["aiAccess"].as_str().unwrap_or(""),
         item["opsNote"].as_str().unwrap_or(""),
         list("jumpIds"),
-        cloud_key(item).unwrap_or_default()
+        cloud_key(item).unwrap_or_default(),
+        item["vncAuth"].as_str().unwrap_or("ard"),
+        item["vncQuality"].as_str().unwrap_or("auto"),
+        item["vncColorDepth"].as_i64().unwrap_or(24),
+        item["vncSshTunnel"].as_bool().unwrap_or(false),
+        item["vncClipboard"].as_bool().unwrap_or(true),
+        item["vncViewOnly"].as_bool().unwrap_or(false),
+        item["vncScaleFit"].as_bool().unwrap_or(true),
+        item["vncRetina"].as_bool().unwrap_or(true)
     ))
 }
 
