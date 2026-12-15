@@ -1081,14 +1081,16 @@
 
           <!-- 应用外观:只管窗口 chrome 与原生标题栏 -->
           <div class="term-appearance-row" id="term-appearance-row">
-            <span class="term-sec-label">应用外观</span>
+            <span class="label-with-tip term-appearance-label">
+              <span class="term-sec-label">应用外观</span>
+              <button type="button" class="nb-help-tip" data-help-tip="仅控制窗口与标题栏；终端配色在下方单独设置，外观与配色切换即时预览，「取消」自动回滚未保存的更改。" aria-label="应用外观说明"><span class="mi" data-icon="info"></span></button>
+            </span>
             <div class="term-appearance-ctrl">
               <div id="term-appearance-slider" class="segmented-slider" role="radiogroup" aria-label="应用外观" data-value="nebula">
                 <span class="segmented-thumb"></span>
                 <button class="segmented-item active" type="button" role="radio" data-value="nebula" aria-checked="true">星云暗</button>
                 <button class="segmented-item" type="button" role="radio" data-value="light" aria-checked="false">日蚀亮</button>
               </div>
-              <span class="term-inline-hint">仅控制窗口与标题栏</span>
             </div>
           </div>
 
@@ -1165,7 +1167,6 @@
                 </div>
               </div>
               <div class="term-import-bar">
-                <span class="term-inline-hint">支持 JSON / Base16 YAML / Alacritty TOML·YAML / .itermcolors</span>
                 <div class="term-import-samples">
                   <button class="term-sample-btn" type="button" data-sample="json">示例 JSON</button>
                   <button class="term-sample-btn" type="button" data-sample="base16">Base16 YAML</button>
@@ -1200,7 +1201,10 @@
           </div>
 
           <div class="form-grid">
-            <label for="term-font-preset">终端字体</label>
+            <div class="label-with-tip">
+              <label for="term-font-preset">终端字体</label>
+              <button type="button" class="nb-help-tip" data-help-tip="推荐安装 Nerd Font（如 MesloLGS NF / JetBrainsMono NF）以完整显示 Powerline 与 Git 图标。" aria-label="终端字体说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <div class="term-font-cell">
               <div class="term-font-row">
                 <select id="term-font-preset">
@@ -1216,20 +1220,28 @@
               <input id="term-fontfamily" class="term-font-custom hidden" type="text" placeholder='"JetBrainsMono Nerd Font", "SF Mono", monospace' spellcheck="false" autocomplete="off" />
             </div>
             <label for="term-fontsize">字号</label><input id="term-fontsize" type="number" min="10" max="20" value="12" />
-            <label for="term-scrollback">回滚行数</label><input id="term-scrollback" type="number" min="1000" max="20000" step="1000" value="2000" />
-            <label for="term-inlinesuggest">行内补全</label>
+            <div class="label-with-tip">
+              <label for="term-scrollback">回滚行数</label>
+              <button type="button" class="nb-help-tip" data-help-tip="回滚行数保存后重建缓冲区。" aria-label="回滚行数说明"><span class="mi" data-icon="info"></span></button>
+            </div>
+            <input id="term-scrollback" type="number" min="1000" max="20000" step="1000" value="2000" />
+            <div class="label-with-tip">
+              <label for="term-inlinesuggest">行内补全</label>
+              <button type="button" class="nb-help-tip" data-help-tip="按当前主机历史与常用命令显示灰字提示（→ 采纳，Esc 取消）。" aria-label="行内补全说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <label class="switch" for="term-inlinesuggest">
               <input id="term-inlinesuggest" type="checkbox" checked />
               <span class="switch-slider"></span>
-              <span class="switch-label">按当前主机历史与常用命令显示灰字提示（→ 采纳，Esc 取消）</span>
             </label>
-            <label for="term-open-tempdir">缓存目录</label>
+            <div class="label-with-tip">
+              <label for="term-open-tempdir">缓存目录</label>
+              <button type="button" class="nb-help-tip" data-help-tip="「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。" aria-label="缓存目录说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <div class="dir-field">
               <input id="term-open-tempdir" type="text" class="dir-path" placeholder="" spellcheck="false" autocomplete="off" />
               <button id="btn-term-tempdir-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择缓存目录"><span class="mi" data-icon="folder"></span></button>
             </div>
           </div>
-          <p class="muted small-note">外观与配色切换即时预览；回滚行数保存后重建缓冲区。「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。「取消」自动回滚未保存的更改。</p>
           <div class="modal-actions">
             <span class="modal-foot-hint" id="term-draft-status">未修改</span>
             <button id="btn-term-cancel" class="btn">取消</button>
@@ -1283,11 +1295,11 @@
       </div>
         </section>
         <section id="settings-sec-cloud" class="settings-sec hidden" role="tabpanel" data-section="cloud" aria-labelledby="settings-tab-cloud">
-          <div class="settings-cloud-intro">
-            <span class="settings-cloud-desc">配置云厂商 API 凭据，用于自动探测全地域并拉取云服务器（CVM / 轻量 / ECS）。凭据经本机密钥派生加密，绝不上传第三方。</span>
-          </div>
           <div class="settings-cloud-toolbar">
-            <span id="settings-cloud-count" class="settings-cloud-count muted">共 0 个账号</span>
+            <div class="settings-cloud-meta">
+              <span id="settings-cloud-count" class="settings-cloud-count muted">共 0 个账号</span>
+              <button type="button" class="nb-help-tip" data-help-tip="配置云厂商 API 凭据，用于自动探测全地域并拉取云服务器（CVM / 轻量 / ECS）。凭据经本机密钥派生加密，绝不上传第三方。云账号增删改即时生效，已导入的主机不受影响。" aria-label="云账号说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <button id="btn-cloud-add-account" class="btn small primary" type="button">＋ 添加账号</button>
           </div>
           <div id="cloud-accounts" class="cloud-accounts"></div>
@@ -1327,48 +1339,55 @@
               <button id="btn-cloud-form-save" class="btn primary" type="button">保存</button>
             </div>
           </div>
-          <div class="settings-sec-cloud-foot">
-            <span class="muted small-note">提示：云账号增删改即时生效，已导入的主机不受影响。</span>
-          </div>
         </section>
         <section id="settings-sec-log" class="settings-sec hidden" role="tabpanel" data-section="log" aria-labelledby="settings-tab-log">
           <div class="form-grid">
-            <label for="setlog-auto">自动录制</label>
+            <div class="label-with-tip">
+              <label for="setlog-auto">自动录制</label>
+              <button type="button" class="nb-help-tip" data-help-tip="连接主机时自动开始录制。录制会把屏幕上显示的内容写进文件，包括输入后回显出来的命令；密码等不显示在屏幕上的输入不会被录进去。单台主机可在「编辑主机」里单独设置自动录制。修改对之后开始的录制生效。" aria-label="自动录制说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <label class="switch" for="setlog-auto">
               <input id="setlog-auto" type="checkbox" />
               <span class="switch-slider"></span>
-              <span class="switch-label">连接主机时自动开始录制</span>
             </label>
             <label for="setlog-dir">录像目录</label>
             <div class="dir-field">
               <input id="setlog-dir" type="text" class="dir-path" placeholder="" spellcheck="false" autocomplete="off" />
               <button id="setlog-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择录像目录"><span class="mi" data-icon="folder"></span></button>
             </div>
-            <label>录制格式</label>
+            <div class="label-with-tip">
+              <label for="setlog-format-cast">录制格式</label>
+              <button type="button" class="nb-help-tip" data-help-tip="Asciicast 录像 (.cast) 带时间轴，可在回放器里暂停 / 倍速 / 跳转；纯文本 (.log) 可直接阅读和搜索；原始终端流 (.raw) 保留颜色，可用 cat / less -R 回放。" aria-label="录制格式说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <span class="setlog-radios">
-              <label class="form-radio" for="setlog-format-cast"><input id="setlog-format-cast" type="radio" name="setlog-format" value="cast" checked /> <span>Asciicast 录像 (.cast)（默认，带时间轴，可在回放器里暂停 / 倍速 / 跳转）</span></label>
-              <label class="form-radio" for="setlog-format-text"><input id="setlog-format-text" type="radio" name="setlog-format" value="text" /> <span>纯文本（可直接阅读和搜索）</span></label>
-              <label class="form-radio" for="setlog-format-raw"><input id="setlog-format-raw" type="radio" name="setlog-format" value="raw" /> <span>原始终端流（保留颜色，可用 cat / less -R 回放）</span></label>
+              <label class="form-radio" for="setlog-format-cast"><input id="setlog-format-cast" type="radio" name="setlog-format" value="cast" checked /> <span>Asciicast 录像 (.cast)</span></label>
+              <label class="form-radio" for="setlog-format-text"><input id="setlog-format-text" type="radio" name="setlog-format" value="text" /> <span>纯文本 (.log)</span></label>
+              <label class="form-radio" for="setlog-format-raw"><input id="setlog-format-raw" type="radio" name="setlog-format" value="raw" /> <span>原始终端流 (.raw)</span></label>
             </span>
-            <label for="setlog-timestamps">时间戳</label>
+            <div class="label-with-tip">
+              <label for="setlog-timestamps">时间戳</label>
+              <button type="button" class="nb-help-tip" data-help-tip="每行前加时间（仅纯文本）。" aria-label="时间戳说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <label class="switch" for="setlog-timestamps">
               <input id="setlog-timestamps" type="checkbox" checked />
               <span class="switch-slider"></span>
-              <span class="switch-label">每行前加时间（仅纯文本）</span>
             </label>
-            <label for="setlog-screen">已有内容</label>
+            <div class="label-with-tip">
+              <label for="setlog-screen">已有内容</label>
+              <button type="button" class="nb-help-tip" data-help-tip="手动开始录制时，先写入屏幕上已有的内容。" aria-label="已有内容说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <label class="switch" for="setlog-screen">
               <input id="setlog-screen" type="checkbox" checked />
               <span class="switch-slider"></span>
-              <span class="switch-label">手动开始录制时，先写入屏幕上已有的内容</span>
             </label>
-            <label>会话回放</label>
+            <div class="label-with-tip">
+              <label>会话回放</label>
+              <button type="button" class="nb-help-tip" data-help-tip="在回放器中查看录像目录内的 .cast 录像，或打开本地 .cast 文件。" aria-label="会话回放说明"><span class="mi" data-icon="info"></span></button>
+            </div>
             <div class="cast-replay-row">
               <button id="btn-cast-replay" class="btn" type="button"><span class="mi" data-icon="play"></span> 会话回放</button>
-              <span class="muted small-note">在回放器中查看录像目录内的 .cast 录像，或打开本地 .cast 文件</span>
             </div>
           </div>
-          <p class="muted small-note">录制会把屏幕上显示的内容写进文件，包括输入后回显出来的命令；密码等不显示在屏幕上的输入不会被录进去。单台主机可在「编辑主机」里单独设置自动录制。修改对之后开始的录制生效。</p>
           <div class="modal-actions">
             <button id="btn-log-cancel" class="btn">取消</button>
             <button id="btn-log-save" class="btn primary">保存</button>
@@ -1378,6 +1397,7 @@
           <div class="keys-toolbar">
             <input id="keys-search" class="keys-search" type="search" placeholder="搜索操作名或命令" autocomplete="off" spellcheck="false" aria-label="搜索快捷键" />
             <span id="keys-conflict" class="keys-conflict" role="status" aria-live="polite"></span>
+            <button type="button" class="nb-help-tip" data-help-tip="点「快捷键」一列开始录制，按下新组合即绑定；Esc 取消本次录制，Backspace 恢复该项默认。冲突的键位不会被保存。" aria-label="快捷键录制说明"><span class="mi" data-icon="info"></span></button>
           </div>
           <div class="keys-wrap">
             <table id="settings-keys-table" class="keys-table">
@@ -1385,7 +1405,6 @@
               <tbody id="settings-keys-tbody"></tbody>
             </table>
           </div>
-          <p class="muted small-note">点「快捷键」一列开始录制，按下新组合即绑定；<kbd>Esc</kbd> 取消本次录制，<kbd>Backspace</kbd> 恢复该项默认。冲突的键位不会被保存。</p>
           <div class="modal-actions">
             <button id="btn-keys-reset-all" class="btn danger" type="button">恢复全部默认</button>
             <span class="spacer"></span>
