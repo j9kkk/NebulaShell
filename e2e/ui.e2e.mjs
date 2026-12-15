@@ -1117,7 +1117,7 @@ async function aiHostToolRegressions() {
     // 故事 1:沿用刚在 T-TM3 中重选的主机范围 —— 只读工具自动执行,exec 停在蓝卡。
     await setBase('/tools/story');
     await send('网站 502 了，帮我查下');
-    await waitEval(`return !!document.querySelector('${view} .ai-confirm.tier-normal')`, 'true', 30000);
+    await waitEval(`return !!document.querySelector('#ai-confirm-anchor .ai-confirm.tier-normal')`, 'true', 30000);
     const bar = await modeState();
     const steps = asObj(await evalJs(`return JSON.stringify([...document.querySelectorAll('${view} .ai-step')].map((s) => ({ tool: s.dataset.tool, status: s.dataset.status })))`));
     const stepWide = asObj(await evalJs(`const s = document.querySelector('${view} .ai-step');
@@ -1130,29 +1130,29 @@ async function aiHostToolRegressions() {
     check('T95j 步骤行宽度对齐 AI 响应流:不再横跨全宽,与 AI 气泡同一右界',
       !(stepWide.listW > 0 && stepWide.stepW > 2)
         || (stepWide.stepW < stepWide.listW * 0.95 && stepWide.left >= Math.round(stepWide.listW * 0.04)), JSON.stringify(stepWide));
-    await clickButton(`${view} .ai-confirm.tier-normal`, '执行');
+    await clickButton(`#ai-confirm-anchor .ai-confirm.tier-normal`, '执行');
     await waitEval(lastBubble, 'STORY-DONE', 30000);
     const story = await evalJs(lastBubble);
-    const summary = await evalJs(`return [...document.querySelectorAll('${view} .ai-turn-fold')].pop()?.textContent || ''`);
+    const summary = await evalJs(`return [...document.querySelectorAll('${view} .ai-turn-group')].pop()?.textContent || ''`);
     check('T95b 确认后 exec 在终端当前目录执行,日志与命令输出回到模型,回合末收进折叠块可回溯',
       story.includes('EXEC-SEEN') && story.includes('LOG-SEEN') && story.includes('CWD-SEEN') && summary.includes('echo NB-EXEC-OK'),
       JSON.stringify({ story, summary }));
 
     // T95k:回合收口后中间过程收进默认收起的「执行过程」折叠块,信息流只剩结论。
-    const folded = asObj(await evalJs(`const f = [...document.querySelectorAll('${view} .ai-turn-fold')].pop();
-      const head = f?.querySelector('.ai-turn-fold-head');
-      const body = f?.querySelector('.ai-turn-fold-body');
+    const folded = asObj(await evalJs(`const g = [...document.querySelectorAll('${view} .ai-turn-group')].pop();
+      const head = g?.querySelector('.ai-turn-fold-head');
+      const body = g?.querySelector('.ai-turn-fold-body');
       const last = [...document.querySelectorAll('${view} .ai-msg.assistant')].pop();
       const directSteps = [...document.querySelectorAll('${view} > .ai-step')].length;
       return JSON.stringify({
-        hasFold: !!f, expanded: head?.getAttribute('aria-expanded'), hidden: body?.hidden,
+        hasFold: !!(head && body), expanded: head?.getAttribute('aria-expanded'), hidden: body?.hidden,
         steps: body?.querySelectorAll('.ai-step').length || 0,
         summary: !!body?.querySelector('.ai-turn-summary-row'),
         summaryText: body?.querySelector('.ai-turn-summary-text')?.textContent || '',
         headText: head?.textContent || '',
         directSteps,
-        lastInFold: !!(f && last && f.contains(last)),
-        foldBeforeConclusion: !!(f && last && (f.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0),
+        lastInFold: !!(body && last && body.contains(last)),
+        foldBeforeConclusion: !!(body && last && g.contains(last) && (body.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0),
       })`));
     check('T95k 回合结束:中间步骤收进默认收起的两级折叠块(一级头=中文耗时),最终结论留在信息流',
       folded.hasFold && folded.expanded === 'false' && folded.hidden === true
@@ -1161,11 +1161,11 @@ async function aiHostToolRegressions() {
       JSON.stringify(folded));
     // 展开后仍能看到本轮全部命令清单与各步骤行(可回溯)。
     await evalJs(`[...document.querySelectorAll('${view} .ai-turn-fold-head')].pop().click(); return 1`);
-    const reopened = asObj(await evalJs(`const f = [...document.querySelectorAll('${view} .ai-turn-fold')].pop();
-      return JSON.stringify({ hidden: f?.querySelector('.ai-turn-fold-body')?.hidden,
-        expanded: f?.querySelector('.ai-turn-fold-head')?.getAttribute('aria-expanded'),
-        steps: f?.querySelectorAll('.ai-step').length || 0,
-        text: !!f?.textContent.includes('echo NB-EXEC-OK') })`));
+    const reopened = asObj(await evalJs(`const g = [...document.querySelectorAll('${view} .ai-turn-group')].pop();
+      return JSON.stringify({ hidden: g?.querySelector('.ai-turn-fold-body')?.hidden,
+        expanded: g?.querySelector('.ai-turn-fold-head')?.getAttribute('aria-expanded'),
+        steps: g?.querySelectorAll('.ai-step').length || 0,
+        text: !!g?.querySelector('.ai-turn-fold-body')?.textContent.includes('echo NB-EXEC-OK') })`));
     check('T95l 展开折叠块:原子步骤行完整可回溯',
       reopened.hidden === false && reopened.expanded === 'true' && reopened.steps >= 3 && reopened.text,
       JSON.stringify(reopened));
@@ -1181,12 +1181,12 @@ async function aiHostToolRegressions() {
     await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'auto');
     await setBase('/tools/danger');
     await send('清理 victim 目录');
-    await waitEval(`return !!document.querySelector('${view} .ai-confirm.tier-danger')`, 'true', 30000);
-    const red = asObj(await evalJs(`const c = document.querySelector('${view} .ai-confirm.tier-danger');
+    await waitEval(`return !!document.querySelector('#ai-confirm-anchor .ai-confirm.tier-danger')`, 'true', 30000);
+    const red = asObj(await evalJs(`const c = document.querySelector('#ai-confirm-anchor .ai-confirm.tier-danger');
       return JSON.stringify({ text: c.textContent, primary: !!c.querySelector('.btn.primary'), preview: c.querySelector('.ai-confirm-preview pre')?.textContent || '' })`));
     check('T95d 自动模式下递归删除仍弹红卡:无默认按钮,附只读影响预览',
       red.text.includes('递归删除') && !red.primary && red.preview.includes('victim'), JSON.stringify(red));
-    await clickButton(`${view} .ai-confirm.tier-danger`, '跳过');
+    await clickButton(`#ai-confirm-anchor .ai-confirm.tier-danger`, '跳过');
     await waitEval(lastBubble, 'DANGER-DONE', 30000);
     const danger = await evalJs(lastBubble);
     check('T95e 跳过即拒绝:命令没有执行', danger.includes('用户拒绝执行该命令') && fs.existsSync(sshd.toReal('/home/user/data/victim')), danger);
@@ -1216,7 +1216,7 @@ async function aiHostToolRegressions() {
 
     // T-AT11:自动模式会话授权。下载黄卡带「总是允许」→ 同站下载免确认并标「按授权」→
     // 执行下载产物仍要确认(污点)→ 上传永不可授权;授权在菜单可见、可撤销。
-    const pendingCard = `[...document.querySelectorAll('${view} .ai-confirm')].filter((c) => c.querySelector('.btn')).at(-1)`;
+    const pendingCard = `[...document.querySelectorAll('#ai-confirm-anchor .ai-confirm')].filter((c) => c.querySelector('.btn')).at(-1)`;
     // 待确认卡片的可编辑命令框是 <textarea>(值在 value 上,textContent 里没有),
     // 因此只按 textContent 找卡片会漏掉「靠命令本身识别」的用例(如 /etc/sudoers)。
     const cardText = `(() => { const c = ${pendingCard}; return c ? (c.textContent + ' ' + (c.querySelector('.ai-confirm-cmd')?.value || '')) : ''; })()`;
@@ -1233,10 +1233,10 @@ async function aiHostToolRegressions() {
     await waitEval(`return !!document.querySelector('${view} .ai-step .ai-step-tag')`, 'true', 30000);
     await waitEval(`return (${pendingCard})?.textContent.includes('执行或安装本会话下载的文件') || false`, 'true', 30000);
     const taintCard = await cardInfo();
-    await clickButton(`${view} .ai-confirm`, '跳过');
+    await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
     await waitEval(`return (${pendingCard})?.textContent.includes('上传数据到外部地址') || false`, 'true', 30000);
     const uploadCard = await cardInfo();
-    await clickButton(`${view} .ai-confirm`, '跳过');
+    await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
     await waitEval(lastBubble, 'ALLOW-DONE', 30000);
     const tagTitle = await evalJs(`return document.querySelector('${view} .ai-step .ai-step-tag')?.title || ''`);
     const allowAudit = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '';
@@ -1261,7 +1261,7 @@ async function aiHostToolRegressions() {
     await send('再下载一个');
     await waitEval(`return !!(${pendingCard})`, 'true', 30000);
     const manualCard = await cardInfo();
-    await clickButton(`${view} .ai-confirm`, '跳过');
+    await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
     await waitEval(lastBubble, 'MANUAL-DONE', 30000);
     await openModeMenu();
     await pickMode('auto');
@@ -1314,7 +1314,7 @@ async function aiHostToolRegressions() {
     await evalJs(`const c = ${pendingCard}; [...(c?.querySelectorAll('.btn') || [])].find((b) => b.textContent.trim() === '跳过')?.click(); return 1`);
     await waitEval(`return (${cardText}).includes('/etc/sudoers') || false`, 'true', 30000);
     const sudoCard = await cardInfo();
-    await clickButton(`${view} .ai-confirm`, '跳过');
+    await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
     await waitEval(lastBubble, 'FILE-DONE', 30000);
     const fileTag = await evalJs(lastTagTitle);
     const fileAudit = (fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '').split('\n');
@@ -1343,10 +1343,10 @@ async function aiHostToolRegressions() {
       await evalJs(`(${pendingCard}).querySelector('.ai-confirm-allow').click(); return 1`);
       await waitEval(`return (${cardText}).includes('kill 1') || false`, 'true', 30000);
       const pid1Card = await cardInfo();
-      await clickButton(`${view} .ai-confirm`, '跳过');
+      await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
       await waitEval(`return (${cardText}).includes('apt-get remove') || false`, 'true', 30000);
       const pkgCard = await cardInfo();
-      await clickButton(`${view} .ai-confirm`, '跳过');
+      await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
       await waitEval(lastBubble, 'KILL-DONE', 30000);
       for (let i = 0; i < 30 && victims.some((p) => isAlive(p.pid)); i++) await sleep(100);
       const killTag = await evalJs(lastTagTitle);
@@ -1403,7 +1403,7 @@ async function aiHostToolRegressions() {
     await send('清理并同步文件');
     await waitEval(lastBubble, 'MANAGED-DONE', 30000);
     const managed = asObj(await evalJs(`return JSON.stringify({
-      confirms: document.querySelectorAll('${view} .ai-confirm').length,
+      confirms: document.querySelectorAll('#ai-confirm-anchor .ai-confirm').length,
       steps: [...document.querySelectorAll('${view} .ai-step')].map((s) => ({ tool: s.dataset.tool, status: s.dataset.status })),
       tags: [...document.querySelectorAll('${view} .ai-step-tag')].map((t) => t.textContent),
     })`));
