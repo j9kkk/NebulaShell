@@ -11,7 +11,7 @@
 // - 所有远端操作以提交时的快照(paneId+sessionId+cwd)为准,确认框期间
 //   切换目录不改投目标;后端再做 epoch 校验。
 
-import { $, api, applyAccelTitles, askConfirm, askConflict, askPrompt, bindMenuButton, closeModal, copyText, openModal, setModalDismissHandler, showCtxMenu, state, toast } from './core.js';
+import { $, api, applyAccelTitles, askConfirm, askConflict, askPrompt, bindMenuButton, closeModal, copyText, openModal, PLATFORM, setModalDismissHandler, showCtxMenu, state, toast } from './core.js';
 import { icon } from '../shared/icons.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../shared/format.js';
@@ -51,6 +51,10 @@ export function createFilePaneState() {
     dirCache: new Map(),
     selectedNames: [],
     anchorIdx: null,
+    cursorIdx: null,
+    // 右键「查看大小」的目录大小缓存(cwd+name → 字节数)与在途请求去重。
+    dirSizes: new Map(),
+    dirSizePending: new Set(),
     loading: false,
     stale: false,
     staleReason: '',
@@ -228,7 +232,7 @@ export function buildFilePane(pane) {
         <button class="btn icon split-caret fp-bookmark-menu" title="书签" aria-label="书签列表">${icon('chevronDown')}</button>
       </span>
       <button class="btn icon fp-mkdir" title="新建文件夹">${icon('folderPlus')}</button>
-      <button class="btn icon fp-selectall" title="全选/全不选(已全选时点击清空;右键=反选)" aria-label="全选或反选">${icon('listChecks')}</button>
+      <button class="btn icon fp-selectall" title="全选/全不选(已全选时点击清空)" aria-label="全选或全不选">${icon('listChecks')}</button>
       <button class="btn icon fp-upload" title="上传文件(也可直接把文件拖进本分屏)" aria-label="上传文件">${icon('upload')}</button>
       <!-- 窄窗格(<400px)时低频按钮收进这里;宽窗格隐藏(见 style.css 容器查询) -->
       <button class="btn icon fp-more" title="更多文件操作" aria-label="更多文件操作">${icon('dots')}</button>
@@ -266,28 +270,22 @@ export function buildFilePane(pane) {
   q('.fp-refresh').addEventListener('click', () => fileRefresh(pane));
   q('.fp-bookmark').addEventListener('click', () => toggleBookmark(pane));
   bindMenuButton(q('.fp-bookmark-menu'), () => bookmarkMenuItems(pane), { label: '书签' });
-  // 全选/反选一体:单击 ☑ = 智能切换(全选 ↔ 全不选),右键 = 反选。
+  // 全选/全不选一体:单击 ☑ = 智能切换(全选 ↔ 全不选)。
   // 选中数与条目数相同即视为"已全选",再点一次清空 —— 与资源管理器惯例一致。
   const selectAllBtn = q('.fp-selectall');
   selectAllBtn.addEventListener('click', () => {
     const total = pane.entries.length;
     const picked = (pane.selectedNames || []).length;
     if (total > 0 && picked === total) {
-      pane.selectedNames = [];
-      pane.anchorIdx = null;
-      syncFileSelection(pane);
+      clearFileSelection(pane);
     } else {
       selectAllEntries(pane);
     }
+    // 焦点交回列表:点工具栏/菜单触发全选后 Esc、↑↓、Shift+↓ 等键盘操作立即可用。
+    focusFileList(pane);
   });
-  selectAllBtn.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    invertSelection(pane);
-  });
-  // ⋯:窄窗格里被收起的按钮(前进 / 新建文件夹 / 全选)+ 只在菜单里的「反选」。
-  // 按钮是否被收起以它此刻是否显示为准:宽窗格工具栏全展开时只剩「反选」,
-  // 菜单项与可见按钮的交集恒为 0(同一动作绝不出现两处)。
+  // ⋯:只收纳窄窗格里被收起的按钮(前进 / 新建文件夹 / 全选)。
+  // 宽窗格工具栏全展开时菜单为空,按钮由容器查询自动隐藏(见 style.css)。
   const folded = (sel) => !q(sel)?.getClientRects().length;
   bindMenuButton(q('.fp-more'), () => {
     // 每次开菜单现算:目录内容与选区在两次打开之间会变(刚上传/刚全选)
@@ -302,7 +300,7 @@ export function buildFilePane(pane) {
           disabled: !(pane.histIdx < (pane.hist || []).length - 1), reason: '没有可前进的目录', run: () => fileNavForward(pane),
         },
       ],
-      // ② 文件操作 + ③ 视图/选择:与可见按钮互补(菜单项 ∩ 可见按钮 = ∅)
+      // ② 文件操作:与可见按钮互补(菜单项 ∩ 可见按钮 = ∅)
       [
         folded('.fp-mkdir') && {
           label: '新建文件夹…', icon: 'folderPlus', tooltip: '在当前目录新建目录',
@@ -312,11 +310,6 @@ export function buildFilePane(pane) {
           label: allPicked ? '全不选' : '全选', icon: 'checkSquare', tooltip: '选中或清空当前目录的全部项',
           keywords: ['select all','qx','quanxuan'],
           disabled: !total, reason: '当前目录为空', run: () => selectAllBtn.click(),
-        },
-        {
-          label: '反选', icon: 'shuffle', tooltip: '选中与当前相反的那些项',
-          keywords: ['invert','fx','fanxuan'],
-          disabled: !total, reason: '当前目录为空', run: () => invertSelection(pane),
         },
       ],
     ]);
@@ -438,6 +431,34 @@ export function buildFilePane(pane) {
     const tab = ownerOf(pane);
     if (tab && !tabHasTerminalPane(tab)) { try { elp.focus?.({ preventScroll: true }); } catch { /* ignore */ } }
   });
+  // 文件列表键盘操作(OS 原生选择习惯):
+  // 列表容器可聚焦(tabindex=0),↑/↓ 移动选中,Shift+↑/↓ 连续扩选,Esc 或点空白取消选中。
+  const listEl = q('.file-list');
+  listEl.setAttribute('tabindex', '0');
+  listEl.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing) return;
+    if (e.key === 'Escape') {
+      if ((pane.selectedNames || []).length) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearFileSelection(pane);
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      // 带 Mod/Alt 的方向键保留给其它快捷键;Shift 用于连续多选。
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      moveFileSelection(pane, e.key === 'ArrowDown' ? 1 : -1, !!e.shiftKey);
+    }
+  });
+  listEl.addEventListener('click', (e) => {
+    if (wasRecentDrag()) return;
+    if (e.target?.closest?.('.file-row')) return;
+    clearFileSelection(pane);
+    listEl.focus?.({ preventScroll: true });
+  });
 }
 
 /// 新窗格初始加载:会话记忆目录优先,无则探测 cwd(见设计 7-3)。
@@ -501,18 +522,30 @@ function renderFileNav(pane) {
   up.title = pane.cwd ? `上一级:${fileParent(pane.cwd)}` : '上一级';
 }
 
-/// 多选:单击=单选;⌘/Ctrl=切换;Shift=区间(锚点为上次非修饰选择)。
+/// OS 原生选择修饰键:macOS 只认 Cmd(metaKey),Windows/Linux 只认 Ctrl(ctrlKey)。
+/// 混用(例如 Linux 上按 Win 键)不触发多选,避免与系统快捷键冲突。
+export function hasSelectionModifier(e) {
+  if (!e) return false;
+  return PLATFORM === 'darwin' ? !!e.metaKey : !!e.ctrlKey;
+}
+
+/// 多选:单击=单选;OS Mod+单击=切换;Shift+单击=区间(锚点为上次非修饰选择);
+/// OS Mod+Shift+单击=在现有选中集上追加区间。
 export function selectEntries(pane, en, idx, e) {
   const names = pane.selectedNames || [];
-  const meta = !!(e && (e.metaKey || e.ctrlKey));
+  const mod = hasSelectionModifier(e);
   const shift = !!(e && e.shiftKey);
   if (shift && pane.anchorIdx != null) {
     const [a, b] = [Math.min(pane.anchorIdx, idx), Math.max(pane.anchorIdx, idx)];
     const range = pane.entries.slice(a, b + 1).map((x) => x.name);
-    pane.selectedNames = meta
+    pane.selectedNames = mod
       ? [...new Set([...names, ...range])]
       : range;
-  } else if (meta) {
+  } else if (shift) {
+    // 尚无锚点(如刚打开目录):Shift+单击先建立锚点并单选该项
+    pane.selectedNames = [en.name];
+    pane.anchorIdx = idx;
+  } else if (mod) {
     pane.selectedNames = names.includes(en.name)
       ? names.filter((n) => n !== en.name)
       : [...names, en.name];
@@ -521,6 +554,7 @@ export function selectEntries(pane, en, idx, e) {
     pane.selectedNames = [en.name];
     pane.anchorIdx = idx;
   }
+  pane.cursorIdx = idx;
   syncFileSelection(pane);
 }
 
@@ -528,21 +562,58 @@ export function selectAllEntries(pane) {
   if (!pane) return;
   pane.selectedNames = pane.entries.map((x) => x.name);
   pane.anchorIdx = null;
+  pane.cursorIdx = null;
   syncFileSelection(pane);
 }
 
-/// 反选:选中集与当前目录条目互换(`..` 行本就不在 selectedNames 语义内)
-export function invertSelection(pane) {
+/// 焦点交回列表容器(不滚动复位),让 Esc / 方向键 / Shift 多选等键盘操作立刻生效。
+function focusFileList(pane) {
+  q(pane, '.file-list')?.focus?.({ preventScroll: true });
+}
+
+/// 清空选区(点空白 / Esc / 全不选共用),同时复位锚点与键盘游标。
+export function clearFileSelection(pane) {
   if (!pane) return;
-  const set = new Set(pane.selectedNames || []);
-  pane.selectedNames = pane.entries.map((x) => x.name).filter((n) => !set.has(n));
+  pane.selectedNames = [];
   pane.anchorIdx = null;
+  pane.cursorIdx = null;
   syncFileSelection(pane);
+}
+
+/// 键盘移动选中(↑/↓,Shift 连续扩选):没有游标时按当前选区推断起点。
+export function moveFileSelection(pane, delta, shift = false) {
+  if (!pane) return;
+  const entries = pane.entries || [];
+  const n = entries.length;
+  if (!n) return;
+  let cur = Number.isInteger(pane.cursorIdx) && pane.cursorIdx >= 0 && pane.cursorIdx < n
+    ? pane.cursorIdx : -1;
+  if (cur < 0) {
+    const sel = pane.selectedNames || [];
+    const found = entries.findIndex((x) => sel.includes(x.name));
+    cur = found >= 0 ? found : (delta > 0 ? -1 : n);
+  }
+  const next = Math.max(0, Math.min(n - 1, cur + delta));
+  if (shift) {
+    const anchor = Number.isInteger(pane.anchorIdx) && pane.anchorIdx >= 0 && pane.anchorIdx < n
+      ? pane.anchorIdx : (cur >= 0 && cur < n ? cur : next);
+    const [a, b] = [Math.min(anchor, next), Math.max(anchor, next)];
+    pane.anchorIdx = anchor;
+    pane.cursorIdx = next;
+    pane.selectedNames = entries.slice(a, b + 1).map((x) => x.name);
+  } else {
+    pane.anchorIdx = next;
+    pane.cursorIdx = next;
+    pane.selectedNames = [entries[next].name];
+  }
+  syncFileSelection(pane);
+  const row = q(pane, '.file-list')?.querySelector?.(`.file-row[data-idx="${next}"]`);
+  row?.scrollIntoView?.({ block: 'nearest' });
 }
 
 /// 选中集变化就地同步行的 `.selected` 类,不重建 DOM。
 /// renderFileList 里 `box.innerHTML = ''` 会把 `.file-list` 的 scrollTop
-/// 归零 —— 滚动后单击 / ⌘ 多选 / Shift 区间 / 右键 / 全选 / 反选都会跳回顶部。
+/// 归零 —— 滚动后单击 / Mod 多选 / Shift 区间 / 右键 / 全选都会跳回顶部。
 function syncFileSelection(pane) {
   const box = q(pane, '.file-list');
   if (!box) return renderFileList(pane);
@@ -556,6 +627,172 @@ function syncFileSelection(pane) {
 export function selectedEntryObjects(pane) {
   const set = new Set(pane.selectedNames || []);
   return pane.entries.filter((x) => set.has(x.name));
+}
+
+const DIR_SIZE_PENDING = '计算中…';
+
+/// 目录大小缓存键:严格按 `cwd + name`(目录改名/换目录后自然失效)。
+function dirSizeKey(cwd, name) {
+  return `${cwd}\u0000${name}`;
+}
+
+function formatModeOctal(mode) {
+  return (mode & 0o7777).toString(8).padStart(4, '0');
+}
+
+/// 行 tooltip:完整权限(含八进制)/属主/大小/创建时间/修改时间。
+function entryTitle(en, pane, cwd) {
+  const perm = en.perms || '—';
+  const modeText = en.perms && Number.isInteger(en.mode) ? ` (${formatModeOctal(en.mode)})` : '';
+  const lines = [
+    en.dir ? `${en.name}/` : en.name,
+    `权限 ${perm}${modeText}`,
+    `属主 ${en.owner || '—'}`,
+  ];
+  const sizeBytes = en.dir
+    ? (pane?.dirSizes?.get(dirSizeKey(cwd, en.name)) ?? null)
+    : en.size;
+  if (sizeBytes != null) lines.push(`大小 ${fmtSize(sizeBytes)} (${sizeBytes} 字节)`);
+  else if (en.dir) lines.push('大小 尚未计算');
+  lines.push(`创建时间 ${en.btime ? fmtDateTime(en.btime) : '—'}`);
+  lines.push(`修改时间 ${en.mtime ? fmtDateTime(en.mtime) : '—'}`);
+  return lines.join('\n');
+}
+
+function dirSizeCellText(pane, cwd, en) {
+  const key = dirSizeKey(cwd, en.name);
+  if (pane.dirSizes?.has(key)) return fmtSize(pane.dirSizes.get(key));
+  if (pane.dirSizePending?.has(key)) return DIR_SIZE_PENDING;
+  return '';
+}
+
+function fileRowByName(pane, name) {
+  const box = q(pane, '.file-list');
+  const rows = box?.querySelectorAll?.('.file-row[data-name]') || [];
+  for (const row of rows) if (row.dataset.name === name) return row;
+  return null;
+}
+
+/// 右键「查看大小」:仅对文件夹调用。计算中该行 `.f-size` 就地显示「计算中…」,
+/// 完成后回填格式化大小并按 `cwd+name` 缓存,同时 toast 精准字节数。
+export async function viewDirSize(en, pane) {
+  if (!pane || !en?.dir) return null;
+  pane.dirSizes ||= new Map();
+  pane.dirSizePending ||= new Set();
+  const target = paneSnapshot(pane);
+  if (!target) return toast('请先连接并打开目录', 'error');
+  const key = dirSizeKey(target.cwd, en.name);
+  const setCell = (text) => {
+    if (pane.cwd !== target.cwd) return;
+    const row = fileRowByName(pane, en.name);
+    const cell = row?.querySelector?.('.f-size');
+    if (cell) cell.textContent = text;
+  };
+  const announce = (bytes) => toast(`${en.name}:${bytes} 字节 (${fmtSize(bytes)})`, 'success');
+  if (pane.dirSizes.has(key)) {
+    const bytes = pane.dirSizes.get(key);
+    setCell(fmtSize(bytes));
+    announce(bytes);
+    return bytes;
+  }
+  if (pane.dirSizePending.has(key)) return null;
+  pane.dirSizePending.add(key);
+  setCell(DIR_SIZE_PENDING);
+  const full = remoteEntryPath(target.cwd, en.name);
+  try {
+    const r = await api('sftp:dirSize', { sessionId: target.sessionId, path: full });
+    const bytes = Number(r?.bytes);
+    if (!Number.isFinite(bytes) || bytes < 0) throw new Error('响应无效');
+    pane.dirSizes.set(key, bytes);
+    pane.dirSizePending.delete(key);
+    if (pane.cwd === target.cwd) {
+      setCell(fmtSize(bytes));
+      const row = fileRowByName(pane, en.name);
+      if (row) {
+        const current = (pane.entries || []).find((x) => x.name === en.name) || en;
+        row.title = entryTitle(current, pane, target.cwd);
+      }
+    }
+    announce(bytes);
+    return bytes;
+  } catch (e) {
+    pane.dirSizePending.delete(key);
+    setCell('');
+    toast('查看大小失败:' + e.message, 'error');
+    return null;
+  }
+}
+
+/// 目录打开后异步批量回填创建时间与属主(首屏先用 SFTP 的 mode/perms/mtime 秒开)。
+/// 纯 SFTP/不支持 exec 时静默降级为「—」,绝不阻塞目录打开或弹错。
+function scheduleStatMeta(pane, path, entries, session) {
+  if (!pane || !Array.isArray(entries) || !entries.length) return;
+  const sid = session?.sessionId || pane.lastSessionId;
+  if (!sid) return;
+  const missing = entries.filter((e) => e.btime === undefined || e.owner === undefined);
+  if (!missing.length) return;
+  pane.metaPending ||= new Set();
+  const pendingKey = `${sid}\n${path}\n${missing.length}`;
+  if (pane.metaPending.has(pendingKey)) return;
+  pane.metaPending.add(pendingKey);
+  const paths = missing.map((e) => remoteEntryPath(path, e.name));
+  const markMissing = (list) => {
+    for (const e of list) {
+      if (e.btime === undefined) e.btime = null;
+      if (e.owner === undefined) e.owner = '';
+    }
+  };
+  api('sftp:statMeta', { sessionId: sid, paths }).then((r) => {
+    pane.metaPending?.delete(pendingKey);
+    const rows = Array.isArray(r?.entries) ? r.entries : [];
+    if (!rows.length) {
+      markMissing(entries);
+      if (pane.cwd === path) {
+        if (pane.entries !== entries) markMissing(pane.entries);
+        patchStatMetaRows(pane, path);
+      }
+      return;
+    }
+    const byPath = new Map(rows.map((m) => [String(m.path || ''), m]));
+    const apply = (list) => {
+      for (const e of list) {
+        const m = byPath.get(remoteEntryPath(path, e.name));
+        if (m) {
+          const btime = Number(m.btime);
+          e.btime = Number.isFinite(btime) && btime > 0 ? btime : null;
+          e.owner = typeof m.owner === 'string' && m.owner ? m.owner : '';
+        } else if (e.btime === undefined) {
+          e.btime = null;
+          e.owner = e.owner ?? '';
+        }
+      }
+    };
+    apply(entries);
+    if (pane.cwd === path) {
+      if (pane.entries !== entries) apply(pane.entries);
+      patchStatMetaRows(pane, path);
+    }
+  }).catch(() => {
+    pane.metaPending?.delete(pendingKey);
+    markMissing(entries);
+    if (pane.cwd === path) {
+      if (pane.entries !== entries) markMissing(pane.entries);
+      patchStatMetaRows(pane, path);
+    }
+  });
+}
+
+function patchStatMetaRows(pane, cwd) {
+  const box = q(pane, '.file-list');
+  if (!box) return;
+  const byName = new Map((pane.entries || []).map((e) => [e.name, e]));
+  for (const row of box.querySelectorAll?.('.file-row[data-name]') || []) {
+    const en = byName.get(row.dataset.name);
+    if (!en) continue;
+    const cell = row.querySelector('.f-ctime');
+    if (cell) cell.textContent = en.btime ? fmtMtime(en.btime) : '—';
+    row.title = entryTitle(en, pane, cwd);
+  }
 }
 
 function renderFileList(pane) {
@@ -580,6 +817,13 @@ function renderFileList(pane) {
     box.innerHTML = '<div class="file-empty">加载中…</div>';
     return;
   }
+  if (cwd) {
+    // 表头与行共用同一组 .f-* 列宽;窄窗格按容器查询有序折叠次要列。
+    const head = document.createElement('div');
+    head.className = 'file-head';
+    head.innerHTML = `<span class="f-ic"></span><span class="f-name">名称</span><span class="f-perm">权限</span><span class="f-size">大小</span><span class="f-ctime">创建时间</span><span class="f-mtime">修改时间</span>`;
+    box.appendChild(head);
+  }
   if (cwd && fileParent(cwd) !== cwd) {
     const upRow = document.createElement('div');
     upRow.className = 'file-row';
@@ -593,14 +837,17 @@ function renderFileList(pane) {
     row.dataset.name = en.name;
     row.dataset.dir = en.dir ? '1' : '0';
     row.dataset.idx = String(idx);
-    row.innerHTML = `<span class="f-ic">${icon(en.dir ? 'folder' : 'file')}</span><span class="f-name"></span><span class="f-size"></span><span class="f-mtime"></span>`;
+    row.innerHTML = `<span class="f-ic">${icon(en.dir ? 'folder' : 'file')}</span><span class="f-name"></span><span class="f-perm"></span><span class="f-size"></span><span class="f-ctime"></span><span class="f-mtime"></span>`;
     row.querySelector('.f-name').textContent = en.name;
-    row.querySelector('.f-size').textContent = en.dir ? '' : fmtSize(en.size);
-    row.querySelector('.f-mtime').textContent = fmtMtime(en.mtime);
-    row.title = (en.dir ? `${en.name}/` : `${en.name}  ${fmtSize(en.size)}`) + (en.mtime ? `\n修改时间 ${fmtDateTime(en.mtime)}` : '');
+    row.querySelector('.f-perm').textContent = en.perms || '—';
+    row.querySelector('.f-size').textContent = en.dir ? dirSizeCellText(pane, cwd, en) : fmtSize(en.size);
+    row.querySelector('.f-ctime').textContent = en.btime ? fmtMtime(en.btime) : '—';
+    row.querySelector('.f-mtime').textContent = en.mtime ? fmtMtime(en.mtime) : '—';
+    row.title = entryTitle(en, pane, cwd);
     row.addEventListener('click', (e) => {
       if (wasRecentDrag()) return;
       selectEntries(pane, en, idx, e);
+      q(pane, '.file-list')?.focus?.({ preventScroll: true });
     });
     row.addEventListener('dblclick', () => {
       if (wasRecentDrag()) return;
@@ -616,7 +863,12 @@ function renderFileList(pane) {
     });
     box.appendChild(row);
   }
-  if (!entries.length && cwd && !pane.loading) box.innerHTML = '<div class="file-empty">目录为空</div>';
+  if (!entries.length && cwd && !pane.loading) {
+    const empty = document.createElement('div');
+    empty.className = 'file-empty';
+    empty.textContent = '目录为空';
+    box.appendChild(empty);
+  }
   box.scrollTop = prevTop;
   pane._listScrollTop = box.scrollTop;
 }
@@ -668,6 +920,7 @@ function applyListing(pane, path, entries, { record, historyIndex }, session) {
     entries,
     selectedNames: (pane.selectedNames || []).filter((n) => entries.some((e) => e.name === n)),
     anchorIdx: null,
+    cursorIdx: null,
     loading: false,
     stale: false,
     staleReason: '',
@@ -686,6 +939,7 @@ function applyListing(pane, path, entries, { record, historyIndex }, session) {
     pane.histIdx = pane.hist.length - 1;
   }
   renderFilePane(pane);
+  scheduleStatMeta(pane, path, entries, session);
 }
 
 /// stale-while-revalidate 的后台重取:不置 loading(导航键不禁用、
@@ -787,6 +1041,8 @@ export function openFileCtxMenu(x, y, en, pane) {
     ? selectedEntryObjects(pane)
     : null;
   const batchLabel = group ? `(${group.length} 项)` : '';
+  const menuTargets = group || [en];
+  const allDirs = menuTargets.length > 0 && menuTargets.every((x) => x.dir);
   // 统一 5 组顺序(空组省略):① 常用编辑 → ② 文件操作 → ③ 视图/选择 → ④ 复制/移动 → ⑤ 危险。
   showCtxMenu(x, y, ctxSections([
     // ① 常用编辑:单文件的「打开」首选在线编辑(改完回传远端);重命名对文件与目录都适用
@@ -799,6 +1055,13 @@ export function openFileCtxMenu(x, y, en, pane) {
     // ② 文件操作:打开/外部程序/下载/新建目录/权限
     [
       ...(en.dir ? [{ label: '打开目录', icon: 'folderOpen', tooltip: '进入这个目录', keywords: ['open','dir','dk','dakai'], disabled: !connected, run: guarded((p) => loadFileDir(p, full)) }] : []),
+      ...(allDirs ? [{
+        label: group ? `查看大小${batchLabel}` : '查看大小', icon: 'info',
+        tooltip: '用 du 统计目录内文件占用的总字节数',
+        keywords: ['size', 'du', 'dx', 'daxiao', 'chakan daxiao'],
+        disabled: !connected,
+        run: guarded((p) => Promise.all(menuTargets.map((dir) => viewDirSize(dir, p)))),
+      }] : []),
       ...(en.dir ? [] : [{ label: '用系统程序打开', icon: 'externalLink', tooltip: '下载到临时目录后用系统默认程序打开', keywords: ['open with','external','xt','xitong'], disabled: !connected || !!group, run: guarded((p) => openRemoteEntry(en, p)) }]),
       { label: group ? `下载${batchLabel}…` : '下载…', icon: 'download', tooltip: '把选中的项下载到本地', keywords: ['download', 'xz', 'xiazai'], disabled: !connected, run: guarded((p) => downloadEntry(en, p, group)) },
       { label: '新建文件夹…', icon: 'folderPlus', tooltip: '在当前目录新建目录', keywords: ['new folder', 'mkdir', 'xjj', 'xinjian'], disabled: !connected, run: guarded((p) => startMkdir(p)) },
@@ -807,8 +1070,7 @@ export function openFileCtxMenu(x, y, en, pane) {
     // ③ 视图/选择:选区的整体操作
     [
       // 名称与键位同源:名称取 canonical(全选文件),键位进专用列(S4)
-      ...(group ? [{ label: '全选文件', icon: 'checkSquare', key: accelOf('files.selectAll'), tooltip: '选中当前目录的全部项', keywords: ['select all', 'qx', 'quanxuan'], run: () => selectAllEntries(pane) }] : []),
-      { label: '反选', icon: 'shuffle', tooltip: '选中与当前相反的那些项', keywords: ['invert', 'fx', 'fanxuan'], run: () => invertSelection(pane) },
+      ...(group ? [{ label: '全选文件', icon: 'checkSquare', key: accelOf('files.selectAll'), tooltip: '选中当前目录的全部项', keywords: ['select all', 'qx', 'quanxuan'], run: () => { selectAllEntries(pane); focusFileList(pane); } }] : []),
     ],
     // ④ 复制/移动:目标位置与文本引用
     [
@@ -1067,7 +1329,9 @@ export function startChmod(en, pane) {
   if (!target) return toast('请先连接并打开目录', 'error');
   pane.chmodTarget = { ...en, ...target };
   q(pane, '.fp-chmod-row').classList.remove('hidden');
-  q(pane, '.fp-chmod-octal').value = en.dir ? '0755' : '0644';
+  q(pane, '.fp-chmod-octal').value = Number.isInteger(en.mode)
+    ? formatModeOctal(en.mode)
+    : (en.dir ? '0755' : '0644');
 }
 
 export async function removeEntry(en, paneArg) {

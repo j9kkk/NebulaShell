@@ -71,3 +71,9 @@ test('实心按钮的环色有明确来源(--focus-ring)', () => {
   assert.match(primary.body, /--focus-ring\s*:\s*color-mix\(/, '实心按钮的环色应为主色/危险色与白的混合色');
   assert.match(danger.body, /--focus-ring\s*:\s*color-mix\(/);
 });
+
+test('.file-list 键盘聚焦不自画 outline(吸顶表头会裁掉顶边,焦点交给窗格与行选中)', () => {
+  const rule = rules.find((r) => r.selector.includes('.file-list:focus-visible'));
+  assert.ok(rule, '缺少 .file-list:focus-visible 清零规则');
+  assert.match(rule.body, /outline\s*:\s*none/);
+});

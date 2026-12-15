@@ -1139,7 +1139,7 @@ export function bindEvents() {
       cycleAiReasoningEffort();
       return;
     }
-    const terminalInput = !!e.target.closest?.('.term-pane');
+    const terminalInput = !!e.target.closest?.('.term-pane:not(.file-pane)');
     if (isEditableTarget(e.target) && !terminalInput) return;
     if (action === 'tab.switch') {
       const target = [...state.tabs.keys()][digitOf(e) - 1];
@@ -1147,9 +1147,10 @@ export function bindEvents() {
       return;
     }
     if (action) { executeCommand(action); return; }
-    // 文件分屏内的全选(焦点在路径栏等输入框时由上面的 isEditableTarget
-    // 早退,是输入框原生全选,不抢)
-    if (matchAction('files.selectAll', e) && !terminalInput && document.activeElement?.closest?.('.term-pane.file-pane')) {
+    // 文件分屏内的全选(OS 原生 Mod+A:macOS ⌘A / Windows·Linux Ctrl+A)。
+    // 焦点在路径栏等输入框时由上面的 isEditableTarget 早退,保留输入框原生全选。
+    if (matchAction('files.selectAll', e) && !terminalInput
+      && (e.target.closest?.('.term-pane.file-pane') || document.activeElement?.closest?.('.term-pane.file-pane'))) {
       e.preventDefault();
       import('./sftp.js').then((m) => { const p = m.focusedFilePane(); if (p) m.selectAllEntries(p); });
       return;
