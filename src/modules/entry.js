@@ -45,7 +45,7 @@ import { buildNativeMenu, nativeMenuSnapshot } from './native-menu.js';
 import { bindWindowControls, toggleFullscreen } from './window-controls.js';
 import { buildMenubar, menubarSnapshot } from './menubar.js';
 import { hydrateIcons } from '../shared/icons.js';
-import { bindUpdaterUi, hasAvailableUpdate, openUpdaterSection, setAboutOpener, startUpdater } from './updater.js';
+import { bindUpdaterUi, hasAvailableUpdate, openUpdaterSection, setAboutOpener, startUpdater, versionLabel } from './updater.js';
 import { installUiContract } from './ui-contract.js';
 
 export function termFromEvent(e) {
@@ -253,7 +253,7 @@ export async function openAbout({ checkUpdate = false } = {}) {
   const set = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
   try {
     const info = await api('app:info');
-    set('#about-version', 'v' + info.version);
+    set('#about-version', versionLabel(info.version, info.releaseDate) || '未知');
     set('#about-platform', PLATFORM_LABEL[info.platform] || info.platform);
   } catch {
     set('#about-version', '未知');

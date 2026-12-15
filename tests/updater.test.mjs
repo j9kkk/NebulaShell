@@ -250,7 +250,7 @@ test('aboutViewOf:9 个界面帧的文案/按钮/区块严格按 SPEC §2.2', as
   assert.equal(frame3.pill.text, 'v0.12.3 可更新');
   assert.equal(frame3.pill.tone, 'is-accent');
   assert.equal(frame3.box.visible, true);
-  assert.equal(frame3.box.title, '发现新版本 v0.12.3');
+  assert.equal(frame3.box.title, '发现新版本 v0.12.3 · 2026-12-09');
   assert.equal(frame3.box.meta, 'AppImage');
   assert.equal(frame3.details.visible, true);
   assert.equal(frame3.details.notes, true, '可热更帧要能展开更新说明');
@@ -310,6 +310,78 @@ test('aboutViewOf:9 个界面帧的文案/按钮/区块严格按 SPEC §2.2', as
   assert.equal(frame9.details.label, '错误详情');
   assert.match(frame9.details.raw, /minisign signature mismatch/);
   assert.deepEqual(visibleButtons(frame9), ['btn-about-download-page-sec', 'btn-about-close', 'btn-about-retry']);
+});
+
+test('版本发布日期:versionLabel/isoDateOf 唯一格式,关于弹窗与更新帧都带日期', async () => {
+  const env = await createEnv({
+    handlers: {
+      'updater:status': () => snapshot({ state: 'idle', currentVersion: '0.16.0', releaseDate: '2026-12-14' }),
+      'updater:check': () => snapshot({ state: 'available', currentVersion: '0.16.0', releaseDate: '2026-12-14', update: update({ pubDate: '2026-12-15T08:30:00Z' }) }),
+    },
+  });
+  const { updater, el } = env;
+
+  assert.equal(updater.isoDateOf('2026-12-15'), '2026-12-15');
+  assert.equal(updater.isoDateOf('2026-12-15T08:30:00Z'), '2026-12-15');
+  assert.equal(updater.isoDateOf(''), '');
+  assert.equal(updater.isoDateOf(null), '');
+  assert.equal(updater.versionLabel('0.16.0', '2026-12-14'), 'v0.16.0 · 2026-12-14');
+  assert.equal(updater.versionLabel('v0.16.0', '2026-12-14T00:00:00Z'), 'v0.16.0 · 2026-12-14');
+  assert.equal(updater.versionLabel('0.16.0', ''), 'v0.16.0', '无日期回退 v{version}');
+  assert.equal(updater.versionLabel('0.16.0', null), 'v0.16.0');
+  assert.equal(updater.versionLabel('', '2026-12-14'), '');
+
+  await updater.ensureStatus();
+  updater.renderAbout();
+  assert.equal(el('about-version').textContent, 'v0.16.0 · 2026-12-14');
+
+  updater.renderAbout(snapshot({ state: 'idle', currentVersion: '0.16.0', releaseDate: '' }));
+  assert.equal(el('about-version').textContent, 'v0.16.0', 'releaseDate 缺失时回退 v{version}');
+
+  // 发现新版本:标题带远端 pubDate 的 YYYY-MM-DD
+  const view = updater.aboutViewOf(snapshot({
+    state: 'available', update: update({ pubDate: '2026-12-15T08:30:00Z' }),
+  }));
+  assert.equal(view.box.title, '发现新版本 v0.12.3 · 2026-12-15');
+  const noDate = updater.aboutViewOf(snapshot({ state: 'available', update: update({ pubDate: null }) }));
+  assert.equal(noDate.box.title, '发现新版本 v0.12.3', '远端无 pubDate 时不拼多余分隔符');
+});
+
+test('openAbout:用 app:info 的 releaseDate 渲染 #about-version,并交给 updater 刷新', async () => {
+  const env = await createEnv({
+    handlers: {
+      'app:info': () => ({ version: '0.16.0', releaseDate: '2026-12-14', platform: 'macos' }),
+      'updater:status': () => snapshot({ state: 'idle', currentVersion: '0.16.0', releaseDate: '2026-12-14' }),
+    },
+  });
+  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
+  const openAboutSource = entrySource.match(/export async function openAbout\([\s\S]*?\n\}/)?.[0];
+  assert.ok(openAboutSource, 'entry.js 里找不到 openAbout()');
+  const opened = [];
+  const context = env.context;
+  context.$ = env.core.$;
+  context.api = env.core.api;
+  context.versionLabel = env.updater.versionLabel;
+  context.PLATFORM_LABEL = { darwin: 'macOS', macos: 'macOS', windows: 'Windows', linux: 'Linux' };
+  context.PLATFORM = 'darwin';
+  context.openModal = (selector) => { opened.push(selector); };
+  context.openUpdaterSection = async ({ checkUpdate }) => { opened.push(`updater:${checkUpdate}`); };
+  vm.runInContext(`${openAboutSource.replace(/^export /, '')}`, context);
+  await context.openAbout();
+  await flush();
+  assert.equal(env.el('about-version').textContent, 'v0.16.0 · 2026-12-14');
+  assert.equal(env.el('about-platform').textContent, 'macOS');
+  assert.deepEqual(opened, ['#modal-about', 'updater:false']);
+
+  // 无 releaseDate 回退 v{version};app:info 失败显示「未知」
+  env.context.api = async () => ({ version: '0.16.0', platform: 'linux' });
+  await context.openAbout();
+  await flush();
+  assert.equal(env.el('about-version').textContent, 'v0.16.0');
+  env.context.api = async () => { throw new Error('ipc down'); };
+  await context.openAbout();
+  await flush();
+  assert.equal(env.el('about-version').textContent, '未知');
 });
 
 test('interruptMessage:只列非 0 项;后端读锁失败(sessions<0)回退前端已连接会话数', async () => {
