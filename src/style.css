@@ -4641,7 +4641,8 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   padding-left: 4px; padding-right: 6px; padding-bottom: 4px;
   background: var(--panel); /* 滚动内容从按钮下方穿过时垫底,避免文字与按钮叠影 */
 }
-.keys-wrap { max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+/* 快捷键表格占满分区剩余高度(搜索栏与底栏之间),移除底部说明释放的垂直空间全部给表格 */
+.keys-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .keys-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
 .keys-table th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; color: var(--muted); padding: 7px 10px; border-bottom: 1px solid var(--border); }
 .keys-table td { padding: 6px 10px; border-bottom: 1px solid var(--table-divider); }

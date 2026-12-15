@@ -1357,14 +1357,46 @@ export function bindHelpTips() {
     active = null;
     tip.classList.remove('show');
   };
+  // 触发元素是否完整可见:先与所有溢出裁剪祖先(如 .settings-sec)求交集,
+  // 再用 elementFromPoint 校验中心与四边中点未被 sticky 预览/底栏等覆盖。
+  const triggerVisible = (trigger, rect, vw, vh) => {
+    let clip = { left: 0, top: 0, right: vw, bottom: vh };
+    for (let el = trigger.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+      const cs = getComputedStyle(el);
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+      const r = el.getBoundingClientRect();
+      clip = {
+        left: Math.max(clip.left, r.left),
+        top: Math.max(clip.top, r.top),
+        right: Math.min(clip.right, r.right),
+        bottom: Math.min(clip.bottom, r.bottom),
+      };
+    }
+    if (rect.left < clip.left - 0.5 || rect.right > clip.right + 0.5
+      || rect.top < clip.top - 0.5 || rect.bottom > clip.bottom + 0.5) return false;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const points = [
+      [cx, cy],
+      [cx, rect.top + 2], [cx, rect.bottom - 2],
+      [rect.left + 2, cy], [rect.right - 2, cy],
+    ];
+    for (const [x, y] of points) {
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !(hit === trigger || trigger.contains(hit))) return false;
+    }
+    return true;
+  };
   const place = (trigger) => {
     const rect = trigger.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    // 触发元素被滚出可视区/隐藏(含弹窗关闭)时直接收起,避免浮层停在视口边缘
-    if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
+    // 触发元素被滚出可视区/裁剪祖先/被 sticky 层遮挡/隐藏(含弹窗关闭)时直接收起,
+    // 避免浮层停在视口边缘或悬空盖在弹窗外的预览画面上
+    if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw
+      || !triggerVisible(trigger, rect, vw, vh)) {
       hide(trigger);
-      return;
+      return false;
     }
     // 先归零再测量尺寸(尺寸只由文本与视口宽度决定,与当前位置无关)
     tip.style.left = '0px';
@@ -1382,6 +1414,7 @@ export function bindHelpTips() {
     left = Math.max(MARGIN, Math.min(left, vw - MARGIN - tw));
     tip.style.left = `${Math.round(left)}px`;
     tip.style.top = `${Math.round(top)}px`;
+    return true;
   };
   const show = (trigger) => {
     if (!trigger || !trigger.isConnected) return;
@@ -1392,7 +1425,8 @@ export function bindHelpTips() {
       tip.textContent = text;
       tip.classList.remove('show');
     }
-    place(trigger);
+    // place() 在触发器不可见/被遮挡时会 hide() 并清空 active,此时不得再亮浮层(否则成僵尸)
+    if (!place(trigger)) return;
     tip.classList.add('show');
   };
   document.addEventListener('pointerover', (event) => {

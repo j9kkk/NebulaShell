@@ -176,6 +176,13 @@ test('#nb-tooltip 全局浮层样式与 .nb-help-tip 全局规则契约', () => 
   for (const dead of ['.settings-cloud-intro', '.settings-cloud-desc', '.settings-sec-cloud-foot', '.term-inline-hint', '.term-font-tip']) {
     assert.ok(!css.includes(dead), `已移除的常驻说明样式仍在:${dead}`);
   }
+  // 快捷键表格弹性占满剩余高度,不得写死 max-height 留出底栏死白
+  const keysWrapRule = css.match(/\.keys-wrap\s*\{([^}]*)\}/)?.[1] || '';
+  assert.ok(keysWrapRule, '缺少 .keys-wrap 规则');
+  assert.match(keysWrapRule, /flex:\s*1\s+1\s+auto/, '.keys-wrap 必须 flex 弹性占满剩余高度');
+  assert.match(keysWrapRule, /min-height:\s*0/, '.keys-wrap 必须 min-height:0 以在短视口收缩');
+  assert.match(keysWrapRule, /overflow:\s*auto/, '.keys-wrap 必须内部滚动');
+  assert.ok(!/max-height\s*:\s*420px/.test(keysWrapRule), '.keys-wrap 不得保留写死的 max-height:420px');
 });
 
 test('bindHelpTips 全局单实例初始化并在启动时接入', () => {
@@ -185,6 +192,11 @@ test('bindHelpTips 全局单实例初始化并在启动时接入', () => {
   assert.match(core, /document\.body\.appendChild\(tip\)/, '#nb-tooltip 必须挂到 body 以脱离滚动容器');
   assert.match(core, /getBoundingClientRect\(\)/, 'bindHelpTips 必须按触发元素 rect 定位');
   assert.match(core, /classList\.add\('show'\)/, 'bindHelpTips 必须切换浮层 show 态');
+  // place() 必须返回可见性布尔值,show() 仅在可见时才亮浮层,防止离屏触发留下僵尸浮层
+  assert.match(core, /if \(!place\(trigger\)\) return;/, 'show() 必须在 place() 判定不可见时直接返回');
+  assert.match(core, /const place = \(trigger\) => \{[\s\S]*?return true;[\s\S]*?\};/, 'place() 必须返回布尔值');
+  assert.match(core, /triggerVisible\(trigger, rect, vw, vh\)/, 'place() 必须校验裁剪祖先与遮挡');
+  assert.match(core, /document\.elementFromPoint\(/, 'triggerVisible 必须做 elementFromPoint 遮挡校验');
   for (const evt of ['pointerover', 'pointerout', 'focusin', 'focusout', 'scroll']) {
     assert.ok(core.includes(`'${evt}'`), `bindHelpTips 缺少 ${evt} 处理`);
   }

@@ -14,9 +14,12 @@
 // 3) 键盘:Shift+Tab 聚焦到提示图标时弹出说明并走全局 focus-visible 焦点环(2px solid / -2px),
 //    Tab 离开即收起;
 // 4) 滚动:终端分区滚到底部时最后一枚提示仍完整可见、不被 .settings-sec 或 sticky 预览/底栏裁切;
-//    浮层打开时滚动容器会跟随重算,触发图标滚出视口后自动收起;
+//    键盘聚焦同一触发器滚动时浮层跟随重算,滚出裁剪容器后自动收起;
+// 4b) 1440×960:聚焦被 .settings-sec 裁剪的容器外图标不弹浮层/不留僵尸浮层;滚动后触发器被
+//    容器顶边或 sticky 预览遮挡时浮层自动收起,不悬空在弹窗外/预览画面上;
 // 5) 边缘:800×600 视口下左侧(应用外观)与右侧(快捷键工具栏)提示自动夹在视口内不溢出;
-// 6) 5 分区暗/亮双主题稳定态截图(SHOT_DIR)+ 控制台零报错。
+// 6) 快捷键表格弹性占满剩余高度(底栏无死白,短视口无溢出);
+// 7) 5 分区暗/亮双主题稳定态截图(SHOT_DIR)+ 控制台零报错。
 //
 // 前置:npm run build:web
 // 用法:node e2e/settings-help-tips.browser.mjs          (SHOT_DIR=... 可指定截图目录)
@@ -269,7 +272,9 @@ async function main() {
       el.remove();
       return color;
     };
-    const trigger = document.querySelector('.nb-help-tip:hover');
+    const activeEl = document.activeElement;
+    const trigger = document.querySelector('.nb-help-tip:hover')
+      || (activeEl && activeEl.classList && activeEl.classList.contains('nb-help-tip') ? activeEl : null);
     const tr = trigger ? trigger.getBoundingClientRect() : null;
     const preview = document.querySelector('#term-preview-wrap');
     const modal = document.querySelector('#modal-settings');
@@ -442,10 +447,20 @@ async function main() {
     && bottomTip.parentBody && bottomTip.position === 'fixed'
     && bottomTip.zIndex > bottomTip.previewZ && bottomTip.zIndex > bottomTip.modalZ,
     bottomTip ? JSON.stringify({ rect: bottomTip.rect, trigger: bottomTip.triggerRect, z: bottomTip.zIndex, previewZ: bottomTip.previewZ }) : 'no tooltip');
-  // 打开状态下滚动 80px:浮层跟随重算(仍贴着触发图标且完整在视口内)
+  // 同一触发器键盘聚焦:滚动时浮层跟随重算,滚出裁剪容器后自动收起
+  await hideTip();
   await page.evaluate(() => {
     const sec = document.querySelector('#settings-sec-terminal');
-    sec.scrollTop = Math.max(0, sec.scrollTop - 80);
+    const tips = sec.querySelectorAll('.nb-help-tip');
+    sec.scrollTop = sec.scrollHeight;
+    tips[2].focus({ preventScroll: true });
+  });
+  await page.waitForSelector('#nb-tooltip.show', { timeout: 3000 });
+  await page.waitForTimeout(80);
+  const beforeScroll = await measureTooltip();
+  await page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-terminal');
+    sec.scrollTop = Math.max(0, sec.scrollTop - 30);
   });
   await page.waitForTimeout(140);
   const afterScroll = await measureTooltip();
@@ -453,20 +468,106 @@ async function main() {
     Math.abs(afterScroll.rect.top - (afterScroll.triggerRect.bottom + 6)) <= 2
     || Math.abs(afterScroll.rect.bottom - (afterScroll.triggerRect.top - 6)) <= 2
   );
-  check('浮层打开时滚动容器:跟随触发图标重算且仍在视口内',
-    afterScroll && afterScroll.show && inViewport(afterScroll) && nearTrigger,
-    afterScroll ? JSON.stringify({ rect: afterScroll.rect, trigger: afterScroll.triggerRect, show: afterScroll.show }) : 'no tooltip');
-  // 继续滚回顶部:触发图标滚出视口后浮层自动收起,不留孤儿浮层
+  const moved = beforeScroll && afterScroll && beforeScroll.triggerRect && afterScroll.triggerRect
+    && Math.abs(beforeScroll.triggerRect.top - afterScroll.triggerRect.top) > 10;
+  check('键盘聚焦提示图标时滚动容器:浮层跟随同一触发器重算且仍在视口内',
+    afterScroll && afterScroll.show && inViewport(afterScroll) && nearTrigger && moved,
+    afterScroll ? JSON.stringify({ rect: afterScroll.rect, trigger: afterScroll.triggerRect, moved }) : 'no tooltip');
+  // 继续滚回顶部:该触发器滚出裁剪容器后浮层自动收起,不留孤儿浮层
   await page.evaluate(() => {
     const sec = document.querySelector('#settings-sec-terminal');
     sec.scrollTop = 0;
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   });
   await page.waitForTimeout(160);
-  const afterTop = await page.evaluate(() => ({
+  const afterOut = await page.evaluate(() => ({
     show: document.querySelector('#nb-tooltip')?.classList.contains('show'),
     visibility: getComputedStyle(document.querySelector('#nb-tooltip')).visibility,
   }));
-  check('触发图标滚出视口后浮层自动收起', !afterTop.show && afterTop.visibility === 'hidden', JSON.stringify(afterTop));
+  check('触发图标滚出裁剪容器后浮层自动收起', !afterOut.show && afterOut.visibility === 'hidden', JSON.stringify(afterOut));
+
+  // ---- 3b. 1440×960:容器外聚焦无僵尸浮层 + 裁剪/粘性预览遮挡自动收起 ----
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.waitForTimeout(160);
+  await openSection('terminal');
+  await resetScroll('terminal');
+  const offscreenInfo = await page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-terminal');
+    const tips = sec.querySelectorAll('.nb-help-tip');
+    const last = tips[tips.length - 1];
+    const sr = sec.getBoundingClientRect();
+    const r = last.getBoundingClientRect();
+    last.focus({ preventScroll: true });
+    return {
+      clipped: r.top >= sr.bottom - 0.5 || r.bottom <= sr.top + 0.5,
+      triggerTop: Math.round(r.top), secBottom: Math.round(sr.bottom),
+    };
+  });
+  await page.waitForTimeout(120);
+  const offscreenRes = await page.evaluate(() => {
+    const tip = document.querySelector('#nb-tooltip');
+    return {
+      active: !!document.activeElement && document.activeElement.classList.contains('nb-help-tip'),
+      show: tip.classList.contains('show'),
+      visibility: getComputedStyle(tip).visibility,
+    };
+  });
+  check('1440×960 聚焦被容器裁剪的提示图标:不弹浮层、不留僵尸浮层',
+    offscreenInfo.clipped && offscreenRes.active && !offscreenRes.show && offscreenRes.visibility === 'hidden',
+    JSON.stringify({ ...offscreenInfo, ...offscreenRes }));
+  // 无僵尸:blur 离屏触发器后不得残留浮层(僵尸态 active=null 时 focusout 无法收起);
+  // 再聚焦可见图标能正常弹出、blur 即收起
+  await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); });
+  await page.mouse.move(3, 3);
+  await page.waitForTimeout(100);
+  const zombieAfterDismiss = await page.evaluate(() => ({
+    show: document.querySelector('#nb-tooltip').classList.contains('show'),
+  }));
+  await page.evaluate(() => {
+    document.querySelector('#settings-sec-terminal .nb-help-tip').focus({ preventScroll: true });
+  });
+  await page.waitForTimeout(150);
+  const reviveShow = await page.evaluate(() => document.querySelector('#nb-tooltip').classList.contains('show'));
+  await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); });
+  await page.waitForTimeout(100);
+  const reviveHide = await page.evaluate(() => document.querySelector('#nb-tooltip').classList.contains('show'));
+  check('离屏聚焦后状态机干净:blur 无残留、可见图标可正常弹出、blur 即收起',
+    !zombieAfterDismiss.show && reviveShow && !reviveHide,
+    JSON.stringify({ zombieAfterDismiss, reviveShow, reviveHide }));
+
+  // 聚焦「应用外观」后把分区滚到 sticky 预览/容器顶边遮挡处:浮层必须收起,不得盖在预览画面上
+  await resetScroll('terminal');
+  await page.evaluate(() => {
+    document.querySelector('#settings-sec-terminal .nb-help-tip').focus({ preventScroll: true });
+  });
+  await page.waitForSelector('#nb-tooltip.show', { timeout: 3000 });
+  await page.evaluate(() => {
+    document.querySelector('#settings-sec-terminal').scrollTop = 180;
+  });
+  await page.waitForTimeout(160);
+  const occluded = await page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-terminal');
+    const tipBtn = sec.querySelector('.nb-help-tip');
+    const tip = document.querySelector('#nb-tooltip');
+    const r = tipBtn.getBoundingClientRect();
+    const sr = sec.getBoundingClientRect();
+    const preview = document.querySelector('#term-preview-wrap').getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const covered = !(hit === tipBtn || tipBtn.contains(hit));
+    const clipped = r.top < sr.top - 0.5 || r.bottom > sr.bottom + 0.5;
+    return {
+      show: tip.classList.contains('show'),
+      visibility: getComputedStyle(tip).visibility,
+      covered, clipped,
+      trigger: { top: Math.round(r.top), bottom: Math.round(r.bottom) },
+      preview: { top: Math.round(preview.top), bottom: Math.round(preview.bottom) },
+      scrollTop: sec.scrollTop,
+    };
+  });
+  check('1440×960 滚动后被容器/粘性预览遮挡的触发器:浮层自动收起且不悬空在弹窗外',
+    (occluded.covered || occluded.clipped) && !occluded.show && occluded.visibility === 'hidden',
+    JSON.stringify(occluded));
+  await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); });
 
   // ---- 4. 视口边缘避让:左/右夹紧 ----
   await page.setViewportSize({ width: 800, height: 600 });
@@ -513,11 +614,48 @@ async function main() {
   await snap('edge-right-keys');
   await hideTip();
 
+  const measureKeysLayout = () => page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-keys');
+    const wrap = sec.querySelector('.keys-wrap');
+    const actions = sec.querySelector('.modal-actions');
+    const table = sec.querySelector('.keys-table');
+    const wr = wrap.getBoundingClientRect();
+    const ar = actions.getBoundingClientRect();
+    const sr = sec.getBoundingClientRect();
+    return {
+      gap: Math.round((ar.top - wr.bottom) * 10) / 10,
+      wrapH: Math.round(wr.height * 10) / 10,
+      wrapClientH: wrap.clientHeight,
+      wrapScrollH: wrap.scrollHeight,
+      tableScrollH: table.scrollHeight,
+      secOverflow: sec.scrollHeight - sec.clientHeight,
+      actionsBottom: Math.round(ar.bottom), secBottom: Math.round(sr.bottom),
+      secH: Math.round(sr.height),
+    };
+  });
+  // 800×600 短视口:表格弹性收缩、内部滚动,分区不溢出、底栏贴底无死白
+  const keysShort = await measureKeysLayout();
+  check('800×600 快捷键分区:表格弹性收缩占满剩余高度、分区无溢出',
+    keysShort.gap >= -0.5 && keysShort.gap <= 2 && keysShort.wrapH >= 100
+    && keysShort.wrapScrollH > keysShort.wrapClientH && keysShort.secOverflow <= 1
+    && keysShort.actionsBottom <= keysShort.secBottom + 1,
+    JSON.stringify(keysShort));
+
   // 回默认视口并确认浮层仍只有单实例
   await page.setViewportSize({ width: 980, height: 720 });
   await page.waitForTimeout(120);
   const instances = await page.evaluate(() => document.querySelectorAll('#nb-tooltip').length);
   check('全局单实例 #nb-tooltip', instances === 1, `count=${instances}`);
+
+  // ---- 4b. 快捷键表格弹性占满移除说明后释放的垂直空间(不再写死 420px 上限) ----
+  await openSection('keys');
+  await resetScroll('keys');
+  const keysLayout = await measureKeysLayout();
+  check('980×720 快捷键表格弹性占满剩余高度:底栏无死白、表格内部滚动、分区不溢出',
+    keysLayout.gap >= -0.5 && keysLayout.gap <= 2 && keysLayout.wrapH > 420
+    && keysLayout.wrapScrollH > keysLayout.wrapClientH && keysLayout.secOverflow <= 1
+    && keysLayout.actionsBottom <= keysLayout.secBottom + 1,
+    JSON.stringify(keysLayout));
 
   // ---- 5. 控制台干净 ----
   const realErrors = pageErrors.filter((e) => !/favicon|net::ERR_FILE/.test(e));
