@@ -3036,12 +3036,14 @@ async function main() {
     return evalJs(`return [...document.querySelectorAll('.term-pane.file-pane')[0].querySelectorAll('.file-row.selected')].map((r) => r.dataset.name).join(',')`);
   };
   await pickRow(0, {});
-  const afterCmd = await pickRow(1, { metaKey: true });
+  // OS 原生修饰键:macOS 只认 Cmd(metaKey),Windows/Linux 只认 Ctrl(ctrlKey)
+  const selMod = await evalJs(`return window.nebula.platform === 'darwin' ? 'metaKey' : 'ctrlKey'`);
+  const afterCmd = await pickRow(1, { [selMod]: true });
   const afterShift = await pickRow(2, { shiftKey: true });
   const rowCount = await evalJs(`return document.querySelectorAll('.term-pane.file-pane')[0].querySelectorAll('.file-row').length`);
   const sel = { afterCmd, afterShift, count: rowCount };
-  // 语义:单击=单选锚点0;⌘点1=追加(锚点→1);Shift点2=区间[锚点1,2]
-  check('FM7a 多选语义:单击单选/⌘追加/Shift 区间',
+  // 语义:单击=单选锚点0;OS Mod 点1=追加(锚点→1);Shift 点2=区间[锚点1,2]
+  check('FM7a 多选语义:单击单选/OS Mod 追加/Shift 区间',
     rowCount >= 4 && afterCmd === 'data,srcdir' && afterShift === 'srcdir,README.md',
     JSON.stringify({ afterCmd, afterShift, rowCount }));
 

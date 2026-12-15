@@ -1288,6 +1288,34 @@ pub async fn nebula_invoke(
             )
             .await
         }
+        "sftp:statMeta" => {
+            let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
+            if sid.is_empty() {
+                return err_msg("缺少会话 ID");
+            }
+            let paths: Vec<String> = payload["paths"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                return ok(json!({ "entries": [] }));
+            }
+            crate::sftp::stat_meta(&state.ssh, &sid, &paths).await
+        }
+        "sftp:dirSize" => {
+            let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
+            if sid.is_empty() {
+                return err_msg("缺少会话 ID");
+            }
+            let path = payload["path"].as_str().unwrap_or("");
+            crate::sftp::dir_size(&state.ssh, &sid, path)
+                .await
+                .map(|bytes| json!({ "bytes": bytes }))
+        }
         "sftp:mkdir" => {
             sftp_op(
                 &state,

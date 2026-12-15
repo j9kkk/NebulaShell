@@ -90,8 +90,9 @@ class Element {
   showModal() {}
 }
 
-async function harness(moduleName, { invoke = async () => [], write = async () => true, confirm = async () => true, trusted = async () => ({ ok: true }) } = {}) {
+async function harness(moduleName, { invoke = async () => [], write = async () => true, confirm = async () => true, trusted = async () => ({ ok: true }), platform = 'linux' } = {}) {
   const toasts = [];
+  const ctxMenus = [];
   const elements = new Map();
   const $ = (selector) => {
     if (!elements.has(selector)) elements.set(selector, new Element());
@@ -149,10 +150,10 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
         sheet.dismiss = () => finish(cancelPolicy);
         document.body.appendChild(sheet);
       }),
-      showCtxMenu: () => {}, bindMenuButton: (button, items) => { button._menuItems = items; }, makeDraggable: () => {}, openModal: () => {}, closeModal: () => {},
+      showCtxMenu: (x, y, items) => { ctxMenus.push(items); }, bindMenuButton: (button, items) => { button._menuItems = items; }, makeDraggable: () => {}, openModal: () => {}, closeModal: () => {},
       setModalDismissHandler: (element, handler) => { element.dismiss = handler; },
       hasOpenModal: () => false, stripFpMark: (s) => String(s || '').replace(/\[NB-FP [^\]]+\]/, '').trim(),
-      applyAccelTitles: () => {} },
+      applyAccelTitles: () => {}, PLATFORM: platform },
     './overlay-manager.js': { openOverlay: () => {}, closeOverlay: () => {}, closeAllOverlays: () => {}, closeOverlayGroup: () => {}, isOverlayOpen: () => false },
     './hosts.js': { escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;') },
     // SVG 图标注册表:vm 桩给最小实现(占位 svg 串),测试只断言结构不断言图形
@@ -244,7 +245,7 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     tab.activePaneId = pane.id;
     return pane;
   };
-  return { module: module.namespace, state, $, calls, events, connect, mkPane, document, toasts, Element: ElementClass };
+  return { module: module.namespace, state, $, calls, events, connect, mkPane, document, toasts, ctxMenus, Element: ElementClass };
 }
 
 const deferred = () => {
@@ -668,7 +669,7 @@ test('forward runtime state shows actual ephemeral address, treats stopped objec
   assert.match(h.module.forwardRuntimeView(rule, true).address, /实际端口未知/);
 });
 
-test('multi-select: click/cmd/shift semantics and selection survives refresh intersection', async () => {
+test('multi-select: OS-strict Mod/Cmd click, shift range, append range and refresh intersection', async () => {
   const h = await harness('sftp', { invoke: async (channel, payload) => {
     if (channel === 'sftp:list') return { path: payload.path, entries: payload.path === '/d' ? [{ name: 'a.txt', dir: false, size: 1 }, { name: 'b.txt', dir: false, size: 2 }, { name: 'c', dir: true, size: 0 }] : [{ name: 'a.txt', dir: false, size: 1 }, { name: 'c', dir: true, size: 0 }] };
     return [];
@@ -678,16 +679,29 @@ test('multi-select: click/cmd/shift semantics and selection survives refresh int
   // 单击 = 单选,锚点更新
   h.module.selectEntries(pane, pane.entries[0], 0, {});
   assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt']));
-  // ⌘ 点第三项 = 追加
+  // Linux 上 Win/⌘(metaKey) 不触发多选;只有 ctrlKey 才是 OS 修饰键
   h.module.selectEntries(pane, pane.entries[2], 2, { metaKey: true });
-  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt', 'c']));
-  // Shift 从锚点(⌘ 点选后为 2)到 1 = 区间 [b.txt, c]
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['c']), 'Linux 忽略 metaKey');
+  h.module.selectEntries(pane, pane.entries[0], 0, { ctrlKey: true });
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['c', 'a.txt']));
+  // Ctrl 点已选项 = 取消该选中
+  h.module.selectEntries(pane, pane.entries[0], 0, { ctrlKey: true });
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['c']));
+  // Shift 从锚点(0)到 1 = 区间 [a.txt, b.txt],Ctrl+Shift 追加区间
   h.module.selectEntries(pane, pane.entries[1], 1, { shiftKey: true });
-  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt', 'c']));
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt', 'b.txt']));
+  h.module.selectEntries(pane, pane.entries[0], 0, { ctrlKey: true });
+  h.module.selectEntries(pane, pane.entries[1], 1, { shiftKey: true, ctrlKey: true });
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt', 'a.txt']));
   // 无修饰单击重置单选并把锚点移到该项;再 Shift 即从新锚点取区间
   h.module.selectEntries(pane, pane.entries[0], 0, {});
   h.module.selectEntries(pane, pane.entries[1], 1, { shiftKey: true });
   assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt', 'b.txt']));
+  // Esc / 点空白走 clearFileSelection 清空并复位锚点/游标
+  h.module.clearFileSelection(pane);
+  assert.equal(pane.selectedNames.length, 0);
+  assert.equal(pane.anchorIdx, null);
+  assert.equal(pane.cursorIdx, null);
   // 全选 + 刷新交集:目录响应里没有 b.txt,选中集收缩
   h.module.selectAllEntries(pane);
   assert.equal(pane.selectedNames.length, 3);
@@ -695,22 +709,47 @@ test('multi-select: click/cmd/shift semantics and selection survives refresh int
   assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt', 'c']));
 });
 
-test('invertSelection swaps selection against current entries', async () => {
-  const h = await harness('sftp', { invoke: async () => [] });
+test('multi-select: macOS only honors Cmd(metaKey) and ignores Ctrl', async () => {
+  const h = await harness('sftp', { platform: 'darwin', invoke: async () => [] });
   h.connect('a', '/d');
   const pane = h.mkPane('a', { cwd: '/d' });
   pane.entries = [{ name: 'a.txt' }, { name: 'b.txt' }, { name: 'c' }];
-  // 部分选中 → 反选 = 补集(保持 entries 顺序)
   h.module.selectEntries(pane, pane.entries[0], 0, {});
-  h.module.invertSelection(pane);
-  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt', 'c']));
-  // 全选 → 反选 = 清空
-  h.module.selectAllEntries(pane);
-  h.module.invertSelection(pane);
-  assert.equal(pane.selectedNames.length, 0);
-  // 空选 → 反选 = 全选
-  h.module.invertSelection(pane);
-  assert.equal(pane.selectedNames.length, 3);
+  h.module.selectEntries(pane, pane.entries[2], 2, { ctrlKey: true });
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['c']), 'macOS 忽略 ctrlKey');
+  h.module.selectEntries(pane, pane.entries[0], 0, { metaKey: true });
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['c', 'a.txt']));
+});
+
+test('keyboard selection: arrows move, Shift+arrow extends from anchor, no wrap out of range', async () => {
+  const h = await harness('sftp', { invoke: async () => [] });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  pane.entries = [{ name: 'a.txt' }, { name: 'b.txt' }, { name: 'c.txt' }];
+  h.module.clearFileSelection(pane);
+  // 无选中按 ↓ = 第一项
+  h.module.moveFileSelection(pane, 1, false);
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt']));
+  assert.equal(pane.cursorIdx, 0);
+  assert.equal(pane.anchorIdx, 0);
+  // ↓ 移动单选
+  h.module.moveFileSelection(pane, 1, false);
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt']));
+  // Shift+↓ 从锚点(1)扩到 2
+  h.module.moveFileSelection(pane, 1, true);
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt', 'c.txt']));
+  // 越界不滚出列表
+  h.module.moveFileSelection(pane, 1, true);
+  assert.equal(pane.cursorIdx, 2);
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt', 'c.txt']));
+  // Shift+↑ 收回
+  h.module.moveFileSelection(pane, -1, true);
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['b.txt']));
+  // ↑ 到 0 后继续 ↑ 停在第一项
+  h.module.moveFileSelection(pane, -1, false);
+  h.module.moveFileSelection(pane, -1, false);
+  assert.equal(JSON.stringify(pane.selectedNames), JSON.stringify(['a.txt']));
+  assert.equal(pane.cursorIdx, 0);
 });
 
 test('同目录重绘保住 .file-list 滚动位置:选中/后台刷新不回顶部,换目录才归零', async () => {
@@ -734,8 +773,8 @@ test('同目录重绘保住 .file-list 滚动位置:选中/后台刷新不回顶
   h.module.selectAllEntries(pane);
   assert.equal(box.scrollTop, 240, '全选后滚动位置不变');
   assert.equal(rows().filter((r) => r.classes.has('selected')).length, entries.length);
-  h.module.invertSelection(pane);
-  assert.equal(box.scrollTop, 240, '反选后滚动位置不变');
+  h.module.clearFileSelection(pane);
+  assert.equal(box.scrollTop, 240, '清空选中后滚动位置不变');
   assert.equal(rows().filter((r) => r.classes.has('selected')).length, 0);
 
   // 同目录强制刷新(刷新按钮/写操作后):写占位符会清空行,重绘后仍要还原
@@ -762,13 +801,13 @@ test('SFTP .fp-more 宽/窄屏互斥:菜单项与可见工具栏按钮交集严�
     .filter(([sel]) => pane.el.elements.get(sel).getClientRects().length) 
     .map(([, label]) => label);
   const overlap = (menu, visible) => menu.filter((label) => visible.includes(label));
-  // 宽屏:工具栏全展开 → ⋯ 只剩工具按钮之外的「反选」,与可见按钮零交集
-  assert.deepEqual(menuLabels(), ['反选'], '宽屏 ⋯ 只保留「反选」');
+  // 宽屏:工具栏全展开 → 无可折叠项,⋯ 菜单为空(按钮由容器查询自动隐藏)
+  assert.deepEqual(menuLabels(), [], '宽屏 ⋯ 不得留空菜单项');
   assert.deepEqual(visibleLabels(), ['前进', '新建文件夹', '全选']);
   assert.deepEqual(overlap(menuLabels(), visibleLabels()), []);
-  // 窄屏:低频按钮被折进 ⋯ → 菜单补齐这三项,仍与可见按钮零交集
+  // 窄屏:低频按钮被折进 ⋯ → 菜单只补齐这三项(已移除「反选」),仍与可见按钮零交集
   for (const [sel] of toolbar) pane.el.elements.get(sel).visible = false;
-  assert.deepEqual(menuLabels(), ['前进', '新建文件夹', '全选', '反选'], '窄屏 ⋯ 补齐折叠项');
+  assert.deepEqual(menuLabels(), ['前进', '新建文件夹', '全选'], '窄屏 ⋯ 补齐折叠项');
   for (const [sel] of toolbar) {
     assert.equal(pane.el.elements.get(sel).getClientRects().length, 0, `${sel} 窄屏必须折叠`);
   }
@@ -777,6 +816,148 @@ test('SFTP .fp-more 宽/窄屏互斥:菜单项与可见工具栏按钮交集严�
   // 全选态:同一位置的文案切换为「全不选」,仍不与可见按钮重叠
   pane.selectedNames = pane.entries.map((entry) => entry.name);
   assert.ok(menuLabels().includes('全不选'), '已全选时 ⋯ 内该项显示「全不选」');
+  pane.selectedNames = [];
+});
+
+test('file list: sticky header, perms column and non-blocking statMeta backfill of ctime/owner', async () => {
+  const meta = deferred();
+  const entries = [
+    { name: 'a.txt', dir: false, size: 1536, mtime: 1700000000000, mode: 0o100644, perms: '-rw-r--r--' },
+    { name: 'docs', dir: true, size: 0, mtime: 1700000000000, mode: 0o040755, perms: 'drwxr-xr-x' },
+  ];
+  const h = await harness('sftp', { invoke: async (channel, payload) => {
+    if (channel === 'sftp:list') return { path: payload.path, entries };
+    if (channel === 'sftp:statMeta') return meta.promise;
+    return [];
+  } });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  await h.module.loadFileDir(pane, '/d');
+  assert.equal(pane.cwd, '/d', '首屏不等待 statMeta 即可提交目录');
+  const box = pane.el.querySelector('.file-list');
+  const head = box.children.find((c) => c.classes.has('file-head'));
+  assert.ok(head, '列表必须有表头');
+  assert.match(head.innerHTML, /名称/);
+  assert.match(head.innerHTML, /权限/);
+  assert.match(head.innerHTML, /大小/);
+  assert.match(head.innerHTML, /创建时间/);
+  assert.match(head.innerHTML, /修改时间/);
+  const rows = box.children.filter((c) => c.classes.has('file-row') && typeof c.dataset.name === 'string');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].querySelector('.f-perm').textContent, '-rw-r--r--');
+  assert.equal(rows[1].querySelector('.f-perm').textContent, 'drwxr-xr-x');
+  assert.equal(rows[0].querySelector('.f-ctime').textContent, '—', '未回填前创建时间显示 —');
+  assert.match(rows[0].title, /权限 -rw-r--r-- \(0644\)/);
+  assert.match(rows[0].title, /属主 —/);
+  assert.match(rows[0].title, /创建时间 —/);
+  assert.match(rows[0].title, /修改时间 /);
+  assert.match(rows[1].title, /权限 drwxr-xr-x \(0755\)/);
+  const metaCall = h.calls.find((c) => c.channel === 'sftp:statMeta');
+  assert.ok(metaCall, '应异步发起批量 statMeta');
+  assert.equal(metaCall.payload.sessionId, 'a');
+  assert.deepEqual(metaCall.payload.paths, ['/d/a.txt', '/d/docs']);
+  meta.resolve({ entries: [
+    { path: '/d/a.txt', btime: 1600000000000, owner: 'alice:staff' },
+    { path: '/d/docs', btime: null, owner: 'root:root' },
+  ] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.notEqual(rows[0].querySelector('.f-ctime').textContent, '—', '创建时间应回填');
+  assert.match(rows[0].title, /属主 alice:staff/);
+  assert.match(rows[0].title, /创建时间 /);
+  assert.equal(rows[1].querySelector('.f-ctime').textContent, '—', 'btime=0/null 仍显示 —');
+  assert.match(rows[1].title, /属主 root:root/);
+});
+
+test('file list: statMeta failure/unsupported degrades to — without toast or blocking', async () => {
+  const h = await harness('sftp', { invoke: async (channel, payload) => {
+    if (channel === 'sftp:list') return { path: payload.path, entries: [{ name: 'a.txt', dir: false, size: 1, mtime: 1, mode: 0o100644, perms: '-rw-r--r--' }] };
+    if (channel === 'sftp:statMeta') throw new Error('exec not allowed');
+    return [];
+  } });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  await h.module.loadFileDir(pane, '/d');
+  await new Promise((r) => setTimeout(r, 0));
+  const box = pane.el.querySelector('.file-list');
+  const row = box.children.find((c) => c.classes.has('file-row') && c.dataset.name === 'a.txt');
+  assert.equal(row.querySelector('.f-ctime').textContent, '—');
+  assert.match(row.title, /属主 —/);
+  assert.equal(h.toasts.length, 0, '元信息降级不得弹错');
+});
+
+test('viewDirSize: folder only, in-place 计算中…, cached by cwd+name, toast exact bytes', async () => {
+  const req = deferred();
+  const dir = { name: 'docs', dir: true, size: 0, mtime: 1, mode: 0o040755, perms: 'drwxr-xr-x' };
+  const file = { name: 'a.txt', dir: false, size: 12, mtime: 1, mode: 0o100644, perms: '-rw-r--r--' };
+  const h = await harness('sftp', { invoke: async (channel, payload) => {
+    if (channel === 'sftp:list') return { path: '/d', entries: [dir, file] };
+    if (channel === 'sftp:statMeta') return { entries: [] };
+    if (channel === 'sftp:dirSize') return req.promise;
+    return [];
+  } });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  await h.module.loadFileDir(pane, '/d');
+  const box = pane.el.querySelector('.file-list');
+  const rowOf = (name) => box.children.find((c) => c.classes.has('file-row') && c.dataset.name === name);
+  assert.equal(rowOf('docs').querySelector('.f-size').textContent, '', '文件夹未计算前大小为空');
+  const pending = h.module.viewDirSize(dir, pane);
+  assert.equal(rowOf('docs').querySelector('.f-size').textContent, '计算中…');
+  const sizeCall = h.calls.find((c) => c.channel === 'sftp:dirSize');
+  assert.ok(sizeCall);
+  assert.equal(sizeCall.payload.sessionId, 'a');
+  assert.equal(sizeCall.payload.path, '/d/docs');
+  req.resolve({ bytes: 123456789 });
+  assert.equal(await pending, 123456789);
+  assert.equal(rowOf('docs').querySelector('.f-size').textContent, format.fmtSize(123456789));
+  assert.match(rowOf('docs').title, /123456789 字节/);
+  assert.ok(h.toasts.some(([msg, kind]) => msg.includes('123456789') && msg.includes('字节') && kind === 'success'));
+  // 第二次直接用 cwd+name 缓存,不再发 dirSize 请求
+  const before = h.calls.filter((c) => c.channel === 'sftp:dirSize').length;
+  await h.module.viewDirSize(dir, pane);
+  assert.equal(h.calls.filter((c) => c.channel === 'sftp:dirSize').length, before);
+  // 普通文件不走目录大小
+  assert.equal(await h.module.viewDirSize(file, pane), null);
+});
+
+test('context menu: 查看大小 only for folder targets (single or multi all-folders), no 反选 anywhere', async () => {
+  const entries = [
+    { name: 'docs', dir: true, size: 0, mode: 0o040755, perms: 'drwxr-xr-x' },
+    { name: 'src', dir: true, size: 0, mode: 0o040755, perms: 'drwxr-xr-x' },
+    { name: 'a.txt', dir: false, size: 12, mode: 0o100644, perms: '-rw-r--r--' },
+  ];
+  const h = await harness('sftp', { invoke: async (channel, payload) => {
+    if (channel === 'sftp:list') return { path: '/d', entries };
+    if (channel === 'sftp:statMeta') return { entries: [] };
+    return [];
+  } });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  await h.module.loadFileDir(pane, '/d');
+  const labelsOf = (menu) => menu.filter((x) => typeof x === 'object').map((x) => x.label);
+  // 普通文件:无「查看大小」
+  h.module.selectEntries(pane, entries[2], 2, {});
+  h.module.openFileCtxMenu(10, 10, entries[2], pane);
+  let labels = labelsOf(h.ctxMenus.at(-1));
+  assert.ok(!labels.includes('查看大小'), '普通文件不显示查看大小');
+  assert.ok(labels.includes('权限…'));
+  // 单个文件夹:显示「查看大小」
+  h.module.selectEntries(pane, entries[0], 0, {});
+  h.module.openFileCtxMenu(10, 10, entries[0], pane);
+  labels = labelsOf(h.ctxMenus.at(-1));
+  assert.ok(labels.includes('查看大小'), '文件夹显示查看大小');
+  // 多选纯文件夹(含右键目标):显示带数量的「查看大小」
+  pane.selectedNames = ['docs', 'src'];
+  h.module.openFileCtxMenu(10, 10, entries[1], pane);
+  labels = labelsOf(h.ctxMenus.at(-1));
+  assert.ok(labels.includes('查看大小(2 项)'));
+  // 多选混合(文件夹+文件):不显示
+  pane.selectedNames = ['docs', 'a.txt'];
+  h.module.openFileCtxMenu(10, 10, entries[0], pane);
+  labels = labelsOf(h.ctxMenus.at(-1));
+  assert.ok(!labels.some((l) => l.startsWith('查看大小')));
+  // 全菜单均无「反选」
+  for (const menu of h.ctxMenus) assert.ok(!labelsOf(menu).includes('反选'));
 });
 
 test('multi-download routes single files to save dialog and batches to folder picker', async () => {

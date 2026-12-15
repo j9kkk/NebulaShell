@@ -5905,16 +5905,38 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 .file-path:focus { outline: none; box-shadow: none; border-color: var(--border); color: var(--text); background: var(--bg); }
 .file-path:disabled { opacity: 0.55; }
 .file-list { flex: 1; overflow: auto; min-height: 0; }
+/* 表头与行共用同一套 .f-* 列宽与间距;表头吸顶并盖住滚动行,窄窗格按容器
+   查询有序折叠次要列(创建时间 → 权限 → 修改时间)。 */
+.file-head {
+  position: sticky; top: 0; z-index: var(--z-base); display: flex; flex: none; align-items: center; gap: 8px;
+  padding: 4px 10px; background: var(--panel, var(--bg2)); border-bottom: 1px solid var(--border-subtle);
+  color: var(--muted); font-size: var(--fs-xs); cursor: default;
+}
+.file-head .f-ic { flex: none; width: 14px; height: 14px; }
+.file-head .f-name, .file-head .f-perm, .file-head .f-size, .file-head .f-ctime, .file-head .f-mtime { white-space: nowrap; }
+.file-head .f-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.file-head .f-perm { flex: none; width: 96px; text-align: left; }
+.file-head .f-size { flex: none; width: 64px; text-align: right; }
+.file-head .f-ctime, .file-head .f-mtime { flex: none; width: 84px; text-align: right; font-variant-numeric: tabular-nums; }
 .file-row { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: var(--fs-md); cursor: pointer; color: var(--text); }
 .file-row:hover { background: var(--hover-bg); }
 .file-row.selected { background: var(--active-bg); }
-.file-row .f-ic { display: inline-flex; align-items: center; flex: none; color: var(--accent2); }
-.file-row .f-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file-row .f-size, .file-row .f-mtime { color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
-/* 大小 / 修改时间是定宽右对齐的两列(等宽数字),各行上下对齐;窄窗格先收起时间列 */
-.file-row .f-size { flex: none; width: 64px; text-align: right; }
-.file-row .f-mtime { flex: none; width: 84px; text-align: right; font-variant-numeric: tabular-nums; }
-@container (max-width: 360px) { .file-row .f-mtime { display: none; } }
+.file-row .f-ic { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; color: var(--accent2); }
+.file-row .f-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-row .f-perm, .file-row .f-size, .file-row .f-ctime, .file-row .f-mtime { color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
+.file-row .f-perm { flex: none; width: 96px; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); }
+/* 大小 / 创建时间 / 修改时间是定宽右对齐的列(等宽数字),各行上下对齐 */
+.file-row .f-size { flex: none; width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
+.file-row .f-ctime, .file-row .f-mtime { flex: none; width: 84px; text-align: right; font-variant-numeric: tabular-nums; }
+@container (max-width: 620px) {
+  .file-head .f-ctime, .file-row .f-ctime { display: none; }
+}
+@container (max-width: 480px) {
+  .file-head .f-perm, .file-row .f-perm { display: none; }
+}
+@container (max-width: 360px) {
+  .file-head .f-mtime, .file-row .f-mtime { display: none; }
+}
 .file-empty { color: var(--muted); text-align: center; padding: 24px 10px; font-size: var(--fs-sm); }
 
 /* 文件分屏:布局树里的普通窗格(.term-pane 契约),内容纵向排布。
@@ -5935,7 +5957,8 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 /* 文件分屏的 ✕⤢ 在文件工具栏行尾、常显(悬浮在右上角会盖住窄窗格里的工具按钮) */
 .file-toolbar .pane-toolbar { position: static; flex: none; margin-left: auto; gap: 4px; pointer-events: auto; }
 .file-toolbar .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
-.file-toolbar .fp-more { display: inline-flex; }
+/* 宽窗格工具栏全展开(无折叠项)时自动隐藏 ⋯,避免空菜单;窄窗格容器查询再放出 */
+.file-toolbar .fp-more { display: none; }
 /* 书签 ★:当前目录已收藏时实心 */
 .file-toolbar .fp-bookmark.marked { color: var(--warn); }
 .file-toolbar .fp-bookmark.marked svg { fill: currentColor; }
@@ -5956,6 +5979,7 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
   .file-toolbar .btn.icon,
   .file-toolbar .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { --ctl-h: 26px; width: 26px; min-width: 26px; height: 26px; }
   .file-toolbar :is(.file-pane-badge, .fp-mkdir, .fp-selectall, .file-toolbar-hint) { display: none; }
+  .file-toolbar .fp-more { display: inline-flex; }
 }
 @container (max-width: 330px) {
   .file-toolbar .fp-forward { display: none; }
