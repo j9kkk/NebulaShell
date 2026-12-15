@@ -81,19 +81,21 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
   }, { context });
 
   const ai = new vm.SyntheticModule([
-    'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn',
+    'activeAiThread', 'aiRequest', 'aiSend', 'aiStickScroll', 'appendLiveNote',
+    'appendLiveThinking', 'appendToThreadView', 'beginAiTurn',
     'clearBubbleState', 'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf',
     'recordAgentEditWritten', 'recordAgentToolStep', 'recordThreadEntry',
-    'mountAgentStep', 'refreshLiveSteps',
+    'mountAgentStep', 'refreshLiveSteps', 'setTurnScope',
     'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage',
     'scheduleThreadPersist', 'setAiBusy', 'threadBusy', 'trimAiHistory',
   ], function () {
     this.setExport('activeAiThread', () => thread);
     for (const name of [
-      'aiRequest', 'aiSend', 'aiStickScroll', 'appendToThreadView', 'beginAiTurn', 'clearBubbleState',
+      'aiRequest', 'aiSend', 'aiStickScroll', 'appendLiveNote', 'appendLiveThinking',
+      'appendToThreadView', 'beginAiTurn', 'clearBubbleState',
       'endAiTurn', 'focusAiInput', 'markBubblePending', 'messageEntryOf', 'recordAgentEditWritten',
       'recordAgentToolStep', 'recordThreadEntry',
-      'mountAgentStep', 'refreshLiveSteps',
+      'mountAgentStep', 'refreshLiveSteps', 'setTurnScope',
       'refreshThreadScopeChips', 'refreshThreadUi', 'renderAiMessage', 'scheduleThreadPersist',
       'setAiBusy', 'threadBusy', 'trimAiHistory',
     ]) this.setExport(name, () => {});

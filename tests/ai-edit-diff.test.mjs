@@ -129,7 +129,9 @@ class El {
 
 async function setup(extra = {}) {
   const container = new El('div');
-  const els = new Map();
+  const anchor = new El('div');
+  anchor.className = 'ai-confirm-anchor hidden';
+  const els = new Map([['#ai-confirm-anchor', anchor]]);
   const doc = {
     activeElement: null,
     createElement: (tag) => new El(tag),
@@ -177,7 +179,7 @@ async function setup(extra = {}) {
   }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
   await ui.evaluate();
   const adapter = ui.namespace.createAgentAdapter({ mount: (node) => container.append(node), ...extra });
-  return { adapter, container, els, ui };
+  return { adapter, container, anchor, els, ui };
 }
 
 const editStep = (id, path = '/etc/nginx/nginx.conf') => ({
@@ -219,7 +221,7 @@ test('步骤头路径中间省略：目录可省略，文件名完整保留', as
 });
 
 test('Diff 审阅卡：行号红删绿增 + 权限/.bak 声明 + 确认写入/跳过', async () => {
-  const { adapter, container } = await setup();
+  const { adapter, container, anchor } = await setup();
   const s = editStep('e2');
   adapter.stepStart(s);
   const pending = adapter.requestDiffConfirm({
@@ -227,10 +229,10 @@ test('Diff 审阅卡：行号红删绿增 + 权限/.bak 声明 + 确认写入/�
     step: s,
     scopeHosts: [{ name: 'prod-web-01', tags: ['prod'], username: 'root' }],
   });
-  const card = container.querySelector('.ai-confirm-diff');
-  assert.ok(card, '必须渲染 .ai-confirm-diff');
+  const card = anchor.querySelector('.ai-confirm-diff');
+  assert.ok(card, '必须把 .ai-confirm-diff 挂到底部锚定槽');
   assert.equal(container.querySelector('.ai-step').dataset.confirm, 'true');
-  const lines = container.querySelectorAll('.diff-line');
+  const lines = anchor.querySelectorAll('.diff-line');
   assert.equal(lines.length, 2);
   assert.ok(lines[0].className.includes('del'));
   assert.ok(lines[1].className.includes('add'));
@@ -242,8 +244,8 @@ test('Diff 审阅卡：行号红删绿增 + 权限/.bak 声明 + 确认写入/�
   const sha = card.querySelector('.ai-confirm-meta-sha').textContent;
   assert.ok(sha.includes('SHA256') && sha.includes('→'), 'SHA256 写前/写后独立一行');
   // 元信息不再用独立 `·` 分隔符（窄宽下会孤零零占一行）
-  assert.ok(!container.querySelectorAll('.ai-confirm-sep').length, '不得再有独立分隔符节点');
-  assert.ok(![...container.querySelectorAll('.ai-confirm-meta, .ai-confirm-meta-sha')]
+  assert.ok(!anchor.querySelectorAll('.ai-confirm-sep').length, '不得再有独立分隔符节点');
+  assert.ok(![...anchor.querySelectorAll('.ai-confirm-meta, .ai-confirm-meta-sha')]
     .some((n) => n.textContent.trim() === '·'));
   // 标题行只放图标 + 标题；prod/root/@host 徽标独立成行，标题行才能严格 nowrap
   const head = card.querySelector('.ai-confirm-head').textContent;
@@ -256,14 +258,15 @@ test('Diff 审阅卡：行号红删绿增 + 权限/.bak 声明 + 确认写入/�
   assert.deepEqual(labels, ['确认写入', '跳过']);
   actions.querySelectorAll('button')[0].dispatchEvent({ type: 'click' });
   assert.equal((await pending).decision, 'run');
+  assert.equal(anchor.classList.contains('hidden'), true, '确认后清空隐藏锚定槽');
 });
 
 test('跳过 Diff：resolve skip 并给出落定提示', async () => {
-  const { adapter, container } = await setup();
+  const { adapter, anchor } = await setup();
   const s = editStep('e3');
   adapter.stepStart(s);
   const pending = adapter.requestDiffConfirm({ ...preview(), step: s });
-  const buttons = container.querySelector('.ai-confirm-actions').querySelectorAll('button');
+  const buttons = anchor.querySelector('.ai-confirm-actions').querySelectorAll('button');
   buttons[buttons.length - 1].dispatchEvent({ type: 'click' });
   assert.equal((await pending).decision, 'skip');
 });
