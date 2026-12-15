@@ -24,7 +24,7 @@ fn defaults() -> Value {
         "settings": {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
             "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
-            "terminal": { "fontSize": 13, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true, "palette": "follow", "fontFamily": "", "customThemes": [] },
+            "terminal": { "fontSize": 12, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true, "palette": "follow", "fontFamily": "", "customThemes": [] },
             // 会话录制:自动录制默认关;dir 空 = 主目录下 NebulaShell-logs;
             // format: cast(Asciicast 录像,默认,可在回放器里暂停/倍速/跳转) |
             //         text(纯文本,可读可搜) | raw(原始终端流,保留颜色);时间戳仅对 text 生效;
@@ -3074,7 +3074,7 @@ impl Store {
         if let Some(t) = patch["terminal"].as_object() {
             let term = &mut data["settings"]["terminal"];
             if let Some(v) = t.get("fontSize") {
-                let n = v.as_f64().unwrap_or(13.0).clamp(10.0, 20.0);
+                let n = v.as_f64().unwrap_or(12.0).clamp(10.0, 20.0);
                 term["fontSize"] = json!(n);
             }
             if let Some(v) = t.get("scrollback") {

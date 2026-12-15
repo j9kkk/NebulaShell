@@ -8,7 +8,7 @@ import { listCommands } from './commands.js';
 import { DEFAULT_KEYMAP, bindingSignature, customSpecsOf, defaultSpecsOf, editableActionIds, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from './keymap.js';
 import { fitAllVisible, scheduleResizeSync, visibleSessions } from './terminal.js';
 import { icon } from '../shared/icons.js';
-import { APP_PALETTES, EDITOR_BASE_KEYS, ANSI_COLOR_KEYS, FOLLOW_PALETTE_ID, TERM_COLOR_KEYS, TERM_FALLBACK_COLORS, TERM_PALETTES, THEMES, applyTheme, findTermPalette, previewTheme, resolveTermTheme } from './theme.js';
+import { APP_PALETTES, DEFAULT_TERM_FONT_FAMILY, DEFAULT_TERM_FONT_SIZE, EDITOR_BASE_KEYS, ANSI_COLOR_KEYS, FOLLOW_PALETTE_ID, TERM_COLOR_KEYS, TERM_FALLBACK_COLORS, TERM_PALETTES, THEMES, applyTheme, clampTermFontSize, findTermPalette, previewTheme, resolveTermTheme, termFontStack } from './theme.js';
 import { IMPORT_SAMPLES, contrastRatio, exportFileName, exportThemeJson, fillMissingTermColors, isDarkColor, normalizeColorToken, parseHexOrRgba, parseImportedTheme, toHex6, toHex8 } from './theme-io.js';
 import { openCastPlayer } from './cast-player.js';
 
@@ -22,6 +22,11 @@ export const settingsSection = () => document.querySelector('#modal-settings .se
 export function revertUnsavedTheme() {
   resetTermDraft();
   applyTheme(termDraft.theme);
+  // 字号不是草稿字段(直接读输入框):回滚时要把输入框恢复到已保存值,
+  // 否则取消后背景终端会按未保存的字号重算。
+  const saved = savedTerminal();
+  const sizeInput = $('#term-fontsize');
+  if (sizeInput) sizeInput.value = clampTermFontSize(saved.fontSize, DEFAULT_TERM_FONT_SIZE);
   if (settingsOpen()) {
     renderAppearance();
     renderFontControls();
@@ -31,6 +36,8 @@ export function revertUnsavedTheme() {
     closeTermSubdrawers();
     markTermDirty(false);
   }
+  // 取消未保存的字体/字号改动:把真实终端与回放器恢复成已保存配置。
+  applySavedTermFont();
 }
 
 // 设置窗口关闭的统一出口:先回滚未保存的主题预览,再关窗口(同时丢弃 AI 分区未保存草稿与云账号编辑草稿)。
@@ -43,8 +50,8 @@ export function dismissSettings() {
 }
 
 function fillTermSettings() {
-  const t = (state.settings && state.settings.terminal) || { fontSize: 13, theme: 'nebula', scrollback: 2000 };
-  $('#term-fontsize').value = t.fontSize || 13;
+  const t = (state.settings && state.settings.terminal) || { fontSize: DEFAULT_TERM_FONT_SIZE, theme: 'nebula', scrollback: 2000 };
+  $('#term-fontsize').value = clampTermFontSize(t.fontSize, DEFAULT_TERM_FONT_SIZE);
   $('#term-scrollback').value = t.scrollback || 2000;
   const suggest = $('#term-inlinesuggest');
   if (suggest) suggest.checked = t.inlineSuggest !== false; // 缺省开
@@ -438,9 +445,13 @@ function filterKeyRows() {
 }
 
 export async function saveTermSettings() {
+  // 越界字号(如手输 120)保存前纠回 [10,20] 并回填输入框,落盘值与预览/终端一致
+  const sizeInput = $('#term-fontsize');
+  const fontSize = clampTermFontSize(sizeInput?.value, DEFAULT_TERM_FONT_SIZE);
+  if (sizeInput) sizeInput.value = fontSize;
   const patch = {
     terminal: {
-      fontSize: Number($('#term-fontsize').value) || 13,
+      fontSize,
       theme: termDraft.theme,
       scrollback: Number($('#term-scrollback').value) || 2000,
       inlineSuggest: !!($('#term-inlinesuggest') && $('#term-inlinesuggest').checked),
@@ -459,11 +470,11 @@ export async function saveTermSettings() {
   // 回滚行数改 options 后 xterm 内部会触发一次 resize 并按新上限裁剪缓冲区(旧行随之释放),无需重建终端。
   const ts = (state.settings && state.settings.terminal) || {};
   applyTheme(ts.theme || 'nebula');
-  const fontSize = Number(ts.fontSize) || 13;
+  const savedFontSize = clampTermFontSize(ts.fontSize, DEFAULT_TERM_FONT_SIZE);
   const scrollback = Number(ts.scrollback) || 2000;
   for (const s of state.sessions.values()) {
     try {
-      s.term.options.fontSize = fontSize;
+      s.term.options.fontSize = savedFontSize;
       s.term.options.scrollback = scrollback;
     } catch { /* ignore */ }
   }
@@ -506,7 +517,7 @@ async function saveLogSettings() {
 
 const FOLLOW = FOLLOW_PALETTE_ID;
 const FONT_PRESETS = [
-  '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
+  DEFAULT_TERM_FONT_FAMILY,
   '"JetBrainsMono Nerd Font", "JetBrains Mono", monospace',
   '"MesloLGS NF", "MesloLGS Nerd Font", Menlo, monospace',
   '"Hack Nerd Font", Hack, monospace',
@@ -575,9 +586,9 @@ function draftFontFamily() {
 }
 
 function fontLabelOf(stack) {
-  // 空串 = 跟随系统等宽,实际生效的就是 terminal.js 里那套 SF Mono 字体栈,
-  // 标题栏照实写 "SF Mono",别让用户以为字体没生效。
-  if (!stack) return 'SF Mono';
+  // 空串与默认字体栈都代表「系统默认等宽」:别把 SF Mono 当作唯一字体名硬写出来,
+  // 预览标题与下拉选项必须同一口径,否则用户会以为系统默认已经被改成了某个指定字体。
+  if (!stack || stack === DEFAULT_TERM_FONT_FAMILY) return '系统默认等宽';
   const first = stack.split(',')[0].trim().replace(/^["']|["']$/g, '');
   return first || '系统默认等宽';
 }
@@ -606,34 +617,29 @@ function renderAppearance() {
   }
 }
 
-function setContrastBadge(ratio) {
-  const badge = $('#term-contrast-badge');
-  if (!badge) return;
-  const level = ratio >= 7 ? 'ok' : ratio >= 4.5 ? 'pass' : 'warn';
-  badge.dataset.level = level;
-  badge.textContent = '对比度 ' + ratio.toFixed(1) + ':1 · ' + (level === 'ok' ? '清晰' : level === 'pass' ? '可读' : '偏低');
-}
-
-/// 实时预览:把草稿调色板写进 --tp-* 变量,并同步终端名/字体/对比度胶囊。
+/// 实时预览:把草稿调色板写进 --tp-* 变量,并同步终端名/字体/字号。
+/// 字号统一走 clampTermFontSize:手输 120 之类越界值只按 20px 渲染并受 max-height 兜底,
+/// 避免预览块撑高把下方配置表单挤出可视区。
 function renderPreview() {
   const colors = draftColors();
   const screen = $('#term-preview-screen');
+  const family = draftFontFamily();
+  const size = clampTermFontSize($('#term-fontsize')?.value, DEFAULT_TERM_FONT_SIZE);
   if (screen) {
     for (const key of TERM_COLOR_KEYS) screen.style.setProperty(tpVar(key), colors[key] || TERM_FALLBACK_COLORS[key]);
-    screen.style.fontSize = (Number($('#term-fontsize')?.value) || 13) + 'px';
-    screen.style.fontFamily = draftFontFamily() || '';
+    screen.style.fontSize = size + 'px';
+    screen.style.fontFamily = termFontStack(family);
   }
   const name = $('#term-preview-name');
   if (name) name.textContent = paletteLabel();
   const meta = $('#term-preview-meta');
-  if (meta) meta.textContent = '· ' + fontLabelOf(termDraft.fontFamily) + ' · ' + (Number($('#term-fontsize')?.value) || 13) + 'px';
+  if (meta) meta.textContent = '· ' + fontLabelOf(family) + ' · ' + size + 'px';
   const badge = $('#term-palette-badge');
   if (badge) badge.textContent = termDraft.palette === FOLLOW ? '跟随外观' : '自定义/预设';
-  setContrastBadge(contrastRatio(colors.foreground, colors.background));
   // 行内补全预览跟随开关:关掉「行内补全」后预览里那条灰字提示也要消失,
   // 否则开关与预览自相矛盾(保存后终端同样不显示提示)。
   const inlineOn = !!($('#term-inlinesuggest')?.checked);
-  for (const el of document.querySelectorAll('#term-preview-screen .tp-ghost, #term-preview-screen .tp-ghost-hint')) {
+  for (const el of document.querySelectorAll('#term-preview-screen .tp-ghost')) {
     el.classList.toggle('hidden', !inlineOn);
   }
   if (termDraft.palette !== FOLLOW && customThemeById(termDraft.palette)) syncEditorWarn(colors);
@@ -957,6 +963,8 @@ function renderFontControls() {
   const sel = $('#term-font-preset');
   const custom = $('#term-fontfamily');
   if (!sel || !custom) return;
+  // 首项「系统默认等宽」的 value 由共享常量注入,避免 HTML/JS 各存一份字体栈字符串
+  if (sel.options.length && sel.options[0].value !== DEFAULT_TERM_FONT_FAMILY) sel.options[0].value = DEFAULT_TERM_FONT_FAMILY;
   const saved = termDraft.fontFamily || '';
   const known = FONT_PRESETS.includes(saved);
   sel.value = known ? saved : saved ? '__custom__' : FONT_PRESETS[0];
@@ -964,12 +972,16 @@ function renderFontControls() {
   custom.value = known ? '' : saved;
 }
 
-/// 把草稿里的字体栈套到所有终端实例并重算几何(保存后调用)。
-function applyTermFont() {
-  const stack = draftFontFamily();
+/// 把指定字体/字号套到所有终端实例并重算几何(草稿实时预览/保存/回滚共用)。
+function applyTermFontToSessions(family, size) {
+  const stack = termFontStack(family);
+  const fontSize = clampTermFontSize(size, DEFAULT_TERM_FONT_SIZE);
   for (const s of state.sessions.values()) {
     try {
-      if (s.term && s.term.options) s.term.options.fontFamily = stack || undefined;
+      if (s.term && s.term.options) {
+        s.term.options.fontFamily = stack;
+        s.term.options.fontSize = fontSize;
+      }
     } catch { /* 单个会话异常不阻塞其余标签 */ }
   }
   for (const s of visibleSessions()) {
@@ -977,6 +989,17 @@ function applyTermFont() {
   }
   scheduleResizeSync();
   fitAllVisible();
+}
+
+/// 把草稿里的字体栈与字号套到所有终端实例(保存后/字体控件实时预览)。
+function applyTermFont() {
+  applyTermFontToSessions(draftFontFamily(), $('#term-fontsize')?.value);
+}
+
+/// 取消/关闭设置时恢复已保存的字体与字号,不能残留草稿预览。
+function applySavedTermFont() {
+  const t = savedTerminal();
+  applyTermFontToSessions(t.fontFamily || '', t.fontSize);
 }
 
 function bindTermThemeUI() {
@@ -1126,17 +1149,31 @@ function bindTermThemeUI() {
     }
     termDraft.fontFamily = draftFontFamily();
     renderPreview();
+    applyTermFont();
     markTermDirty(true);
   });
   $('#term-fontfamily')?.addEventListener('input', () => {
     termDraft.fontFamily = draftFontFamily();
     renderPreview();
+    applyTermFont();
     markTermDirty(true);
   });
-  $('#term-fontsize')?.addEventListener('input', () => {
+  const sizeInput = $('#term-fontsize');
+  // 失焦/change 把越界字号纠回 [10,20] 并回填;输入过程中预览已按钳制值渲染
+  const normalizeFontSize = () => {
+    if (!sizeInput) return;
+    const clamped = clampTermFontSize(sizeInput.value, DEFAULT_TERM_FONT_SIZE);
+    if (sizeInput.value !== String(clamped)) sizeInput.value = String(clamped);
     renderPreview();
+    applyTermFont();
+  };
+  sizeInput?.addEventListener('input', () => {
+    renderPreview();
+    applyTermFont();
     markTermDirty(true);
   });
+  sizeInput?.addEventListener('blur', normalizeFontSize);
+  sizeInput?.addEventListener('change', normalizeFontSize);
   $('#term-scrollback')?.addEventListener('input', () => markTermDirty(true));
   $('#term-inlinesuggest')?.addEventListener('change', () => {
     renderPreview();
