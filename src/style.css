@@ -6640,25 +6640,6 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
    父项会在子菜单开着时掉色,看起来像"没选中就展开了"(macOS 系统菜单一直是亮的)。 */
 :is(#ctx-menu, #ctx-sub) .ctx-parent[aria-expanded="true"] { background: var(--hover-bg); }
 
-/* 高频快捷区(M3 主菜单顶部):一行紧凑芯片,不占一级列表名额。
-   芯片是普通按钮,焦点环沿用全局 :focus-visible 规则,这里不另造一套。 */
-#ctx-menu.has-quick { min-width: min(232px, calc(100vw - 16px)); }
-.menu-quick-bar {
-  flex: none; display: flex; gap: 4px;
-  padding: 0 0 6px; margin-bottom: 2px; border-bottom: 1px solid var(--border);
-}
-.menu-quick-chip {
-  display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0;
-  height: 26px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--radius-sm);
-  background: var(--bg2); color: var(--muted); font-size: var(--fs-xs); cursor: pointer;
-}
-.menu-quick-chip:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); color: var(--text); }
-.menu-quick-chip svg { display: block; width: 14px; height: 14px; }
-.menu-quick-chip .chip-ico { display: flex; flex: none; }
-.menu-quick-chip .chip-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.menu-quick-chip .chip-key { flex: none; margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
-.menu-quick-chip[aria-disabled="true"] { opacity: 0.4; cursor: default; }
-
 /* 菜单内搜索框:可见项 > 8 时由 core 自动插入(.menu-filter-wrap)。
    输入框自身 border:0,视觉边框与焦点环都画在外层 .menu-filter 上 —— 让整块像一只输入框。
    若让全局文本输入规则(末尾 :where(input):is(:focus) 3px 光晕)打在裸 input 上,

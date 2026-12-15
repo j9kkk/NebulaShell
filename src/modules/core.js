@@ -738,26 +738,35 @@ export async function openExternalLink(url) {
 /// 菜单项是否不可用:菜单里用 aria-disabled(保持可聚焦),也兼容原生 disabled。
 export const isMenuItemDisabled = (item) => !!item && (item.disabled || item.getAttribute('aria-disabled') === 'true');
 
+/// 上翻锚定的菜单(状态栏「更多操作」这类)底边必须钉在 _anchorBottom 上:悬停禁用项
+/// 加出 .menu-reason、过滤重建行导致高度变化时向上生长,不允许向下撑开盖住
+/// 锚点下方的状态栏或溢出视口下缘。
+function reflowAnchoredMenu(menu) {
+  if (!menu || menu.classList.contains('hidden')) return;
+  if (typeof menu._anchorBottom !== 'number') return;
+  menu.style.top = `${Math.max(8, Math.round(menu._anchorBottom - menu.offsetHeight))}px`;
+}
+
 /// 菜单底部的禁用原因:焦点或鼠标停在禁用项上时显示。原因取自
 /// aria-description(命令注册表与右键菜单都写在这里),读屏已从菜单项本身
 /// 读到,所以这一行对读屏隐藏。右键菜单每次重建内容,这里按需重新创建。
 export function showMenuReason(menu, item) {
   const text = isMenuItemDisabled(item) ? item.getAttribute('aria-description') || '' : '';
   let footer = menu.querySelector('.menu-reason');
-  if (!footer) {
-    if (!text) return;
+  if (!footer && text) {
     footer = document.createElement('div');
     footer.className = 'menu-reason hidden';
     footer.setAttribute('aria-hidden', 'true');
     menu.appendChild(footer);
   }
-  footer.textContent = text;
-  footer.classList.toggle('hidden', !text);
+  if (footer) {
+    footer.textContent = text;
+    footer.classList.toggle('hidden', !text);
+  }
+  reflowAnchoredMenu(menu);
 }
 
 /// 菜单面板里当前可见的行(过滤后只剩命中项;空态没有任何行)。
-/// 快捷芯片不进这张表:它是顶部那一排一次性动作,混进竖直环会让 ↓/↑ 从搜索框
-/// 反着跳到芯片上(R1 实测的焦点错乱)。
 function menuSurfaceRows(menu) {
   return [...menu.querySelectorAll('.menu-items-host .ctx-item')]
     .filter((el) => el.getClientRects().length && !el.closest('.hidden'));
@@ -779,15 +788,14 @@ export function bindMenuKeyboard(menu, close, back = null) {
     const rows = menuSurfaceRows(menu);
     const filterInput = menu.querySelector('.menu-filter-input');
     const index = rows.indexOf(active);
-    const onChip = !!active?.closest?.('.menu-quick-chip');
     let next = null;
     if (event.key === 'ArrowDown') {
-      if (rows.length) next = (onChip || index < 0) ? rows[0] : rows[(index + 1) % rows.length];
+      if (rows.length) next = index < 0 ? rows[0] : rows[(index + 1) % rows.length];
     }
     // 过滤框在场时,首行按 ↑ 回到搜索框(↑/↓ 在「搜索框 ↔ 命中项」之间无缝来回);
-    // 焦点还在芯片上或掉到 body 时同样先回搜索框,没有搜索框才落到末行
+    // 焦点掉到 body 时同样先回搜索框,没有搜索框才落到末行
     if (event.key === 'ArrowUp') {
-      if (filterInput && (onChip || index <= 0)) next = filterInput;
+      if (filterInput && index <= 0) next = filterInput;
       else if (rows.length) next = index < 0 ? rows.at(-1) : rows[(index - 1 + rows.length) % rows.length];
     }
     if (event.key === 'Home' && rows.length) next = rows[0];
@@ -838,11 +846,23 @@ export function bindMenuKeyboard(menu, close, back = null) {
   // 点组标题、分隔线、空白处不挪焦点(否则焦点掉到 body)
   menu.addEventListener('mousedown', (event) => { if (!event.target.closest?.('button')) event.preventDefault(); });
   menu.addEventListener('focusin', (event) => showMenuReason(menu, event.target.closest?.('button')));
+  // 上翻锚定的菜单(状态栏「更多操作」)悬停禁用项加出原因栏时会向上生长,行整体上移;
+  // 浏览器随后会在鼠标没动的情况下对新落点补发 mouseover。照单全收会让菜单在
+  // 「长高 → 指针落到下一行 → 原因变短 → 缩回 → 指针又回到原行」之间逐帧抖动。
+  // 只认真正移动过指针的 mouseover(坐标与上一次 mousemove 不同),合成边界事件忽略;
+  // 指针一动立刻恢复跟随。鼠标离开菜单时清空坐标,下次进入照常生效。
+  let pointerX = NaN;
+  let pointerY = NaN;
+  menu.addEventListener('mousemove', (event) => { pointerX = event.clientX; pointerY = event.clientY; });
   menu.addEventListener('mouseover', (event) => {
+    if (event.clientX === pointerX && event.clientY === pointerY) return;
     const item = event.target.closest?.('button');
     if (item) showMenuReason(menu, item);
   });
-  menu.addEventListener('mouseleave', () => showMenuReason(menu, menu.contains(document.activeElement) ? document.activeElement : null));
+  menu.addEventListener('mouseleave', () => {
+    pointerX = NaN; pointerY = NaN;
+    showMenuReason(menu, menu.contains(document.activeElement) ? document.activeElement : null);
+  });
 }
 
 /// restore === false:关闭但不挪焦点(按在菜单外、或开新菜单前先关旧的)。
@@ -856,6 +876,7 @@ export function closeCtxMenu(restore = true) {
   m.classList.add('hidden');
   const trigger = m._trigger;
   m._trigger = null;
+  m._anchorBottom = null;
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
   // 关闭钩子:菜单的宿主(如抽屉里那行)要靠它复位 hover/焦点留下的临时样式。
   // 不管怎么关(选中项、点外、Esc)都要走到这里。
@@ -966,8 +987,6 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
 /// tooltip / keywords 供 title 提示与搜索、首字母跳转使用(M3 从命令注册表透传)。
 /// opts.trigger:由按钮打开的下拉菜单(分屏下拉、主机管理),同步 aria-expanded;
 /// opts.returnFocus:关闭后焦点的去处(缺省为打开前的焦点);
-/// opts.quickActions:顶部高频快捷芯片 [{ icon, label, title, shortcut, disabled, onClick }],
-///   不占一级列表名额,点完即关菜单;
 /// opts.searchable:'auto'(缺省,可见项 > 8 才显示过滤框)/ true / false。
 
 /* ---------------- 三列菜单行 ---------------- */
@@ -1087,36 +1106,6 @@ function clearMenuFilter(menu) {
   return true;
 }
 
-/// 顶部高频快捷芯片区(M3 主菜单):一行紧凑按钮,不占一级列表名额。
-function buildQuickBar(menu, quickItems) {
-  const bar = document.createElement('div');
-  bar.className = 'menu-quick-bar';
-  for (const q of quickItems) {
-    if (!q) continue;
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = `menu-quick-chip${q.disabled ? ' disabled' : ''}`;
-    const ico = menuPart(chip, 'chip-ico');
-    if (q.icon) ico.innerHTML = icon(q.icon, { size: MENU_ICON_SIZE });
-    menuPart(chip, 'chip-label', q.label || '');
-    chip.title = q.shortcut ? `${q.title || q.label} (${q.shortcut})` : (q.title || q.label || '');
-    chip.setAttribute('aria-label', chip.title);
-    if (q.shortcut) menuPart(chip, 'chip-key', q.shortcut);
-    if (q.disabled) {
-      chip.setAttribute('aria-disabled', 'true');
-      chip.addEventListener('click', (event) => event.stopPropagation());
-    } else {
-      chip.addEventListener('click', (event) => {
-        event.stopPropagation();
-        closeCtxMenu();
-        Promise.resolve().then(() => q.onClick?.()).catch((error) => toast(error.message || '操作失败', 'error'));
-      });
-    }
-    bar.appendChild(chip);
-  }
-  return bar;
-}
-
 /// 顶部过滤框:> 8 项才有价值,少于此数直接扫读更快(见 shouldShowMenuFilter)。
 /// close:Esc 且查询词已清空时要关的是哪个面板 —— 一级关整个菜单,二级只收二级
 /// (否则在子菜单搜索框里按 Esc 会把父菜单一起关掉)。
@@ -1179,6 +1168,10 @@ export function showCtxMenu(x, y, items, opts = {}) {
   closeCtxMenu(false);
   menu._returnFocus = opts.returnFocus || opts.trigger || document.activeElement;
   menu._trigger = opts.trigger || null;
+  // 每次打开都重新判定翻转锚点(普通右键菜单 / placement bottom 保持 null)
+  menu._anchorBottom = null;
+  // 上翻菜单在 open() 里会锁宽;其它菜单恢复按内容自适应,别继承上一次的宽度
+  menu.style.width = '';
   // 关闭钩子(可选):宿主用它复位 ⋯ 的常显态 / aria 等。见 closeCtxMenu。
   menu._onClose = typeof opts.onClose === 'function' ? opts.onClose : null;
   menu.setAttribute('aria-label', opts.label || '上下文菜单');
@@ -1196,10 +1189,6 @@ export function showCtxMenu(x, y, items, opts = {}) {
     menu._rowsHost = document.createElement('div');
     menu._rowsHost.className = 'menu-items-host';
   }
-  const quick = Array.isArray(opts.quickActions) ? opts.quickActions.filter(Boolean) : [];
-  // 快捷芯片带文字,菜单要留出三枚并排的宽度,否则芯片标签会被压成「新…」
-  menu.classList.toggle('has-quick', quick.length > 0);
-  if (quick.length) menu.appendChild(buildQuickBar(menu, quick));
   // 过滤框只在项多到需要时出现:'auto' 按可见项数(> 8)判定,也可由调用方强制开关
   menu._searchable = shouldShowMenuFilter(visibleMenuCount(items), opts.searchable ?? 'auto');
   if (menu._searchable) menu.appendChild(buildFilterBar(menu));
@@ -1221,7 +1210,7 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu.style.left = `${Math.max(8, px)}px`;
   menu.style.top = `${Math.max(8, py)}px`;
   // 没有可用项(如未连接时的「会话」菜单)也把焦点放进菜单,方向键与 Esc 才有落点。
-  // 有列表时优先落在第一行,而不是顶部的快捷芯片
+  // 有列表时优先落在第一行
   (menu.querySelector('.menu-items-host .ctx-item:not([aria-disabled="true"])')
     || menu.querySelector('.menu-items-host .ctx-item')
     || menu.querySelector('button:not([aria-disabled="true"])')
@@ -1230,6 +1219,8 @@ export function showCtxMenu(x, y, items, opts = {}) {
 
 /// 按钮触发的下拉菜单:点击 / Enter / Space / ↓ 打开,挂在按钮下方(右边缘对齐
 /// 时向左回推);再点一次关闭。items 每次打开时重新求值,状态总是最新的。
+/// opts.placement:'auto'(缺省)/ 'top' / 'bottom'。'top' 或 'auto' 且下方空间不足时,
+/// 菜单底边抬到触发器上方;触发器在 #statusbar 内则锚定状态栏顶边,零遮挡整个状态栏。
 /// 焦点归还与 ⋯ 一致:用鼠标打开时还给打开前的位置(通常是终端,接着打字
 /// 不丢),用键盘打开时还给按钮。
 export function bindMenuButton(button, items, opts = {}) {
@@ -1273,15 +1264,31 @@ export function bindMenuButton(button, items, opts = {}) {
     if (opts.preferTerminalFocus && (!opener || !opener.isConnected)) opener = captureOpener();
     const back = returnTarget();
     const r = button.getBoundingClientRect();
-    // quickActions 与 items 一样按次求值:禁用态依赖当前上下文(是否已连接宿主),
-    // 若在 bind 时传数组,建链后「新增文件分屏」会永久停在 disabled(R1 P0)。
-    const quick = typeof opts.quickActions === 'function' ? opts.quickActions() : opts.quickActions;
     showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
-      trigger: button, label: opts.label, returnFocus: back, quickActions: quick,
+      trigger: button, label: opts.label, returnFocus: back,
     });
-    if (opts.alignRight && menu) {
-      const width = menu.getBoundingClientRect().width;
-      menu.style.left = `${Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8))}px`;
+    if (!menu || menu.classList.contains('hidden') || menu._trigger !== button) return;
+    // 用 offsetHeight/offsetWidth(布局尺寸)而非 getBoundingClientRect:菜单弹出时挂着
+    // pop-in 动画(scale 0.98 + translateY(-6px)),首帧 rect 会被 transform 缩小/上移,
+    // 拿它算翻转与右对齐会偏几个 px(实测底边只抬高 1.6px、右缘越出按钮 5px)。
+    const menuH = menu.offsetHeight;
+    const menuW = menu.offsetWidth;
+    const placement = opts.placement === 'top' || opts.placement === 'bottom' ? opts.placement : 'auto';
+    const spaceBelow = window.innerHeight - r.bottom - 4;
+    menu._anchorBottom = null;
+    if (placement === 'top' || (placement === 'auto' && spaceBelow < menuH + 8)) {
+      const bar = button.closest?.('#statusbar');
+      const barTop = bar && bar.getClientRects().length ? bar.getBoundingClientRect().top : r.top;
+      // 锁底边锚点:后续高度变化(.menu-reason 提示栏、过滤重建行)由 reflowAnchoredMenu 往上生长
+      menu._anchorBottom = barTop - 6;
+      // 同时锁宽:固定定位元素按 left 后的剩余宽度 shrink-to-fit,原因栏文案更长时
+      // 面板会被撑宽,而宽度重算会延后一两帧才生效,高度跟着换行变化导致底边半帧错位。
+      // 锁宽后原因栏只在原宽度内换行,高度变化同步生效,底边与右缘都稳。
+      menu.style.width = `${menuW}px`;
+      menu.style.top = `${Math.max(8, Math.round(menu._anchorBottom - menuH))}px`;
+    }
+    if (opts.alignRight) {
+      menu.style.left = `${Math.max(8, Math.min(r.right - menuW, window.innerWidth - menuW - 8))}px`;
     }
   };
   button.addEventListener('click', open);

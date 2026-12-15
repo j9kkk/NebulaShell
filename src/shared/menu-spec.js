@@ -10,8 +10,7 @@
 ///
 /// 三条互斥口径(架构门禁 G-1 / G-7):
 ///   · PC_MENU_SPEC 是一棵「收拢式」树:一级严格 7 项(5 个领域子菜单 + 设置… + 更多 ▸),
-///     共 44 条唯一命令,整棵树零重复;高频动作由顶部快捷芯片区(PC_QUICK_ACTIONS)
-///     1 击直达,芯片是镜像快捷槽,不占一级名额、也不是命令的第二个归属;
+///     共 43 条唯一命令,整棵树零重复;一级列表就是全部入口,不再有顶部快捷栏;
 ///   · MAC_MENU_SPEC 是 7 栏 Apple HIG 菜单栏(原「窗口」栏 3 项低频操作合入「视图」),
 ///     共 41 条唯一命令,整棵树零重复。系统预定义项(Copy/Paste/全屏)已覆盖的动作
 ///     不再重复声明同名命令。
@@ -20,10 +19,6 @@
 export const SEP = '-';
 const cmd = (id, extra = {}) => ({ cmd: id, ...extra });
 const pre = (item, text) => ({ predefined: item, text });
-
-/// PC 下拉菜单顶部的高频快捷芯片(1 击直达,不占一级列表名额)。
-/// label 取自注册表文案(去掉省略号),icon 取注册表图标 —— 这里只声明顺序与归属。
-export const PC_QUICK_ACTIONS = ['tab.new', 'tab.file.add', 'host.new', 'palette.open'];
 
 /// PC 收拢树:一个下拉里的完整应用主菜单,一级严格 7 项。
 /// 每个一级子菜单都带 icon/tooltip/keywords:一级 7 项在渲染树里全部有 SVG 图标

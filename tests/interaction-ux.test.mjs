@@ -893,7 +893,7 @@ test('E4 logo menu renders a single Windows/Linux trigger with four domain subme
   h.trigger().click();
   assert.equal(h.isOpen(), true);
   assert.equal(h.trigger().getAttribute('aria-expanded'), 'true');
-  // 一级严格 7 项:5 领域子菜单 + 设置直达 + 更多 ▸;高频动作走顶部快捷芯片
+  // 一级严格 7 项:5 领域子菜单 + 设置直达 + 更多 ▸;菜单顶部不再有快捷按钮栏
   assert.deepEqual(
     h.rootItems().filter((b) => b.classList.contains('ctx-parent')).map((b) => b.querySelector('.ctx-label').textContent),
     ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多'],
@@ -905,11 +905,9 @@ test('E4 logo menu renders a single Windows/Linux trigger with four domain subme
   );
   assert.equal(h.rootItems().filter((b) => b.classList.contains('ctx-item')).length, 7, '一级严格 7 项');
   assert.equal(h.rootItems().filter((b) => b.dataset.command === 'app.quit').length, 0, '退出收进「更多 ▸」,不再占一级');
-  // 顶部高频快捷芯片 4 枚:1 击直达且「新增文件分屏」在列
-  const chips = [...h.ctx.querySelectorAll('.menu-quick-bar .menu-quick-chip')];
-  assert.equal(chips.length, 4, '快捷区固定 4 枚芯片');
-  assert.deepEqual(chips.map((c) => c.querySelector('.chip-label').textContent), ['新建标签', '新增文件分屏', '新建主机', '命令面板']);
-  assert.deepEqual(chips.map((c) => !!c.querySelector('.chip-ico')), [true, true, true, true], '每枚芯片都带图标槽位');
+  assert.equal(h.ctx.querySelector('.menu-quick-bar'), null, 'PC 主菜单顶部不再渲染快捷按钮栏');
+  assert.equal(h.ctx.querySelectorAll('.menu-quick-chip').length, 0, '不再有快捷芯片残留');
+  assert.equal('quick' in h.menubar.menubarSnapshot(), false, '快照不再暴露快捷栏字段');
   // 展开「视图与面板」二级菜单:只列已注册命令并带勾选态
   h.rootParent('视图与面板').dispatchEvent(new DomEvent('mouseenter'));
   assert.equal(h.isSubOpen(), true);
@@ -1050,6 +1048,118 @@ test('dropdown: Esc then ↓ reopens at once; Esc after focus fell to body retur
   button.click();
   assert.equal(ctx.classList.contains('hidden'), true, 'a button behind the dialog cannot open its menu even when clicked programmatically');
   core.closeModal(confirm);
+});
+
+test('dropdown: placement top/auto 把菜单底边抬到触发器上方,#statusbar 内触发时零遮挡整条状态栏', async () => {
+  const { core, add, app, ctx, window } = await setup({ platform: 'windows', width: 800, height: 600 });
+  // 状态栏贴底(top=572,bottom=600),「⋯」按钮靠右
+  const statusbar = add(app, 'div', 'statusbar');
+  statusbar.rect = { left: 0, top: 572, right: 800, bottom: 600, width: 800, height: 28 };
+  const more = add(statusbar, 'button', 'btn-session-more');
+  more.rect = { left: 760, top: 575, right: 790, bottom: 597, width: 30, height: 22 };
+  ctx.rect = { left: 0, top: 0, right: 180, bottom: 120, width: 180, height: 120 };
+  core.bindMenuButton(more, () => [{ label: 'One', run() {} }], { label: '更多会话操作', placement: 'top', alignRight: true });
+  more.click();
+  const top = parseFloat(ctx.style.top);
+  const left = parseFloat(ctx.style.left);
+  assert.equal(top, statusbar.rect.top - ctx.rect.height - 6, '底边锚定在状态栏顶边上方 6px');
+  assert.ok(top + ctx.rect.height <= statusbar.rect.top - 4,
+    `menuRect.bottom=${top + ctx.rect.height} 遮挡状态栏顶边 ${statusbar.rect.top}`);
+  assert.ok(left + ctx.rect.width <= window.innerWidth, `菜单右边缘 ${left + ctx.rect.width} 越界 ${window.innerWidth}`);
+  assert.equal(left + ctx.rect.width, more.rect.right, 'alignRight 时菜单右边缘对齐按钮右缘');
+  core.closeCtxMenu();
+
+  // 不在状态栏内的按钮:placement 缺省 auto,下方空间不足时翻到触发器上方
+  const low = add(app, 'button', 'dd-low');
+  low.rect = { left: 100, top: 540, right: 160, bottom: 562, width: 60, height: 22 };
+  core.bindMenuButton(low, () => [{ label: 'One', run() {} }], { label: '底部按钮' });
+  low.click();
+  assert.equal(parseFloat(ctx.style.top), low.rect.top - ctx.rect.height - 6, 'auto 下方不够 → 抬到触发器上方');
+  core.closeCtxMenu();
+
+  // 下方空间充足:auto 保持挂在按钮下方
+  const high = add(app, 'button', 'dd-high');
+  high.rect = { left: 100, top: 10, right: 160, bottom: 32, width: 60, height: 22 };
+  core.bindMenuButton(high, () => [{ label: 'One', run() {} }], { label: '顶部按钮' });
+  high.click();
+  assert.equal(parseFloat(ctx.style.top), high.rect.bottom + 4, 'auto 下方够放 → 挂在按钮下方');
+  core.closeCtxMenu();
+
+  // 显式 placement:'bottom' 不翻转(仅在视口内夹取)
+  const lowBottom = add(app, 'button', 'dd-low-bottom');
+  lowBottom.rect = low.rect;
+  core.bindMenuButton(lowBottom, () => [{ label: 'One', run() {} }], { label: '底部按钮', placement: 'bottom' });
+  lowBottom.click();
+  assert.equal(parseFloat(ctx.style.top), window.innerHeight - ctx.rect.height - 8, 'placement bottom 不抬到上方');
+  core.closeCtxMenu();
+
+  // 契约:entry.js 的 #btn-session-more 显式走 placement:'top' + alignRight
+  const entrySrc = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
+  assert.match(entrySrc,
+    /bindMenuButton\(\$\('#btn-session-more'\),\s*sessionMoreItems,\s*\{\s*label:\s*'更多会话操作',\s*placement:\s*'top',\s*alignRight:\s*true\s*\}\)/,
+    'entry.js 必须给 #btn-session-more 显式传 placement:top + alignRight:true');
+});
+
+test('dropdown: 上翻菜单悬停禁用项加出 .menu-reason 后向上生长,底边仍不盖住 #statusbar', async () => {
+  const { core, add, app, ctx } = await setup({ platform: 'windows', width: 800, height: 600 });
+  const statusbar = add(app, 'div', 'statusbar');
+  statusbar.rect = { left: 0, top: 572, right: 800, bottom: 600, width: 800, height: 28 };
+  const more = add(statusbar, 'button', 'btn-session-more');
+  more.rect = { left: 760, top: 575, right: 790, bottom: 597, width: 30, height: 22 };
+  ctx.rect = { left: 0, top: 0, right: 180, bottom: 120, width: 180, height: 120 };
+  const items = () => [
+    { label: '清屏', run() {} },
+    { label: '广播', disabled: true, reason: '没有可写入的已连接会话（只读会话不参与广播）', run() {} },
+  ];
+  core.bindMenuButton(more, items, { label: '更多会话操作', placement: 'top', alignRight: true });
+  more.click();
+  assert.equal(ctx._anchorBottom, statusbar.rect.top - 6, '上翻打开时锁定底边锚点');
+  assert.equal(parseFloat(ctx.style.top), ctx._anchorBottom - ctx.offsetHeight, '初始 top 由底边锚点决定');
+  const disabled = ctx.querySelector('.ctx-item[aria-disabled="true"]');
+  assert.ok(disabled, '禁用项存在');
+  // 聚焦/悬停禁用项:showMenuReason 在底部加出 .menu-reason,面板被撑高(复现 R1 遮挡回归)
+  ctx.rect.height = 165;
+  disabled.focus();
+  assert.ok(ctx.querySelector('.menu-reason').textContent.includes('只读会话'), '禁用原因提示栏已出现');
+  const grownTop = parseFloat(ctx.style.top);
+  assert.equal(grownTop, ctx._anchorBottom - ctx.offsetHeight, '高度增长时按底边锚点重算 top(向上生长)');
+  assert.ok(grownTop + ctx.offsetHeight <= statusbar.rect.top - 4,
+    `加出原因栏后底边 ${grownTop + ctx.offsetHeight} 不得遮挡状态栏顶边 ${statusbar.rect.top}`);
+  assert.equal(ctx.style.width, '180px', '上翻菜单打开时锁宽,原因栏不会把面板撑宽');
+  core.closeCtxMenu();
+  assert.equal(ctx._anchorBottom, null, '关闭菜单清空底边锚点');
+});
+
+test('dropdown: 上翻菜单布局位移后合成的 mouseover 被忽略,不会在行间抖动', async () => {
+  const { core, add, app, ctx } = await setup({ platform: 'windows', width: 800, height: 600 });
+  const statusbar = add(app, 'div', 'statusbar');
+  statusbar.rect = { left: 0, top: 572, right: 800, bottom: 600, width: 800, height: 28 };
+  const more = add(statusbar, 'button', 'btn-session-more');
+  more.rect = { left: 760, top: 575, right: 790, bottom: 597, width: 30, height: 22 };
+  ctx.rect = { left: 0, top: 0, right: 180, bottom: 120, width: 180, height: 120 };
+  const items = () => [
+    { label: '清屏', run() {} },
+    { label: '广播', disabled: true, reason: '只读会话不参与广播', run() {} },
+    { label: '诊断', disabled: true, reason: '没有活动会话', run() {} },
+  ];
+  core.bindMenuButton(more, items, { label: '更多会话操作', placement: 'top', alignRight: true });
+  more.click();
+  const [, broadcast, diagnose] = ctx.querySelectorAll('.ctx-item');
+  const hover = (el, x, y) => el.dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: x, clientY: y }));
+  const move = (x, y) => ctx.dispatchEvent(new DomEvent('mousemove', { bubbles: true, clientX: x, clientY: y }));
+  // 真实浏览器事件顺序:指针移到新行时 mouseover 先于 mousemove
+  hover(broadcast, 100, 500);
+  move(100, 500);
+  assert.equal(ctx.querySelector('.menu-reason').textContent, '只读会话不参与广播');
+  // 上翻菜单加出原因栏后向上生长,行整体上移;浏览器会在鼠标没动(坐标不变)时补发
+  // 新落点的 mouseover —— 必须忽略,否则菜单在「长高 → 换行 → 缩回」间逐帧抖动
+  hover(diagnose, 100, 500);
+  assert.equal(ctx.querySelector('.menu-reason').textContent, '只读会话不参与广播', '合成 mouseover 不改原因栏');
+  // 指针真的移动了:坐标变化立刻跟随新行
+  hover(diagnose, 100, 520);
+  move(100, 520);
+  assert.equal(ctx.querySelector('.menu-reason').textContent, '没有活动会话', '指针移动后跟随新行');
+  core.closeCtxMenu();
 });
 
 // ---- 终端右键(G-5):复制/粘贴走命令注册表 ----
@@ -1227,7 +1337,7 @@ test('ephemeral modal with dataset.removeOnClose removes itself from DOM on Esc 
   assert.equal(document.activeElement, trigger, 'focus restores to trigger');
 });
 
-test('三列菜单:图标槽恒定存在,快捷芯片不占一级名额,> 8 项自动出过滤框', async () => {
+test('三列菜单:图标槽恒定存在,> 8 项自动出过滤框且不占列表名额', async () => {
   const { core, ctx } = await setup();
   const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `Item ${i}`, icon: 'copy', run() {} }));
   // 8 项:不显示过滤框
@@ -1236,14 +1346,12 @@ test('三列菜单:图标槽恒定存在,快捷芯片不占一级名额,> 8 项�
   assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 8);
   assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item .ctx-icon').length, 8, '每一行都有图标槽');
   core.closeCtxMenu();
-  // 9 项 + 快捷芯片
-  core.showCtxMenu(10, 10, mk(9), {
-    quickActions: [{ icon: 'plus', label: '新标签', title: '新建标签', onClick() {} }],
-  });
+  // 9 项
+  core.showCtxMenu(10, 10, mk(9));
   assert.ok(ctx.querySelector('.menu-filter-input'), '9 项自动显示过滤框');
-  assert.equal(ctx.querySelectorAll('.menu-quick-chip').length, 1, '快捷芯片渲染');
-  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 9, '芯片不占一级名额');
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 9, '过滤框不占列表名额');
   assert.equal(ctx.querySelector('.menu-filter-input').closest('.menu-items-host'), null, '过滤框在列表之外');
+  assert.equal(ctx.querySelector('.menu-quick-bar'), null, '菜单顶部不再有快捷按钮栏');
   core.closeCtxMenu();
 });
 
@@ -1327,24 +1435,23 @@ test('三列菜单:过滤框输入后只留命中项,空组与首尾分隔线折
   core.closeCtxMenu();
 });
 
-// ---- M2 键盘路径护栏(R1 打回:快捷芯片混进竖直环 / 子菜单缺过滤与跳转)----
+// ---- M2 键盘路径护栏(R1 打回:方向键只在「搜索框 ↔ 命中行」之间走)----
 
-test('三列菜单:带快捷芯片时方向键只在「搜索框 ↔ 命中行」之间走,不跳芯片', async () => {
+test('三列菜单:方向键只在「搜索框 ↔ 命中行」之间走,Home/End 归输入框', async () => {
   const { core, ctx, document } = await setup();
   const mk = (n) => Array.from({ length: n }, (_, i) => ({ label: `项 ${i}`, icon: 'copy', run() {} }));
-  core.showCtxMenu(10, 10, mk(9), { quickActions: [{ icon: 'plus', label: '新标签', title: '新标签', onClick() {} }] });
+  core.showCtxMenu(10, 10, mk(9));
   const input = ctx.querySelector('.menu-filter-input');
   const rows = [...ctx.querySelectorAll('.menu-items-host .ctx-item')];
-  const chip = ctx.querySelector('.menu-quick-chip');
   // 恒等比较而不是 assert.equal:Mock DOM 元素是强连通的(子节点↔父节点、菜单↔行),
   // 失败时 assert.equal 会把两侧对象全量 inspect,路径组合爆炸直接打满 CPU。
   const focusOn = (el) => assert.ok(document.activeElement === el, '焦点应落在预期行/输入框上');
   input.focus();
   focusOn(input);
-  // ① 搜索框 ↓ 落向列表首行(旧实现会反向跳到第 1 枚芯片)
+  // ① 搜索框 ↓ 落向列表首行
   key(input, 'ArrowDown');
   focusOn(rows[0]);
-  // ② 首行 ↑ 回到搜索框(旧实现跳过搜索框跳到末枚芯片)
+  // ② 首行 ↑ 回到搜索框
   key(rows[0], 'ArrowUp');
   focusOn(input);
   // ③ 搜索框里 Home/End 是移光标,不能抢焦点
@@ -1357,13 +1464,6 @@ test('三列菜单:带快捷芯片时方向键只在「搜索框 ↔ 命中行�
   focusOn(rows.at(-1));
   key(rows.at(-1), 'ArrowDown');
   focusOn(rows[0]);
-  // 芯片不在竖直环里:焦点在芯片上时 ↓ 进入列表首行、↑ 回搜索框
-  chip.focus();
-  focusOn(chip);
-  key(chip, 'ArrowDown');
-  focusOn(rows[0]);
-  key(chip, 'ArrowUp');
-  focusOn(input);
   core.closeCtxMenu();
 });
 

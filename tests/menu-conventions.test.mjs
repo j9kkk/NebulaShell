@@ -65,7 +65,7 @@ class DocumentStub {
 // ---------------------------------------------------------------- 规范表
 
 // 规范表的可执行副本与渲染验收脚本共用(tests/menu-conventions.data.mjs)。
-import { CONVENTIONS, DIALOGS, DYNAMIC, LOCAL_ONLY, ACCEL, QUICK_ACTIONS, CTX_GROUP_ORDER, PC_ROOT, MAC_COLUMNS } from './menu-conventions.data.mjs';
+import { CONVENTIONS, DIALOGS, DYNAMIC, LOCAL_ONLY, ACCEL, CTX_GROUP_ORDER, PC_ROOT, MAC_COLUMNS } from './menu-conventions.data.mjs';
 
 // ---------------------------------------------------------------- 装载真实模块
 
@@ -367,15 +367,14 @@ test('菜单栏不存第二份文案:cmd 项无 text/accelerator:false,标签取
   }
 });
 
-test('G-0 规范数据表与 SSOT 同源:快捷芯片 / 5 组顺序 / 一级终态', async () => {
+test('G-0 规范数据表与 SSOT 同源:5 组顺序 / 一级终态', async () => {
   const { menuSpec } = await loadRegistry();
-  assert.deepEqual(menuSpec.PC_QUICK_ACTIONS, QUICK_ACTIONS, '快捷芯片表必须与 menu-spec 一致');
   assert.deepEqual(menuSpec.CTX_GROUPS, CTX_GROUP_ORDER, '5 组顺序表必须与 menu-spec 一致');
   assert.deepEqual(menuSpec.specFor('pc').map((n) => n.submenu || (n.cmd === 'settings.open' ? '设置' : n.cmd)), PC_ROOT);
   assert.deepEqual(menuSpec.specFor('mac').map((m) => m.submenu), MAC_COLUMNS);
 });
 
-test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更多 ▸)+ 4 枚高频快捷芯片', async () => {
+test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更多 ▸),无顶部快捷栏', async () => {
   const { menuSpec, commands } = await loadRegistry();
   const pc = menuSpec.specFor('pc');
   // 一级项数不把分隔线算进去,也不许超过 7 —— 这是信息架构的硬门禁
@@ -400,12 +399,17 @@ test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更�
   assert.equal(all.length, 43, `PC 收拢树应有 43 条命令,实际 ${all.length}`);
   assert.equal(new Set(all).size, 43);
   assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'PC 树里出现重复命令');
-  // 快捷芯片是镜像快捷槽:不占一级名额、不构成第二归属,但每一枚都必须命中已注册命令
-  const quick = menuSpec.PC_QUICK_ACTIONS;
-  assert.deepEqual(quick, ['tab.new', 'tab.file.add', 'host.new', 'palette.open'], '4 枚高频快捷芯片顺序固定');
-  for (const id of quick) {
-    assert.ok(commands.commandState(id), `快捷芯片引用了未注册的命令 ${id}`);
-    assert.ok(all.includes(id), `快捷芯片 ${id} 也必须能在主菜单树里找到(镜像而非第二归属)`);
+  // 顶部快捷栏已整体下线:不再导出快捷芯片表,源码里也不留死代码/死样式
+  assert.equal('PC_QUICK_ACTIONS' in menuSpec, false, 'menu-spec 不得再导出 PC_QUICK_ACTIONS');
+  const [menubarSrc, coreSrc, cssSrc] = await Promise.all([
+    readFile(new URL('../src/modules/menubar.js', import.meta.url), 'utf8'),
+    readFile(new URL('../src/modules/core.js', import.meta.url), 'utf8'),
+    readFile(new URL('../src/style.css', import.meta.url), 'utf8'),
+  ]);
+  for (const [name, text] of [['menubar.js', menubarSrc], ['core.js', coreSrc], ['style.css', cssSrc]]) {
+    for (const needle of ['quickActions', 'buildQuickBar', 'quickActionItems', 'menu-quick-bar', 'menu-quick-chip', 'has-quick']) {
+      assert.equal(text.includes(needle), false, `${name} 里仍残留已下线的快捷栏 ${needle}`);
+    }
   }
 });
 
@@ -679,7 +683,7 @@ test('HTML 与 JS 中所有 data-command 均命中已注册命令(防死按钮�
   }
 });
 
-test('M3-R1 一级 7 项全带图标元数据 + quickActions 按次求值(不静态冻结)', async () => {
+test('M3-R1 一级 7 项全带图标元数据,渲染层不再注入快捷栏', async () => {
   const { menuSpec, menubar } = await loadMenubar();
   // 验收标准 4:一级 6 个子菜单都必须声明 icon/tooltip/keywords(设置直达的图标来自注册表)
   const roots = menuSpec.specFor('pc');
@@ -695,10 +699,6 @@ test('M3-R1 一级 7 项全带图标元数据 + quickActions 按次求值(不静
     if (!node.submenu) continue;
     assert.ok(node.icon, `rootMenuItems() 的「${node.label}」未透传 icon`);
   }
-  // R1 P0:quickActions 必须以函数引用传入,由 bindMenuButton 每次开菜单求值;
-  // 启动时静态求值(quickActionItems())会把建链前的 disabled 状态永久冻结。
-  assert.equal(typeof menubar.quickActionItems, 'function', 'quickActionItems 必须是导出的函数');
-  const src = await readFile(new URL('../src/modules/menubar.js', import.meta.url), 'utf8');
-  assert.match(src, /quickActions:\s*quickActionItems\s*[,}]/, 'menubar 必须把 quickActionItems 函数引用传给 bindMenuButton');
-  assert.equal(/quickActions:\s*quickActionItems\s*\(/.test(src), false, 'quickActions 不得在 bind 时立即求值(会把芯片禁用态冻结)');
+  assert.equal('quickActionItems' in menubar, false, 'menubar 不再导出快捷栏构造器');
+  assert.equal('quick' in menubar.menubarSnapshot(), false, 'menubarSnapshot() 不再暴露快捷栏字段');
 });
