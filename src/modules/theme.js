@@ -17,6 +17,24 @@ export const THEMES = [
 
 export const FOLLOW_PALETTE_ID = 'follow';
 
+/// 默认等宽字体栈与字号:预览区、真实 xterm、录像回放器共用同一份,避免三处各写一份。
+export const DEFAULT_TERM_FONT_FAMILY = '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
+export const DEFAULT_TERM_FONT_SIZE = 12;
+export const TERM_FONT_SIZE_MIN = 10;
+export const TERM_FONT_SIZE_MAX = 20;
+
+/// 空串/空白 = 跟随系统默认等宽;返回可直接交给 xterm 的字体栈。
+export function termFontStack(stack) {
+  return typeof stack === 'string' && stack.trim() ? stack.trim() : DEFAULT_TERM_FONT_FAMILY;
+}
+
+/// 字号统一钳制到 [10, 20]:非数字/空值回落默认 12,越界值收敛到边界。
+export function clampTermFontSize(raw, fallback = DEFAULT_TERM_FONT_SIZE) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n === 0) return fallback;
+  return Math.min(TERM_FONT_SIZE_MAX, Math.max(TERM_FONT_SIZE_MIN, n));
+}
+
 /// 调色板键的固定顺序:预览/编辑器/导入补全/导出都按这一份走,避免各处键序不一致。
 export const CORE_COLOR_KEYS = ['background', 'foreground', 'cursor', 'cursorAccent', 'selectionBackground'];
 export const ANSI_COLOR_KEYS = [
@@ -422,8 +440,30 @@ export function applyTermTheme(colors, stateRef = state) {
     for (const s of stateRef.sessions.values()) {
       try {
         if (s.term && s.term.options) s.term.options.theme = colors;
+        // WebGL 渲染器会把字形按颜色烘进纹理图集,只改 options.theme 不会重绘旧字形:
+        // 必须清空图集并整屏刷新才能立刻换成新配色。
+        if (s._webgl) {
+          try { s._webgl.clearTextureAtlas?.(); } catch { /* 单会话图集清理失败不阻断换色 */ }
+          try { s.term?.refresh?.(0, Math.max(0, (s.term.rows || 1) - 1)); } catch { /* 同上 */ }
+        }
       } catch { /* 单个会话的渲染器异常不拖累其余标签 */ }
     }
+  }
+  // 终端窗格四周的 6/8px 内边距原本露出 --bg,与 xterm 自己的主题底色不同色。
+  // 跟随终端配色同步 .term-pane 背景,消掉那圈异色边(文件/RDP 窗格有自己的底色)。
+  // 单标签模式下 renderLayout() 会摘除后台标签的 .term-pane 节点,只查 DOM 会漏掉
+  // 离屏会话的窗格,切回标签后残留旧底色;所以必须同时按会话表 s.pane 同步。
+  const bg = colors && colors.background;
+  const paintPane = (pane) => {
+    if (!bg || !pane || !pane.style) return;
+    if (pane.classList && (pane.classList.contains('file-pane') || pane.classList.contains('rdp-pane'))) return;
+    pane.style.background = bg;
+  };
+  if (stateRef && stateRef.sessions) {
+    for (const s of stateRef.sessions.values()) paintPane(s?.pane);
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const pane of document.querySelectorAll('.term-pane')) paintPane(pane);
   }
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent('nebula:term-theme', { detail: { colors } }));

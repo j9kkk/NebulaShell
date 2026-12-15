@@ -120,6 +120,7 @@ const P = {
 };
 
 import { icon as iconByName } from '../shared/icons.js';
+import { clampTermFontSize, termFontStack } from './theme.js';
 
 let bound = false;
 let themeBound = false;
@@ -214,8 +215,8 @@ function ensureTerm() {
     disableStdin: true,
     cursorBlink: false,
     // 与主终端同一份字体配置:回放画面和真实终端长得一样才有参考价值
-    fontSize: Number(ts.fontSize) || 13,
-    fontFamily: ts.fontFamily || '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
+    fontSize: clampTermFontSize(ts.fontSize),
+    fontFamily: termFontStack(ts.fontFamily),
     scrollback: 5000,
     theme: P.termTheme ? P.termTheme() : undefined,
   });

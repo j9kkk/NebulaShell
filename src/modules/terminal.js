@@ -25,7 +25,7 @@ import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { ImageAddon } from '@xterm/addon-image';
-import { THEMES, termTheme, applyTheme, v } from './theme.js';
+import { THEMES, clampTermFontSize, termFontStack, termTheme, applyTheme, v } from './theme.js';
 
 export { THEMES, termTheme, applyTheme, v };
 
@@ -1958,11 +1958,13 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
   const pane = tab.panes.get(targetPaneId).el;
   pane.innerHTML = '';
   pane.dataset.session = sessionId;
+  // 窗格四周的内边距底色跟随终端配色,不能露出外层 --bg(换预设后出现异色边)
+  pane.style.background = termTheme().background;
 
   const ts = (state.settings && state.settings.terminal) || {};
   const term = new Terminal({
-    fontSize: Number(ts.fontSize) || 13,
-    fontFamily: ts.fontFamily || '"SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
+    fontSize: clampTermFontSize(ts.fontSize),
+    fontFamily: termFontStack(ts.fontFamily),
     cursorBlink: true,
     scrollback: Number(ts.scrollback) || 2000,
     theme: termTheme(),
@@ -2138,6 +2140,14 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
     });
   } catch { /* 老版本 xterm 无 parser API:跳过 */ }
   state.sessions.set(sessionId, session);
+  // 观测钩子:从活跃终端实例读真实 options(含 WebGL 渲染时也能核字体/字号是否已套用)。
+  if (window.__NB_E2E__ || window.nebula?.testMode) {
+    window.__NB_TERM_OPTIONS__ = () => {
+      const active = state.sessions.get(state.activeId) || [...state.sessions.values()].at(-1);
+      const options = active?.term?.options;
+      return options ? { fontFamily: options.fontFamily || '', fontSize: options.fontSize } : null;
+    };
+  }
   // e2e 钩子:WebGL 渲染下终端文本不再出现在 .xterm-rows 的 DOM 里,
   // 测试统一从这里读(基于 buffer API,渲染无关)。
   if (window.__NB_E2E__) {
@@ -2836,7 +2846,7 @@ function placeGhost(s, el) {
   el.style.left = `${(box.left - outer.left - host.clientLeft) + cell * cellW}px`;
   el.style.top = `${(box.top - outer.top - host.clientTop) + (buffer.cursorY || 0) * cellH}px`;
   el.style.lineHeight = `${cellH}px`;
-  el.style.fontSize = `${Number(term.options && term.options.fontSize) || 13}px`;
+  el.style.fontSize = `${clampTermFontSize(term.options && term.options.fontSize)}px`;
   // 与终端同字体(xterm 的 fontFamily 可被设置页改成任意字体,不能靠 CSS 变量)
   el.style.fontFamily = (term.options && term.options.fontFamily) || '';
   return true;

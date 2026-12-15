@@ -1067,16 +1067,15 @@
               <span class="term-preview-title">
                 <span class="mi" data-icon="terminal"></span>
                 <strong id="term-preview-name">跟随外观</strong>
-                <span id="term-preview-meta" class="term-preview-meta">· 系统默认等宽 · 13px</span>
+                <span id="term-preview-meta" class="term-preview-meta">· 系统默认等宽 · 12px</span>
               </span>
-              <span id="term-contrast-badge" class="term-contrast-badge" data-level="ok">对比度 13.4:1 · 清晰</span>
             </div>
             <div id="term-preview-screen" class="term-preview-screen" aria-label="终端主题实时预览">
               <div class="tp-line"><span class="tp-user">joker@prod</span> <span class="tp-path">~/nebula-shell</span> <span class="tp-git">git:(main)</span> $ ls -la</div>
               <div class="tp-line"><span class="tp-dim">drwxr-xr-x</span>  <span class="tp-dir">src/</span>  <span class="tp-exec">build.sh*</span>  <span class="tp-link">latest -&gt; dist</span></div>
               <div class="tp-line"><span class="tp-warn">[WARN]</span> 连接池负载 85%  <span class="tp-err">[ERR]</span> TLS 握手超时</div>
-              <div class="tp-line">$ <span class="tp-sel">echo "Hello NebulaShell"</span><span class="tp-cursor"> </span></div>
-              <div class="tp-line">$ docker compose <span class="tp-ghost">up -d --build</span><span class="tp-ghost-hint">[→ 采纳]</span></div>
+              <div class="tp-line">$ <span class="tp-sel">echo "Hello NebulaShell"</span><span class="tp-cursor"></span></div>
+              <div class="tp-line">$ docker compose <span class="tp-ghost">up -d --build</span></div>
             </div>
           </div>
 
@@ -1205,7 +1204,7 @@
             <div class="term-font-cell">
               <div class="term-font-row">
                 <select id="term-font-preset">
-                  <option value='"SF Mono", Menlo, Consolas, "Liberation Mono", monospace'>系统默认等宽（SF Mono / Menlo / Consolas）</option>
+                  <option value="">系统默认等宽</option>
                   <option value='"JetBrainsMono Nerd Font", "JetBrains Mono", monospace'>JetBrains Mono / Nerd Font</option>
                   <option value='"MesloLGS NF", "MesloLGS Nerd Font", Menlo, monospace'>MesloLGS Nerd Font（Powerlevel10k 推荐）</option>
                   <option value='"Hack Nerd Font", Hack, monospace'>Hack Nerd Font</option>
@@ -1215,9 +1214,8 @@
                 </select>
               </div>
               <input id="term-fontfamily" class="term-font-custom hidden" type="text" placeholder='"JetBrainsMono Nerd Font", "SF Mono", monospace' spellcheck="false" autocomplete="off" />
-              <span class="term-font-tip">提示:推荐安装 Nerd Font(如 MesloLGS NF / JetBrainsMono NF)以完整显示 Powerline 与 Git 图标。</span>
             </div>
-            <label for="term-fontsize">字号</label><input id="term-fontsize" type="number" min="10" max="20" value="13" />
+            <label for="term-fontsize">字号</label><input id="term-fontsize" type="number" min="10" max="20" value="12" />
             <label for="term-scrollback">回滚行数</label><input id="term-scrollback" type="number" min="1000" max="20000" step="1000" value="2000" />
             <label for="term-inlinesuggest">行内补全</label>
             <label class="switch" for="term-inlinesuggest">

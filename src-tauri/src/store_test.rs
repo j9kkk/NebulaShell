@@ -87,6 +87,27 @@ fn settings_roundtrip_and_clamp() {
     assert_eq!(s["ai"]["apiKeyLen"], json!(17));
 }
 
+/// v0.17.0:新用户默认终端字号 12;已保存用户的既有字号不受默认值调整影响。
+#[test]
+fn terminal_font_size_defaults_to_12_and_keeps_saved_value() {
+    let store = tmp_store("term-fontsize-12");
+    let s = store.get_settings();
+    assert_eq!(s["terminal"]["fontSize"], json!(12), "默认字号 12");
+    // 已有保存值(如 15)保存/读取后保持原值,不被新默认覆盖
+    let s = store
+        .save_settings(&json!({ "terminal": { "fontSize": 15 } }))
+        .unwrap();
+    assert_eq!(s["terminal"]["fontSize"], json!(15.0));
+    let reloaded = Store::load_plain(store.dir.clone()).get_settings();
+    assert_eq!(reloaded["terminal"]["fontSize"], json!(15.0));
+    // 非法字号回落新默认 12(不是旧的 13)
+    let s = store
+        .save_settings(&json!({ "terminal": { "fontSize": "bad" } }))
+        .unwrap();
+    assert_eq!(s["terminal"]["fontSize"], json!(12.0));
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
 /// 终端主题系统(2026-12-14):配色/字体/自定义主题写读全链路 + 非法输入清洗。
 #[test]
 fn terminal_theme_roundtrip_and_validation() {

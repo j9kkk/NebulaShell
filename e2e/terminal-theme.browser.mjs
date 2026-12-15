@@ -7,16 +7,21 @@
 // 0) 初始几何:首次打开终端分区 scrollTop===0,应用外观分段与预设首行完整可见,
 //    底栏与分区底零缝不透明,内容高度按 SPEC D-01 = min(580px, 100dvh-150px);
 // 1) 顶部实时预览块常驻吸附(position: sticky),滚到底部仍在可视区;
+//    预览顶栏无对比度胶囊、字体下无 Nerd Font 提示、无 [→ 采纳] 假标签,
+//    新用户默认字号 12,行高 1.2、直角块光标、灰字与 .term-ghost 同观感且无伪加粗;
 // 2) 应用外观与终端配色解耦:切「日蚀亮」只动 data-theme 与预览配色,切 Dracula 预设
-//    只动终端配色、data-theme 不变;对比度胶囊随配色实时重算且与真实色值一致;
+//    只动终端配色、data-theme 不变;背景真实终端的 .term-pane 底色与预览底色一致;
 // 3) 16 色编辑器:复制当前预设为自定义 → 20 个取色格(4 核心 + 16 色),改背景色/前景色
-//    预览即时跟着变,对比度跌破 4.5:1 只给温和提醒不阻断;重命名与删除生效;
+//    预览即时跟着变,对比度跌破 4.5:1 只在编辑器内温和提醒不阻断;重命名与删除生效;
 //    HEX 框逐字键入 #123456 不截断不失焦(3 位短码留到 change 归一并联动 cursorAccent),
 //    收起编辑器不重置当前自定义主题;主题名按纯文本渲染(HTML 名不生成真实节点);
 // 4) 导入导出:四种样例都能解析,坏文本给错误提示不炸;导出 JSON 可解析且 21 键齐全;
-// 5) 字体:选 Nerd Font 预设后预览字体族随之改变;
-// 6) 保存/取消:保存把 palette/fontFamily/customThemes 交给 settings:save 并即时应用;
-//    Esc 回滚未保存草稿(外观与配色都回到已保存值),不留半套主题。
+// 5) 字体:选 Nerd Font 预设后预览与背景真实终端字体族同步改变;字号手输 120 时
+//    预览钳制 20px 且高度受控(<=240px),下方表单仍可滚动可操作,失焦纠回 20;
+// 6) 开关:点击「行内补全」及录制分区任意 .switch 后,设置弹窗外壳 scrollTop===0、
+//    标题栏与左侧菜单零位移;
+// 7) 保存/取消:保存把 palette/fontFamily/customThemes/fontSize 交给 settings:save 并即时应用;
+//    Esc 回滚未保存草稿(外观、配色、字体/字号都回到已保存值),背景终端同步回滚。
 //
 // 前置:npm run build:web
 // 用法:node e2e/terminal-theme.browser.mjs          (SHOT_DIR=... 可指定截图目录)
@@ -91,11 +96,12 @@ function mockSource(theme) {
   const STORE_KEY = '__nb_term_settings__';
   const read = () => { try { return JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); } catch { return null; } };
   const defaults = {
-    terminal: { fontSize: 13, theme: ${JSON.stringify(theme)}, scrollback: 2000, inlineSuggest: true,
+    terminal: { fontSize: 12, theme: ${JSON.stringify(theme)}, scrollback: 2000, inlineSuggest: true,
                 palette: 'follow', fontFamily: '', customThemes: [] },
     openTempDir: '',
     ai: { provider: 'custom', protocol: 'openai', baseUrl: 'https://fake.example/v1', model: 'gpt-5', models: [] },
   };
+  const host = { id: 'h1', name: 'demo', host: '10.0.0.9', port: 22, username: 'root', protocol: 'ssh', hasPassword: true, hasKey: false };
   let settings = read() || defaults;
   const clone = (v) => JSON.parse(JSON.stringify(v));
   const calls = [];
@@ -112,7 +118,8 @@ function mockSource(theme) {
         try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch {}
         return { ok: true, data: clone(settings) };
       }
-      if (channel === 'hosts:list') return { ok: true, data: [] };
+      if (channel === 'hosts:list') return { ok: true, data: [clone(host)] };
+      if (channel === 'ssh:connect') return { ok: true, data: null };
       return { ok: true, data: null };
     },
     on: () => () => {},
@@ -157,17 +164,20 @@ function serve(dir) {
   });
 }
 
-/// 一次采样:预览块几何 + 配色 + 胶囊 + 分段控件状态
+/// 一次采样:预览块几何 + 配色 + 元信息 + 背景真实终端字体/底色
 const SNAP = () => {
   const wrap = document.querySelector('#term-preview-wrap');
   const screen = document.querySelector('#term-preview-screen');
-  const badge = document.querySelector('#term-contrast-badge');
   const name = document.querySelector('#term-preview-name');
+  const meta = document.querySelector('#term-preview-meta');
   const cs = wrap ? getComputedStyle(wrap) : null;
   const scs = screen ? getComputedStyle(screen) : null;
   const rect = wrap ? wrap.getBoundingClientRect() : null;
   const sec = document.querySelector('#settings-sec-terminal');
   const secRect = sec ? sec.getBoundingClientRect() : null;
+  const pane = document.querySelector('.term-pane');
+  const rows = pane ? pane.querySelector('.xterm-rows') : null;
+  const rowCs = rows ? getComputedStyle(rows) : null;
   return {
     exists: !!wrap,
     position: cs ? cs.position : '',
@@ -177,9 +187,15 @@ const SNAP = () => {
     screenBg: scs ? scs.backgroundColor : '',
     screenColor: scs ? scs.color : '',
     screenFont: scs ? scs.fontFamily : '',
-    badge: badge ? badge.textContent : '',
-    badgeLevel: badge ? badge.dataset.level : '',
+    screenFontSize: scs ? parseFloat(scs.fontSize) : 0,
+    lineHeightRatio: scs ? parseFloat(scs.lineHeight) / parseFloat(scs.fontSize) : 0,
+    wrapHeight: rect ? rect.height : 0,
+    screenHeight: screen ? screen.getBoundingClientRect().height : 0,
+    meta: meta ? meta.textContent.trim() : '',
     name: name ? name.textContent.trim() : '',
+    paneBg: pane ? getComputedStyle(pane).backgroundColor : '',
+    termOptions: typeof window.__NB_TERM_OPTIONS__ === 'function' ? window.__NB_TERM_OPTIONS__() : null,
+    webgl: pane ? { hasRows: !!rows, canvases: pane.querySelectorAll('.xterm-screen canvas').length } : null,
     appearance: document.querySelector('#term-appearance-slider')?.dataset.value || '',
     docTheme: document.documentElement.dataset.theme || '',
     activePalette: document.querySelector('#term-preset-grid .term-preset-card.active')?.dataset.paletteId
@@ -225,15 +241,20 @@ async function main() {
     await page.waitForFunction(() => !!window.__nbTest, null, { timeout: 8000 });
     await page.evaluate(() => window.__nbTest.openSettings('terminal'));
     await page.waitForSelector('#settings-sec-terminal:not(.hidden)', { timeout: 8000 });
-    // 等一次预览渲染完成(胶囊有文本才算就绪)
+    // 等一次预览渲染完成(元信息含字号才算就绪)
     await page.waitForFunction(() => {
-      const b = document.querySelector('#term-contrast-badge');
-      return b && /对比度/.test(b.textContent || '');
+      const meta = document.querySelector('#term-preview-meta');
+      return meta && /\d+px/.test(meta.textContent || '');
     }, null, { timeout: 8000 });
     await page.waitForTimeout(120);
   };
 
   await page.goto(url, { waitUntil: 'domcontentloaded' });
+  // 先用假后端种下的主机建一个真实终端会话:验证设置改动同步到背景 xterm 与 .term-pane
+  await page.waitForSelector('#host-list .host-item', { timeout: 8000 });
+  await page.locator('#host-list .host-item').first().click();
+  await page.waitForSelector('.term-pane .xterm', { timeout: 8000 });
+  await page.waitForTimeout(320);
   await openSettings();
 
   // ---- 0. 初始几何:不滚偏、外观与预设首行可见、底栏无缝、高度按 D-01 ----
@@ -275,33 +296,54 @@ async function main() {
     return need.filter((c) => !document.querySelector('#term-preview-screen .' + c));
   });
   check('预览含提示符/目录/可执行/警告错误/选区/行内补全', rows.length === 0, rows.length ? '缺: ' + rows.join(',') : '');
-  const cursorVisible = await page.evaluate(() => {
+  const cursorInfo = await page.evaluate(() => {
     const c = document.querySelector('#term-preview-screen .tp-cursor');
-    if (!c) return false;
+    if (!c) return null;
     const r = c.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+    const cs = getComputedStyle(c);
+    return { w: r.width, h: r.height, radius: cs.borderRadius };
   });
-  check('预览含可见光标块', cursorVisible);
-  const ratioOk = await page.evaluate(() => {
-    const badge = document.querySelector('#term-contrast-badge').textContent || '';
-    const m = badge.match(/([\d.]+):1/);
-    if (!m) return { ok: false, why: '胶囊里没有比值: ' + badge };
-    const screen = getComputedStyle(document.querySelector('#term-preview-screen'));
-    const parse = (c) => c.match(/\d+/g).slice(0, 3).map(Number);
-    const lum = (rgb) => {
-      const [r, g, b] = rgb.map((v) => {
-        const x = v / 255;
-        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  check('预览含可见直角块光标', !!cursorInfo && cursorInfo.w > 0 && cursorInfo.h > 0 && cursorInfo.radius === '0px', JSON.stringify(cursorInfo));
+  const previewChrome = await page.evaluate(() => {
+    const bar = document.querySelector('.term-preview-bar');
+    const screen = document.querySelector('#term-preview-screen');
+    const scs = getComputedStyle(screen);
+    const meta = document.querySelector('#term-preview-meta');
+    const ghost = screen.querySelector('.tp-ghost');
+    const gcs = ghost ? getComputedStyle(ghost) : null;
+    const user = screen.querySelector('.tp-user');
+    const pane = document.querySelector('.term-pane');
+    return {
+      hasBadge: !!document.querySelector('#term-contrast-badge'),
+      barText: bar ? bar.textContent : '',
+      hasFontTip: !!document.querySelector('.term-font-tip'),
+      hasNerdTip: (document.querySelector('#settings-sec-terminal')?.textContent || '').includes('推荐安装'),
+      hasAdopt: screen.textContent.includes('采纳'),
+      meta: meta ? meta.textContent : '',
+      sizeValue: document.querySelector('#term-fontsize')?.value || '',
+      fontSize: parseFloat(scs.fontSize),
+      lineHeightRatio: parseFloat(scs.lineHeight) / parseFloat(scs.fontSize),
+      fontWeight: user ? getComputedStyle(user).fontWeight : '',
+      ghostOpacity: gcs ? gcs.opacity : '',
+      ghostLigatures: gcs ? gcs.fontVariantLigatures : '',
+      paneBg: pane ? getComputedStyle(pane).backgroundColor : '',
+      screenBg: scs.backgroundColor,
     };
-    const a = lum(parse(screen.backgroundColor));
-    const b2 = lum(parse(screen.color));
-    const real = (Math.max(a, b2) + 0.05) / (Math.min(a, b2) + 0.05);
-    return { ok: Math.abs(real - Number(m[1])) <= 0.15, why: `胶囊 ${m[1]} vs 实测 ${real.toFixed(2)}` };
   });
-  check('对比度胶囊与真实色值一致', ratioOk.ok, ratioOk.why);
-  check('胶囊等级 ok(默认跟随外观 ≥7:1)', s.badgeLevel === 'ok', `level=${s.badgeLevel} text=${s.badge}`);
+  check('预览顶栏无对比度胶囊', !previewChrome.hasBadge && !/对比度/.test(previewChrome.barText), previewChrome.barText);
+  check('字体下无 Nerd Font 常驻提示', !previewChrome.hasFontTip && !previewChrome.hasNerdTip);
+  check('预览移除真实终端没有的 [→ 采纳] 标签', !previewChrome.hasAdopt);
+  check('新用户默认字号 12 且元信息显示「系统默认等宽 · 12px」',
+    previewChrome.sizeValue === '12' && previewChrome.fontSize === 12 && /系统默认等宽/.test(previewChrome.meta) && /12px/.test(previewChrome.meta),
+    `value=${previewChrome.sizeValue} fontSize=${previewChrome.fontSize} meta=${previewChrome.meta}`);
+  check('预览行高对齐 xterm(1.2)', Math.abs(previewChrome.lineHeightRatio - 1.2) < 0.03, `ratio=${previewChrome.lineHeightRatio}`);
+  check('预览文字不做伪加粗', previewChrome.fontWeight === '400', `weight=${previewChrome.fontWeight}`);
+  check('预览灰字与 .term-ghost 同观感(0.75 透明 + 关闭连字)', previewChrome.ghostOpacity === '0.75' && previewChrome.ghostLigatures === 'none',
+    `opacity=${previewChrome.ghostOpacity} ligatures=${previewChrome.ghostLigatures}`);
+  check('背景真实终端 .term-pane 底色与预览一致', !!previewChrome.paneBg && previewChrome.paneBg === previewChrome.screenBg,
+    `pane=${previewChrome.paneBg} screen=${previewChrome.screenBg}`);
+  check('背景真实终端运行在 WebGL canvas 渲染', !!s.webgl && s.webgl.canvases > 0 && !s.webgl.hasRows, JSON.stringify(s.webgl));
+  check('背景真实终端字体/字号初始读自默认配置', !!s.termOptions && s.termOptions.fontSize === 12, JSON.stringify(s.termOptions));
   await snap('01-settings-terminal');
 
   // ---- 2. 外观 / 终端配色解耦 ----
@@ -313,12 +355,14 @@ async function main() {
   s = await page.evaluate(SNAP);
   check(`切外观(${altAppearance})后 data-theme 跟随`, s.docTheme === altAppearance, `data-theme=${s.docTheme}`);
   check('切外观后预览底色随之改变', s.screenBg !== beforeAppearance.screenBg, `${beforeAppearance.screenBg} → ${s.screenBg}`);
+  check('切外观后背景终端 .term-pane 底色与预览一致', s.paneBg === s.screenBg, `pane=${s.paneBg} screen=${s.screenBg}`);
   check('切外观不影响所选预设(仍是 follow)', s.activePalette === 'follow', `active=${s.activePalette}`);
 
   await page.locator('#term-preset-grid .term-preset-card[data-palette-id="dracula"]').click();
   await page.waitForTimeout(160);
   s = await page.evaluate(SNAP);
   check('选 Dracula 预设后预览底色变成 #282a36', s.screenBg === 'rgb(40, 42, 54)', `bg=${s.screenBg}`);
+  check('选 Dracula 预设后背景终端 .term-pane 底色同步', s.paneBg === s.screenBg, `pane=${s.paneBg} screen=${s.screenBg}`);
   check('选预设不改应用外观', s.docTheme === altAppearance && s.appearance === altAppearance, `data-theme=${s.docTheme}`);
   check('预览标题显示预设名', /Dracula/i.test(s.name), `name=${s.name}`);
   await snap('02-dracula-preset');
@@ -437,13 +481,16 @@ async function main() {
   await page.fill('#term-color-core-grid .term-hex-input[data-hex-key="foreground"]', '#121826');
   await page.waitForTimeout(220);
   const warn = await page.evaluate(() => {
-    const badge = document.querySelector('#term-contrast-badge');
     const warnEl = document.querySelector('#term-editor-contrast-warn');
     const visible = warnEl ? !warnEl.classList.contains('hidden') : false;
-    return { level: badge.dataset.level, text: badge.textContent, visible, warnText: warnEl ? warnEl.textContent.trim() : '' };
+    return {
+      hasBadge: !!document.querySelector('#term-contrast-badge'),
+      visible,
+      warnText: warnEl ? warnEl.textContent.trim() : '',
+    };
   });
-  check('低对比度时胶囊降级为 warn', warn.level === 'warn', `level=${warn.level} text=${warn.text}`);
-  check('低对比度只给温和提醒(编辑器仍可用)', warn.visible && /4\.5/.test(warn.warnText), warn.warnText);
+  check('对比度胶囊已彻底移除', !warn.hasBadge);
+  check('低对比度只在编辑器内给温和提醒(不阻断)', warn.visible && /4\.5/.test(warn.warnText), warn.warnText);
   const stillEditable = await page.evaluate(() => {
     const input = document.querySelector('#term-color-core-grid .term-hex-input[data-hex-key="background"]');
     return !!input && !input.disabled && !input.readOnly;
@@ -454,16 +501,25 @@ async function main() {
   await page.locator('#btn-fix-contrast').click();
   await page.waitForTimeout(220);
   const fixed = await page.evaluate(() => {
-    const badge = document.querySelector('#term-contrast-badge');
     const warnEl = document.querySelector('#term-editor-contrast-warn');
-    const m = (badge.textContent || '').match(/([\d.]+):1/);
+    const fg = document.querySelector('#term-color-core-grid .term-hex-input[data-hex-key="foreground"]').value;
+    const bg = document.querySelector('#term-color-core-grid .term-hex-input[data-hex-key="background"]').value;
+    const rgb = (hex) => { const h = hex.replace('#', ''); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); };
+    const lum = (c) => {
+      const [r, g, b] = rgb(c).map((v) => {
+        const x = v / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const a = lum(fg); const b2 = lum(bg);
     return {
-      ratio: m ? Number(m[1]) : 0,
+      ratio: (Math.max(a, b2) + 0.05) / (Math.min(a, b2) + 0.05),
       warnHidden: warnEl.classList.contains('hidden'),
-      bg: document.querySelector('#term-color-core-grid .term-hex-input[data-hex-key="background"]').value,
+      bg,
     };
   });
-  check('自动调高对比后比值 ≥4.5:1 且提醒收起', fixed.ratio >= 4.5 && fixed.warnHidden, `ratio=${fixed.ratio} warnHidden=${fixed.warnHidden}`);
+  check('自动调高对比后比值 ≥4.5:1 且提醒收起', fixed.ratio >= 4.5 && fixed.warnHidden, `ratio=${fixed.ratio.toFixed(2)} warnHidden=${fixed.warnHidden}`);
   check('自动调高对比只动前景不动背景', fixed.bg === '#0b1020', `bg=${fixed.bg}`);
 
   // 重命名
@@ -566,13 +622,113 @@ async function main() {
   await page.locator('#btn-export-close').click();
   await page.waitForTimeout(160);
 
-  // ---- 5. 字体 ----
+  // ---- 5. 字体 + 字号钳制 + 开关零位移 ----
   await page.locator('#term-font-preset').selectOption({ label: 'JetBrains Mono / Nerd Font' });
   await page.waitForTimeout(220);
   s = await page.evaluate(SNAP);
   check('选 Nerd Font 预设后预览字体族跟随', /JetBrainsMono/i.test(s.screenFont), s.screenFont);
   const fontApplied = await page.evaluate(() => document.querySelector('#term-font-preset')?.value || '');
   check('字体下拉选中 Nerd Font 字体栈', /JetBrainsMono/i.test(fontApplied), fontApplied);
+  check('改字体实时同步到背景真实终端', !!s.termOptions && /JetBrainsMono/i.test(s.termOptions.fontFamily) && s.termOptions.fontSize === 12,
+    JSON.stringify(s.termOptions));
+  check('元信息显示所选字体名与字号', /JetBrainsMono/i.test(s.meta) && /12px/.test(s.meta), s.meta);
+
+  // #7 字号手输 120:预览按 20px 渲染且高度受控(<=240px),下方表单仍可滚动可操作,失焦纠回 20
+  const sizeInput = page.locator('#term-fontsize');
+  await sizeInput.fill('120');
+  await page.waitForTimeout(220);
+  const clamped120 = await page.evaluate(() => {
+    const wrap = document.querySelector('#term-preview-wrap');
+    const screen = document.querySelector('#term-preview-screen');
+    const sec = document.querySelector('#settings-sec-terminal');
+    const back = document.querySelector('#term-scrollback');
+    const scs = getComputedStyle(screen);
+    const sr = sec.getBoundingClientRect();
+    sec.scrollTop = sec.scrollHeight;
+    const br = back.getBoundingClientRect();
+    const result = {
+      input: document.querySelector('#term-fontsize').value,
+      screenFontSize: parseFloat(scs.fontSize),
+      screenHeight: screen.getBoundingClientRect().height,
+      wrapHeight: wrap.getBoundingClientRect().height,
+      meta: document.querySelector('#term-preview-meta').textContent,
+      scrollable: sec.scrollHeight > sec.clientHeight && sec.scrollTop > 0,
+      backVisible: br.top >= sr.top - 1 && br.bottom <= sr.bottom + 1 && br.width > 0 && br.height > 0,
+      backEnabled: !back.disabled && !back.readOnly,
+      scrollHeight: sec.scrollHeight,
+      clientHeight: sec.clientHeight,
+      scrollTop: sec.scrollTop,
+    };
+    sec.scrollTop = 0;
+    return result;
+  });
+  check('字号 120 时预览钳制 20px 且高度受控(<=240px)',
+    clamped120.screenFontSize === 20 && clamped120.wrapHeight <= 240 && clamped120.screenHeight <= 168,
+    `fontSize=${clamped120.screenFontSize} wrap=${clamped120.wrapHeight} screen=${clamped120.screenHeight}`);
+  check('字号 120 时下方配置表单仍完全可滚动可操作',
+    clamped120.scrollable && clamped120.backVisible && clamped120.backEnabled,
+    JSON.stringify({ scrollable: clamped120.scrollable, backVisible: clamped120.backVisible, scrollHeight: clamped120.scrollHeight, clientHeight: clamped120.clientHeight }));
+  const xterm120 = await page.evaluate(() => window.__NB_TERM_OPTIONS__?.()?.fontSize ?? '');
+  check('字号 120 预览时真实终端按钳制值 20px 同步', xterm120 === 20, `xterm=${xterm120}`);
+  await sizeInput.blur();
+  await page.waitForTimeout(180);
+  check('字号失焦后越界值纠回 20', (await sizeInput.inputValue()) === '20', `value=${await sizeInput.inputValue()}`);
+  await sizeInput.fill('12');
+  await sizeInput.blur();
+  await page.waitForTimeout(180);
+  check('字号恢复 12 后输入框与预览一致', (await sizeInput.inputValue()) === '12' && (await page.evaluate(SNAP)).screenFontSize === 12);
+
+  // #6 开关零位移:点「行内补全」及录制分区任意 .switch,弹窗外壳不能滚动、标题栏/左导航不能位移
+  const measureShell = () => page.evaluate(() => {
+    const card = document.querySelector('.modal-card.settings-card');
+    const body = document.querySelector('.settings-body');
+    const head = document.querySelector('#modal-settings .modal-head');
+    const nav = document.querySelector('#modal-settings .settings-nav');
+    return {
+      cardScrollTop: card.scrollTop,
+      bodyScrollTop: body.scrollTop,
+      headTop: head.getBoundingClientRect().top,
+      navTop: nav.getBoundingClientRect().top,
+    };
+  });
+  const sameShell = (a, b) => b.cardScrollTop === 0 && b.bodyScrollTop === 0
+    && Math.abs(a.headTop - b.headTop) < 0.5 && Math.abs(a.navTop - b.navTop) < 0.5;
+
+  await page.evaluate(() => { document.querySelector('#settings-sec-terminal').scrollTop = document.querySelector('#settings-sec-terminal').scrollHeight; });
+  await page.waitForTimeout(120);
+  const shellBefore = await measureShell();
+  const inlineBefore = await page.evaluate(() => document.querySelector('#term-inlinesuggest').checked);
+  await page.locator('label.switch[for="term-inlinesuggest"] .switch-slider').click();
+  await page.waitForTimeout(160);
+  const shellAfter = await measureShell();
+  const inlineAfter = await page.evaluate(() => document.querySelector('#term-inlinesuggest').checked);
+  check('点击行内补全开关后弹窗外壳零滚动、标题栏与左侧菜单零位移',
+    sameShell(shellBefore, shellAfter) && inlineAfter !== inlineBefore,
+    JSON.stringify({ shellBefore, shellAfter, inlineBefore, inlineAfter }));
+  await page.locator('label.switch[for="term-inlinesuggest"] .switch-slider').click();
+  await page.waitForTimeout(120);
+
+  // 录制分区三个开关同样验证(任意 .switch)
+  await page.locator('#settings-tab-log').click();
+  await page.waitForSelector('#settings-sec-log:not(.hidden)', { timeout: 5000 });
+  await page.waitForTimeout(140);
+  for (const id of ['setlog-auto', 'setlog-timestamps', 'setlog-screen']) {
+    const before = await measureShell();
+    const checkedBefore = await page.evaluate((sel) => document.querySelector(sel).checked, '#' + id);
+    await page.locator(`label.switch[for="${id}"] .switch-slider`).click();
+    await page.waitForTimeout(140);
+    const after = await measureShell();
+    const checkedAfter = await page.evaluate((sel) => document.querySelector(sel).checked, '#' + id);
+    check(`点击 ${id} 开关后弹窗外壳零滚动、标题栏与左侧菜单零位移`,
+      sameShell(before, after) && checkedAfter !== checkedBefore,
+      JSON.stringify({ before, after }));
+    await page.locator(`label.switch[for="${id}"] .switch-slider`).click();
+    await page.waitForTimeout(100);
+  }
+  await page.locator('#settings-tab-terminal').click();
+  await page.waitForSelector('#settings-sec-terminal:not(.hidden)', { timeout: 5000 });
+  await page.waitForTimeout(160);
+  await page.evaluate(() => { document.querySelector('#settings-sec-terminal').scrollTop = 0; });
 
   // 关掉行内补全:预览里的灰字提示同步隐藏,并标记草稿有未保存更改
   const inlineState = await page.evaluate(() => {
@@ -600,14 +756,21 @@ async function main() {
     const call = (window.__NB_CALLS__ || []).filter((c) => c.channel === 'settings:save').pop();
     return call ? call.payload : null;
   });
-  check('保存提交了 palette/fontFamily/customThemes', !!saved && !!saved.terminal
+  check('保存提交了 palette/fontFamily/fontSize/customThemes', !!saved && !!saved.terminal
     && typeof saved.terminal.palette === 'string'
     && typeof saved.terminal.fontFamily === 'string'
-    && Array.isArray(saved.terminal.customThemes), saved ? JSON.stringify({ palette: saved.terminal.palette, font: saved.terminal.fontFamily.slice(0, 24), custom: saved.terminal.customThemes.length }) : 'no call');
+    && saved.terminal.fontSize === 12
+    && Array.isArray(saved.terminal.customThemes), saved ? JSON.stringify({ palette: saved.terminal.palette, font: saved.terminal.fontFamily.slice(0, 24), fontSize: saved.terminal.fontSize, custom: saved.terminal.customThemes.length }) : 'no call');
   const closed = await page.evaluate(() => document.getElementById('modal-settings').classList.contains('hidden'));
   check('保存后设置窗关闭', closed);
   const savedAppearance = await page.evaluate(() => document.documentElement.dataset.theme);
   check('保存后应用外观即时生效', savedAppearance === altAppearance, `data-theme=${savedAppearance} 期望=${altAppearance}`);
+  const savedSnap = await page.evaluate(SNAP);
+  const savedTerminalState = savedSnap.termOptions || {};
+  check('保存后背景终端字体/字号/窗格底色即时生效',
+    /JetBrainsMono/i.test(savedTerminalState.fontFamily || '') && savedTerminalState.fontSize === 12
+    && !!savedSnap.paneBg && savedSnap.paneBg === savedSnap.screenBg,
+    JSON.stringify({ options: savedTerminalState, paneBg: savedSnap.paneBg, previewBg: savedSnap.screenBg }));
 
   // 重开:持久化后的选择要回来
   await openSettings();
@@ -619,23 +782,48 @@ async function main() {
     `name=${reopened.name} active=${reopened.activePalette} saved=${saved.terminal.palette}`,
   );
   check('重开设置页保留已保存的自定义主题', await page.evaluate(() => document.querySelectorAll('#term-custom-grid .term-custom-card').length) >= 1);
+  check('重开设置页保留已保存的字体与字号',
+    /JetBrainsMono/i.test(reopened.screenFont) && reopened.screenFontSize === 12 && (await page.locator('#term-fontsize').inputValue()) === '12',
+    `font=${reopened.screenFont} size=${reopened.screenFontSize}`);
 
-  // ---- 7. Esc 回滚未保存草稿 ----
+  // ---- 7. Esc 回滚未保存草稿(配色 + 字体/字号 + 背景终端) ----
   await page.locator('#term-preset-grid .term-preset-card[data-palette-id="gruvbox-dark"]').click();
-  await page.waitForTimeout(180);
+  await page.locator('#term-font-preset').selectOption({ label: 'MesloLGS Nerd Font（Powerlevel10k 推荐）' });
+  await page.locator('#term-fontsize').fill('18');
+  await page.waitForTimeout(240);
   const draft = await page.evaluate(SNAP);
   check('草稿态已切到 Gruvbox Dark', /Gruvbox/i.test(draft.name), `name=${draft.name}`);
+  check('草稿态背景终端窗格底色与预览同步', draft.paneBg === draft.screenBg, `pane=${draft.paneBg} screen=${draft.screenBg}`);
+  check('草稿态字体/字号实时同步到背景终端',
+    !!draft.termOptions && /MesloLGS/i.test(draft.termOptions.fontFamily) && draft.termOptions.fontSize === 18,
+    JSON.stringify(draft.termOptions));
   await page.keyboard.press('Escape');
   await page.waitForTimeout(360);
-  const afterEsc = await page.evaluate(() => ({
-    closed: document.getElementById('modal-settings').classList.contains('hidden'),
-    theme: document.documentElement.dataset.theme,
-  }));
+  const afterEsc = await page.evaluate(() => {
+    const pane = document.querySelector('.term-pane');
+    const screen = document.querySelector('#term-preview-screen');
+    const options = typeof window.__NB_TERM_OPTIONS__ === 'function' ? window.__NB_TERM_OPTIONS__() : null;
+    return {
+      closed: document.getElementById('modal-settings').classList.contains('hidden'),
+      theme: document.documentElement.dataset.theme,
+      paneBg: pane ? getComputedStyle(pane).backgroundColor : '',
+      previewBg: screen ? getComputedStyle(screen).backgroundColor : '',
+      options,
+    };
+  });
   check('Esc 关闭设置窗', afterEsc.closed);
   check('Esc 后应用外观回到已保存值', afterEsc.theme === altAppearance, `data-theme=${afterEsc.theme} 期望=${altAppearance}`);
+  check('Esc 后背景终端窗格底色回滚到已保存配色', !!afterEsc.paneBg && afterEsc.paneBg === afterEsc.previewBg,
+    `pane=${afterEsc.paneBg} preview=${afterEsc.previewBg}`);
+  check('Esc 后背景终端字体/字号回滚到已保存值',
+    !!afterEsc.options && /JetBrainsMono/i.test(afterEsc.options.fontFamily) && afterEsc.options.fontSize === 12,
+    JSON.stringify(afterEsc.options));
   await openSettings();
   const afterReopen = await page.evaluate(SNAP);
   check('Esc 后重开设置页没有留下未保存草稿', !/Gruvbox/i.test(afterReopen.name), `name=${afterReopen.name}`);
+  check('Esc 后重开设置页字体/字号回到已保存值',
+    /JetBrainsMono/i.test(afterReopen.screenFont) && afterReopen.screenFontSize === 12 && (await page.locator('#term-fontsize').inputValue()) === '12',
+    `font=${afterReopen.screenFont} size=${afterReopen.screenFontSize}`);
 
   // ---- 8. 控制台干净 ----
   const realErrors = pageErrors.filter((e) => !/favicon|net::ERR_FILE/.test(e));
