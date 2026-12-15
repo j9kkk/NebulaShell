@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 
 const ROOT = join(import.meta.dirname, '..');
 const ICONS = join(ROOT, 'src-tauri/icons');
@@ -60,6 +61,72 @@ test('icon.icns:完整多帧(16/32/64/128/256/512/1024)且每帧 PNG 尺寸正�
   }
 });
 
+/// 解码 8-bit RGBA 非隔行 PNG(仅够本测试读 alpha),返回 {w,h,alpha:Uint8Array}。
+function decodePngAlpha(buf) {
+  const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20);
+  assert.equal(buf[24], 8, 'PNG bit depth=8');
+  assert.equal(buf[25], 6, 'PNG color type=6 RGBA');
+  assert.equal(buf[28], 0, 'PNG 非隔行');
+  const idat = [];
+  for (let off = 8; off < buf.length;) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('latin1');
+    if (type === 'IDAT') idat.push(buf.subarray(off + 8, off + 8 + len));
+    off += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const bpp = 4, stride = w * bpp;
+  const px = new Uint8Array(h * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < h; y++) {
+    const ft = raw[y * (stride + 1)];
+    const src = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? px[y * stride + x - bpp] : 0;
+      const b = y > 0 ? px[(y - 1) * stride + x] : 0;
+      const c = x >= bpp && y > 0 ? px[(y - 1) * stride + x - bpp] : 0;
+      const v = ft === 0 ? src[x] : ft === 1 ? src[x] + a : ft === 2 ? src[x] + b
+        : ft === 3 ? src[x] + ((a + b) >> 1) : src[x] + paeth(a, b, c);
+      px[y * stride + x] = v & 0xff;
+    }
+  }
+  const alpha = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) alpha[i] = px[i * 4 + 3];
+  return { w, h, alpha };
+}
+
+test('icon.icns 全 11 帧保留 macOS Big Sur 824/1024 透明安全边距(非满铺)', () => {
+  const buf = read('icon.icns');
+  const frames = new Map();
+  for (let off = 8; off < buf.length;) {
+    const type = buf.subarray(off, off + 4).toString('latin1');
+    const len = buf.readUInt32BE(off + 4);
+    frames.set(type, buf.subarray(off + 8, off + len));
+    off += len;
+  }
+  for (const [type, data] of frames) {
+    const { w, h, alpha } = decodePngAlpha(data);
+    // 角点必须透明(满铺 Windows 母版四角 alpha=255)
+    assert.ok(alpha[0] < 32 && alpha[w - 1] < 32 && alpha[(h - 1) * w] < 32,
+      `ICNS ${type} 角点不透明,疑为满铺 Windows 母版`);
+    // a>128 不透明包围盒占比应落在 Big Sur 安全边距区间(16px 帧量化后下限 0.72)
+    let x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (alpha[y * w + x] > 128) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    }
+    const rw = (x1 - x0 + 1) / w, rh = (y1 - y0 + 1) / h;
+    assert.ok(rw >= 0.72 && rw <= 0.88 && rh >= 0.72 && rh <= 0.88,
+      `ICNS ${type} 内容占比 ${rw.toFixed(3)}×${rh.toFixed(3)} 不在 824/1024 安全边距区间`);
+  }
+  // 同尺寸帧必须同源(ic11=icp5, ic12=icp6, ic13=ic08, ic14=ic09)
+  for (const [a, b] of [['icp5', 'ic11'], ['icp6', 'ic12'], ['ic08', 'ic13'], ['ic09', 'ic14']]) {
+    assert.deepEqual(frames.get(a), frames.get(b), `ICNS ${a}/${b} 同尺寸帧应完全一致`);
+  }
+});
+
 test('icon.ico / installer-icon.ico:多帧 32 位且尺寸表完整', () => {
   const frames = (buf) => {
     assert.equal(buf.readUInt16LE(0), 0, 'ICO reserved');
@@ -84,7 +151,7 @@ test('icon.ico / installer-icon.ico:多帧 32 位且尺寸表完整', () => {
   assert.ok(inst.every((f) => f.w === f.h && f.bpp === 32), 'installer ICO 全部方形 32 位');
 });
 
-test('NSIS 安装包图:164×314 / 150×57 的 24 位无压缩 BMP 与 PVC 图尺寸正确', () => {
+test('NSIS 安装包图:164×314 / 150×57 的 24 位无压缩 BMP 与 PNG 图尺寸正确', () => {
   for (const [name, w, h] of [['installer/sidebar.bmp', 164, 314], ['installer/header.bmp', 150, 57]]) {
     const buf = read(name);
     assert.equal(buf.subarray(0, 2).toString('latin1'), 'BM', `${name} BMP 魔数`);
@@ -130,10 +197,14 @@ test('应用内品牌入口同源:标题栏/欢迎页/关于页为 icon-windows.
   const ai = readFileSync(join(ROOT, 'src/modules/ai.js'), 'utf8');
   const build = readFileSync(join(ROOT, 'build.mjs'), 'utf8');
   // 四处界面入口:mac 顶栏 / Windows 主菜单钮 / 欢迎页 / 关于页
-  assert.match(html, /class="logo tb-mac"[^>]*><img class="logo-mark" src="\.\/icon-windows\.svg"/);
+  assert.match(html, /class="logo tb-mac"[^>]*><img class="logo-mark" src="\.\/icon-windows\.svg"[^>]*draggable="false"/);
   assert.match(html, /class="launch-emblem"[^>]*><img src="\.\/icon-windows\.svg"/);
   assert.match(html, /class="about-logo"[^>]*><img src="\.\/icon-windows\.svg"/);
   assert.match(menubar, /mark\.setAttribute\('src', '\.\/icon-windows\.svg'\)/);
+  assert.match(menubar, /mark\.setAttribute\('draggable', 'false'\)/);
+  // macOS 标题栏位于 data-tauri-drag-region="deep" 内:.logo-mark 必须 pointer-events:none,防止按住图标触发原生拖图
+  const css = readFileSync(join(ROOT, 'src/style.css'), 'utf8');
+  assert.match(css, /\.logo-mark \{[^}]*pointer-events: none;/);
   assert.match(ai, /<img src="\.\/ai-avatar\.svg" alt="" width="24" height="24">/);
   assert.ok(!html.includes('✦') && !menubar.includes('✦'), '旧字符徽记 ✦ 必须清零');
   // build.mjs 把三份 SVG 从 src-tauri/icons 复制进 dist(单一来源,勿在 JS 里复制路径)

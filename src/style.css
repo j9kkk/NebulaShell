@@ -1009,7 +1009,7 @@ body.tab-dragging #tabs::before {
    macOS 顶栏(.tb-brand .logo)与 Windows/Linux 主菜单钮(.tb-brand-btn .logo)同一规则。 */
 .tb-brand .logo,
 .tb-brand-btn .logo { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-lg); font-weight: 700; }
-.logo-mark { display: block; width: 20px; height: 20px; flex: none; }
+.logo-mark { display: block; width: 20px; height: 20px; flex: none; pointer-events: none; }
 .logo-text {
   background: linear-gradient(90deg, var(--accent), var(--accent2));
   -webkit-background-clip: text;

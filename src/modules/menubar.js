@@ -102,6 +102,7 @@ export function buildMenubar() {
   mark.setAttribute('alt', '');
   mark.setAttribute('width', '20');
   mark.setAttribute('height', '20');
+  mark.setAttribute('draggable', 'false');
   logo.appendChild(mark);
   const logoText = document.createElement('span');
   logoText.className = 'logo-text';
