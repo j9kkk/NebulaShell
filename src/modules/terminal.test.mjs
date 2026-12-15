@@ -36,7 +36,8 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
   const paneElement = () => {
     const children = [];
     const classes = new Set();
-    const el = { children, isConnected: true, dataset: {}, innerHTML: '', title: '', className: '', textContent: '', _parent: null, style: {},
+    const el = { children, isConnected: true, dataset: {}, innerHTML: '', title: '', className: '', textContent: '', _parent: null, style: {}, focusCount: 0,
+      focus() { el.focusCount++; },
       // Ghost Text 层要读写 class/style/属性:按 DOM 语义给出最小实现
       classList: { add: (n) => classes.add(n), remove: (n) => classes.delete(n), contains: (n) => classes.has(n), toggle() {} },
       setAttribute() {}, removeAttribute() {}, addEventListener() {},
@@ -157,7 +158,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
       isRetryableNetworkError, closeActivePane, syncPaneButtons, visibleSessions, fitActive, updateStatusbar,
       syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
       getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
-      activateSession, activatePane, activateTab, openTerminalPane, setActiveTabId, closeSession, createInputSession,
+      activateSession, activatePane, activateTab, openTerminalPane, togglePaneZoom, setActiveTabId, closeSession, createInputSession,
       consumeCommandKeys, setAltScreen, toggleSessionRecord, stopSessionLog, openLogFolder,
       toggleReadonly, clearActiveTerm, refreshInlineSuggest};
   `, Object.assign(context, { closedTabs, addSession, paneElement }));
@@ -1647,6 +1648,7 @@ test('文件分屏保活:关闭最后一个终端窗格不调用 ssh:disconnect,
   assert.equal(h.tab.panes.size, 1, '终端窗格已摘除');
   assert.equal(h.tab.sessionId, s.sessionId, '标签主会话仍是后台传输会话');
   assert.equal(h.tab.activePaneId, fp.id);
+  assert.equal(fp.el.focusCount, 1, '关闭终端窗格后 DOM 焦点落到文件分屏(免再点一下即可按 Enter 重连)');
   assert.equal(h.elements.get('#status-text').textContent, '已连接 root@example.invalid:22 · 仅文件');
 });
 
@@ -1713,4 +1715,47 @@ test('打开终端:纯文件标签为当前主机新建终端窗格并接管会�
   const created = await h.openTerminalPane(h.tab.id);
   assert.ok(created && created.sessionId !== s.sessionId, '新建了终端会话');
   assert.ok([...h.tab.panes.values()].some((p) => p.sessionId === created.sessionId), '标签内重新出现终端窗格');
+});
+
+test('纯文件分屏放大后切换标签再切回:tab.sessionId 保留,headless 会话不被 zoomPaneId 过滤,状态栏仍绑本标签', async () => {
+  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  const fp1 = addMockFilePane(h);
+  const fp2 = addMockFilePane(h);
+  h.tab.activePaneId = s.paneId;
+  await h.closeSession(s.sessionId, { checkTransfers: false });
+  assert.equal(s.headless, true);
+
+  // 放大第二个纯文件分屏:tab.sessionId 不得被 pane.sessionId(null) 清空
+  h.togglePaneZoom(fp2.id, h.tab.id);
+  assert.equal(h.tab.zoomPaneId, fp2.id);
+  assert.equal(h.tab.sessionId, s.sessionId, '纯文件放大保留标签主会话(headless)');
+  assert.equal(h.tab.activePaneId, fp2.id);
+  assert.equal(h.state.activeId, s.sessionId);
+  assert.equal(fp2.el.focusCount, 0);
+
+  // 切到标签 B 再切回标签 A:状态栏/activeId 必须回到本标签 headless 会话
+  const tabB = { id: 'tab-b', el: h.paneElement(), panes: new Map(), layout: null, sessionId: 'session-b' };
+  h.state.tabs.set(tabB.id, tabB);
+  const sb = {
+    sessionId: 'session-b', tabId: 'tab-b', paneId: 'pane-b', headless: false, status: 'connected', readOnly: false,
+    host: { id: 'host-b', host: 'other.invalid', username: 'dev', port: 22 },
+  };
+  h.state.sessions.set(sb.sessionId, sb);
+  tabB.panes.set('pane-b', { id: 'pane-b', sessionId: sb.sessionId, el: h.paneElement() });
+  tabB.layout = { type: 'leaf', paneId: 'pane-b' };
+  h.state.activeTabId = tabB.id; h.state.activeId = sb.sessionId;
+  h.activateTab(h.tab.id, false);
+
+  assert.equal(h.state.activeTabId, h.tab.id);
+  assert.equal(h.state.activeId, s.sessionId, '切回后 activeId 指向本标签 headless 会话');
+  assert.equal(h.tab.sessionId, s.sessionId);
+  assert.equal(h.tab.zoomPaneId, fp2.id, '切换标签不丢放大状态');
+  assert.equal(h.elements.get('#status-text').textContent, '已连接 root@example.invalid:22 · 仅文件');
+
+  // 即使 tab.sessionId 意外缺失,activateTab 也不应把 headless 会话按 zoomPaneId 过滤掉
+  h.tab.sessionId = null;
+  h.state.activeId = sb.sessionId;
+  h.activateTab(h.tab.id, false);
+  assert.equal(h.state.activeId, s.sessionId, 'headless 会话不受 zoomPaneId 过滤');
 });

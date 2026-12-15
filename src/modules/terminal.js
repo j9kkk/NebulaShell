@@ -503,7 +503,8 @@ function activateHeadlessSession(s, { focus = false } = {}) {
   if (selectionChanged) focusRevision++;
   state.activeId = s.sessionId;
   tab.sessionId = s.sessionId;
-  const fp = (tab.activePaneId && tab.panes.get(tab.activePaneId)?.kind === 'file' ? tab.activePaneId : null)
+  const fp = (tab.zoomPaneId && tab.panes.get(tab.zoomPaneId)?.kind === 'file' ? tab.zoomPaneId : null)
+    || (tab.activePaneId && tab.panes.get(tab.activePaneId)?.kind === 'file' ? tab.activePaneId : null)
     || [...tab.panes.values()].find((p) => p.kind === 'file')?.id
     || firstLeafPaneId(tab.layout);
   if (fp && tab.activePaneId !== fp) tab.activePaneId = fp;
@@ -537,8 +538,10 @@ export function activateTab(tabId, focus = true) {
   const empty = tab.activePaneId && tab.panes.get(tab.activePaneId);
   if (empty && !empty.sessionId && empty.kind !== 'file') activatePane(tab.id, empty.id, false);
   else {
+    // Headless transport sessions have no pane of their own; a zoomed file pane
+    // must not hide the tab's session from activateTab.
     const session = state.sessions.get(tab.sessionId)
-      || [...state.sessions.values()].find((s) => s.tabId === tab.id && (!tab.zoomPaneId || s.paneId === tab.zoomPaneId));
+      || [...state.sessions.values()].find((s) => s.tabId === tab.id && (s.headless || !tab.zoomPaneId || s.paneId === tab.zoomPaneId));
     if (session?.headless) activateHeadlessSession(session, { focus });
     else if (session) activateSession(session.sessionId, { focus });
     else activatePane(tab.id, firstLeafPaneId(tab.layout), false);
@@ -843,11 +846,20 @@ export function togglePaneZoom(paneId, tabId) {
     if (leafCount(tab.layout) <= 1) return toast('当前只有一个窗格,无需放大', 'error');
     tab.zoomPaneId = paneId;
     // Remember a visible local target without changing the active workspace tile.
-    tab.sessionId = pane.sessionId;
-    tab.activePaneId = null;
+    // File panes carry no session: keep the tab's main (possibly headless) session.
+    if (pane.sessionId) {
+      tab.sessionId = pane.sessionId;
+      tab.activePaneId = null;
+    } else if (pane.kind === 'file') {
+      tab.activePaneId = paneId;
+    }
   }
   if (tab.id === state.activeTabId || state.workspace?.mode === 'tiled') renderLayout();
-  if (tab.id === state.activeTabId && tab.zoomPaneId) activateSession(tab.panes.get(tab.zoomPaneId).sessionId, { focus: false });
+  if (tab.id === state.activeTabId && tab.zoomPaneId) {
+    const zoomed = tab.panes.get(tab.zoomPaneId);
+    if (zoomed?.sessionId) activateSession(zoomed.sessionId, { focus: false });
+    else if (zoomed?.kind === 'file') activateFilePane(tab.id, zoomed.id);
+  }
 }
 
 export function rebalanceRatios(node) {
@@ -2432,6 +2444,10 @@ function closeSessionNow(sessionId) {
       renderMonitorBar();
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
         window.dispatchEvent(new CustomEvent('nb:active-session'));
+      }
+      // 终端窗格已从 DOM 移除:焦点落到文件分屏,断链时无需再点一下就能按 Enter 重连。
+      if (filePane?.el?.isConnected && !hasOpenModal()) {
+        try { filePane.el.focus?.({ preventScroll: true }); } catch { /* ignore */ }
       }
     }
     refreshBroadcast();

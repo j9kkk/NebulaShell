@@ -5941,7 +5941,7 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 .term-pane.file-pane .fp-mkdir-name,
 .term-pane.file-pane .fp-chmod-octal { user-select: text; -webkit-user-select: text; }
 .term-pane.file-pane.stale .file-list,
-.term-pane.file-pane.stale .file-toolbar > :not(.pane-toolbar),
+.term-pane.file-pane.stale .file-toolbar > :not(.pane-toolbar):not(.fp-open-terminal),
 .term-pane.file-pane.stale .file-path { opacity: 0.45; pointer-events: none; }
 /* 断开态只灰显工具栏里除窗格按钮外的部分:父元素的 opacity / pointer-events
    子元素抵消不了,整行灰显会让断开的文件分屏关不掉 */
