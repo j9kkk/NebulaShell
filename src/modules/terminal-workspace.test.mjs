@@ -31,7 +31,14 @@ function matches(element, selector) {
 
 async function fixture() {
   const timers = new Map(), frames = new Map(), calls = [], focusCalls = [];
+  const observers = [];
   let sequence = 0, ipc = async () => ({});
+  class ResizeObserverStub {
+    constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+    observe(target) { this.targets.push(target); }
+    unobserve(target) { this.targets = this.targets.filter((t) => t !== target); }
+    disconnect() { this.targets = []; }
+  }
   const document = { activeElement: null, events: [], listeners: new Map(),
     dispatchEvent(event) { this.events.push(event.type); for (const fn of this.listeners.get(event.type) || []) fn(event); },
     addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); },
@@ -158,6 +165,7 @@ async function fixture() {
     setTimeout: (fn, delay) => { const id = ++sequence; timers.set(id, { fn, delay }); return id; }, clearTimeout: (id) => timers.delete(id),
     setInterval: () => ++sequence, clearInterval() {},
     requestAnimationFrame: (fn) => { const id = ++sequence; frames.set(id, fn); return id; }, cancelAnimationFrame: (id) => frames.delete(id),
+    ResizeObserver: ResizeObserverStub,
   });
   const adapters = {
     './hosts.js': { escapeHtml: String, groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`), refreshPickers() {} },
@@ -204,7 +212,7 @@ async function fixture() {
     await new Promise(setImmediate);
   };
   const frame = () => { for (const [id, fn] of [...frames]) { frames.delete(id); fn(); } };
-  return { subject, state, root, stack, hint, calls, timers, frames, focusCalls, document, input,
+  return { subject, state, root, stack, hint, calls, timers, frames, focusCalls, document, input, observers,
     session, empty, host, tick, frame, setIPC: (fn) => { ipc = fn; },
   };
 }
@@ -627,6 +635,62 @@ test('tab and tile header presses cancel the default action; a drag whose mouseu
   const header = h.state.tabs.get(a.tabId).workspaceTile.querySelector('.workspace-tile-header');
   assert.equal(press(header, { clientX: 100, clientY: 14 }).defaultPrevented, true);
   h.document.dispatchEvent({ type: 'mouseup', clientX: 100, clientY: 14 });
+});
+
+test('workspace ResizeObserver + 拖拽合帧:同帧多次变化只 fit 一次、防抖 ssh:resize 只发一次且尺寸不变不重发', async () => {
+  const h = await fixture();
+  const s = h.session();
+  s.status = 'connected';
+  h.subject.renderLayout();
+  h.frame(); await h.tick(30); await h.tick(150);
+  h.calls.length = 0;
+  // entry.js 的绑定:单一 observer 同时观察 #term-stack 与 #layout-root,回调只做合帧调度
+  const observer = h.subject.bindWorkspaceResizeObserver();
+  assert.ok(observer, 'bindWorkspaceResizeObserver 返回单一 observer');
+  assert.equal(h.observers.length, 1, '两个容器共用同一 observer');
+  assert.equal(observer.targets.length, 2);
+  assert.equal(observer.targets[0], h.stack);
+  assert.equal(observer.targets[1], h.root);
+  assert.equal(s.term.fitCount > 0, true, '初始布局已 fit 过');
+  const beforeFit = s.term.fitCount;
+  const beforeCols = s.term.cols;
+  // 同一帧内连续 8 次 ResizeObserver 回调(模拟拖拽缩放 60fps)
+  for (let i = 0; i < 8; i++) observer.callback();
+  assert.equal(h.frames.size, 1, '多次回调只登记一个 rAF 合帧');
+  assert.equal(h.timers.size >= 1, true);
+  h.stack._width = 900;
+  h.frame();
+  assert.equal(s.term.fitCount, beforeFit + 1, '一帧只 fit 一次');
+  assert.notEqual(s.term.cols, beforeCols, '宽度变化已反映到终端列数');
+  await h.tick(150);
+  let resized = h.calls.filter((call) => call.name === 'ssh:resize');
+  assert.equal(resized.length, 1, '防抖后只发一次 ssh:resize');
+  assert.equal(resized[0].payload.sessionId, s.sessionId);
+  assert.equal(resized[0].payload.cols, s.term.cols);
+  assert.equal(resized[0].payload.rows, s.term.rows);
+  // 尺寸不变:再次触发 observer 回调也不重复发 IPC
+  h.calls.length = 0;
+  observer.callback();
+  observer.callback();
+  h.frame();
+  await h.tick(150);
+  assert.equal(h.calls.filter((call) => call.name === 'ssh:resize').length, 0, '相同 cols/rows 不重发 IPC');
+  // 拖拽 pointermove 路径(entry.js 连续调用 scheduleWorkspaceLayout)合并成单帧单次 IPC
+  h.calls.length = 0;
+  const colsAt900 = s.term.cols;
+  h.stack._width = 1040;
+  for (let i = 0; i < 6; i++) h.subject.scheduleWorkspaceLayout();
+  assert.equal(h.frames.size, 1, '拖拽多次调度只保留一个 rAF');
+  h.frame();
+  await h.tick(150);
+  resized = h.calls.filter((call) => call.name === 'ssh:resize');
+  assert.equal(resized.length, 1, '拖拽收敛后只发一次新尺寸');
+  assert.equal(resized[0].payload.cols, s.term.cols);
+  assert.ok(s.term.cols > colsAt900);
+  // fitAllVisible 自身不再直发 IPC(同一帧由 scheduleResizeSync 统一去重发送)
+  h.calls.length = 0;
+  h.subject.fitAllVisible();
+  assert.equal(h.calls.filter((call) => call.name === 'ssh:resize').length, 0, 'fitAllVisible 仅做尺寸适配');
 });
 
 test('style.css keeps drag handles out of text selection and tabs out of hit-testing while a tab is dragged', async () => {

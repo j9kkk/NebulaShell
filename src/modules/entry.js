@@ -5,7 +5,7 @@ import { isDocumentSelectAll, isEditableTarget } from './interaction.js';
 import { createSequenceFilter } from '../shared/term-text.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { bindCommandButtons, commandMenuItem, commandState, executeCommand, listCommands, refreshCommandStates, registerCommand } from './commands.js';
-import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, syncTabChrome, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, updateStatusbar, updateTab } from './terminal.js';
+import { activateSession, activateSessionById, activateTab, addFilePane, applyTheme, autoLayoutTab, bindPaneToolbars, bindTabStrip, bindWorkspaceResizeObserver, openTabList, filePaneBlocker, bindSelectionExplain, clearActiveTerm, closeActivePane, closeTab, closeTermSearch, disconnectSession, doTermSearch, firstPaint, fitAllVisible, focusedPaneId, handleSessionStatus, leafCount, maxPaneCapacity, newTabWithPicker, openBroadcastPicker, openLogFolder, openTermSearch, paneOwner, readClipboardText, reconnectSession, renameTab, scheduleResizeSync, scheduleWorkspaceLayout, splitActive, syncTabChrome, togglePaneZoom, toggleReadonly, toggleSessionRecord, toggleTabTiling, updateStatusbar, updateTab } from './terminal.js';
 import { addHostTag, clearHostPrivateKey, onHostSecretInput, openFingerprints, openHostModal, refreshHosts, removeHostTag, renderHosts, renderTagMenu, saveHostModal, saveUiPrefs, setHostAuthMode, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, uiPrefs, updateSessionLogHint } from './hosts.js';
 import { bindHostLibrary, openHostLibrary } from './host-library.js';
 import { activeRdpPane, bindRdpEvents, disconnectRdpPane, reconnectRdpPane } from './rdp.js';
@@ -1173,13 +1173,12 @@ export function bindEvents() {
   // 分屏容量按 #layout-root 的尺寸折算:尺寸变了,分屏 / 新增文件分屏的可用状态也要跟着变
   let commandRefresh = null;
   let effortBadgeTimer = null;
-  const ro = new ResizeObserver(() => {
-    scheduleWorkspaceLayout(); fitAllVisible(); scheduleResizeSync();
+  // 单一 observer 同时看 #term-stack / #layout-root,回调只调度一次 rAF 合帧
+  // (布局 + fit + 防抖 resize 同步),不再在回调里同步 fit 一次造成双份开销。
+  bindWorkspaceResizeObserver(() => {
     clearTimeout(commandRefresh);
     commandRefresh = setTimeout(refreshCommandStates, 100);
   });
-  ro.observe($('#term-stack'));
-  ro.observe($('#layout-root'));
 
   // AI 面板宽度变化时重算"模型名是否被截断",它决定档位标签能否显示
   // (面板可被拖拽调宽,固定断点猜不准)
@@ -1509,7 +1508,6 @@ function setupResizers() {
       document.body.classList.add('resizing');
       const startX = ev.clientX;
       const startW = panel.getBoundingClientRect().width;
-      let lastFit = 0;
       const move = (e) => {
         const dx = e.clientX - startX;
         const style = getComputedStyle(panel);
@@ -1521,9 +1519,9 @@ function setupResizers() {
         const requested = side === 'left' ? startW + dx : startW - dx;
         panel.style.width = Math.round(Math.max(minimum, Math.min(maximum, requested))) + 'px';
         if (id === 'sidebar-resizer') expandedSidebarWidth = panel.getBoundingClientRect().width;
-        // 拖动过程中节流重排终端,松手后再精排一次
-        const now = performance.now();
-        if (now - lastFit > 100) { lastFit = now; fitAllVisible(); }
+        // 拖动过程中只登记下一帧合帧(布局 + fit);同帧多次 pointermove 只 fit 一次,
+        // 尺寸同步由 scheduleResizeSync 的 150ms 防抖收敛为一次 IPC。
+        scheduleWorkspaceLayout();
       };
       const up = (e) => {
         grip.removeEventListener('pointermove', move);
@@ -1534,8 +1532,7 @@ function setupResizers() {
         document.body.classList.remove('resizing');
         if (e.type === 'pointerup') move(e);
         if (grip.hasPointerCapture(ev.pointerId)) grip.releasePointerCapture(ev.pointerId);
-        fitAllVisible();
-        scheduleResizeSync();
+        scheduleWorkspaceLayout();
         refreshCommandStates();
       };
       grip.addEventListener('pointermove', move);
@@ -1550,6 +1547,7 @@ function setupResizers() {
       if (id === 'sidebar-resizer') { toggleSidebar(); return; }
       el().style.width = '';
       fitAllVisible();
+      scheduleResizeSync();
     });
   }
 }

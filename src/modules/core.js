@@ -335,6 +335,25 @@ export function setModalEscapeHandler(id, handler) {
   if (modal) modalEscape.set(modal, handler);
 }
 
+// 每个已入栈的弹窗单独观察自身 class/open:外部绕过 closeModal 直接加 .hidden
+// 或关闭 <dialog> 时也能收口(显隐主路径由 openModal/closeModal 维护,不观察 body 子树)。
+const modalWatchers = new WeakMap();
+function watchModalOpenState(modal) {
+  if (typeof MutationObserver !== 'function' || modalWatchers.has(modal)) return;
+  const watcher = new MutationObserver(() => {
+    if (modal.classList.contains('hidden') || (modal.tagName === 'DIALOG' && !modal.open)) closeModal(modal);
+  });
+  watcher.observe(modal, { attributes: true, attributeFilter: ['class', 'open'] });
+  modalWatchers.set(modal, watcher);
+}
+
+function unwatchModalOpenState(modal) {
+  const watcher = modalWatchers.get(modal);
+  if (!watcher) return;
+  try { watcher.disconnect?.(); } catch { /* ignore */ }
+  modalWatchers.delete(modal);
+}
+
 export function openModal(id) {
   const modal = typeof id === 'string' ? $(id) : id;
   if (!modal) return;
@@ -346,6 +365,7 @@ export function openModal(id) {
     modalOwners.set(modal, [state.activeTabId, state.activeId, state.activePaneId]);
   }
   activeModals.add(modal);
+  watchModalOpenState(modal);
   modal.dataset.modalOrder = String(++modalOrder);
   modal.classList.remove('hidden');
   modal.setAttribute('role', 'dialog');
@@ -387,6 +407,7 @@ export function closeModal(id) {
     if (!ok) return;
   }
   activeModals.delete(modal);
+  unwatchModalOpenState(modal);
   modal.classList.add('hidden');
   if (modal.tagName === 'DIALOG' && modal.open) modal.close();
   modal.style.zIndex = '';
@@ -464,10 +485,19 @@ export function bindModalInteractions() {
     const top = topModal();
     if (top && !top.contains(event.target) && !event.target.closest?.('#ctx-menu')) top.focus();
   });
+  // 只观察 body 直接子节点增删:全部静态弹窗都是 body 的直接子元素,动态弹窗
+  // (广播 / 冲突确认 / prompt 队列等)也都挂在 body。此前对 body 用 subtree +
+  // attributes 观察,页面上任意 class 抖动(终端输出、toast、拖拽态)都会触发
+  // 整棵子树扫描;显隐切换现已由 openModal/closeModal 显式维护,观察器只需
+  // 兜底「直接子节点被挂载/摘除」这一种外部改动,不再递归 querySelector。
   new MutationObserver((records) => {
-    const relevant = records.some((record) => record.type === 'attributes'
-      ? record.target.matches?.('.modal, dialog')
-      : [...record.addedNodes, ...record.removedNodes].some((node) => node.matches?.('.modal, dialog') || node.querySelector?.('.modal, dialog')));
+    let relevant = false;
+    for (const record of records) {
+      for (const node of [...(record.addedNodes || []), ...(record.removedNodes || [])]) {
+        if (node?.matches?.('.modal, dialog')) { relevant = true; break; }
+      }
+      if (relevant) break;
+    }
     if (!relevant) return;
     for (const modal of [...activeModals]) {
       if (!modal.isConnected || modal.classList.contains('hidden') || (modal.tagName === 'DIALOG' && !modal.open)) closeModal(modal);
@@ -476,7 +506,7 @@ export function bindModalInteractions() {
       if (!activeModals.has(modal)) openModal(modal);
     }
     syncModalScope();
-  }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'open'] });
+  }).observe(document.body, { childList: true });
 }
 
 /// 应用内输入对话框:返回 Promise<string|null>(null = 取消)。
