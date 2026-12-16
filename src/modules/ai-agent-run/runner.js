@@ -1,0 +1,598 @@
+// 回合主控：范围预检/补连、工具循环、确认与审计、收尾清理。
+import { api, state, toast } from '../core.js';
+import { buildHostSystemPrompt, runAgentTurn } from '../ai-agent.js';
+import { hostLabelOf, snapshotRunScope, threadExecMode, threadScope, validateToolHost } from '../../shared/ai-target-state.js';
+import { createAgentAdapter, createAiNoticeElement } from '../ai-agent-ui.js';
+import { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI } from '../../shared/ai-tools-schema.js';
+import { clearThreadLinks, getLinkState, reviveLink, unlinkHost } from '../ai-links.js';
+import { readTerminalLines } from '../terminal.js';
+import { bridge } from './bridge.js';
+import {
+  addGrant, addTaint, refreshAgentHostBar, redrawTargetMenu, resetScopeGuards, sudoCache,
+} from './scope-controller.js';
+import { agentChat, EXEC_MODE_LABELS } from './chat.js';
+import {
+  connectedSessionForKey, hostForKey, hostUnreachableReason, terminalForHost,
+} from './sessions.js';
+export async function runAgentSend(thread, binding, { content, display, md, mentions = [] }) {
+  // F22：回合开始时拍下 runScope 快照，回合进行中用户在选择器里改范围不影响当前回合的白名单判定
+  const runScope = snapshotRunScope(threadScope(thread, state.hosts));
+  const runExecMode = threadExecMode(thread);
+  const scopeEntries = [];
+  const reachableEntries = [];
+  const unreachableEntries = [];
+  const hostIndex = new Map();
+  const connectedScopeNames = [];
+  // 预检补连：范围里的主机若链接池显示 disconnected/error/idle（合盖睡眠、网络切换后 连接被后端回收、上次重连失败），发回合前先就地重连一次 —— 用户放进范围的主机 就应该能用，而不是回一句「会话已断开」。整轮最多等 6s，超时按不可达处理。
+  const needsRevive = runScope.filter((key) => {
+    const h = hostForKey(key);
+    if (h && h.aiAccess === 'deny') return false;
+    const st = getLinkState(key).status;
+    return st === 'disconnected' || st === 'error' || st === 'idle';
+  });
+  if (needsRevive.length) {
+    await Promise.race([
+      Promise.allSettled(needsRevive.map((key) => reviveLink(thread, key))),
+      new Promise((resolve) => setTimeout(resolve, 6000)),
+    ]);
+  }
+  for (const key of runScope) {
+    const h = hostForKey(key) || { id: key, name: key };
+    const name = hostLabelOf(h) || h.name || key;
+    const errReason = hostUnreachableReason(h, key);
+    const s = errReason ? null : connectedSessionForKey(key);
+    const hostAddr = h.host || h.ip || '';
+    const user = h.username || 'root';
+    const entry = {
+      hostKey: key,
+      hostId: key,
+      name,
+      group: h.group || '我的主机',
+      address: hostAddr ? `${hostAddr} · ${user}` : user,
+      // 主机标签带进系统提示词(生产标签会换来更保守的操作约束)
+      tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
+      // 运维备注（可选短文本）同样注入 buildHostSystemPrompt：时间窗/验证步骤是硬约束。
+      opsNote: typeof h.opsNote === 'string' ? h.opsNote.trim() : '',
+      unreachable: !!errReason || !s,
+      errorText: errReason || (!s ? '未连接' : ''),
+      session: s,
+      host: h,
+    };
+    scopeEntries.push(entry);
+    if (!entry.unreachable && s) {
+      reachableEntries.push(entry);
+      connectedScopeNames.push(name);
+      const record = {
+        hostKey: key,
+        sessionId: s.sessionId,
+        hostName: name,
+        host: h,
+        status: 'connected',
+      };
+      hostIndex.set(String(key).toLowerCase(), record);
+      hostIndex.set(String(name).toLowerCase(), record);
+      if (hostAddr) hostIndex.set(String(hostAddr).toLowerCase(), record);
+    } else {
+      unreachableEntries.push(entry);
+    }
+  }
+  // 会话在回合中途被静默重连后，hostIndex 里的记录还是旧 sessionId： 后面的回滚 / 撤销按钮拿着旧 id 只会拿到 session_gone。这里同步刷新快照。
+  const syncHostIndex = (hostKey, sessionId) => {
+    const key = String(hostKey || '').trim().toLowerCase();
+    if (!key || !sessionId) return;
+    for (const rec of hostIndex.values()) {
+      if (rec && String(rec.hostKey || '').toLowerCase() === key) {
+        rec.sessionId = sessionId;
+        rec.status = 'connected';
+      }
+    }
+  };
+  // 作用域不再另占一行声明条：多机/单机都并入回合头第 2 行（去框）， 首个工具调用时再由 recordTouchedHost 把已触达主机补进 tip。
+  bridge.renderAiMessage('user', display, { md, thread, mentions });
+  // L19：发送前/回合启动不可达主机预检黄条
+  const normalizedMentions = (Array.isArray(mentions) ? mentions : []).map((m) => ({
+    hostKey: String(m?.hostKey || m?.key || '').trim(),
+    label: String(m?.label || m?.name || m?.hostKey || '').trim(),
+  })).filter((m) => m.hostKey || m.label);
+  if (unreachableEntries.length > 0) {
+    const mentionedKeys = new Set(normalizedMentions.map((m) => m.hostKey.toLowerCase()));
+    const mentionedLabels = new Set(normalizedMentions.map((m) => m.label.toLowerCase()));
+    const hasOnlyOtherReachableMentions = normalizedMentions.length > 0
+      && !unreachableEntries.some((u) => mentionedKeys.has(u.hostKey.toLowerCase()) || mentionedLabels.has(u.name.toLowerCase()))
+      && reachableEntries.length > 0;
+    if (!hasOnlyOtherReachableMentions) {
+      // 多台不可达时合并成 1 条黄条（禁止每台弹一条），动作也合并为「全部重连 / 移出范围」。
+      const names = unreachableEntries.map((u) => u.name);
+      const reasons = [...new Set(unreachableEntries.map((u) => u.errorText || '连接超时'))].join(' / ');
+      const suffix = reachableEntries.length > 0
+        ? '，本轮仅在其余可达主机上执行'
+        : '，无法执行主机命令';
+      const headText = names.length > 1
+        ? `${names.length} 台主机不可达（${names.join('、')}${reasons ? `：${reasons}` : ''}）`
+        : `${names[0]} 当前不可达（${reasons}）`;
+      const warnNotice = createAiNoticeElement({
+        kind: 'unreachable-hosts',
+        level: 'warn',
+        iconName: 'alert',
+        text: headText + suffix,
+        actions: [
+          {
+            label: unreachableEntries.length > 1 ? '全部重连' : '重连',
+            action: 'reconnect-all',
+            className: 'is-lost-primary',
+            onClick: async (_e, row) => {
+              const targets = unreachableEntries.slice();
+              const results = await Promise.all(targets.map(async (u) => {
+                const res = await reviveLink(thread, u.hostKey, { force: true }).catch(() => null);
+                if (res?.ok) syncHostIndex(u.hostKey, res.sessionId);
+                return res?.ok ? null : u.name;
+              }));
+              const failed = results.filter(Boolean);
+              if (row.__label) {
+                row.__label.textContent = failed.length
+                  ? `仍无法连接：${failed.join('、')}`
+                  : `已重连 ${targets.map((u) => u.name).join('、')}`;
+              }
+              row.dataset.level = failed.length ? 'warn' : 'info';
+              if (!failed.length) {
+                row.className = 'ai-notice';
+                row.querySelector('.ai-notice-actions')?.remove();
+              }
+              bridge.refreshThreadUi();
+              refreshAgentHostBar();
+              redrawTargetMenu();
+            },
+          },
+          {
+            label: '移出范围',
+            action: 'remove-scope-all',
+            className: 'is-lost-ghost',
+            onClick: async (_e, row) => {
+              for (const u of unreachableEntries) {
+                await unlinkHost(thread, u.hostKey).catch(() => {});
+              }
+              const left = threadScope(thread, state.hosts);
+              if (!left.length) await clearThreadLinks(thread).catch(() => {});
+              thread.hostId = left[0] || null;
+              const firstH = hostForKey(thread.hostId);
+              thread.hostName = firstH ? hostLabelOf(firstH) : null;
+              // 批量移出不可达主机同样真实缩减了范围：授权/污点清零、full 按全局默认降级并落盘。
+              resetScopeGuards(thread);
+              if (row.__label) row.__label.textContent = `已将 ${names.join('、')} 从本会话允许范围移除`;
+              row.querySelector('.ai-notice-actions')?.remove();
+              bridge.refreshThreadScopeChips(thread);
+              bridge.refreshThreadUi();
+              refreshAgentHostBar();
+              redrawTargetMenu();
+            },
+          },
+        ],
+      });
+      bridge.appendToThreadView(thread, warnNotice);
+    }
+  }
+  if (reachableEntries.length === 0) {
+    thread.history.push({ role: 'user', content });
+    thread.updatedAt = Date.now();
+    bridge.trimAiHistory(thread);
+    bridge.refreshThreadUi();
+    return;
+  }
+  const primaryEntry = (() => {
+    if (normalizedMentions.length === 1) {
+      const m = normalizedMentions[0];
+      const hit = reachableEntries.find(
+        (e) => e.hostKey.toLowerCase() === m.hostKey.toLowerCase() || e.name.toLowerCase() === m.label.toLowerCase(),
+      );
+      if (hit) return hit;
+    }
+    return reachableEntries[0];
+  })();
+  const session = primaryEntry?.session || binding?.session;
+  const isMultiTurn = runScope.length > 1;
+  const allowedIds = [...new Set(reachableEntries.map((e) => e.session?.sessionId).filter(Boolean))];
+  const ctrl = new AbortController();
+  thread.agentRun = {
+    ctrl,
+    runScope,
+    runExecMode,
+    touchedHosts: new Set(),
+    targetNoticeEl: null,
+    scopeChangeNoticeEl: null,
+    firstStepEl: null,
+  };
+  if (thread.id === state.activeThreadId) bridge.setAiBusy(true);
+  bridge.refreshThreadUi();
+  const isActive = () => thread.id === state.activeThreadId;
+  const host = session?.host || primaryEntry?.host || {};
+  const getTurnMode = () => (host.aiAccess === 'manual' ? 'manual' : (thread.agentRun?.runExecMode || threadExecMode(thread)));
+  const recordTouchedHost = (hostName) => {
+    if (!hostName || !thread.agentRun) return;
+    thread.agentRun.touchedHosts.add(hostName);
+    const names = [...thread.agentRun.touchedHosts];
+    const modeLabel = EXEC_MODE_LABELS[getTurnMode()] || '手动确认';
+    const totalHosts = Math.max(1, runScope.length);
+    const multi = totalHosts > 1;
+    const scopeInfo = {
+      hosts: names,
+      totalHosts,
+      modeLabel,
+      multi,
+      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0]} · ${modeLabel}`,
+      tip: names.join('、'),
+    };
+    thread.agentRun.scopeInfo = scopeInfo;
+    bridge.setTurnScope(thread, scopeInfo);
+  };
+  const demoteHost = (hostKey, reason) => {
+    const key = String(hostKey || '').trim();
+    if (!key) return;
+    const rec = hostIndex.get(key.toLowerCase());
+    const name = rec?.hostName || hostLabelOf(hostForKey(key)) || key;
+    const idx = reachableEntries.findIndex((e) => String(e.hostKey).toLowerCase() === key.toLowerCase());
+    const entry = idx >= 0 ? reachableEntries.splice(idx, 1)[0] : null;
+    if (entry) {
+      entry.unreachable = true;
+      entry.errorText = reason || '会话已断开';
+      unreachableEntries.push(entry);
+      const nIdx = connectedScopeNames.indexOf(entry.name);
+      if (nIdx >= 0) connectedScopeNames.splice(nIdx, 1);
+      const sIdx = runScope.indexOf(entry.hostKey);
+      if (sIdx >= 0) runScope.splice(sIdx, 1);
+      const sid = entry.session?.sessionId;
+      const aIdx = sid ? allowedIds.indexOf(sid) : -1;
+      if (aIdx >= 0) allowedIds.splice(aIdx, 1);
+    }
+    for (const k of [...hostIndex.keys()]) {
+      if (hostIndex.get(k)?.hostName === name) hostIndex.delete(k);
+    }
+    if (thread.hostId && String(thread.hostId).toLowerCase() === key.toLowerCase()) {
+      const next = threadScope(thread, state.hosts).find((k) => k.toLowerCase() !== key.toLowerCase());
+      if (next) {
+        thread.hostId = next;
+        const nextHost = hostForKey(next);
+        if (nextHost) thread.hostName = hostLabelOf(nextHost);
+      }
+    }
+    bridge.appendToThreadView(thread, createAiNoticeElement({
+      kind: 'link-lost',
+      level: 'warn',
+      iconName: 'alert',
+      text: `${name} 连接已断开（${reason || '会话已断开'}），已停止在本轮向它执行命令`,
+      actions: [
+        {
+          label: '重连',
+          action: 'reconnect-host',
+          className: 'is-lost-primary',
+          onClick: async (_e, row) => {
+            const res = await reviveLink(thread, key, { force: true }).catch(() => null);
+            if (res?.ok) {
+              if (res?.added) resetScopeGuards(thread);
+              syncHostIndex(key, res.sessionId);
+              if (row.__label) row.__label.textContent = `${name} 已重新连接，可在下一条消息继续使用`;
+              row.dataset.level = 'info';
+              row.querySelector('.ai-notice-actions')?.remove();
+            } else if (row.__label) {
+              row.__label.textContent = `${name} 重连失败：${res?.error || '连接失败'}`;
+            }
+            bridge.refreshThreadScopeChips(thread);
+            bridge.refreshThreadUi();
+            refreshAgentHostBar();
+            redrawTargetMenu();
+          },
+        },
+        {
+          label: '移出范围',
+          action: 'remove-lost-host',
+          className: 'is-lost-ghost',
+          onClick: async (_e, row) => {
+            await unlinkHost(thread, key).catch(() => {});
+            // 移出范围 = 真实改变 thread.scope：授权/污点清零、full 档按全局默认降级、落盘。
+            resetScopeGuards(thread);
+            if (row.__label) row.__label.textContent = `${name} 已移出本会话主机范围`;
+            row.querySelector('.ai-notice-actions')?.remove();
+            bridge.refreshThreadScopeChips(thread);
+            bridge.refreshThreadUi();
+            refreshAgentHostBar();
+            redrawTargetMenu();
+          },
+        },
+      ],
+    }));
+    if (isActive()) bridge.aiStickScroll();
+    bridge.refreshThreadScopeChips(thread);
+    bridge.refreshThreadUi();
+    refreshAgentHostBar();
+    redrawTargetMenu();
+  };
+  const baseAdapter = createAgentAdapter({
+    hostCount: () => (isMultiTurn ? Math.max(1, scopeEntries.length) : 1),
+    mount: (node) => {
+      const isStep = !!node?.classList?.contains?.('ai-step');
+      if (!isStep) {
+        bridge.appendToThreadView(thread, node);
+        return;
+      }
+      const host = bridge.mountAgentStep(thread, node);
+      if (thread.agentRun && !thread.agentRun.firstStepEl) thread.agentRun.firstStepEl = host;
+    },
+    onGrow: () => {
+      bridge.refreshLiveSteps(thread);
+      if (isActive()) bridge.aiStickScroll();
+    },
+    isActive,
+    setPending: (on, background) => {
+      thread.pendingConfirm = !!on;
+      if (on && background) {
+        thread.unread = true;
+        toast(`后台会话「${thread.title || '新对话'}」有命令等待确认`, 'info');
+      }
+      bridge.refreshThreadUi();
+    },
+    onRunAndAuto: () => {
+      thread.execMode = 'auto';
+      thread.autoAcked = true;
+      if (thread.agentRun) thread.agentRun.runExecMode = 'auto';
+      refreshAgentHostBar();
+    },
+    canAllow: () => !isMultiTurn && getTurnMode() === 'auto' && session?.host?.aiAccess !== 'manual',
+    onAllowAlways: (allowable) => { addGrant(thread, allowable); refreshAgentHostBar(); },
+    audit: (e) => api('ai:tool-audit', {
+      ...e,
+      sessionId: e.sessionId || session?.sessionId,
+      host: e.host || primaryEntry?.name || hostLabelOf(session?.host),
+    }).catch(() => {}),
+    canUseSaved: () => !!(session?.host?.hasPassword || session?.host?.password),
+    onReconnectHost: async (hostKey) => {
+      const key = String(hostKey || '').trim();
+      if (!key) return false;
+      const revived = await reviveLink(thread, key, { force: true }).catch(() => null);
+      const ok = !!revived?.ok;
+      if (ok) {
+        if (revived?.added) resetScopeGuards(thread);
+        syncHostIndex(key, revived.sessionId);
+      }
+      bridge.refreshThreadUi();
+      refreshAgentHostBar();
+      redrawTargetMenu();
+      return ok;
+    },
+    onRollbackEdit: async ({ step, written }) => {
+      const wantedHost = step?.hostName || step?.args?.host;
+      const target = resolveExecSession({ args: { host: wantedHost } });
+      if (target.error) return { status: 'error', message: target.error };
+      const rollback = async (sessionId) => {
+        if (sessionId && !allowedIds.includes(sessionId)) allowedIds.push(sessionId);
+        return api('ai:rollback-edit', {
+          sessionId,
+          hostKey: target.hostKey,
+          path: written.path,
+          writtenSha: written.writtenSha,
+          runScope,
+          linkedSessions: allowedIds,
+        });
+      };
+      let res = null;
+      try {
+        res = await rollback(target.sessionId);
+        if (res && (res.code === 'session_gone' || res.code === 'host_not_linked')) {
+          const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
+          if (revived?.ok && revived.sessionId) {
+            syncHostIndex(target.hostKey, revived.sessionId);
+            res = await rollback(revived.sessionId);
+          }
+        }
+      } catch (e) {
+        return { status: 'error', message: e?.message || String(e) };
+      }
+      if (res?.status === 'done') {
+        bridge.recordThreadEntry(thread, {
+          kind: 'tool',
+          name: 'edit_file',
+          command: `回滚 ${written.path}`,
+          text: `已恢复 ${written.path} 的原文件与权限（SHA256 ${String(res.restoredSha || '').slice(0, 12)}…）`,
+        });
+        bridge.refreshThreadUi();
+      }
+      return res;
+    },
+  });
+  const resolveExecSession = (req) => {
+    const wanted = String(req.args?.host || '').trim();
+    if (wanted) {
+      const cleanWanted = wanted.replace(/^@/, '').trim();
+      const check = validateToolHost({
+        runScope,
+        requested: cleanWanted,
+        hosts: state.hosts,
+      });
+      const link = hostIndex.get(cleanWanted.toLowerCase())
+        || (check.ok && check.hostKey ? hostIndex.get(String(check.hostKey).toLowerCase()) : null);
+      if (!check.ok && !link) {
+        return {
+          code: 'out_of_scope',
+          error: `越界拒绝：主机「${cleanWanted}」不在本会话允许范围（${connectedScopeNames.join('、') || '无'}）内，已拒绝连接与执行。`,
+        };
+      }
+      if (!link || link.status !== 'connected') {
+        const unreach = unreachableEntries.find(
+          (u) => u.hostKey.toLowerCase() === cleanWanted.toLowerCase() || u.name.toLowerCase() === cleanWanted.toLowerCase(),
+        );
+        if (unreach) {
+          return {
+            code: 'host_unreachable',
+            error: `主机「${unreach.name}」当前不可达（${unreach.errorText || '连接超时'}）。当前可用主机：${connectedScopeNames.join('、') || '（无）'}`,
+          };
+        }
+        return {
+          code: 'out_of_scope',
+          error: `越界拒绝：主机「${cleanWanted}」不在本会话允许范围（${connectedScopeNames.join('、') || '无'}）内，已拒绝连接与执行。`,
+        };
+      }
+      const live = connectedSessionForKey(link.hostKey);
+      const sessionId = live?.sessionId || link.sessionId;
+      if (live?.sessionId) syncHostIndex(link.hostKey, live.sessionId);
+      return {
+        sessionId,
+        hostKey: link.hostKey,
+        hostName: link.hostName,
+      };
+    }
+    return {
+      sessionId: primaryEntry?.session?.sessionId || req.sessionId,
+      hostKey: primaryEntry?.hostKey || '',
+      hostName: primaryEntry?.name || hostLabelOf(host) || '',
+    };
+  };
+  const turnToken = bridge.beginAiTurn(thread);
+  {
+    const names = runScope.map((k) => hostLabelOf(hostForKey(k)) || k);
+    const totalHosts = Math.max(1, runScope.length);
+    const modeLabel = EXEC_MODE_LABELS[runExecMode] || '手动确认';
+    const multi = totalHosts > 1;
+    const initialScope = {
+      hosts: names,
+      totalHosts,
+      modeLabel,
+      multi,
+      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0] || hostLabelOf(host) || '本机'} · ${modeLabel}`,
+      tip: names.join('、'),
+    };
+    thread.agentRun.scopeInfo = initialScope;
+    bridge.setTurnScope(thread, initialScope);
+  }
+  try {
+    await runAgentTurn({
+      thread,
+      userMessage: content,
+      systemPrompt: buildHostSystemPrompt({
+        hostName: primaryEntry?.name || hostLabelOf(host),
+        user: host.username,
+        isRoot: host.username === 'root',
+        os: thread.hostOs,
+        cwd: session?.remoteCwd,
+        execMode: getTurnMode(),
+        linkedHosts: isMultiTurn ? connectedScopeNames : null,
+        scopeHosts: scopeEntries,
+        mentions: normalizedMentions,
+      }),
+      tools: isMultiTurn ? AI_AGENT_TOOLS_MULTI : AI_AGENT_TOOLS,
+      sessionId: session?.sessionId,
+      scopeHosts: reachableEntries,
+      getMode: getTurnMode,
+      chat: (req) => agentChat(thread, { ...req, scopeHosts: reachableEntries, isMultiTurn }),
+      execTool: async (req) => {
+        const target = resolveExecSession(req);
+        if (target.error) {
+          return {
+            status: 'error',
+            code: target.code || 'out_of_scope',
+            message: target.error,
+          };
+        }
+        recordTouchedHost(target.hostName);
+        const policy = req.tool === 'exec'
+          ? {
+            allow: !isMultiTurn && req.mode !== 'manual'
+              ? (thread.allowlist || []).map(({ rule, key }) => ({ rule, key }))
+              : [],
+            tainted: isMultiTurn ? [] : (thread.taint || []),
+          }
+          : {};
+        const send = (sessionId) => api('ai:tool-exec', {
+          ...req,
+          ...policy,
+          sessionId,
+          hostKey: target.hostKey,
+          runScope,
+          linkedSessions: allowedIds,
+        });
+        const GONE = new Set(['session_gone', 'host_not_linked']);
+        let res = await send(target.sessionId);
+        if (res && GONE.has(res.code)) {
+          const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
+          if (revived?.ok && revived.sessionId && revived.sessionId !== target.sessionId) {
+            target.sessionId = revived.sessionId;
+            if (!allowedIds.includes(revived.sessionId)) allowedIds.push(revived.sessionId);
+            syncHostIndex(target.hostKey, revived.sessionId);
+            res = await send(revived.sessionId);
+          }
+          if (res && GONE.has(res.code)) demoteHost(target.hostKey, res.message);
+        }
+        if (res && typeof res === 'object') {
+          if (!res.host && target.hostName) res.host = target.hostName;
+          if (!res.hostKey && target.hostKey) res.hostKey = target.hostKey;
+        }
+        if (req.tool === 'host_info' && res?.meta?.os && !isMultiTurn) thread.hostOs = res.meta.os;
+        if (!isMultiTurn && Array.isArray(res?.downloads) && res.downloads.length) addTaint(thread, res.downloads);
+        return res;
+      },
+      cancelTool: (toolRunId) => api('ai:tool-cancel', { toolRunId }),
+      readTerminal: (lines) => {
+        const targetKey = primaryEntry?.hostKey || '';
+        const target = terminalForHost(targetKey);
+        if (!target) {
+          return `主机「${primaryEntry?.name || targetKey || '当前主机'}」没有打开终端标签，读不到屏幕内容。`
+            + '可以打开该主机的终端后重试，或改用 exec 直接查看日志/命令输出。';
+        }
+        return readTerminalLines(target, lines);
+      },
+      onEditWritten: ({ step, res }) => {
+        bridge.recordAgentEditWritten(thread, step, res);
+      },
+      adapter: {
+        ...baseAdapter,
+        stepStart: (step) => {
+          if (step && !step.hostName && !step.args?.host && primaryEntry?.name) {
+            step.hostName = primaryEntry.name;
+            step.hostKey = primaryEntry.hostKey;
+          }
+          baseAdapter.stepStart(step);
+        },
+        stepEnd: (step, res) => {
+          baseAdapter.stepEnd(step, res);
+          bridge.recordAgentToolStep(thread, step, res);
+        },
+        onOutOfScope: ({ args, count, max }) => {
+          const wantedHost = String(args?.host || '').replace(/^@/, '').trim() || '未知主机';
+          if (count >= max) {
+            const abortNotice = createAiNoticeElement({
+              kind: 'oob-abort',
+              level: 'danger',
+              iconName: 'alert',
+              text: `模型连续 ${count} 次尝试操作范围外主机（@${wantedHost}），已自动中止本轮执行`,
+            });
+            bridge.appendToThreadView(thread, abortNotice);
+          } else {
+            const warnNotice = createAiNoticeElement({
+              kind: 'oob-warn',
+              level: 'warn',
+              iconName: 'alert',
+              text: `已拦截范围外主机请求 @${wantedHost}（不在本轮允许范围：${connectedScopeNames.join('、') || '无'}）`,
+            });
+            bridge.appendToThreadView(thread, warnNotice);
+          }
+          if (isActive()) bridge.aiStickScroll();
+        },
+        onToolsUnsupported: () => toast('当前模型不支持工具调用，本次改为普通对话', 'info'),
+      },
+      signal: ctrl.signal,
+      sudoCache,
+      sessionIdForHost: (hostName) => {
+        const wanted = String(hostName || '').replace(/^@/, '').trim().toLowerCase();
+        if (!wanted) return primaryEntry?.session?.sessionId || session?.sessionId || null;
+        return hostIndex.get(wanted)?.sessionId || null;
+      },
+      uuid: () => crypto.randomUUID(),
+    });
+  } finally {
+    bridge.endAiTurn(thread, turnToken);
+    thread.agentRun = null;
+    thread.pendingConfirm = false;
+    thread.updatedAt = Date.now();
+    bridge.trimAiHistory(thread);
+    if (thread.id === state.activeThreadId) bridge.setAiBusy(false);
+    else thread.unread = true;
+    bridge.refreshThreadUi();
+  }
+}

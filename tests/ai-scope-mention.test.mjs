@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 
 async function bootAiAgentRun({ state, thread, connectedKeys }) {
   const context = vm.createContext({ console, structuredClone, setTimeout, clearTimeout, Date });
@@ -101,20 +102,23 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
     ]) this.setExport(name, () => {});
   }, { context });
 
-  const run = await load('../src/modules/ai-agent-run.js');
-  await run.link((specifier) => ({
-    './core.js': core,
-    './ai-agent.js': agent,
-    '../shared/ai-target-state.js': targetState,
-    './ai-agent-ui.js': agentUi,
-    '../shared/ai-tools-schema.js': toolsSchema,
-    '../shared/ai-host-search.js': hostSearch,
-    './ai-composer.js': composer,
-    './terminal.js': terminal,
-    './ai-links.js': aiLinks,
-    './ai.js': ai,
-  }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
-  await run.evaluate();
+  const { namespace: run } = await loadVmGraph('src/modules/ai-agent-run.js', {
+    context,
+    stubs: {
+      './core.js': core,
+      './ai-agent.js': agent,
+      '../shared/ai-target-state.js': targetState,
+      './ai-agent-ui.js': agentUi,
+      '../shared/ai-tools-schema.js': toolsSchema,
+      '../shared/ai-host-search.js': hostSearch,
+      './ai-composer.js': composer,
+      './terminal.js': terminal,
+      './ai-links.js': aiLinks,
+    },
+  });
+  await ai.link(() => {});
+  await ai.evaluate();
+  run.setAgentRunBridge(ai.namespace);
   return { run, calls };
 }
 
@@ -133,7 +137,7 @@ test('getScopeMentionHosts：只读 AI 连接池，终端会话存在也不影�
   const thread = { id: 't1', scope: ['h1', 'h2'] };
   const { run, calls } = await bootAiAgentRun({ state, thread, connectedKeys: ['h1'] });
 
-  const list = run.namespace.getScopeMentionHosts();
+  const list = run.getScopeMentionHosts();
   assert.equal(list.length, 2, 'scope 里的每台主机都进 @ 候选');
   assert.deepEqual([...list.map((h) => h.hostKey)], ['h1', 'h2'], '顺序与 thread.scope 一致');
   assert.equal(list[0].connected, true, 'h1 在 AI 连接池里 → 可 @');
@@ -146,5 +150,5 @@ test('getScopeMentionHosts：只读 AI 连接池，终端会话存在也不影�
 test('getScopeMentionHosts：没有活动对话时返回空数组（不抛错）', async () => {
   const state = { hosts: [], sessions: new Map(), settings: { ai: {} } };
   const { run } = await bootAiAgentRun({ state, thread: null, connectedKeys: [] });
-  assert.deepEqual([...run.namespace.getScopeMentionHosts()], [], '没有活动对话 → 空候选');
+  assert.deepEqual([...run.getScopeMentionHosts()], [], '没有活动对话 → 空候选');
 });

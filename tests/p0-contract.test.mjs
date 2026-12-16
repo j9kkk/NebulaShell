@@ -10,13 +10,24 @@ import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const bundle = (rel, dir) => {
+  const dirAbs = path.join(root, dir);
+  const parts = [read(rel)];
+  if (fs.existsSync(dirAbs)) {
+    for (const f of fs.readdirSync(dirAbs).filter((x) => x.endsWith('.js')).sort()) {
+      parts.push(fs.readFileSync(path.join(dirAbs, f), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+};
+
 const css = readAllCss(path.join(root, 'src/style.css'));
 const indexHtml = read('src/index.html');
-const agentRun = read('src/modules/ai-agent-run.js');
+const agentRun = bundle('src/modules/ai-agent-run.js', 'src/modules/ai-agent-run');
 const agent = read('src/modules/ai-agent.js');
-const agentUi = read('src/modules/ai-agent-ui.js');
+const agentUi = bundle('src/modules/ai-agent-ui.js', 'src/modules/ai-agent-ui');
 const ai = read('src/modules/ai.js');
-const composer = read('src/modules/ai-composer.js');
+const composer = bundle('src/modules/ai-composer.js', 'src/modules/ai-composer');
 
 test('多机对比表：状态列（✓ 成功 / ⚠ 跳过）不折行', () => {
   const md = [

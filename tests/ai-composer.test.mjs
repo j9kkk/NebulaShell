@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { readAllCss } from './helpers/source-bundle.mjs';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 
 class FakeNode {
   constructor(tag = 'div', nodeType = 1) {
@@ -198,8 +199,6 @@ async function setupComposer() {
     this.setExport('icon', () => '<svg data-icon="shield"></svg>');
   }, { context });
 
-  const code = await readFile(new URL('../src/modules/ai-composer.js', import.meta.url), 'utf8');
-  const mod = new vm.SourceTextModule(code, { context });
   // `/` 斜杠指令模板是独立的纯数据模块：直接按同源加载，避免在测试里复制一份。
   const slash = new vm.SourceTextModule(
     await readFile(new URL('../src/shared/ai-slash.js', import.meta.url), 'utf8'),
@@ -207,14 +206,16 @@ async function setupComposer() {
   );
   await slash.link(() => {});
   await slash.evaluate();
-  await mod.link((spec) => ({
-    './core.js': core,
-    './overlay-manager.js': overlayMgr,
-    '../shared/ai-slash.js': slash,
-    '../shared/icons.js': iconsMod,
-  }[spec]));
-  await mod.evaluate();
-  return { composer: mod.namespace, input, pop, doc, selection };
+  const { namespace: composer } = await loadVmGraph('src/modules/ai-composer.js', {
+    context,
+    stubs: {
+      './core.js': core,
+      './overlay-manager.js': overlayMgr,
+      '../shared/ai-slash.js': slash,
+      '../shared/icons.js': iconsMod,
+    },
+  });
+  return { composer, input, pop, doc, selection };
 }
 
 test('ai-composer: 纯文本读写、清空、data-empty 与草稿往返 (P3)', async () => {
@@ -626,4 +627,20 @@ test('ai-composer: 空态占位语脱流契约 —— #ai-input 定位上下文 
   assert.match(narrowBefore.body, /text-overflow:\s*ellipsis/);
   assert.match(narrowBefore.body, /overflow:\s*hidden/);
   assert.equal(narrowBefore.at > narrowAt, true, '窄档规则确实写在 @container 作用域内');
+});
+
+test('ai-composer: paste 纯文本走 insertComposerText 插入并触发 onInput（不抛 ReferenceError）', async () => {
+  const { composer, input, pop } = await setupComposer();
+  let inputCalls = 0;
+  composer.bindComposerEvents(input, { onInput: () => { inputCalls += 1; } });
+  let prevented = false;
+  input.listeners.get('paste')?.({
+    clipboardData: { getData: (type) => (type === 'text/plain' ? '粘贴的纯文本' : '') },
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true, '接管粘贴必须 preventDefault');
+  assert.equal(composer.getComposerText(input), '粘贴的纯文本', '纯文本必须真的插进编辑器');
+  assert.equal(inputCalls, 1, '粘贴后触发 onInput 刷新草稿');
+  assert.equal(pop.classList.contains('hidden'), true, '粘贴后收起候选浮层');
+  assert.equal(input.dataset.empty, '0');
 });

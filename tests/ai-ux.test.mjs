@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 import { webcrypto } from 'node:crypto';
 import { renderMarkdownBlocks } from '../src/shared/markdown.js';
 import { readAllCss } from './helpers/source-bundle.mjs';
@@ -339,12 +340,13 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   // syncComposerScopeCheck 用计数器观察「程序化写草稿后是否重算发送钮可用性」，
   // 真实落定逻辑由 tests/ai-agent.test.mjs 覆盖。
   let composerSyncCalls = 0;
-  const agentRun = new vm.SyntheticModule(['agentAvailable', 'agentBinding', 'refreshAgentHostBar', 'runAgentSend', 'syncComposerScopeCheck'], function () {
+  const agentRun = new vm.SyntheticModule(['agentAvailable', 'agentBinding', 'refreshAgentHostBar', 'runAgentSend', 'syncComposerScopeCheck', 'setAgentRunBridge'], function () {
     this.setExport('agentAvailable', () => false);
     this.setExport('agentBinding', () => ({ session: null }));
     this.setExport('refreshAgentHostBar', () => {});
     this.setExport('runAgentSend', async () => {});
     this.setExport('syncComposerScopeCheck', () => { composerSyncCalls += 1; return 0; });
+    this.setExport('setAgentRunBridge', () => {});
   }, { context });
   // 常用命令模块只在「代码块 → 存为常用命令」时被调用:桩成记录器,
   // 真实落盘/去重逻辑由 tests/ai-command-blocks.test.mjs 与 monitor 自身覆盖。
@@ -379,20 +381,21 @@ async function setup(handler, { confirm = async () => true, submit = null } = {}
   const popoverMod = await load('../src/modules/popover.js');
   await popoverMod.link((specifier) => ({ '../shared/overlay-position.js': overlayPosMod, './overlay-manager.js': overlayMgrMod }[specifier]));
   await popoverMod.evaluate();
-  const composerMod = await load('../src/modules/ai-composer.js');
-  await composerMod.link((specifier) => ({
-    './core.js': core,
-    './overlay-manager.js': overlayMgrMod,
-    '../shared/ai-slash.js': aiSlash,
-    '../shared/icons.js': icons,
-  }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
-  await composerMod.evaluate();
+  const { namespace: composerNs, module: composerMod } = await loadVmGraph('src/modules/ai-composer.js', {
+    context,
+    stubs: {
+      './core.js': core,
+      './overlay-manager.js': overlayMgrMod,
+      '../shared/ai-slash.js': aiSlash,
+      '../shared/icons.js': icons,
+    },
+  });
   const module = await load('../src/modules/ai.js');
   await module.link((specifier) => ({ './core.js': core, './overlay-manager.js': overlayMgrMod, './popover.js': popoverMod, './hosts.js': hosts, '../shared/host-util.js': hosts, './snippets.js': monitor, './terminal.js': terminal, './interaction.js': interaction, './ai-composer.js': composerMod, './ai-agent-run.js': agentRun, './ai-links.js': aiLinks, './monitor.js': monitor, '../shared/icons.js': icons, '../shared/markdown.js': markdown, '../shared/ai-command-blocks.js': classification, '../shared/ai-presets.js': presets, '../shared/term-text.js': termText, '../shared/ai-target-state.js': targetState, '../shared/ai-context-reasoning.js': contextReasoning, '../shared/ai-compact.js': compact, '../shared/ai-thread-store.js': threadStore, '../shared/ai-secrets.js': aiSecrets, '../shared/menu-spec.js': menuSpec }[specifier]));
   await module.evaluate();
   const ai = module.namespace;
   ai.syncSelectedModelsFromSettings();
-  return { ai, state, $, doc, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved, composerSyncCalls: () => composerSyncCalls, composer: composerMod.namespace };
+  return { ai, state, $, doc, calls, timers, toasts, cancelledFrames, copies, confirmations, submissions, menus, snippetsSaved, composerSyncCalls: () => composerSyncCalls, composer: composerNs };
 }
 
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };

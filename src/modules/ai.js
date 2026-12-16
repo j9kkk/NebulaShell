@@ -60,6 +60,7 @@ import {
 } from '../shared/ai-context-reasoning.js';
 import {
   agentAvailable, agentBinding, refreshAgentHostBar, runAgentSend, syncComposerScopeCheck,
+  setAgentRunBridge,
 } from './ai-agent-run.js';
 import { clearThreadLinks, connectedAiHostKeys } from './ai-links.js';
 import {
@@ -6366,3 +6367,14 @@ export async function saveAiSettings() {
    wry/WKWebView 的默认右键菜单是网页菜单(重新加载/检查元素等),对终端应用毫无用处,
    且会盖住界面。这里全局屏蔽,仅在终端区域给出终端常用操作。 */
 
+
+
+// 初始化期把线程/消息/持久化回调注入 ai-agent-run/*，斩断 ai.js ↔ ai-agent-run 的静态循环依赖。
+setAgentRunBridge({
+  activeAiThread, aiRequest, aiSend, aiStickScroll, appendLiveNote, appendLiveThinking,
+  appendToThreadView, beginAiTurn, clearBubbleState, endAiTurn, focusAiInput,
+  markBubblePending, messageEntryOf, mountAgentStep, recordAgentEditWritten,
+  recordAgentToolStep, recordThreadEntry, refreshLiveSteps, refreshThreadScopeChips,
+  refreshThreadUi, renderAiMessage, scheduleThreadPersist, setAiBusy, setTurnScope,
+  threadBusy, trimAiHistory,
+});
