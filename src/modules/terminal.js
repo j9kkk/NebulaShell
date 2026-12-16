@@ -305,18 +305,38 @@ function syncTabOverflow() {
 }
 
 /// 全部标签列表(「全部标签」按钮与 tabs.list 命令共用):每行 = 状态圆点 + 标题
-/// + 活动勾选(右侧 ✓,同时保留 aria-checked 与 .on 激活色),选中即切换。
+/// + 活动勾选(右侧 ✓,同时保留 aria-checked 与 .on 激活色),选中即切换;
+/// 行尾 action 为 × 关闭按钮(不嵌套按钮,由 core 渲染成 .ctx-row 的兄弟钮)。
 export function tabListItems() {
   return [...state.tabs.values()].map((tab) => {
     const active = tab.id === state.activeTabId;
+    const title = tab.el.querySelector('.tab-title')?.textContent || '新标签';
     return {
-      label: tab.el.querySelector('.tab-title')?.textContent || '新标签',
+      label: title,
       icon: 'circleDot',
       key: active ? '✓' : undefined,
       checked: active,
       run: () => activateTab(tab.id),
+      action: {
+        icon: 'x',
+        title: '关闭标签',
+        label: `关闭标签 ${title}`,
+        run: async () => {
+          await closeTab(tab.id);
+          return tabListRefreshItems();
+        },
+      },
     };
   });
+}
+
+/// 行内关闭后决定原地刷新还是收口:仍有多标签且标签条继续溢出时返回新列表,
+/// 剩 0 项或关到标签条不再溢出时返回 null(core 会关闭菜单)。
+function tabListRefreshItems() {
+  syncTabOverflow();
+  const button = $('#btn-tab-list');
+  if (!state.tabs.size || button?.classList.contains('hidden')) return null;
+  return tabListItems();
 }
 
 /// tabs.list 命令:按钮可见时锚在按钮下,否则锚在标签条左下;关闭后焦点回到终端。

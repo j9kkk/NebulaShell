@@ -54,17 +54,30 @@ function buttonStub() {
 }
 
 function tabStub(id, title) {
-  return { id, el: { querySelector: (selector) => (selector === '.tab-title' ? { textContent: title } : null) } };
+  const titleEl = { textContent: title };
+  const dotEl = { className: 'tab-dot' };
+  return {
+    id,
+    customTitle: title,
+    panes: new Map(),
+    el: {
+      classList: classSet(),
+      querySelector: (selector) => (selector === '.tab-title' ? titleEl : selector === '.tab-dot' ? dotEl : null),
+      remove() {},
+    },
+  };
 }
 
 async function fixture() {
   const state = { tabs: new Map(), sessions: new Map(), activeTabId: null, activeId: null };
   const strip = stripStub();
   const button = buttonStub();
+  const welcome = { classList: classSet() };
   const captured = {};
   const context = vm.createContext({
     console, crypto: webcrypto, performance: { now: () => 0 },
     window: {}, navigator: {},
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     document: { querySelector: () => null, createElement: () => ({}), addEventListener() {}, dispatchEvent() {} },
     setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
   });
@@ -84,7 +97,7 @@ async function fixture() {
     termFontStack: (value) => (typeof value === 'string' ? value : ''),
   };
   const core = {
-    $: (selector) => (selector === '#tabs' ? strip : selector === '#btn-tab-list' ? button : null),
+    $: (selector) => (selector === '#tabs' ? strip : selector === '#btn-tab-list' ? button : selector === '#welcome' ? welcome : null),
     state,
     activeTab: () => null,
     api: asyncNoop,
@@ -182,7 +195,7 @@ test('0 或 1 个标签时 #btn-tab-list 严格 hidden;2 个以上且溢出才�
   assert.equal(h.button.classList.contains('hidden'), true, '不溢出时隐藏');
 });
 
-test('tabListItems 每行带状态圆点图标 + 标题 + 活动勾选', async () => {
+test('tabListItems 每行带状态圆点图标 + 标题 + 活动勾选 + 行尾关闭按钮', async () => {
   const h = await fixture();
   h.state.tabs.set('tab-a', tabStub('tab-a', '主机 A'));
   h.state.tabs.set('tab-b', tabStub('tab-b', '主机 B'));
@@ -195,6 +208,48 @@ test('tabListItems 每行带状态圆点图标 + 标题 + 活动勾选', async (
   assert.equal(items[0].key, undefined);
   assert.equal(items[1].key, '✓', '活动行右侧显示勾选');
   assert.equal(items.every((item) => typeof item.run === 'function'), true);
+  assert.equal(items.every((item) => item.action?.icon === 'x'), true, '每行带 × 关闭次操作');
+  assert.equal(items.every((item) => item.action.title === '关闭标签'), true);
+  assert.equal(items[0].action.label, '关闭标签 主机 A');
+  assert.equal(typeof items[0].action.run, 'function');
+});
+
+test('行内关闭不切换活动标签,仍溢出时原地返回剩余项,关到不溢出或 0 项返回 null 收口', async () => {
+  const h = await fixture();
+  h.state.tabs.set('tab-a', tabStub('tab-a', '主机 A'));
+  h.state.tabs.set('tab-b', tabStub('tab-b', '主机 B'));
+  h.state.tabs.set('tab-c', tabStub('tab-c', '主机 C'));
+  h.state.activeTabId = 'tab-b';
+  h.strip.scrollWidth = 300;
+  h.strip.clientWidth = 100;
+  h.bindTabStrip();
+
+  // 关闭非活动标签:不触发 activateTab(activeTabId 不变),列表原地刷新剩余两项
+  const before = h.tabListItems();
+  const next = await before[2].action.run();
+  assert.equal(h.state.tabs.has('tab-c'), false, '对应标签已关闭');
+  assert.equal(h.state.activeTabId, 'tab-b', '关闭非活动标签不切换活动标签');
+  assert.deepEqual(Array.from(next, (item) => item.label), ['主机 A', '主机 B'], '返回剩余项供原地刷新');
+
+  // 关到不再溢出:返回 null 让 core 收口菜单
+  h.strip.scrollWidth = 100;
+  h.strip.clientWidth = 100;
+  const after = h.tabListItems();
+  assert.equal(await after[0].action.run(), null, '不再溢出时收口');
+  assert.deepEqual([...h.state.tabs.keys()], ['tab-b']);
+
+  // 只剩最后一个活动标签:关闭后列表为 0 项,返回 null 收口
+  h.state.tabs.set('tab-d', tabStub('tab-d', '主机 D'));
+  h.state.activeTabId = 'tab-b';
+  h.strip.scrollWidth = 300;
+  h.strip.clientWidth = 100;
+  const last = h.tabListItems();
+  assert.equal(await last[0].action.run(), null, '清空后收口');
+  assert.equal(h.state.tabs.size, 1, '关闭的是指定 tab-b,tab-d 仍在');
+  const finalItem = h.tabListItems()[0];
+  assert.equal(await finalItem.action.run(), null, '0 项时收口');
+  assert.equal(h.state.tabs.size, 0);
+  assert.equal(h.state.activeTabId, null);
 });
 
 test('bindTabStrip 将 #btn-tab-list 绑定为右对齐下拉并带空标签文案', async () => {

@@ -186,20 +186,64 @@ export function renderRailStatus() {
   if (tip) tip.dataset.tip = label;
 }
 
-/// 分组条溢出时才加渐隐：不能仅按固定 padding 判断，否则最后一个胶囊会被遮住
+/// 分组条横滑:纵向滚轮转横向滚动(与顶部标签条 terminal.js 同口径,Shift+滚轮与
+/// 触控板横扫交给原生),溢出时按滚动位置显隐左右翻页箭头。只读 scrollWidth 并切换
+/// 绝对定位箭头的显隐,不改变被观察元素的盒尺寸,因此不会触发 ResizeObserver 循环。
 let stripObserver = null;
-function syncStripOverflow(strip) {
-  if (!strip) return;
-  const update = () => strip.classList.toggle('is-over', strip.scrollWidth > strip.clientWidth + 1);
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(update);
-  else update();
+export function bindHostGroupStrip(strip = $('#host-group-strip')) {
+  if (!strip) return null;
+  const prev = $('#host-group-prev');
+  const next = $('#host-group-next');
+  const update = () => {
+    const over = strip.scrollWidth > strip.clientWidth + 1;
+    const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+    const canLeft = over && strip.scrollLeft > 1;
+    const canRight = over && strip.scrollLeft < max - 1;
+    strip.classList.toggle('is-over-left', canLeft);
+    strip.classList.toggle('is-over-right', canRight);
+    if (prev) {
+      prev.classList.toggle('hidden', !canLeft);
+      prev.disabled = !canLeft;
+      prev.tabIndex = canLeft ? 0 : -1;
+    }
+    if (next) {
+      next.classList.toggle('hidden', !canRight);
+      next.disabled = !canRight;
+      next.tabIndex = canRight ? 0 : -1;
+    }
+    return { over, canLeft, canRight };
+  };
+  strip._nbStripUpdate = update;
+  if (!strip._nbStripBound) {
+    strip._nbStripBound = true;
+    strip.addEventListener('wheel', (e) => {
+      if (e.shiftKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+      if (!(strip.scrollWidth > strip.clientWidth + 1)) return;
+      e.preventDefault();
+      strip.scrollLeft += e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    }, { passive: false });
+    strip.addEventListener('scroll', update, { passive: true });
+    const step = (dir) => {
+      const amount = Math.max(80, Math.round(strip.clientWidth * 0.7));
+      if (typeof strip.scrollBy === 'function') strip.scrollBy({ left: dir * amount, behavior: 'smooth' });
+      else strip.scrollLeft += dir * amount;
+    };
+    prev?.addEventListener('click', () => step(-1));
+    next?.addEventListener('click', () => step(1));
+  }
   if (!stripObserver && typeof ResizeObserver !== 'undefined') {
-    stripObserver = new ResizeObserver(() => {
-      const el = document.getElementById('host-group-strip');
-      if (el) el.classList.toggle('is-over', el.scrollWidth > el.clientWidth + 1);
-    });
+    stripObserver = new ResizeObserver(() => { $('#host-group-strip')?._nbStripUpdate?.(); });
     stripObserver.observe(strip);
   }
+  update();
+  return update;
+}
+
+function syncStripOverflow(strip) {
+  if (!strip) return;
+  const update = strip._nbStripUpdate || bindHostGroupStrip(strip);
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => update?.());
+  else update?.();
 }
 
 export function renderHosts() {
@@ -215,6 +259,7 @@ export function renderHosts() {
   // 横向分组标签条渲染
   const strip = $('#host-group-strip');
   if (strip) {
+    bindHostGroupStrip(strip);
     strip.innerHTML = '';
     const fav = new Set(prefs.favoriteHostIds);
     const custom = Array.isArray(prefs.customGroups) ? prefs.customGroups : [];
@@ -1808,7 +1853,7 @@ export async function openFingerprints() {
       for (const f of list) {
         const tr = document.createElement('tr');
         const fingerprint = String(f.fp);
-        tr.innerHTML = `<td class="mono">${escapeHtml(f.id)}</td><td class="mono"><span tabindex="0" aria-label="完整主机指纹" style="display:block;white-space:normal;overflow-wrap:anywhere;user-select:text">${escapeHtml(fingerprint)}</span></td><td class="fp-actions"><span class="fp-row-actions"><button class="btn small fp-copy" aria-label="${escapeHtml(f.id)} 复制完整指纹">复制</button><button class="btn small danger fp-del" aria-label="${escapeHtml(f.id)} 删除指纹">删除</button></span></td>`;
+        tr.innerHTML = `<td class="mono">${escapeHtml(f.id)}</td><td class="mono"><span tabindex="0" aria-label="完整主机指纹" style="display:block;user-select:text">${escapeHtml(fingerprint)}</span></td><td class="fp-actions"><span class="fp-row-actions"><button class="btn small fp-copy" aria-label="${escapeHtml(f.id)} 复制完整指纹">复制</button><button class="btn small danger fp-del" aria-label="${escapeHtml(f.id)} 删除指纹">删除</button></span></td>`;
         tr.querySelector('.fp-copy').addEventListener('click', async () => {
           const ok = await copyText(fingerprint);
           toast(ok ? '完整指纹已复制' : '复制失败', ok ? 'success' : 'error');
