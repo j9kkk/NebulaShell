@@ -12,7 +12,9 @@
 //! 服务端发来我们处理不了的格式而卡住整条通道。
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
@@ -160,7 +162,8 @@ impl CliprdrBackend for ClipboardBridge {
     fn on_unlock(&mut self, _data_id: LockDataId) {}
 }
 
-/// 读本机剪贴板文本（macOS: pbpaste）。
+/// 读本机剪贴板文本（macOS: pbpaste；其它平台没有该系统剪贴板挂钩，直接返回空）。
+#[cfg(target_os = "macos")]
 pub fn read_local_clipboard() -> Option<String> {
     let out = std::process::Command::new("pbpaste").output().ok()?;
     if !out.status.success() {
@@ -169,7 +172,13 @@ pub fn read_local_clipboard() -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn read_local_clipboard() -> Option<String> {
+    None
+}
+
 /// 写本机剪贴板（macOS: pbcopy）。调用方负责放到后台线程，别堵帧泵。
+#[cfg(target_os = "macos")]
 pub fn write_local_clipboard(text: &str) {
     use std::io::Write as _;
     let Ok(mut child) = std::process::Command::new("pbcopy")
@@ -184,10 +193,14 @@ pub fn write_local_clipboard(text: &str) {
     let _ = child.wait();
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn write_local_clipboard(_text: &str) {}
+
 /// 轮询本机剪贴板，文本一变就把 `local_seq` 推进（不在这里发包）。
 ///
 /// 用独立 std 线程：`pbpaste` 是 fork + exec，放进 tokio 里会跟帧泵抢同一个
 /// LocalSet 线程，一秒钟卡一帧的代价远比省下的这几行代码贵。
+#[cfg(target_os = "macos")]
 pub fn spawn_local_poller(
     shared: SharedClip,
     alive: Arc<std::sync::atomic::AtomicBool>,
@@ -217,6 +230,19 @@ pub fn spawn_local_poller(
             }
         })
         .expect("spawn clipboard poller")
+}
+
+/// 非 macOS 无 pbpaste/pbcopy：只返回立即退出的 noop 句柄，不启动轮询线程
+/// （避免每 1.2s fork 一次注定失败的 pbpaste 进程）。
+#[cfg(not(target_os = "macos"))]
+pub fn spawn_local_poller(
+    _shared: SharedClip,
+    _alive: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("rdp-clipboard-noop".to_string())
+        .spawn(|| {})
+        .expect("spawn clipboard noop")
 }
 
 /// 服务端索取某格式的数据时的应答：只认 UTF-16 文本，其余报错帧。
