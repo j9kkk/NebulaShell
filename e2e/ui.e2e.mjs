@@ -4344,7 +4344,11 @@ async function main() {
   const dupCount = await evalJs(`return [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].filter((el) => el.textContent === '${favCmd}').length`);
   check('T43e 重复收藏:★ 点亮、提示已收藏、不弹框、不重复添加', dupCount === 1 && dupPromptOpen === false, `count=${dupCount} promptOpen=${dupPromptOpen}`);
   // 过滤:名称/命令模糊匹配(不区分大小写);✕ 清空过滤词并还原完整列表
-  const snipFilter = async (kw) => evalJs(`const q = document.querySelector('#snippet-search'); q.value = ${JSON.stringify(kw)}; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
+  // 搜索输入 120ms 防抖:派发 input 后等防抖窗口结束再取渲染结果
+  const snipFilter = async (kw) => {
+    await evalJs(`const q = document.querySelector('#snippet-search'); q.value = ${JSON.stringify(kw)}; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
+    await sleep(200);
+  };
   const snipRows = () => evalJs(`return JSON.stringify({
     rows: [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].map((el) => el.textContent),
     empty: document.querySelector('#snippet-list .file-empty')?.textContent || '' })`).then(asObj);

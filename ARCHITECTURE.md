@@ -12,7 +12,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | 路径 | 职责 |
 |---|---|
 | `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在）；`style.css` 为 46 行 `@import` 入口，43 个域 partial 在 `src/styles/*.css`（单测 `readAllCss` 按入口顺序拼接） |
-| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/` 子目录） |
+| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/` 子目录） |
 | `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars、host-util 等），可被前端模块与单测直接 import |
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
@@ -191,7 +191,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    指向各自新子模块（全量 `npm run test:unit` 1,191/1,191 通过）。
 
 12. **`monitor/`、`settings/` 目录模块（Batch 3C-1 已完成）**：`src/modules/monitor.js`（1,962 行）
-   拆为 21 行薄门面 + `monitor/{format,store,charts,cards,l2,drawer}.js`（最大 `charts.js` 550 行）：
+   拆为 17 行薄门面 + `monitor/{format,store,charts,cards,l2,drawer}.js`（最大 `charts.js` 550 行）：
    `format.js` 数值/时间格式化与 spark/latClass；`store.js` 三层时序桶、多主机聚合与
    `monitorDotHosts` 轻量摘要；`charts.js` 时间对齐/保极值降采样 `buildSmoothPath`、SVG 几何、
    L1/L2 rAF 合帧悬停与二分定位（`seriesSnapshots`/悬停态封装于此）；`cards.js` L1 迷你波形卡与
@@ -207,6 +207,29 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    在模块初始化注入回调消环）。`tests/monitor.test.mjs` 改用 `vm-module-loader` 递归加载真实子模块；
    `settings-general-ai-default` / `terminal-settings-v017` 静态契约改为对门面 + `settings/*.js`
    源码合集断言（断言一条不弱化）。前端全量门禁 1,192/1,192 通过。
+
+13. **`hosts/`、`transfer/` 目录模块 + 主机列表性能（Batch 3C-2 已完成）**：`src/modules/hosts.js`
+   （1,860 行）拆为 24 行薄门面 + `hosts/{prefs,refresh,status,sidebar,modal-state,protocols,
+   modal-errors,modal-badges,modal-form,modal-save,modal,fingerprints}.js`（最大 `sidebar.js` 546 行）；
+   `src/modules/transfer.js`（1,369 行）拆为 283 行门面（事件装配） + `transfer/{state,host-export,
+   host-import,host-import-run}.js`（最大 `host-import.js` 440 行）。全部子文件 ≤ 600 行，两处门面
+   逐名 re-export 原对外 API（`hosts.js` 仍保留 `host-util` 兼容导出）。依赖方向单向：
+   `prefs → refresh / status / modal-state → protocols → modal-errors / modal-badges → modal-form
+   → modal-save → modal`，`sidebar` 依赖 `prefs / status / modal / refresh`；`transfer` 子模块只向下
+   依赖 `state.js` / `hosts.js` / 既有共享工具，`host-import-run` 导出预检与口令校验（`inspect` /
+   `schedulePassCheck` / `checkPassNow` / `reportText` / `runApply`）供门面装配。
+   性能：`sidebar.js` 侧栏渲染将分组条计数改为单趟遍历 `state.hosts` 同时产出 `groupSet` /
+   `groupCounts` / `favCount`（消除按分组名重复 `.filter` 的 O(G×H)），列表按 `buckets` 分桶后经
+   `DocumentFragment` 一次挂载，渲染前 `disconnect()` 暂停 `hostIndObserver`、末尾统一
+   `syncHostIndicator()` 并让空态同样归零（消除重绘 childList 触发的二次量测与残留指示条）；
+   `#host-search`、`#hl-search`、`#snippet-search` 输入边界加 120ms 防抖（`entry/host-search.js`、
+   `host-library.js`、`snippets.js`），清空/回车立即刷新。
+   测试：`host-modal-v2` / `host-group-strip` / `e2e/host_cloud_ux` 手写 loader 改用
+   `vm-module-loader` 递归加载真实子模块（域外 stub 不变）；`group-order` 直读 `hosts/prefs.js`；
+   `v0181-ui-followups` 源码断言指向 `hosts/fingerprints.js`；`host-library-behavior` 推进假定时器
+   收敛防抖；新增 `tests/hosts-split-perf.test.mjs` 覆盖分组条单趟计数与 `#host-search` 防抖/清空/
+   回车。前端全量门禁 1,196/1,196 通过（`lint:css --strict` 0/0/0、`token-contrast` 达标、`build:web`
+   通过）。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 

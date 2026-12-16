@@ -2,8 +2,7 @@
 // Run: node --experimental-vm-modules --test tests/host-modal-v2.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
+import { loadModule } from './helpers/vm-module-loader.mjs';
 import { ctxSections } from '../src/shared/menu-spec.js';
 
 class Element {
@@ -81,19 +80,6 @@ async function fixture() {
   };
   const calls = [];
   const toasted = [];
-  const context = vm.createContext({
-    Event: class {
-      constructor(type) {
-        this.type = type;
-      }
-    },
-    document: {
-      createElement: () => new Element(),
-      querySelectorAll: () => [],
-      getElementById: (id) => $(`#${id}`),
-      dispatchEvent() {},
-    },
-  });
   const core = {
     $,
     state: { settings: {}, editingHost: null },
@@ -111,27 +97,32 @@ async function fixture() {
     toast: (msg, type) => toasted.push({ msg, type }),
     copyText: async () => true,
   };
-  const synthetic = (exports) =>
-    new vm.SyntheticModule(
-      Object.keys(exports),
-      function () {
-        for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
-      },
-      { context }
-    );
-  const modules = new Map([
-    ['./core.js', synthetic(core)],
-    ['./overlay-manager.js', synthetic({ openOverlay() {}, closeOverlay() {} })],
-    ['./terminal.js', synthetic({ connectHost() {}, rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers() {} })],
-    ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
-    ['../shared/menu-spec.js', synthetic({ ctxSections })],
-    ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
-    ['./hosts.js', new vm.SourceTextModule(await readFile(new URL('../src/modules/hosts.js', import.meta.url), 'utf8'), { context })],
-  ]);
-  const hosts = modules.get('./hosts.js');
-  await hosts.link((specifier) => modules.get(specifier));
-  await hosts.evaluate();
-  return { $, calls, toasted, hosts: hosts.namespace };
+  const events = {};
+  Object.assign(events, {
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    document: {
+      createElement: () => new Element(),
+      querySelectorAll: () => [],
+      getElementById: (id) => $(`#${id}`),
+      dispatchEvent() {},
+    },
+  });
+  // 拆分后 hosts.js 是薄门面,子模块互引;用通用 vm-module-loader 递归加载真实子模块,
+  // 只把 core/overlay/terminal/icons/menu-spec/host-util 六处域外边界注入为桩。
+  const stubs = {
+    'src/modules/core.js': core,
+    'src/modules/overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
+    'src/modules/terminal.js': { connectHost() {}, rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers() {} },
+    'src/shared/icons.js': { icon: () => '<svg></svg>' },
+    'src/shared/menu-spec.js': { ctxSections },
+    'src/shared/host-util.js': { PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) },
+  };
+  const hosts = await loadModule('src/modules/hosts.js', { stubs, globals: events });
+  return { $, calls, toasted, hosts };
 }
 
 const fire = (el, type) => el.events[type]?.( { target: el, preventDefault() {} });

@@ -17,6 +17,49 @@ import { parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared
 /// inputs 只存在于 DOM,开始另一行的编辑即丢弃未保存的修改。
 let editingSnippet = null;
 
+/// 搜索框输入防抖:连续快速输入合并为一次过滤渲染;清空/回车立即刷新。
+const SEARCH_DEBOUNCE_MS = 120;
+let searchTimer = null;
+function cancelSearchDebounce() {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+function flushSnippetSearch() {
+  cancelSearchDebounce();
+  renderSnippets();
+}
+function scheduleSnippetSearch() {
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    renderSnippets();
+  }, SEARCH_DEBOUNCE_MS);
+}
+
+/// 绑定 #snippet-search / #snippet-clear:输入防抖合并过滤,清空或回车立即刷新。
+export function bindSnippetSearch() {
+  const input = $('#snippet-search');
+  if (!input) return;
+  input.addEventListener('input', (e) => {
+    const value = e?.target?.value ?? input.value ?? '';
+    if (!String(value).trim()) flushSnippetSearch();
+    else scheduleSnippetSearch();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault?.();
+    flushSnippetSearch();
+  });
+  const clearBtn = $('#snippet-clear');
+  clearBtn?.addEventListener('click', () => {
+    input.value = '';
+    flushSnippetSearch();
+    input.focus();
+  });
+}
+
 /// 是否按参数模板执行:显式 `parameterized` 布尔优先;存量旧数据缺字段时按
 /// 「命令里含合法变量」推断 —— Go 模板 {{.Name}} 已被 parseSnippetVars 排除,
 /// 不会把 docker stats --format 误判成必填参数。
@@ -126,6 +169,7 @@ function bindSnippetHelpTip() {
 }
 
 export function openSnippetsModal() {
+  cancelSearchDebounce();
   closeModal('#modal-history');   // 两个管理弹窗互斥:同时叠开会互相遮挡且焦点游移
   openModal('#modal-snippets');
   bindSnippetHelpTip();

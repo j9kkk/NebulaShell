@@ -2,8 +2,7 @@
 // Run: node --experimental-vm-modules --test e2e/host_cloud_ux.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
+import { loadModule } from '../tests/helpers/vm-module-loader.mjs';
 import { ctxSections } from '../src/shared/menu-spec.js';
 
 const decode = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -61,9 +60,9 @@ async function fixture() {
   const calls = [], connections = [], copies = [];
   const state = { cloudResults: [], hosts: [], sessions: new Map(), activeId: null };
   let fingerprints = [];
-  const context = vm.createContext({
-    // hosts.js 的 refreshHosts 会 dispatchEvent 广播变更;vm 上下文里没有 DOM 的
-    // Event/document.dispatchEvent,桩上补齐,否则刷新链在 connect 之前就抛错。
+  // hosts.js 的 refreshHosts 会 dispatchEvent 广播变更;vm 上下文里没有 DOM 的
+  // Event/document.dispatchEvent,桩上补齐,否则刷新链在 connect 之前就抛错。
+  const globals = {
     Event: class { constructor(type) { this.type = type; } },
     document: {
       createElement: () => new Element(),
@@ -71,7 +70,7 @@ async function fixture() {
       getElementById: (id) => $(`#${id}`),
       dispatchEvent() {},
     },
-  });
+  };
   const core = {
     $, state, PROVIDER_LABEL: { cvm: '腾讯云', lighthouse: '腾讯云轻量', aliyun: '阿里云' },
     api: async (channel, payload) => {
@@ -85,24 +84,19 @@ async function fixture() {
     bindMenuButton() {}, closeModal() {}, hasOpenModal: () => false, openModal() {}, showCtxMenu() {}, toast() {},
     copyText: async (text) => { copies.push(text); return true; },
   };
-  const synthetic = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
-    for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
-  }, { context });
-  const modules = new Map([
-    ['./core.js', synthetic(core)],
-    ['./overlay-manager.js', synthetic({ openOverlay() {}, closeOverlay() {} })],
-    ['./terminal.js', synthetic({ connectHost: (id) => connections.push(id), rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers: () => {} })],
-    ['../shared/icons.js', synthetic({ icon: (name) => `<svg data-icon="${name}"></svg>` })],
-    ['../shared/menu-spec.js', synthetic({ ctxSections })],
-    ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: core.PROVIDER_LABEL, DEFAULT_GROUP: '我的主机', escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'), groupOf: (h) => h.group || (h.cloud ? (core.PROVIDER_LABEL[h.cloud.provider] || h.cloud.provider) : '') || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
-  ]);
-  for (const name of ['hosts', 'cloud']) {
-    modules.set(`./${name}.js`, new vm.SourceTextModule(await readFile(new URL(`../src/modules/${name}.js`, import.meta.url), 'utf8'), { context }));
-  }
-  const cloud = modules.get('./cloud.js');
-  await cloud.link((specifier) => modules.get(specifier));
-  await cloud.evaluate();
-  return { $, state, calls, connections, copies, cloud: cloud.namespace, hosts: modules.get('./hosts.js').namespace, setFingerprints: (list) => { fingerprints = list; } };
+  // 拆分后 hosts.js / transfer.js 为薄门面,cloud.js 依赖的 hosts.js 由通用
+  // vm-module-loader 递归加载真实子模块;域外边界统一按仓库相对路径 stub。
+  const stubs = {
+    'src/modules/core.js': core,
+    'src/modules/overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
+    'src/modules/terminal.js': { connectHost: (id) => connections.push(id), rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers: () => {} },
+    'src/shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>` },
+    'src/shared/menu-spec.js': { ctxSections },
+    'src/shared/host-util.js': { PROVIDER_LABEL: core.PROVIDER_LABEL, DEFAULT_GROUP: '我的主机', escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'), groupOf: (h) => h.group || (h.cloud ? (core.PROVIDER_LABEL[h.cloud.provider] || h.cloud.provider) : '') || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) },
+  };
+  const cloud = await loadModule('src/modules/cloud.js', { stubs, globals });
+  const hosts = await loadModule('src/modules/hosts.js', { stubs, globals });
+  return { $, state, calls, connections, copies, cloud, hosts, setFingerprints: (list) => { fingerprints = list; } };
 }
 const instance = (id, region, accountId = 'account') => ({
   name: id, host: `192.0.2.${id.length}`, state: 'RUNNING',

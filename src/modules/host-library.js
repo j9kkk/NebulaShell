@@ -21,6 +21,27 @@ import { connectHost } from './terminal.js';
 let selected = new Set();
 let activeGroup = '';     // '' = 全部
 let keyword = '';
+
+/// 搜索框输入防抖:连续快速输入合并为一次过滤渲染;清空/回车立即刷新。
+const SEARCH_DEBOUNCE_MS = 120;
+let searchTimer = null;
+function cancelSearchDebounce() {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+function flushSearchRender() {
+  cancelSearchDebounce();
+  renderLibrary();
+}
+function scheduleSearchRender() {
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    renderLibrary();
+  }, SEARCH_DEBOUNCE_MS);
+}
 let dragEndedAt = 0;
 let groupDragEndedAt = 0;
 // 分组原地编辑会话(取代第二层 askPrompt 弹窗)。渲染以它为准:任何重绘
@@ -122,6 +143,7 @@ export function openHostLibrary() {
   selected = new Set();
   activeGroup = '';
   keyword = '';
+  cancelSearchDebounce();
   editing = null; // 上次可能带着未完成的编辑直接关了弹窗
   const card = $('#modal-host-library');
   if (!card) return;
@@ -501,6 +523,7 @@ function fillEmptyState() {
     title.textContent = `没有匹配「${keyword.trim()}」的主机`;
     setAction('清空搜索', () => {
       keyword = '';
+      cancelSearchDebounce();
       const inp = $('#hl-search');
       if (inp) { inp.value = ''; inp.focus(); }
       renderLibrary();
@@ -893,13 +916,19 @@ export function bindHostLibrary() {
 
   $('#hl-search')?.addEventListener('input', (e) => {
     keyword = e.target.value;
-    renderLibrary();
+    if (!String(keyword || '').trim()) flushSearchRender();
+    else scheduleSearchRender();
+  });
+  $('#hl-search')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault?.();
+    flushSearchRender();
   });
   $('#hl-search-clear')?.addEventListener('click', () => {
     keyword = '';
     const inp = $('#hl-search');
     if (inp) { inp.value = ''; inp.focus(); }
-    renderLibrary();
+    flushSearchRender();
   });
   $('#hl-close')?.addEventListener('click', () => closeModal('#modal-host-library'));
 

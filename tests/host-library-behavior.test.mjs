@@ -66,6 +66,7 @@ test('host-library: 打开重置选中/搜索/分组，百台渲染与分组模�
   const search = byId('hl-search');
   search.value = 'db';
   search.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  env.timers.run();
   mod.openHostLibrary();
   env.timers.run();
   assert.equal(byId('hl-search').value, '');
@@ -87,6 +88,8 @@ test('host-library: 搜索匹配 name/user/host/group/tags 与空态出口', asy
   const type = (kw) => {
     search.value = kw;
     search.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    // 搜索输入防抖 120ms:测试里手动推进假定时器收敛到一次过滤渲染
+    env.timers.run();
   };
   const expectMatches = (kw) => {
     const k = kw.trim().toLowerCase();
