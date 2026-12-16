@@ -412,6 +412,7 @@ impl SshService {
         }
         drop(pending);
         if let Some(old) = replaced {
+            crate::ai_tools::hostinfo::clear_session_cache(&session_id);
             tokio::spawn(shut_down_session(old));
         }
 

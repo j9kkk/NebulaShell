@@ -32,6 +32,68 @@ fn entry_runtime_state(entry: &RunningEntry) -> Value {
 pub struct ForwardService {
     pub running: Mutex<HashMap<String, RunningEntry>>,
     pub remote_targets: crate::ssh::RemoteTargets, // "bindHost:port" -> (destHost, destPort, ruleId)
+    /// ruleId -> 该规则已 accept/建立的转发连接任务；stop 时同步取消。
+    conns: Mutex<HashMap<String, Arc<ConnTracker>>>,
+}
+
+/// 单条转发规则下所有活跃连接的任务句柄表；连接自然结束时自摘除。
+#[derive(Default)]
+struct ConnTracker {
+    next: std::sync::atomic::AtomicU64,
+    handles: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+}
+
+struct ConnGuard {
+    tracker: Arc<ConnTracker>,
+    id: u64,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.tracker.handles.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl ConnTracker {
+    fn spawn_tracked<F>(self: &Arc<Self>, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tracker = self.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = ConnGuard {
+                tracker: tracker.clone(),
+                id,
+            };
+            fut.await;
+        });
+        if !handle.is_finished() {
+            self.handles
+                .lock()
+                .unwrap()
+                .insert(id, handle.abort_handle());
+        }
+    }
+
+    fn cancel_all(&self) {
+        let handles: Vec<tokio::task::AbortHandle> = {
+            self.handles
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, h)| h)
+                .collect()
+        };
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.handles.lock().unwrap().len()
+    }
 }
 
 #[cfg(test)]
@@ -101,10 +163,10 @@ pub fn emit_state<R: tauri::Runtime>(
     );
 }
 
-async fn pump<T1: AsyncReadWrite + 'static, T2: AsyncReadWrite + 'static>(mut a: T1, mut b: T2) {
+async fn pump<T1: AsyncReadWrite + 'static, T2: AsyncReadWrite + 'static>(a: T1, b: T2) {
     let (mut ra, mut wa) = tokio::io::split(a);
     let (mut rb, mut wb) = tokio::io::split(b);
-    let t1 = tokio::spawn(async move {
+    let ab = async move {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match ra.read(&mut buf).await {
@@ -117,20 +179,22 @@ async fn pump<T1: AsyncReadWrite + 'static, T2: AsyncReadWrite + 'static>(mut a:
             }
         }
         let _ = wb.shutdown().await;
-    });
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        match rb.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if wa.write_all(&buf[..n]).await.is_err() {
-                    break;
+    };
+    let ba = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match rb.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if wa.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
-    }
-    let _ = wa.shutdown().await;
-    t1.abort();
+        let _ = wa.shutdown().await;
+    };
+    tokio::join!(ab, ba);
 }
 
 impl ForwardService {
@@ -138,6 +202,7 @@ impl ForwardService {
         ForwardService {
             running: Mutex::new(HashMap::new()),
             remote_targets,
+            conns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -221,6 +286,8 @@ impl ForwardService {
                 let bind_host = bound_addr.ip().to_string();
                 let sid = session_id.clone();
                 let rid = rule_id.clone();
+                let tracker = Arc::new(ConnTracker::default());
+                let task_tracker = tracker.clone();
                 let task = tokio::spawn(async move {
                     loop {
                         let (sock, _) = match listener.accept().await {
@@ -234,10 +301,11 @@ impl ForwardService {
                             Ok(s) => s,
                             Err(_) => continue,
                         };
-                        tokio::spawn(pump(sock, stream));
+                        task_tracker.spawn_tracked(pump(sock, stream));
                     }
                     let _ = rid;
                 });
+                self.conns.lock().unwrap().insert(rule_id.clone(), tracker);
                 self.running.lock().unwrap().insert(
                     rule_id.clone(),
                     RunningEntry {
@@ -262,6 +330,8 @@ impl ForwardService {
                 let ssh2 = ssh.clone();
                 let sid = session_id.clone();
                 let rid = rule_id.clone();
+                let tracker = Arc::new(ConnTracker::default());
+                let task_tracker = tracker.clone();
                 let task = tokio::spawn(async move {
                     loop {
                         let (mut sock, _) = match listener.accept().await {
@@ -270,7 +340,7 @@ impl ForwardService {
                         };
                         let ssh = ssh2.clone();
                         let sid2 = sid.clone();
-                        tokio::spawn(async move {
+                        task_tracker.spawn_tracked(async move {
                             // SOCKS5 握手:无认证 + CONNECT
                             let mut head = [0u8; 2];
                             if sock.read_exact(&mut head).await.is_err() {
@@ -338,6 +408,7 @@ impl ForwardService {
                     }
                     let _ = rid;
                 });
+                self.conns.lock().unwrap().insert(rule_id.clone(), tracker);
                 self.running.lock().unwrap().insert(
                     rule_id.clone(),
                     RunningEntry {
@@ -386,6 +457,9 @@ impl ForwardService {
         _ssh: Arc<crate::ssh::SshService>,
         rule_id: &str,
     ) -> bool {
+        if let Some(conns) = self.conns.lock().unwrap().remove(rule_id) {
+            conns.cancel_all();
+        }
         let entry = self.running.lock().unwrap().remove(rule_id);
         match entry {
             Some(e) => {
@@ -423,5 +497,142 @@ impl ForwardService {
         for id in ids {
             self.stop(app, ssh.clone(), &id);
         }
+    }
+}
+
+#[cfg(test)]
+mod connection_cleanup_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap()
+            .handle()
+            .clone()
+    }
+
+    async fn install_tracked_rule(
+        service: &ForwardService,
+        rule_id: &str,
+        session_id: &str,
+    ) -> (TcpStream, Arc<ConnTracker>) {
+        // 模拟远端目标：回显服务
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        // 模拟本地监听器已 accept 的一条连接，经 pump 与远端目标相连
+        let fwd = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fwd_addr = fwd.local_addr().unwrap();
+        let client = TcpStream::connect(fwd_addr).await.unwrap();
+        let (sock, _) = fwd.accept().await.unwrap();
+        let remote = TcpStream::connect(echo_addr).await.unwrap();
+        let tracker = Arc::new(ConnTracker::default());
+        tracker.spawn_tracked(pump(sock, remote));
+        service
+            .conns
+            .lock()
+            .unwrap()
+            .insert(rule_id.into(), tracker.clone());
+        service.running.lock().unwrap().insert(
+            rule_id.into(),
+            RunningEntry {
+                session_id: session_id.into(),
+                kind: 'L',
+                bind_host: "127.0.0.1".into(),
+                bound_port: fwd_addr.port() as u32,
+                task: tokio::spawn(std::future::pending()),
+                remote_forward: None,
+            },
+        );
+        (client, tracker)
+    }
+
+    fn dummy_ssh() -> (Arc<crate::ssh::SshService>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("nebula-forward-cleanup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(crate::config::Store::load_plain(dir.clone()));
+        (
+            Arc::new(crate::ssh::SshService::new(store, Default::default())),
+            dir,
+        )
+    }
+
+    async fn assert_relay_then_closed(
+        client: TcpStream,
+        tracker: &Arc<ConnTracker>,
+        trigger: impl FnOnce(),
+    ) {
+        let (mut r, mut w) = client.into_split();
+        w.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(std::time::Duration::from_secs(2), r.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        assert_eq!(tracker.active(), 1);
+        trigger();
+        assert_eq!(tracker.active(), 0);
+        let _ = w.write_all(b"x").await;
+        let mut rest = [0u8; 8];
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(2), r.read(&mut rest)).await;
+        match closed {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            other => panic!("停止后既有连接必须断开释放, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_existing_forward_connections() {
+        let service = ForwardService::new(Arc::new(Mutex::new(HashMap::new())));
+        let app = mock_app();
+        let (ssh, dir) = dummy_ssh();
+        let (client, tracker) = install_tracked_rule(&service, "rule-l", "sess-l").await;
+        assert_relay_then_closed(client, &tracker, || {
+            assert!(service.stop(&app, ssh.clone(), "rule-l"));
+        })
+        .await;
+        assert!(!service.running.lock().unwrap().contains_key("rule-l"));
+        assert!(!service.conns.lock().unwrap().contains_key("rule-l"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stop_by_session_cancels_existing_forward_connections() {
+        let service = ForwardService::new(Arc::new(Mutex::new(HashMap::new())));
+        let app = mock_app();
+        let (ssh, dir) = dummy_ssh();
+        let (client, tracker) = install_tracked_rule(&service, "rule-d", "sess-d").await;
+        assert_relay_then_closed(client, &tracker, || {
+            service.stop_by_session(&app, ssh.clone(), "sess-d");
+        })
+        .await;
+        assert!(!service.running.lock().unwrap().contains_key("rule-d"));
+        assert!(!service.conns.lock().unwrap().contains_key("rule-d"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

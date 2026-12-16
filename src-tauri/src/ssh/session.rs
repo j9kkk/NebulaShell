@@ -66,6 +66,7 @@ pub(super) async fn reclaim_session(
         return false;
     };
     removed.alive.store(false, Ordering::Relaxed);
+    crate::ai_tools::hostinfo::clear_session_cache(session_id);
     // 只回收这一代的探活:`.await` 期间同 sessionId 可能已经重连出新一代并挂上
     // 自己的循环,按 epoch 匹配才不会误杀新代际、也不留下死会话的句柄。
     service.stop_latency_probe_for(session_id, removed.epoch);
@@ -337,6 +338,7 @@ impl Drop for PendingGuard {
                 drop(sessions);
                 drop(pending);
                 if let Some(session) = removed {
+                    crate::ai_tools::hostinfo::clear_session_cache(&sid);
                     service.forget_sftp(&sid).await;
                     shut_down_session(session).await;
                 }
@@ -449,6 +451,7 @@ impl SshService {
         // 锁,不可能在 stop 与 drop(pending) 之间登记新代际 —— 这里可以无条件停。
         self.stop_latency_probe(session_id);
         drop(pending);
+        crate::ai_tools::hostinfo::clear_session_cache(session_id);
         if let Some(s) = removed {
             drop(sessions);
             self.forget_sftp(session_id).await;

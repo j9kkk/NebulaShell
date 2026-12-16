@@ -14,7 +14,10 @@ mod paths;
 mod preview;
 mod redact;
 mod rules;
+mod rules_disconnect;
+mod rules_interp;
 mod rules_net;
+mod rules_write;
 #[cfg(test)]
 mod tests_allow;
 #[cfg(test)]
