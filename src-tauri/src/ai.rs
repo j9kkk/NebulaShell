@@ -148,6 +148,22 @@ fn error_excerpt(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+/// 进程级共享客户端：不跨重定向发送认证头（x-api-key 不享受 Bearer 的跨域剥离规则），
+/// 避免每轮模型列表/对话请求重建 TLS 会话与根证书池。
+fn http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("初始化 AI HTTP 客户端失败: {e}"))
+        })
+        .clone()
+}
+
 pub fn emit_evt<R: tauri::Runtime, E: tauri::Emitter<R>>(app: &E, evt: &str, payload: Value) {
     let name = evt.replace(':', "__");
     app.emit(&name, payload).ok();
@@ -167,12 +183,7 @@ pub async fn list_models(
         return Err("未配置 API Base URL,请先填写".into());
     }
     let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
-    // 不跨重定向发送认证头,尤其 x-api-key 不享受 Bearer 的跨域剥离规则。
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     // 一次性 GET:把用户配置收敛到 20–60s —— 慢网关下不至于比对话先失败,
     // 也不让一个挂死的端点把设置页拖住。
     let total = idle_timeout.clamp(Duration::from_secs(20), Duration::from_secs(60));
@@ -358,12 +369,7 @@ pub async fn chat_stream_with_tools<
     if model.trim().is_empty() {
         return Err("未配置模型名称,请先打开 AI 设置".into());
     }
-    // 不跨重定向发送认证头,尤其 x-api-key 不享受 Bearer 的跨域剥离规则。
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let (url, body) = if protocol == "anthropic" {
         let url = format!("{}/messages", base_url.trim().trim_end_matches('/'));
         let (system, msgs) = crate::ai_wire::to_anthropic(&messages, with_tools);

@@ -2066,6 +2066,23 @@ fn host_io_vnc_field_issues_map_to_enum_codes() {
     }
 }
 
+/// AC3：VNC 空闲退避步进（2→8→20→50 封顶）与有帧/输入后的重置。
+#[test]
+fn idle_backoff_steps_up_and_resets() {
+    let mut backoff = crate::vnc::IdleBackoff::new();
+    assert_eq!(backoff.next_delay(), Duration::from_millis(2));
+    assert_eq!(backoff.next_delay(), Duration::from_millis(8));
+    assert_eq!(backoff.next_delay(), Duration::from_millis(20));
+    assert_eq!(backoff.next_delay(), Duration::from_millis(50));
+    assert_eq!(backoff.next_delay(), Duration::from_millis(50), "封顶 50ms");
+    backoff.reset();
+    assert_eq!(
+        backoff.next_delay(),
+        Duration::from_millis(2),
+        "有帧/输入后立即重置为 2ms"
+    );
+}
+
 /// 浮点/局部测试辅助避免未使用告警：DuplexStream 仅用于类型标注。
 #[allow(dead_code)]
 async fn _type_check(_io: DuplexStream) {}

@@ -42,6 +42,8 @@ mod signing_test;
 #[cfg(test)]
 mod ssh_test;
 #[cfg(test)]
+mod store_perf_test;
+#[cfg(test)]
 mod store_test;
 #[cfg(test)]
 mod vnc_test;
@@ -237,8 +239,8 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    flush_store.flush_if_dirty();
-                    flush_threads.flush_if_dirty();
+                    flush_store.flush_if_dirty_async().await;
+                    flush_threads.flush_if_dirty_async().await;
                 }
             });
             #[cfg(target_os = "macos")]

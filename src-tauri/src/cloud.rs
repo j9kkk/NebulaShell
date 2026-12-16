@@ -6,11 +6,33 @@
 // - 凭据校验与"拉取全部"走同一条全量扫描路径,校验报出的数字即真实拉取结果
 use crate::signing::*;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::new()
+/// 进程级共享客户端：30s 总超时，避免每次云 API 调用重建 TLS 连接池。
+fn http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| format!("初始化云 API HTTP 客户端失败: {e}"))
+        })
+        .clone()
+}
+
+/// 按 UTF-8 字符边界安全截断错误体摘要，杜绝多字节字符被切半导致 panic。
+pub(crate) fn error_excerpt(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 pub async fn tencent_call(
@@ -49,7 +71,7 @@ pub async fn tencent_call(
         "TC3-HMAC-SHA256 Credential={}/{}/{}/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature={}",
         secret_id, date, service, signature
     );
-    let mut req = http_client()
+    let mut req = http_client()?
         .post(format!("{}/", base))
         .header("Content-Type", "application/json; charset=utf-8")
         .header("X-TC-Action", action)
@@ -69,7 +91,7 @@ pub async fn tencent_call(
         .map_err(|e| format!("腾讯云请求失败: {}", e))?;
     let text = res.text().await.map_err(|e| e.to_string())?;
     let json: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("腾讯云响应解析失败: {}", &text[..text.len().min(200)]))?;
+        .map_err(|_| format!("腾讯云响应解析失败: {}", error_excerpt(&text, 200)))?;
     if !json["Response"]["Error"].is_null() {
         return Err(format!(
             "腾讯云 API 错误 {}: {}",
@@ -370,14 +392,14 @@ pub async fn aliyun_call(
     } else {
         endpoint.trim().trim_end_matches('/')
     };
-    let res = http_client()
+    let res = http_client()?
         .get(format!("{}/?{}", base, qs))
         .send()
         .await
         .map_err(|e| format!("阿里云请求失败: {}", e))?;
     let text = res.text().await.map_err(|e| e.to_string())?;
     let json: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("阿里云响应解析失败: {}", &text[..text.len().min(200)]))?;
+        .map_err(|_| format!("阿里云响应解析失败: {}", error_excerpt(&text, 200)))?;
     if !json["Code"].is_null() {
         return Err(format!(
             "阿里云 API 错误 {}: {}",

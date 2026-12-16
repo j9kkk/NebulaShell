@@ -163,3 +163,33 @@ fn region_count_uses_union_of_divergent_tables() {
     );
     assert_eq!(union_region_count(&[], &[]), 0);
 }
+
+/// AC2：错误体摘要按 UTF-8 字符边界截断——第 200 字节落在 3 字节汉字中间时零 panic。
+#[test]
+fn error_excerpt_truncates_on_utf8_char_boundary_without_panic() {
+    // "中" 占 3 字节，200 % 3 = 2 → 第 200 字节正好落在某个汉字内部
+    let body = "中".repeat(120);
+    let out = crate::cloud::error_excerpt(&body, 200);
+    assert!(out.len() <= 200);
+    assert_eq!(out.len(), 198, "应退到最近字符边界");
+    assert!(body.starts_with(&out));
+    assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+}
+
+/// 混合 ASCII + 中文错误体也不 panic，且短文本原样返回。
+#[test]
+fn error_excerpt_handles_mixed_error_body() {
+    let body = format!("腾讯云请求失败: {}", "错误详情".repeat(30));
+    let out = crate::cloud::error_excerpt(&body, 200);
+    assert!(out.len() <= 200);
+    assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    assert!(body.starts_with(&out));
+    assert_eq!(crate::cloud::error_excerpt("短错误", 200), "短错误");
+    // 1/2/4 字节边界混排也逐字节安全
+    let mixed = format!("aé中😀{}", "x".repeat(50));
+    for limit in 0..40 {
+        let out = crate::cloud::error_excerpt(&mixed, limit);
+        assert!(out.len() <= limit);
+        assert!(mixed.starts_with(&out));
+    }
+}

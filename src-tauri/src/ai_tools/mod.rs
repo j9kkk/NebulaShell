@@ -103,9 +103,14 @@ fn now_ms() -> u64 {
 }
 
 /// 审计：AI 经 exec 通道执行的命令不进终端也不进命令历史，必须单独留痕。
-fn audit(state: &AppState, entry: Value) {
+/// 写盘下放阻塞线程池，避免文件 IO 卡住 tokio worker。
+async fn audit(state: &AppState, entry: Value) {
     let dir = crate::commands::default_log_dir(state.test_mode);
-    if std::fs::create_dir_all(&dir).is_err() {
+    let _ = tokio::task::spawn_blocking(move || write_audit_entry(&dir, entry)).await;
+}
+
+fn write_audit_entry(dir: &std::path::Path, entry: Value) {
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let path = dir.join("ai-audit.log");
@@ -122,7 +127,7 @@ fn audit(state: &AppState, entry: Value) {
 }
 
 /// 前端记录用户的跳过/拒绝决定（这些命令没有到达后端执行）。
-pub fn tool_audit(state: &AppState, p: &Value) -> Value {
+pub async fn tool_audit(state: &AppState, p: &Value) -> Value {
     audit(
         state,
         json!({
@@ -134,7 +139,8 @@ pub fn tool_audit(state: &AppState, p: &Value) -> Value {
             "decision": p["decision"],
             "reason": p["reason"],
         }),
-    );
+    )
+    .await;
     json!(null)
 }
 
@@ -491,7 +497,8 @@ async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Value {
                             "previousSha": done.previous_sha, "writtenSha": done.written_sha,
                             "backup": done.backup, "mode": edit::mode_display(done.mode),
                         }),
-                    );
+                    )
+                    .await;
                     let output = redacted(&format!(
                         "已写入 {}（权限 {}）。已备份至 {}，SHA256 校验通过：{}",
                         done.path,
@@ -519,7 +526,8 @@ async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Value {
                         "oldSha": pv.old_sha, "newSha": pv.new_sha,
                         "added": pv.added, "removed": pv.removed,
                     }),
-                );
+                )
+                .await;
                 let rows: Vec<Value> = pv
                     .rows
                     .iter()
@@ -613,7 +621,8 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
                     "writtenSha": written_sha, "restoredSha": done.restored_sha,
                     "mode": edit::mode_display(done.mode),
                 }),
-            );
+            )
+            .await;
             json!({
                 "status": "done", "path": done.path, "restoredSha": done.restored_sha,
                 "mode": edit::mode_display(done.mode),
@@ -1163,7 +1172,7 @@ async fn exec_tool(
     if !killed.is_empty() {
         entry["killed"] = json!(killed);
     }
-    audit(ctx.state, entry);
+    audit(ctx.state, entry).await;
     let code = r.exit_code.map_or("—".to_string(), |c| c.to_string());
     crate::commands::record_session_event(
         ctx.app,
