@@ -7,6 +7,29 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [0.19.0] - 2026-12-17
+
+一条主线：Batch 1–4 全仓架构模块化治理——前后端 0 循环依赖、超长文件清零，并在拆分过程中落地终端 `ssh:data` 合帧、SFTP 大目录渲染、AI 流式与 Token 估算等热路径性能优化，同时把测试安全网升级为可执行的集成/行为回归。
+
+### 架构治理（Batch 1–4）
+- **后端解环**：抽离 `events` / `session_meta` / `state` 底座模块，清理 keyring 死依赖；`rust` 侧循环依赖清零。
+- **后端目录化**：`commands` / `config` / `ssh` / `sftp` / `transfer` / `rdp` / `vnc` / `session_log` / `updater` / `host_io` / `ai_tools` / `ai_exec_guard` 全部拆为目录模块，单文件行数受控，`ARCHITECTURE.md` 落盘依赖描述。
+- **前端解环**：`core` / `entry` 拆分并下沉 `host-util` 与 `snippets`，`ai ↔ ai-agent-run` 循环依赖斩断，最终前端循环依赖清零。
+- **前端目录化**：`style.css` 无损拆为 `src/styles/` 域模块（零级联漂移）；`terminal` / `sftp` / `file-transfer` / `remote-editor` / `rdp` / `monitor` / `settings` / `hosts` / `transfer` / `host-library` 均改为薄门面 + 域子模块；`ai.js` 6,368 行拆为 102 行门面 + `ai/` 21 个域子模块；`ai-agent-ui` / `ai-agent-run` / composer 拆分。
+- **大文件清零**：前后端不再有超长单文件，拆分过程以真实模块单测与漏导入静态守卫兜底（含 `sidebar refreshHosts` 类漏导入）。
+
+### 性能优化
+- **终端 `ssh:data` 合帧**：微批合帧 + 采集环形缓冲，避免高频小包逐条刷 DOM。
+- **SFTP 大目录渲染**：目录列表分批渲染 + 渲染代次取消（R1），超大目录不再长时间阻塞 UI。
+- **AI 流式与 Token**：修正流式增量块封块边界，长会话 Token 估算与增量渲染提速，补真实模块性能回归。
+- **台账与并发管道**：修复 transfer 台账竞态；`stream_copy` 升级为并发管道；hostinfo/forward 资源泄漏与单测竞态收口。
+- **交互细节**：主机分组计数与搜索防抖。
+
+### 测试安全网
+- **通用 VM module loader**：支持多文件 `@import` 与菱形依赖去重，支撑 `settings` / `transfer` / `host-library` / `entry-core` 行为单测。
+- **Rust 集成测试网**：`commands` / `transfer` / `forward` / `ssh` 集成用例，替换 `include_str!` 源码自读，CI 补全 `--all-targets` 与发布脚本单测。
+- **静态门禁**：CSS 契约/对比度门禁支持多文件 `@import` 递归扫描，补漏导入静态守卫与异常/abort 计时器单测。
+
 ## [0.18.2] - 2026-12-16
 
 一条主线：Batch 0 稳定性热修（SFTP / SSH / RDP / VNC）与前后端热路径性能优化（隐藏态跳过、IPC 合帧去重、异步落盘、HTTP 客户端复用）。
