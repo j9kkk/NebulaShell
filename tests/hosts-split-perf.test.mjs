@@ -45,16 +45,17 @@ function sidebarDom() {
   return dom;
 }
 
-async function loadSidebar({ hosts, ui = {}, onGroupOf } = {}) {
+async function loadSidebar({ hosts, ui = {}, onGroupOf, api, askConfirm, showCtxMenu, toast } = {}) {
   const dom = sidebarDom();
   const state = { settings: { ui }, hosts, sessions: new Map(), activeId: null };
   const stubs = {
     'src/modules/core.js': {
       $: (sel) => dom.document.querySelector(sel),
-      api: async () => ({}),
-      askConfirm: async () => true,
+      api: api || (async () => ({})),
+      askConfirm: askConfirm || (async () => true),
       bindMenuButton() {}, closeModal() {}, copyText: async () => true,
-      hasOpenModal: () => false, openModal() {}, showCtxMenu() {}, toast() {},
+      hasOpenModal: () => false, openModal() {}, showCtxMenu: showCtxMenu || (() => {}),
+      toast: toast || (() => {}),
       state,
     },
     'src/modules/overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
@@ -190,4 +191,65 @@ test('#host-search:连续快速输入合并为一次 renderHosts,清空与回车
   assert.equal(timers.pending(), 0, '回车后不应再有待派发渲染');
   timers.run(200);
   assert.equal(renders, 3, '回车后定时器已取消,不会重复渲染');
+});
+
+
+test('sidebar 右键「克隆主机 / 删除主机」:refreshHosts 真实刷新链路无 ReferenceError', async () => {
+  const menuCalls = [];
+  const apiCalls = [];
+  const toasts = [];
+  let serverHosts = [
+    { id: 'h1', name: 'web-1', host: '10.0.0.1', port: 22, username: 'root' },
+    { id: 'h2', name: 'web-2', host: '10.0.0.2', port: 22, username: 'root' },
+  ];
+  const { dom, mod, state } = await loadSidebar({
+    hosts: serverHosts,
+    api: async (cmd, payload) => {
+      apiCalls.push({ cmd, payload });
+      if (cmd === 'hosts:clone') {
+        const src = serverHosts.find((h) => h.id === payload.id);
+        serverHosts = [...serverHosts, { ...src, id: `${src.id}-copy`, name: `${src.name} 副本` }];
+        return { ok: true };
+      }
+      if (cmd === 'hosts:delete') {
+        serverHosts = serverHosts.filter((h) => h.id !== payload.id);
+        return { ok: true };
+      }
+      if (cmd === 'hosts:list') return serverHosts.map((h) => ({ ...h }));
+      return {};
+    },
+    showCtxMenu: (x, y, items) => menuCalls.push({ x, y, items }),
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+  });
+  mod.renderHosts();
+  const rows = () => [...dom.document.querySelectorAll('#host-list .host-item')];
+  assert.equal(rows().length, 2, '初始两台主机');
+
+  // ① 克隆主机:右键菜单 → run() → api hosts:clone → refreshHosts(hosts:list + 重绘)
+  rows()[0].dispatchEvent(new dom.window.MouseEvent('contextmenu', {
+    bubbles: true, cancelable: true, clientX: 12, clientY: 34,
+  }));
+  assert.equal(menuCalls.length, 1, '右键应打开菜单');
+  const cloneItem = menuCalls[0].items.find((it) => it && it.label === '克隆主机');
+  assert.ok(cloneItem, '右键菜单应含「克隆主机」');
+  await cloneItem.run();
+  // sidebar 的 cloneThis 不 await refreshHosts(异步重取),等微任务/事件循环跑完再断言
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(apiCalls.map((c) => c.cmd), ['hosts:clone', 'hosts:list']);
+  assert.equal(state.hosts.length, 3, 'refreshHosts 应把克隆结果写回 state.hosts');
+  assert.equal(rows().length, 3, '侧栏应按刷新后的列表重绘');
+  assert.deepEqual(toasts.at(-1), { msg: '已克隆主机', kind: 'success' });
+
+  // ② 删除主机:确认后 api hosts:delete → refreshHosts → 侧栏少一行
+  rows()[0].dispatchEvent(new dom.window.MouseEvent('contextmenu', {
+    bubbles: true, cancelable: true, clientX: 20, clientY: 40,
+  }));
+  const delItem = menuCalls.at(-1).items.find((it) => it && it.label === '删除主机');
+  assert.ok(delItem, '右键菜单应含「删除主机」');
+  await delItem.run();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(apiCalls.map((c) => c.cmd), ['hosts:clone', 'hosts:list', 'hosts:delete', 'hosts:list']);
+  assert.equal(state.hosts.length, 2, '删除后 refreshHosts 回写 2 台');
+  assert.equal(rows().length, 2, '侧栏应移除被删主机');
+  assert.deepEqual(toasts.at(-1), { msg: '已删除', kind: 'success' });
 });
