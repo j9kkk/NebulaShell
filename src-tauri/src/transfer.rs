@@ -13,7 +13,8 @@
 // - 并发:全局 2 个传输任务、每条连接同时只参与 1 个数据传输;锁按
 //   sessionId 排序获取,防 A→B 与 B→A 死锁。
 
-use crate::ai::emit_evt;
+use crate::events::{emit_evt, EventSink};
+pub use crate::session_meta::{host_summary_of, label_of, Endpoint};
 use crate::ssh::SshService;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,34 +31,6 @@ const GLOBAL_CONCURRENCY: usize = 2;
 const RENAME_ATTEMPTS: usize = 1000;
 /// 注册表里的终态任务上限:超出后先淘汰最早的终态任务(UI 自己留快照)
 const MAX_RETAINED: usize = 100;
-
-/// 传输端点:会话 + 连接代次。epoch 不匹配 = 连接已重连/更换,任务失效。
-#[derive(Clone)]
-pub struct Endpoint {
-    pub session_id: String,
-    pub epoch: u64,
-    pub label: String,
-    pub summary: String,
-}
-
-pub fn host_summary_of(host: &Value) -> String {
-    format!(
-        "{}@{}:{}",
-        host["username"].as_str().unwrap_or(""),
-        host["host"].as_str().unwrap_or(""),
-        host["port"].as_u64().unwrap_or(22)
-    )
-}
-
-pub fn label_of(host: &Value) -> String {
-    let name = host["name"].as_str().unwrap_or("");
-    let summary = host_summary_of(host);
-    if name.is_empty() {
-        summary
-    } else {
-        format!("{name}({summary})")
-    }
-}
 
 #[derive(Default)]
 struct Counts {
@@ -84,10 +57,6 @@ struct TaskState {
     /// 触碰深度/条目数上限:未执行范围必须可见,不能悄悄成功
     truncated: bool,
 }
-
-/// 事件出口:把 AppHandle<R> 的类型擦除成闭包,任务结构体对任意 Tauri runtime 通用。
-/// 生产路径仍经 `emit_evt(&app, …)` 发出同样的 `transfer:event` 事件。
-type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub struct Task {
     id: String,

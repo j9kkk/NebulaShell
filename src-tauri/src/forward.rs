@@ -94,7 +94,7 @@ pub fn emit_state<R: tauri::Runtime>(
     running: bool,
     port: u32,
 ) {
-    crate::ai::emit_evt(
+    crate::events::emit_evt(
         app,
         "forward:state",
         json!({ "ruleId": rule_id, "running": running, "port": port }),
@@ -187,7 +187,7 @@ impl ForwardService {
     fn emit_runtime_state<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, rule_id: &str) {
         let mut value = self.runtime_state(rule_id);
         value["ruleId"] = json!(rule_id);
-        crate::ai::emit_evt(app, "forward:state", value);
+        crate::events::emit_evt(app, "forward:state", value);
     }
 
     pub async fn start<R: tauri::Runtime>(

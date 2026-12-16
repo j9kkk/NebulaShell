@@ -30,7 +30,6 @@ sha2 = "0.10"
 base64 = "0.22"
 data-encoding = "2" # 指纹归一(hex↔base64):兼容 Electron 时代遗留的 knownHosts 记录
 uuid = { version = "1", features = ["v4"] }
-keyring = "3"
 aes-gcm = "0.10"
 scrypt = "0.11"      # 导出文件口令派生(凭据必须加密,不能落明文)
 rfd = "0.15"

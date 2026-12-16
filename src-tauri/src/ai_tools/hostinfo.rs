@@ -1,7 +1,7 @@
 //! 主机信息探测与按会话缓存：host_info 工具、命令分级上下文、默认工作目录。
 
 use super::run::quick;
-use crate::commands::AppState;
+use crate::state::AppState;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

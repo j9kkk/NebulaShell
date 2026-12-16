@@ -7,6 +7,7 @@ mod bridge;
 mod cloud;
 pub mod commands;
 pub mod config;
+pub mod events;
 pub mod forward;
 pub mod host_io;
 mod monitor;
@@ -14,9 +15,11 @@ pub mod rdp;
 pub mod rdp_clipboard;
 pub mod remote_frame;
 pub mod session_log;
+pub mod session_meta;
 pub mod sftp;
 pub mod signing;
 pub mod ssh;
+pub mod state;
 mod term_text;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
@@ -104,8 +107,8 @@ mod close_tests {
     }
 }
 
-use commands::AppState;
 use serde_json::json;
+use state::AppState;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -207,7 +210,7 @@ pub fn run() {
                     .map(|n| n + state.rdp.active_sessions() + state.vnc.active_sessions());
                 if should_block_close(force, transfers, sessions) {
                     api.prevent_close();
-                    ai::emit_evt(
+                    events::emit_evt(
                         window.app_handle(),
                         "app:closeRequest",
                         json!({
@@ -523,7 +526,7 @@ impl AppState {
                     // 非 Linux/Darwin/Windows 主机:资源面板切"不支持"终态,但连接是通的,
                     // 循环继续跑 —— 延迟(回显往返)对任何 shell 都有意义。
                     // exec 失败(超时/断开)仍走上面分支退出。
-                    ai::emit_evt(
+                    events::emit_evt(
                         &app,
                         "ssh:metrics",
                         json!({ "sessionId": sid, "supported": false, "latencyMs": latency_ms }),
@@ -531,7 +534,7 @@ impl AppState {
                     continue;
                 }
                 prev = Some(parsed["raw"].clone());
-                ai::emit_evt(
+                events::emit_evt(
                     &app,
                     "ssh:metrics",
                     json!({ "sessionId": sid, "supported": true, "os": parsed["os"], "cpuPct": parsed["cpuPct"], "memPct": parsed["memPct"], "memUsedMB": parsed["memUsedMB"], "memTotalMB": parsed["memTotalMB"], "rxBps": parsed["rxBps"], "txBps": parsed["txBps"], "diskPct": parsed["diskPct"], "diskUsedGB": parsed["diskUsedGB"], "diskTotalGB": parsed["diskTotalGB"], "diskReadBps": parsed["diskReadBps"], "diskWriteBps": parsed["diskWriteBps"], "drives": parsed["drives"], "latencyMs": latency_ms }),

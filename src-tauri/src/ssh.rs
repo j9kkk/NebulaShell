@@ -1,4 +1,5 @@
 // SSH 会话服务(russh 实现):密码/私钥/键盘交互认证、跳板链、shell 数据泵、exec、resize、TOFU 指纹
+use futures::FutureExt;
 use russh::client::{self, Handle};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -7,7 +8,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 
-use futures::FutureExt; // Channel::wait().now_or_never():收干已就绪数据做合帧
+use crate::events::emit_evt;
+use crate::session_meta::Endpoint;
+use crate::state::{record_session_connected, record_session_event, record_session_log};
 
 pub type RemoteTargets = Arc<std::sync::Mutex<HashMap<String, (String, u32, String)>>>;
 
@@ -408,8 +411,8 @@ fn watch_internal_transport<R: tauri::Runtime>(
         }
         // 探活任务的回收已经在 reclaim_session 里按代次做掉了(不能再在这里
         // 无条件停一次:那会杀掉重连后新代际的循环)。
-        crate::commands::record_session_event(&app, &session_id, "连接已断开：网络中断");
-        crate::ai::emit_evt(
+        record_session_event(&app, &session_id, "连接已断开：网络中断");
+        emit_evt(
             &app,
             "ssh:status",
             json!({ "sessionId": session_id, "state": "disconnected", "reason": "network" }),
@@ -921,17 +924,17 @@ impl SshService {
     }
 
     /// 文件面板/传输任务使用的端点描述:代次 + 展示名 + 主机摘要。
-    pub async fn session_endpoint(&self, session_id: &str) -> Option<crate::transfer::Endpoint> {
+    pub async fn session_endpoint(&self, session_id: &str) -> Option<Endpoint> {
         let sessions = self.sessions.lock().await;
         let s = sessions.get(session_id)?;
         if !s.alive.load(Ordering::Relaxed) {
             return None;
         }
-        Some(crate::transfer::Endpoint {
+        Some(Endpoint {
             session_id: session_id.to_string(),
             epoch: s.epoch,
-            label: crate::transfer::label_of(&s.host),
-            summary: crate::transfer::host_summary_of(&s.host),
+            label: crate::session_meta::label_of(&s.host),
+            summary: crate::session_meta::host_summary_of(&s.host),
         })
     }
 
@@ -941,7 +944,7 @@ impl SshService {
         sessions
             .get(session_id)
             .filter(|s| s.alive.load(Ordering::Relaxed))
-            .map(|s| crate::transfer::host_summary_of(&s.host))
+            .map(|s| crate::session_meta::host_summary_of(&s.host))
     }
 
     fn make_config() -> Arc<client::Config> {
@@ -1371,17 +1374,13 @@ impl SshService {
             }
             old
         };
-        crate::ai::emit_evt(
+        emit_evt(
             &app,
             "ssh:status",
             json!({ "sessionId": session_id.clone(), "state": "connected", "label": format!("{}@{}", user, host_addr) }),
         );
         // 重连续录:先写标记再启动数据泵,保证标记排在新连接的第一个字节之前
-        crate::commands::record_session_connected(
-            &app,
-            &session_id,
-            &format!("{}@{}", user, host_addr),
-        );
+        record_session_connected(&app, &session_id, &format!("{}@{}", user, host_addr));
         // AiLink 内部通道建连即开轻量延迟探活(终端走 start_monitor 的指标采样,
         // Batch 是一次性通道,两者都不在这里启动)。
         //
@@ -1478,8 +1477,8 @@ impl SshService {
                                     if !pump_session.read_only.load(Ordering::SeqCst) && is_alive(&pump_session) {
                                         if let Err(error) = channel.data(&bytes[..]).await {
                                             if is_alive(&pump_session) {
-                                                crate::ai::emit_evt(&pump_app, "ssh:status", json!({ "sessionId": pump_sid, "state": "disconnected", "reason": "network", "error": error.to_string() }));
-                                                crate::commands::record_session_event(&pump_app, &pump_sid, "连接已断开：网络中断");
+                                                emit_evt(&pump_app, "ssh:status", json!({ "sessionId": pump_sid, "state": "disconnected", "reason": "network", "error": error.to_string() }));
+                                                record_session_event(&pump_app, &pump_sid, "连接已断开：网络中断");
                                             }
                                             break 'pump;
                                         }
@@ -1521,8 +1520,8 @@ impl SshService {
                     pending.extend_from_slice(&batch);
                     let text = take_utf8(&mut pending);
                     if !text.is_empty() && is_alive(&pump_session) {
-                        crate::commands::record_session_log(&pump_app, &pump_sid, &text);
-                        crate::ai::emit_evt(
+                        record_session_log(&pump_app, &pump_sid, &text);
+                        emit_evt(
                             &pump_app,
                             "ssh:data",
                             json!({ "sessionId": pump_sid, "data": text }),
@@ -1534,12 +1533,12 @@ impl SshService {
                 //    只在仍是该会话主人时写(避免旧泵污染重连后的新日志)。
                 if let Some(st) = exit {
                     if is_alive(&pump_session) {
-                        crate::commands::record_session_event(
+                        record_session_event(
                             &pump_app,
                             &pump_sid,
                             &format!("连接已断开：{}", pump_exit_reason(&st)),
                         );
-                        crate::ai::emit_evt(&pump_app, "ssh:status", st);
+                        emit_evt(&pump_app, "ssh:status", st);
                     }
                     break 'pump;
                 }
@@ -2181,7 +2180,7 @@ impl SshService {
         if !is_alive(&session) {
             return Err("会话不存在或已断开".into());
         }
-        crate::ai::emit_evt(
+        emit_evt(
             app,
             "ssh:latency",
             json!({ "sessionId": session_id, "latencyMs": ms }),
@@ -2285,7 +2284,7 @@ impl SshService {
                     return;
                 }
                 if let Some(ms) = ms {
-                    crate::ai::emit_evt(
+                    emit_evt(
                         &app,
                         "ssh:latency",
                         json!({ "sessionId": session_id.clone(), "latencyMs": ms }),
@@ -2494,10 +2493,10 @@ impl SshService {
                 continue;
             }
             if candidate.starts_with('/') {
-                return Some(crate::sftp::normalize_sftp_path(candidate));
+                return Some(crate::session_meta::normalize_sftp_path(candidate));
             }
-            if crate::sftp::is_windows_drive_path(candidate) {
-                return Some(crate::sftp::normalize_sftp_path(candidate));
+            if crate::session_meta::is_windows_drive_path(candidate) {
+                return Some(crate::session_meta::normalize_sftp_path(candidate));
             }
         }
         None

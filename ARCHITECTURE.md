@@ -15,7 +15,10 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / settings / monitor / keymap / theme 等；`entry.js` 为装配入口，`core.js` 为基础状态与工具 |
 | `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars 等），可被前端模块与单测直接 import |
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
-| `src-tauri/src/commands.rs` | IPC 统一分发、`AppState` 共享状态、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、日志与录像命令编排 |
+| `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
+| `src-tauri/src/state.rs` | 共享状态底座：`AppState`、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、连接生命周期注册表、会话日志记录桥接（`record_session_*` / 日志目录解析）与 AI 工具取消表 |
+| `src-tauri/src/session_meta.rs` | 会话元数据与远端路径纯工具：`Endpoint` / `label_of` / `host_summary_of`、`is_windows_drive_path` / `normalize_sftp_path`（原 `transfer.rs` / `sftp.rs` re-export 兼容） |
+| `src-tauri/src/commands.rs` | IPC 统一分发、日志与录像命令编排、批量/导入导出助手（`AppState` 定义在 `state.rs`，此处 `pub use` 兼容既有路径） |
 | `src-tauri/src/config.rs` | 配置与主机库（`Store`）：明文/加密落盘、主机 CRUD、设置校验与钳制、会话/同步/主题等配置形态 |
 | `src-tauri/src/ssh.rs` | SSH 会话生命周期：连接/取消/探活、shell/exec 通道、`direct-tcpip`、`tcpip-forward`、`open_sftp`、断开回收；`RemoteTargets` 保存 R 转发注册表 |
 | `src-tauri/src/sftp.rs` | SFTP 文件操作（list/stat/read/write/mkdir/rename/remove/上传下载策略/编辑器读写）与按会话自愈（`forget_sftp`） |
@@ -39,42 +42,48 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
             │ lib.rs (装配 / 窗口 / 托盘 / bridge / 事件回调) │
             └───────┬───────────────────────────┬──────────┘
                     │                           │
-              commands.rs (IPC 分发 + AppState)  │ 直接调用
+              commands.rs (IPC 分发 + 日志/批量编排)│ 直接调用
+              │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
+              │  │   ├─ config.rs / session_log.rs
+              │  │   └─ ssh / rdp / vnc / forward / transfer / ai_threads / updater(UpdaterState)
               │  ├─ config.rs  (Store: 主机/设置)
-              │  ├─ ssh.rs     ──► config.rs, transfer.rs(Endpoint/label)
-              │  ├─ sftp.rs    ──► ssh.rs, ai::emit_evt
-              │  ├─ forward.rs ──► ssh.rs(RemoteTargets/direct_tcpip/tcpip_forward)
-              │  ├─ transfer.rs ─► ssh.rs, ai::emit_evt
+              │  ├─ ssh.rs     ──► state.rs(日志桥接), session_meta.rs, events.rs, config.rs
+              │  ├─ sftp.rs    ──► ssh.rs, session_meta.rs(re-export), events.rs
+              │  ├─ forward.rs ──► ssh.rs(RemoteTargets/direct_tcpip/tcpip_forward), events.rs
+              │  ├─ transfer.rs ─► ssh.rs, session_meta.rs(re-export), events.rs
               │  ├─ session_log.rs (独立，仅 std/tokio)
               │  ├─ monitor.rs ─► ssh.rs, config.rs
-              │  ├─ rdp.rs / vnc.rs ─► ssh.rs(隧道), config.rs, remote_frame.rs
+              │  ├─ rdp.rs / vnc.rs ─► ssh.rs(隧道), config.rs, remote_frame.rs, events.rs
               │  ├─ host_io.rs ─► config.rs
               │  ├─ cloud.rs   ─► config.rs
-              │  ├─ ai.rs      ─► ai_wire.rs, ai_tools/, config.rs
-              │  │   └─ ai_tools/ ─► commands::AppState + ssh/sftp/session_log/ai_exec_guard
-              │  └─ updater.rs ─► commands::AppState, config.rs, signing.rs
+              │  ├─ ai.rs      ─► ai_wire.rs, ai_tools/, config.rs, events.rs
+              │  │   └─ ai_tools/ ─► state.rs, ssh/sftp/session_log/ai_exec_guard/session_meta
+              │  └─ updater.rs ─► state.rs, config.rs, signing.rs, events.rs
               └──────────────────────────────────────────────┘
 ```
 
-- 事件通道统一由 `ai::emit_evt<R: Runtime, E: Emitter<R>>` 发出，事件名把 `:` 换成
-  `__`（如 `transfer:event` → `transfer__event`、`forward:state` → `forward__state`）。
+- 事件通道统一由 `events::emit_evt<R: Runtime, E: Emitter<R>>` 发出，事件名把 `:` 换成
+  `__`（如 `transfer:event` → `transfer__event`、`forward:state` → `forward__state`）；
+  非 AI 模块不再依赖 `ai.rs`。
 - `AppHandle` 在底层原语（`ssh.rs` / `sftp.rs` / `forward.rs` / `transfer.rs` /
   `session_log.rs` / `rdp.rs` / `vnc.rs` / `commands.rs` 的多数助手）均为泛型
   `R: tauri::Runtime`；仅 `ai_tools::tool_exec` 与 `updater::handle` 仍绑定具体
   Wry `tauri::AppHandle`。
 
-### 已识别的循环依赖 / 耦合热点（Batch 2–4 的清理对象）
+### 已解环（Batch 2A）与剩余耦合热点（Batch 2–4 的清理对象）
 
-1. **`commands ↔ ai_tools / updater`（双向）**：`ai_tools/{mod,run,hostinfo}.rs`、
-   `updater.rs` 直接 `use crate::commands::AppState` 与 `commands::record_session_event`
-   / `default_log_dir`；`commands.rs` 又调用 `ai_tools::tool_exec` / `updater::handle`。
-   拆分目标：`AppState` 移入独立 `state.rs`（或 `app_state.rs`），日志/事件助手下沉到
-   `session_log` / `events.rs`，AI 工具与升级模块只依赖 `state`，不反向依赖 IPC 分发。
-2. **`ssh ↔ transfer`**：`ssh.rs` 的 `session_endpoint()` 返回 `transfer::Endpoint`，
-   并调用 `transfer::label_of` / `host_summary_of`；`transfer.rs` 又依赖 `ssh.rs` 的
-   会话/SFTP。拆分目标：把 `Endpoint`/`label_of`/`host_summary_of` 移入共享的
-   `session_meta.rs`（或 `config` 视图层），恢复单向 `transfer → ssh`。
-3. **`commands.rs` 单体（约 3.6k 行）**：同时承载「IPC 分发 + AppState 定义 + 连接生命周期
+> Batch 2A 已落地：`events.rs` / `session_meta.rs` / `state.rs` 三个共享底座上线，
+> 下面第 1、2 条循环依赖已解除；剩余工作继续按 Batch 2–4 推进。
+
+1. **`commands ↔ ai_tools / updater`（已解环）**：`AppState` 与日志记录桥接移入
+   `state.rs`，`ai_tools/` 与 `updater.rs` 只依赖 `crate::state`（以及 `events.rs`），
+   不再依赖 `crate::commands`；`commands.rs` 单向调用 `ai_tools::tool_exec` /
+   `updater::handle`。
+2. **`ssh ↔ transfer` / `ssh ↔ sftp`（已解环）**：`Endpoint` / `label_of` /
+   `host_summary_of` 与 `normalize_sftp_path` / `is_windows_drive_path` 移入
+   `session_meta.rs`，`ssh.rs` 不再引用 `crate::transfer` / `crate::sftp`；
+   `transfer.rs` 与 `sftp.rs` 保留 re-export 兼容。
+3. **`commands.rs` 单体（约 3.3k 行）**：同时承载「IPC 分发 + 日志/批量编排
    原语 + 日志/录像编排 + sftp/batch 助手 + 内联测试」。拆分目标：保留薄皮层
    `commands/{mod.rs,hosts.rs,settings.rs,session_log.rs,sftp.rs,ai.rs,rdp.rs,vnc.rs,batch.rs,updater.rs}`，
    每个领域只做参数校验与信封包装，业务进入对应领域模块；`nebula_invoke` 变为按前缀
@@ -89,8 +98,8 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
-| Batch 2 | 拆 `commands.rs`：抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`）与按领域拆分的 IPC 处理器；`nebula_invoke_generic<R>` 入口签名保留 | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
-| Batch 3 | 拆 `ssh.rs` 与 `sftp.rs` 的会话/通道/探活/自愈边界；`Endpoint` 等共享类型移入 `session_meta` 解除 `ssh ↔ transfer` 循环 | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
+| Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；后续按领域拆分 IPC 处理器；`nebula_invoke_generic<R>` 入口签名保留 | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
+| Batch 3 | 拆 `ssh.rs` 与 `sftp.rs` 的会话/通道/探活/自愈边界（`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
 | Batch 4 | 拆 `config.rs` 与 `session_log.rs` 的存储/设置/加密/录像边界；前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared` | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
 
 ## 3. 核心 IPC 契约
@@ -116,7 +125,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
   下日志目录隔离、`local:*` 不派生外部进程。集成测试需要真实扫描目录时用
   `test_mode=false` + `settings.sessionLog.dir=<绝对临时目录>` 隔离。
 
-## 4. 共享状态与并发契约（`AppState`）
+## 4. 共享状态与并发契约（`AppState`，定义于 `state.rs`）
 
 | 字段 | 职责与并发规则 |
 |---|---|

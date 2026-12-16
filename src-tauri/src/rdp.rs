@@ -1028,7 +1028,7 @@ impl RdpService {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(request_id.clone(), tx);
 
-                crate::ai::emit_evt(
+                crate::events::emit_evt(
                     app,
                     "rdp:cert_confirm",
                     json!({
@@ -1411,7 +1411,7 @@ fn wait_cancelled<'a>(
 }
 
 fn emit_state<R: tauri::Runtime>(app: &tauri::AppHandle<R>, payload: Value) {
-    crate::ai::emit_evt(app, "rdp:state", payload);
+    crate::events::emit_evt(app, "rdp:state", payload);
 }
 
 /// 远程桌面配置(对标 mstsc 的「显示」「体验」「网络」三页)。

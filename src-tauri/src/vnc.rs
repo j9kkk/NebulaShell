@@ -74,7 +74,7 @@ impl IdleBackoff {
     }
 }
 
-/// 会话事件发射器：`(事件名, 载荷)`。生产环境映射到 `ai::emit_evt`，测试收集到内存。
+/// 会话事件发射器：`(事件名, 载荷)`。生产环境映射到 `events::emit_evt`，测试收集到内存。
 pub type VncEmitter = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
 /// 认证方式：macOS「屏幕共享」账号（Type 30）或传统 VNC 密码（Type 2）。
@@ -811,7 +811,7 @@ impl VncService {
         frame_sink: Option<FrameSink>,
     ) -> Result<Value, String> {
         let emit: VncEmitter = Arc::new(move |name, payload| {
-            crate::ai::emit_evt(&app, name, payload);
+            crate::events::emit_evt(&app, name, payload);
         });
         self.connect_with_emitter(host_id, session_id, compress_frames, frame_sink, emit)
             .await

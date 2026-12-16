@@ -1,0 +1,377 @@
+//! 后端共享状态底座：`AppState`、连接生命周期原语、会话日志记录桥接与 AI 工具取消表。
+//!
+//! 依赖方向单向：`commands` / `ssh` / `ai_tools` / `updater` → `state`；
+//! 本模块不反向依赖 IPC 分发（`commands`）。
+
+use crate::config::Store;
+use crate::forward::ForwardService;
+use crate::session_log::LogEntry;
+use crate::ssh::SshService;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::Manager;
+
+/// Command-side setup must be serialized with disconnect, not just SSH publication.
+/// Weak entries keep closed session IDs from accumulating in the lifecycle registry.
+#[derive(Default)]
+pub(crate) struct ConnectionLifecycle {
+    current: Mutex<Option<Arc<AtomicBool>>>,
+    pub(crate) activation: tokio::sync::Mutex<()>,
+}
+
+impl ConnectionLifecycle {
+    pub(crate) fn begin(&self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = self.current.lock().unwrap().replace(token.clone()) {
+            previous.store(true, Ordering::Release);
+        }
+        token
+    }
+
+    pub(crate) fn cancel(&self) {
+        if let Some(token) = self.current.lock().unwrap().as_ref() {
+            token.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) type AbortRegistry = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+pub(crate) struct RequestRegistration {
+    registry: AbortRegistry,
+    id: String,
+    pub(crate) flag: Arc<AtomicBool>,
+}
+
+impl RequestRegistration {
+    pub(crate) fn new(
+        registry: AbortRegistry,
+        id: String,
+        duplicate_error: &str,
+    ) -> Result<Self, String> {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut requests = registry.lock().unwrap();
+            if requests.contains_key(&id) {
+                return Err(duplicate_error.to_string());
+            }
+            requests.insert(id.clone(), flag.clone());
+        }
+        Ok(Self { registry, id, flag })
+    }
+}
+
+impl Drop for RequestRegistration {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+        let mut requests = self.registry.lock().unwrap();
+        if requests
+            .get(&self.id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.flag))
+        {
+            requests.remove(&self.id);
+        }
+    }
+}
+
+/// 日志目录:测试模式(NEBULA_TEST=1)下隔离到 NEBULA_USER_DATA/session-logs,
+/// e2e 不再往真实主目录写文件。
+pub(crate) fn default_log_dir(test_mode: bool) -> PathBuf {
+    if test_mode {
+        if let Ok(dir) = std::env::var("NEBULA_USER_DATA") {
+            if !dir.trim().is_empty() {
+                return PathBuf::from(dir).join("session-logs");
+            }
+        }
+        return std::env::temp_dir().join("NebulaShell-test-logs");
+    }
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join("NebulaShell-logs")
+}
+
+/// 会话日志目录解析的纯函数:非测试模式下 `settings.sessionLog.dir` 非空即用它,
+/// 为空则回退默认目录;测试模式始终隔离到 `default_log_dir`(不读用户设置,保证 e2e)。
+/// 抽成纯函数便于单测;运行时由 `resolve_log_dir(&state)` 读已保存设置调用它。
+pub(crate) fn log_dir_from_setting(dir_setting: &str, test_mode: bool) -> PathBuf {
+    if !test_mode {
+        let dir = dir_setting.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    default_log_dir(test_mode)
+}
+
+/// 统一日志目录源:读取当前已保存的 `settings.sessionLog.dir` 后按 `log_dir_from_setting`
+/// 解析。`sessionLog:list` / `log:dir` / `log:start` / `start_auto_log` 全部经由此函数,
+/// 避免录制路径与扫描路径各走一套目录、用户改目录后录像列表扫不到的问题。
+pub(crate) fn resolve_log_dir(state: &AppState) -> PathBuf {
+    let dir = state
+        .store
+        .data
+        .lock()
+        .unwrap()
+        .get("settings")
+        .and_then(|s| s.get("sessionLog"))
+        .and_then(|sl| sl.get("dir"))
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    log_dir_from_setting(&dir, state.test_mode)
+}
+
+pub(crate) fn emit_log_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sid: &str,
+    file: &Path,
+    format: &str,
+    active: bool,
+    reason: &str,
+    message: &str,
+) {
+    let bytes = app
+        .try_state::<AppState>()
+        .and_then(|state| state.logs.lock().unwrap().get(sid).cloned())
+        .map(|entry| entry.bytes())
+        .unwrap_or(0);
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::events::emit_evt(
+        app,
+        "log:state",
+        json!({
+            "sessionId": sid,
+            "active": active,
+            "file": file.to_string_lossy(),
+            "format": format,
+            "name": name,
+            "bytes": bytes,
+            "reason": reason,
+            "message": message,
+        }),
+    );
+}
+
+pub fn record_session_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &str, data: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    if let Some(entry) = entry {
+        let result = entry.record(chrono::Local::now(), data);
+        match result {
+            Ok(()) => {}
+            // 积压超限被丢弃:提示一次(日志仍在录,追上后文件里也会标注)
+            Err(crate::session_log::RecordError::Dropped) => {
+                let current = state
+                    .logs
+                    .lock()
+                    .unwrap()
+                    .get(sid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
+                if current {
+                    emit_log_state(
+                        app,
+                        sid,
+                        &entry.file,
+                        entry.format.as_str(),
+                        true,
+                        "dropped",
+                        "磁盘写入跟不上，部分输出被丢弃",
+                    );
+                }
+            }
+            Err(crate::session_log::RecordError::Fatal(message)) => {
+                let current = state
+                    .logs
+                    .lock()
+                    .unwrap()
+                    .get(sid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
+                if current {
+                    emit_log_state(
+                        app,
+                        sid,
+                        &entry.file,
+                        entry.format.as_str(),
+                        false,
+                        "error",
+                        &message,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 终端尺寸变化写入会话日志(cast 录像需要 `r` 事件;其余格式写线程内忽略)。
+pub fn record_session_resize<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sid: &str,
+    cols: u32,
+    rows: u32,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    if let Some(entry) = entry {
+        entry.record_resize(cols, rows);
+    }
+}
+
+/// 会话事件(已连接/连接已断开/已手动断开)写入日志:独立一行,只在日志仍归属
+/// 该会话时写入。写失败同样只报一次。
+pub fn record_session_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &str, text: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    let Some(entry) = entry else { return };
+    if let Err(crate::session_log::RecordError::Fatal(message)) = entry.event_marker(text) {
+        let current = state
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry));
+        if current {
+            emit_log_state(
+                app,
+                sid,
+                &entry.file,
+                entry.format.as_str(),
+                false,
+                "error",
+                &message,
+            );
+        }
+    }
+}
+
+/// 连接成功:置位 ever_connected;重连续录时写"已重新连接"标记。
+pub fn record_session_connected<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sid: &str,
+    label: &str,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    let Some(entry) = entry else { return };
+    let reconnected = entry.mark_connected();
+    if reconnected {
+        record_session_event(app, sid, &format!("已重新连接 {}", label));
+    }
+}
+
+/// 日志文件头/文件名用的主机元信息(连接时从 host JSON 提取)。
+#[derive(Clone)]
+pub struct HostMeta {
+    pub name: String,
+    pub userhost: String,
+}
+
+/// 从 host JSON 提取元信息;缺失字段给可读的占位。
+pub fn host_meta_of(host: &serde_json::Value) -> HostMeta {
+    let host_field = host["host"].as_str().unwrap_or("");
+    let port = host["port"].as_i64().unwrap_or(22);
+    let name = host["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(host_field)
+        .to_string();
+    let username = host["username"].as_str().unwrap_or("root");
+    HostMeta {
+        name,
+        userhost: format!("{}@{}:{}", username, host_field, port),
+    }
+}
+
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub ssh: Arc<SshService>,
+    pub rdp: Arc<crate::rdp::RdpService>,
+    /// VNC / Apple ARD 会话服务(取代进程级 OnceLock:升级守卫与退出清理要能看到它)
+    pub vnc: Arc<crate::vnc::VncService>,
+    pub forwards: ForwardService,
+    pub transfers: Arc<crate::transfer::TransferManager>,
+    /// 上传/下载按 taskId 的取消标记(任务中心可取消在途传输)
+    pub transfer_aborts: AbortRegistry,
+    /// 「强制退出」标记:窗口关闭请求被传输任务拦截后,用户确认退出即置位
+    pub force_exit: AtomicBool,
+    pub monitors: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+    pub logs: Mutex<HashMap<String, Arc<LogEntry>>>,
+    /// 会话的主机元信息(文件头/文件名/手动开始时使用),连接时写入
+    pub log_hosts: Mutex<HashMap<String, HostMeta>>,
+    pub ai_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    pub batch_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    pub test_results: Arc<Mutex<HashMap<String, String>>>,
+    pub test_mode: bool,
+    /// AI 会话历史(独立 ai-threads.json,与主配置分开落盘)
+    pub ai_threads: Arc<crate::ai_threads::AiThreads>,
+    /// 自动升级运行态(状态快照 / 缓存的待装更新 / 上次错误)
+    pub updater: crate::updater::UpdaterState,
+}
+
+#[cfg(test)]
+impl AppState {
+    /// 单测用的最小 AppState（升级守卫 / 退出清理等跨模块回归用，不触碰真实网络）。
+    pub(crate) fn for_test(dir: PathBuf) -> Self {
+        let store = Arc::new(Store::load_plain(dir.clone()));
+        let ssh = Arc::new(SshService::new(store.clone(), Default::default()));
+        let rdp = crate::rdp::RdpService::new(store.clone(), ssh.clone());
+        let vnc = crate::vnc::VncService::new(store.clone(), ssh.clone());
+        let ai_threads = Arc::new(crate::ai_threads::AiThreads::load(dir.clone()));
+        let transfers = Arc::new(crate::transfer::TransferManager::new(ssh.clone(), dir));
+        Self {
+            store,
+            ssh,
+            rdp,
+            vnc,
+            forwards: ForwardService::new(Default::default()),
+            transfers,
+            transfer_aborts: Arc::new(Mutex::new(HashMap::new())),
+            force_exit: AtomicBool::new(false),
+            monitors: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
+            log_hosts: Mutex::new(HashMap::new()),
+            ai_aborts: Arc::new(Mutex::new(HashMap::new())),
+            batch_aborts: Arc::new(Mutex::new(HashMap::new())),
+            test_results: Arc::new(Mutex::new(HashMap::new())),
+            test_mode: true,
+            ai_threads,
+            updater: crate::updater::UpdaterState::default(),
+        }
+    }
+}
+
+impl AppState {
+    pub(crate) fn connection_lifecycle(&self, sid: &str) -> Arc<ConnectionLifecycle> {
+        type Lifecycles = Mutex<HashMap<(usize, String), std::sync::Weak<ConnectionLifecycle>>>;
+        static LIFECYCLES: std::sync::OnceLock<Lifecycles> = std::sync::OnceLock::new();
+        let key = (Arc::as_ptr(&self.ssh) as usize, sid.to_string());
+        let mut lifecycles = LIFECYCLES.get_or_init(Mutex::default).lock().unwrap();
+        lifecycles.retain(|_, lifecycle| lifecycle.strong_count() > 0);
+        if let Some(lifecycle) = lifecycles.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lifecycle;
+        }
+        let lifecycle = Arc::new(ConnectionLifecycle::default());
+        lifecycles.insert(key, Arc::downgrade(&lifecycle));
+        lifecycle
+    }
+}
+
+/// 正在执行的 AI 工具调用的取消标记（toolRunId → flag）。
+pub(crate) fn ai_tool_runs() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static R: std::sync::OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}

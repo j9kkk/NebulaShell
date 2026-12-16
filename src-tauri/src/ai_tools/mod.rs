@@ -16,7 +16,7 @@ use crate::ai_exec_guard::grant::{self, GrantTarget};
 use crate::ai_exec_guard::{
     classify, preview_command, resolve_path, GuardCtx, Tier, Verdict, R_OVERWRITE_EXISTING,
 };
-use crate::commands::AppState;
+use crate::state::AppState;
 use async_trait::async_trait;
 use edit::{EditError, EditSpec};
 use files::PathError;
@@ -24,18 +24,11 @@ use run::{RunEnd, RunSpec};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-
-/// 正在执行的工具调用的取消标记（toolRunId → flag）。
-fn runs() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    static R: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
-    R.get_or_init(Default::default)
-}
 
 struct RunGuard {
     id: String,
@@ -46,7 +39,10 @@ impl RunGuard {
     fn new(id: &str) -> Self {
         let flag = Arc::new(AtomicBool::new(false));
         if !id.is_empty() {
-            runs().lock().unwrap().insert(id.to_string(), flag.clone());
+            crate::state::ai_tool_runs()
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), flag.clone());
         }
         Self {
             id: id.to_string(),
@@ -57,7 +53,7 @@ impl RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        let mut r = runs().lock().unwrap();
+        let mut r = crate::state::ai_tool_runs().lock().unwrap();
         if r.get(&self.id).is_some_and(|f| Arc::ptr_eq(f, &self.flag)) {
             r.remove(&self.id);
         }
@@ -66,7 +62,11 @@ impl Drop for RunGuard {
 
 pub fn tool_cancel(p: &Value) -> Value {
     let id = p["toolRunId"].as_str().unwrap_or("");
-    let found = runs().lock().unwrap().get(id).cloned();
+    let found = crate::state::ai_tool_runs()
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned();
     if let Some(flag) = &found {
         flag.store(true, Ordering::Release);
     }
@@ -105,7 +105,7 @@ fn now_ms() -> u64 {
 /// 审计：AI 经 exec 通道执行的命令不进终端也不进命令历史，必须单独留痕。
 /// 写盘下放阻塞线程池，避免文件 IO 卡住 tokio worker。
 async fn audit(state: &AppState, entry: Value) {
-    let dir = crate::commands::default_log_dir(state.test_mode);
+    let dir = crate::state::default_log_dir(state.test_mode);
     let _ = tokio::task::spawn_blocking(move || write_audit_entry(&dir, entry)).await;
 }
 
@@ -653,7 +653,7 @@ pub(super) fn tail_cmd(real: &str, lines: u64, gz: bool) -> String {
 pub(super) fn tail_cmd_windows(real: &str, lines: u64) -> String {
     let win_path = real
         .strip_prefix('/')
-        .filter(|s| crate::sftp::is_windows_drive_path(s))
+        .filter(|s| crate::session_meta::is_windows_drive_path(s))
         .unwrap_or(real)
         .replace('/', "\\")
         .replace('\'', "''");
@@ -684,7 +684,7 @@ pub(super) fn search_cmd(real: &str, args: &Value, gz: bool) -> String {
 pub(super) fn search_cmd_windows(real: &str, args: &Value) -> String {
     let win_path = real
         .strip_prefix('/')
-        .filter(|s| crate::sftp::is_windows_drive_path(s))
+        .filter(|s| crate::session_meta::is_windows_drive_path(s))
         .unwrap_or(real)
         .replace('/', "\\")
         .replace('\'', "''");
@@ -1174,7 +1174,7 @@ async fn exec_tool(
     }
     audit(ctx.state, entry).await;
     let code = r.exit_code.map_or("—".to_string(), |c| c.to_string());
-    crate::commands::record_session_event(
+    crate::state::record_session_event(
         ctx.app,
         &ctx.sid,
         &format!("AI 执行：{cmd}（退出码 {code}）"),

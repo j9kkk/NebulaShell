@@ -1,5 +1,7 @@
 // SFTP 操作:列目录/建目录/删除/重命名/权限/上传/下载(带进度)/递归目录下载/在线编辑
-use crate::ai::emit_evt;
+use crate::events::emit_evt;
+pub(crate) use crate::session_meta::normalize_abs;
+pub use crate::session_meta::{is_windows_drive_path, normalize_sftp_path};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -250,84 +252,6 @@ pub async fn dir_size(
         Err(e) => return Err(e),
     }
     Err("无法计算目录大小（远端不支持 du 或目录不可访问）".to_string())
-}
-
-/// 判断是否为 Windows 盘符路径（如 `C:\Users`、`C:/Users`、`c:`、`/[A-Za-z]:`）。
-pub fn is_windows_drive_path(p: &str) -> bool {
-    let s = p.trim().strip_prefix('/').unwrap_or(p.trim());
-    let b = s.as_bytes();
-    b.len() >= 2
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
-}
-
-/// 远端 SFTP 路径规范化（兼容 POSIX `/var/www` 与 Windows OpenSSH `/C:/Users/...` 或 `C:\Users\...`）。
-pub fn normalize_sftp_path(p: &str) -> String {
-    normalize_abs(p)
-}
-
-/// 绝对路径词法规范化:折叠 `//`、解析 `.` / `..`、去掉尾斜杠（Windows 盘符根 `/C:/` 保留尾斜杠）。
-/// 纯字符串操作不占往返;符号链接分量有意不解析(用户输入什么显示什么,
-/// 面板提交的 cwd 与输入一致,语义同 Explorer/Nautilus)。
-fn normalize_abs(p: &str) -> String {
-    let trimmed = p.trim();
-    // 兼容 Windows 反斜杠与裸盘符输入（如 `C:\Users\Admin` 或 `C:` → `/C:/Users/Admin`）
-    let converted = if is_windows_drive_path(trimmed) {
-        let unified = trimmed.replace('\\', "/");
-        let without_lead = unified.trim_start_matches('/');
-        let drive = without_lead.as_bytes()[0].to_ascii_uppercase() as char;
-        let rest = &without_lead[2..];
-        format!("/{drive}:{rest}")
-    } else if trimmed.contains('\\') && is_windows_drive_path(&trimmed.replace('\\', "/")) {
-        let unified = trimmed.replace('\\', "/");
-        let without_lead = unified.trim_start_matches('/');
-        let drive = without_lead.as_bytes()[0].to_ascii_uppercase() as char;
-        let rest = &without_lead[2..];
-        format!("/{drive}:{rest}")
-    } else {
-        trimmed.to_string()
-    };
-
-    let mut parts: Vec<String> = Vec::new();
-    for (idx, seg) in converted.split('/').enumerate() {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => {
-                // 首段若是 Windows 盘符（如 `c:`），规范为大写 `C:`
-                if parts.is_empty()
-                    && idx <= 1
-                    && s.len() == 2
-                    && s.as_bytes()[0].is_ascii_alphabetic()
-                    && s.as_bytes()[1] == b':'
-                {
-                    parts.push(format!("{}:", s.as_bytes()[0].to_ascii_uppercase() as char));
-                } else {
-                    parts.push(s.to_string());
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        return "/".to_string();
-    }
-    // Windows OpenSSH SFTP 的盘符根目录必须带尾斜杠 `/C:/`，否则部分版本 sftp-server 会按当前目录解析
-    if parts.len() == 1
-        && parts[0].len() == 2
-        && parts[0].as_bytes()[0].is_ascii_alphabetic()
-        && parts[0].as_bytes()[1] == b':'
-    {
-        return format!("/{}/", parts[0]);
-    }
-    let mut out = String::with_capacity(converted.len() + 2);
-    for seg in &parts {
-        out.push('/');
-        out.push_str(seg);
-    }
-    out
 }
 
 /// 计算 SFTP 路径的上一级父目录：
@@ -742,7 +666,7 @@ pub async fn upload_with_policy<
         }
         sent += n as u64;
         if let Some(pct) = throttle.tick(sent, total) {
-            crate::ai::emit_evt(
+            crate::events::emit_evt(
                 &app,
                 "sftp:progress",
                 json!({ "sessionId": session_id, "taskId": task_id, "op": "upload", "name": chosen_name, "remoteDir": remote_dir, "remotePath": final_path, "pct": pct, "bytes": sent, "total": total }),
