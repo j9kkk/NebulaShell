@@ -2873,6 +2873,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-meta-text { overflow-wrap: anywhere; min-width: 0; }
 .ai-msg.user .ai-meta { flex-direction: row-reverse; }
+/* 用户消息：时间靠右紧贴「我」头像 —— 全局 .ai-meta-text 的 flex:1 1 auto 会把
+   文字拉到行首（row-reverse 下主起点在右，撑满后文字仍左对齐，时间戳就飘到最左）。 */
+.ai-msg.user .ai-meta-text { flex: 0 0 auto; text-align: right; }
 /* 用户消息不走 Markdown,靠 pre-wrap 保留换行 */
 .ai-msg.user .ai-body { white-space: pre-wrap; }
 .ai-msg.assistant { align-self: flex-start; }
