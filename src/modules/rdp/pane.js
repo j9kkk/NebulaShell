@@ -9,6 +9,19 @@ import {
 } from '../desktop-pipeline.js';
 import { bindRdpInput } from './input.js';
 
+/* ---------------- 层间动作注入 ----------------
+ * 窗格/浮层只向下依赖 desktop-pipeline 与 input;连接/断开/证书回执在 session 层,
+ * 由 rdp.js 门面注入,避免 pane ↔ session 静态环。 */
+export const rdpActions = {
+  connectRdpPane: () => {},
+  disconnectRdpPane: async () => {},
+  replyCert: async () => {},
+};
+
+export function bindRdpActions(actions) {
+  Object.assign(rdpActions, actions);
+}
+
 export function createRdpPaneState(host) {
   return {
     kind: 'rdp',
@@ -160,39 +173,6 @@ export function refreshRdpBar(pane) {
   }
 }
 
-/// 每秒采样一次入站字节与帧数,写进标题行(pane.netStat)。
-function sampleNetStat(pane) {
-  const now = performance.now();
-  const dt = (now - (pane.netAt || now)) / 1000;
-  const bytes = (pane.bytesIn || 0) - (pane.bytesBase || 0);
-  const frames = (pane.frames || 0) - (pane.framesBase || 0);
-  pane.netAt = now;
-  pane.bytesBase = pane.bytesIn || 0;
-  pane.framesBase = pane.frames || 0;
-  if (dt <= 0) return;
-  const bps = bytes / dt;
-  const rate = bps >= 1024 * 1024 ? `${(bps / 1024 / 1024).toFixed(1)} MB/s`
-    : bps >= 1024 ? `${Math.round(bps / 1024)} KB/s`
-      : `${Math.round(bps)} B/s`;
-  pane.netStat = `↓ ${rate} · ${Math.round(frames / dt)} fps`;
-  refreshRdpBar(pane);
-}
-
-function startNetStat(pane) {
-  stopNetStat(pane);
-  pane.netAt = performance.now();
-  pane.bytesBase = pane.bytesIn || 0;
-  pane.framesBase = pane.frames || 0;
-  pane.statTimer = setInterval(() => sampleNetStat(pane), 1000);
-  if (pane.statTimer?.unref) pane.statTimer.unref();
-}
-
-function stopNetStat(pane) {
-  if (pane.statTimer) clearInterval(pane.statTimer);
-  pane.statTimer = 0;
-  pane.netStat = '';
-}
-
 /// 状态栏:RDP 没有 SSH 会话对象,默认那条路径只会写「就绪 — 尚未建立连接」,
 /// 于是窗格标题行说「已连接」、底部状态栏说「尚未建立连接」,同一屏自相矛盾。
 /// 这里按窗格自己的四态写状态栏,并只点亮远程桌面真正支持的两个动作(断开 / 重连)。
@@ -224,7 +204,7 @@ export function renderRdpOverlay(pane) {
     cancel.type = 'button';
     cancel.className = 'btn rdp-card-btn';
     cancel.textContent = '取消连接';
-    cancel.addEventListener('click', () => { disconnectRdpPane(pane); pane.phase = 'idle'; renderRdpOverlay(pane); });
+    cancel.addEventListener('click', () => { rdpActions.disconnectRdpPane(pane); pane.phase = 'idle'; renderRdpOverlay(pane); });
     card.appendChild(cancel);
   } else if (pane.phase === 'cert') {
     const meta = pane.cert || {};
@@ -256,14 +236,14 @@ export function renderRdpOverlay(pane) {
     cancel.type = 'button';
     cancel.className = 'btn';
     cancel.textContent = '取消';
-    cancel.addEventListener('click', async () => { await replyCert(pane.cert?.requestId, false); pane.cert = null; pane.phase = 'idle'; renderRdpOverlay(pane); });
+    cancel.addEventListener('click', async () => { await rdpActions.replyCert(pane.cert?.requestId, false); pane.cert = null; pane.phase = 'idle'; renderRdpOverlay(pane); });
     const trust = document.createElement('button');
     trust.type = 'button';
     trust.className = 'btn primary';
     trust.textContent = '信任并连接';
     trust.addEventListener('click', async () => {
       trust.disabled = true;
-      await replyCert(pane.cert?.requestId, true);
+      await rdpActions.replyCert(pane.cert?.requestId, true);
       pane.cert = null;
       // 回执发出后后端的 rdp:connect 可能已经落地(微任务早于本行执行),
       // 此时再写 connecting 会把刚到的 connected 盖回去,窗格永远停在"正在连接"。
@@ -291,7 +271,7 @@ export function renderRdpOverlay(pane) {
     retry.type = 'button';
     retry.className = 'btn primary';
     retry.textContent = '立即重连';
-    retry.addEventListener('click', () => connectRdpPane(pane));
+    retry.addEventListener('click', () => rdpActions.connectRdpPane(pane));
     actions.appendChild(close);
     actions.appendChild(retry);
     card.appendChild(actions);

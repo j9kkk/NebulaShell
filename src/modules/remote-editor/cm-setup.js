@@ -353,6 +353,45 @@ export function bumpFind() {
   if (view) view.dispatch({});
 }
 
+/// 基础扩展集合:行号/当前行/括号匹配/自动缩进/撤销栈/语法高亮/查找装饰/主题/键位。
+/// 语言与可编辑性走 compartment,换语言/切只读只 reconfigure 那一条。
+export function baseExtensions() {
+  return [
+    lineNumbers(),
+    highlightActiveLineGutter(),
+    highlightSpecialChars(),
+    history(),
+    drawSelection(),
+    highlightActiveLine(),
+    highlightSelectionMatches(),
+    indentOnInput(),
+    indentUnit.of('  '),
+    bracketMatching(),
+    closeBrackets(),
+    rectangularSelection(),
+    crosshairCursor(),
+    autocompletion({ activateOnTyping: true, icons: false, defaultKeymap: true, sources: [completeAnyWord] }),
+    lintGutter(),
+    indentGuides,
+    scalarClasses,
+    findHighlights,
+    syntaxHighlighting(nebulaHighlight),
+    nebulaTheme,
+    EditorState.tabSize.of(2),
+    langSlot.of(languageExtension(ed.lang)),
+    editableSlot.of(EditorView.editable.of(false)),
+    keymap.of([...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+    EditorView.contentAttributes.of({ 'aria-label': '远端文件内容', spellcheck: 'false', autocapitalize: 'off' }),
+    EditorView.updateListener.of(onViewUpdate),
+    EditorView.lineWrapping,
+  ];
+}
+
+/// 新建编辑器状态(= 新文档 + 新撤销栈)。loadDocument / mountEditor 都走这里。
+export function buildState(doc) {
+  return EditorState.create({ doc, extensions: baseExtensions() });
+}
+
 function onViewUpdate(update) {
   if (suppress) return;
   state = update.state;

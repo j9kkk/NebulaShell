@@ -1,4 +1,5 @@
 import { $, api, askConfirm, closeModal, openModal, PLATFORM, state, toast } from '../core.js';
+import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
 import { fileActions, fileParent, paneSession, q } from './state.js';
 

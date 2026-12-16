@@ -369,6 +369,20 @@ function ensureListDelegation(pane, box) {
 /// 大目录(>300 项)分帧追加,避免一次挂载几千行阻塞主线程。
 const FRAGMENT_BATCH = 300;
 
+/// 取消在途的分批渲染:递增渲染代次并清掉挂起的定时器。
+/// 切目录 / 同目录重绘 / 写入「加载中…」占位符前都必须先取消 —— 否则旧目录
+/// 剩余批次会在定时器回调里继续向 .file-list 追加行,把新目录的行量污染(实测 2 项变 702 项),
+/// 并用旧批次的 scrollTop 覆写新目录的滚动位置。
+export function cancelFileListRender(pane) {
+  if (!pane) return 0;
+  pane._renderGen = (pane._renderGen || 0) + 1;
+  if (pane._listTimer) {
+    clearTimeout(pane._listTimer);
+    pane._listTimer = 0;
+  }
+  return pane._renderGen;
+}
+
 function rowsFragment(pane, entries, cwd, selected, baseIdx = 0) {
   const frag = document.createDocumentFragment?.() || document.createElement('div');
   for (const [localIdx, en] of entries.entries()) {
@@ -391,6 +405,8 @@ function rowsFragment(pane, entries, cwd, selected, baseIdx = 0) {
 }
 
 export function renderFileList(pane) {
+  // 每次渲染开启新代次:旧的未完成分批批次在回调入口即被丢弃,不会污染本次渲染。
+  const gen = cancelFileListRender(pane);
   const box = q(pane, '.file-list');
   if (!box) return;
   const { cwd, entries } = pane;
@@ -440,15 +456,18 @@ export function renderFileList(pane) {
     box.appendChild(frag);
     let cursor = 0;
     const paint = () => {
+      pane._listTimer = 0;
+      if (gen !== pane._renderGen) return; // 已切目录/重绘:丢弃旧批次
       const chunk = entries.slice(cursor, cursor + FRAGMENT_BATCH);
       cursor += chunk.length;
       const part = rowsFragment(pane, chunk, cwd, selected, cursor - chunk.length);
       box.appendChild(part);
       syncFileSelection(pane);
-      if (cursor < entries.length) setTimeout(paint, 0);
+      if (gen !== pane._renderGen) return;
+      if (cursor < entries.length) pane._listTimer = setTimeout(paint, 0);
       else { box.scrollTop = prevTop; pane._listScrollTop = box.scrollTop; }
     };
-    setTimeout(paint, 0);
+    pane._listTimer = setTimeout(paint, 0);
     return;
   }
   if (!entries.length && !pane.loading) {

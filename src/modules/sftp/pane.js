@@ -10,7 +10,7 @@ import {
   snapshotFileTarget, tabHasTerminalPane, validEntryName,
 } from './state.js';
 import {
-  clearFileSelection, focusFileList, moveFileSelection, renderFilePane, scheduleStatMeta, selectAllEntries,
+  cancelFileListRender, clearFileSelection, focusFileList, moveFileSelection, renderFilePane, scheduleStatMeta, selectAllEntries,
 } from './list.js';
 import { bookmarkMenuItems, isBookmarked, toggleBookmark } from './bookmarks.js';
 
@@ -396,6 +396,8 @@ export async function loadFileDir(pane, dir, opts = {}) {
   // 加载提示只留列表区居中的一份;写占位符会清空行,先留底真实滚动值,
   // 同目录重绘(renderFileList)据此还原,不让「刷新一下」把用户滚回顶部。
   if (list) {
+    // 写占位符会清空行:先取消在途分批渲染,否则旧批次会在占位符之后再追加旧目录行。
+    cancelFileListRender(pane);
     pane._listScrollTop = list.scrollTop;
     list.innerHTML = '<div class="file-empty">加载中…</div>';
   }

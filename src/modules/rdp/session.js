@@ -9,7 +9,7 @@ import {
   scheduleRemoteResize,
 } from './pane.js';
 
-async function replyCert(requestId, accept) {
+export async function replyCert(requestId, accept) {
   if (!requestId) return;
   try { await api('rdp:cert_reply', { requestId, accept }); } catch { /* 会话可能已结束 */ }
 }

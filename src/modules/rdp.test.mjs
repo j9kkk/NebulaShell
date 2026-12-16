@@ -3,7 +3,7 @@
 // 编解码任何一侧漂移都会让画面或输入整体失效,所以逐字段断言而不是只测往返。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FRAME_HEADER_LEN, FRAME_KIND_FULL, FRAME_MAGIC, FRAME_VERSION_RGB24, REMOTE_PIXEL_BUDGET, applyFramePacket, decodeFramePacket, expandRgb24, inflateFrameBody, queueFramePacket, fingerprintRows, fitRect, rdpMouseButton, scancodeFor, wheelSteps, remoteSizeFor } from './rdp.js';
+import { FRAME_HEADER_LEN, FRAME_KIND_FULL, FRAME_MAGIC, FRAME_VERSION_RGB24, REMOTE_PIXEL_BUDGET, applyFramePacket, decodeFramePacket, expandRgb24, inflateFrameBody, queueFramePacket, fingerprintRows, fitRect, rdpMouseButton, scancodeFor, wheelSteps, remoteSizeFor, bindRdpActions, renderRdpOverlay } from './rdp.js';
 
 /// 按后端 encode_frame_packet 的字段次序造一个帧包
 function packet({ kind = 0, x = 0, y = 0, w = 2, h = 2, dw = 4, dh = 4, pixels = null } = {}) {
@@ -315,4 +315,81 @@ test('压缩帧:inflate 后像素与原始 RGBA 一致(引擎支持 Decompressio
   assert.ok(frame?.compressed);
   const pixels = await inflateFrameBody(frame.pixels);
   assert.deepEqual([...pixels], [...raw]);
+});
+
+/* ---------------- 浮层三态按钮:会话动作经门面注入 ----------------
+ * renderRdpOverlay 的取消连接 / 证书取消与信任 / 立即重连按钮不能直接引用 session 层
+ * 函数(会形成 pane ↔ session 静态环),改为经 rdpActions 注入。这里把三个注入项换成
+ * 记录器,逐态点击真实按钮验证接线没丢。 */
+
+class FakeNode {
+  constructor(tag = 'div') {
+    this.tag = tag;
+    this.children = [];
+    this.events = {};
+    this.dataset = {};
+    this.className = '';
+    this.textContent = '';
+    this.style = {};
+    this.disabled = false;
+    this._html = '';
+    this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+  }
+  set innerHTML(v) { this._html = v; if (v === '') this.children = []; }
+  get innerHTML() { return this._html; }
+  appendChild(child) { this.children.push(child); child.parentElement = this; return child; }
+  addEventListener(type, fn) { (this.events[type] ||= []).push(fn); }
+  querySelector(selector) {
+    if (!this._qs) this._qs = new Map();
+    if (!this._qs.has(selector)) this._qs.set(selector, new FakeNode());
+    return this._qs.get(selector);
+  }
+  querySelectorAll() { return []; }
+  async click() { for (const fn of this.events.click || []) await fn({}); }
+  focus() {}
+}
+
+function fakeOverlayPane(phase, extra = {}) {
+  const host = new FakeNode();
+  const el = { querySelector: (selector) => (selector === '.rdp-overlay' ? host : null), classList: { contains: () => false } };
+  const surface = new FakeNode();
+  return { phase, host, el, surface, hostMeta: {}, ...extra };
+}
+
+test('RDP 浮层三态按钮:取消连接 / 证书取消与信任 / 立即重连经注入动作生效', async () => {
+  const calls = [];
+  globalThis.document = { createElement: () => new FakeNode(), querySelector: () => null };
+  bindRdpActions({
+    connectRdpPane: (pane) => calls.push(['connect', pane]),
+    disconnectRdpPane: (pane) => calls.push(['disconnect', pane]),
+    replyCert: async (requestId, accept) => calls.push(['cert', requestId, accept]),
+  });
+
+  // connecting:取消连接 → disconnectRdpPane
+  const connecting = fakeOverlayPane('connecting');
+  renderRdpOverlay(connecting);
+  const cancel = connecting.host.children.at(-1).children[0];
+  await cancel.click();
+  assert.deepEqual(calls.at(-1), ['disconnect', connecting]);
+  assert.equal(connecting.phase, 'idle');
+
+  // cert:取消 / 信任并连接 → replyCert(false) / replyCert(true)
+  calls.length = 0;
+  const cert = fakeOverlayPane('cert', { cert: { requestId: 'req-1', sha256Hex: 'AB' } });
+  renderRdpOverlay(cert);
+  await cert.host.children.at(-1).children[0].children[0].click();
+  assert.deepEqual(calls.at(-1), ['cert', 'req-1', false]);
+  calls.length = 0;
+  cert.cert = { requestId: 'req-2' };
+  cert.phase = 'cert';
+  renderRdpOverlay(cert);
+  await cert.host.children.at(-1).children[0].children[1].click();
+  assert.deepEqual(calls.at(-1), ['cert', 'req-2', true]);
+
+  // down:立即重连 → connectRdpPane
+  calls.length = 0;
+  const down = fakeOverlayPane('down', { reason: '链路中断' });
+  renderRdpOverlay(down);
+  await down.host.children.at(-1).children[0].children[1].click();
+  assert.deepEqual(calls.at(-1), ['connect', down]);
 });

@@ -467,22 +467,6 @@ export function queueFramePacket(pane, packet) {
 
 /* ---------------- 尺寸 ---------------- */
 
-function bindRdpResize(pane) {
-  if (typeof ResizeObserver !== 'function') return;
-  let timer = null;
-  const observer = new ResizeObserver(() => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      sizeVisibleCanvas(pane);
-      scheduleRemoteResize(pane);
-    }, 180);
-  });
-  observer.observe(pane.surface);
-  pane.resizeObserver = observer;
-}
-
-/// 可见尺寸变化后把远端桌面分辨率推过去。整两个偶数像素(后端还会再规整)。
-
 /* ---------------- 网络采样 ---------------- */
 
 function sampleNetStat(pane) {
