@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
-import { loadModule } from './helpers/vm-module-loader.mjs';
+import { createFakeDom, loadModule } from './helpers/vm-module-loader.mjs';
 
 function classSet(initial = '') {
   const set = new Set(initial.split(/\s+/).filter(Boolean));
@@ -67,7 +67,8 @@ function tabStub(id, title) {
   };
 }
 
-async function fixture() {
+async function fixture({ realDom = false } = {}) {
+  const fakeDom = realDom ? createFakeDom() : null;
   const state = { tabs: new Map(), sessions: new Map(), activeTabId: null, activeId: null };
   const strip = stripStub();
   const button = buttonStub();
@@ -116,7 +117,7 @@ async function fixture() {
     'src/modules/terminal-workspace.js': { planWorkspace: () => ({}), renderWorkspaceTree: noop, syncWorkspaceChrome: noop, tabMinimum: () => 0, workspaceSignature: () => '' },
     'src/shared/palette-match.js': { rankItems: (items) => items },
     'src/modules/monitor.js': { dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop },
-    'src/modules/sftp.js': { buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({}), syncFilePanesForSession: noop, syncFilePaneTerminalEntries: noop, syncFilePaneTerminalEntry: noop },
+    'src/modules/sftp.js': { buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({ fileStateSentinel: 'from-sftp' }), syncFilePanesForSession: noop, syncFilePaneTerminalEntries: noop, syncFilePaneTerminalEntry: noop },
     'src/modules/rdp.js': {
       RDP_COMBOS: [], activeRdpPane: () => null, buildRdpPane: noop, connectRdpPane: noop,
       createRdpPaneState: () => ({}), disposeRdpPane: noop, rdpPanesIn: () => [], reconnectRdpPane: noop,
@@ -142,19 +143,22 @@ async function fixture() {
     '@xterm/addon-image': { ImageAddon: class {} },
     'src/modules/theme.js': theme,
   };
+  const baseGlobals = fakeDom ? fakeDom.globals : {
+    window: {}, navigator: {},
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    document: { querySelector: () => null, createElement: () => ({}), addEventListener() {}, dispatchEvent() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+  };
   const ns = await loadModule('src/modules/terminal.js', {
     stubs,
     globals: {
+      ...baseGlobals,
       console, crypto: webcrypto, performance: { now: () => 0 },
-      window: {}, navigator: {},
-      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-      document: { querySelector: () => null, createElement: () => ({}), addEventListener() {}, dispatchEvent() {} },
       ResizeObserver: class { constructor(cb) { this.cb = cb; this.disconnected = false; resizeObservers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
       MutationObserver: class { constructor(cb) { this.cb = cb; this.disconnected = false; mutationObservers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
-      setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
     },
   });
-  return { state, strip, button, captured, resizeObservers, mutationObservers, ...ns };
+  return { state, strip, button, captured, resizeObservers, mutationObservers, document: fakeDom ? fakeDom.document : null, ...ns };
 }
 
 test('无活动标签时 syncTabPill 归零药丸宽/位移/透明度,避免撑开空 #tabs', async () => {
@@ -292,4 +296,30 @@ test('bindTabStrip 显式保存标签条观察器,重复绑定先解绑并可主
   disposeTabStripObservers();
   assert.equal(resizeObservers[1].disconnected, true, 'dispose 必须解绑当前 ResizeObserver');
   assert.equal(mutationObservers[1].disconnected, true, 'dispose 必须解绑当前 MutationObserver');
+});
+
+// Batch 4A 拆分回归:split.js 从 sftp.js 拆出后必须显式导入 createFilePaneState,
+// 否则 addFilePane() 运行时抛 ReferenceError(生产点「新增文件分屏」直接崩)。
+// 用真实门面 + 真实 DOM 桩调用一次,验证返回 kind:'file' 窗格、状态来自 sftp 导入。
+test('addFilePane 用真实门面创建 kind:file 窗格,createFilePaneState 已正确导入', async () => {
+  const h = await fixture({ realDom: true });
+  h.state.paneSeq = 0;
+  const tab = {
+    id: 'tab-1', panes: new Map(), layout: null, activePaneId: null, sessionId: 's1',
+    el: h.document.createElement('div'),
+  };
+  h.state.tabs.set('tab-1', tab);
+  h.state.sessions.set('s1', { sessionId: 's1', tabId: 'tab-1', status: 'connected' });
+  h.state.activeTabId = null;
+
+  const pane = h.addFilePane('tab-1');
+
+  assert.ok(pane, 'addFilePane 必须返回窗格,而不是抛 ReferenceError');
+  assert.equal(pane.kind, 'file', '新增的是文件分屏窗格');
+  assert.equal(pane.fileStateSentinel, 'from-sftp', '窗格状态来自 sftp.createFilePaneState —— 导入已接通');
+  assert.equal(tab.panes.get(pane.id), pane, '窗格已登记到标签');
+  assert.equal(tab.layout.type, 'leaf', '首个文件分屏建为布局树叶子');
+  assert.equal(tab.layout.paneId, pane.id);
+  assert.ok(pane.el, '窗格 DOM 已创建');
+  assert.equal(tab.activePaneId, pane.id, '新增后成为活动窗格');
 });

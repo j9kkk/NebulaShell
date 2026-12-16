@@ -1,7 +1,7 @@
 // 终端域子模块:split
 import { $, activeTab, state, toast } from '../core.js';
 import { paneMinSize, planGrid } from '../terminal-layout.js';
-import { initFilePane, syncFilePaneTerminalEntry } from '../sftp.js';
+import { createFilePaneState, initFilePane, syncFilePaneTerminalEntry } from '../sftp.js';
 import { connectRdpPane, createRdpPaneState, rdpPanesIn } from '../rdp.js';
 import { connectVncPane, createVncPaneState, vncPanesIn } from '../vnc.js';
 import { hub } from './hub.js';

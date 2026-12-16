@@ -163,13 +163,25 @@ test('首个数据块冲刷后清掉 pendingFirstPaint 标记', async () => {
   assert.deepEqual(s.writes, ['hello']);
 });
 
-test('releaseSelectionExplain 移除 pane scroll 监听并 dispose xterm 订阅', async () => {
+test('releaseSelectionExplain 移除 pane scroll 监听、取消挂起 scrollFrame 并收起气泡', async () => {
   const disposed = [];
   const removed = [];
+  const bubbleClasses = new Set();
+  const bubble = {
+    style: {},
+    classList: {
+      add: (name) => bubbleClasses.add(name),
+      remove: (name) => bubbleClasses.delete(name),
+      contains: (name) => bubbleClasses.has(name),
+      toggle() {},
+    },
+    setAttribute() {}, addEventListener() {}, appendChild() {},
+    offsetWidth: 28, offsetHeight: 28,
+  };
   const globals = {
     crypto: globalThis.crypto,
     window: { innerWidth: 1200 },
-    document: { body: { appendChild() {} }, createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, offsetWidth: 28, offsetHeight: 28 }) },
+    document: { body: { appendChild() {} }, createElement: () => bubble },
     requestAnimationFrame: () => 7,
     cancelAnimationFrame: (id) => disposed.push(['raf', id]),
     setTimeout: () => 0, clearTimeout() {}, CustomEvent: class {},
@@ -181,7 +193,11 @@ test('releaseSelectionExplain 移除 pane scroll 监听并 dispose xterm 订阅'
     'src/modules/rdp.js': { activeRdpPane: () => null, setRdpReadOnly() {} },
     'src/modules/vnc.js': { activeVncPane: () => null, setVncReadOnly() {} },
   };
-  const fns = await loadModule('src/modules/terminal/features.js', { stubs, globals });
+  let hub;
+  const fns = await loadModule('src/modules/terminal/features.js', {
+    stubs, globals,
+    onModule: (resolved, mod) => { if (resolved === 'src/modules/terminal/hub.js') hub = mod.hub; },
+  });
   const paneListeners = [];
   const session = {
     paneId: 'pane-1',
@@ -192,17 +208,32 @@ test('releaseSelectionExplain 移除 pane scroll 监听并 dispose xterm 订阅'
       removeEventListener: (type, handler, capture) => removed.push({ type, handler, capture }),
     },
     term: {
-      getSelection: () => '',
+      getSelection: () => 'hello world',
       onSelectionChange: (fn) => { session._selFn = fn; return { dispose: () => disposed.push(['sel']) }; },
       onScroll: (fn) => { session._scrollFn = fn; return { dispose: () => disposed.push(['scroll']) }; },
       rows: 24, cols: 80,
-      element: null,
+      buffer: { active: { viewportY: 0 } },
+      _core: { _selectionService: { selectionEnd: [3, 2] } },
+      element: { querySelector: (sel) => (sel === '.xterm-rows' ? { getBoundingClientRect: () => ({ width: 800, height: 384 }) } : null) },
     },
   };
+  if (hub) hub.focusedPaneId = () => 'pane-1';
   fns.bindSelectionExplain(session);
   assert.equal(paneListeners.length, 1, '绑定后应有 1 个 pane scroll 监听');
   assert.equal(paneListeners[0].type, 'scroll');
+
+  // 触发有效选区 → 气泡显示且归属该会话
+  session._selFn();
+  assert.equal(bubbleClasses.has('show'), true, '有效选区应显示悬浮气泡');
+
+  // pane 滚动 → 挂起一帧 rAF(scrollFrame = 7)
+  paneListeners[0].handler();
+
+  // 清理:必须取消挂起的 rAF 并收起气泡
   fns.releaseSelectionExplain(session);
+  assert.deepEqual(disposed.filter((d) => d[0] === 'raf'), [['raf', 7]], '必须 cancelAnimationFrame(挂起的 scrollFrame)');
+  assert.equal(bubbleClasses.has('show'), false, '清理后气泡必须收起(移除 show)');
+
   assert.equal(removed.length, 1, '解绑后必须移除 pane scroll 监听');
   assert.equal(removed[0].handler, paneListeners[0].handler, '移除的必须是同一个 handler 引用');
   assert.equal(removed[0].capture, true);
