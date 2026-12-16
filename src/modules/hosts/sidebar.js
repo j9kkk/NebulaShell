@@ -7,7 +7,7 @@ import { connectHost, refreshPickers } from '../terminal.js';
 import { STAR_NOTE, filterHosts, saveUiPrefs, sortGroupsByPref, uiPrefs } from './prefs.js';
 import { hostStatus, isActiveHost, renderRailStatus } from './status.js';
 import { openHostModal } from './modal.js';
-import { setHostListRenderer } from './refresh.js';
+import { refreshHosts, setHostListRenderer } from './refresh.js';
 
 let activeSidebarGroup = '';
 

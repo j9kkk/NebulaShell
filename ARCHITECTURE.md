@@ -223,7 +223,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `DocumentFragment` 一次挂载，渲染前 `disconnect()` 暂停 `hostIndObserver`、末尾统一
    `syncHostIndicator()` 并让空态同样归零（消除重绘 childList 触发的二次量测与残留指示条）；
    `#host-search`、`#hl-search`、`#snippet-search` 输入边界加 120ms 防抖（`entry/host-search.js`、
-   `host-library.js`、`snippets.js`），清空/回车立即刷新。
+   `host-library/view.js`、`snippets.js`），清空/回车立即刷新。
    测试：`host-modal-v2` / `host-group-strip` / `e2e/host_cloud_ux` 手写 loader 改用
    `vm-module-loader` 递归加载真实子模块（域外 stub 不变）；`group-order` 直读 `hosts/prefs.js`；
    `v0181-ui-followups` 源码断言指向 `hosts/fingerprints.js`；`host-library-behavior` 推进假定时器
@@ -261,6 +261,21 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `tests/ai-perf.test.mjs` 8 例覆盖流式代码块复用/逐前缀一致性、真实 `ai.js` 运行时
    `setAiBody` 增量 DOM 与全量一致、Token/抽屉搜索防抖与浮层隐藏跳过/打开补刷。
    前端全量门禁 1,228/1,228 通过。
+
+15. **`host-library/` 目录模块 + 全仓漏导入静态守卫（Batch 4 收尾已完成）**：`src/modules/host-library.js`
+   （1,006 行）拆为 146 行薄门面 + `host-library/{state,view,editing,actions}.js`（最大 `view.js` 421 行）：
+   `state.js` 共享选中/活动分组/搜索词/拖拽时间戳/原地编辑会话与 `groupModel` / `validateGroupName` /
+   `filterRows` 派生；`view.js` 分组左栏、主机表格、空态与批量条渲染及搜索防抖；`editing.js` 分组原地
+   新建/重命名/删除状态机；`actions.js` 行/分组拖拽排序、批量移动/删除/打标签与星标。`openHostLibrary` /
+   `bindHostLibrary` 两个导出签名不变，子模块依赖单向，渲染与编辑入口由门面经
+   `configureHostLibraryEditing` / `configureHostLibraryActions` 注入回调（editing/actions 不反向 import
+   view，避免成环）。同时修复 Batch 3C-2 拆分遗留缺陷：`hosts/sidebar.js` 的 `cloneThis` / `delThis`
+   调用 `refreshHosts` 却未从 `./refresh.js` 导入（全量 E2E T7「克隆主机」超时的根因），补齐具名导入并在
+   `tests/hosts-split-perf.test.mjs` 新增侧栏右键克隆/删除的刷新链路用例；新增
+   `tests/helpers/js-free-identifiers.mjs`（轻量词法作用域扫描）与 `tests/no-undefined-imports.test.mjs`，
+   对 `src/modules/**` + `src/shared/**` 做自由标识符扫描，要求全部未声明引用命中显式浏览器/内建全局
+   白名单，杜绝拆分子模块漏 import 在运行时抛 `ReferenceError` 的同类回归。全仓 `src/` 非测试
+   `.js`/`.css` 已无 >1,000 行文件（最大 834 行）。前端全量门禁 1,232/1,232 通过。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
