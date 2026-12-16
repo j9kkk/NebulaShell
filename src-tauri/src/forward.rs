@@ -37,10 +37,18 @@ pub struct ForwardService {
 }
 
 /// 单条转发规则下所有活跃连接的任务句柄表；连接自然结束时自摘除。
+/// `closed` 与 `handles` 同锁：`cancel_all` 置位后 `spawn_tracked` 直接拒绝新连接，
+/// 且 `insert` 严格先于连接任务内 `ConnGuard::drop` 的 `remove`，杜绝孤儿句柄泄漏。
 #[derive(Default)]
 struct ConnTracker {
     next: std::sync::atomic::AtomicU64,
-    handles: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    state: Mutex<ConnState>,
+}
+
+#[derive(Default)]
+struct ConnState {
+    closed: bool,
+    handles: HashMap<u64, tokio::task::AbortHandle>,
 }
 
 struct ConnGuard {
@@ -50,7 +58,7 @@ struct ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.tracker.handles.lock().unwrap().remove(&self.id);
+        self.tracker.state.lock().unwrap().handles.remove(&self.id);
     }
 }
 
@@ -59,6 +67,10 @@ impl ConnTracker {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tracker = self.clone();
         let handle = tokio::spawn(async move {
@@ -68,22 +80,14 @@ impl ConnTracker {
             };
             fut.await;
         });
-        if !handle.is_finished() {
-            self.handles
-                .lock()
-                .unwrap()
-                .insert(id, handle.abort_handle());
-        }
+        state.handles.insert(id, handle.abort_handle());
     }
 
     fn cancel_all(&self) {
         let handles: Vec<tokio::task::AbortHandle> = {
-            self.handles
-                .lock()
-                .unwrap()
-                .drain()
-                .map(|(_, h)| h)
-                .collect()
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.handles.drain().map(|(_, h)| h).collect()
         };
         for h in handles {
             h.abort();
@@ -92,7 +96,7 @@ impl ConnTracker {
 
     #[cfg(test)]
     fn active(&self) -> usize {
-        self.handles.lock().unwrap().len()
+        self.state.lock().unwrap().handles.len()
     }
 }
 
@@ -457,13 +461,16 @@ impl ForwardService {
         _ssh: Arc<crate::ssh::SshService>,
         rule_id: &str,
     ) -> bool {
-        if let Some(conns) = self.conns.lock().unwrap().remove(rule_id) {
-            conns.cancel_all();
-        }
         let entry = self.running.lock().unwrap().remove(rule_id);
+        let conns = self.conns.lock().unwrap().remove(rule_id);
         match entry {
             Some(e) => {
+                // 先停监听循环，再置 closed 并取消既有连接：abort 后循环若仍抢到
+                // spawn_tracked，也会落入本次 cancel_all 的 drain 被一并终止。
                 e.task.abort();
+                if let Some(conns) = conns {
+                    conns.cancel_all();
+                }
                 if e.kind == 'R' {
                     self.remote_targets
                         .lock()
@@ -476,7 +483,12 @@ impl ForwardService {
                 emit_state(app, rule_id, false, e.bound_port);
                 true
             }
-            None => false,
+            None => {
+                if let Some(conns) = conns {
+                    conns.cancel_all();
+                }
+                false
+            }
         }
     }
 
@@ -634,5 +646,42 @@ mod connection_cleanup_tests {
         assert!(!service.running.lock().unwrap().contains_key("rule-d"));
         assert!(!service.conns.lock().unwrap().contains_key("rule-d"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancel_all_rejects_new_connections() {
+        let tracker = Arc::new(ConnTracker::default());
+        tracker.spawn_tracked(std::future::pending::<()>());
+        assert_eq!(tracker.active(), 1);
+        tracker.cancel_all();
+        assert_eq!(tracker.active(), 0);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tracker.spawn_tracked(async move {
+            let _ = tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(rx.await.is_err(), "closed tracker 必须拒绝并丢弃新连接任务");
+        assert_eq!(tracker.active(), 0);
+        assert!(tracker.state.lock().unwrap().closed);
+    }
+
+    #[tokio::test]
+    async fn finished_connection_is_removed_automatically() {
+        let tracker = Arc::new(ConnTracker::default());
+        for _ in 0..64 {
+            tracker.spawn_tracked(async {});
+        }
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while tracker.active() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "连接自然结束后必须自动摘除句柄，残留={}",
+            tracker.active()
+        );
     }
 }

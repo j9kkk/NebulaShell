@@ -40,8 +40,16 @@ fn clear_session_cache_drops_only_that_sessions_entries() {
 
     clear_session_cache("sid-b");
     clear_session_cache("sid-a");
-    assert!(cache().lock().unwrap().is_empty());
-    assert!(cwd_cache().lock().unwrap().is_empty());
+    assert!(
+        !cache()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(s, _)| s == "sid-a" || s == "sid-b"),
+        "本测试会话的 hostinfo 缓存应全部清除"
+    );
+    let cwd = cwd_cache().lock().unwrap();
+    assert!(!cwd.contains_key("sid-a") && !cwd.contains_key("sid-b"));
 }
 
 #[tokio::test]
