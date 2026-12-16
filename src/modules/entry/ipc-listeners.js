@@ -1,9 +1,8 @@
 // 入口:主进程 IPC 监听、全局键盘快捷键、AI 流式回传与监控刷新调度。
 import { $, api, bindMenuButton, copyText, hasOpenModal, state, toast } from '../core.js';
 import { isDocumentSelectAll, isEditableTarget } from '../interaction.js';
-import { createSequenceFilter } from '../../shared/term-text.js';
 import { executeCommand } from '../commands.js';
-import { activateSessionById, activateTab, bindSelectionExplain, closeTermSearch, firstPaint, handleSessionStatus, openLogFolder, toggleSessionRecord, updateStatusbar, updateTab } from '../terminal.js';
+import { activateSessionById, activateTab, bindSelectionExplain, closeTermSearch, enqueueSshData, flushSshData, handleSessionStatus, openLogFolder, toggleSessionRecord, updateStatusbar, updateTab } from '../terminal.js';
 import { aiFinishHolder, aiMarkNewContent, aiSealThinking, aiShowThinking, aiStickScroll, aiTouchRequest, appendToThreadView, clearBubbleState, closeAiDrawer, cycleAiReasoningEffort, findRequestHolder, flushThinking, markBubbleStreaming, newAiThread, openDrawerMoreMenu, openDrawerFilterMenu, renderAiDrawer, requestBatchDelete, setAiBody, setAiDrawerFilter, setBatchMode, activeAiThread, toggleAiDrawer } from '../ai.js';
 import { referenceMetricsForHost } from '../ai-reference.js';
 import { routeToolOutput } from '../ai-agent-ui.js';
@@ -169,21 +168,9 @@ function scheduleMonitorRefresh() {
   window.nebula.on('ssh:data', ({ sessionId, data }) => {
     const s = state.sessions.get(sessionId);
     if (!s) return;
-    // term.write 是异步的:数据先入队、稍后解析绘制。首个数据块用回调在
-    // "已解析并绘制"之后做一次尺寸重算,修正 open() 期间过早缓存的行几何。
-    s.term.write(data);
-    if (s.pendingFirstPaint) {
-      s.pendingFirstPaint = false;
-      firstPaint(s);
-    }
-    // AI 诊断素材:只累积"最后一次命令提交之后"的输出,留尾部(报错通常在末尾)。
-    // 采集窗口由 terminal.js 的 onData 在每次回车提交时重开。
-    // 先过序列过滤器:内联图片的 base64 动辄数十万字符,直接累积会把 6000 字符
-    // 的窗口全部灌满,真正的报错反而被挤出去。
-    if (s.collectOutput) {
-      s.seqFilter ||= createSequenceFilter();
-      s.lastOutput = ((s.lastOutput || '') + s.seqFilter.push(data)).slice(-6000);
-    }
+    // 高频 ssh:data 按会话微批合帧后写入(严格 FIFO),见 terminal/session.js:
+    // term.write 是异步的,合帧能省掉逐包解析/重排;首个数据块由 flush 回调做首帧重算。
+    enqueueSshData(s, data);
   });
   window.nebula.on('ssh:status', (payload) => {
     const { sessionId, state: st, label } = payload;
@@ -192,7 +179,10 @@ function scheduleMonitorRefresh() {
     // 弹框行、胶囊、底栏就地变成「已断开 + 重连」，用户自己决定重连还是移出。
     if (handleLinkSessionStatus(payload)) return;
     const s = state.sessions.get(sessionId);
-    if (!s || !handleSessionStatus(payload)) return;
+    if (!s) return;
+    // 断开前把积压的数据立即冲刷掉,别让最后一段输出(通常是断因)丢在队列里。
+    if (st !== 'connected') flushSshData(s);
+    if (!handleSessionStatus(payload)) return;
     if (label) { s.label = label; updateTab(s); }
     if (st !== 'connected') {
       state.metrics.delete(sessionId);

@@ -3,9 +3,8 @@
 // Run: node --experimental-vm-modules --test tests/tab-list.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { createFakeDom, loadModule } from './helpers/vm-module-loader.mjs';
 
 function classSet(initial = '') {
   const set = new Set(initial.split(/\s+/).filter(Boolean));
@@ -68,24 +67,15 @@ function tabStub(id, title) {
   };
 }
 
-async function fixture() {
+async function fixture({ realDom = false } = {}) {
+  const fakeDom = realDom ? createFakeDom() : null;
   const state = { tabs: new Map(), sessions: new Map(), activeTabId: null, activeId: null };
   const strip = stripStub();
   const button = buttonStub();
   const welcome = { classList: classSet() };
   const captured = {};
-  const context = vm.createContext({
-    console, crypto: webcrypto, performance: { now: () => 0 },
-    window: {}, navigator: {},
-    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-    document: { querySelector: () => null, createElement: () => ({}), addEventListener() {}, dispatchEvent() {} },
-    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
-  });
-  const synthetic = (exports) => new vm.SyntheticModule(
-    Object.keys(exports),
-    function () { for (const [name, value] of Object.entries(exports)) this.setExport(name, value); },
-    { context },
-  );
+  const resizeObservers = [];
+  const mutationObservers = [];
   const noop = () => {};
   const asyncNoop = async () => ({});
   const theme = {
@@ -115,52 +105,60 @@ async function fixture() {
     stripFpMark: (x) => x,
     toast: noop,
   };
-  const modules = new Map([
-    ['./core.js', synthetic(core)],
-    ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
-    ['../shared/menu-spec.js', synthetic({ ctxSections: (sections) => sections.flat() })],
-    ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: () => '', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
-    ['./keymap.js', synthetic({ accelOf: () => '', appShortcutOf: () => false, matchAction: () => false })],
-    ['./commands.js', synthetic({ bindCommandButton: noop, commandMenuItem: () => ({}), refreshCommandStates: noop })],
-    ['./terminal-layout.js', synthetic({ DIVIDER_SIZE: 6, layoutMinSize: () => 0, paneCapacity: () => 4, paneMinSize: () => 0, planGrid: () => ({}) })],
-    ['./split-layout-renderer.js', synthetic({ renderSplitTree: noop, replaceLayoutContent: noop })],
-    ['./terminal-workspace.js', synthetic({ planWorkspace: () => ({}), renderWorkspaceTree: noop, syncWorkspaceChrome: noop, tabMinimum: () => 0, workspaceSignature: () => '' })],
-    ['./hosts.js', synthetic({ escapeHtml: (x) => x, groupOf: () => '', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
-    ['../shared/palette-match.js', synthetic({ rankItems: (items) => items })],
-    ['./monitor.js', synthetic({ dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop })],
-    ['./sftp.js', synthetic({ buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({}), syncFilePanesForSession: noop, syncFilePaneTerminalEntries: noop, syncFilePaneTerminalEntry: noop })],
-    ['./rdp.js', synthetic({
+  const stubs = {
+    'src/modules/core.js': core,
+    'src/shared/icons.js': { icon: () => '<svg></svg>' },
+    'src/shared/menu-spec.js': { ctxSections: (sections) => sections.flat() },
+    'src/shared/host-util.js': { PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: () => '', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) },
+    'src/modules/keymap.js': { accelOf: () => '', appShortcutOf: () => false, matchAction: () => false },
+    'src/modules/commands.js': { bindCommandButton: noop, commandMenuItem: () => ({}), refreshCommandStates: noop },
+    'src/modules/terminal-layout.js': { DIVIDER_SIZE: 6, layoutMinSize: () => 0, paneCapacity: () => 4, paneMinSize: () => 0, planGrid: () => ({}) },
+    'src/modules/split-layout-renderer.js': { renderSplitTree: noop, replaceLayoutContent: noop },
+    'src/modules/terminal-workspace.js': { planWorkspace: () => ({}), renderWorkspaceTree: noop, syncWorkspaceChrome: noop, tabMinimum: () => 0, workspaceSignature: () => '' },
+    'src/shared/palette-match.js': { rankItems: (items) => items },
+    'src/modules/monitor.js': { dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop },
+    'src/modules/sftp.js': { buildFilePane: noop, initFilePane: asyncNoop, createFilePaneState: () => ({ fileStateSentinel: 'from-sftp' }), syncFilePanesForSession: noop, syncFilePaneTerminalEntries: noop, syncFilePaneTerminalEntry: noop },
+    'src/modules/rdp.js': {
       RDP_COMBOS: [], activeRdpPane: () => null, buildRdpPane: noop, connectRdpPane: noop,
       createRdpPaneState: () => ({}), disposeRdpPane: noop, rdpPanesIn: () => [], reconnectRdpPane: noop,
       renderRdpOverlay: noop, sendRdpCombo: noop, setRdpReadOnly: noop, updateRdpStatusbar: noop,
-    })],
-    ['./vnc.js', synthetic({
+    },
+    'src/modules/vnc.js': {
       MAC_VNC_SHORTCUTS: [], activeVncPane: () => null, buildVncPane: noop, connectVncPane: noop,
       createVncPaneState: () => ({}), disposeVncPane: noop, sendVncShortcut: noop, setVncReadOnly: noop,
       updateVncStatusbar: noop, vncPanesIn: () => [],
-    })],
-    ['./file-transfer.js', synthetic({ confirmTransferInterrupt: async () => true, revealLocalPath: async () => true })],
-    ['./cast-player.js', synthetic({ openCastPlayer: noop })],
-    ['../shared/format.js', synthetic({ fmtSize: () => '' })],
-    ['../shared/cmdline.js', synthetic({ appendTrusted: noop, createLine: () => '', feed: noop, firstCommandLine: () => '', resetLine: noop })],
-    ['../shared/term-text.js', synthetic({ endsWithCommand: () => false, logicalLineEnd: () => 0, normalizeSpace: (x) => x, readCommandFromBuffer: () => '', stripTerminalNoise: (x) => x })],
-    ['../shared/term-suggest.js', synthetic({ findInlineSuggestion: () => null })],
-    ['../shared/drag.js', synthetic({ startMouseDrag: noop })],
-    ['@xterm/xterm', synthetic({ Terminal: class {} })],
-    ['@xterm/addon-fit', synthetic({ FitAddon: class {} })],
-    ['@xterm/addon-search', synthetic({ SearchAddon: class {} })],
-    ['@xterm/addon-web-links', synthetic({ WebLinksAddon: class {} })],
-    ['@xterm/addon-webgl', synthetic({ WebglAddon: class {} })],
-    ['@xterm/addon-image', synthetic({ ImageAddon: class {} })],
-    ['./theme.js', synthetic(theme)],
-  ]);
-  const terminal = new vm.SourceTextModule(
-    await readFile(new URL('../src/modules/terminal.js', import.meta.url), 'utf8'),
-    { context, identifier: 'terminal.js' },
-  );
-  await terminal.link((specifier) => modules.get(specifier));
-  await terminal.evaluate();
-  return { state, strip, button, captured, ...terminal.namespace };
+    },
+    'src/modules/file-transfer.js': { confirmTransferInterrupt: async () => true, revealLocalPath: async () => true },
+    'src/modules/cast-player.js': { openCastPlayer: noop },
+    'src/shared/format.js': { fmtSize: () => '' },
+    'src/shared/cmdline.js': { appendTrusted: noop, createLine: () => '', feed: noop, firstCommandLine: () => '', resetLine: noop },
+    'src/shared/term-text.js': { createSequenceFilter: () => ({ push: (x) => x }), endsWithCommand: () => false, logicalLineEnd: () => 0, normalizeSpace: (x) => x, readCommandFromBuffer: () => '', stripTerminalNoise: (x) => x },
+    'src/shared/term-suggest.js': { findInlineSuggestion: () => null },
+    'src/shared/drag.js': { startMouseDrag: noop },
+    '@xterm/xterm': { Terminal: class {} },
+    '@xterm/addon-fit': { FitAddon: class {} },
+    '@xterm/addon-search': { SearchAddon: class {} },
+    '@xterm/addon-web-links': { WebLinksAddon: class {} },
+    '@xterm/addon-webgl': { WebglAddon: class {} },
+    '@xterm/addon-image': { ImageAddon: class {} },
+    'src/modules/theme.js': theme,
+  };
+  const baseGlobals = fakeDom ? fakeDom.globals : {
+    window: {}, navigator: {},
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    document: { querySelector: () => null, createElement: () => ({}), addEventListener() {}, dispatchEvent() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+  };
+  const ns = await loadModule('src/modules/terminal.js', {
+    stubs,
+    globals: {
+      ...baseGlobals,
+      console, crypto: webcrypto, performance: { now: () => 0 },
+      ResizeObserver: class { constructor(cb) { this.cb = cb; this.disconnected = false; resizeObservers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
+      MutationObserver: class { constructor(cb) { this.cb = cb; this.disconnected = false; mutationObservers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
+    },
+  });
+  return { state, strip, button, captured, resizeObservers, mutationObservers, document: fakeDom ? fakeDom.document : null, ...ns };
 }
 
 test('无活动标签时 syncTabPill 归零药丸宽/位移/透明度,避免撑开空 #tabs', async () => {
@@ -284,4 +282,44 @@ test('关闭当前活动标签时保活下拉并原地返回剩余项,后备标�
   assert.equal(next[0].key, '✓');
   assert.equal(next[1].checked, false);
   assert.equal(next[1].key, undefined);
+});
+
+test('bindTabStrip 显式保存标签条观察器,重复绑定先解绑并可主动清理', async () => {
+  const { bindTabStrip, disposeTabStripObservers, resizeObservers, mutationObservers } = await fixture();
+  bindTabStrip();
+  assert.equal(resizeObservers.length, 1, '应创建 1 个 ResizeObserver');
+  assert.equal(mutationObservers.length, 1, '应创建 1 个 MutationObserver');
+  bindTabStrip();
+  assert.equal(resizeObservers.length, 2, '重复绑定会新建观察器');
+  assert.equal(resizeObservers[0].disconnected, true, '重复绑定必须先解绑旧 ResizeObserver');
+  assert.equal(mutationObservers[0].disconnected, true, '重复绑定必须先解绑旧 MutationObserver');
+  disposeTabStripObservers();
+  assert.equal(resizeObservers[1].disconnected, true, 'dispose 必须解绑当前 ResizeObserver');
+  assert.equal(mutationObservers[1].disconnected, true, 'dispose 必须解绑当前 MutationObserver');
+});
+
+// Batch 4A 拆分回归:split.js 从 sftp.js 拆出后必须显式导入 createFilePaneState,
+// 否则 addFilePane() 运行时抛 ReferenceError(生产点「新增文件分屏」直接崩)。
+// 用真实门面 + 真实 DOM 桩调用一次,验证返回 kind:'file' 窗格、状态来自 sftp 导入。
+test('addFilePane 用真实门面创建 kind:file 窗格,createFilePaneState 已正确导入', async () => {
+  const h = await fixture({ realDom: true });
+  h.state.paneSeq = 0;
+  const tab = {
+    id: 'tab-1', panes: new Map(), layout: null, activePaneId: null, sessionId: 's1',
+    el: h.document.createElement('div'),
+  };
+  h.state.tabs.set('tab-1', tab);
+  h.state.sessions.set('s1', { sessionId: 's1', tabId: 'tab-1', status: 'connected' });
+  h.state.activeTabId = null;
+
+  const pane = h.addFilePane('tab-1');
+
+  assert.ok(pane, 'addFilePane 必须返回窗格,而不是抛 ReferenceError');
+  assert.equal(pane.kind, 'file', '新增的是文件分屏窗格');
+  assert.equal(pane.fileStateSentinel, 'from-sftp', '窗格状态来自 sftp.createFilePaneState —— 导入已接通');
+  assert.equal(tab.panes.get(pane.id), pane, '窗格已登记到标签');
+  assert.equal(tab.layout.type, 'leaf', '首个文件分屏建为布局树叶子');
+  assert.equal(tab.layout.paneId, pane.id);
+  assert.ok(pane.el, '窗格 DOM 已创建');
+  assert.equal(tab.activePaneId, pane.id, '新增后成为活动窗格');
 });

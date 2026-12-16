@@ -256,6 +256,8 @@ function makeEntryStubs(ctx) {
     updateTab: record('updateTab', noop),
     syncFilePanesForSession: record('syncFilePanesForSession', noop),
     firstPaint: record('firstPaint', noop),
+    enqueueSshData: record('enqueueSshData', noop),
+    flushSshData: record('flushSshData', noop),
     updateStatusbar: record('updateStatusbar', noop),
     leafCount: () => 1,
     maxPaneCapacity: () => 4,
@@ -441,7 +443,7 @@ async function makeEntryEnv() {
   const timers = fakeTimers();
   const calls = {
     api: [], askConfirm: [], toast: [], handleSessionStatus: [], updateTab: [], syncFilePanesForSession: [],
-    firstPaint: [], renderMonitorBar: [], renderMonitorDrawer: [], recordSessionMetrics: [], routeProgress: [],
+    firstPaint: [], enqueueSshData: [], flushSshData: [], renderMonitorBar: [], renderMonitorDrawer: [], recordSessionMetrics: [], routeProgress: [],
     aiTouchRequest: [], findRequestHolder: [], aiFinishHolder: [], clearBubbleState: [], setAiBody: [],
     aiShowThinking: [], aiSealThinking: [], aiMarkNewContent: [], aiStickScroll: [], flushThinking: [],
     markBubbleStreaming: [], routeToolOutput: [], refreshAgentHostBar: [], setLinkLatency: [],

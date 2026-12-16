@@ -1,10 +1,10 @@
-// Focused controller tests execute the actual module with platform/DOM/xterm adapters.
-// No browser, npm test runner or SSH host is needed.
+// 终端控制器单测:用 vm-module-loader 直接加载真实的 terminal.js 门面及其
+// ./terminal/* 子模块,只把外部边界(core/xterm/DOM/monitor/sftp/rdp/vnc 等)注入
+// 为 stub。跨子模块调用统一走 terminal/hub.js 调用表,测试通过覆盖表项注入替身
+// (等价于拆分前直接改写模块内函数的做法),不对任何既有用例做弱化。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
-import { webcrypto } from 'node:crypto';
+import { loadModule } from '../../tests/helpers/vm-module-loader.mjs';
 import * as layout from './terminal-layout.js';
 import { parseFpError, stripFpMark } from './core.js';
 import * as cmdline from '../shared/cmdline.js';
@@ -14,12 +14,7 @@ import * as fmt from '../shared/format.js';
 import * as theme from './theme.js';
 import xtermPkg from '@xterm/xterm';
 
-const moduleSource = (await readFile(new URL('./terminal.js', import.meta.url), 'utf8'))
-  .replace(/^import .*;\n/gm, '')
-  .replace(/^export \{[^}]+\};\n/gm, '');
-const source = moduleSource.replace(/\bexport /g, '');
-
-function harness({ renderStatusbar = false, terminal = null, clock = null, stubLog = true } = {}) {
+async function harness({ renderStatusbar = false, terminal = null, clock = null, stubLog = true } = {}) {
   const calls = [], timers = new Map(), notices = [], closedTabs = [], confirmations = [], elements = new Map(), reveals = [], drawerRenders = [];
   let timerSeq = 0, modal = false, password = 'quick-secret', confirm = false, implementation = async () => ({});
   const element = (selector) => {
@@ -91,90 +86,94 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     input() { throw new Error('command blocks must not use input'); }
   }
   class Addon { fit() {} onContextLoss() {} }
-  const context = vm.createContext({
-    ...layout, ...cmdline, feedLine: cmdline.feed, ...termText, ...termSuggest, ...fmt, ...theme,
-    termTheme: (k) => theme.termTheme(k, state),
-    applyTheme: (k) => theme.applyTheme(k, state),
-    state, crypto: webcrypto, console, Terminal: terminal || Terminal,
+  const buildFilePaneCalls = [], disposedDesktop = [];
+  const stubs = {
+    'src/modules/core.js': {
+      state, activeTab: () => state.tabs.get(state.activeTabId),
+      $: (selector) => selector === '#layout-root'
+        ? { clientWidth: 1300, clientHeight: 555, style: {}, appendChild() {}, classList: { add() {}, remove() {}, toggle() {} } }
+        : element(selector),
+      api: async (name, payload) => { calls.push({ name, payload }); return implementation(name, payload); },
+      hasOpenModal: () => modal, isAppModifier: (event) => !!event.metaKey,
+      parseFpError, stripFpMark, toast: (...args) => notices.push(args),
+      askPrompt: async () => password,
+      askConfirm: async (message, options) => { confirmations.push({ message, options }); return confirm; },
+      copyText: (t) => t, bindMenuButton() {}, closeCtxMenu() {}, closeModal() {}, openModal() {}, showCtxMenu() {}, openExternalLink() {},
+    },
+    'src/shared/icons.js': { icon: () => '' },
+    'src/shared/menu-spec.js': { ctxSections: () => [] },
+    'src/modules/keymap.js': { accelOf: () => '', appShortcutOf: () => false, matchAction: () => false },
+    'src/modules/commands.js': { bindCommandButton() {}, commandMenuItem: () => null, refreshCommandStates() {} },
+    'src/modules/split-layout-renderer.js': { renderSplitTree: () => null, replaceLayoutContent() {} },
+    'src/modules/terminal-workspace.js': { planWorkspace: () => null, renderWorkspaceTree() {}, syncWorkspaceChrome() {}, tabMinimum: () => 0, workspaceSignature: () => '' },
+    'src/shared/host-util.js': { escapeHtml: (s) => String(s ?? ''), groupOf: () => 'default', hostAddressLabel: (h) => `${h?.username ?? ''}@${h?.host ?? ''}:${h?.port ?? ''}` },
+    'src/shared/palette-match.js': { rankItems: (items) => items },
+    'src/modules/monitor.js': { dropSessionMetrics() {}, renderMonitorBar() {}, renderMonitorDrawer() { drawerRenders.push(state.activeId); } },
+    'src/modules/sftp.js': { buildFilePane: (paneObj) => { buildFilePaneCalls.push(!!(paneObj && paneObj.el)); }, initFilePane: async () => {}, createFilePaneState: () => ({}), syncFilePanesForSession() {}, syncFilePaneTerminalEntries() {}, syncFilePaneTerminalEntry() {} },
+    'src/modules/rdp.js': { RDP_COMBOS: [], activeRdpPane: () => null, buildRdpPane() {}, connectRdpPane: async () => {}, createRdpPaneState: () => ({}), disposeRdpPane: (paneObj) => { disposedDesktop.push(['rdp', paneObj?.id]); }, rdpPanesIn: () => [], reconnectRdpPane: async () => {}, renderRdpOverlay() {}, sendRdpCombo() {}, setRdpReadOnly() {}, updateRdpStatusbar() {} },
+    'src/modules/vnc.js': { MAC_VNC_SHORTCUTS: [], activeVncPane: () => null, buildVncPane() {}, connectVncPane: async () => {}, createVncPaneState: () => ({}), disposeVncPane: (paneObj) => { disposedDesktop.push(['vnc', paneObj?.id]); }, sendVncShortcut() {}, setVncReadOnly() {}, updateVncStatusbar() {}, vncPanesIn: () => [], reconnectVncPane: async () => {} },
+    'src/modules/file-transfer.js': { confirmTransferInterrupt: async () => true, revealLocalPath: async (path) => { reveals.push(path); return true; } },
+    'src/modules/cast-player.js': { openCastPlayer() {} },
+    'src/shared/drag.js': { startMouseDrag() {} },
+    '@xterm/xterm': { Terminal: terminal || Terminal },
+    '@xterm/addon-fit': { FitAddon: Addon },
+    '@xterm/addon-search': { SearchAddon: Addon },
+    '@xterm/addon-web-links': { WebLinksAddon: Addon },
+    '@xterm/addon-webgl': { WebglAddon: Addon },
+    '@xterm/addon-image': { ImageAddon: Addon },
+    'src/modules/theme.js': { ...theme, termTheme: (k) => theme.termTheme(k, state), applyTheme: (k) => theme.applyTheme(k, state) },
+  };
+  const globals = {
+    state, crypto: globalThis.crypto, console,
+    Terminal: terminal || Terminal, FitAddon: Addon, SearchAddon: Addon, WebLinksAddon: Addon, WebglAddon: Addon, ImageAddon: Addon,
+    window: { addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, innerWidth: 1300, innerHeight: 800 },
+    document: {
+      body: { classList: { add() {}, remove() {}, toggle() {} }, appendChild() {}, querySelector: () => null },
+      documentElement: {}, dispatchEvent() {}, addEventListener() {}, querySelector: () => null, createElement: paneElement,
+    },
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    navigator: { clipboard: { readText: async () => '' } },
     ...(clock ? { Date: class extends Date { static now() { return clock.now; } } } : {}),
-    FitAddon: Addon, SearchAddon: Addon, WebLinksAddon: Addon, WebglAddon: Addon, ImageAddon: Addon,
-    window: {}, getComputedStyle: () => ({ getPropertyValue: () => '' }),
-    api: async (name, payload) => { calls.push({ name, payload }); return implementation(name, payload); },
-    hasOpenModal: () => modal, isAppModifier: (event) => !!event.metaKey,
-    activeTab: () => state.tabs.get(state.activeTabId),
-    $: (selector) => selector === '#layout-root' ? { clientWidth: 1300, clientHeight: 555 } : element(selector),
-    document: { dispatchEvent() {}, documentElement: {}, createElement: paneElement }, CustomEvent: class { constructor(type) { this.type = type; } },
-    renderStatusbar,
-    askPrompt: async () => password,
-    askConfirm: async (message, options) => { confirmations.push({ message, options }); return confirm; },
-    parseFpError, stripFpMark,
-    toast: (...args) => notices.push(args),
-    renderMonitorBar() {},
-    renderMonitorDrawer() { drawerRenders.push(state.activeId); },
-    dropSessionMetrics() {},
-    refreshCommandStates() {},
-    revealLocalPath: async (path) => { reveals.push(path); return true; },
     setTimeout: (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; },
     clearTimeout: (id) => timers.delete(id),
     setInterval: () => ++timerSeq, clearInterval() {},
+  };
+  let hub, statusNs, inlineNs;
+  const ns = await loadModule('src/modules/terminal.js', {
+    stubs, globals,
+    onModule: (resolved, mod) => {
+      if (resolved === 'src/modules/terminal/hub.js') hub = mod.hub;
+      else if (resolved === 'src/modules/terminal/status.js') statusNs = mod;
+      else if (resolved === 'src/modules/terminal/inline.js') inlineNs = mod;
+    },
   });
-  vm.runInContext(source + `
-    updateTab = () => {};
-    updateStatusbar = renderStatusbar ? updateStatusbar : () => {};
-    refreshBroadcast = () => {};
-    scheduleResizeSync = () => {};
-    ${stubLog ? 'stopLogIfActive = () => {};' : 'void stopSessionLog;'}
-    closeTab = (id) => closedTabs.push(id);
-    createTab = () => state.tabs.get('tab-a');
-    const createInputSession = createSession;
-    createSession = (host) => addSession(host);
-    renderLayout = () => {};
-    syncTabChrome = () => {};
-    updateWelcome = () => {};
-    closeCtxMenu = () => {};
-    closeSnippetMenu = () => {};
-    // 键盘/只读路径依赖的跨模块函数:这些用例只走 Ghost Text 的相关分支。
-    appShortcutOf = () => false;
-    matchAction = () => false;
-    activeRdpPane = () => null;
-    setRdpReadOnly = () => {};
-    activeVncPane = () => null;
-    setVncReadOnly = () => {};
-    vncPanesIn = () => [];
-    MAC_VNC_SHORTCUTS = [];
-    createVncPaneState = () => ({});
-    buildVncPane = () => {};
-    connectVncPane = async () => {};
-    disposeVncPane = (paneObj) => { globalThis.__disposedDesktop.push(['vnc', paneObj?.id]); };
-    disposeRdpPane = (paneObj) => { globalThis.__disposedDesktop.push(['rdp', paneObj?.id]); };
-    globalThis.__disposedDesktop = [];
-    reconnectVncPane = async () => {};
-    updateVncStatusbar = () => {};
-    sendVncShortcut = () => {};
-    followFilePanel = () => {};
-    dropSessionView = () => {};
-    syncActiveSessionView = () => {};
-    syncFilePanesForSession = () => {};
-    syncFilePaneTerminalEntry = () => {};
-    syncFilePaneTerminalEntries = () => {};
-    const realMakePaneEl = makePaneEl;
-    globalThis.__buildFilePaneCalls = [];
-    buildFilePane = (paneObj) => { globalThis.__buildFilePaneCalls.push(!!(paneObj && paneObj.el)); };
-    initFilePane = async () => {};
-    createFilePaneState = () => ({});
-    confirmTransferInterrupt = async () => true;
-    ${stubLog ? 'loadSessionLogState = () => {};' : 'void loadSessionLogState;'}
-    makePaneEl = paneElement;
-    appendPaneButtons = () => {};
-    globalThis.subject = {writeSessionInput, disconnectSession, reconnectSession, runSessionConnection, makePaneEl: realMakePaneEl,
-      scheduleReconnect, handleSessionStatus, writableBroadcastSessions, quickConnect, splitActive,
-      isRetryableNetworkError, closeActivePane, syncPaneButtons, visibleSessions, fitActive, updateStatusbar,
-      syncPaneStatusBanner, syncAllPaneStatusBanners, disconnectReasonSummary, isPrivateHost, syncSessionDiag,
-      getCommandBlockTarget, commandBlockTargetStatus, submitCommandBlock, feedTrusted,
-      activateSession, activatePane, activateTab, openTerminalPane, togglePaneZoom, setActiveTabId, closeSession, createInputSession,
-      consumeCommandKeys, setAltScreen, toggleSessionRecord, stopSessionLog, openLogFolder,
-      toggleReadonly, clearActiveTerm, refreshInlineSuggest};
-  `, Object.assign(context, { closedTabs, addSession, paneElement }));
+  // 跨子模块调用替身:与拆分前直接在模块内改写函数等价
+  Object.assign(hub, {
+    updateTab: () => {},
+    updateStatusbar: renderStatusbar ? hub.updateStatusbar : () => {},
+    refreshBroadcast: () => {},
+    scheduleResizeSync: () => {},
+    closeTab: (id) => closedTabs.push(id),
+    createTab: () => state.tabs.get('tab-a'),
+    renderLayout: () => {},
+    syncTabChrome: () => {},
+    updateWelcome: () => {},
+    appShortcutOf: () => false,
+    matchAction: () => false,
+    createSession: (host) => addSession(host),
+    makePaneEl: paneElement,
+    appendPaneButtons: () => {},
+  });
+  if (stubLog) Object.assign(hub, { loadSessionLogState: () => {}, stopLogIfActive: () => {} });
+  const subject = {
+    ...ns,
+    createInputSession: ns.createSession,
+    // 拆分后仍是域内实现、但不由门面导出的函数,测试按模块命名空间取真实实现
+    runSessionConnection: statusNs.runSessionConnection,
+    consumeCommandKeys: inlineNs.consumeCommandKeys,
+    setAltScreen: inlineNs.setAltScreen,
+  };
   function addSession(host = { id: 'host-a', host: 'example.invalid', username: 'root', port: 22 }) {
     const s = {
       sessionId: `session-${state.sessions.size}`, host, term: new Terminal(), pane: paneElement(),
@@ -189,10 +188,10 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
     tab.layout = tab.layout ? { type: 'h', a: tab.layout, b: leaf } : leaf;
     return s;
   }
-  return { ...context.subject, state, tab, calls, timers, notices, closedTabs, confirmations, elements, reveals, addSession, paneElement,
+  return { ...subject, state, tab, calls, timers, notices, closedTabs, confirmations, elements, reveals, addSession, paneElement,
     drawerRenders,
-    __buildFilePaneCalls: context.__buildFilePaneCalls,
-    disposedDesktop: context.__disposedDesktop,
+    __buildFilePaneCalls: buildFilePaneCalls,
+    disposedDesktop: disposedDesktop,
     setModal: (value) => modal = value, setPassword: (value) => password = value,
     setConfirm: (value) => confirm = value,
     setAPI: (fn) => implementation = fn,
@@ -201,7 +200,7 @@ function harness({ renderStatusbar = false, terminal = null, clock = null, stubL
 }
 
 test('write helper returns boolean and blocks readonly, connecting, modal and removed sessions', async () => {
-  const h = harness(), s = h.addSession();
+  const h = await harness(), s = h.addSession();
   for (const status of ['connecting', 'disconnected', 'error', 'exited']) {
     s.status = status; assert.equal(await h.writeSessionInput(s.sessionId, 'x'), false);
   }
@@ -220,7 +219,7 @@ test('write helper returns boolean and blocks readonly, connecting, modal and re
 });
 
 test('in-place reconnect keeps session, terminal, pane and tab identity', async () => {
-  const h = harness(), s = h.addSession();
+  const h = await harness(), s = h.addSession();
   const term = s.term, pane = s.pane, tab = h.tab;
   assert.equal(await h.reconnectSession(s.sessionId), true);
   assert.equal(h.state.sessions.get(s.sessionId), s);
@@ -231,7 +230,7 @@ test('in-place reconnect keeps session, terminal, pane and tab identity', async 
 });
 
 test('late connect completion after cancellation never runs initcmd or revives the session', async () => {
-  const h = harness(), s = h.addSession();
+  const h = await harness(), s = h.addSession();
   s.host.initcmd = 'danger-command';
   let resolve;
   h.setAPI((name) => name === 'ssh:connect' ? new Promise((r) => resolve = r) : Promise.resolve({}));
@@ -247,7 +246,7 @@ test('late connect completion after cancellation never runs initcmd or revives t
 
 test('removed session ignores late success and late failures', async () => {
   for (const fail of [false, true]) {
-    const h = harness(), s = h.addSession();
+    const h = await harness(), s = h.addSession();
     let settle;
     h.setAPI(() => new Promise((resolve, reject) => { settle = () => fail ? reject(new Error('network')) : resolve({}); }));
     const promise = h.runSessionConnection(s);
@@ -258,7 +257,7 @@ test('removed session ignores late success and late failures', async () => {
 });
 
 test('quick credentials are prompted before session creation and payload has frontend sessionId', async () => {
-  const h = harness();
+  const h = await harness();
   const s = await h.quickConnect({ username: 'tester', host: 'example.invalid', port: 2222 });
   const call = h.calls.find((c) => c.name === 'ssh:connectQuick');
   assert.equal(call.payload.host.password, 'quick-secret');
@@ -270,13 +269,13 @@ test('quick credentials are prompted before session creation and payload has fro
 });
 
 test('quick password cancellation leaves no pane/session/connection', async () => {
-  const h = harness(); h.setPassword(null);
+  const h = await harness(); h.setPassword(null);
   assert.equal(await h.quickConnect({ host: 'example.invalid', username: 'root', port: 22 }), null);
   assert.equal(h.state.sessions.size, 0); assert.equal(h.calls.length, 0);
 });
 
 test('initial failure, credentials and fingerprints never auto-retry', async () => {
-  const h = harness(), s = h.addSession();
+  const h = await harness(), s = h.addSession();
   assert.equal(h.scheduleReconnect(s.sessionId, 'network connection reset'), false);
   s.everConnected = true;
   for (const why of ['All configured authentication methods failed', '私钥解析失败', '未配置密码', 'unknown key', '[NB-FP key|old|new]', 'cancelled']) {
@@ -285,8 +284,8 @@ test('initial failure, credentials and fingerprints never auto-retry', async () 
   assert.equal(h.timers.size, 0);
 });
 
-test('status events and redraws hide fingerprint markers without altering trust metadata', () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+test('status events and redraws hide fingerprint markers without altering trust metadata', async () => {
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   const raw = '跳板 bastion 失败: SSH 主机指纹不一致 [NB-FP example.invalid:22|SHA256:old|SHA256:new]';
   s.everConnected = true;
   for (const status of ['error', 'disconnected', 'exited']) {
@@ -315,7 +314,7 @@ test('status events and redraws hide fingerprint markers without altering trust 
 
 test('fingerprint connection failure has clean status/dialog/toasts and retains explicit retrust metadata', async () => {
   for (const approve of [false, true]) {
-    const h = harness({ renderStatusbar: true }), s = h.addSession();
+    const h = await harness({ renderStatusbar: true }), s = h.addSession();
     const raw = '跳板 bastion 失败: SSH 主机指纹不一致 [NB-FP example.invalid:22|SHA256:old|SHA256:new]';
     const term = s.term, pane = s.pane;
     h.setConfirm(approve);
@@ -351,7 +350,7 @@ test('fingerprint connection failure has clean status/dialog/toasts and retains 
 });
 
 test('ordinary connection failures keep human-readable status and toast prefixes', async () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   h.setAPI(async () => { throw new Error('跳板 bastion 失败: socket closed'); });
   assert.equal(await h.runSessionConnection(s), false);
   // 认不出的原因原样显示(宁可截断也不编错误的分类),原文同时进 title
@@ -362,7 +361,7 @@ test('ordinary connection failures keep human-readable status and toast prefixes
 });
 
 test('established network drop retries only 3 times at 1s, 2s, 4s', async () => {
-  const h = harness(), s = h.addSession(); s.everConnected = true;
+  const h = await harness(), s = h.addSession(); s.everConnected = true;
   h.setAPI(async () => { throw new Error('network connection reset'); });
   h.handleSessionStatus({ sessionId: s.sessionId, state: 'disconnected', reason: 'network' });
   for (const delay of [1000, 2000, 4000]) {
@@ -375,7 +374,7 @@ test('established network drop retries only 3 times at 1s, 2s, 4s', async () => 
 });
 
 test('manual disconnect cancels backoff and explicit remote shell exit does not retry', async () => {
-  const h = harness(), s = h.addSession(); s.everConnected = true;
+  const h = await harness(), s = h.addSession(); s.everConnected = true;
   h.handleSessionStatus({ sessionId: s.sessionId, state: 'exited', code: 0 });
   assert.equal(h.timers.size, 0);
   h.scheduleReconnect(s.sessionId, 'socket reset');
@@ -386,8 +385,8 @@ test('manual disconnect cancels backoff and explicit remote shell exit does not 
 
 // ---- 窗格断开横幅与回车就地重连 ----
 
-test('disconnect reason summary keeps the status bar to one readable line', () => {
-  const h = harness();
+test('disconnect reason summary keeps the status bar to one readable line', async () => {
+  const h = await harness();
   const cases = [
     ['All configured authentication methods failed', '认证失败'],
     ['Permission denied (publickey,password).', '认证失败'],
@@ -405,8 +404,8 @@ test('disconnect reason summary keeps the status bar to one readable line', () =
   for (const [why, want] of cases) assert.equal(h.disconnectReasonSummary(why), want, why);
 });
 
-test('syncSessionDiag 为后台会话维护脱敏摘要:error/connecting/connected/手动断开', () => {
-  const h = harness(), s = h.addSession();
+test('syncSessionDiag 为后台会话维护脱敏摘要:error/connecting/connected/手动断开', async () => {
+  const h = await harness(), s = h.addSession();
   // 后台会话掉线 + 指纹变更标记:摘要归类为「主机指纹已变更」,原文不得透出机读标记
   s.status = 'error';
   const fp = 'Host key verification failed [NB-FP example.invalid:22|SHA256:old|SHA256:new]';
@@ -437,7 +436,7 @@ test('syncSessionDiag 为后台会话维护脱敏摘要:error/connecting/connect
 });
 
 test('后台会话断开/取消/失败路径都重绘监控抽屉(活动会话只走状态栏)', async () => {
-  const h = harness(), active = h.addSession(), bg = h.addSession();
+  const h = await harness(), active = h.addSession(), bg = h.addSession();
   h.state.activeId = active.sessionId;
   bg.status = 'connected';
   // 手动断开后台会话
@@ -463,8 +462,8 @@ test('后台会话断开/取消/失败路径都重绘监控抽屉(活动会话�
   assert.equal(h.drawerRenders.length, mark + 1);
 });
 
-test('private host detection drives the local-network permission hint', () => {
-  const h = harness();
+test('private host detection drives the local-network permission hint', async () => {
+  const h = await harness();
   for (const host of ['192.168.31.200', '10.0.0.5', '172.16.0.1', '172.31.255.254', '127.0.0.1', 'nas', 'printer.local'])
     assert.equal(h.isPrivateHost(host), true, host);
   for (const host of ['124.221.200.38', '43.134.16.114', '172.32.0.1', 'example.com', '', 'a.example.com'])
@@ -473,8 +472,8 @@ test('private host detection drives the local-network permission hint', () => {
 
 // 活动会话由底部状态栏代言,窗格内不再挂横幅(同一句话上下相邻既重影又遮挡终端);
 // 只有分屏里用户当前没看着的窗格才亮横幅。用例统一把会话置为非活动来验证横幅本体。
-test('pane banner explains disconnect with reason and Enter hint, and clears when connected', () => {
-  const h = harness(), s = h.addSession();
+test('pane banner explains disconnect with reason and Enter hint, and clears when connected', async () => {
+  const h = await harness(), s = h.addSession();
   h.state.activeId = null; // 非活动窗格才该有横幅
   const banner = () => s.pane.querySelector('.pane-status-banner');
   s.lastError = 'socket reset [NB-FP host:22|aa|bb]';
@@ -510,8 +509,8 @@ test('pane banner explains disconnect with reason and Enter hint, and clears whe
   assert.equal(fresh.pane.querySelector('.pane-status-banner'), null, '首次连接不创建窗格横幅');
 });
 
-test('active pane never shows a banner; switching focus moves it to the pane left behind', () => {
-  const h = harness(), s = h.addSession();
+test('active pane never shows a banner; switching focus moves it to the pane left behind', async () => {
+  const h = await harness(), s = h.addSession();
   const banner = () => s.pane.querySelector('.pane-status-banner');
   s.status = 'disconnected';
   s.lastError = 'connection reset';
@@ -531,7 +530,7 @@ test('active pane never shows a banner; switching focus moves it to the pane lef
 });
 
 test('Enter on a disconnected pane reconnects in place; other input is dropped and connecting swallows Enter', async () => {
-  const h = harness();
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   h.state.activeId = s.sessionId;
   s.status = 'disconnected'; s.lastError = 'connection reset';
@@ -559,7 +558,7 @@ test('Enter on a disconnected pane reconnects in place; other input is dropped a
 });
 
 test('Enter reconnect is blocked by open modals', async () => {
-  const h = harness();
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   h.state.activeId = s.sessionId;
   s.status = 'disconnected';
@@ -569,8 +568,8 @@ test('Enter reconnect is blocked by open modals', async () => {
   assert.deepEqual(h.calls, []);
 });
 
-test('writable broadcast count excludes missing, disconnected and readonly selected targets', () => {
-  const h = harness(), writable = h.addSession(), ro = h.addSession(), connecting = h.addSession();
+test('writable broadcast count excludes missing, disconnected and readonly selected targets', async () => {
+  const h = await harness(), writable = h.addSession(), ro = h.addSession(), connecting = h.addSession();
   writable.status = 'connected'; ro.status = 'connected'; ro.readOnly = true; connecting.status = 'connecting';
   h.state.broadcast = new Set([writable.sessionId, ro.sessionId, connecting.sessionId, 'deleted']);
   assert.equal(h.writableBroadcastSessions().length, 1);
@@ -579,7 +578,7 @@ test('writable broadcast count excludes missing, disconnected and readonly selec
 });
 
 test('split rejects connecting/disconnected source and clones temporary descriptor without picker', async () => {
-  const h = harness(), s = h.addSession({ id: 'temp', quick: true, host: 'example.invalid', password: 'memory-only', port: 22 });
+  const h = await harness(), s = h.addSession({ id: 'temp', quick: true, host: 'example.invalid', password: 'memory-only', port: 22 });
   s.status = 'connecting'; h.splitActive('h');
   assert.equal(h.state.sessions.size, 1);
   s.status = 'connected';
@@ -590,8 +589,8 @@ test('split rejects connecting/disconnected source and clones temporary descript
   assert.notEqual(call.payload.sessionId, s.sessionId);
 });
 
-test('last pane close closes tab, and hidden panes are excluded from fit', () => {
-  const h = harness(), s = h.addSession();
+test('last pane close closes tab, and hidden panes are excluded from fit', async () => {
+  const h = await harness(), s = h.addSession();
   h.closeActivePane(s.paneId);
   assert.deepEqual(h.closedTabs, ['tab-a']);
   s.pane.isConnected = false;
@@ -600,7 +599,7 @@ test('last pane close closes tab, and hidden panes are excluded from fit', () =>
 });
 
 test('pre-reconnect disconnect is cancellable and duplicate reconnect is suppressed', async () => {
-  const h = harness(), s = h.addSession();
+  const h = await harness(), s = h.addSession();
   let resolve, disconnectCalls = 0;
   h.setAPI((name) => {
     if (name === 'ssh:disconnect' && ++disconnectCalls === 1) return new Promise((r) => resolve = r);
@@ -616,7 +615,7 @@ test('pre-reconnect disconnect is cancellable and duplicate reconnect is suppres
 });
 
 test('initcmd runs once across reconnect and stays output-only lifecycle input despite modal', async () => {
-  const h = harness(), s = h.addSession();
+  const h = await harness(), s = h.addSession();
   s.host.initcmd = 'setup-once'; h.setModal(true);
   assert.equal(await h.runSessionConnection(s), true);
   assert.equal(s.initcmdExecuted, true);
@@ -640,16 +639,15 @@ function rejected(result) {
 }
 
 test('command block API has the exact named ESM exports', async () => {
-  const module = new vm.SourceTextModule(moduleSource, { context: vm.createContext({}) });
-  await module.link(() => { throw new Error('imports were already adapted'); });
-  await module.evaluate();
+  // 真实门面命名空间即可证明导出面:不再从源码切片重建模块。
+  const h = await harness();
   for (const name of ['getCommandBlockTarget', 'commandBlockTargetStatus', 'submitCommandBlock']) {
-    assert.equal(typeof module.namespace[name], 'function', name);
+    assert.equal(typeof h[name], 'function', name);
   }
 });
 
-test('target captures active session identity and owner fields without any fallback', () => {
-  const h = harness(), { s, target } = connectedTarget(h);
+test('target captures active session identity and owner fields without any fallback', async () => {
+  const h = await harness(), { s, target } = connectedTarget(h);
   assert.equal(target.session, s);
   assert.equal(target.sessionId, s.sessionId);
   assert.equal(target.connectionEpoch, s.connectionEpoch);
@@ -667,8 +665,8 @@ test('target captures active session identity and owner fields without any fallb
   assert.equal(h.calls.length, 0);
 });
 
-test('target labels distinguish same-host splits by tab.panes insertion order, including empty panes', () => {
-  const h = harness(), { s: first } = connectedTarget(h);
+test('target labels distinguish same-host splits by tab.panes insertion order, including empty panes', async () => {
+  const h = await harness(), { s: first } = connectedTarget(h);
   h.tab.customTitle = '同主机分屏';
   h.tab.panes.set('empty-pane', { id: 'empty-pane', sessionId: null, el: first.pane });
   const second = h.addSession(first.host); second.status = 'connected';
@@ -708,7 +706,7 @@ test('get and submit reject disconnected, readonly, manual disconnect, modal and
     (h) => { h.state.activeTabId = 'other-tab'; },
   ];
   for (const mutate of mutations) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     mutate(h, s);
     rejected(h.getCommandBlockTarget());
     for (const execute of [true, false]) {
@@ -721,7 +719,7 @@ test('get and submit reject disconnected, readonly, manual disconnect, modal and
 });
 
 test('confirmation requires closed modal, and same-target focus alone does not invalidate it', async () => {
-  const h = harness(), { s, target } = connectedTarget(h);
+  const h = await harness(), { s, target } = connectedTarget(h);
   h.setModal(true);
   rejected(await h.submitCommandBlock(target, 'echo safe'));
   assert.equal(writes(h).length, 0);
@@ -735,7 +733,7 @@ test('confirmation requires closed modal, and same-target focus alone does not i
 
 test('switching away and back via sessions, empty panes or chrome-only tab activation invalidates confirmation', async () => {
   for (const switchTarget of ['session', 'empty-pane', 'tab']) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     h.setModal(true);
     if (switchTarget === 'session') {
       const other = h.addSession(); other.status = 'connected';
@@ -759,7 +757,7 @@ test('switching away and back via sessions, empty panes or chrome-only tab activ
 
 test('closed/replaced sessions, owners and reconnected transports cannot reuse a target', async () => {
   for (const mutation of ['close', 'replace-session', 'replace-tab', 'replace-pane', 'reconnect', 'epoch']) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     if (mutation === 'close') { h.closeSession(s.sessionId); await Promise.resolve(); await Promise.resolve(); }
     if (mutation === 'replace-session') h.state.sessions.set(s.sessionId, { ...s });
     if (mutation === 'replace-tab') h.state.tabs.set(h.tab.id, { ...h.tab });
@@ -773,7 +771,7 @@ test('closed/replaced sessions, owners and reconnected transports cannot reuse a
     rejected(await h.submitCommandBlock(target, 'echo safe'));
     assert.equal(writes(h).length, 0);
   }
-  const h = harness(), { target } = connectedTarget(h);
+  const h = await harness(), { target } = connectedTarget(h);
   for (const invalid of [null, undefined, {}, { ...target }, 'invalid']) {
     rejected(await h.submitCommandBlock(invalid, 'echo safe'));
   }
@@ -782,7 +780,7 @@ test('closed/replaced sessions, owners and reconnected transports cannot reuse a
 
 test('single-line sends exactly once to captured target, preserves whitespace and never broadcasts', async () => {
   for (const execute of [true, false]) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     const other = h.addSession(); other.status = 'connected';
     h.state.activeId = s.sessionId;
     h.state.broadcast = new Set([s.sessionId, other.sessionId]);
@@ -806,7 +804,7 @@ test('single-line sends exactly once to captured target, preserves whitespace an
 test('bracketed mode wraps single and multiline text once, normalizes LF/CRLF and appends Enter only for execute', async () => {
   for (const text of ['  echo one  ', 'echo one\necho two', '  echo one\r\n\t echo two  ', 'echo one\n\r\n', 'echo one\n', 'echo literal \\n stays single-line']) {
     for (const execute of [true, false]) {
-      const h = harness(), { s, target } = connectedTarget(h);
+      const h = await harness(), { s, target } = connectedTarget(h);
       s.term.modes.bracketedPasteMode = true;
       s.lastCmd = 'previous'; s.lastOutput = 'old output'; s.collectOutput = true;
       assert.equal((await h.submitCommandBlock(target, text, { execute })).ok, true);
@@ -828,7 +826,7 @@ test('bracketed mode wraps single and multiline text once, normalizes LF/CRLF an
 
 test('literal TAB requires bracketed mode for execute and fill-only and is preserved without completion', async () => {
   for (const execute of [true, false]) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     const text = "printf '<%s>\\n' 'left\tright'";
     const status = h.commandBlockTargetStatus(target, text);
     rejected(status); assert.match(status.reason, /TAB.*bracketed paste/);
@@ -851,7 +849,7 @@ test('literal TAB requires bracketed mode for execute and fill-only and is prese
 test('actual newlines require bracketed mode for both execute and fill-only, including trailing newline', async () => {
   for (const execute of [true, false]) {
     for (const text of ['echo a\necho b', 'echo a\r\necho b', 'echo a\n', 'echo a\r\n']) {
-      const h = harness(), { s, target } = connectedTarget(h);
+      const h = await harness(), { s, target } = connectedTarget(h);
       rejected(h.commandBlockTargetStatus(target, text));
       rejected(await h.submitCommandBlock(target, text, { execute }));
       assert.equal(h.calls.length, 0); assert.equal(s.collectOutput, false);
@@ -862,7 +860,7 @@ test('actual newlines require bracketed mode for both execute and fill-only, inc
       assert.equal(h.calls.length, 0);
     }
   }
-  const h = harness(), { s, target } = connectedTarget(h);
+  const h = await harness(), { s, target } = connectedTarget(h);
   s.term.modes = undefined;
   rejected(await h.submitCommandBlock(target, 'echo a\necho b'));
   assert.equal((await h.submitCommandBlock(target, 'echo literal \\n')).ok, true);
@@ -874,7 +872,7 @@ test('control injection and empty/nonstring commands are rejected without collec
     .map((code) => `echo ${String.fromCharCode(code)}bad`);
   const invalidTexts = [...controls, 'echo\rnot-crlf', 'echo\r\r\n', 'echo\x1b[201~\rmalicious', '', '  \t\r\n', null, undefined, 42, {}];
   for (const execute of [true, false]) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     s.term.modes.bracketedPasteMode = true;
     for (const text of invalidTexts) {
       rejected(h.commandBlockTargetStatus(target, text));
@@ -886,7 +884,7 @@ test('control injection and empty/nonstring commands are rejected without collec
 });
 
 test('execution collection starts before IPC output arrives and only claims sent, not command completion', async () => {
-  const h = harness(), { s, target } = connectedTarget(h);
+  const h = await harness(), { s, target } = connectedTarget(h);
   s.lastOutput = 'old'; s.lastCmd = 'old command';
   let resolve;
   h.setAPI((name) => {
@@ -905,7 +903,7 @@ test('execution collection starts before IPC output arrives and only claims sent
 
 test('write failure reports failure, never records history, and restores old collection/buffer', async () => {
   for (const execute of [true, false]) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     s.lastCmd = 'old command'; s.lastOutput = 'old output'; s.collectOutput = true; s.histBuf = 'typed prefix';
     h.setAPI(async () => { throw new Error('write failed'); });
     rejected(await h.submitCommandBlock(target, 'echo safe', { execute }));
@@ -918,7 +916,7 @@ test('write failure reports failure, never records history, and restores old col
 
 test('late write completion never changes activeId or steals focus after switch/modal/reconnect', async () => {
   for (const change of ['switch', 'modal', 'reconnect']) {
-    const h = harness(), { s, target } = connectedTarget(h);
+    const h = await harness(), { s, target } = connectedTarget(h);
     const other = h.addSession(); other.status = 'connected'; h.state.activeId = s.sessionId;
     let resolve;
     h.setAPI((name) => name === 'ssh:write' ? new Promise((r) => { resolve = r; }) : Promise.resolve({}));
@@ -935,7 +933,7 @@ test('late write completion never changes activeId or steals focus after switch/
 });
 
 test('fill-only integrates with manual Enter without paste framing or per-line history', async () => {
-  const h = harness();
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   s.status = 'connected'; s.term.modes.bracketedPasteMode = true;
   const target = h.getCommandBlockTarget().target;
@@ -951,7 +949,7 @@ test('fill-only integrates with manual Enter without paste framing or per-line h
 });
 
 test('manual onData preserves trimming, chunked history, collection, modal/readonly gating and broadcast', async () => {
-  const h = harness();
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   const other = h.addSession(); other.status = 'connected';
   h.state.activeId = s.sessionId; s.status = 'connected';
@@ -977,8 +975,8 @@ test('manual onData preserves trimming, chunked history, collection, modal/reado
 
 // 内联图片 addon 会让终端开始回复能力查询(DA1、XTSMGRAPHICS)。这些应答走
 // 同一条 onData:必须发往远端(对端在等),但不能喂进命令行模型。
-test('终端自动应答照常发送但不进命令历史,用户按键仍然进', () => {
-  const h = harness();
+test('终端自动应答照常发送但不进命令历史,用户按键仍然进', async () => {
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   s.status = 'connected'; h.state.activeId = s.sessionId;
   const before = writes(h).length;
@@ -1003,8 +1001,8 @@ const csiHandlers = (s, final) => s.term.parser.csi
   .filter(([id]) => id.prefix === '?' && id.final === final)
   .map(([, fn]) => fn);
 
-test('TUI 备用屏幕期间的按键不进命令采集,快捷键不再拼进下一条命令', () => {
-  const h = harness();
+test('TUI 备用屏幕期间的按键不进命令采集,快捷键不再拼进下一条命令', async () => {
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   s.status = 'connected'; h.state.activeId = s.sessionId;
   s.term.data('top\r');
@@ -1025,8 +1023,8 @@ test('TUI 备用屏幕期间的按键不进命令采集,快捷键不再拼进下
   assert.deepEqual(histories(h).map((c) => c.payload.cmd), ['top', 'llll']);
 });
 
-test('altScreen 钩子识别 47/1047 老模式与多参数组合,无关模式不触发', () => {
-  const h = harness();
+test('altScreen 钩子识别 47/1047 老模式与多参数组合,无关模式不触发', async () => {
+  const h = await harness();
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   s.status = 'connected'; h.state.activeId = s.sessionId;
   const enter = csiHandlers(s, 'h'), leave = csiHandlers(s, 'l');
@@ -1042,8 +1040,8 @@ test('altScreen 钩子识别 47/1047 老模式与多参数组合,无关模式不
   assert.equal(s.histBuf, '');
 });
 
-test('setAltScreen 幂等,仅进入备用屏幕时清 histBuf', () => {
-  const h = harness(), s = h.addSession();
+test('setAltScreen 幂等,仅进入备用屏幕时清 histBuf', async () => {
+  const h = await harness(), s = h.addSession();
   s.histBuf = 'partial';
   h.setAltScreen(s, true);
   assert.equal(s.inAltScreen, true);
@@ -1062,9 +1060,9 @@ test('setAltScreen 幂等,仅进入备用屏幕时清 histBuf', () => {
 class HeadlessTerminal extends xtermPkg.Terminal { open() {} loadAddon() {} }
 const PROMPT = 'root@h:~# ';
 
-function captureHarness() {
+async function captureHarness() {
   const clock = { now: 1_000_000 };
-  const h = harness({ terminal: HeadlessTerminal, clock });
+  const h = await harness({ terminal: HeadlessTerminal, clock });
   const s = h.createInputSession({ id: 'host-a', host: 'example.invalid', username: 'root', port: 22 });
   s.status = 'connected'; h.state.activeId = s.sessionId;
   const out = (data) => new Promise((resolve) => s.term.write(data, resolve));
@@ -1081,7 +1079,7 @@ function captureHarness() {
 }
 
 test('采集:回显到达后才记录,判定前 lastCmd 不写入;退格按模型还原', async () => {
-  const { s, out, keys, cmds } = captureHarness();
+  const { s, out, keys, cmds } = await captureHarness();
   await out(PROMPT);
   keys('lss'); await out('lss');
   keys('\x7f'); await out('\b \b');
@@ -1097,7 +1095,7 @@ test('采集:回显到达后才记录,判定前 lastCmd 不写入;退格按模�
 });
 
 test('采集:bracketed 单行/多行粘贴去掉标记,多行记成一条', async () => {
-  const { out, keys, cmds } = captureHarness();
+  const { out, keys, cmds } = await captureHarness();
   await out('\x1b[?2004h' + PROMPT);
   keys('\x1b[200~ss -tulnp | grep 80\x1b[201~'); await out('ss -tulnp | grep 80');
   keys('\r'); await out('\r\n' + PROMPT);
@@ -1107,7 +1105,7 @@ test('采集:bracketed 单行/多行粘贴去掉标记,多行记成一条', asyn
 });
 
 test('采集:非 bracketed 多行粘贴与连续输入(回显未到就敲下一条)逐条记录', async () => {
-  const { out, keys, cmds } = captureHarness();
+  const { out, keys, cmds } = await captureHarness();
   await out(PROMPT);
   keys('echo a\recho b\r');
   await out('echo a\r\na\r\n' + PROMPT + 'echo b\r\nb\r\n' + PROMPT);
@@ -1117,7 +1115,7 @@ test('采集:非 bracketed 多行粘贴与连续输入(回显未到就敲下一�
 });
 
 test('采集:↑ 调历史、Tab 补全、Ctrl+R 搜索的行以屏幕为准', async () => {
-  const { out, keys, cmds } = captureHarness();
+  const { out, keys, cmds } = await captureHarness();
   await out(PROMPT);
   keys('\x1b[A'); await out('ls -la');
   keys('\r'); await out('\r\ntotal 0\r\n' + PROMPT);
@@ -1131,7 +1129,7 @@ test('采集:↑ 调历史、Tab 补全、Ctrl+R 搜索的行以屏幕为准', a
 });
 
 test('采集:Ctrl+C 放弃半行,Ctrl+U / Ctrl+W 删除后记录剩下的文字', async () => {
-  const { out, keys, cmds } = captureHarness();
+  const { out, keys, cmds } = await captureHarness();
   await out(PROMPT);
   keys('rm -rf /tmp/x'); await out('rm -rf /tmp/x');
   keys('\x03'); await out('^C\r\n' + PROMPT);
@@ -1148,7 +1146,7 @@ test('采集:Ctrl+C 放弃半行,Ctrl+U / Ctrl+W 删除后记录剩下的文字'
 });
 
 test('采集:sudo 密码(不回显 / pwfeedback / 剪贴板粘贴)不记录,输出仍归上一条命令', async () => {
-  const { s, out, keys, cmds, expire } = captureHarness();
+  const { s, out, keys, cmds, expire } = await captureHarness();
   await out(PROMPT);
   keys('sudo apt update'); await out('sudo apt update');
   keys('\r'); await out('\r\n[sudo] password for root: ');
@@ -1177,7 +1175,7 @@ test('采集:sudo 密码(不回显 / pwfeedback / 剪贴板粘贴)不记录,输�
 });
 
 test('采集:提示符出现前就开始输入(锚点在行首)只认"提示符 + 命令",提前敲的密码不记', async () => {
-  const { out, keys, cmds, expire } = captureHarness();
+  const { out, keys, cmds, expire } = await captureHarness();
   await out(PROMPT);
   keys('sudo ls'); await out('sudo ls');
   keys('\r'); await out('\r\n');
@@ -1195,7 +1193,7 @@ test('采集:提示符出现前就开始输入(锚点在行首)只认"提示符 
 });
 
 test('采集:pwfeedback 密码提示下误按方向键,屏幕上只有星号,不记录', async () => {
-  const { out, keys, cmds, expire } = captureHarness();
+  const { out, keys, cmds, expire } = await captureHarness();
   await out(PROMPT);
   keys('sudo -v'); await out('sudo -v');
   keys('\r'); await out('\r\n[sudo] password for root: ');
@@ -1207,7 +1205,7 @@ test('采集:pwfeedback 密码提示下误按方向键,屏幕上只有星号,不
 });
 
 test('采集:回显超过等待上限不记录(宁缺勿错),迟到的回显也不补记', async () => {
-  const { out, keys, cmds, expire } = captureHarness();
+  const { out, keys, cmds, expire } = await captureHarness();
   await out(PROMPT);
   keys('uname -a\r');
   await expire();
@@ -1216,7 +1214,7 @@ test('采集:回显超过等待上限不记录(宁缺勿错),迟到的回显也�
 });
 
 test('采集:历史填入后回车、常用命令执行是可信来源,立即记录', async () => {
-  const { h, s, out, keys, cmds } = captureHarness();
+  const { h, s, out, keys, cmds } = await captureHarness();
   await out('\x1b[?2004h' + PROMPT);
   assert.equal((await h.feedTrusted('df -h')).ok, true);
   assert.equal(writes(h).at(-1).payload.data, '\x1b[200~df -h\x1b[201~');
@@ -1230,7 +1228,7 @@ test('采集:历史填入后回车、常用命令执行是可信来源,立即记
 });
 
 test('采集:备用屏幕内的按键不采集;回车后的清屏不影响该命令的记录', async () => {
-  const { out, keys, cmds } = captureHarness();
+  const { out, keys, cmds } = await captureHarness();
   await out(PROMPT);
   keys('vim f'); await out('vim f');
   keys('\r'); await out('\r\n\x1b[?1049h\x1b[H\x1b[2J~\r\n~');
@@ -1242,7 +1240,7 @@ test('采集:备用屏幕内的按键不采集;回车后的清屏不影响该命
 });
 
 test('采集:zsh RPROMPT 不进命令;行内按过 Ctrl+L 的键盘行不记录', async () => {
-  const { out, keys, cmds } = captureHarness();
+  const { out, keys, cmds } = await captureHarness();
   // zsh 默认把 RPROMPT 末字符放在倒数第 2 列
   await out('% \x1b7\x1b[73G[12:30]\x1b8');
   keys('\x1b[A'); await out('git status');
@@ -1257,8 +1255,8 @@ test('采集:zsh RPROMPT 不进命令;行内按过 Ctrl+L 的键盘行不记录'
 // 回归:创建文件分屏时 makePaneEl 必须先回填 pane.el 再调 buildFilePane。
 // 曾经 pane.el = makePaneEl(...) 在返回后才赋值,buildFilePane 读到空 el 直接
 // 返回 —— 文件分屏只剩 ✕/⤢ 两个按钮,内容永远空白(用户截图症状)。
-test('makePaneEl 构建文件分屏前已回填 pane.el', () => {
-  const h = harness();
+test('makePaneEl 构建文件分屏前已回填 pane.el', async () => {
+  const h = await harness();
   const pane = { id: 'pane-file', kind: 'file' };
   h.makePaneEl('pane-file', 'tab-a', 'file', pane);
   assert.equal(h.__buildFilePaneCalls.length, 1);
@@ -1270,7 +1268,7 @@ test('makePaneEl 构建文件分屏前已回填 pane.el', () => {
 // —— 会话录制(J1):录制属于会话 ——
 // 断开(手动/网络/远端退出)只暂停,重连续录同一个文件;只有停止/关闭会话结束录制。
 test('session log: manual disconnect pauses recording, reconnect keeps the same file', async () => {
-  const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   h.setAPI(async (name) => name === 'log:start' ? { file: '/l/web_1.log', name: 'web_1.log' } : {});
   await h.toggleSessionRecord(s.sessionId);
@@ -1293,7 +1291,7 @@ test('session log: manual disconnect pauses recording, reconnect keeps the same 
 });
 
 test('session log: network drop pauses instead of stopping, auto-reconnect resumes', async () => {
-  const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected'; s.everConnected = true;
   h.setAPI(async (name) => name === 'log:start' ? { file: '/l/web_1.log', name: 'web_1.log' } : {});
   await h.toggleSessionRecord(s.sessionId);
@@ -1311,7 +1309,7 @@ test('session log: network drop pauses instead of stopping, auto-reconnect resum
 });
 
 test('session log: rapid double toggle starts only one log', async () => {
-  const h = harness({ stubLog: false }), s = h.addSession();
+  const h = await harness({ stubLog: false }), s = h.addSession();
   s.status = 'connected';
   let release; const gate = new Promise((r) => { release = r; });
   h.setAPI(async (name) => { if (name === 'log:start') { await gate; return { file: '/l/a.log', name: 'a.log' }; } return {}; });
@@ -1324,7 +1322,7 @@ test('session log: rapid double toggle starts only one log', async () => {
 });
 
 test('session log: stopping a text recording shows a save toast with a reveal action', async () => {
-  const h = harness({ stubLog: false }), s = h.addSession();
+  const h = await harness({ stubLog: false }), s = h.addSession();
   s.status = 'connected'; s.logActive = true; s.logFormat = 'text'; s.logFile = '/l/web_1.log';
   h.setAPI(async (name) => name === 'log:stop' ? { file: '/l/web_1.log', name: 'web_1.log', bytes: 2048 } : {});
   await h.toggleSessionRecord(s.sessionId);
@@ -1339,7 +1337,7 @@ test('session log: stopping a text recording shows a save toast with a reveal ac
 });
 
 test('session log: closing a tab with several recording sessions aggregates the toast', async () => {
-  const h = harness({ stubLog: false });
+  const h = await harness({ stubLog: false });
   const a = h.addSession(), b = h.addSession(), c = h.addSession();
   for (const s of [a, b, c]) { s.logActive = true; s.logFile = '/l/' + s.sessionId + '.log'; }
   h.setAPI(async (name, payload) => name === 'log:stop' ? { file: '/l/' + payload.sessionId + '.log', name: payload.sessionId + '.log', bytes: 10 } : {});
@@ -1356,7 +1354,7 @@ test('session log: closing a tab with several recording sessions aggregates the 
 });
 
 test('session log: statusbar log badge covers recording, paused, busy and no-session states', async () => {
-  const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   h.updateStatusbar(s);
   const badge = h.elements.get('#log-badge');
@@ -1383,7 +1381,7 @@ test('session log: statusbar log badge covers recording, paused, busy and no-ses
 
 // —— 会话录制(单一入口):cast 只是默认格式,格式由设置页决定 ——
 test('session record: starts recording with real cols/rows and follows the settings format', async () => {
-  const h = harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   h.setAPI(async (name) => (name === 'log:start' ? { file: '/l/web_1.cast', name: 'web_1.cast', format: 'cast' } : {}));
   const r = await h.toggleSessionRecord(s.sessionId);
@@ -1402,7 +1400,7 @@ test('session record: starts recording with real cols/rows and follows the setti
 });
 
 test('session record: stopping a cast session offers 立即回放 instead of the aggregate toast', async () => {
-  const h = harness({ stubLog: false }), s = h.addSession();
+  const h = await harness({ stubLog: false }), s = h.addSession();
   s.status = 'connected'; s.logActive = true; s.logFormat = 'cast'; s.logFile = '/l/web_1.cast';
   h.setAPI(async (name) => (name === 'log:stop' ? { file: '/l/web_1.cast', name: 'web_1.cast', format: 'cast', bytes: 10 } : {}));
   const r = await h.toggleSessionRecord(s.sessionId);
@@ -1416,7 +1414,7 @@ test('session record: stopping a cast session offers 立即回放 instead of the
 });
 
 test('session record: 同一个命令在录制中即停止,不再出现「日志在录所以拒绝录像」', async () => {
-  const h = harness({ stubLog: false }), s = h.addSession();
+  const h = await harness({ stubLog: false }), s = h.addSession();
   s.status = 'connected'; s.logActive = true; s.logFormat = 'text'; s.logFile = '/l/web_1.log';
   h.setAPI(async (name) => (name === 'log:stop' ? { file: '/l/web_1.log', name: 'web_1.log', format: 'text', bytes: 5 } : {}));
   const r = await h.toggleSessionRecord(s.sessionId);
@@ -1433,8 +1431,8 @@ test('session record: 同一个命令在录制中即停止,不再出现「日志
 });
 
 // —— 会话日志 0.5.0:开始记录时写入已有内容 ——
-function logBufferHarness(lines, { inAlt = false, includeScreen = true } = {}) {
-  const h = harness({ stubLog: false });
+async function logBufferHarness(lines, { inAlt = false, includeScreen = true } = {}) {
+  const h = await harness({ stubLog: false });
   const s = h.addSession();
   s.status = 'connected';
   s.inAltScreen = inAlt;
@@ -1447,7 +1445,7 @@ function logBufferHarness(lines, { inAlt = false, includeScreen = true } = {}) {
 }
 
 test('session log: manual start includes existing screen content from the normal buffer', async () => {
-  const { h, s } = logBufferHarness(['before-1', 'before-2', '   ']);
+  const { h, s } = await logBufferHarness(['before-1', 'before-2', '   ']);
   await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), JSON.stringify(['before-1', 'before-2']));
@@ -1455,7 +1453,7 @@ test('session log: manual start includes existing screen content from the normal
 });
 
 test('session log: alt-screen sessions start without preamble and mark altScreen', async () => {
-  const { h, s } = logBufferHarness(['vim content'], { inAlt: true });
+  const { h, s } = await logBufferHarness(['vim content'], { inAlt: true });
   await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), '[]');
@@ -1463,7 +1461,7 @@ test('session log: alt-screen sessions start without preamble and mark altScreen
 });
 
 test('session log: includeScreen=false skips preamble', async () => {
-  const { h, s } = logBufferHarness(['before-1'], { includeScreen: false });
+  const { h, s } = await logBufferHarness(['before-1'], { includeScreen: false });
   await h.toggleSessionRecord(s.sessionId);
   const start = h.calls.find((c) => c.name === 'log:start');
   assert.equal(JSON.stringify(start.payload.preamble), '[]');
@@ -1476,9 +1474,9 @@ test('session log: includeScreen=false skips preamble', async () => {
 
 const GHOST_PROMPT = PROMPT;
 
-function ghostHarness({ terminal = HeadlessTerminal, history = [], snippets = null } = {}) {
+async function ghostHarness({ terminal = HeadlessTerminal, history = [], snippets = null } = {}) {
   let historyCalls = 0;
-  const h = harness({ terminal });
+  const h = await harness({ terminal });
   h.setAPI(async (name) => {
     if (name === 'history:list') { historyCalls++; return history; }
     if (name === 'ssh:setReadonly') return {};
@@ -1503,7 +1501,7 @@ const ghostShown = (s) => !!(s.ghostEl && !s.ghostEl.classList.contains('hidden'
 const ghostText = (s) => (s.ghostEl ? s.ghostEl.textContent : null);
 
 test('Ghost:定位取自行模型(回显未到也不左偏)、块光标让出一格、字体跟随终端', async () => {
-  const { s, out, settle } = ghostHarness({ history: [{ hostId: 'host-a', cmd: 'git status --short', at: 2 }] });
+  const { s, out, settle } = await ghostHarness({ history: [{ hostId: 'host-a', cmd: 'git status --short', at: 2 }] });
   await out(GHOST_PROMPT);
   s.term.input('git st');
   await settle();
@@ -1523,7 +1521,7 @@ test('Ghost:定位取自行模型(回显未到也不左偏)、块光标让出一
 });
 
 test('Ghost:ArrowRight 只写尾巴(不发 \\x1b[C),Tab 不劫持', async () => {
-  const { h, s, keys, settle } = ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
+  const { h, s, keys, settle } = await ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
   keys('git st');
   await settle();
   assert.equal(ghostShown(s), true);
@@ -1547,7 +1545,7 @@ test('Ghost:ArrowRight 只写尾巴(不发 \\x1b[C),Tab 不劫持', async () => 
 });
 
 test('Ghost:Esc 只收起提示(不透传 \\x1b、不污染行模型)', async () => {
-  const { h, s, keys, settle } = ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
+  const { h, s, keys, settle } = await ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
   keys('git st');
   await settle();
   assert.equal(ghostShown(s), true);
@@ -1564,7 +1562,7 @@ test('Ghost:Esc 只收起提示(不透传 \\x1b、不污染行模型)', async ()
 
 test('Ghost:回显后重定位、滚出底部收起、清屏/只读/清空终端立即收起', async () => {
   // 这里用终端替身:光标位置可手动设置(模拟回显顺序),真实 xterm 的用例在上两条。
-  const { h, s, keys, settle } = ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
+  const { h, s, keys, settle } = await ghostHarness({ terminal: null, history: [{ cmd: 'git status --short', at: 2 }] });
   const show = async () => { keys('\x03'); keys('git st'); await settle(); };
   await show();
   assert.equal(ghostShown(s), true);
@@ -1609,7 +1607,7 @@ test('Ghost:回显后重定位、滚出底部收起、清屏/只读/清空终端
 });
 
 test('Ghost:刚执行的命令立即进缓存(不等 30s TTL,不重新拉历史)', async () => {
-  const { s, h, keys, out, settle, historyCalls } = ghostHarness({ history: [{ cmd: 'ls -la', at: 1 }] });
+  const { s, h, keys, out, settle, historyCalls } = await ghostHarness({ history: [{ cmd: 'ls -la', at: 1 }] });
   await out(GHOST_PROMPT);
   keys('ls');
   await settle();
@@ -1647,7 +1645,7 @@ function addMockFilePane(h, { stale = false } = {}) {
 }
 
 test('文件分屏保活:关闭最后一个终端窗格不调用 ssh:disconnect,会话转 headless 继续供文件传输', async () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   const fp = addMockFilePane(h);
   h.tab.activePaneId = s.paneId;
@@ -1667,7 +1665,7 @@ test('文件分屏保活:关闭最后一个终端窗格不调用 ssh:disconnect,
 });
 
 test('纯文件分屏关闭 headless 会话(关闭标签/最后文件分屏)时真正断链并从 state.sessions 清理', async () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   const fp = addMockFilePane(h);
   h.tab.activePaneId = s.paneId;
@@ -1688,7 +1686,7 @@ test('纯文件分屏关闭 headless 会话(关闭标签/最后文件分屏)时�
 });
 
 test('纯文件分屏标签切换/重连:activeId 指向 headless 会话,状态栏与 reconnect 可用', async () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   addMockFilePane(h);
   h.tab.activePaneId = s.paneId;
@@ -1718,7 +1716,7 @@ test('纯文件分屏标签切换/重连:activeId 指向 headless 会话,状态�
 });
 
 test('打开终端:纯文件标签为当前主机新建终端窗格并接管会话', async () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   addMockFilePane(h);
   h.tab.activePaneId = s.paneId;
@@ -1732,7 +1730,7 @@ test('打开终端:纯文件标签为当前主机新建终端窗格并接管会�
 });
 
 test('纯文件分屏放大后切换标签再切回:tab.sessionId 保留,headless 会话不被 zoomPaneId 过滤,状态栏仍绑本标签', async () => {
-  const h = harness({ renderStatusbar: true }), s = h.addSession();
+  const h = await harness({ renderStatusbar: true }), s = h.addSession();
   s.status = 'connected';
   const fp1 = addMockFilePane(h);
   const fp2 = addMockFilePane(h);
@@ -1788,8 +1786,8 @@ function addMockDesktopPane(h, tab, kind, sessionId) {
   return pane;
 }
 
-test('已连接 VNC 桌面窗格:activatePane/activateTab 走桌面焦点,不被 pane.sessionId 误路由进 SSH', () => {
-  const h = harness(), s = h.addSession();
+test('已连接 VNC 桌面窗格:activatePane/activateTab 走桌面焦点,不被 pane.sessionId 误路由进 SSH', async () => {
+  const h = await harness(), s = h.addSession();
   s.status = 'connected';
   const tabV = { id: 'tab-v', el: h.paneElement(), panes: new Map(), layout: null };
   h.state.tabs.set(tabV.id, tabV);
@@ -1814,9 +1812,9 @@ test('已连接 VNC 桌面窗格:activatePane/activateTab 走桌面焦点,不被
   assert.equal(h.state.activeId, null);
 });
 
-test('关闭分屏中的已连接 VNC/RDP 窗格:走 disposeDesktopPane 摘除,不被 SSH closeSession 吞掉', () => {
+test('关闭分屏中的已连接 VNC/RDP 窗格:走 disposeDesktopPane 摘除,不被 SSH closeSession 吞掉', async () => {
   for (const kind of ['vnc', 'rdp']) {
-    const h = harness(), s = h.addSession();
+    const h = await harness(), s = h.addSession();
     s.status = 'connected';
     const desktop = addMockDesktopPane(h, h.tab, kind, `${kind}-s1`);
     h.tab.activePaneId = desktop.id;

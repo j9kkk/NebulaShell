@@ -636,7 +636,8 @@ test('terminal state notifications refresh the real statusbar session button aft
   context.renderHosts = () => {};
   context.uiPrefs = () => ({ favoriteHostIds: [], collapsedGroups: [], hostDensity: 'comfortable' });
   context.saveUiPrefs = () => {};
-  const terminalSource = await readFile(new URL('../src/modules/terminal.js', import.meta.url), 'utf8');
+  // notifyTerminalStateChange 已随标签域拆到 terminal/tabs.js,直接取该真实模块的函数体。
+  const terminalSource = await readFile(new URL('../src/modules/terminal/tabs.js', import.meta.url), 'utf8');
   const notifier = terminalSource.match(/^export function notifyTerminalStateChange\(\) \{[\s\S]*?^\}/m)?.[0];
   assert.ok(notifier);
   await loadEntryWiring(context);
