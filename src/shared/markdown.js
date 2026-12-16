@@ -73,6 +73,14 @@ function closesFence(line, mark) {
   return !!match && match[1][0] === mark[0] && match[1].length >= mark.length;
 }
 
+// 表格块何时可冻结:只有下一行已是围栏起始行,或下一行是已被换行终结的完整空行时,
+// 后续追加 delta 才不可能把它变成新的表格数据行(如 "| web-" 追加成 "| web-01 | … |")。
+function tableSealed(lines, rawLines, i) {
+  if (i >= lines.length) return false;
+  if (openingFence(lines[i])) return true;
+  return lines[i].trim() === '' && !!rawLines[i].eol;
+}
+
 // 默认渲染始终转义。自定义 renderer 收到未经转义的原文,必须自行安全转义。
 // index 从 0 开始;language 是小写标签;closed 仅表示 Markdown 围栏已闭合。
 //
@@ -80,7 +88,7 @@ function closesFence(line, mark) {
 // 块一旦不再可能变化(后面还有别的行,或围栏已闭合),DOM 就原地不动,
 // 用户可以稳定划词与横向滚动;只有末尾那块(仍在增长)需要重写。
 // `closed: false` 表示这块是当前活跃块,后续 delta 会继续往里追加。
-export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
+export function renderMarkdownBlocks(src, { renderCodeBlock, codeStartIndex = 0 } = {}) {
   // 捕获行尾分隔符,避免接口中的命令原文被 CRLF → LF 或 trim 改写。
   const parts = String(src ?? '').split(/(\r\n|\n)/);
   const rawLines = [];
@@ -88,15 +96,30 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
     rawLines.push({ text: parts[n], eol: parts[n + 1] ?? '' });
   }
   const lines = rawLines.map((line) => line.text);
+  // 每行起始字符偏移:流式增量解析要按块起点切片,已闭合块不再重解析。
+  const lineOffsets = [0];
+  for (let n = 0; n < rawLines.length; n++) {
+    lineOffsets.push(lineOffsets[n] + rawLines[n].text.length + rawLines[n].eol.length);
+  }
   const out = [];
   const codeBlocks = [];
   // closed: 这块之后还有内容/围栏已闭合 → DOM 可冻结;否则是仍在增长的活跃尾块。
-  const push = (html, closed) => out.push({ html, closed: !!closed });
+  // sealed: 后续追加(delta)不可能再改变这一块的 HTML → 增量解析可整块复用。
+  //   仅硬边界才 sealed:已闭合围栏后还有下一行、后接完整空行/围栏/标题、
+  //   或列表后接的行不可能被追加成同类型列表项。表格/列表在分片未完成时
+  //   (例如 "| web-"、"-"、"2.")不 sealed,下一帧从该块重解析,避免撕裂。
+  const push = (html, closed, startLine, sealed) => out.push({
+    html,
+    closed: !!closed,
+    start: lineOffsets[startLine] ?? 0,
+    sealed: !!sealed,
+  });
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     // 围栏代码块:``` 或 ~~~ 开头。流式输出时结尾围栏可能还没到 ——
     // 按"未闭合"处理,把剩余内容全部当代码渲染,别把命令原文当 HTML。
+    const startLine = i;
     const fence = openingFence(line);
     if (fence) {
       const buf = [];
@@ -109,13 +132,15 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       // 围栏前的最后一个行尾只是正文/围栏分隔符,不属于 text。
       // 未闭合且 EOF 以换行结尾时,split 产生的空行会保留真实尾部换行。
       const text = buf.map((l, n) => l.text + (n < buf.length - 1 ? l.eol : '')).join('');
-      const block = { index: codeBlocks.length, language: fence.language, text, closed };
+      const block = { index: codeStartIndex + codeBlocks.length, language: fence.language, text, closed };
       codeBlocks.push(block);
       if (closed) i += 1;
+      // 闭合围栏后还有下一行(说明闭合行已被换行终结)→ 此后追加不会改动本块。
       push(renderCodeBlock
         ? renderCodeBlock(block)
         : `<pre><code>${esc(text.replace(/\r\n/g, '\n'))}</code></pre>`,
-      closed || i < lines.length);
+      closed || i < lines.length, startLine, closed && i < lines.length);
+      out[out.length - 1].codeIndex = block.index;
       continue;
     }
     if (line.trim() === '') { i += 1; continue; }
@@ -140,7 +165,8 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       const bodyHtml = rows
         .map((r) => `<tr>${head.map((_, ci) => cell(r[ci] ?? '', ci)).join('')}</tr>`)
         .join('');
-      push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`, i < lines.length);
+      push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`,
+        i < lines.length, startLine, tableSealed(lines, rawLines, i));
       continue;
     }
     // 就近收集同构块的行:遇到空行/围栏/另一种块首即停。
@@ -156,14 +182,77 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       buf.push(lines[i]);
       i += 1;
     }
+    // 通用块(段落/列表/标题/引用/分隔线)能否冻结:只有后续追加不会把它续进同一块时才行。
+    //   - 空行必须已被换行终结(- "a\n " 追加 "b" 会变成同一段 "a<br>b");
+    //   - 后接围栏/标题起始行 → 追加只延长那一行,不会回头合并;
+    //   - 列表类型断开时,下一行若仍可能追加成同类型列表项(- / 2. 缺空格)→ 不冻结。
+    let sealed = false;
+    if (i < lines.length) {
+      const stop = lines[i];
+      if (openingFence(stop) || /^(#{1,6})\s/.test(stop)) sealed = true;
+      else if (stop.trim() === '') sealed = !!rawLines[i].eol;
+      else if (firstIsUl) sealed = !/^[-*+]$/.test(stop);
+      else if (firstIsOl) sealed = !/^\d+[.)]?$/.test(stop);
+    }
     const html = renderBlock(buf);
-    if (html) { push(html, i < lines.length); continue; }
+    if (html) { push(html, i < lines.length, startLine, sealed); continue; }
     // 混合行(如列表中混着普通行):逐行当段落
     push(buf.map((l) => (isListItem(l)
       ? `<ul><li>${inline(esc(l.replace(/^[-*+]\s+/, '')))}</li></ul>`
-      : `<p>${inline(esc(l))}</p>`)).join(''), i < lines.length);
+      : `<p>${inline(esc(l))}</p>`)).join(''), i < lines.length, startLine, sealed);
   }
   return { blocks: out, codeBlocks };
+}
+
+
+/// 流式增量解析缓存:每帧只重解析「末尾仍在增长的活跃块」,历史已密封块
+/// (含其代码块 HTML)直接复用,消除 O(L²) 全量重跑。
+/// 追加型 delta 下与一次性 renderMarkdownBlocks 字节级一致;非追加(重写/切换)
+/// 自动回退全量解析,调用方无需感知。
+export function createMarkdownBlockStream() {
+  return { text: '', blocks: [], codeBlocks: [] };
+}
+
+
+export function renderMarkdownBlocksCached(cache, src, { renderCodeBlock } = {}) {
+  const text = String(src ?? '');
+  // 无缓存直接全量解析(不写 cache,避免 cache=null 时抛 TypeError)。
+  if (!cache) return renderMarkdownBlocks(text, { renderCodeBlock });
+  const full = () => {
+    const r = renderMarkdownBlocks(text, { renderCodeBlock });
+    cache.text = text;
+    cache.blocks = r.blocks;
+    cache.codeBlocks = r.codeBlocks;
+    return r;
+  };
+  if (!cache.blocks || !cache.blocks.length || !text.startsWith(cache.text)) return full();
+  if (text === cache.text) return { blocks: cache.blocks, codeBlocks: cache.codeBlocks };
+  const prev = cache.blocks;
+  // 只复用开头连续的 sealed 块;从第一个未密封块起(含其后的块)重新解析。
+  let reuseCount = 0;
+  while (reuseCount < prev.length && prev[reuseCount].sealed) reuseCount += 1;
+  let tailStart;
+  if (reuseCount < prev.length) {
+    tailStart = prev[reuseCount].start ?? 0;
+  } else {
+    // 全部块都已密封:新内容从上一帧文本末尾起算。
+    // 末尾若停在一行未换行的空白行上,追加字符会让该行变成正文(保留行首空白),
+    // 必须从这一行行首重解析,不能直接跳过它。
+    const prevText = cache.text;
+    tailStart = prevText.endsWith('\n') ? prevText.length : prevText.lastIndexOf('\n') + 1;
+  }
+  if (text.slice(0, tailStart) !== cache.text.slice(0, tailStart)) return full();
+  const stable = prev.slice(0, reuseCount);
+  const stableCodeCount = stable.reduce((m, b) => (b.codeIndex != null ? Math.max(m, b.codeIndex + 1) : m), 0);
+  const tail = renderMarkdownBlocks(text.slice(tailStart), { renderCodeBlock, codeStartIndex: stableCodeCount });
+  // 子串解析出的块起点是相对偏移,换算回整段绝对偏移,后续帧的 tailStart 才能对齐。
+  for (const b of tail.blocks) b.start = (b.start || 0) + tailStart;
+  const blocks = stable.concat(tail.blocks);
+  const codeBlocks = cache.codeBlocks.filter((b) => b.index < stableCodeCount).concat(tail.codeBlocks);
+  cache.text = text;
+  cache.blocks = blocks;
+  cache.codeBlocks = codeBlocks;
+  return { blocks, codeBlocks };
 }
 
 /// 整段渲染(一次性写入用):块级切片拼回一根 HTML。

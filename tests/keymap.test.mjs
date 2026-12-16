@@ -12,9 +12,20 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { posix } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { readAllCss, listFilesRecursive } from './helpers/source-bundle.mjs';
+
+// 拆分后源码级断言须覆盖门面 + src/modules/ai/*.js 全部子模块。
+async function readAiBundle() {
+  const parts = [await readFile(new URL('../src/modules/ai.js', import.meta.url), 'utf8')];
+  const dir = fileURLToPath(new URL('../src/modules/ai/', import.meta.url));
+  for (const f of readdirSync(dir).filter((x) => x.endsWith('.js')).sort()) {
+    parts.push(await readFile(new URL(f, new URL('../src/modules/ai/', import.meta.url)), 'utf8'));
+  }
+  return parts.join('\n');
+}
 
 // ---- 轻量 DOM/窗口桩(与 interaction-ux.test.mjs 同思路,只取需要的子集) ----
 
@@ -526,13 +537,13 @@ test('防回归:思考强度滑块位移必须走 translate 属性,不能写进 
   assert.ok(block, '找不到 .ai-reasoning-thumb 规则');
   assert.match(block[1], /translate:\s*0 0/, '.ai-reasoning-thumb 必须用 translate 属性承载位移');
   assert.doesNotMatch(block[1], /transform:\s*translate/, '.ai-reasoning-thumb 不得用 transform 承载位移(会被 hover 的 scale 放大)');
-  const js = await readFile(new URL('../src/modules/ai.js', import.meta.url), 'utf8');
+  const js = await readAiBundle();
   assert.match(js, /thumb\.style\.translate\s*=/, 'syncReasoningThumb 应写 inline translate');
   assert.doesNotMatch(js, /thumb\.style\.transform\s*=/, 'syncReasoningThumb 不应写 inline transform');
 });
 
 test('防回归:思考强度档位标签只在模型名完整时显示,且不挤占模型名', async () => {
-  const js = await readFile(new URL('../src/modules/ai.js', import.meta.url), 'utf8');
+  const js = await readAiBundle();
   // 判定必须基于实测截断(scrollWidth vs clientWidth),不能是固定断点
   assert.match(js, /nameEl\.scrollWidth\s*>\s*nameEl\.clientWidth/,
     '档位标签显示条件必须实测模型名是否被截断');
@@ -590,7 +601,7 @@ test('防回归:球心/绿色填充/渐变裁切由同一个 --fill 驱动,各�
   assert.doesNotMatch(maxBlock[0], /background-size:[^;]*var\(--track-w/,
     '渐变层不得依赖每次采样写回的 --track-w(最高档会随填充尺寸重算而闪)');
 
-  const js = await readFile(new URL('../src/modules/ai.js', import.meta.url), 'utf8');
+  const js = await readAiBundle();
   const pos = js.match(/function applyReasoningThumbPosition[\s\S]*?\n\}/);
   assert.ok(pos, '找不到 applyReasoningThumbPosition');
   assert.match(pos[0], /requestAnimationFrame/, '切档动画必须由 JS 逐帧驱动');

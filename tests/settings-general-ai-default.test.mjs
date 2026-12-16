@@ -34,7 +34,7 @@ const settings = [
     .sort()
     .map((f) => read(`src/modules/settings/${f}`)),
 ].join('\n');
-const ai = read('src/modules/ai.js');
+const ai = bundle('src/modules/ai.js', 'src/modules/ai');
 const agentRun = bundle('src/modules/ai-agent-run.js', 'src/modules/ai-agent-run');
 const css = readAllCss(path.join(root, 'src/style.css'));
 

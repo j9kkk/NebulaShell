@@ -3,7 +3,7 @@ import { $, api, bindMenuButton, copyText, hasOpenModal, state, toast } from '..
 import { isDocumentSelectAll, isEditableTarget } from '../interaction.js';
 import { executeCommand } from '../commands.js';
 import { activateSessionById, activateTab, bindSelectionExplain, closeTermSearch, enqueueSshData, flushSshData, handleSessionStatus, openLogFolder, toggleSessionRecord, updateStatusbar, updateTab } from '../terminal.js';
-import { aiFinishHolder, aiMarkNewContent, aiSealThinking, aiShowThinking, aiStickScroll, aiTouchRequest, appendToThreadView, clearBubbleState, closeAiDrawer, cycleAiReasoningEffort, findRequestHolder, flushThinking, markBubbleStreaming, newAiThread, openDrawerMoreMenu, openDrawerFilterMenu, renderAiDrawer, requestBatchDelete, setAiBody, setAiDrawerFilter, setBatchMode, activeAiThread, toggleAiDrawer } from '../ai.js';
+import { aiFinishHolder, aiMarkNewContent, aiSealThinking, aiShowThinking, aiStickScroll, aiTouchRequest, appendToThreadView, clearBubbleState, closeAiDrawer, cycleAiReasoningEffort, findRequestHolder, flushThinking, markBubbleStreaming, newAiThread, openDrawerMoreMenu, openDrawerFilterMenu, renderAiDrawer, requestBatchDelete, scheduleDrawerSearch, setAiBody, setAiDrawerFilter, setBatchMode, activeAiThread, toggleAiDrawer } from '../ai.js';
 import { referenceMetricsForHost } from '../ai-reference.js';
 import { routeToolOutput } from '../ai-agent-ui.js';
 import { redrawTargetMenu, refreshAgentHostBar } from '../ai-agent-run.js';
@@ -92,7 +92,8 @@ function scheduleMonitorRefresh() {
     openDrawerMoreMenu(e.currentTarget);
   });
   $('#ai-drawer-search')?.addEventListener('input', (e) => {
-    renderAiDrawer(e.target.value);
+    // 120ms 防抖:输入停顿后重绘;清空立即刷新(走 scheduleDrawerSearch 内部分支)。
+    scheduleDrawerSearch(e.target.value);
   });
   // 内嵌漏斗：单选菜单（全部 / 当前主机 / 纯对话 / 已置顶），激活非「全部」时出 1 枚过滤标签
   $('#ai-drawer-filter')?.addEventListener('click', (e) => {
