@@ -11,7 +11,8 @@
 5. 匿名复检退避（本地 HTTP stub）：先 tag 路由再 latest 路由、404/503 重试后成功、
    连续 6 次 404 判败、401/403 第一次即判死不重试、302 但最终 content-length 为 0 判败、
    最终 200 + content-length > 0 通过、全程不带 Authorization 头；
-6. `release.yml` 的 YAML 语法、无重复 key、if 守卫覆盖 tag / workflow_dispatch 两种模式。
+6. `release.yml` 的 YAML 语法、无重复 key、if 守卫覆盖 tag / workflow_dispatch 两种模式，
+   以及 `finalize-draft` 验签通过后自动转正式 + 匿名公开链路复检（无人工草稿闸门）。
 
 运行：`python3 -m unittest -v tests/release_scripts.test.py`
 （同目录 `tests/release_scripts/test.py` 是转发入口，把带点的文件名映射成
@@ -1031,8 +1032,37 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertIn(
             "steps.gate.outputs.latest_json_missing", str(build_step["env"]["LATEST_JSON_MISSING"])
         )
-        # 草稿闸门：不得出现直接把 draft 转正式的命令
-        self.assertNotIn("--draft=false", run)
+        # 自动转正：verify 通过后才可 --draft=false，随后立刻匿名复检公开链路
+        verify_idx = run.index("release-latest-json.py verify")
+        promote_cmd = 'gh release edit "$TAG" --draft=false'
+        self.assertEqual(run.count(promote_cmd), 1)
+        edit_idx = run.index(promote_cmd)
+        self.assertGreater(edit_idx, verify_idx)
+        view_cmd = 'gh release view "$TAG" --json isDraft,tagName,url'
+        view_idx = run.index(view_cmd)
+        self.assertGreater(view_idx, edit_idx)
+        probe_cmd = (
+            'python3 scripts/release-public-probe.py --repo "$GH_REPO" --tag "$TAG" '
+            "--attempts 6 --delay 10"
+        )
+        self.assertIn(probe_cmd, run)
+        probe_idx = run.index(probe_cmd)
+        self.assertGreater(probe_idx, view_idx)
+        # 转正步骤必须紧跟 verify 之后、复检紧跟转正之后
+        step_names = [str(step.get("name", "")) for step in self.steps("finalize-draft")]
+        self.assertLess(
+            step_names.index("复核草稿资产与 latest.json 一致性"),
+            step_names.index("幂等转正式"),
+        )
+        self.assertEqual(
+            step_names.index("幂等转正式") + 1,
+            step_names.index("匿名退避复检公开下载链路"),
+        )
+        # 人工草稿试跑闸门已取消，摘要改为说明自动发布正式版 + 公开链路复检
+        self.assertFalse(any("草稿人工试跑" in name for name in step_names))
+        self.assertNotIn("仍为 draft，未公开", run)
+        self.assertIn("已自动发布正式版", run)
+        self.assertIn("公开下载链路", run)
 
     def test_promote_job_guard_and_probe(self):
         job = self.jobs["promote-release"]
