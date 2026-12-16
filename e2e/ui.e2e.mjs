@@ -1042,8 +1042,8 @@ async function aiHostToolRegressions() {
       const r = { shown: !p.classList.contains('hidden'), title: b.title, text: p.textContent, rows: p.querySelectorAll('.mh-row').length };
       b.dispatchEvent(new MouseEvent('mouseleave'));
       return JSON.stringify(r)`));
-    check('T-AT10 执行模式菜单:常驻三档(手动/自动/托管),默认「手动确认」,头部左对齐显示主机摘要,「?」立即展开结构化帮助并强调主机安全',
-      modeItems.length === 3 && modeItems.find((m) => m.mode === 'manual')?.active
+    check('T-AT10 执行模式菜单:常驻三档(手动/自动/托管),默认档取设置「默认执行模式」(缺省「自动执行」),头部左对齐显示主机摘要,「?」立即展开结构化帮助并强调主机安全',
+      modeItems.length === 3 && modeItems.find((m) => m.mode === 'auto')?.active
       && !modeItems.find((m) => m.mode === 'manual')?.disabled
       && modeItems.find((m) => m.mode === 'full')?.disabled === false
       && ctx.length > 0 && help.shown && !help.title && help.rows === 6
@@ -1095,12 +1095,12 @@ async function aiHostToolRegressions() {
       && (ai.calls.toolRequests.at(-1).tools?.length ?? 0) > 0;
     check('T-AT9b 纯对话发送:请求不带 tools,走普通对话路径', !chatReqHasTools && !!chatBubble, JSON.stringify({ hasTools: chatReqHasTools, bubble: chatBubble.slice(0, 80) }));
 
-    // 重新勾选主机范围,恢复手动档
+    // 重新勾选主机范围,档位回到全局默认执行模式(设置缺省 auto)
     await openTargetMenu();
     await waitEval(`return !document.querySelector('#ai-scope-menu').classList.contains('hidden')`, 'true');
     await selectAllTargetScope();
     await evalJs(`document.querySelector('#ai-scope-trigger')?.click(); return 1`);
-    await waitEval(`return document.querySelector('#ai-mode-trigger')?.dataset?.mode`, 'manual');
+    await waitEval(`return document.querySelector('#ai-mode-trigger')?.dataset?.mode`, 'auto');
     // 范围落盘要过一次 IPC,主机钮文案在回复到达后才更新;同步读会读到上一帧的
     // 「未选主机」(慢渲染/软件 GL 环境下必然踩到)。这里退化为有上限的轮询,
     // 超时仍按失败上报,而不是把整轮 e2e 抛断。
@@ -1110,11 +1110,15 @@ async function aiHostToolRegressions() {
       if (nameAfterScope !== '未选主机') break;
       await sleep(100);
     }
-    check('T-TM3 重新勾选主机范围:主机钮显示当前主机或台数,档位回手动',
+    check('T-TM3 重新勾选主机范围:主机钮显示当前主机或台数,档位回默认自动执行档',
       nameAfterScope !== '未选主机',
       nameAfterScope);
 
-    // 故事 1:沿用刚在 T-TM3 中重选的主机范围 —— 只读工具自动执行,exec 停在蓝卡。
+    // 故事 1:沿用刚在 T-TM3 中重选的主机范围。默认档已是自动执行(普通命令会直接跑),
+    // 本段要断言「只读工具自动执行、exec 停在蓝卡」,先显式切回手动档再发。
+    await openModeMenu();
+    await pickMode('manual');
+    await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'manual');
     await setBase('/tools/story');
     await send('网站 502 了，帮我查下');
     await waitEval(`return !!document.querySelector('#ai-confirm-anchor .ai-confirm.tier-normal')`, 'true', 30000);
@@ -1123,7 +1127,7 @@ async function aiHostToolRegressions() {
     const stepWide = asObj(await evalJs(`const s = document.querySelector('${view} .ai-step');
       const msgs = document.querySelector('${view}');
       return JSON.stringify({ stepW: s.getBoundingClientRect().width, listW: msgs.getBoundingClientRect().width, right: Math.round(s.getBoundingClientRect().right), left: Math.round(s.getBoundingClientRect().left) })`));
-    check('T95 工具回合:左下主机钮显示范围内主机、档位默认手动;只读工具自动完成,exec 停在蓝色确认卡',
+    check('T95 工具回合:左下主机钮显示范围内主机、档位手动;只读工具自动完成,exec 停在蓝色确认卡',
       !bar.hidden && bar.host !== '未选主机' && bar.mode === 'manual'
       && ['host_info', 'tail_file', 'read_terminal'].every((t) => steps.some((s) => s.tool === t && s.status === 'ok'))
       && steps.some((s) => s.tool === 'exec' && s.status === 'pending'), JSON.stringify({ bar, steps }));
@@ -1273,14 +1277,19 @@ async function aiHostToolRegressions() {
     await evalJs(`[...document.querySelectorAll('#ctx-menu .ctx-item')].find((b) => b.textContent.includes('清空当前对话')).click(); return 1`);
     await waitEval(`return !document.querySelector('#modal-confirm').classList.contains('hidden')`, 'true');
     await evalJs(`document.querySelector('#btn-confirm-ok').click(); return 1`);
-    await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'manual');
+    // 清空后回到全局默认执行档(设置缺省 auto),会话授权与「已了解自动档」一并复位。
+    await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'auto');
     await evalJs(`document.querySelector('#ai-drawer-close').click(); return 1`);
+    // 先切回手动(无确认),再切自动——需重新过一次性确认,证明确认标记已复位。
+    await openModeMenu();
+    await pickMode('manual');
+    await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'manual');
     await openModeMenu();
     await pickMode('auto');
     await waitEval(`return !document.querySelector('#modal-confirm').classList.contains('hidden')`, 'true');
     await evalJs(`document.querySelector('#btn-confirm-cancel').click(); return 1`);
     const modeAfterClear = await evalJs(`return document.querySelector('#ai-mode-trigger').dataset.mode`);
-    check('T-AT12 手动模式卡片无授权按钮/说明;清空对话后回到手动,再切自动需重新确认',
+    check('T-AT12 手动模式卡片无授权按钮/说明;清空对话回默认档并复位授权,切回手动再切自动需重新确认',
       !manualCard.allow && !manualCard.hint && modeAfterClear === 'manual', JSON.stringify({ manualCard, modeAfterClear }));
 
     // T-AT13:第 3 步高危授权(无备份,按目标所在目录的真实路径记账):原地修改授权目录后,
@@ -1296,6 +1305,7 @@ async function aiHostToolRegressions() {
     const readText = (p) => fs.readFileSync(p, 'utf8');
     const lastTagTitle = `return [...document.querySelectorAll('${view} .ai-step .ai-step-tag')].pop()?.title || ''`;
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
+    // 上一步清空已复位 autoAcked,当前档为手动:切回自动仍需过一次性确认。
     await openModeMenu();
     await pickMode('auto');
     await waitEval(`return !document.querySelector('#modal-confirm').classList.contains('hidden')`, 'true');
@@ -1376,9 +1386,9 @@ async function aiHostToolRegressions() {
     await evalJs(`document.querySelector('#btn-confirm-cancel').click(); return 1`);
     await sleep(150);
     const modeAfterCancel = await evalJs(`return document.querySelector('#ai-mode-trigger').dataset.mode`);
-    check('T-AT15a 切「完全托管」必须过危险确认(红色按钮、写明不再逐条确认),取消则档位不变',
+    check('T-AT15a 切「完全托管」必须过危险确认(红色按钮、写明不再逐条确认),取消则档位不变(仍为默认自动档)',
       fullConfirm.title.includes('完全托管') && fullConfirm.message.includes('不再逐条确认') && fullConfirm.danger
-      && modeAfterCancel === 'manual',
+      && modeAfterCancel === 'auto',
       JSON.stringify({ fullConfirm, modeAfterCancel }));
 
     await openModeMenu();
