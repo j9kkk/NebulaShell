@@ -3791,3 +3791,213 @@ test('纯问答回合第 1 行仍保留单次耗时；回合头在第 2 行没�
   assert.equal(group.querySelector('.ai-turn-fold-head'), null, '无过程步骤不渲染折叠入口');
   assert.equal(group.querySelector('.ai-turn-conclusion')?.contains(bubble), true);
 });
+
+// ── 0.18.1 · AI 历史回放回合合并 / 断连空气泡清零 / 用户时间右对齐 ──────────────
+
+test('历史回放：相邻 user 之间多条助手正文合并为唯一 1 个回合，前段降级为过程 note', async () => {
+  const { ai, state } = await setup();
+  const t0 = new Date(2026, 0, 5, 9, 7, 0).getTime();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '看看监控指标', mentions: [], chips: [], at: t0 },
+    { kind: 'thinking', text: '先看 CPU 与内存', at: t0 + 1000 },
+    { kind: 'tool', name: 'exec', command: 'top -bn1 | head', status: 'ok', exitCode: 0, at: t0 + 2000 },
+    { kind: 'message', role: 'assistant', text: 'CPU 92%，我再看下内存', at: t0 + 3000 },
+    { kind: 'tool', name: 'exec', command: 'free -m', status: 'ok', exitCode: 0, at: t0 + 4000 },
+    {
+      kind: 'message', role: 'assistant', text: '内存还剩 1.2G，mysqld 占用过高',
+      agentTurn: true, turnDurationMs: 12000, scopeText: 'web-1 · 手动确认', scopeHosts: ['web-1'], at: t0 + 12000,
+    },
+  ]);
+  const container = th.containerEl;
+  const groups = container.children.filter((c) => c.className === 'ai-turn-group');
+  assert.equal(groups.length, 1, '同一提问下只生成 1 个 .ai-turn-group，不再按助手正文拆段');
+  const group = groups[0];
+  const assistants = container.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant');
+  assert.equal(assistants.length, 1, '只有最后一条非空助手正文作结论气泡');
+  assert.match(assistants[0].querySelector('.ai-body').textContent, /mysqld 占用过高/);
+  const conclusionWrap = group.querySelector('.ai-turn-conclusion');
+  assert.ok(conclusionWrap && conclusionWrap.contains(assistants[0]), '结论气泡在 .ai-turn-conclusion 内');
+  const foldBody = group.querySelector('.ai-turn-fold-body');
+  assert.ok(foldBody, '过程折叠区存在');
+  const list = foldBody.querySelector('.ai-step-list');
+  const rows = list.children;
+  assert.equal(rows.length, 4, '思考 + 命令 + 降级 note + 命令 = 4 行');
+  assert.ok(rows[0].classList.contains('ai-step'), '思考原子行');
+  assert.ok(rows[1].classList.contains('ai-step'), '第一条命令原子行');
+  assert.ok(rows[2].classList.contains('ai-live-note'), '前一段助手正文降级为过程 note 行');
+  assert.match(rows[2].querySelector('.ai-live-note-text').textContent, /CPU 92%/);
+  assert.ok(rows[3].classList.contains('ai-step'), '第二条命令原子行');
+  assert.equal(group.querySelector('.ai-turn-fold-label').textContent, '工作了 12 秒', '整轮耗时取收口消息');
+  assert.equal(group.querySelector('.ai-turn-scope-text').textContent, 'web-1 · 手动确认', '作用域取收口消息');
+  assert.equal(container.children.filter((c) => String(c.className).includes('ai-msg') && c.dataset.role === 'assistant').length, 0,
+    '回合外不散落独立助手气泡');
+});
+
+test('历史回放：断连/中止无结论时不留空气泡，已执行步骤收进折叠区', async () => {
+  const { ai, state } = await setup();
+  const t1 = new Date(2026, 0, 5, 10, 30, 0).getTime();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '查一下 nginx', mentions: [], chips: [], at: t1 },
+    { kind: 'tool', name: 'exec', command: 'systemctl status nginx', status: 'aborted', at: t1 + 1000 },
+    { kind: 'message', role: 'assistant', text: '', at: t1 + 2000 },
+  ]);
+  const container = th.containerEl;
+  const assistants = container.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant');
+  assert.equal(assistants.length, 0, '断连/中止不产生空内容 .ai-msg.assistant 气泡');
+  const group = container.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(group, '回合头 + 过程折叠区仍在');
+  assert.equal(group.dataset.state, 'done');
+  assert.equal(group.querySelector('.ai-turn-conclusion'), null, '没有结论气泡容器');
+  const foldBody = group.querySelector('.ai-turn-fold-body');
+  assert.ok(foldBody && foldBody.hidden === true, '折叠区默认收起');
+  assert.equal(foldBody.querySelectorAll('.ai-step').length, 1, '已执行步骤收进折叠区');
+  assert.equal(group.querySelector('.ai-turn-fold-label').textContent, '已执行 1 步');
+
+  // 末尾只剩步骤（没有任何助手消息条目）同样不丢过程、不造空气泡
+  const th2 = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '看看负载', mentions: [], chips: [], at: t1 },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t1 + 500 },
+  ]);
+  const g2 = th2.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(g2 && g2.querySelector('.ai-turn-fold-body').querySelectorAll('.ai-step').length === 1);
+  assert.equal(th2.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant').length, 0);
+});
+
+test('实时 endAiTurn：断连无结论（keep=null）清掉空气泡并把过程折进回合组', async () => {
+  const { ai, state } = await setup();
+  const th = ai.createAiThread({ title: '断连收口' });
+  state.activeThreadId = th.id;
+  const token = ai.beginAiTurn(th);
+  const doc = ai.renderAiMessage('user', '看下磁盘').ownerDocument;
+  const step = doc.createElement('div');
+  step.className = 'ai-step';
+  step.dataset.tool = 'exec';
+  step.dataset.status = 'ok';
+  ai.appendToThreadView(th, step);
+  const emptyBubble = ai.renderAiMessage('assistant', '', { thread: th });
+  assert.ok(th.containerEl.contains(emptyBubble), '断连前留给模型的空气泡先挂在回合容器里');
+
+  ai.endAiTurn(th, token);
+
+  const group = th.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(group, '回合容器仍在');
+  assert.equal(group.dataset.state, 'done', '收口后转 done');
+  assert.equal(group.dataset.hasTools, 'true');
+  assert.equal(group.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant').length, 0,
+    '残留空壳 .ai-msg.assistant 气泡被清理');
+  assert.equal(group.querySelector('.ai-turn-conclusion'), null, '无结论不生成 .ai-turn-conclusion');
+  assert.equal(group.querySelector('.ai-live-steps'), null, '执行中视窗已折叠，不留未收口的过程区');
+  const foldBody = group.querySelector('.ai-turn-fold-body');
+  assert.ok(foldBody && foldBody.hidden === true, '过程折叠进默认收起的折叠区');
+  assert.equal(foldBody.querySelectorAll('.ai-step').length, 1, '已完成步骤保留在折叠区');
+  assert.ok(group.querySelector('.ai-turn-fold-head'), '折叠头存在');
+
+  // 断连且一条过程都没有：空壳回合组直接移除，不留孤立回合头
+  const token2 = ai.beginAiTurn(th);
+  ai.renderAiMessage('assistant', '', { thread: th });
+  ai.endAiTurn(th, token2);
+  assert.equal(th.containerEl.children.filter((c) => c.className === 'ai-turn-group').length, 1,
+    '无过程无结论的空回合组不残留');
+});
+
+test('历史回放用户消息时间戳：保留原始 entry.at 且 CSS 令其靠右紧贴「我」头像', async () => {
+  const { ai, state } = await setup();
+  const at = new Date(2026, 0, 5, 9, 7, 0).getTime();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '你好', mentions: [], chips: [], at },
+    { kind: 'message', role: 'assistant', text: '你好，有什么可以帮你的', mentions: [], at: at + 1000 },
+  ]);
+  const userBubble = th.containerEl.children.find((c) => c.className.includes('ai-msg') && c.dataset.role === 'user');
+  assert.ok(userBubble, '用户气泡存在');
+  const userMeta = userBubble.querySelector('.ai-meta-text');
+  assert.ok(userMeta, '用户气泡带元信息时间');
+  assert.equal(userMeta.children[0].textContent, '09:07', '历史回放用 entry.at 还原原始发送时间，不覆写成打开时刻');
+
+  // renderAiMessage 的 opts.at 入参
+  const direct = ai.renderAiMessage('user', '再问一句', { thread: th, at });
+  assert.equal(direct.querySelector('.ai-meta-text').children[0].textContent, '09:07');
+  // 不传 at 的实时消息仍走当前时钟格式 HH:MM
+  const live = ai.renderAiMessage('user', '实时', { thread: th });
+  assert.match(live.querySelector('.ai-meta-text').children[0].textContent, /^\d{2}:\d{2}$/);
+
+  // CSS 契约：全局 .ai-meta-text 的 flex:1 1 auto 会把 row-reverse 行里的时间拉到最左
+  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const ruleRe = /\.ai-msg\.user \.ai-meta-text\s*\{([^}]*)\}/g;
+  const hits = [...css.matchAll(ruleRe)].map((m) => m[1]);
+  assert.equal(hits.length, 1, '用户消息 .ai-meta-text 只有一条覆盖规则（全局规则唯一的定向特例）');
+  assert.match(hits[0], /flex:\s*0 0 auto;/, '不吃 flex:1 spare space，紧跟「我」头像');
+  assert.match(hits[0], /text-align:\s*right;/, '折行时仍靠右');
+});
+
+test('实时 endAiTurn：mountAgentStep 后中止占位气泡清场，已达步骤折进折叠区且不留空壳', async () => {
+  const { ai, state, doc } = await setup();
+  const th = ai.createAiThread({ title: '中止收口' });
+  state.activeThreadId = th.id;
+  const token = ai.beginAiTurn(th);
+  const step = doc.createElement('div');
+  step.className = 'ai-step';
+  step.dataset.tool = 'exec';
+  step.dataset.status = 'aborted';
+  ai.mountAgentStep(th, step);
+  const placeholder = ai.renderAiMessage('assistant', '（已停止生成）', { thread: th });
+  placeholder.dataset.responseState = 'aborted';
+  const live = th.containerEl.querySelector('.ai-live-steps');
+  assert.ok(live, '执行中过程视窗已挂载');
+
+  ai.endAiTurn(th, token);
+
+  const group = th.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(group, '回合容器仍在');
+  assert.equal(group.dataset.state, 'done');
+  assert.equal(group.querySelector('.ai-live-steps'), null, '执行中视窗已收口，不再停在「正在执行」');
+  assert.equal(group.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant').length, 0,
+    '占位气泡已清场，不留空壳 assistant 气泡');
+  assert.equal(group.querySelector('.ai-turn-conclusion'), null, '占位文本不当结论气泡');
+  const foldBody = group.querySelector('.ai-turn-fold-body');
+  assert.ok(foldBody && foldBody.hidden === true, '过程折进默认收起的折叠区');
+  assert.equal(foldBody.querySelectorAll('.ai-step').length, 1, '已执行步骤保留在折叠区');
+  assert.equal(foldBody.querySelectorAll('.ai-live-note').length, 0, '「（已停止生成）」不得降级成过程说明行');
+
+  // 无过程步骤时保持原样：占位气泡照常早退可见，不生成折叠区
+  const th2 = ai.createAiThread({ title: '纯中止' });
+  state.activeThreadId = th2.id;
+  const token2 = ai.beginAiTurn(th2);
+  const only = ai.renderAiMessage('assistant', '（已停止生成）', { thread: th2 });
+  only.dataset.responseState = 'aborted';
+  ai.endAiTurn(th2, token2);
+  const g2 = th2.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(g2, '无过程时回合组保留');
+  assert.equal(g2.dataset.state, 'done');
+  assert.ok(g2.contains(only), '无过程时占位气泡原样保留');
+  assert.equal(g2.querySelector('.ai-turn-fold-body'), null, '无过程不生成折叠区');
+});
+
+test('历史回放：turnDurationMs 为 null/空串时折叠头回退「已执行 N 步」，不误显「工作了 1 秒」', async () => {
+  const { ai, state } = await setup();
+  const t = new Date(2026, 0, 5, 11, 0, 0).getTime();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '查一下负载', mentions: [], chips: [], at: t },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t + 500 },
+    { kind: 'message', role: 'assistant', text: '负载偏高', agentTurn: true, turnDurationMs: null, at: t + 1000 },
+  ]);
+  const group = th.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(group, '回放生成回合容器');
+  const label = group.querySelector('.ai-turn-fold-label');
+  assert.equal(label.textContent, '已执行 1 步', 'turnDurationMs:null 经 Number(null)===0 误显「工作了 1 秒」的回归已堵');
+  assert.equal(group.querySelector('.ai-msg[data-role="assistant"]').querySelector('.ai-body').textContent, '负载偏高');
+
+  // 空串同样视为无有效耗时；有真实耗时仍按耗时展示
+  const th2 = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '再看一次', mentions: [], chips: [], at: t },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t + 500 },
+    { kind: 'message', role: 'assistant', text: '正常', agentTurn: true, turnDurationMs: '', at: t + 1000 },
+  ]);
+  assert.equal(th2.containerEl.querySelector('.ai-turn-fold-label').textContent, '已执行 1 步', '空串不误判为 0ms');
+
+  const th3 = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '第三次', mentions: [], chips: [], at: t },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t + 500 },
+    { kind: 'message', role: 'assistant', text: '好了', agentTurn: true, turnDurationMs: 12000, at: t + 12000 },
+  ]);
+  assert.equal(th3.containerEl.querySelector('.ai-turn-fold-label').textContent, '工作了 12 秒', '有效耗时照常展示');
+});
