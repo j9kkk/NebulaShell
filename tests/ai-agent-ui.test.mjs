@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { readAllCss } from './helpers/source-bundle.mjs';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 
 const MATCH = (node, sel) => sel.split(',').map((s) => s.trim()).filter(Boolean).some((one) => {
   if (one.startsWith('.')) return node.className.split(/\s+/).includes(one.slice(1));
@@ -190,18 +191,19 @@ async function setup(extra = {}, { api } = {}) {
   const hostSearch = await load('../src/shared/ai-host-search.js');
   await hostSearch.link(() => {});
   await hostSearch.evaluate();
-  const ui = await load('../src/modules/ai-agent-ui.js');
-  await ui.link((specifier) => ({
-    '../shared/icons.js': icons,
-    '../shared/ai-host-search.js': hostSearch,
-    './core.js': core,
-    './hosts.js': hosts,
-    './ai.js': ai,
-    './popover.js': popover,
-  }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
-  await ui.evaluate();
+  const { namespace: ui } = await loadVmGraph('src/modules/ai-agent-ui.js', {
+    context,
+    stubs: {
+      '../shared/icons.js': icons,
+      '../shared/ai-host-search.js': hostSearch,
+      './core.js': core,
+      './hosts.js': hosts,
+      './ai.js': ai,
+      './popover.js': popover,
+    },
+  });
   const { tagNode, ...adapterOpts } = extra;
-  const adapter = ui.namespace.createAgentAdapter({
+  const adapter = ui.createAgentAdapter({
     mount: (node) => { tagNode?.(node); container.append(node); },
     ...adapterOpts,
   });
@@ -238,6 +240,24 @@ test('失败 / 中止的步骤也不留停止按钮', async () => {
   adapter.stepRun(abort, 'run-5');
   adapter.stepEnd(abort, { status: 'aborted' });
   assert.equal(stops(container), 0);
+});
+
+test('step-adapter 异常 / 取消 / 中断路径必须清除 refs.timer（1s setInterval 无残留）', async () => {
+  const { adapter, timers } = await setup();
+  const cases = [
+    ['err', { status: 'error', message: '命令不存在' }],
+    ['abort', { status: 'aborted' }],
+    ['skip', { status: 'skipped', reason: 'sudo' }],
+    ['done', { status: 'done', exitCode: 0, durationMs: 9 }],
+  ];
+  for (const [id, res] of cases) {
+    const s = step(id);
+    adapter.stepStart(s);
+    adapter.stepRun(s, 'run-' + id);
+    assert.equal(timers.size, 1, `${id}: 运行态应有且仅有 1 个 setInterval`);
+    adapter.stepEnd(s, res);
+    assert.equal(timers.size, 0, `${id}: 收口后不得残留 refs.timer`);
+  }
 });
 
 test('不再提供「已连续执行 N 步，是否继续」这张卡', async () => {

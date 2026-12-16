@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 
 class MockElement {
   constructor(tag = 'div') {
@@ -232,16 +233,16 @@ async function mountUi() {
   await hostSearch.link(() => {});
   await hostSearch.evaluate();
 
-  const uiMod = await load('../src/modules/ai-agent-ui.js');
-  await uiMod.link((specifier) => {
-    if (specifier === '../shared/icons.js') return icons;
-    if (specifier === '../shared/ai-host-search.js') return hostSearch;
-    if (specifier === './core.js') return core;
-    if (specifier === './popover.js') return popover;
-    throw new Error('Unknown import: ' + specifier);
+  const { namespace: ui } = await loadVmGraph('src/modules/ai-agent-ui.js', {
+    context,
+    stubs: {
+      '../shared/icons.js': icons,
+      '../shared/ai-host-search.js': hostSearch,
+      './core.js': core,
+      './popover.js': popover,
+    },
   });
-  await uiMod.evaluate();
-  return { ui: uiMod.namespace, root, list, doc, trigger, triggerName, triggerShort, triggerLat, triggerStatus };
+  return { ui, root, list, doc, trigger, triggerName, triggerShort, triggerLat, triggerStatus };
 }
 
 function row(hostId, name, extra = {}) {

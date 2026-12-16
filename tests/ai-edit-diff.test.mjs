@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 
 const MATCH = (node, sel) => sel.split(',').map((s) => s.trim()).filter(Boolean).some((one) => {
   if (one.startsWith('.')) return node.className.split(/\s+/).includes(one.slice(1));
@@ -168,17 +169,18 @@ async function setup(extra = {}) {
   const hostSearch = await load('../src/shared/ai-host-search.js');
   await hostSearch.link(() => {});
   await hostSearch.evaluate();
-  const ui = await load('../src/modules/ai-agent-ui.js');
-  await ui.link((specifier) => ({
-    '../shared/icons.js': icons,
-    '../shared/ai-host-search.js': hostSearch,
-    './core.js': core,
-    './hosts.js': hosts,
-    './ai.js': ai,
-    './popover.js': popover,
-  }[specifier] ?? (() => { throw new Error('unexpected import: ' + specifier); })()));
-  await ui.evaluate();
-  const adapter = ui.namespace.createAgentAdapter({ mount: (node) => container.append(node), ...extra });
+  const { namespace: ui } = await loadVmGraph('src/modules/ai-agent-ui.js', {
+    context,
+    stubs: {
+      '../shared/icons.js': icons,
+      '../shared/ai-host-search.js': hostSearch,
+      './core.js': core,
+      './hosts.js': hosts,
+      './ai.js': ai,
+      './popover.js': popover,
+    },
+  });
+  const adapter = ui.createAgentAdapter({ mount: (node) => container.append(node), ...extra });
   return { adapter, container, anchor, els, ui };
 }
 
@@ -338,7 +340,7 @@ test('范围触发钮：prod 环境徽标独立于连接状态点', async () => 
   const tag = mk('ai-scope-tag', 'ai-scope-tag');
   trigger.hidden = false;
 
-  ui.namespace.updateTargetBar({
+  ui.updateTargetBar({
     kind: 'host', count: 2, hostSummary: '2 台可操作', tone: 'connected', statusText: '全部就绪',
     hosts: [{ name: 'web-1', tags: ['web'] }, { name: 'web-2', tags: ['prod'] }],
   });
@@ -350,7 +352,7 @@ test('范围触发钮：prod 环境徽标独立于连接状态点', async () => 
   assert.equal(status.dataset.tone, 'connected');
   assert.equal(status.hidden, false);
 
-  ui.namespace.updateTargetBar({
+  ui.updateTargetBar({
     kind: 'host', count: 1, hostSummary: 'web-1', tone: 'warn', statusText: '未连接',
     hosts: [{ name: 'web-1', tags: ['web'] }],
   });

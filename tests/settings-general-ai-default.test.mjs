@@ -13,6 +13,17 @@ import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const bundle = (rel, dir) => {
+  const dirAbs = path.join(root, dir);
+  const parts = [read(rel)];
+  if (fs.existsSync(dirAbs)) {
+    for (const f of fs.readdirSync(dirAbs).filter((x) => x.endsWith('.js')).sort()) {
+      parts.push(fs.readFileSync(path.join(dirAbs, f), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+};
+
 
 const html = read('src/index.html');
 // settings.js 已拆为薄门面 + settings/ 子模块:静态契约对门面与全部子模块源码合集生效。
@@ -24,7 +35,7 @@ const settings = [
     .map((f) => read(`src/modules/settings/${f}`)),
 ].join('\n');
 const ai = read('src/modules/ai.js');
-const agentRun = read('src/modules/ai-agent-run.js');
+const agentRun = bundle('src/modules/ai-agent-run.js', 'src/modules/ai-agent-run');
 const css = readAllCss(path.join(root, 'src/style.css'));
 
 const settingsStart = html.indexOf('<div id="modal-settings"');
@@ -133,7 +144,7 @@ test('ai.js / ai-agent-run.js:默认执行模式全链路落盘、新建/清空�
     'remove-scope-all 批量移出不可达主机必须调用 resetScopeGuards(thread)',
   );
   // 完全托管确认弹窗与帮助浮层不得再承诺「退回手动确认」，须与实际降级语义一致
-  const ui = read('src/modules/ai-agent-ui.js');
+  const ui = bundle('src/modules/ai-agent-ui.js', 'src/modules/ai-agent-ui');
   for (const [name, src] of [['ai-agent-run.js', agentRun], ['ai-agent-ui.js', ui]]) {
     assert.ok(!src.includes('退回手动确认'), `${name} 不得再写死「退回手动确认」`);
   }

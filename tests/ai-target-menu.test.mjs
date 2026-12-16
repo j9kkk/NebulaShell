@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { loadVmGraph } from './helpers/vm-graph.mjs';
 import { hostMatchesQuery, hostSearchText } from '../src/shared/ai-host-search.js';
 
 async function loadModule(rel, context) {
@@ -244,19 +245,24 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const hostSearch = await loadModule('../src/shared/ai-host-search.js', context);
   const hostSearchNs = await evaluate(hostSearch, context);
 
-  const run = await loadModule('../src/modules/ai-agent-run.js', context);
-  const runNs = await evaluate(run, context, {
-    './core.js': core,
-    './ai-agent.js': agent,
-    '../shared/ai-target-state.js': targetState,
-    './ai-agent-ui.js': agentUi,
-    '../shared/ai-tools-schema.js': toolsSchema,
-    '../shared/ai-host-search.js': hostSearch,
-    './ai-composer.js': composer,
-    './terminal.js': terminal,
-    './ai-links.js': linkMod,
-    './ai.js': ai,
+  const { namespace: runNs } = await loadVmGraph('src/modules/ai-agent-run.js', {
+    context,
+    stubs: {
+      './core.js': core,
+      './ai-agent.js': agent,
+      '../shared/ai-target-state.js': targetState,
+      './ai-agent-ui.js': agentUi,
+      '../shared/ai-tools-schema.js': toolsSchema,
+      '../shared/ai-host-search.js': hostSearch,
+      './ai-composer.js': composer,
+      './terminal.js': terminal,
+      './ai-links.js': linkMod,
+    },
   });
+  runNs.setAgentRunBridge(ai.namespace);
+  await ai.link(() => {});
+  await ai.evaluate();
+  runNs.setAgentRunBridge(ai.namespace);
   return {
     run: runNs, state, thread, toasts, linkCalls, refreshCalls, persistCalls,
     barViews, noticeCalls, turnCalls, reviveStats, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs,
