@@ -95,8 +95,12 @@
           </div>
         </div>
         <div class="side-body">
-          <!-- 横向分组标签条 -->
-          <div id="host-group-strip" class="host-group-strip" role="group" aria-label="主机分组"></div>
+          <!-- 横向分组标签条:溢出时左右箭头随滚动位置显隐,纵向滚轮在 hosts.js 里转横向 -->
+          <div class="host-group-strip-wrap">
+            <button id="host-group-prev" class="host-group-arrow prev hidden" type="button" title="向左滚动分组" aria-label="向左滚动分组"><span class="mi" data-icon="chevronRight" aria-hidden="true"></span></button>
+            <div id="host-group-strip" class="host-group-strip" role="group" aria-label="主机分组"></div>
+            <button id="host-group-next" class="host-group-arrow next hidden" type="button" title="向右滚动分组" aria-label="向右滚动分组"><span class="mi" data-icon="chevronRight" aria-hidden="true"></span></button>
+          </div>
           <nav id="host-list"></nav>
         </div>
       </div>
@@ -1654,10 +1658,12 @@
         <span class="spacer"></span>
         <button class="btn icon ghost" type="button" data-modal-close title="关闭 (Esc)" aria-label="关闭"><span class="mi" data-icon="x"></span></button>
       </div>
-      <table id="fp-table" class="hidden">
-        <thead><tr><th>主机</th><th>指纹(SHA256)</th><th>操作</th></tr></thead>
-        <tbody id="fp-tbody"></tbody>
-      </table>
+      <div class="fp-table-wrap">
+        <table id="fp-table" class="hidden">
+          <thead><tr><th>主机</th><th>指纹(SHA256)</th><th>操作</th></tr></thead>
+          <tbody id="fp-tbody"></tbody>
+        </table>
+      </div>
       <!-- 空态走表外原语(见 docs/ui-layout-contract.md R1):不占数据行槽位 -->
       <div id="fp-empty" class="empty-state hidden">
         <div class="empty-state-title">暂无记录</div>

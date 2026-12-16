@@ -134,6 +134,20 @@ for (const theme of ['dark', 'light']) {
   }
   step(`${'--text-on-accent'.padEnd(15)} on --accent`, find(t, '--text-on-accent'), find(t, '--accent'), 4.5);
   step(`${'--text-on-accent'.padEnd(15)} on --danger`, find(t, '--text-on-accent'), find(t, '--danger'), 4.5);
+  // 危险操作按钮(.btn.danger)的文字固定白字(--btn-danger-text: #ffffff),背景保持
+  // --danger 不变。暗色 --danger #ff6b6b 配白字只有 2.78:1、达不到常规文字 4.5:1,这是
+  // 产品拍板的固定配色(不得把红底改深);阈值按「必须纯白且仍可辨识」下调到 2.5:1,
+  // 同时锁死 token 值必须是 #ffffff,避免有人改回深墨字绕过亮度检查。
+  const dangerTextRaw = String(t['--btn-danger-text'] || '').trim().toLowerCase();
+  const dangerTextWhite = dangerTextRaw === '#ffffff' || dangerTextRaw === '#fff';
+  if (!dangerTextWhite) bad++;
+  local.push({
+    label: '--btn-danger-text 必须为 #ffffff',
+    value: dangerTextRaw || '(未定义)',
+    min: '#ffffff',
+    ok: dangerTextWhite,
+  });
+  step(`${'--btn-danger-text'.padEnd(15)} on --danger`, find(t, '--btn-danger-text') ?? parseColor('#ffffff'), find(t, '--danger'), 2.5);
   // 主按钮真正画出来的是 --btn-primary-text on --btn-primary-bg(渐变),不是 --accent。
   // 渐变每个色标都要够 —— 取最亮的那个色标作为最坏情况。
   const stops = [...String(t['--btn-primary-bg'] || '').matchAll(/#[0-9a-fA-F]{6}/g)].map((m) => parseColor(m[0]));

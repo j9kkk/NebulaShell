@@ -1082,6 +1082,57 @@ function bindMenuRow(btn, it, menu) {
   // document 捕获阶段就吃掉了这些键,行级监听永远收不到,留着只是死代码。
 }
 
+/// 行尾可选次操作钮(it.action = { icon?, label, title?, run }):与主行按钮并列放在
+/// .ctx-row 里,绝不嵌套 <button>(嵌套按钮点击语义与焦点会打架)。点击只执行
+/// action.run() 而不触发主行 run;run() 返回新的 items 数组时原地刷新剩余行,
+/// 返回 null/空数组(或主行动作已把菜单关掉)时优雅收口。
+function menuRowWithAction(btn, it, menu) {
+  if (!it.action) return btn;
+  const row = document.createElement('div');
+  row.className = 'ctx-row';
+  row.setAttribute('role', 'none');
+  row.appendChild(btn);
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'ctx-row-action';
+  action.setAttribute('aria-label', it.action.label || it.action.title || '操作');
+  if (it.action.title) action.title = it.action.title;
+  if (it.action.icon) action.innerHTML = icon(it.action.icon, { size: 12 });
+  else action.textContent = '×';
+  action.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    // 刷新会重建行:记住被点行在可聚焦行里的序号与菜单滚动位置,
+    // 重建后落焦到原序号(删末尾则退到前一项)并用 preventScroll 保住视口。
+    const prevScroll = Number(menu.scrollTop) || 0;
+    const itemButtons = [...menu.querySelectorAll('.menu-items-host .ctx-item')];
+    const removedIndex = Math.max(0, itemButtons.indexOf(btn));
+    Promise.resolve()
+      .then(() => it.action.run?.())
+      .then((nextItems) => {
+        if (menu.classList.contains('hidden')) return;
+        if (Array.isArray(nextItems) && nextItems.length) {
+          menu._menuItems = nextItems;
+          menu._menuHasChecks = nextItems.some((x) => x && !isMenuSeparator(x) && x.checked !== undefined);
+          renderMenuRows(menu);
+          menu.scrollTop = prevScroll;
+          const nextItemsEls = [...menu.querySelectorAll('.menu-items-host .ctx-item')];
+          const usable = nextItemsEls.filter((el) => el.getAttribute('aria-disabled') !== 'true');
+          const target = usable[Math.min(removedIndex, usable.length - 1)]
+            || nextItemsEls[0]
+            || menu.querySelector('.menu-items-host .ctx-row-action');
+          target?.focus?.({ preventScroll: true });
+          menu.scrollTop = prevScroll;
+        } else {
+          closeCtxMenu();
+        }
+      })
+      .catch((error) => toast(error.message || '操作失败', 'error'));
+  });
+  row.appendChild(action);
+  return row;
+}
+
 /// 按当前过滤词重建行列表:分隔线折叠、空组省略、无命中时给空状态。
 function renderMenuRows(menu) {
   const host = menu._rowsHost;
@@ -1100,7 +1151,7 @@ function renderMenuRows(menu) {
     }
     const btn = menuRowNode(it, { hasChecks: !!menu._menuHasChecks });
     bindMenuRow(btn, it, menu);
-    host.appendChild(btn);
+    host.appendChild(menuRowWithAction(btn, it, menu));
   }
   if (!entries.length) appendMenuEmpty(host, menu);
   showMenuReason(menu, host.querySelector('.ctx-item'));
@@ -1333,7 +1384,16 @@ export function bindCtxMenuDismiss() {
   }, true);
   window.addEventListener('resize', closeCtxMenu);
   window.addEventListener('blur', closeCtxMenu);
-  document.addEventListener('scroll', (event) => { if (!event.target.closest?.('#ctx-menu, #ctx-sub')) closeCtxMenu(); }, true);
+  document.addEventListener('scroll', (event) => {
+    const target = event.target;
+    if (target?.closest?.('#ctx-menu, #ctx-sub')) return;
+    // 标签条滚动/重排不关锚在「全部标签」按钮上的下拉:关闭标签会收缩 scrollWidth
+    // 并触发异步 scroll,不豁免会把刚原地刷新的列表误关掉。菜单锚点是固定的按钮,
+    // 不受标签条滚动影响;其它滚动仍按原规则收起菜单。
+    const m = $('#ctx-menu');
+    if (m?._trigger?.id === 'btn-tab-list' && target?.closest?.('#tabs')) return;
+    closeCtxMenu();
+  }, true);
 }
 
 /// 顺手拦下 DOM 里所有外链(<a data-external>,即 Markdown 渲染出来的链接)。

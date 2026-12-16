@@ -186,7 +186,8 @@ class Element extends EventTargetAdapter {
   get offsetHeight() { return Math.round(this.rect.height); }
   getBoundingClientRect() { return this.rect; }
   getClientRects() { return this.isConnected && !this.closest('.hidden') ? [this.rect] : []; }
-  focus() {
+  focus(options) {
+    this.lastFocusOptions = options;
     for (let node = this; node instanceof Element; node = node.parentNode) if (node.inert) return;
     if (!this.isConnected || this.disabled || this.closest('.hidden')) return;
     if (this.ownerDocument.activeElement === this) return;
@@ -718,6 +719,107 @@ test('context menu disabled entries carry aria-disabled + reason and ignore acti
   assert.equal(paste.getAttribute('aria-disabled'), 'true'); assert.equal(paste.getAttribute('aria-description'), 'Read-only session');
   paste.click(); await flush(); assert.equal(runs, 0); assert.equal(ctx.classList.contains('hidden'), false);
   core.closeCtxMenu();
+});
+
+test('context menu row trailing action is a sibling button (never nested), refreshes in place, and closes on empty', async () => {
+  const { core, ctx, document } = await setup();
+  let mainRuns = 0;
+  let closeRuns = 0;
+  const items = [
+    {
+      label: '主机 A', icon: 'circleDot', checked: false,
+      run() { mainRuns++; },
+      action: {
+        icon: 'x', title: '关闭标签', label: '关闭标签 主机 A',
+        run() {
+          closeRuns++;
+          return [{
+            label: '主机 B', icon: 'circleDot', checked: true, run() {},
+            action: { icon: 'x', title: '关闭标签', label: '关闭标签 主机 B', run: () => null },
+          }];
+        },
+      },
+    },
+    {
+      label: '主机 B', icon: 'circleDot', checked: true,
+      run() { mainRuns++; },
+      action: { icon: 'x', title: '关闭标签', label: '关闭标签 主机 B', run: () => null },
+    },
+  ];
+  core.showCtxMenu(10, 10, items);
+  const rows = ctx.querySelectorAll('.ctx-row');
+  const actions = ctx.querySelectorAll('.ctx-row-action');
+  assert.equal(rows.length, 2);
+  assert.equal(actions.length, 2);
+  const mainA = rows[0].querySelector('.ctx-item');
+  assert.equal(rows[0].children.length, 2, '.ctx-row 只含主行按钮 + 行尾次操作钮');
+  assert.equal(mainA.contains(actions[0]), false, '关闭钮与主行按钮并列,不嵌套 <button>');
+  assert.equal(actions[0].tagName, 'BUTTON');
+  assert.equal(actions[0].getAttribute('aria-label'), '关闭标签 主机 A');
+  assert.equal(actions[0].title, '关闭标签');
+  assert.equal(actions[0].getAttribute('role'), null, '次操作钮不占 menuitem 语义');
+
+  actions[0].click(); await flush();
+  assert.equal(mainRuns, 0, '点关闭钮不触发主行 run');
+  assert.equal(closeRuns, 1);
+  assert.equal(ctx.classList.contains('hidden'), false, 'run 返回剩余项时菜单保持展开');
+  const refreshed = ctx.querySelectorAll('.ctx-row');
+  assert.equal(refreshed.length, 1, '原地刷新为剩余 1 行');
+  assert.equal(refreshed[0].querySelector('.ctx-label').textContent, '主机 B');
+  assert.equal(document.activeElement, refreshed[0].querySelector('.ctx-item'), '刷新后焦点落回可用行');
+
+  refreshed[0].querySelector('.ctx-row-action').click(); await flush();
+  assert.equal(ctx.classList.contains('hidden'), true, 'run 返回 null 时收口关闭菜单');
+});
+
+test('in-place menu refresh keeps scrollTop and focuses the neighbouring row without scrolling', async () => {
+  const { core, ctx, document } = await setup();
+  let labels = Array.from({ length: 12 }, (_, i) => `标签 ${i + 1}`);
+  const build = () => labels.map((label) => ({
+    label, icon: 'circleDot', checked: false, run() {},
+    action: {
+      icon: 'x', title: '关闭标签', label: `关闭标签 ${label}`,
+      run() {
+        labels = labels.filter((x) => x !== label);
+        return build();
+      },
+    },
+  }));
+  core.showCtxMenu(10, 10, build());
+  ctx.scrollTop = 160;
+  let rows = ctx.querySelectorAll('.ctx-row');
+  assert.equal(rows.length, 12);
+  rows[8].querySelector('.ctx-row-action').click(); await flush();
+  assert.equal(ctx.classList.contains('hidden'), false, '长列表关闭后菜单保持展开');
+  rows = ctx.querySelectorAll('.ctx-row');
+  assert.equal(rows.length, 11);
+  assert.equal(ctx.scrollTop, 160, '原地刷新保留菜单滚动位置,不跳顶');
+  const refreshed = ctx.querySelectorAll('.ctx-item');
+  assert.equal(document.activeElement, refreshed[8], '焦点落在被删行原序号(下一行顶替)');
+  assert.equal(document.activeElement.textContent.includes('标签 10'), true);
+  assert.equal(document.activeElement.lastFocusOptions?.preventScroll, true, '落焦带 preventScroll');
+
+  // 删末尾行时焦点退到新的最后一行,仍保住滚动位置
+  ctx.scrollTop = 90;
+  ctx.querySelectorAll('.ctx-row')[10].querySelector('.ctx-row-action').click(); await flush();
+  rows = ctx.querySelectorAll('.ctx-row');
+  assert.equal(rows.length, 10);
+  assert.equal(ctx.scrollTop, 90);
+  assert.equal(document.activeElement, ctx.querySelectorAll('.ctx-item')[9], '删末行后焦点退到新末行');
+  assert.equal(document.activeElement.textContent.includes('标签 11'), true);
+});
+
+test('tab strip scroll does not dismiss the tab-list dropdown, other outside scroll still does', async () => {
+  const { core, add, app, ctx } = await setup();
+  const tabs = add(app, 'div', 'tabs');
+  const trigger = add(app, 'button', 'btn-tab-list');
+  core.bindCtxMenuDismiss();
+  core.showCtxMenu(10, 10, [{ label: 'Tab A', run() {} }], { trigger, label: '全部标签' });
+  assert.equal(ctx.classList.contains('hidden'), false);
+  tabs.dispatchEvent(new DomEvent('scroll', { bubbles: false }));
+  assert.equal(ctx.classList.contains('hidden'), false, '标签条重排/滚动不误关全部标签下拉');
+  add(app, 'div', 'outside-scroller').dispatchEvent(new DomEvent('scroll', { bubbles: false }));
+  assert.equal(ctx.classList.contains('hidden'), true, '其它区域滚动仍按全局规则收起菜单');
 });
 
 test('every registered command with an availability condition also declares a disabled reason', async () => {

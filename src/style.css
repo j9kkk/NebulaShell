@@ -36,6 +36,7 @@
   --active-bg: rgba(91, 140, 255, 0.18);
   --btn-primary-bg:  linear-gradient(135deg, #3a68d9, #2f57c4);
   --btn-primary-text: #ffffff;
+  --btn-danger-text: #ffffff;
   --ai-user-bubble: #23407e;
   --ai-user-text: #e6edf3;
   --modal-backdrop: rgba(4, 8, 16, 0.65);
@@ -230,6 +231,7 @@
   --active-bg: rgba(9, 105, 218, 0.14);
   --btn-primary-bg: linear-gradient(135deg, #0969da, #0550ae);
   --btn-primary-text: #ffffff;
+  --btn-danger-text: #ffffff;
   --ai-user-bubble: #ddf4ff;
   --ai-user-text: #0550ae;
   --modal-backdrop: rgba(31, 35, 40, 0.45);
@@ -658,18 +660,45 @@ body.resizing iframe, body.resizing xterm { pointer-events: none; }
 .side-header .search-clear-btn svg { width: 10px; height: 10px; }
 #host-search { width: 100%; }
 
-/* 横向分组标签条：24px 无边框胶囊，激活用 accent 12% 底 */
+/* 横向分组标签条：24px 无边框胶囊，激活用 accent 12% 底。
+   外层只负责定位箭头；滚动容器不因箭头显隐改变宽度（箭头绝对定位叠在两端）。 */
+.host-group-strip-wrap {
+  position: relative; display: flex; align-items: stretch; flex: none;
+  border-bottom: 1px solid var(--border-subtle);
+}
 .host-group-strip {
+  flex: 1; min-width: 0;
   display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none;
-  padding: 6px 12px 8px; border-bottom: 1px solid var(--border-subtle); flex: none;
+  padding: 6px 12px 8px;
 }
 .host-group-strip::-webkit-scrollbar { display: none; }
-/* 只在真正溢出时加渐隐（hosts.js 判 scrollWidth 后挂 .is-over），避免遮住最后一个胶囊 */
-.host-group-strip.is-over {
-  /* 只改绘制，不改盒尺寸：padding 会让 scrollWidth 变化，触发 ResizeObserver 循环 */
-  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 44px), transparent);
-          mask-image: linear-gradient(90deg, #000 calc(100% - 44px), transparent);
+/* 溢出方向渐隐：只改绘制（mask），不改盒尺寸；左右各自按滚动位置显隐 */
+.host-group-strip.is-over-left {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 48px);
+          mask-image: linear-gradient(90deg, transparent 0, #000 48px);
 }
+.host-group-strip.is-over-right {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 48px), transparent 100%);
+          mask-image: linear-gradient(90deg, #000 calc(100% - 48px), transparent 100%);
+}
+.host-group-strip.is-over-left.is-over-right {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 48px, #000 calc(100% - 48px), transparent 100%);
+          mask-image: linear-gradient(90deg, transparent 0, #000 48px, #000 calc(100% - 48px), transparent 100%);
+}
+/* 箭头本体不透明:opacity 会让底色透出滚动文字,在箭头上形成残影 */
+.host-group-arrow {
+  position: absolute; top: 6px; bottom: 8px; width: 24px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-sm); background: var(--panel);
+  color: var(--muted); cursor: pointer; z-index: var(--z-indicator);
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.host-group-arrow.prev { left: 2px; }
+.host-group-arrow.next { right: 2px; }
+.host-group-arrow svg { display: block; width: 12px; height: 12px; }
+.host-group-arrow.prev svg { transform: rotate(180deg); }
+.host-group-arrow:hover { color: var(--text); background: var(--hover-bg); }
+.host-group-arrow:disabled { opacity: .5; cursor: default; }
 .host-group-chip {
   display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
   border-radius: var(--radius-pill); font-size: var(--fs-xs); font-weight: 500; color: var(--muted);
@@ -4471,7 +4500,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .btn.icon { --ctl-h: 26px; width: var(--ctl-h); flex: none; padding: 0; font-size: var(--fs-md); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--text); border-color: var(--border); }
-/* .btn.danger(2885 行,实心红底)优先级虽低但在文件后部,会盖掉 ghost 的透明背景,
+/* .btn.danger(文件后部,实心红底)优先级虽低但在文件后部,会盖掉 ghost 的透明背景,
    与 ghost.danger 的红字叠加成"红底红字";此处显式压回 ghost 形态 */
 .btn.ghost.danger { background: transparent; border-color: transparent; color: var(--danger); }
 .btn.ghost.danger:hover { background: var(--danger-hover-bg); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
@@ -6723,8 +6752,12 @@ body.file-dragging { user-select: none; cursor: grabbing; }
 .batch-foot-btns { display: flex; gap: 10px; flex: none; }
 
 /* 转发/指纹表格 */
+.fp-table-wrap { overflow-x: auto; max-width: 100%; }
+#modal-fp .modal-card { width: min(840px, 92vw); }
 #fw-table, #fp-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); margin-top: 6px; }
 #fw-table th, #fw-table td, #fp-table th, #fp-table td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+/* SHA256 指纹必须单行完整展示:列宽不够时由 .fp-table-wrap 横向滚动兜底 */
+#fp-table th:nth-child(2), #fp-table td:nth-child(2) { white-space: nowrap; }
 #fp-table td.fp-actions { white-space: nowrap; }
 .fp-row-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
 .badge-run { color: var(--accent2); }
@@ -6863,6 +6896,18 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   cursor: pointer;
 }
 :is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); }
+/* 行尾次操作(如标签下拉里的 × 关闭):与主行按钮并列成 flex 兄弟,不嵌套 <button>。
+   主行仍占满剩余宽度,× 固定 25px 点击区并用全局焦点环。 */
+:is(#ctx-menu, #ctx-sub) .ctx-row { display: flex; align-items: center; gap: 2px; flex: none; }
+:is(#ctx-menu, #ctx-sub) .ctx-row > .ctx-item { flex: 1 1 auto; min-width: 0; }
+:is(#ctx-menu, #ctx-sub) .ctx-row-action {
+  flex: none; width: 25px; height: 25px; margin-right: 2px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-sm); background: none;
+  color: var(--muted); cursor: pointer; font-size: var(--fs-md); line-height: 1;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-row-action:hover { background: var(--hover-bg); color: var(--text); }
+:is(#ctx-menu, #ctx-sub) .ctx-row-action svg { display: block; width: 12px; height: 12px; }
 /* 三列:①图标/状态槽 ②标签 ③快捷键或 ›。
    槽宽恒定 18px(flex 不参与收缩):有没有图标、是不是开关项,标签左缘都在同一条竖线上
    (旧版按 hasChecks 条件插入 .ctx-check,两种菜单会差一列)。 */
@@ -7020,7 +7065,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .confirm-message { color: var(--text); font-size: var(--fs-md); line-height: 1.7; margin: 4px 0 8px; word-break: break-word; white-space: pre-wrap; max-height: 52vh; overflow-y: auto; }
 #modal-prompt .inp { width: 100%; margin: 2px 0 6px; }
 #modal-prompt .small-note { display: block; margin-bottom: 4px; }
-.btn.danger { background: var(--danger); border-color: var(--danger); color: var(--text-on-accent); }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: var(--btn-danger-text); }
 .btn.danger:hover { filter: brightness(1.1); }
 
 /* 窄窗口断点:@media (max-width:700px) / (max-width:480px) / (max-height:500px)
