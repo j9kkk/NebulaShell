@@ -9,6 +9,7 @@ import {
   eventsUpTo,
   compileOps,
   WRITE_CHUNK_LIMIT,
+  __castPlayerTestHooks as hooks,
 } from '../src/modules/cast-player.js';
 
 const read = (rel) => readFile(new URL(rel, import.meta.url), 'utf8');
@@ -155,4 +156,238 @@ test('CSS 回归: .cast-term 用 inset: 8px 且无 padding,addon-fit 不再多�
   assert.match(css, /\.cast-term \.xterm\s*\{[^}]*height:\s*100%;/);
   // 回放器内边距与主终端 .term-surface 同一口径(inset,不用 padding)
   assert.match(css.replace(/\/\*[\s\S]*?\*\//g, ''), /\.term-surface\s*\{[^}]*position:\s*absolute;\s*inset:/);
+});
+
+// —— 异步重放状态机行为回归:假 term / rAF / document 直接驱动模块内状态机 ——
+
+function makeTerm() {
+  const term = {
+    writes: [],
+    resets: [],
+    pending: [],
+    options: {},
+    reset() { term.resets.push(term.writes.length); },
+    write(data, cb) {
+      if (data) term.writes.push(String(data));
+      if (cb) term.pending.push(cb);
+    },
+    resize() {},
+  };
+  return term;
+}
+
+function flushWrites(term, max = 5000) {
+  let n = 0;
+  while (term.pending.length && n < max) {
+    const cb = term.pending.shift();
+    cb();
+    n += 1;
+  }
+  return n;
+}
+
+function installEnv(term) {
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  let seq = 0;
+  const rafs = new Map();
+  globalThis.document = { getElementById: () => null };
+  globalThis.requestAnimationFrame = (fn) => { seq += 1; rafs.set(seq, fn); return seq; };
+  globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };
+  const P = hooks.P;
+  Object.assign(P, {
+    term,
+    fit: { fit() {} },
+    items: [],
+    duration: 0,
+    cur: 0,
+    idx: 0,
+    playing: false,
+    speed: 1,
+    idle: true,
+    raf: 0,
+    lastTs: 0,
+    loaded: false,
+    header: null,
+    fileName: '',
+    currentPath: '',
+    seekGen: 0,
+    busy: false,
+    pendingRender: null,
+    seekRaf: 0,
+    dragging: false,
+    resumeAfterDrag: false,
+  });
+  return {
+    rafs,
+    restore() {
+      globalThis.document = prevDoc;
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancel;
+    },
+  };
+}
+
+const recordingEvents = () => {
+  const events = [];
+  for (let i = 0; i < 300; i += 1) events.push([i * 0.01, 'o', `L${i}\r\n`]);
+  events.push([3.5, 'o', 'TAIL-MARKER-A\r\n']);
+  events.push([3.6, 'o', 'TAIL-MARKER-B\r\n']);
+  return events;
+};
+
+test('tick 在重放作业 busy 期间等待不推进 cur,作业落完后继续喂入尾帧不丢失', () => {
+  const term = makeTerm();
+  const env = installEnv(term);
+  try {
+    hooks.loadRecording({ header: { version: 2 }, events: recordingEvents() }, 'tail.cast');
+    flushWrites(term);
+    assert.equal(hooks.P.busy, false);
+    const total = hooks.P.items.length;
+
+    // 模拟 4x 播放中拖到 94% 松手:renderTo 在途(busy) + 恢复播放
+    hooks.P.speed = 4;
+    hooks.seekTo(3.4);
+    hooks.play();
+    assert.equal(hooks.P.busy, true, '重放作业应占用写队列');
+    assert.equal(hooks.P.playing, true);
+
+    // busy 期间跨越大段时间戳:旧实现会把 cur 推到终点并 pause;修复后必须原地等待
+    hooks.tick(1000);
+    assert.equal(hooks.P.playing, true, 'busy 期间不得暂停');
+    assert.equal(hooks.P.cur, 3.4, 'busy 期间不得推进 cur');
+    hooks.tick(2000);
+    assert.equal(hooks.P.playing, true, '跨 1s 时间戳也不得判结束');
+    assert.equal(hooks.P.cur, 3.4);
+
+    // 作业落完:busy 清零,cur 仍停在 3.4,游标落在目标时间点
+    flushWrites(term);
+    assert.equal(hooks.P.busy, false);
+    assert.equal(hooks.P.playing, true);
+    assert.equal(hooks.P.cur, 3.4);
+    assert.equal(hooks.P.idx, eventsUpTo(hooks.P.items, 3.4));
+    assert.ok(hooks.P.idx < total, '尾段事件尚未喂入');
+
+    // 下一帧正常推进到终点并喂入尾段(tick 只拿到当前帧 dt,不会跳尾)
+    const beforeWrites = term.writes.length;
+    hooks.tick(2250);
+    assert.equal(hooks.P.cur, hooks.P.duration);
+    assert.equal(hooks.P.playing, false, '到终点自动暂停');
+    assert.equal(hooks.P.idx, total, '所有事件都已喂入');
+    const tail = term.writes.slice(beforeWrites).join('');
+    assert.match(tail, /TAIL-MARKER-A/, '尾段第一条事件不能丢');
+    assert.match(tail, /TAIL-MARKER-B/, '最后一条事件不能丢');
+  } finally {
+    hooks.pause();
+    env.restore();
+  }
+});
+
+test('stop() 取消在途与排队重放:关窗后旧分块不写 term 也不覆盖 P.idx', () => {
+  const term = makeTerm();
+  const env = installEnv(term);
+  try {
+    hooks.loadRecording({ header: { version: 2 }, events: recordingEvents() }, 'stop.cast');
+    flushWrites(term);
+
+    // 在途作业(仅发出栅栏 write,回调未跑) + 又一个排队作业
+    hooks.seekTo(1.0);
+    hooks.seekTo(1.5);
+    assert.equal(hooks.P.busy, true);
+    assert.ok(hooks.P.pendingRender, '应有排队重放作业');
+    const writesBeforeStop = term.writes.length;
+    const resetsBeforeStop = term.resets.length;
+
+    hooks.stop();
+    assert.equal(hooks.P.pendingRender, null, 'stop 必须清空排队作业');
+    assert.equal(hooks.P.cur, 0);
+    assert.equal(hooks.P.dragging, false);
+    const idxAfterStop = hooks.P.idx;
+    assert.equal(idxAfterStop, eventsUpTo(hooks.P.items, 1.5), 'idx 停在最后一次 seek 目标');
+
+    // 落完旧的栅栏回调:代次不匹配应立即中止,不 reset / 不写 / 不覆盖 idx
+    flushWrites(term);
+    assert.equal(hooks.P.busy, false);
+    assert.equal(term.writes.length, writesBeforeStop, '旧作业不得继续写终端');
+    assert.equal(term.resets.length, resetsBeforeStop, '旧作业不得再 reset');
+    assert.equal(hooks.P.idx, idxAfterStop, '旧作业不得把 P.idx 覆盖回更早的 seek 目标');
+  } finally {
+    env.restore();
+  }
+});
+
+test('stop() 在分块写入中途取消:下一块回调看到代次落后即中止', () => {
+  const term = makeTerm();
+  const env = installEnv(term);
+  try {
+    // 用超长数据制造 >1 个 64K 块
+    const big = [];
+    for (let i = 0; i < 40; i += 1) big.push([i * 0.01, 'o', 'Z'.repeat(4096)]);
+    hooks.loadRecording({ header: { version: 2 }, events: big }, 'chunk.cast');
+    flushWrites(term);
+    hooks.seekTo(hooks.P.duration);
+    // 只跑栅栏回调:此时 reset 已执行并写出了第一块,step 回调还挂在队列里
+    const first = term.pending.shift();
+    first();
+    assert.equal(hooks.P.busy, true);
+    assert.ok(term.pending.length > 0, '应有待写下一块的 step 回调');
+    const writesAfterFirstChunk = term.writes.length;
+    const resetsAfterReset = term.resets.length;
+    hooks.stop();
+    assert.equal(hooks.P.pendingRender, null);
+    flushWrites(term);
+    assert.equal(term.writes.length, writesAfterFirstChunk, '取消后不得再写后续块');
+    assert.equal(term.resets.length, resetsAfterReset, '取消后不得再次 reset');
+    assert.equal(hooks.P.busy, false);
+  } finally {
+    env.restore();
+  }
+});
+
+test('loadRecording() 收掉旧拖动态与挂起 seekRaf,并让旧录像在途重放失效', () => {
+  const term = makeTerm();
+  const env = installEnv(term);
+  try {
+    hooks.loadRecording({ header: { version: 2 }, events: [[0, 'o', 'OLD-RECORDING\r\n'], [1, 'o', 'old\r\n']] }, 'old.cast');
+    flushWrites(term);
+
+    // 模拟正在拖动:有挂起节流帧 + 拖动态 + 在途 seek
+    let staleSeekRan = false;
+    const staleId = globalThis.requestAnimationFrame(() => { staleSeekRan = true; });
+    hooks.P.seekRaf = staleId;
+    hooks.P.dragging = true;
+    hooks.P.resumeAfterDrag = true;
+    hooks.seekTo(0.5);
+    assert.equal(hooks.P.busy, true);
+
+    // 切到新录像:清掉拖动态/挂起帧,旧在途作业不得落到新录像终端
+    hooks.loadRecording({ header: { version: 2 }, events: [[0, 'o', 'NEW-RECORDING\r\n'], [2, 'o', 'new-tail\r\n']] }, 'new.cast');
+    assert.equal(hooks.P.dragging, false, '拖动态必须复位');
+    assert.equal(hooks.P.resumeAfterDrag, false);
+    assert.equal(hooks.P.seekRaf, 0, '挂起节流帧必须取消');
+    assert.equal(env.rafs.has(staleId), false, '旧 seek 回调已从调度表移除');
+    assert.equal(staleSeekRan, false);
+
+    const writesAtSwitch = term.writes.length;
+    const resetsAtSwitch = term.resets.length;
+    flushWrites(term);
+    const afterSwitch = term.writes.slice(writesAtSwitch).join('');
+    assert.doesNotMatch(afterSwitch, /OLD-RECORDING/, '旧录像在途作业不得写入新录像终端');
+    assert.match(afterSwitch, /NEW-RECORDING/, '新录像首屏应写入');
+    assert.equal(term.resets.length, resetsAtSwitch + 1, '只应为新录像 reset 一次');
+    assert.equal(hooks.P.busy, false);
+    assert.equal(hooks.P.duration, 2);
+    assert.equal(hooks.P.idx, eventsUpTo(hooks.P.items, 0));
+    assert.equal(hooks.P.loaded, true);
+  } finally {
+    env.restore();
+  }
+});
+
+test('重放状态机源码约束:tick busy 等待 / stop 取消 / loadRecording 复位', async () => {
+  const src = await read('../src/modules/cast-player.js');
+  assert.match(src, /function tick\(ts\)\s*\{[\s\S]{0,300}?if \(P\.busy\)\s*\{[\s\S]{0,300}?P\.lastTs = ts;[\s\S]{0,200}?requestAnimationFrame\(tick\)/);
+  assert.match(src, /function stop\(\)\s*\{[\s\S]{0,300}?P\.seekGen \+= 1;[\s\S]{0,120}?P\.pendingRender = null;/);
+  assert.match(src, /function loadRecording\([\s\S]{0,400}?P\.dragging = false;[\s\S]{0,200}?cancelAnimationFrame\(P\.seekRaf\)/);
 });

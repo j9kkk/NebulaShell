@@ -398,11 +398,18 @@ function feedUntil(limit) {
 
 function tick(ts) {
   if (!P.playing) return;
+  if (P.busy) {
+    // 重放作业占用写队列时只等不推进:否则 cur 先触达 duration 触发 pause,
+    // 作业落完后尾段事件再也无人 feedUntil,整段丢失。
+    P.lastTs = ts;
+    P.raf = requestAnimationFrame(tick);
+    return;
+  }
   if (!P.lastTs) P.lastTs = ts;
   const dt = ts - P.lastTs;
   P.lastTs = ts;
   P.cur = advanceTime(P.cur, dt, P.speed, P.duration);
-  if (!P.busy) feedUntil(P.cur);
+  feedUntil(P.cur);
   updateProgress();
   if (P.cur >= P.duration - 1e-6) {
     P.cur = P.duration;
@@ -432,6 +439,9 @@ function pause() {
 
 function stop() {
   pause();
+  // 取消在途/排队重放:关窗后旧分块不得继续写 term 或覆盖 P.idx
+  P.seekGen += 1;
+  P.pendingRender = null;
   P.cur = 0;
   P.dragging = false;
   P.resumeAfterDrag = false;
@@ -487,6 +497,13 @@ function recompress() {
 }
 
 function loadRecording(data, displayName) {
+  // 切录像先收掉上一段遗留的拖动态与挂起节流帧,避免旧回调对新录像错位 seek
+  P.dragging = false;
+  P.resumeAfterDrag = false;
+  if (P.seekRaf) {
+    cancelAnimationFrame(P.seekRaf);
+    P.seekRaf = 0;
+  }
   const header = (data && data.header) || {};
   const rawEvents = (data && data.events) || [];
   P.header = header;
@@ -800,3 +817,18 @@ function bindPlayerUi() {
     });
   }
 }
+
+/// 仅供 node 单测驱动内部重放状态机(配合假 term / rAF / document),
+/// 生产代码不要调用。
+export const __castPlayerTestHooks = {
+  P,
+  renderTo,
+  pumpRender,
+  tick,
+  play,
+  pause,
+  seekTo,
+  stop,
+  loadRecording,
+  feedUntil,
+};
