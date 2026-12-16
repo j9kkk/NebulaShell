@@ -335,6 +335,34 @@ async function main() {
     await openSection(section);
     await resetScroll(section);
     const s = await sectionSnapshot(section);
+    if (section === 'general') {
+      // 常规分区两行同处一个 .form-grid:标签列与右列控件左边缘必须严格对齐(resting 态,不依赖 hover)
+      const g = await page.evaluate(() => {
+        const q = (sel) => document.querySelector(sel);
+        const box = (el) => {
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { l: Math.round(r.left * 100) / 100, r: Math.round(r.right * 100) / 100, t: Math.round(r.top * 100) / 100 };
+        };
+        const rowA = q('#settings-sec-general #term-appearance-row');
+        const ctrl = q('#settings-sec-general .term-appearance-ctrl');
+        const slider = q('#settings-sec-general #term-appearance-slider');
+        const dirField = q('#settings-sec-general .dir-field');
+        const rowB = dirField ? dirField.previousElementSibling : null;
+        const grid = q('#settings-sec-general .form-grid');
+        return {
+          oneGrid: !!grid && rowA?.parentElement === grid && dirField?.parentElement === grid
+            && rowB?.parentElement === grid && ctrl?.parentElement === grid,
+          rows: document.querySelectorAll('#settings-sec-general .form-grid').length,
+          a: box(rowA), b: box(rowB), slider: box(slider), dirField: box(dirField),
+        };
+      });
+      const dLabel = g.a && g.b ? Math.abs(g.a.l - g.b.l) : 999;
+      const dRight = g.slider && g.dirField ? Math.abs(g.slider.l - g.dirField.l) : 999;
+      check('general: 两行共用 .form-grid,标签列与右列左边缘对齐(≤0.5px)',
+        g.oneGrid && g.rows === 1 && dLabel <= 0.5 && dRight <= 0.5,
+        JSON.stringify({ oneGrid: g.oneGrid, rows: g.rows, dLabel, dRight, sliderL: g.slider?.l, dirL: g.dirField?.l }));
+    }
     check(`${section}: 提示图标数量=${EXPECT_TIPS[section]}`, s.tips.length === EXPECT_TIPS[section],
       `actual=${s.tips.length}`);
     check(`${section}: 无常驻 small-note 说明文字`, s.smallNotes.length === 0, s.smallNotes.join(' | ').slice(0, 80));
@@ -382,6 +410,8 @@ async function main() {
       }
       await hideTip();
     }
+    // 常规分区额外留一张 resting 态(无 hover、无浮层)截图,核对两行对齐与视觉
+    if (section === 'general') await snap('section-general-resting');
     // 分区稳定态截图(有提示图标时悬停第一枚)
     await resetScroll(section);
     if (s.tips.length) {

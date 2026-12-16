@@ -1071,12 +1071,12 @@
           <button id="settings-tab-keys" class="settings-tab" type="button" role="tab" data-section="keys" aria-controls="settings-sec-keys"><span class="mi" data-icon="keyboard"></span><span>快捷键</span></button>
         </nav>
         <section id="settings-sec-general" class="settings-sec hidden" role="tabpanel" data-section="general" aria-labelledby="settings-tab-general">
-          <!-- 应用外观:全局窗口 chrome 与原生标题栏(只管应用主题,终端配色在「终端」分区) -->
-          <div class="term-appearance-row" id="term-appearance-row">
-            <span class="label-with-tip term-appearance-label">
+          <!-- 应用外观 + 缓存目录共用同一个 .form-grid：两行标签列同宽、右列控件左边缘严格对齐 -->
+          <div class="form-grid" id="general-form-grid">
+            <div class="label-with-tip" id="term-appearance-row">
               <span class="term-sec-label">应用外观</span>
               <button type="button" class="nb-help-tip" data-help-tip="仅控制窗口与标题栏；终端配色在「终端」分区单独设置，外观与配色切换即时预览，「取消」自动回滚未保存的更改。" aria-label="应用外观说明"><span class="mi" data-icon="info"></span></button>
-            </span>
+            </div>
             <div class="term-appearance-ctrl">
               <div id="term-appearance-slider" class="segmented-slider" role="radiogroup" aria-label="应用外观" data-value="nebula">
                 <span class="segmented-thumb"></span>
@@ -1084,8 +1084,6 @@
                 <button class="segmented-item" type="button" role="radio" data-value="light" aria-checked="false">日蚀亮</button>
               </div>
             </div>
-          </div>
-          <div class="form-grid">
             <div class="label-with-tip">
               <label for="term-open-tempdir">文件打开缓存目录</label>
               <button type="button" class="nb-help-tip" data-help-tip="「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。" aria-label="缓存目录说明"><span class="mi" data-icon="info"></span></button>

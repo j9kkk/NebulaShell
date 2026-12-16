@@ -94,6 +94,22 @@ test('settings.js:「常规」分区独立保存 theme + openTempDir,取消走�
   assert.match(termSave, /theme: termDraft\.theme/, '终端保存仍与外观实时预览共用同一份主题草稿');
 });
 
+test('常规分区两行共用同一个 .form-grid(标签列同宽、右列左边缘对齐)', () => {
+  const general = sectionMarkup('general');
+  assert.equal((general.match(/class="form-grid"/g) || []).length, 1, '常规分区只能有一个 .form-grid(两行同网格才对齐)');
+  const gridStart = general.indexOf('<div class="form-grid"');
+  const appearanceAt = general.indexOf('id="term-appearance-row"');
+  const sliderAt = general.indexOf('id="term-appearance-slider"');
+  const tempdirAt = general.indexOf('id="term-open-tempdir"');
+  assert.ok(gridStart >= 0 && appearanceAt > gridStart && sliderAt > appearanceAt && tempdirAt > sliderAt,
+    '应用外观行与缓存目录行必须同处该 .form-grid 内');
+  assert.doesNotMatch(general, /<div class="term-appearance-row"/, '应用外观不得再作为独立行包在网格外');
+  const appearanceRule = css.match(/\.term-appearance-row\s*\{([^}]*)\}/)?.[1] || '';
+  assert.ok(!/display:\s*flex/.test(appearanceRule), '应用外观行不得独立 flex 分列');
+  assert.ok(!/\.term-appearance-row \.label-with-tip/.test(css), '应用外观标签列不得单独写死列宽');
+  assert.match(css, /\.form-grid\s*\{[^}]*grid-template-columns:\s*minmax\(110px, max-content\) minmax\(0, 1fr\)/, '.form-grid 标签列统一由网格决定');
+});
+
 test('ai.js / ai-agent-run.js:默认执行模式全链路落盘、新建/清空继承、范围变动按全局默认降级', () => {
   assert.match(ai, /execMode: defaultExecModeOf\(state\.settings\),/, 'createAiThread 必须继承 settings.ai.defaultExecMode');
   assert.match(ai, /thread\.execMode = defaultExecModeOf\(state\.settings\);/, 'clearCurrentAiThread 必须恢复默认执行模式');
@@ -102,6 +118,19 @@ test('ai.js / ai-agent-run.js:默认执行模式全链路落盘、新建/清空�
   assert.match(agentRun, /thread\.execMode = scopeChangeExecMode\(thread\.execMode, defaultExecModeOf\(state\.settings\)\);/, 'applyScopeSelection 范围变动降级必须读全局默认');
   assert.match(agentRun, /function resetScopeGuards\(thread\) \{[\s\S]*?thread\.execMode = scopeChangeExecMode\(thread\.execMode, defaultExecModeOf\(state\.settings\)\);[\s\S]*?scheduleThreadPersist\(thread\);/, 'resetScopeGuards 同样按全局默认降级');
   assert.match(agentRun, /setThreadScope\(thread, threadScope\(thread, state\.hosts\), state\.hosts, defaultExecModeOf\(state\.settings\)\);/, 'setThreadScope 调用需传全局默认执行模式');
+  // 批量移出不可达主机(remove-scope-all)走同一条安全不变量：清授权/污点、full 按全局默认降级并落盘
+  assert.match(
+    agentRun,
+    /action: 'remove-scope-all'[\s\S]{0,900}?thread\.hostName = [^;]+;\s*\/\/[^\n]*\n\s*resetScopeGuards\(thread\);/,
+    'remove-scope-all 批量移出不可达主机必须调用 resetScopeGuards(thread)',
+  );
+  // 完全托管确认弹窗与帮助浮层不得再承诺「退回手动确认」，须与实际降级语义一致
+  const ui = read('src/modules/ai-agent-ui.js');
+  for (const [name, src] of [['ai-agent-run.js', agentRun], ['ai-agent-ui.js', ui]]) {
+    assert.ok(!src.includes('退回手动确认'), `${name} 不得再写死「退回手动确认」`);
+  }
+  assert.match(agentRun, /调整主机范围后会自动降级（默认降为自动执行；全局默认设为手动确认时降为手动确认）/, '托管确认弹窗需说明按全局默认降级');
+  assert.match(ui, /换主机或换链接方式会自动降级（默认降为自动执行；全局默认设为手动确认时降为手动确认）/, '托管帮助浮层需说明按全局默认降级');
 });
 
 test('常规分区轻注/外观样式保持全局规则,不新增组件级焦点环或圆角变体', () => {

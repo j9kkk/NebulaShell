@@ -207,6 +207,8 @@ test('B-6：单点连接/断开/重连入范围同样复位授权、full 档降�
   assert.match(agentRun, /if \(res\?\.added\) resetScopeGuards\(t\);/, '重连只有真正新入范围才复位（范围内断链重连保留用户档位）');
   assert.match(agentRun, /await unlinkHost\(thread, key\)\.catch\(\(\) => \{\}\);\s*\/\/[^\n]*\n\s*resetScopeGuards\(thread\);/,
     '对话流「移出范围」同样复位');
+  assert.match(agentRun, /action: 'remove-scope-all'[\s\S]{0,900}?resetScopeGuards\(thread\);/,
+    '对话流批量「移出范围」同样复位');
 });
 
 test('B-3：模式锁定点名具体主机，而非泛化「该主机」', () => {

@@ -9297,25 +9297,19 @@ body.platform-darwin .tb-traffic { order: -2; }
 /* =========================================================================
    6. 分层设置：应用外观行 + 终端配色预设网格 + 自定义主题列表
    ========================================================================= */
-.term-appearance-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 14px;
-}
+/* 应用外观与缓存目录同处一个 .form-grid：标签列宽由该网格统一决定(≥110px),
+   不再给本行单独写死 104px 列宽或独立 flex 分列，否则两行右列左边缘错位。 */
+.term-appearance-row { min-width: 0; }
 .term-sec-label {
   color: var(--muted);
   font-size: var(--fs-md);
   line-height: 20px;
   flex: none;
 }
-/* 应用外观标签列保留原 104px 列宽:说明图标收进该列,分段控件起点不漂移 */
-.term-appearance-row .label-with-tip { min-width: 104px; flex: none; }
 .term-appearance-ctrl {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1;
   min-width: 0;
 }
 #term-appearance-slider {

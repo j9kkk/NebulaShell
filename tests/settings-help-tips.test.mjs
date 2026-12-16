@@ -199,7 +199,10 @@ test('#nb-tooltip 全局浮层样式与 .nb-help-tip 全局规则契约', () => 
   assert.match(css, /\.nb-help-tip:hover, \.nb-help-tip:focus-visible\s*\{\s*color:\s*var\(--text\);/, '.nb-help-tip hover/focus 必须亮显 --text');
   assert.match(css, /\.nb-help-tip \.mi, \.nb-help-tip \.mi svg\s*\{\s*width:\s*14px;\s*height:\s*14px;/, '提示图标尺寸必须为 14px');
   assert.match(css, /\.label-with-tip\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;/, '缺少标签+提示图标行内布局');
-  assert.match(css, /\.term-appearance-row \.label-with-tip\s*\{[^}]*min-width:\s*104px;/, '应用外观标签列需保持 104px 列宽');
+  // 应用外观与缓存目录共用同一个 .form-grid:不再有独立行的 flex 分列或写死 104px 标签列宽
+  assert.doesNotMatch(css, /\.term-appearance-row\s*\{[^}]*display:\s*flex/, '应用外观行不得再独立 flex 分列(会与缓存目录行错位)');
+  assert.doesNotMatch(css, /\.term-appearance-row \.label-with-tip\s*\{[^}]*min-width/, '应用外观标签列不得再单独写死列宽');
+  assert.match(css, /\.term-appearance-ctrl\s*\{[^}]*display:\s*flex/, '应用外观控件单元格保留 flex 布局');
   // 被移除的旧提示样式不得回流
   for (const dead of ['.settings-cloud-intro', '.settings-cloud-desc', '.settings-sec-cloud-foot', '.term-inline-hint', '.term-font-tip']) {
     assert.ok(!css.includes(dead), `已移除的常驻说明样式仍在:${dead}`);
