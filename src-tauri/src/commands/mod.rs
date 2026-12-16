@@ -1,0 +1,114 @@
+//! IPC 统一分发根模块：按 `前缀:` 把通道路由到各领域子模块，返回 {ok, data|error} 信封。
+//!
+//! 模块拆分与依赖方向（Batch 2B-1）：
+//! - `mod.rs` 只做前缀路由 + 公开入口（`nebula_invoke` / `nebula_invoke_generic<R>`）+
+//!   `ok` / `err_msg` 信封助手 + `AppState` 等兼容 re-export；
+//! - 各领域子模块只向下调用 `state` / `events` / 各领域服务；子模块间单向 DAG，
+//!   唯一横向边是 `ssh` → `logs`（连接即录辅助），不存在反向依赖。
+use serde_json::{json, Value};
+use tauri::Manager;
+
+#[cfg(test)]
+pub(crate) use crate::state::log_dir_from_setting;
+pub(crate) use crate::state::{emit_log_state, resolve_log_dir, RequestRegistration};
+pub use crate::state::{
+    host_meta_of, record_session_connected, record_session_event, record_session_log,
+    record_session_resize, AppState, HostMeta,
+};
+
+mod ai;
+mod app;
+mod hosts;
+mod logs;
+mod remote_desktop;
+mod sftp;
+mod ssh;
+#[cfg(test)]
+mod tests;
+
+pub use ai::ai_data_invoke;
+pub use app::is_allowed_external_url;
+pub use hosts::{import_apply_path, import_apply_paths, import_inspect_path, import_inspect_paths};
+
+/// 成功信封。
+pub(crate) fn ok(data: Value) -> Result<Value, String> {
+    Ok(json!({ "ok": true, "data": data }))
+}
+
+/// 可预期失败信封。
+pub(crate) fn err_msg(e: impl std::fmt::Display) -> Result<Value, String> {
+    Ok(json!({ "ok": false, "error": e.to_string() }))
+}
+
+/// 新请求 / 转发规则 / 批处理会话标识统一走 uuid v4。
+pub(crate) fn uid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub async fn notify<R: tauri::Runtime>(app: &tauri::AppHandle<R>, title: &str, body: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        // 使用原生通知的轻量途径:macOS 通知中心
+        let script = format!(
+            "new Notification({}, {});",
+            serde_json::to_string(title).unwrap_or_default(),
+            serde_json::to_string(body).unwrap_or_default()
+        );
+        win.eval(&script).ok();
+    }
+}
+
+/// Wry 运行时专属分支（`ai:tool-exec` 与 `updater:*`，分别依赖 ai_tools / updater 的
+/// 具体 `tauri::AppHandle` 签名）由 `ai::dispatch_wry` 先行分发；其余通道统一委托给
+/// `nebula_invoke_generic`。信封、参数归一与业务行为与原实现逐分支一致。
+pub async fn nebula_invoke(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    channel: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let payload = if payload.is_null() {
+        json!({})
+    } else {
+        payload
+    };
+    if let Some(result) = ai::dispatch_wry(&app, state.inner(), &channel, &payload).await {
+        return result;
+    }
+    nebula_invoke_generic(app, state.inner(), channel, payload).await
+}
+
+/// IPC 统一分发主体：按 channel 前缀路由到各领域子模块，返回 `{ok, data|error}` 信封。
+///
+/// 与 `nebula_invoke` 共用同一份分发实现，但不绑定具体 Tauri runtime ——
+/// 集成测试用 `tauri::test::MockRuntime` 的 `AppHandle` 直接调用
+/// `nebula_invoke_generic(handle, &state, channel, payload)` 即可黑盒覆盖真实分发。
+/// 已知前缀内的未知通道与未知前缀一样，都返回「IPC 通道未授权」信封。
+pub async fn nebula_invoke_generic<R: tauri::Runtime + 'static>(
+    app: tauri::AppHandle<R>,
+    state: &AppState,
+    channel: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let payload = if payload.is_null() {
+        json!({})
+    } else {
+        payload
+    };
+    let prefix = channel.split(':').next().unwrap_or("");
+    match prefix {
+        "app" | "clipboard" | "local" | "dialog" | "plugins" | "settings" => {
+            app::dispatch(app, state, &channel, payload).await
+        }
+        "hosts" | "bookmarks" | "history" | "fingerprints" => {
+            hosts::dispatch(app, state, &channel, payload).await
+        }
+        "ssh" | "session" | "forward" | "forwards" | "batch" => {
+            ssh::dispatch(app, state, &channel, payload).await
+        }
+        "sftp" | "transfer" => sftp::dispatch(app, state, &channel, payload).await,
+        "rdp" | "vnc" => remote_desktop::dispatch(app, state, &channel, payload).await,
+        "log" | "sessionLog" => logs::dispatch(app, state, &channel, payload).await,
+        "ai" | "cloud" | "updater" => ai::dispatch(app, state, &channel, payload).await,
+        _ => err_msg(format!("IPC 通道未授权: {}", channel)),
+    }
+}
