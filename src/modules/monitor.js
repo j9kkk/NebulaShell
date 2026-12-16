@@ -1027,8 +1027,42 @@ function monitorDrawerVisible() {
   return panel.dataset?.tab === 'monitor';
 }
 
+/// 轻量页签红点摘要:只从会话状态按主机取代表会话的 status/manualDisconnect,
+/// 不调用 hostHistoryFor()、不构建 L1/L2 卡片字段 —— 供抽屉隐藏或停在 AI 页签
+/// 早退前同步顶栏 #rp-mon-dot(全局告警红点,不随抽屉显隐)。
+function monitorDotHosts() {
+  const groups = new Map();
+  for (const session of state.sessions?.values?.() || []) {
+    if (!session) continue;
+    const key = hostKeyOf(session);
+    const group = groups.get(key);
+    if (group) group.push(session);
+    else groups.set(key, [session]);
+  }
+  const hosts = [];
+  for (const sessions of groups.values()) {
+    const primary = pickPrimarySession(sessions);
+    hosts.push({
+      status: primary.status || 'disconnected',
+      manualDisconnect: !!primary.manualDisconnect,
+    });
+  }
+  return hosts;
+}
+
 export function renderMonitorDrawer() {
-  if (!monitorDrawerVisible()) return;
+  if (!monitorDrawerVisible()) {
+    // 顶栏全局告警红点在抽屉收起 / 停在 AI 页签时仍可见:用轻量会话状态同步,
+    // 不重建 #rp-monitor 的任何 DOM/SVG。
+    renderMonitorDot(monitorDotHosts());
+    // 隐藏态期间没有 pointerleave:残留或挂起的悬停态必须就地清场,
+    // 否则切回监控页签时旧准星/浮层会复活;常态无悬停时零 DOM 写入。
+    if (chartHoverState.size || pendingChartMoves.size || l1HoverPending) {
+      l1HoverPending = null;
+      clearChartHover();
+    }
+    return;
+  }
   const page = $('#rp-monitor');
   if (!page) return;
   const hosts = aggregateMonitoredHosts();

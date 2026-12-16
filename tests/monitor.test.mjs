@@ -1864,3 +1864,115 @@ test('AC4 悬停 pointermove rAF 合帧:同帧多次移动只生效最后坐标,
   flushFrames();
   assert.equal(dot.dataset.visible, 'false', '离开后挂起帧被丢弃,悬停保持收起');
 });
+
+test('AC3 R1 抽屉隐藏/停在 AI 页签时异常断开仍同步 #rp-mon-dot 且抽屉 DOM 零重写', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  // 两台主机 → L1 总览(网格 innerHTML 重写次数可直接观测抽屉 DOM 是否重建)
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-1', hostId: 'h-a' });
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-2', hostId: 'h-b' });
+  state.monitorView = 'l1';
+  const panel = getEl('ai-panel');
+  const grid = getEl('rp-mon-grid');
+  const dot = getEl('rp-mon-dot');
+
+  mod.renderMonitorDrawer();
+  assert.equal(dot.dataset.state, 'connected', '监控页可见时红点正常同步');
+  assert.equal(dot.classList.contains('hidden'), false);
+  const writes0 = grid._htmlWrites;
+  assert.ok(writes0 > 0, '初始完整渲染过 L1 抽屉 DOM');
+
+  // 1) 面板收起后主机异常断开:红点位于顶栏,仍须亮红;抽屉 DOM/SVG 零重写
+  panel.classList.add('hidden');
+  state.sessions.get('sess-1').status = 'error';
+  mod.renderMonitorDrawer();
+  assert.equal(dot.dataset.state, 'disconnected', '抽屉隐藏时异常断开仍同步全局告警红点');
+  assert.equal(dot.classList.contains('hidden'), false, '隐藏态红点保持可见');
+  assert.equal(grid._htmlWrites, writes0, '抽屉隐藏时不重建 #rp-monitor DOM/SVG');
+
+  // 2) 面板打开但停在 AI 页签:连接恢复/再次断开都要同步红点,抽屉 DOM 零重写
+  panel.classList.remove('hidden');
+  panel.dataset.tab = 'ai';
+  state.sessions.get('sess-1').status = 'connected';
+  mod.renderMonitorDrawer();
+  assert.equal(dot.dataset.state, 'connected', 'AI 页签下连接恢复红点同步');
+  assert.equal(dot.classList.contains('hidden'), false);
+  state.sessions.get('sess-1').status = 'error';
+  mod.renderMonitorDrawer();
+  assert.equal(dot.dataset.state, 'disconnected', 'AI 页签下异常断开红点同步');
+  assert.equal(grid._htmlWrites, writes0, 'AI 页签时不重建 #rp-monitor DOM/SVG');
+
+  // 3) 多主机同机多会话仍按主机代表会话聚合(connected 优先于 error)
+  state.sessions.set('sess-1b', { sessionId: 'sess-1b', status: 'connected', host: state.sessions.get('sess-1').host });
+  mod.renderMonitorDrawer();
+  assert.equal(dot.dataset.state, 'connected', '同主机有已连接会话时红点按代表会话显示连接');
+  assert.equal(grid._htmlWrites, writes0);
+
+  // 4) 切回监控页签:立即完整重建补刷
+  panel.dataset.tab = 'monitor';
+  mod.renderMonitorDrawer();
+  assert.ok(grid._htmlWrites > writes0, '切回监控页立即补刷抽屉');
+});
+
+test('AC3 R1 L2 悬停后切 AI 页/收起面板再采样,切回监控页不复活旧悬停浮层', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  seedChartHost(ctx, { n: 3 });
+  mod.renderMonitorDrawer();
+  const panel = getEl('ai-panel');
+  const cpuWrap = getEl('rp-mon-cpu-wrap');
+  const dot = getEl('rp-mon-cpu-hdot');
+  const tt = getEl('rp-mon-cpu-tt');
+  const move = cpuWrap.listeners.get('pointermove');
+
+  const sampleAndRender = (cpuPct, ts) => {
+    mod.recordSessionMetrics('sess-1', {
+      cpuPct, memPct: 60, rxBps: 20 * 1024, txBps: 4 * 1024,
+      memUsedMB: 8600, memTotalMB: 16384, ts,
+    });
+    const m = state.metrics.get('sess-1');
+    state.metrics.set('sess-1', { ...m, cpuPct, ts });
+    clock.now = ts;
+    mod.renderMonitorDrawer();
+  };
+
+  // 1) 悬停已激活(模拟指针停在曲线上)
+  move({ clientX: 140 });
+  flushFrames();
+  assert.equal(cpuWrap.dataset.hover, 'true');
+  assert.equal(dot.dataset.visible, 'true');
+  assert.equal(tt.getAttribute('aria-hidden'), 'false');
+
+  // 2) 切到 AI 页签(无 pointerleave)→ 采样 → 残留悬停必须就地清场
+  panel.dataset.tab = 'ai';
+  sampleAndRender(41, BASE + 3000);
+  assert.equal(cpuWrap.dataset.hover, 'false', '切 AI 页签早退必须清掉残留悬停');
+  assert.equal(dot.dataset.visible, 'false');
+  assert.equal(tt.getAttribute('aria-hidden'), 'true');
+  assert.equal(tt.style.left, '0px');
+
+  // 3) 切回监控页签 + 后续采样:旧 clientX 不得让准星/浮层复活
+  panel.dataset.tab = 'monitor';
+  mod.renderMonitorDrawer();
+  sampleAndRender(43, BASE + 6000);
+  assert.equal(cpuWrap.dataset.hover, 'false', '切回监控页后旧悬停不复活');
+  assert.equal(dot.dataset.visible, 'false');
+  assert.equal(tt.getAttribute('aria-hidden'), 'true');
+
+  // 4) 收起面板同样清场(无 pointerleave),重新展开后也不复活
+  move({ clientX: 200 });
+  flushFrames();
+  assert.equal(cpuWrap.dataset.hover, 'true');
+  assert.equal(dot.dataset.visible, 'true');
+  panel.classList.add('hidden');
+  sampleAndRender(44, BASE + 9000);
+  assert.equal(cpuWrap.dataset.hover, 'false', '面板收起早退必须清场');
+  assert.equal(dot.dataset.visible, 'false');
+  assert.equal(tt.getAttribute('aria-hidden'), 'true');
+  panel.classList.remove('hidden');
+  mod.renderMonitorDrawer();
+  sampleAndRender(45, BASE + 12000);
+  assert.equal(cpuWrap.dataset.hover, 'false', '收起后重新展开,旧悬停同样不复活');
+  assert.equal(dot.dataset.visible, 'false');
+  assert.equal(tt.getAttribute('aria-hidden'), 'true');
+});
