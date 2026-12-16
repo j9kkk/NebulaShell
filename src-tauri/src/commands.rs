@@ -541,6 +541,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub ssh: Arc<SshService>,
     pub rdp: Arc<crate::rdp::RdpService>,
+    /// VNC / Apple ARD 会话服务(取代进程级 OnceLock:升级守卫与退出清理要能看到它)
+    pub vnc: Arc<crate::vnc::VncService>,
     pub forwards: ForwardService,
     pub transfers: Arc<crate::transfer::TransferManager>,
     /// 上传/下载按 taskId 的取消标记(任务中心可取消在途传输)
@@ -559,6 +561,38 @@ pub struct AppState {
     pub ai_threads: Arc<crate::ai_threads::AiThreads>,
     /// 自动升级运行态(状态快照 / 缓存的待装更新 / 上次错误)
     pub updater: crate::updater::UpdaterState,
+}
+
+#[cfg(test)]
+impl AppState {
+    /// 单测用的最小 AppState（升级守卫 / 退出清理等跨模块回归用，不触碰真实网络）。
+    pub(crate) fn for_test(dir: PathBuf) -> Self {
+        let store = Arc::new(Store::load_plain(dir.clone()));
+        let ssh = Arc::new(SshService::new(store.clone(), Default::default()));
+        let rdp = crate::rdp::RdpService::new(store.clone(), ssh.clone());
+        let vnc = crate::vnc::VncService::new(store.clone(), ssh.clone());
+        let ai_threads = Arc::new(crate::ai_threads::AiThreads::load(dir.clone()));
+        let transfers = Arc::new(crate::transfer::TransferManager::new(ssh.clone(), dir));
+        Self {
+            store,
+            ssh,
+            rdp,
+            vnc,
+            forwards: ForwardService::new(Default::default()),
+            transfers,
+            transfer_aborts: Arc::new(Mutex::new(HashMap::new())),
+            force_exit: AtomicBool::new(false),
+            monitors: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
+            log_hosts: Mutex::new(HashMap::new()),
+            ai_aborts: Arc::new(Mutex::new(HashMap::new())),
+            batch_aborts: Arc::new(Mutex::new(HashMap::new())),
+            test_results: Arc::new(Mutex::new(HashMap::new())),
+            test_mode: true,
+            ai_threads,
+            updater: crate::updater::UpdaterState::default(),
+        }
+    }
 }
 
 impl AppState {
@@ -1874,7 +1908,7 @@ pub async fn nebula_invoke(
 
         // ── VNC / Apple ARD 远程桌面会话:连接/输入/断开/会话列表 ──
         "vnc:connect" => {
-            let vnc = crate::vnc::service(&state.store, &state.ssh);
+            let vnc = state.vnc.clone();
             let host_id = payload["hostId"].as_str().unwrap_or("");
             let session_id = payload["sessionId"].as_str().map(String::from);
             let compress_frames = payload["compression"]
@@ -1906,7 +1940,7 @@ pub async fn nebula_invoke(
             }
         }
         "vnc:input" => {
-            let vnc = crate::vnc::service(&state.store, &state.ssh);
+            let vnc = state.vnc.clone();
             let session_id = payload["sessionId"].as_str().unwrap_or("");
             match serde_json::from_value::<crate::vnc::VncInputPayload>(
                 payload.get("input").cloned().unwrap_or(Value::Null),
@@ -1919,7 +1953,7 @@ pub async fn nebula_invoke(
             }
         }
         "vnc:disconnect" => {
-            let vnc = crate::vnc::service(&state.store, &state.ssh);
+            let vnc = state.vnc.clone();
             let session_id = payload["sessionId"].as_str().unwrap_or("");
             match Box::pin(vnc.disconnect(session_id)).await {
                 Ok(()) => ok(json!(null)),
@@ -1927,7 +1961,7 @@ pub async fn nebula_invoke(
             }
         }
         "vnc:sessions" => {
-            let vnc = crate::vnc::service(&state.store, &state.ssh);
+            let vnc = state.vnc.clone();
             ok(json!(Box::pin(vnc.session_ids()).await))
         }
 

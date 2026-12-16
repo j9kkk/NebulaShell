@@ -196,10 +196,11 @@ impl ForwardService {
             return Err("规则已在运行".into());
         }
         let kind = rule["type"].as_str().unwrap_or("L").to_string();
-        let session_id = rule["hostId"]
-            .as_str()
-            .and_then(|hid| futures::executor::block_on(ssh.find_by_host(hid)))
-            .ok_or("该主机会话未连接,无法建立转发")?;
+        let session_id = match rule["hostId"].as_str() {
+            Some(hid) => ssh.find_by_host(hid).await,
+            None => None,
+        }
+        .ok_or("该主机会话未连接,无法建立转发")?;
         let bind_host = rule["bindHost"].as_str().unwrap_or("127.0.0.1").to_string();
         let bind_port = rule["bindPort"].as_u64().unwrap_or(0) as u32;
 

@@ -65,9 +65,9 @@ use x509_cert::der::{Decode as _, Encode as _};
 // NBFR 帧协议与 FrameSink 由 remote_frame.rs 统一提供，RDP / VNC 共用同一份编码分支。
 pub use crate::remote_frame::{
     decode_frame_packet, encode_frame_packet, encode_frame_packet_deflate,
-    encode_frame_packet_rgb24, force_opaque_rgba, rgba_to_rgb24, FramePacket, FrameSink,
-    FRAME_HEADER_LEN, FRAME_KIND_DIRTY, FRAME_KIND_FULL, FRAME_MAGIC, FRAME_VERSION_DEFLATE,
-    FRAME_VERSION_RAW, FRAME_VERSION_RGB24, FRAME_VERSION_RGB24_DEFLATE,
+    encode_frame_packet_rgb24, encode_frame_packet_rgb24_mode, force_opaque_rgba, rgba_to_rgb24,
+    FramePacket, FrameSink, FRAME_HEADER_LEN, FRAME_KIND_DIRTY, FRAME_KIND_FULL, FRAME_MAGIC,
+    FRAME_VERSION_DEFLATE, FRAME_VERSION_RAW, FRAME_VERSION_RGB24, FRAME_VERSION_RGB24_DEFLATE,
 };
 
 use crate::config::Store;
@@ -156,7 +156,9 @@ pub fn extract_dirty_rect_rgb24(
 }
 
 /// 整桌面一帧（前端据此建立/重建离屏缓冲区）。
-pub fn encode_full_frame(image: &DecodedImage) -> Option<Vec<u8>> {
+/// `compress == false` 时固定输出未压缩 RGB24 —— 前端没有 DecompressionStream
+/// 时收到压缩帧会解不开直接黑屏。
+pub fn encode_full_frame(image: &DecodedImage, compress: bool) -> Option<Vec<u8>> {
     let (_, _, _, _, mut pixels) = crop_rgba(
         image.data(),
         image.stride(),
@@ -172,7 +174,7 @@ pub fn encode_full_frame(image: &DecodedImage) -> Option<Vec<u8>> {
     )?;
     force_opaque_rgba(&mut pixels);
     let rgb = rgba_to_rgb24(&pixels);
-    Some(encode_frame_packet_rgb24(
+    Some(encode_frame_packet_rgb24_mode(
         FRAME_KIND_FULL,
         0,
         0,
@@ -181,6 +183,7 @@ pub fn encode_full_frame(image: &DecodedImage) -> Option<Vec<u8>> {
         image.width(),
         image.height(),
         &rgb,
+        compress,
     ))
 }
 
@@ -1976,29 +1979,17 @@ impl FrameOut {
         let rects = std::mem::take(&mut self.pending);
         for (idx, rect) in rects.iter().enumerate() {
             if let Some((x, y, w, h, pixels)) = extract_dirty_rect_rgb24(image, rect) {
-                let packet = if self.compress {
-                    encode_frame_packet_rgb24(
-                        FRAME_KIND_DIRTY,
-                        x,
-                        y,
-                        w,
-                        h,
-                        image.width(),
-                        image.height(),
-                        &pixels,
-                    )
-                } else {
-                    encode_frame_packet_rgb24(
-                        FRAME_KIND_DIRTY,
-                        x,
-                        y,
-                        w,
-                        h,
-                        image.width(),
-                        image.height(),
-                        &pixels,
-                    )
-                };
+                let packet = encode_frame_packet_rgb24_mode(
+                    FRAME_KIND_DIRTY,
+                    x,
+                    y,
+                    w,
+                    h,
+                    image.width(),
+                    image.height(),
+                    &pixels,
+                    self.compress,
+                );
                 if !self.take_budget(packet.len()) {
                     // 本秒额度用完:这块和后面的一起留到下一轮,别丢了
                     self.window_deferred += (rects.len() - idx) as u64;
@@ -2019,7 +2010,7 @@ impl FrameOut {
         let Some(sink) = self.sink.as_ref() else {
             return;
         };
-        if let Some(bytes) = encode_full_frame(image) {
+        if let Some(bytes) = encode_full_frame(image, self.compress) {
             sink(bytes);
         }
     }

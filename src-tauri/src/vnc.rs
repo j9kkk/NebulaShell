@@ -349,7 +349,7 @@ struct VncSession {
     epoch: u64,
 }
 
-enum VncCommand {
+pub(crate) enum VncCommand {
     Input(VncInputPayload),
     Disconnect,
 }
@@ -712,17 +712,6 @@ impl SessionCtx {
     }
 }
 
-/// 全局唯一的 VNC 会话服务（由 `run()` 首次调用时按 AppState 的 store/ssh 初始化）。
-///
-/// 不进 `AppState` 字段，避免已发布结构体字面量被外部测试/插件构造时破坏；
-/// 服务本身无状态依赖（会话表在内部），测试也可直接 `VncService::new`。
-pub fn service(store: &Arc<Store>, ssh: &Arc<SshService>) -> Arc<VncService> {
-    static SERVICE: std::sync::OnceLock<Arc<VncService>> = std::sync::OnceLock::new();
-    SERVICE
-        .get_or_init(|| VncService::new(store.clone(), ssh.clone()))
-        .clone()
-}
-
 /// VNC 会话服务：连接串通 SSH 隧道 / 直连、注册会话、帧泵循环与输入分发。
 pub struct VncService {
     store: Arc<Store>,
@@ -749,6 +738,30 @@ impl VncService {
     #[cfg(test)]
     pub(crate) fn set_ssh_tunnel_port(&self, port: u16) {
         self.ssh_tunnel_port.store(port, Ordering::Relaxed);
+    }
+
+    /// 单测钩子：不跑真实 RFB 握手，直接在会话表登记一条「已连接」会话。
+    /// 供升级守卫 / 退出清理这类跨模块回归验证 active_sessions 与 disconnect_all。
+    #[cfg(test)]
+    pub(crate) async fn install_test_session(
+        &self,
+        session_id: &str,
+    ) -> mpsc::UnboundedReceiver<VncCommand> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut sessions = self.sessions.lock().await;
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let replaced = sessions.insert(
+            session_id.to_string(),
+            VncSession {
+                tx,
+                view_only: false,
+                epoch,
+            },
+        );
+        if replaced.is_none() {
+            self.active.fetch_add(1, Ordering::Relaxed);
+        }
+        rx
     }
 
     pub async fn session_ids(&self) -> Vec<String> {

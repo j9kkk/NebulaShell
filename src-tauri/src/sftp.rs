@@ -813,11 +813,13 @@ pub async fn download<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     const PARALLEL_WAYS: u64 = 4;
     const PARALLEL_MIN: u64 = 8 * 1024 * 1024;
     const BUF_LEN: usize = 64 * 1024;
+    /// 取消哨兵:并发段/串行段统一用它表达"用户取消",外层转成 `cancelled: true` 回包。
+    const CANCELLED: &str = "已取消";
 
     let cancelled = || {
         cancel
             .as_ref()
-            .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            .map(|c| c.load(Ordering::Acquire))
             .unwrap_or(false)
     };
 
@@ -827,7 +829,12 @@ pub async fn download<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     if total >= PARALLEL_MIN {
         // 并发分段:每路独立远端 handle 读自己的区段,直接 seek 写入本地文件
         // 的对应偏移(不占内存);段内仍按 64KB 顺序 READ,单请求超时只伤本段。
+        // 外层 `local` 句柄只为建文件,立即释放:各段各自打开,失败/取消时
+        // Windows 上才不会因为外层句柄仍持有而删不掉半成品。
+        drop(local);
         let chunk = total.div_ceil(PARALLEL_WAYS);
+        // 任一段失败即置位:父循环看到后立刻中止其余段,不再空等。
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut handles = Vec::with_capacity(PARALLEL_WAYS as usize);
         for i in 0..PARALLEL_WAYS {
             let start = i * chunk;
@@ -840,59 +847,74 @@ pub async fn download<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
             let local_path = local_path.to_string();
             let got = got.clone();
             let cancel = cancel.clone();
+            let failed = failed.clone();
             handles.push(tokio::spawn(async move {
                 let cancelled = || {
                     cancel
                         .as_ref()
-                        .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                        .map(|c| c.load(Ordering::Acquire))
                         .unwrap_or(false)
                 };
-                let mut remote = sftp.open(&remote_path).await.map_err(|e| e.to_string())?;
-                let mut local = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&local_path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                local
-                    .seek(std::io::SeekFrom::Start(start))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; BUF_LEN];
-                let mut pos = start;
-                while pos < end {
-                    if cancelled() {
-                        return Err("已取消".to_string());
-                    }
-                    let want = ((end - pos) as usize).min(BUF_LEN);
-                    let n = remote
-                        .read(&mut buf[..want])
+                let outcome = async {
+                    let mut remote = sftp.open(&remote_path).await.map_err(|e| e.to_string())?;
+                    // 每个分段句柄都从偏移 0 起步:必须先 seek 到本段起点,否则 4 段
+                    // 会重复读文件开头,本地文件被静默写坏。
+                    remote
+                        .seek(std::io::SeekFrom::Start(start))
                         .await
                         .map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        return Err("远端文件在传输中变短".to_string());
-                    }
+                    let mut local = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&local_path)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     local
-                        .write_all(&buf[..n])
+                        .seek(std::io::SeekFrom::Start(start))
                         .await
                         .map_err(|e| e.to_string())?;
-                    pos += n as u64;
-                    got.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    let mut buf = vec![0u8; BUF_LEN];
+                    let mut pos = start;
+                    while pos < end {
+                        if cancelled() {
+                            return Err(CANCELLED.to_string());
+                        }
+                        let want = ((end - pos) as usize).min(BUF_LEN);
+                        let n = remote
+                            .read(&mut buf[..want])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            return Err("远端文件在传输中变短".to_string());
+                        }
+                        local
+                            .write_all(&buf[..n])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        pos += n as u64;
+                        got.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    local.flush().await.ok();
+                    Ok::<(), String>(())
                 }
-                Ok::<(), String>(())
+                .await;
+                if outcome.is_err() {
+                    failed.store(true, Ordering::SeqCst);
+                }
+                outcome
             }));
         }
-        // 等全部段完成;进度按节奏上报,取消立即中止所有段。
+        // 等全部段完成;进度按节奏上报,取消/任一段出错立即中止其余段。
         let mut throttle = ProgressThrottle::new();
+        let mut cancel_requested = false;
         loop {
             if cancelled() {
-                for h in &handles {
-                    h.abort();
-                }
-                let _ = tokio::fs::remove_file(local_path).await;
-                return Ok(json!({ "localPath": local_path, "cancelled": true }));
+                cancel_requested = true;
+                break;
             }
-            let all_done = handles.iter().all(|h| h.is_finished());
-            let now = got.load(std::sync::atomic::Ordering::Relaxed);
+            if failed.load(Ordering::SeqCst) {
+                break;
+            }
+            let now = got.load(Ordering::Relaxed);
             if let Some(pct) = throttle.tick(now, total) {
                 emit_evt(
                     &app,
@@ -900,55 +922,85 @@ pub async fn download<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
                     json!({ "sessionId": session_id, "taskId": task_id, "op": op, "name": name, "pct": pct, "bytes": now, "total": total }),
                 );
             }
-            if all_done {
+            if handles.iter().all(|h| h.is_finished()) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
+        for h in &handles {
+            h.abort();
+        }
+        let mut failure: Option<String> = None;
         for h in handles {
-            if let Err(e) = h.await.map_err(|e| e.to_string()).and_then(|r| r) {
-                // 失败不留半截:正式路径上的截断文件比"没有文件"更危险
-                let _ = tokio::fs::remove_file(local_path).await;
-                if e == "已取消" {
-                    return Ok(json!({ "localPath": local_path, "cancelled": true }));
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if failure.is_none() {
+                        failure = Some(e);
+                    }
                 }
-                return Err(e);
+                // 父循环主动 abort 的段:不是业务错误
+                Err(join) if join.is_cancelled() => {}
+                Err(join) => {
+                    if failure.is_none() {
+                        failure = Some(join.to_string());
+                    }
+                }
             }
         }
-    } else {
-        let mut remote = sftp.open(remote_path).await.map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; BUF_LEN];
-        let mut throttle = ProgressThrottle::new();
-        loop {
-            if cancelled() {
-                drop(local);
-                let _ = tokio::fs::remove_file(local_path).await;
+        // 走到这里所有段任务都已结束(各自的 local 句柄随任务 drop),
+        // 现在删半成品才安全。
+        if let Some(e) = failure {
+            // 失败不留半截:正式路径上的截断文件比"没有文件"更危险
+            let _ = tokio::fs::remove_file(local_path).await;
+            if e == CANCELLED {
                 return Ok(json!({ "localPath": local_path, "cancelled": true }));
             }
-            let n = remote.read(&mut buf).await.map_err(|e| {
-                // 失败不留半截:正式路径上的截断文件比"没有文件"更危险
-                let _ = tokio::fs::remove_file(local_path);
-                e.to_string()
-            })?;
-            if n == 0 {
-                break;
+            return Err(e);
+        }
+        if cancel_requested {
+            let _ = tokio::fs::remove_file(local_path).await;
+            return Ok(json!({ "localPath": local_path, "cancelled": true }));
+        }
+    } else {
+        let outcome: Result<(), String> = async {
+            let mut remote = sftp.open(remote_path).await.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; BUF_LEN];
+            let mut throttle = ProgressThrottle::new();
+            loop {
+                if cancelled() {
+                    return Err(CANCELLED.to_string());
+                }
+                let n = remote.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                local.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+                let now = got.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                if let Some(pct) = throttle.tick(now, total) {
+                    emit_evt(
+                        &app,
+                        "sftp:progress",
+                        json!({ "sessionId": session_id, "taskId": task_id, "op": op, "name": name, "pct": pct, "bytes": now, "total": total }),
+                    );
+                }
             }
-            local.write_all(&buf[..n]).await.map_err(|e| {
-                let _ = tokio::fs::remove_file(local_path);
-                e.to_string()
-            })?;
-            let now = got.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64;
-            if let Some(pct) = throttle.tick(now, total) {
-                emit_evt(
-                    &app,
-                    "sftp:progress",
-                    json!({ "sessionId": session_id, "taskId": task_id, "op": op, "name": name, "pct": pct, "bytes": now, "total": total }),
-                );
+            local.flush().await.ok();
+            Ok(())
+        }
+        .await;
+        if let Err(e) = outcome {
+            // 失败不留半截:正式路径上的截断文件比"没有文件"更危险。
+            // 必须先释放本地句柄再删(Windows 上打开中的文件删不掉),删除也要等完成。
+            drop(local);
+            let _ = tokio::fs::remove_file(local_path).await;
+            if e == CANCELLED {
+                return Ok(json!({ "localPath": local_path, "cancelled": true }));
             }
+            return Err(e);
         }
     }
-    local.flush().await.ok();
-    Ok(json!({ "localPath": local_path, "bytes": got.load(std::sync::atomic::Ordering::Relaxed) }))
+    Ok(json!({ "localPath": local_path, "bytes": got.load(Ordering::Relaxed) }))
 }
 
 /// 双击「打开」:把远端文件下载到本机临时目录后交给系统默认程序。
