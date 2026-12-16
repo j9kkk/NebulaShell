@@ -123,6 +123,20 @@ fn cache() -> &'static Mutex<HashMap<(String, u64), HostInfo>> {
     C.get_or_init(Default::default)
 }
 
+fn cwd_cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    static C: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// 会话断开时清理该会话在两张全局缓存里的条目，避免无限累积。
+pub(crate) fn clear_session_cache(session_id: &str) {
+    cache()
+        .lock()
+        .unwrap()
+        .retain(|(sid, _), _| sid != session_id);
+    cwd_cache().lock().unwrap().remove(session_id);
+}
+
 /// 查询某会话是否已被识别为 Windows 主机（供 run::quick / run::run 选择包装器）。
 pub(super) fn is_windows_cached(sid: &str) -> bool {
     let c = cache().lock().unwrap();
@@ -198,8 +212,7 @@ pub(super) fn summary(i: &HostInfo) -> String {
 
 /// 终端当前目录（exec 的默认工作目录），按会话缓存 30 秒。
 pub(super) async fn cwd(state: &AppState, sid: &str) -> String {
-    static C: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
-    let c = C.get_or_init(Default::default);
+    let c = cwd_cache();
     if let Some((at, dir)) = c.lock().unwrap().get(sid) {
         if at.elapsed() < Duration::from_secs(30) {
             return dir.clone();
@@ -217,3 +230,7 @@ pub(super) async fn cwd(state: &AppState, sid: &str) -> String {
         .insert(sid.to_string(), (Instant::now(), dir.clone()));
     dir
 }
+
+#[cfg(test)]
+#[path = "hostinfo_tests.rs"]
+mod tests;
