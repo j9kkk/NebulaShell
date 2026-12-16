@@ -5,15 +5,6 @@ use serde_json::{json, Value};
 
 // ===== 命令历史清洗 =====
 
-/// AI 新建会话的默认执行模式:只接受 manual|auto|full,缺键/未知值一律回落 auto。
-fn normalize_exec_mode(value: Option<&Value>) -> &'static str {
-    match value.and_then(Value::as_str) {
-        Some("manual") => "manual",
-        Some("full") => "full",
-        _ => "auto",
-    }
-}
-
 /// 清洗一条命令历史:去控制序列;旧版采集把整串按键原样存下,这里按行编辑语义
 /// 重放 Ctrl+C / Ctrl+G / Ctrl+U(丢弃此前内容)、Ctrl+W(删前一个词)与退格,
 /// 保留换行与制表符,其余控制字符丢弃,最后去首尾空白。
