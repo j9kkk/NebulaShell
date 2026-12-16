@@ -8,7 +8,7 @@ export const PROVIDER_LABEL = { tencent: '腾讯云', lighthouse: '腾讯云轻�
 export const DEFAULT_GROUP = '我的主机';
 
 export function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 export function groupOf(h) {

@@ -4,7 +4,7 @@ import { focusedPaneId } from '../terminal.js';
 import { savedAiModelId } from '../ai.js';
 import { referenceMetricsForHost, referenceTerminalText } from '../ai-reference.js';
 import { dismissSettings, openSettings, settingsOpen, settingsSection } from '../settings.js';
-import { isEditorOpen, openRemoteEditor, saveRemoteEditor } from '../remote-editor.js';
+import { ed as remoteEditorState, isEditorOpen, openRemoteEditor, saveRemoteEditor } from '../remote-editor.js';
 import { rightPanelOpen, rightPanelTab } from '../right-panel.js';
 import { createUiProbes } from './e2e-ui-probes.js';
 
