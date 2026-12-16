@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { readAllCss } from './helpers/source-bundle.mjs';
+import { readAiSourceSync } from './helpers/ai-source.mjs';
 
 const ROOT = join(import.meta.dirname, '..');
 const ICONS = join(ROOT, 'src-tauri/icons');
@@ -195,7 +196,7 @@ test('ai-avatar.svg 为 48 网格 AI 对话精调头像', () => {
 test('应用内品牌入口同源:标题栏/欢迎页/关于页为 icon-windows.svg,AI 头像为 ai-avatar.svg,旧 ✦ 已清零', () => {
   const html = readFileSync(join(ROOT, 'src/index.html'), 'utf8');
   const menubar = readFileSync(join(ROOT, 'src/modules/menubar.js'), 'utf8');
-  const ai = readFileSync(join(ROOT, 'src/modules/ai.js'), 'utf8');
+  const ai = readAiSourceSync(ROOT);
   const build = readFileSync(join(ROOT, 'build.mjs'), 'utf8');
   // 四处界面入口:mac 顶栏 / Windows 主菜单钮 / 欢迎页 / 关于页
   assert.match(html, /class="logo tb-mac"[^>]*><img class="logo-mark" src="\.\/icon-windows\.svg"[^>]*draggable="false"/);

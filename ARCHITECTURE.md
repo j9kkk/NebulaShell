@@ -12,7 +12,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | 路径 | 职责 |
 |---|---|
 | `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在）；`style.css` 为 46 行 `@import` 入口，43 个域 partial 在 `src/styles/*.css`（单测 `readAllCss` 按入口顺序拼接） |
-| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/` 子目录） |
+| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / file-transfer / remote-editor / rdp / desktop-pipeline / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` / `terminal.js` / `sftp.js` / `file-transfer.js` / `remote-editor.js` / `rdp.js` / `ai-agent-ui.js` / `ai-agent-run.js` / `ai-composer.js` / `ai.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/`、`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai/` 子目录） |
 | `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars、host-util 等），可被前端模块与单测直接 import |
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
@@ -231,13 +231,41 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    回车。前端全量门禁 1,196/1,196 通过（`lint:css --strict` 0/0/0、`token-contrast` 达标、`build:web`
    通过）。
 
+14. **前端大文件治理终态（Batch 4A/4B 已完成）**：前端目录按域收敛为
+   `terminal/`（16 个子模块：激活、剪贴板、功能、hub、inline、布局、日志、分屏、选择器、
+   会话、共享状态、split、状态栏、流、标签、WebGL）、`sftp/`（bookmarks/list/ops/pane/state）、
+   `file-transfer/`（dnd/popover/store）、`remote-editor/`（cm-setup/state/view）、`rdp/`
+   （input/pane/session）、`desktop-pipeline`（帧管线纯函数）、`ai-agent-ui/`、`ai-agent-run/`
+   （bridge/chat/runner/scope-controller/sessions）、`ai-composer/`，全部保留原薄门面
+   （`*.js` 逐名 re-export）与既有导出签名。本批最后收口 `src/modules/ai.js`（6,368 行）为
+   102 行门面 + `ai/` 21 个域子模块：`config.js`（配置/密钥草稿）、`turn-dom.js` + `turn-end.js`
+   （实时步骤/折叠回合 DOM）、`threads.js` + `thread-ui.js` + `thread-empty.js` + `thread-scope.js`
+   （线程持久化/CRUD/空态/范围）、`drawer.js` + `drawer-rows.js`（会话抽屉/筛选/批量/导出）、
+   `message-dom.js` + `stream.js` + `request.js`（消息体/流式渲染/请求状态机）、`send.js` +
+   `compact-guard.js`（历史压缩/凭据守卫/发送主流程）、`models-modal.js` + `models-config.js`
+   （连通性/模型拉取与配置弹窗）、`models-menu.js` + `context-meter.js` + `settings-panel.js`、
+   `live-steps.js`、`confirm-anchor.js`、`bridge.js`（4B-1 注入的 `ai-agent-run` 桥）。所有子文件
+   ≤ 600 行（最大 583 行），全前端 `src/` 0 循环依赖；跨模块单赋值状态改走访问器（`isAiPinned()`、
+   `nextThreadSeq()`），桥调用（`aiBridge.*`）只在运行时取值，避免 ESM 静态边成环。
+
+   长会话性能：① `src/shared/markdown.js` 新增 `createMarkdownBlockStream` /
+   `renderMarkdownBlocksCached`，流式帧只重解析末尾活跃块，已闭合历史块与其代码块 HTML 直接复用
+   （非追加式重写自动回退全量），终态与一次性 `renderMarkdownBlocks` 字节级一致；② `#ai-input`
+   的 Token 估算走 150ms 防抖（`src/shared/debounce.js`），`#ai-context-popover` 隐藏时跳过
+   15+ 内部节点写入，打开浮层立即补刷；③ `#ai-drawer-search` 120ms 防抖、清空立即刷新；
+   ④ `bindAiScroll` 复用 `ResizeObserver` 并在重绑前 `disconnect()`，避免持有已移除节点。
+   源码级契约测试（`brand-assets` / `keymap` / `p0-contract` / `settings-general-ai-default`）
+   改为读取门面 + `ai/*.js` 源码合集（`tests/helpers/ai-source.mjs`），断言不弱化；新增
+   `tests/ai-perf.test.mjs` 5 例覆盖增量解析不重复构造代码块、终态一致性、防抖合并与清空即刷。
+   前端全量门禁 1,225/1,225 通过。
+
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
 | Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`transfer/` 已在 Batch 2C-3 拆完（`mod/task/engine/ledger/tests`，含台账并发落盘与并发管道拷贝修复）；`rdp/` 与 `vnc/` 已在 Batch 2D-1 拆完（`rdp/{mod,cert,settings,input,frame_out,session,session_io}`、`vnc/{mod,protocol,framebuffer,input,session}`，非 macOS 剪贴板轮询下线）；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs`、`rdp_test.rs`、`vnc_test.rs`、`rdp_clipboard/tests.rs` 不改一行仍通过 |
-| Batch 4 | 拆前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared`（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/` 目录，`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
+| Batch 4 | 拆前端 `src/modules` 大文件已完成：`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai/` 全部按域拆为 ≤600 行子模块并保留薄门面（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/` 目录，`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义；全前端 0 循环依赖 |
 
 ## 3. 核心 IPC 契约
 

@@ -80,7 +80,7 @@ function closesFence(line, mark) {
 // 块一旦不再可能变化(后面还有别的行,或围栏已闭合),DOM 就原地不动,
 // 用户可以稳定划词与横向滚动;只有末尾那块(仍在增长)需要重写。
 // `closed: false` 表示这块是当前活跃块,后续 delta 会继续往里追加。
-export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
+export function renderMarkdownBlocks(src, { renderCodeBlock, codeStartIndex = 0 } = {}) {
   // 捕获行尾分隔符,避免接口中的命令原文被 CRLF → LF 或 trim 改写。
   const parts = String(src ?? '').split(/(\r\n|\n)/);
   const rawLines = [];
@@ -88,15 +88,25 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
     rawLines.push({ text: parts[n], eol: parts[n + 1] ?? '' });
   }
   const lines = rawLines.map((line) => line.text);
+  // 每行起始字符偏移:流式增量解析要按块起点切片,已闭合块不再重解析。
+  const lineOffsets = [0];
+  for (let n = 0; n < rawLines.length; n++) {
+    lineOffsets.push(lineOffsets[n] + rawLines[n].text.length + rawLines[n].eol.length);
+  }
   const out = [];
   const codeBlocks = [];
   // closed: 这块之后还有内容/围栏已闭合 → DOM 可冻结;否则是仍在增长的活跃尾块。
-  const push = (html, closed) => out.push({ html, closed: !!closed });
+  const push = (html, closed, startLine) => out.push({
+    html,
+    closed: !!closed,
+    start: lineOffsets[startLine] ?? 0,
+  });
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     // 围栏代码块:``` 或 ~~~ 开头。流式输出时结尾围栏可能还没到 ——
     // 按"未闭合"处理,把剩余内容全部当代码渲染,别把命令原文当 HTML。
+    const startLine = i;
     const fence = openingFence(line);
     if (fence) {
       const buf = [];
@@ -109,13 +119,14 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       // 围栏前的最后一个行尾只是正文/围栏分隔符,不属于 text。
       // 未闭合且 EOF 以换行结尾时,split 产生的空行会保留真实尾部换行。
       const text = buf.map((l, n) => l.text + (n < buf.length - 1 ? l.eol : '')).join('');
-      const block = { index: codeBlocks.length, language: fence.language, text, closed };
+      const block = { index: codeStartIndex + codeBlocks.length, language: fence.language, text, closed };
       codeBlocks.push(block);
       if (closed) i += 1;
       push(renderCodeBlock
         ? renderCodeBlock(block)
         : `<pre><code>${esc(text.replace(/\r\n/g, '\n'))}</code></pre>`,
-      closed || i < lines.length);
+      closed || i < lines.length, startLine);
+      out[out.length - 1].codeIndex = block.index;
       continue;
     }
     if (line.trim() === '') { i += 1; continue; }
@@ -140,7 +151,7 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       const bodyHtml = rows
         .map((r) => `<tr>${head.map((_, ci) => cell(r[ci] ?? '', ci)).join('')}</tr>`)
         .join('');
-      push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`, i < lines.length);
+      push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>`, i < lines.length, startLine);
       continue;
     }
     // 就近收集同构块的行:遇到空行/围栏/另一种块首即停。
@@ -157,13 +168,49 @@ export function renderMarkdownBlocks(src, { renderCodeBlock } = {}) {
       i += 1;
     }
     const html = renderBlock(buf);
-    if (html) { push(html, i < lines.length); continue; }
+    if (html) { push(html, i < lines.length, startLine); continue; }
     // 混合行(如列表中混着普通行):逐行当段落
     push(buf.map((l) => (isListItem(l)
       ? `<ul><li>${inline(esc(l.replace(/^[-*+]\s+/, '')))}</li></ul>`
-      : `<p>${inline(esc(l))}</p>`)).join(''), i < lines.length);
+      : `<p>${inline(esc(l))}</p>`)).join(''), i < lines.length, startLine);
   }
   return { blocks: out, codeBlocks };
+}
+
+
+/// 流式增量解析缓存:每帧只重解析「末尾仍在增长的活跃块」,历史已闭合块
+/// (含其代码块 HTML)直接复用,消除 O(L²) 全量重跑。
+/// 追加型 delta 下与一次性 renderMarkdownBlocks 字节级一致;非追加(重写/切换)
+/// 自动回退全量解析,调用方无需感知。
+export function createMarkdownBlockStream() {
+  return { text: '', blocks: [], codeBlocks: [] };
+}
+
+
+export function renderMarkdownBlocksCached(cache, src, { renderCodeBlock } = {}) {
+  const text = String(src ?? '');
+  const full = () => {
+    const r = renderMarkdownBlocks(text, { renderCodeBlock });
+    cache.text = text;
+    cache.blocks = r.blocks;
+    cache.codeBlocks = r.codeBlocks;
+    return r;
+  };
+  if (!cache || !cache.blocks || !cache.blocks.length || !text.startsWith(cache.text)) return full();
+  const prev = cache.blocks;
+  const tailStart = prev[prev.length - 1].start ?? 0;
+  if (text.slice(0, tailStart) !== cache.text.slice(0, tailStart)) return full();
+  const stable = prev.slice(0, -1);
+  const stableCodeCount = stable.reduce((m, b) => (b.codeIndex != null ? Math.max(m, b.codeIndex + 1) : m), 0);
+  const tail = renderMarkdownBlocks(text.slice(tailStart), { renderCodeBlock, codeStartIndex: stableCodeCount });
+  // 子串解析出的块起点是相对偏移,换算回整段绝对偏移,后续帧的 tailStart 才能对齐。
+  for (const b of tail.blocks) b.start = (b.start || 0) + tailStart;
+  const blocks = stable.concat(tail.blocks);
+  const codeBlocks = cache.codeBlocks.filter((b) => b.index < stableCodeCount).concat(tail.codeBlocks);
+  cache.text = text;
+  cache.blocks = blocks;
+  cache.codeBlocks = codeBlocks;
+  return { blocks, codeBlocks };
 }
 
 /// 整段渲染(一次性写入用):块级切片拼回一根 HTML。

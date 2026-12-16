@@ -26,7 +26,7 @@ const indexHtml = read('src/index.html');
 const agentRun = bundle('src/modules/ai-agent-run.js', 'src/modules/ai-agent-run');
 const agent = read('src/modules/ai-agent.js');
 const agentUi = bundle('src/modules/ai-agent-ui.js', 'src/modules/ai-agent-ui');
-const ai = read('src/modules/ai.js');
+const ai = bundle('src/modules/ai.js', 'src/modules/ai');
 const composer = bundle('src/modules/ai-composer.js', 'src/modules/ai-composer');
 
 test('多机对比表：状态列（✓ 成功 / ⚠ 跳过）不折行', () => {

@@ -8,7 +8,7 @@ import { bindHostLibrary } from '../host-library.js';
 import { setupTransfer } from '../transfer.js';
 import { bindRailCards } from '../rail-cards.js';
 import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from '../cloud.js';
-import { addManualAiModel, aiSend, aiTestConnection, closeModelConfigModal, closeModelMenu, closeModelPicker, confirmModelPicker, delayCloseContextPopover, discardModelConfigDraft, fetchAiModels, fillPreset, filterModelPicker, hideAiChipWarn, movePickerSelection, onAiApiKeyInput, onAiEndpointChange, openContextPopover, openModelMenu, pickerSelectAll, selectAiReasoningEffort, redactComposerDraft, redactTextViaIpc, runManualCompact, takePendingSecretSend, refreshSecretGuard, refreshThreadUi, renderModelSwitch, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, stopAiGeneration, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleContextPopover, togglePickerFocus, updateAiContextIndicator } from '../ai.js';
+import { addManualAiModel, aiSend, aiTestConnection, closeModelConfigModal, closeModelMenu, closeModelPicker, confirmModelPicker, delayCloseContextPopover, discardModelConfigDraft, fetchAiModels, fillPreset, filterModelPicker, hideAiChipWarn, movePickerSelection, onAiApiKeyInput, onAiEndpointChange, openContextPopover, openModelMenu, pickerSelectAll, scheduleAiContextIndicator, selectAiReasoningEffort, redactComposerDraft, redactTextViaIpc, runManualCompact, takePendingSecretSend, refreshSecretGuard, refreshThreadUi, renderModelSwitch, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, stopAiGeneration, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleContextPopover, togglePickerFocus, updateAiContextIndicator } from '../ai.js';
 import { closeModeMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown, revokeGrant, selectMode, showModeHelp, toggleModeMenu, toggleTargetMenu } from '../ai-agent-ui.js';
 import { applyPathPickToComposer, bindComposerEvents, handleComposerKeydown, isComposerComposing } from '../ai-composer.js';
 import { hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
@@ -337,7 +337,8 @@ export function bindDomEvents() {
       // 凭据警示条要先复核（用户可能已删掉密钥），再走范围检查。
       refreshSecretGuard();
       syncComposerScopeCheck();
-      updateAiContextIndicator();
+      // 150ms 防抖:连续击键只为最后一帧估算 Token,避免每次按键都重算上下文。
+      scheduleAiContextIndicator();
     },
     getScopeHosts: () => getScopeMentionHosts(),
     onOpenScope: () => $('#ai-scope-trigger')?.click(),
