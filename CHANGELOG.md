@@ -7,6 +7,29 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [0.18.2] - 2026-12-16
+
+一条主线：Batch 0 稳定性热修（SFTP / SSH / RDP / VNC）与前后端热路径性能优化（隐藏态跳过、IPC 合帧去重、异步落盘、HTTP 客户端复用）。
+
+### SFTP / SSH / RDP / VNC 稳定性热修
+- **SFTP 并发分段下载**：每个远端句柄先 `seek` 到本段起点（此前 4 段都从偏移 0 读导致静默损坏）；任一段失败/取消立即 abort 其余段并等待任务结束后再删半成品；串行失败分支补 `.await remove_file`。
+- **SSH 锁序**：`cached_sftp` 统一锁序 `sessions → sftp_sessions`（移除 `join!` 双锁 AB-BA）；`open_sftp` 校验 epoch 后先放锁再 `sftp.close()`；`forward` 直接 `await find_by_host`，移除 `block_on`。
+- **RDP 压缩分支**：接入 `encode_frame_packet_rgb24_mode`，`compress=false` 输出未压缩 v3 帧。
+- **VNC 升级守卫**：`VncService` 进 `AppState`（去 `OnceLock`），updater `live_counts` / `cleanup_before_exit` 计入并断开 VNC。
+- **回归守卫**：新增 `sftp_test`（进程内 mock sshd + russh_sftp 服务端）与 rdp / updater 回归用例。
+
+### 前端热路径性能
+- **弹窗观察器收窄**：`body` MutationObserver 改为只观察直接子节点 `childList`，去掉 `subtree/attributes` 全子树扫描；已入栈弹窗各自观察自身 `class/open` 兜底。
+- **resize IPC 合帧去重**：`#term-stack` 与 `#layout-root` 共用 ResizeObserver，回调只走 rAF 合帧；`fitAllVisible` 不再直发 `ssh:resize`，统一由 `scheduleResizeSync` 150ms 防抖并按会话去重 `cols/rows`（重连强制同步一次）。
+- **监控抽屉隐藏态跳过/降采样**：抽屉在面板收起或停在 AI 页签时跳过重建（底栏遥测仍实时），早退仍以轻量会话聚合同步顶栏全局告警红点 `#rp-mon-dot`，有残留悬停态时清场且常态零 DOM 写入；`buildSmoothPath` 保极值分桶降采样，L1/L2 悬停 rAF 合帧 + 有序 x 二分查找。
+
+### Rust 热路径性能
+- **异步快照落盘**：config / ai_threads 改短锁快照 + 唯一 `.tmp` 原子写 + `spawn_blocking` 落盘（同步关闭保留 `flush_now`）；`AiThreads` 加 `clean_cache` + generation 与引用序列化去重；`history_list` 锁内过滤截断。
+- **阻塞下放**：commands / updater / ai_tools 热点阻塞路径改走 `spawn_blocking`。
+- **HTTP 客户端复用**：ai / cloud 共享 `OnceLock<Client>` + 30s 超时，UTF-8 字符边界安全截断。
+- **RDP / VNC 节流**：RDP 外部 pinned interval 防饥饿；VNC 空闲退避 2→8→20→50ms。
+- **回归守卫**：新增 `store_perf_test.rs` 等 8 项单测。
+
 ## [0.18.1] - 2026-12-16
 
 一条主线：v0.18.0 回归收口——macOS 屏幕共享握手兼容、会话回放稳定性与性能、设置「常规」分区拆分与终端行距对齐、主机/标签交互细节，以及 AI 回放与默认执行模式配置。
