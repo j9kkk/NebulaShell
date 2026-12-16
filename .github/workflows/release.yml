@@ -1,10 +1,10 @@
 name: Release
 
 # 触发与产物分层：
-#   * push tag `v*`      —— 四平台并行构建 → 全部资产先落到 **draft** Release
+#   * push tag `v*`      —— 四平台并行构建 → 全部资产先落到 **draft** Release（构建期原子暂存）
 #                          → finalize-draft 单次聚合 latest.json 并做结构层验签
-#                          → 人工试跑后，再用 workflow_dispatch 传 promote_tag 转正式
-#                            → 转正式后匿名退避复检公开下载链路。
+#                          → 复核一致后自动转正式（gh release edit --draft=false）
+#                          → 匿名退避复检公开下载链路（取消人工草稿试跑闸门）。
 #   * workflow_dispatch no promote_tag —— 只做一次「不发布」的构建验证：
 #                          不注入 release 配置（无 createUpdaterArtifacts），因此
 #                          不需要签名私钥，也不会因缺私钥假红。
@@ -234,7 +234,7 @@ jobs:
             --expected-version "$VER"
 
   finalize-draft:
-    name: 聚合 latest.json（结构层验签）
+    name: 聚合 latest.json + 验签通过后自动转正式并复检
     needs: publish
     # 只有 push tag 才聚合；workflow_dispatch（含以 tag 为 ref 的手动触发）一律不碰 draft。
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -355,30 +355,47 @@ jobs:
             --latest-json latest.json \
             --sigs-dir release-sigs
 
-      # 草稿闸门：客户端只升不降，转正式后无法用低版本回滚，
-      # 所以这里只出清单、保持 draft=true，等人工试跑后再 promote。
-      - name: 草稿人工试跑闸门
+      # 以上全部通过（4 平台双层验签 + 版本递增门禁 + latest.json 一致性复核）后
+      # 自动转正式：构建期仍用 draft 做原子暂存，防止半成品外露与 latest.json 并发覆盖。
+      - name: 幂等转正式
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json isDraft,tagName,url
+
+      # 发布后复检：严格匿名（不带 Authorization），先 tag 路由再 latest 路由，
+      # 401/403 立刻判死，404/5xx 按 6 × 10s 退避。
+      - name: 匿名退避复检公开下载链路
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-public-probe.py --repo "$GH_REPO" --tag "$TAG" --attempts 6 --delay 10
+
+      - name: 发布结果汇总
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           {
-            echo "## 草稿已就绪：${TAG}（仍为 draft，未公开）"
+            echo "## 已自动发布正式版：${TAG}"
             echo
-            echo "已自动完成：4 组精确资产核对、双层验签（构建期密码学 + 结构层强绑定）、"
-            echo "版本递增门禁、latest.json 幂等上传与一致性复核。"
+            echo "4 平台双层验签（构建期密码学 + 结构层强绑定）、版本递增门禁、"
+            echo "latest.json 幂等上传与一致性复核全部通过后，已自动执行"
+            echo "\`gh release edit --draft=false\` 转为正式版，并完成匿名退避复检"
+            echo "（6 × 10s，公开下载链路可用）。"
             echo
-            echo "转正式前必须人工完成（客户端只升不降，转正式后无法回滚）："
-            echo
-            echo "1. 下载草稿里的 Windows \`NebulaShell_${TAG#v}_x64-setup.exe\`，在干净 Windows 机器安装并启动。"
-            echo "2. 下载草稿里的 Linux \`NebulaShell_${TAG#v}_amd64.AppImage\`，\`chmod +x\` 后启动。"
-            echo "3. 确认 \`latest.json\` 的 4 个平台 url 指向本 tag 的资产、signature 非空。"
-            echo "4. 到 Actions 手动触发本工作流，输入 \`promote_tag: ${TAG}\` 转正式；"
-            echo "   该 job 会再复核一次资产与 latest.json，然后执行匿名退避复检（6×10s）。"
+            echo "历史草稿或异常中断的补救：仍可用 workflow_dispatch 传入 \`promote_tag: ${TAG}\`，"
+            echo "由 \`promote-release\` 复核后转正式并复检。"
           } >> "$GITHUB_STEP_SUMMARY"
 
   promote-release:
-    name: 人工闸门转正式 + 匿名退避复检
+    name: 人工补救转正式 + 匿名退避复检
     if: github.event_name == 'workflow_dispatch' && inputs.promote_tag != ''
     runs-on: ubuntu-22.04
     permissions:
