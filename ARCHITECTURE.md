@@ -22,7 +22,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/src/config/` | 配置与主机库（`Store`，Batch 2B-2 由单文件 `config.rs` 拆出）：`mod.rs` 负责 `Store` 定义、默认值、`load`/`save`/`flush_*` 与 Batch 0C 异步快照原子落盘/备份清理及公共导出；`crypto.rs`（本机 AES 与导出 scrypt/内置密钥）、`history.rs`（命令历史清洗与 CRUD）、`bookmarks.rs`（SFTP 书签 CRUD）、`hosts.rs`（主机 CRUD/批量/字段归一化/merge；调用 `mod.rs` 跳板图校验）、`export.rs`（主机导出）、`import.rs` + `import_apply.rs` + `import_match.rs`（导出解析/预览 diff/导入落盘/匹配索引）、`settings.rs`（设置/云账号/主题/快捷键清洗）、`tests.rs`（迁出的内联单测）；`crate::config::*` 对外签名不变 |
 | `src-tauri/src/ssh/` | SSH 会话生命周期（Batch 2C-1 由单文件 `ssh.rs` 拆出）：`mod.rs` 负责 `SshService` 定义、对外公开门面与 `pub` 类型转发导出（`crate::ssh::*` 外部签名不变）；`handler.rs`（`SshHandler`、TOFU 指纹确认、连接错误归一、通道拒绝诊断、`RemoteForward` 远端端口转发回调）；`session.rs`（`Session` / `SessionKind` / `PendingGuard` / 代次 epoch、断开回收与 shell 通道热路径）；`connect.rs`（连接建立、认证、跳板链、直连隧道与 shell 输出泵）；`exec.rs`（`exec` / `ExecChannel` / `BoundedOutput`、UTF-8 流式截断与通道超时收口）；`sftp_pool.rs`（SFTP 通道缓存、协商去重与失效清理）；`probe.rs`（`PingChannel`、配额让路降级、延迟探活与 cwd 探测）；`tests.rs`（lifecycle_tests）与 `tests_probe.rs` + `tests_probe/{fixtures,kind_tests,probe_tests,quota_tests}.rs`（迁出的原尾部 session_kind_tests 内联单测）；每个生产子文件 ≤ 600 行，子模块仅单向依赖基础层（`config` / `events` / `session_meta` / `state`），不反向依赖 `commands` / `transfer` / `sftp`；`RemoteTargets` 保存 R 转发注册表 |
 | `src-tauri/src/sftp/` | SFTP 文件操作（Batch 2C-2 由单文件 `sftp.rs` 拆出）：`mod.rs` 负责基础 CRUD（`list`/`mkdir`/`rename`/`remove`/`chmod`）、`parent_sftp_path` 与公开门面导出（`pub use crate::session_meta::{normalize_sftp_path, is_windows_drive_path}` 兼容导出，`crate::sftp::*` 外部签名不变）；`meta.rs`（权限格式化、`stat_meta`/`dir_size` 远端命令构造与输出解析、Windows 盘符探测）；`transfer.rs`（`upload`/`upload_with_policy`、`download` 含 ≥8 MiB 并发分段下载与 `remote.seek(start)`、`ProgressThrottle`）；`download_tree.rs`（`download_tree`/`download_one` 递归目录下载与 `.nbpart` 原子发布，由 `transfer.rs` 超 600 行拆出）；`editor.rs`（在线编辑 `read_text`/`write_text`、二进制探测、EOL 保留与 SHA-256 冲突检测）；`local_open.rs`（`open_remote`/`reveal`/系统程序打开、本机临时打开文件清洗与回收）；`tests.rs`（原 5 处内联测试块）；每个生产子文件 ≤ 600 行，子模块仅向下依赖 `ssh`/`session_meta`/`events`，彼此无循环依赖 |
-| `src-tauri/src/transfer.rs` | 远端到远端流式中继（跨主机复制）：任务队列、`.nbpart-*` 临时文件台账、冲突决策、并发与取消、epoch 防串台 |
+| `src-tauri/src/transfer/` | 远端到远端流式中继（跨主机复制，Batch 2C-3 由单文件 `transfer.rs` 拆出）：`mod.rs` 负责 `TransferManager` 任务提交/取消/并发信号量、`classify`/`join_remote`/`parent_of`/`free_name`/`alloc_part` 路径与临时文件助手及公开门面（`pub use crate::session_meta::{host_summary_of, label_of, Endpoint}` 兼容导出）；`task.rs`（`Task`/`Counts`/`TaskState`、状态跃迁、终态不可逆守卫与快照构建、计数写入）；`engine.rs`（`copy_top`/`copy_dir`/`copy_file`、冲突决策、有界并发管道 `stream_copy`/`stream_pipe`：8 槽 × 64KB mpsc 双端并发 + 取消检查 + 按阈值/间隔批量落账进度）；`ledger.rs`（`.nbpart-*` 台账：短锁快照 + pid+seq 唯一临时文件 + `tokio::task::spawn_blocking` 原子落盘、断连清理）；`tests.rs`（迁出原内联单测 + 台账并发落盘与管道拷贝/取消单测）；每个生产子文件 ≤ 600 行 |
 | `src-tauri/src/forward.rs` | 端口转发：L（本地监听 → `direct-tcpip`）、D（SOCKS5 → `direct_tcpip`）、R（`tcpip-forward` + `remote_targets`），运行态与事件 |
 | `src-tauri/src/session_log.rs` | 会话录像/日志：`.cast`（asciicast v2）、text、raw 三种格式、写入任务、扫描/重命名/删除/读取与目录内路径校验 |
 | `src-tauri/src/rdp.rs` + `rdp_clipboard/`、`vnc.rs`、`remote_frame.rs` | RDP / VNC 会话与帧通道、剪贴板桥 |
@@ -55,12 +55,12 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
               │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
               │  │   ├─ config/ (Store / crypto / hosts / import / settings)
               │  │   ├─ session_log.rs
-              │  │   └─ ssh/ (mod, handler, session, connect, exec, sftp_pool, probe) / sftp/ (mod, meta, transfer, download_tree, editor, local_open, tests) / rdp / vnc / forward / transfer / ai_threads / updater(UpdaterState)
+              │  │   └─ ssh/ (mod, handler, session, connect, exec, sftp_pool, probe) / sftp/ (mod, meta, transfer, download_tree, editor, local_open, tests) / transfer/ (mod, task, engine, ledger, tests) / rdp / vnc / forward / ai_threads / updater(UpdaterState)
               │  ├─ config/    (Store: 主机/设置/导入导出)
               │  ├─ ssh/       ──► state.rs(日志桥接), session_meta.rs, events.rs, config/
               │  ├─ sftp/      ──► ssh/, session_meta.rs(re-export), events.rs
               │  ├─ forward.rs ──► ssh/(RemoteTargets/direct_tcpip/tcpip_forward), events.rs
-              │  ├─ transfer.rs ─► ssh/, session_meta.rs(re-export), events.rs
+              │  ├─ transfer/ ──► ssh/, session_meta.rs(re-export), events.rs
               │  ├─ session_log.rs (独立，仅 std/tokio)
               │  ├─ monitor.rs ─► ssh/, config/
               │  ├─ rdp.rs / vnc.rs ─► ssh/(隧道), config/, remote_frame.rs, events.rs
@@ -75,7 +75,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 - 事件通道统一由 `events::emit_evt<R: Runtime, E: Emitter<R>>` 发出，事件名把 `:` 换成
   `__`（如 `transfer:event` → `transfer__event`、`forward:state` → `forward__state`）；
   非 AI 模块不再依赖 `ai.rs`。
-- `AppHandle` 在底层原语（`ssh/` / `sftp/` / `forward.rs` / `transfer.rs` /
+- `AppHandle` 在底层原语（`ssh/` / `sftp/` / `forward.rs` / `transfer/` /
   `session_log.rs` / `rdp.rs` / `vnc.rs` / `commands/*` 的多数助手）均为泛型
   `R: tauri::Runtime`；仅 `ai_tools::tool_exec` 与 `updater::handle` 仍绑定具体
   Wry `tauri::AppHandle`。
@@ -92,7 +92,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 2. **`ssh ↔ transfer` / `ssh ↔ sftp`（已解环）**：`Endpoint` / `label_of` /
    `host_summary_of` 与 `normalize_sftp_path` / `is_windows_drive_path` 移入
    `session_meta.rs`，`ssh/` 不再引用 `crate::transfer` / `crate::sftp`；
-   `transfer.rs` 与 `sftp/mod.rs` 保留 re-export 兼容。
+   `transfer/mod.rs` 与 `sftp/mod.rs` 保留 re-export 兼容。
 3. **`commands/` 目录模块（Batch 2B-1 已拆完）**：原 ~3.3k 行 `commands.rs` 巨型 `match`
    已拆为 `commands/{mod.rs,app.rs,hosts.rs,ssh.rs,sftp.rs,remote_desktop.rs,logs.rs,ai.rs,tests.rs}`，
    每个生产子文件 ≤ 600 行；`mod.rs` 只按 `前缀:` 分发，各领域子模块只向下调用
@@ -123,13 +123,22 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    与上传独占 `.nbpart` 原子发布契约完整保留；依赖方向严格单向（`sftp/*` 只依赖
    `ssh` / `session_meta` / `events`，子模块间无循环依赖）。`transfer.rs` 聚合 upload/download
    超过 600 行上限，故将 `download_tree`/`download_one` 独立为 `download_tree.rs`。
+7. **`transfer/` 目录模块（Batch 2C-3 已拆完）**：原 ~1.25k 行 `transfer.rs` 已拆为
+   `transfer/{mod.rs,task.rs,engine.rs,ledger.rs,tests.rs}`，每个生产子文件 ≤ 600 行。
+   `mod.rs` 保留 `TransferManager` 公开门面与 `session_meta` re-export 兼容，`GLOBAL_CONCURRENCY=2`、
+   按 `sessionId` 排序锁序、`conflictId` `c-0/c-1`、终态不可逆（`Task::set_stage`/`settle`/
+   `settle_final` 守卫）、`epoch` 校验全部不变。两项并发/吞吐修复：① 台账 `ledger_add`/`ledger_remove`
+   改为短锁改内存 + `ledger_io` 闸内取快照 + pid+seq 唯一 `.tmp` + `spawn_blocking` 原子落盘
+   （修复固定 `.tmp` 竞态与阻塞 Tokio worker）；② `stream_copy` 升级为 8 槽 × 64KB
+   `mpsc::channel` 有界并发 reader/writer 管道（`stream_pipe`），按 512KiB / 120ms 阈值批量落账
+   `task.state.bytes`，两端每 chunk 响应 cancel。`tests/transfer_relay.rs` 零修改仍通过。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
-| Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
+| Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`transfer/` 已在 Batch 2C-3 拆完（`mod/task/engine/ledger/tests`，含台账并发落盘与并发管道拷贝修复）；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
 | Batch 4 | 拆 `session_log.rs`（录像/日志边界）与前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared`（`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
 
 ## 3. 核心 IPC 契约
@@ -163,7 +172,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `store: Arc<Store>` | 主机库与设置唯一读写口；`data: Mutex<Value>`，落盘在 Store 内部串行 |
 | `ssh: Arc<SshService>` | 会话表 `sessions: AsyncMutex<HashMap<String, Arc<Session>>>`；`connect` 用 pending token 取消旧连接；`disconnect` 顺序：摘 pending → cancel token → 摘 session → `alive=false` → 停探活 → `forget_sftp` → `shut_down_session` |
 | `forwards: ForwardService` | `running: Mutex<HashMap<ruleId, RunningEntry>>`；`entry_is_running` 对 `kind=='R'` 视为仍在运行（远端监听靠 `RemoteForward` 句柄）；`stop_by_session` 在 `ssh:disconnect` 内调用 |
-| `transfers: Arc<TransferManager>` + `transfer_aborts` | 任务台账 `GLOBAL_CONCURRENCY=2`（`transfer.rs` 唯一并发信号量），锁按 `sessionId` 排序防死锁；临时文件 `.nbpart-*` 记 `temps`；`epoch` 在 submit 时校验，重连后旧操作被拒 |
+| `transfers: Arc<TransferManager>` + `transfer_aborts` | 任务台账 `GLOBAL_CONCURRENCY=2`（`transfer/mod.rs` 唯一并发信号量），锁按 `sessionId` 排序防死锁；临时文件 `.nbpart-*` 记 `temps`，清理台账落盘走 `ledger_io` 串行闸 + pid/seq 唯一 `.tmp` + `spawn_blocking`；`epoch` 在 submit 时校验，重连后旧操作被拒 |
 | `logs: Mutex<HashMap<sid, LogEntry>>` + `log_hosts` | 活跃录制表；`LogEntry::active()` 为真时 `sessionLog:renameCast` / `deleteCast` 返回 `该录像正在录制中，请先停止录制`；断开不停录（日志跟会话走） |
 | `monitors: Mutex<HashMap<sid, JoinHandle>>` | 会话探活任务，重复 `start_monitor` 先 abort 旧任务（见 `tests/monitor_lifecycle.rs`） |
 | `connection_lifecycle(sid)` | 进程级 `OnceLock` 弱引用表；`activation: tokio::sync::Mutex<()>` 串行化连接/断连，`begin()` 生成新 token 并使旧 token 置位 |
@@ -178,7 +187,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 - 终端字节只走 `ssh/connect.rs` 的 shell 通道回调 → 前端事件，不经 SFTP/文件接口。
 - `sftp_op` 对死通道（`Timeout` / `session closed` / `UnexpectedEof`）做一次
   `forget_sftp` + 重试；上传下载默认不覆盖、`EXCLUDE` 独占创建、发布用 rename。
-- `transfer.rs` 编排全在 Rust：`CHUNK=64KiB`、`MAX_DEPTH=128`、`MAX_ENTRIES=100_000`、
+- `transfer/` 编排全在 Rust：`CHUNK=64KiB`、`PIPE_SLOTS=8`（`stream_pipe` 有界并发管道）、`MAX_DEPTH=128`、`MAX_ENTRIES=100_000`、
   `RENAME_ATTEMPTS=1000`、`MAX_RETAINED=100`；终态（`done/done-partial/partial/failed/
   cancelled/interrupted`）不可回退，冲突决策通过 `resolve_conflict(taskId, conflictId, {policy, applyToAll})`
   送达（`conflictId` 按任务内序号 `c-0`、`c-1`…）。
@@ -191,6 +200,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/tests/commands_ipc_contract.rs` | IPC 分发契约：未知 channel 信封、`hosts:*`/`settings:*`/`sessionLog:*` CRUD 与校验失败信封、只读不改状态、活跃录制护栏、本地路径/外链守卫 | `MockRuntime` + `nebula_invoke_generic` 黑盒 |
 | `src-tauri/src/commands/tests.rs` `active_recording_rejects_rename_and_delete_through_ipc` | 活跃录制时 `renameCast`/`deleteCast` 拒绝（替代旧 `include_str!` 源码自读） | 真实 IPC 调用 + 真实临时录像目录 |
 | `src-tauri/tests/transfer_relay.rs` | 跨主机单文件/嵌套目录字节一致、冲突策略 skip/rename/overwrite/目录 merge/applyToAll、取消清理 `.nbpart`、终态不可逆、epoch 过期拒绝 | 两台真实协议 mock sshd（内存 SFTP） |
+| `src-tauri/src/transfer/tests.rs` | 类型位分类/远端路径助手、终态不可逆守卫、台账双并发 `ledger_add`/`ledger_remove` 原子落盘无 `.tmp` 残留、1.5MB 管道字节逐字节一致、中途 cancel 无死锁及时退出 | 纯 Rust 单测（含 4 worker 多线程 runtime 与 duplex 慢源） |
 | `src-tauri/tests/ssh_forward_lifecycle.rs` | L 本地转发与 D SOCKS5（IPv4/域名编码）真实转发、停止后端口关闭、`ssh:disconnect` 回收转发与会话状态 | 真实协议 mock sshd + 回环 echo |
 | `src-tauri/tests/resource_lifecycle.rs` | 连接/通道不泄漏（russh `Handle::drop` 回归） | 计数型 mock sshd |
 | `src-tauri/tests/slow_download.rs` | 慢链路大文件下载与自愈 | mock sshd SFTP 读延迟 |
