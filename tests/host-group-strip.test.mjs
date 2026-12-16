@@ -3,8 +3,7 @@
 // Run: node --experimental-vm-modules --test tests/host-group-strip.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
+import { loadModule } from './helpers/vm-module-loader.mjs';
 import { ctxSections } from '../src/shared/menu-spec.js';
 
 function classSet() {
@@ -64,8 +63,10 @@ async function loadHostsWithStrip(strip, prev, next) {
     '#host-group-next': next,
   };
   const state = { settings: { ui: {} }, hosts: [] };
-  const imports = {
-    './core.js': {
+  // 拆分后分组条渲染位于 hosts/sidebar.js(hosts.js 门面只做 re-export);
+  // 用通用 vm-module-loader 递归加载真实 hosts/ 子模块,只 stub 域外边界。
+  const stubs = {
+    'src/modules/core.js': {
       $: (selector) => elements[selector] || null,
       PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
       api: async () => ({}),
@@ -75,33 +76,19 @@ async function loadHostsWithStrip(strip, prev, next) {
       state,
       toast() {},
     },
-    '../shared/icons.js': { icon: () => '' },
-    '../shared/menu-spec.js': { ctxSections },
-    '../shared/host-util.js': {
+    'src/shared/icons.js': { icon: () => '' },
+    'src/shared/menu-spec.js': { ctxSections },
+    'src/shared/host-util.js': {
       PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
       DEFAULT_GROUP: '我的主机',
       escapeHtml: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
       groupOf: (h) => h.group || (h.cloud ? ({ tencent: '腾讯云', aliyun: '阿里云' }[h.cloud.provider] || h.cloud.provider) : '') || '我的主机',
       hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`),
     },
-
-    './overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
-    './terminal.js': { connectHost: async () => {}, rankPickerHosts: (x) => x, refreshPickers() {} },
+    'src/modules/overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
+    'src/modules/terminal.js': { connectHost: async () => {}, rankPickerHosts: (x) => x, refreshPickers() {} },
   };
-  const context = vm.createContext({ console });
-  const module = new vm.SourceTextModule(
-    await readFile(new URL('../src/modules/hosts.js', import.meta.url), 'utf8'),
-    { context },
-  );
-  await module.link(async (specifier) => {
-    const values = imports[specifier];
-    assert.ok(values, `Unexpected import ${specifier}`);
-    return new vm.SyntheticModule(Object.keys(values), function () {
-      for (const [name, value] of Object.entries(values)) this.setExport(name, value);
-    }, { context });
-  });
-  await module.evaluate();
-  return module.namespace;
+  return loadModule('src/modules/hosts/sidebar.js', { stubs });
 }
 
 test('溢出时纵向滚轮转横向滚动;Shift/触控板横扫与不溢出时不拦截', async () => {

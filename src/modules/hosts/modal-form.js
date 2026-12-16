@@ -1,0 +1,485 @@
+// 主机编辑弹窗表单字段:协议卡/认证方式、标签、密钥显隐与跳板链。
+import { $, api, state, toast } from '../core.js';
+import { closeOverlay, openOverlay } from '../overlay-manager.js';
+import { icon } from '../../shared/icons.js';
+import { escapeHtml } from '../../shared/host-util.js';
+import { hostForm } from './modal-state.js';
+import { HOST_PROTOCOLS, normalizeProtocol } from './protocols.js';
+import { syncHostAccordionBadges } from './modal-badges.js';
+import { clearHostFormErrors } from './modal-errors.js';
+
+/* ---------------- 主机编辑弹窗 ---------------- */
+
+export const MASKED_SECRET = '••••••••';
+export function secretMask(len = 8) {
+  return '•'.repeat(Math.max(1, len || 8));
+}
+
+export function syncProtocolCards(val) {
+  const current = normalizeProtocol(val || $('#host-protocol')?.value);
+  const cards = $('#host-protocol-cards');
+  if (cards) {
+    cards.querySelectorAll('.proto-card').forEach((card) => {
+      const isAct = card.dataset.proto === current;
+      card.classList.toggle('active', isAct);
+      card.setAttribute?.('aria-checked', String(isAct));
+      // roving tabindex:Tab 只停在选中卡,方向键在组内移动焦点
+      card.setAttribute?.('tabindex', isAct ? '0' : '-1');
+    });
+  }
+  const sel = $('#host-protocol');
+  if (sel) sel.value = current;
+}
+
+export function toggleProtocolRows() {
+  const protocol = normalizeProtocol($('#host-protocol')?.value);
+  const isSsh = protocol === 'ssh';
+  const isRdp = protocol === 'rdp';
+  const isVnc = protocol === 'vnc';
+  // 认证方式(私钥)、连接后执行、会话录制、AI 访问只对 SSH 成立
+  for (const id of ['row-auth', 'row-initcmd', 'row-sessionlog', 'row-aiaccess']) {
+    $('#' + id)?.classList.toggle('hidden', !isSsh);
+  }
+  // 密码/私钥两行仍按认证方式分流,不能在 SSH 下把两行同时放开
+  toggleAuthRows();
+  // 域、帧率、显示与体验只对 RDP 有意义
+  $('#row-domain')?.classList.toggle('hidden', !isRdp);
+  $('#row-frame-rate')?.classList.toggle('hidden', !isRdp);
+  $('#rdp-advanced')?.classList.toggle('hidden', !isRdp);
+  // VNC 区块(认证方式 / 屏幕共享),后端已接入 vnc:connect 等 IPC
+  const vncPasswordMode = isVnc && ($('#vnc-auth')?.value || 'ard') === 'vnc-password';
+  $('#row-vnc-auth')?.classList.toggle('hidden', !isVnc);
+  $('#vnc-advanced')?.classList.toggle('hidden', !isVnc);
+  // 直连没有传输层加密:提示条只在 VNC 且未开 SSH 隧道时显示,开了隧道就没有这条安全提醒
+  $('#row-vnc-notice')?.classList.toggle('hidden', !isVnc || !!$('#vnc-ssh-tunnel')?.checked);
+  // VNC 走「VNC 密码」时用户名无意义,收起整行
+  $('#row-username')?.classList.toggle('hidden', vncPasswordMode);
+  // 密码字段是同一个输入框,标签与占位符随协议/VNC 模式同步语义
+  const lblPassword = $('#lbl-password');
+  const pwInput = $('#host-password');
+  if (lblPassword && pwInput) {
+    if (vncPasswordMode) {
+      lblPassword.textContent = 'VNC 密码';
+      pwInput.placeholder = '填写屏幕共享 VNC 密码';
+    } else if (isVnc) {
+      lblPassword.textContent = '账号密码';
+      pwInput.placeholder = 'macOS 登录账号密码';
+    } else {
+      lblPassword.textContent = '密码';
+      pwInput.placeholder = '密码（留空可连接时询问）';
+    }
+  }
+  syncProtocolCards(protocol);
+}
+
+export function setHostProtocol(val) {
+  const sel = $('#host-protocol');
+  if (!sel) return;
+  const prev = normalizeProtocol(sel.value);
+  const next = normalizeProtocol(val);
+  sel.value = next;
+  if (prev !== next) {
+    // 端口/用户名只在用户没改过上一协议的默认值时跟着换,不覆盖手填内容
+    const port = $('#host-port');
+    if (port && (port.value === '' || port.value === HOST_PROTOCOLS[prev].port)) {
+      port.value = HOST_PROTOCOLS[next].port;
+    }
+    const user = $('#host-username');
+    if (user && (user.value === '' || user.value === HOST_PROTOCOLS[prev].user)) {
+      user.value = HOST_PROTOCOLS[next].user;
+    }
+  }
+  toggleProtocolRows();
+  syncHostAccordionBadges();
+}
+
+/// VNC 认证方式(ARD / VNC 密码):ARD 需要 macOS 账号密码,VNC 密码模式隐藏用户名行
+export function setVncAuthMode(val) {
+  const next = val === 'vnc-password' ? 'vnc-password' : 'ard';
+  const sel = $('#vnc-auth');
+  if (sel) sel.value = next;
+  const slider = $('#vnc-auth-slider');
+  if (slider) {
+    slider.dataset.value = next;
+    slider.querySelectorAll('.segmented-item').forEach((btn) => {
+      const isAct = btn.dataset.value === next;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute?.('aria-checked', String(isAct));
+    });
+  }
+  toggleProtocolRows();
+  syncHostAccordionBadges();
+  // 切换认证方式后旧的 ARD 64 字节报错立刻作废,不让残留红字挂在隐藏/已改的行上
+  clearHostFormErrors();
+}
+
+export function syncAuthSliderUI(val) {
+  const slider = $('#host-auth-slider');
+  if (!slider) return;
+  const current = val || $('#host-auth')?.value || 'password';
+  slider.dataset.value = current;
+  slider.querySelectorAll('.segmented-item').forEach((btn) => {
+    const isAct = btn.dataset.value === current;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute?.('aria-checked', String(isAct));
+  });
+}
+
+export function setHostAuthMode(val) {
+  const sel = $('#host-auth');
+  if (sel) {
+    sel.value = val;
+    if (typeof Event !== 'undefined' && typeof sel.dispatchEvent === 'function') {
+      sel.dispatchEvent(new Event('change'));
+    } else {
+      syncAuthSliderUI(val);
+      toggleAuthRows();
+    }
+  } else {
+    syncAuthSliderUI(val);
+    toggleAuthRows();
+  }
+}
+
+export function getAllHostTags() {
+  const set = new Set();
+  for (const h of state.hosts || []) {
+    for (const t of h.tags || []) {
+      if (t && typeof t === 'string' && t.trim()) set.add(t.trim());
+    }
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+}
+
+export function renderHostTagChips() {
+  const listEl = $('#host-tags-list');
+  const inputEl = $('#host-tag-input');
+  const hiddenInput = $('#host-tags');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+
+  hostForm.tags.forEach((tag) => {
+    const chip = document.createElement('span');
+    chip.className = 'tag-chip';
+    chip.dataset.tag = tag;
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'tag-chip-name';
+    nameSpan.textContent = tag;
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'tag-chip-remove';
+    delBtn.title = `移除标签 ${tag}`;
+    delBtn.setAttribute?.('aria-label', `移除标签 ${tag}`);
+    delBtn.textContent = '✕';
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeHostTag(tag);
+    });
+
+    chip.appendChild(nameSpan);
+    chip.appendChild(delBtn);
+    listEl.appendChild(chip);
+  });
+
+  if (hiddenInput) {
+    hiddenInput.value = hostForm.tags.join(', ');
+  }
+  if (inputEl) {
+    inputEl.placeholder = hostForm.tags.length > 0 ? '继续输入…' : '输入标签按回车，或下拉选择…';
+  }
+  syncHostAccordionBadges();
+}
+
+export function addHostTag(rawTag) {
+  if (!rawTag) return;
+  const tag = String(rawTag).trim().replace(/^,+|,+$/g, '');
+  if (!tag) return;
+  if (!hostForm.tags.includes(tag)) {
+    hostForm.tags.push(tag);
+    renderHostTagChips();
+  }
+}
+
+export function removeHostTag(tag) {
+  hostForm.tags = hostForm.tags.filter((t) => t !== tag);
+  renderHostTagChips();
+  renderTagMenu($('#host-tag-input')?.value || '');
+}
+
+export function renderTagMenu(query = '') {
+  const menu = $('#host-tags-menu');
+  if (!menu) return;
+  const kw = (query || '').trim().toLowerCase();
+  const allTags = getAllHostTags();
+  const filtered = allTags.filter((t) => !kw || t.toLowerCase().includes(kw));
+
+  menu.innerHTML = '';
+  if (filtered.length === 0 && !kw) {
+    const empty = document.createElement('div');
+    empty.className = 'tag-menu-empty';
+    empty.textContent = '暂无历史标签，可输入新标签按回车创建';
+    menu.appendChild(empty);
+  } else {
+    for (const t of filtered) {
+      const isSelected = hostForm.tags.includes(t);
+      const item = document.createElement('div');
+      item.className = 'tag-menu-item' + (isSelected ? ' selected' : '');
+      item.dataset.tag = t;
+      item.innerHTML = `<span>${escapeHtml(t)}</span>${isSelected ? '<span class="tag-check">✓</span>' : ''}`;
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (isSelected) {
+          removeHostTag(t);
+        } else {
+          addHostTag(t);
+        }
+        const inp = $('#host-tag-input');
+        if (inp) {
+          inp.value = '';
+          inp.focus();
+        }
+        renderTagMenu('');
+      });
+      menu.appendChild(item);
+    }
+    if (kw && !allTags.some((t) => t.toLowerCase() === kw) && !hostForm.tags.some((t) => t.toLowerCase() === kw)) {
+      const addRow = document.createElement('div');
+      addRow.className = 'tag-menu-add-new';
+      addRow.textContent = `按回车新增标签 "${query.trim()}"`;
+      addRow.addEventListener('click', (e) => {
+        e.stopPropagation();
+        addHostTag(query);
+        const inp = $('#host-tag-input');
+        if (inp) {
+          inp.value = '';
+          inp.focus();
+        }
+        renderTagMenu('');
+      });
+      menu.appendChild(addRow);
+    }
+  }
+}
+
+export function toggleTagMenu(open) {
+  const menu = $('#host-tags-menu');
+  if (!menu) return;
+  const shouldOpen = open !== undefined ? open : menu.classList.contains('hidden');
+  if (!shouldOpen) {
+    menu.classList.add('hidden');
+    closeOverlay('host-tags-menu');
+    return;
+  }
+  const currentQuery = $('#host-tag-input')?.value || '';
+  renderTagMenu(currentQuery);
+  menu.classList.remove('hidden');
+  openOverlay({
+    id: 'host-tags-menu',
+    kind: 'modal-sub',
+    group: 'modal-sub',
+    el: menu,
+    triggers: () => [$('#host-tags-box')].filter(Boolean),
+    closeOnResize: false,
+    close: ({ focusTrigger } = {}) => {
+      menu.classList.add('hidden');
+      if (focusTrigger) $('#host-tag-input')?.focus?.();
+    },
+  });
+}
+
+export function updateSessionLogHint() {
+  const sel = $('#host-sessionlog');
+  const hint = $('#host-sessionlog-hint');
+  if (!sel || !hint) return;
+  if (sel.value === 'default') {
+    const auto = !!state.settings?.sessionLog?.auto;
+    hint.textContent = `当前全局：${auto ? '已开启自动录制' : '未开启自动录制'}`;
+  } else {
+    hint.textContent = '';
+  }
+}
+
+export async function toggleHostSecret(field) {
+  const st = hostForm.secrets[field];
+  if (!st) return;
+  const input = $(`#host-${field}`);
+  const btn = $(`#btn-reveal-host-${field}`);
+  const hostId = $('#host-id').value;
+  if (!st.revealed) {
+    if (st.has && st.plain === null && (input.value === st.mask || input.value === MASKED_SECRET) && hostId) {
+      try {
+        const res = await api('hosts:revealSecret', { id: hostId, field });
+        st.plain = res?.value || '';
+        st.len = st.plain.length;
+        st.mask = secretMask(st.len);
+        input.value = st.plain;
+      } catch (e) {
+        toast('获取明文失败：' + e.message, 'error');
+        return;
+      }
+    }
+    input.type = 'text';
+    st.revealed = true;
+    if (btn) {
+      btn.title = '隐藏' + (field === 'password' ? '密码' : '口令');
+      btn.innerHTML = icon('eye');
+    }
+  } else {
+    input.type = 'password';
+    st.revealed = false;
+    if (btn) {
+      btn.title = '显示' + (field === 'password' ? '密码' : '口令');
+      btn.innerHTML = icon('eyeOff');
+    }
+  }
+}
+
+export function onHostSecretInput(field) {
+  const input = $(`#host-${field}`);
+  const btn = $(`#btn-reveal-host-${field}`);
+  if (!input) return;
+  const val = input.value;
+  const st = hostForm.secrets[field];
+  if (btn) btn.classList.toggle('hidden', val.length === 0);
+  if (val.length === 0 && st && st.revealed) {
+    input.type = 'password';
+    st.revealed = false;
+    if (btn) {
+      btn.title = '显示' + (field === 'password' ? '密码' : '口令');
+      btn.innerHTML = icon('eyeOff');
+    }
+  }
+}
+
+export function clearHostPrivateKey() {
+  state.pickedKey = null;
+  hostForm.secrets.clearPrivateKey = true;
+  $('#key-path').textContent = '未选择';
+  $('#btn-clear-key')?.classList.add('hidden');
+}
+
+export function renderJumpChips() {
+  const listEl = $('#host-jump-list');
+  const emptyEl = $('#host-jump-placeholder');
+  const hiddenSel = $('#host-jump');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  if (hiddenSel) hiddenSel.innerHTML = '';
+
+  if (hostForm.jumpIds.length === 0) {
+    if (emptyEl) emptyEl.classList.remove('hidden');
+    // 删空最后一条跳板机也要重算徽标,否则「已配 N 项」会永久滞留
+    syncHostAccordionBadges();
+    return;
+  }
+  if (emptyEl) emptyEl.classList.add('hidden');
+
+  hostForm.jumpIds.forEach((id, idx) => {
+    const h = state.hosts.find((x) => x.id === id);
+    const name = h ? `${h.name || h.host}` : id;
+
+    if (idx > 0) {
+      const arrow = document.createElement('span');
+      arrow.className = 'jump-arrow';
+      arrow.textContent = '→';
+      listEl.appendChild(arrow);
+    }
+
+    const chip = document.createElement('span');
+    chip.className = 'jump-chip';
+    chip.dataset.id = id;
+    chip.title = `${name}${h ? ` (${h.host})` : ''} - 跳板第 ${idx + 1} 级`;
+
+    const num = document.createElement('span');
+    num.className = 'jump-chip-index';
+    num.textContent = String(idx + 1);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'jump-chip-name';
+    nameSpan.textContent = name;
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'jump-chip-remove';
+    delBtn.title = '移除此跳板';
+    delBtn.setAttribute('aria-label', `移除跳板 ${name}`);
+    delBtn.innerHTML = icon('x');
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hostForm.jumpIds = hostForm.jumpIds.filter((x) => x !== id);
+      renderJumpChips();
+    });
+
+    chip.appendChild(num);
+    chip.appendChild(nameSpan);
+    chip.appendChild(delBtn);
+    listEl.appendChild(chip);
+
+    if (hiddenSel) {
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.selected = true;
+      hiddenSel.appendChild(opt);
+    }
+  });
+  syncHostAccordionBadges();
+}
+
+export function toggleJumpMenu(open) {
+  const menu = $('#host-jump-menu');
+  if (!menu) return;
+  const shouldOpen = open !== undefined ? open : menu.classList.contains('hidden');
+  if (!shouldOpen) {
+    menu.classList.add('hidden');
+    closeOverlay('host-jump-menu');
+    return;
+  }
+  const hostId = $('#host-id').value;
+  const candidates = state.hosts.filter((h) => (!hostId || h.id !== hostId) && !hostForm.jumpIds.includes(h.id));
+  menu.innerHTML = '';
+  if (!candidates.length) {
+    const empty = document.createElement('div');
+    empty.className = 'jump-menu-empty';
+    empty.textContent = state.hosts.length <= 1 ? '暂无可用的其他主机作为跳板' : '所有其他主机已在跳板链中';
+    menu.appendChild(empty);
+  } else {
+    for (const h of candidates) {
+      const item = document.createElement('div');
+      item.className = 'jump-menu-item';
+      item.innerHTML = `<span>${escapeHtml(h.name || h.host)}</span><span class="muted">${escapeHtml(h.host)}</span>`;
+      item.addEventListener('click', () => {
+        hostForm.jumpIds.push(h.id);
+        renderJumpChips();
+        toggleJumpMenu(false);
+      });
+      menu.appendChild(item);
+    }
+  }
+  menu.classList.remove('hidden');
+  openOverlay({
+    id: 'host-jump-menu',
+    kind: 'modal-sub',
+    group: 'modal-sub',
+    el: menu,
+    triggers: () => [$('#host-jump-box')].filter(Boolean),
+    closeOnResize: false,
+    close: ({ focusTrigger } = {}) => {
+      menu.classList.add('hidden');
+      if (focusTrigger) $('#btn-host-add-jump')?.focus?.();
+    },
+  });
+}
+
+export function toggleAuthRows() {
+  const current = $('#host-auth')?.value || 'password';
+  const isKey = current === 'key';
+  const isSsh = normalizeProtocol($('#host-protocol')?.value) === 'ssh';
+  // 私钥认证只对 SSH 成立;密码行是 SSH/RDP/VNC 共用的同一个输入框,
+  // 只有「SSH + 私钥」时才让位给私钥行(VNC 密码模式复用同一字段并换标签)。
+  const showKey = isSsh && isKey;
+  $('#row-password')?.classList.toggle('hidden', showKey);
+  $('#row-key')?.classList.toggle('hidden', !showKey);
+  syncAuthSliderUI(current);
+}

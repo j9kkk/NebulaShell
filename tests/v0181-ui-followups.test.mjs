@@ -33,7 +33,7 @@ test('全局 .btn.danger 文字走 --btn-danger-text 且暗/亮两套 token 都�
 test('指纹弹窗放宽卡片、表格外层可横滚、SHA256 列单行不换行', async () => {
   const css = await readAllCss(path.join(root, 'src/style.css'));
   const html = await read('src/index.html');
-  const hosts = await read('src/modules/hosts.js');
+  const hosts = await read('src/modules/hosts/fingerprints.js');
   assert.match(css, /#modal-fp \.modal-card\s*\{[^}]*width:\s*min\(840px,\s*92vw\)/);
   assert.match(css, /\.fp-table-wrap\s*\{[^}]*overflow-x:\s*auto/);
   assert.match(css, /#fp-table th:nth-child\(2\),\s*#fp-table td:nth-child\(2\)\s*\{[^}]*white-space:\s*nowrap/);

@@ -14,13 +14,14 @@ import { applyPathPickToComposer, bindComposerEvents, handleComposerKeydown, isC
 import { hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
 import { applyScopeSelection, getScopeMentionHosts, getTargetMenuData, redrawTargetMenu, refreshAgentHostBar, removeOutChipsFromComposer, resetExpandedFoldersForMenu, restoreOutChipsToScope, syncComposerScopeCheck, targetMenuHandlers } from '../ai-agent-run.js';
 import { aiLinkSession } from '../ai-links.js';
-import { addSnippet, renderSnippets } from '../snippets.js';
+import { addSnippet, bindSnippetSearch } from '../snippets.js';
 import { bindTransferUi } from '../file-transfer.js';
 import { bindSettings, dismissSettings, openSettings } from '../settings.js';
 import { bindRightPanel } from '../right-panel.js';
 import { bindBatchUi, bindHistoryPage, saveForwardRule } from '../tools.js';
 import { openTermCtxMenu, bindFileDrop } from './context-menus.js';
 import { setupWorkspaceCommands } from './command-registry.js';
+import { bindHostSearch } from './host-search.js';
 
 export function bindDomEvents() {
   $('#btn-cloud-add-account').addEventListener('click', () => editCloudAccount(null));
@@ -45,13 +46,14 @@ export function bindDomEvents() {
     }
   });
 
-  $('#host-search').addEventListener('input', renderHosts);
+  // 主机搜索防抖:连续快速输入合并为一次 renderHosts;清空/回车立即刷新。
+  const hostSearch = bindHostSearch();
   // 清空钮:命令历史/常用命令同款 .search-clear-btn。清空后焦点留在输入框,
   // 便于继续输入(而不是跳到别处)。
   $('#host-search-clear').addEventListener('click', () => {
     const inp = $('#host-search');
     inp.value = '';
-    renderHosts();
+    if (hostSearch) hostSearch.flush(); else renderHosts();
     inp.focus();
   });
   bindRailCards();
@@ -456,14 +458,8 @@ export function bindDomEvents() {
   // 片段 / 指纹 / 关于
   $('#btn-snippet-add').addEventListener('click', addSnippet);
   $('#snippet-cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') addSnippet(); });
-  // 常用命令过滤:输入即过滤(名称/命令模糊匹配);✕ 一键清空过滤词并还焦点
-  $('#snippet-search').addEventListener('input', renderSnippets);
-  $('#snippet-clear').addEventListener('click', () => {
-    const q = $('#snippet-search');
-    q.value = '';
-    renderSnippets();
-    q.focus();
-  });
+  // 常用命令过滤:输入即过滤(名称/命令模糊匹配,输入防抖);✕ 一键清空过滤词并还焦点
+  bindSnippetSearch();
   $('#btn-fp-close').addEventListener('click', () => closeModal('#modal-fp'));
   $('#btn-about-close').addEventListener('click', () => closeModal('#modal-about'));
   $('#btn-snippet-close')?.addEventListener('click', () => closeModal('#modal-snippets'));

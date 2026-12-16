@@ -1,0 +1,193 @@
+// 回归:hosts/ 拆分的分组条单趟计数(不再 O(G×H) 重复 filter)与 #host-search 输入防抖。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createFakeDom, loadModule } from './helpers/vm-module-loader.mjs';
+import { ctxSections } from '../src/shared/menu-spec.js';
+
+function fakeTimers() {
+  let seq = 0;
+  const queue = new Map();
+  return {
+    setTimeout(fn, ms = 0, ...args) {
+      const id = ++seq;
+      queue.set(id, { fn, ms, args });
+      return id;
+    },
+    clearTimeout(id) {
+      queue.delete(id);
+    },
+    pending: () => queue.size,
+    delays: () => [...queue.values()].map((t) => t.ms),
+    run(limit = Infinity) {
+      let ran = 0;
+      for (const [id, t] of [...queue.entries()].sort((a, b) => a[1].ms - b[1].ms || a[0] - b[0])) {
+        if (t.ms > limit) continue;
+        queue.delete(id);
+        t.fn(...t.args);
+        ran += 1;
+      }
+      return ran;
+    },
+  };
+}
+
+function sidebarDom() {
+  const dom = createFakeDom();
+  dom.document.body.innerHTML = `
+    <div id="host-group-strip"></div>
+    <button id="host-group-prev"></button>
+    <button id="host-group-next"></button>
+    <input id="host-search" type="text" />
+    <span id="host-count"></span>
+    <div id="host-list"></div>
+    <div id="welcome-recent"></div>
+    <span id="welcome-host-count"></span>`;
+  return dom;
+}
+
+async function loadSidebar({ hosts, ui = {}, onGroupOf } = {}) {
+  const dom = sidebarDom();
+  const state = { settings: { ui }, hosts, sessions: new Map(), activeId: null };
+  const stubs = {
+    'src/modules/core.js': {
+      $: (sel) => dom.document.querySelector(sel),
+      api: async () => ({}),
+      askConfirm: async () => true,
+      bindMenuButton() {}, closeModal() {}, copyText: async () => true,
+      hasOpenModal: () => false, openModal() {}, showCtxMenu() {}, toast() {},
+      state,
+    },
+    'src/modules/overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
+    'src/modules/terminal.js': {
+      connectHost() {}, refreshPickers() {},
+      rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }),
+    },
+    'src/shared/icons.js': { icon: () => '' },
+    'src/shared/menu-spec.js': { ctxSections },
+    'src/shared/host-util.js': {
+      DEFAULT_GROUP: '我的主机',
+      escapeHtml: (v) => String(v ?? ''),
+      groupOf: (h) => {
+        onGroupOf?.();
+        return h.group || '我的主机';
+      },
+      hostAddressLabel: (h) => `${h.username || 'root'}@${h.host}:${h.port || 22}`,
+    },
+  };
+  const mod = await loadModule('src/modules/hosts/sidebar.js', { stubs, globals: dom.globals });
+  return { dom, state, mod };
+}
+
+const chipMap = (document) => {
+  const out = {};
+  for (const chip of document.querySelectorAll('#host-group-strip .host-group-chip')) {
+    const label = chip.querySelector('span')?.textContent || '';
+    out[label] = Number(chip.querySelector('.chip-cnt')?.textContent || 0);
+  }
+  return out;
+};
+
+test('hosts 分组条:单趟统计各分组/常用/全部计数,无重复 chip', async () => {
+  const hosts = [
+    { id: 'h1', name: 'a', host: '10.0.0.1', port: 22 },
+    { id: 'h2', name: 'b', host: '10.0.0.2', port: 22 },
+    { id: 'h3', name: 'c', host: '10.0.0.3', port: 22, group: '生产' },
+    { id: 'h4', name: 'd', host: '10.0.0.4', port: 22, group: '生产' },
+    { id: 'h5', name: 'e', host: '10.0.0.5', port: 22, group: '测试' },
+  ];
+  const { dom, mod } = await loadSidebar({
+    hosts,
+    ui: { favoriteHostIds: ['h1', 'h3'], customGroups: ['空组'] },
+  });
+  mod.renderHosts();
+  const counts = chipMap(dom.document);
+  assert.deepEqual(counts, { 全部: 5, 常用: 2, 我的主机: 2, 生产: 2, 测试: 1, 空组: 0 });
+  const chips = dom.document.querySelectorAll('#host-group-strip .host-group-chip');
+  assert.equal(chips.length, 6);
+});
+
+test('hosts 分组条:大列表单趟计数(groupOf 调用量不随分组数放大)', async () => {
+  const groups = Array.from({ length: 15 }, (_, i) => `G${i + 1}`);
+  const hosts = Array.from({ length: 300 }, (_, i) => ({
+    id: `h${i + 1}`,
+    name: `host-${i + 1}`,
+    host: `10.1.0.${(i % 250) + 1}`,
+    port: 22,
+    group: groups[i % groups.length],
+  }));
+  let groupOfCalls = 0;
+  const { dom, mod } = await loadSidebar({ hosts, onGroupOf: () => { groupOfCalls += 1; } });
+  mod.renderHosts();
+  const counts = chipMap(dom.document);
+  assert.equal(counts['全部'], 300);
+  assert.equal(counts['常用'], 0);
+  for (const g of groups) assert.equal(counts[g], 300 / 15, `${g} 计数`);
+  // 渲染有两次 O(H) 遍历(分组条计数 + 分桶挂载);旧实现分组条按分组名各 filter 是
+  // O(G×H)=4500 次,这里 G=15 时仍应远小于 H*G。
+  assert.ok(
+    groupOfCalls <= hosts.length * 2 + 10,
+    `groupOf 调用 ${groupOfCalls} 次,疑似退化为按分组重复遍历(G×H=${hosts.length * groups.length})`,
+  );
+});
+
+test('hosts 分组条:chip 计数与点击分组后的列表一致', async () => {
+  const hosts = [
+    { id: 'h1', name: 'a', host: '10.0.0.1', port: 22 },
+    { id: 'h2', name: 'b', host: '10.0.0.2', port: 22, group: '生产' },
+    { id: 'h3', name: 'c', host: '10.0.0.3', port: 22, group: '生产' },
+  ];
+  const { dom, mod } = await loadSidebar({ hosts });
+  mod.renderHosts();
+  assert.deepEqual(chipMap(dom.document), { 全部: 3, 常用: 0, 我的主机: 1, 生产: 2 });
+  const prodChip = dom.document
+    .querySelectorAll('#host-group-strip .host-group-chip')
+    .find((c) => c.querySelector('span')?.textContent === '生产');
+  assert.ok(prodChip, '应有「生产」分组 chip');
+  prodChip.click();
+  assert.equal(dom.document.querySelectorAll('#host-list .host-item').length, 2);
+});
+
+test('#host-search:连续快速输入合并为一次 renderHosts,清空与回车立即刷新', async () => {
+  const dom = createFakeDom();
+  dom.document.body.innerHTML = '<input id="host-search" type="text" />';
+  const timers = fakeTimers();
+  let renders = 0;
+  const ns = await loadModule('src/modules/entry/host-search.js', {
+    stubs: {
+      'src/modules/core.js': { $: (sel) => dom.document.querySelector(sel) },
+      'src/modules/hosts.js': { renderHosts: () => { renders += 1; } },
+    },
+    globals: { ...dom.globals, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
+  });
+  assert.equal(ns.HOST_SEARCH_DEBOUNCE_MS, 120);
+  const input = dom.document.querySelector('#host-search');
+  const binding = ns.bindHostSearch();
+  assert.ok(binding);
+
+  for (const value of ['a', 'ab', 'abc']) {
+    input.value = value;
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  }
+  assert.equal(renders, 0, '防抖期内不应渲染');
+  assert.equal(timers.pending(), 1, '连续输入应只保留一个待派发定时器');
+  assert.deepEqual(timers.delays(), [120]);
+  timers.run(120);
+  assert.equal(renders, 1, '防抖窗口结束只渲染一次');
+
+  // 清空输入:不等防抖立即刷新,并取消上一帧待派发
+  input.value = '';
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.equal(renders, 2, '清空应立即渲染');
+  assert.equal(timers.pending(), 0);
+
+  // 回车立即刷新并取消防抖定时
+  input.value = 'prod';
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.equal(timers.pending(), 1);
+  const ev = new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  input.dispatchEvent(ev);
+  assert.equal(renders, 3, '回车应立即渲染');
+  assert.equal(timers.pending(), 0, '回车后不应再有待派发渲染');
+  timers.run(200);
+  assert.equal(renders, 3, '回车后定时器已取消,不会重复渲染');
+});

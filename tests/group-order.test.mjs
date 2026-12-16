@@ -8,7 +8,7 @@ import { ctxSections } from '../src/shared/menu-spec.js';
 
 const state = { settings: { ui: {} }, hosts: [] };
 const imports = {
-  './core.js': {
+  '../core.js': {
     $: () => null,
     PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
     api: async () => ({}),
@@ -18,9 +18,9 @@ const imports = {
     state,
     toast() {},
   },
-  '../shared/icons.js': { icon: () => '' },
-  '../shared/menu-spec.js': { ctxSections },
-  '../shared/host-util.js': {
+  '../../shared/icons.js': { icon: () => '' },
+  '../../shared/menu-spec.js': { ctxSections },
+  '../../shared/host-util.js': {
     PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
     DEFAULT_GROUP: '我的主机',
     escapeHtml: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
@@ -28,14 +28,14 @@ const imports = {
     hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`),
   },
 
-  './overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
-  './terminal.js': { connectHost: async () => {}, rankPickerHosts: (x) => x, refreshPickers() {} },
+  '../terminal.js': { connectHost: async () => {}, rankPickerHosts: (x) => x, refreshPickers() {} },
 };
 
 async function loadHosts() {
   const context = vm.createContext({ console });
+  // 拆分后分组排序纯函数位于 hosts/prefs.js(hosts.js 门面只做 re-export)
   const module = new vm.SourceTextModule(
-    await readFile(new URL('../src/modules/hosts.js', import.meta.url), 'utf8'),
+    await readFile(new URL('../src/modules/hosts/prefs.js', import.meta.url), 'utf8'),
     { context },
   );
   await module.link(async (specifier) => {
