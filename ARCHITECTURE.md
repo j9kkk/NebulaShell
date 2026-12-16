@@ -24,10 +24,10 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/src/sftp/` | SFTP 文件操作（Batch 2C-2 由单文件 `sftp.rs` 拆出）：`mod.rs` 负责基础 CRUD（`list`/`mkdir`/`rename`/`remove`/`chmod`）、`parent_sftp_path` 与公开门面导出（`pub use crate::session_meta::{normalize_sftp_path, is_windows_drive_path}` 兼容导出，`crate::sftp::*` 外部签名不变）；`meta.rs`（权限格式化、`stat_meta`/`dir_size` 远端命令构造与输出解析、Windows 盘符探测）；`transfer.rs`（`upload`/`upload_with_policy`、`download` 含 ≥8 MiB 并发分段下载与 `remote.seek(start)`、`ProgressThrottle`）；`download_tree.rs`（`download_tree`/`download_one` 递归目录下载与 `.nbpart` 原子发布，由 `transfer.rs` 超 600 行拆出）；`editor.rs`（在线编辑 `read_text`/`write_text`、二进制探测、EOL 保留与 SHA-256 冲突检测）；`local_open.rs`（`open_remote`/`reveal`/系统程序打开、本机临时打开文件清洗与回收）；`tests.rs`（原 5 处内联测试块）；每个生产子文件 ≤ 600 行，子模块仅向下依赖 `ssh`/`session_meta`/`events`，彼此无循环依赖 |
 | `src-tauri/src/transfer/` | 远端到远端流式中继（跨主机复制，Batch 2C-3 由单文件 `transfer.rs` 拆出）：`mod.rs` 负责 `TransferManager` 任务提交/取消/并发信号量、`classify`/`join_remote`/`parent_of`/`free_name`/`alloc_part` 路径与临时文件助手及公开门面（`pub use crate::session_meta::{host_summary_of, label_of, Endpoint}` 兼容导出）；`task.rs`（`Task`/`Counts`/`TaskState`、状态跃迁、终态不可逆守卫与快照构建、计数写入）；`engine.rs`（`copy_top`/`copy_dir`/`copy_file`、冲突决策、有界并发管道 `stream_copy`/`stream_pipe`：8 槽 × 64KB mpsc 双端并发 + 取消检查 + 按阈值/间隔批量落账进度）；`ledger.rs`（`.nbpart-*` 台账：短锁快照 + pid+seq 唯一临时文件 + `tokio::task::spawn_blocking` 原子落盘、断连清理）；`tests.rs`（迁出原内联单测 + 台账并发落盘与管道拷贝/取消单测）；每个生产子文件 ≤ 600 行 |
 | `src-tauri/src/forward.rs` | 端口转发：L（本地监听 → `direct-tcpip`）、D（SOCKS5 → `direct_tcpip`）、R（`tcpip-forward` + `remote_targets`），运行态与事件 |
-| `src-tauri/src/session_log.rs` | 会话录像/日志：`.cast`（asciicast v2）、text、raw 三种格式、写入任务、扫描/重命名/删除/读取与目录内路径校验 |
+| `src-tauri/src/session_log/` | 会话录像/日志目录模块（Batch 2D-2 由单文件 `session_log.rs` 拆出）：`mod.rs` 负责 `LogEntry`、`LogFormat`、文件名清洗与安全建档（`sanitize_label` / `next_log_file*` / `open_log_file*` / `friendly_io_error`）及对外门面（`pub use cast::*`，`crate::session_log::*` 公开路径 100% 兼容）；`text_fmt.rs`（`RawFilter`、`TextFormatter`、CSI/OSC 状态机与超长内联图片占位）；`cast.rs`（`CastWriter` asciicast v2 写入、`scan_cast_dir`/`peek_cast`/`read_cast`/`sanitize_cast_name`/`cast_in_log_dir`/`rename_cast`/`delete_cast` 与目录越界校验）；`worker.rs`（后台日志写线程 `Worker::new`/`spawn` 与刷盘循环、`human_size`）；`tests.rs` + `tests_cast.rs`（迁出原 ~830 行内联单测，断言零修改）；每个生产子文件 ≤ 600 行 |
 | `src-tauri/src/rdp/` + `rdp_clipboard/`、`src-tauri/src/vnc/`、`src-tauri/src/remote_frame.rs` | RDP / VNC 目录模块（Batch 2D-1 由单文件 `rdp.rs` / `vnc.rs` 拆出）：`rdp/{mod,cert,settings,input,frame_out,session,session_io}.rs`（门面/LocalRuntime、证书 TOFU、主机设置与客户端配置、输入映射与错误分类、帧输出与脏矩形合帧、握手与帧泵、Deactivation-Reactivation 与剪贴板结账）；`vnc/{mod,protocol,framebuffer,input,session}.rs`（`VncService` 与会话主循环/空闲退避、协议认证与连接器、RGB24 离屏帧缓冲与脏瓦片、输入映射、连接建立）；`rdp_clipboard.rs` 的 `pbpaste`/`pbcopy` 轮询与读写仅编译在 macOS（非 macOS 为 noop 句柄与空读写）；每个生产子文件 ≤ 600 行 |
 | `src-tauri/src/ai.rs`、`ai_wire.rs`、`ai_tools/`、`ai_exec_guard/`、`ai_threads.rs` | AI 助手：流式对话编排、工具协议、主机工具执行（runScope 守卫）、命令执行许可判定（词法/规则/网络/脱敏/预览）、会话线程存储 |
-| `src-tauri/src/host_io.rs`、`cloud.rs`、`monitor.rs`、`updater.rs`、`signing.rs`、`bridge.rs`、`term_text.rs`、`traffic_lights.rs`、`win32.rs` | 主机导入导出、云同步、探活监控、自动升级（含验签）、窗口/桥接/终端文本清理、平台适配 |
+| `src-tauri/src/host_io/`、`updater/`、`cloud.rs`、`monitor.rs`、`signing.rs`、`bridge.rs`、`term_text.rs`、`traffic_lights.rs`、`win32.rs` | 主机导入导出、自动升级（含验签）、云同步、探活监控、窗口/桥接/终端文本清理、平台适配：`host_io/{mod,decode,validate,validate_keys,ssh_config,xshell}.rs`（Batch 2D-2 拆出：`mod.rs` 负责 `ImportFormat`、`AdaptedSource`、`adapt_paths` 与多格式适配编排及公开门面；`decode.rs` BOM/UTF-16 解码、摘要校验、`ImportSource` 读取与 `json_error_message`；`validate.rs` `ImportIssue`、`format_issues` 与 v4 主机项语义校验 `validate_items`；`validate_keys.rs` 由 `validate.rs` 拆出（保 ≤600 行）的去重键 `endpoint_key`/`duplicate_key`/`cloud_key` 与 JSON 行号扫描 `item_lines`/`hosts_array_start`；`ssh_config.rs` OpenSSH config 解析器；`xshell.rs` Xshell `.xsh` INI 解析器；每个生产子文件 ≤ 600 行）；`updater/{mod,proxy,state}.rs`（Batch 2D-2 拆出：`mod.rs` 负责 IPC `handle`/`check`/`download`/`restart`/`skip`、会话守卫 `session_guard`/`Blocked`、`describe`/`error_detail`/`update_target_host`、`flush_before_plugin_exit`/`cleanup_before_exit` 与公开导出；`proxy.rs` `ProxyChoice`/`ProxySource`/`ProxyUrlError`、NO_PROXY/CIDR、Win 注册表/macOS `scutil` 探测、`resolve_proxy` 阻塞线程池化与错误脱敏；`state.rs` `Installer`、`Phase`、`UpdaterState`、`ProgressEmitter`、`percent_of` 与 `snapshot`；`crate::updater::*` 公开路径 100% 兼容；每个生产子文件 ≤ 600 行） |
 | `src-tauri/src/*_test.rs`、`sftp_mock.rs` | 模块级单元测试（`#[cfg(test)]`），含 SFTP/SSH/RDP/VNC/Store/Monitor/Cloud 等测试床 |
 | `src-tauri/tests/*.rs` | 集成测试（真实协议 mock sshd + MockRuntime 黑盒 IPC），见 §6 |
 | `e2e/helpers/ssh-server.mjs`、`sshd-standalone.mjs` | 真实 `ssh2` 协议 mock sshd：密码/公钥、exec/shell、内存 SFTP（含读延迟）、`direct-tcpip`、`tcpip-forward`；单进程启动器 |
@@ -54,21 +54,21 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
               │  └─ tests.rs  (内联单测)
               │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
               │  │   ├─ config/ (Store / crypto / hosts / import / settings)
-              │  │   ├─ session_log.rs
+              │  │   ├─ session_log/ (mod, text_fmt, cast, worker, tests, tests_cast)
               │  │   └─ ssh/ (mod, handler, session, connect, exec, sftp_pool, probe) / sftp/ (mod, meta, transfer, download_tree, editor, local_open, tests) / transfer/ (mod, task, engine, ledger, tests) / rdp/ (mod, cert, settings, input, frame_out, session, session_io) / vnc/ (mod, protocol, framebuffer, input, session) / forward / ai_threads / updater(UpdaterState)
               │  ├─ config/    (Store: 主机/设置/导入导出)
               │  ├─ ssh/       ──► state.rs(日志桥接), session_meta.rs, events.rs, config/
               │  ├─ sftp/      ──► ssh/, session_meta.rs(re-export), events.rs
               │  ├─ forward.rs ──► ssh/(RemoteTargets/direct_tcpip/tcpip_forward), events.rs
               │  ├─ transfer/ ──► ssh/, session_meta.rs(re-export), events.rs
-              │  ├─ session_log.rs (独立，仅 std/tokio)
+              │  ├─ session_log/ (独立，仅 std/tokio)
               │  ├─ monitor.rs ─► ssh/, config/
               │  ├─ rdp/ / vnc/ ─► ssh/(隧道), config/, remote_frame.rs, events.rs
-              │  ├─ host_io.rs ─► config/
+              │  ├─ host_io/ ─► config/
               │  ├─ cloud.rs   ─► config/
               │  ├─ ai.rs      ─► ai_wire.rs, ai_tools/, config/, events.rs
               │  │   └─ ai_tools/ ─► state.rs, ssh/sftp/session_log/ai_exec_guard/session_meta
-              │  └─ updater.rs ─► state.rs, config/, signing.rs, events.rs
+              │  └─ updater/ ─► state.rs, config/, signing.rs, events.rs
               └──────────────────────────────────────────────┘
 ```
 
@@ -145,13 +145,25 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    限定，非 macOS 只返回立即退出的 noop 线程句柄且读写为空，不再 fork 失败进程。
    `rdp_test.rs`、`vnc_test.rs`、`rdp_clipboard/tests.rs` 零修改通过。
 
+9. **`session_log/`、`updater/`、`host_io/` 目录模块（Batch 2D-2 已拆完）**：原 2,375 行
+   `session_log.rs`、1,905 行 `updater.rs`、1,899 行 `host_io.rs` 分别拆为
+   `session_log/{mod,text_fmt,cast,worker,tests,tests_cast}.rs`、
+   `updater/{mod,proxy,state,tests,tests_proxy}.rs`、
+   `host_io/{mod,decode,validate,validate_keys,ssh_config,xshell}.rs`，每个生产子文件 ≤ 600 行；
+   `crate::{session_log,updater,host_io}::*` 公开导出 100% 兼容。Batch 0A VNC 升级守卫
+   （`updater::live_counts` 计入 `vnc.active_sessions()`）与 Batch 0C `scutil`/`install`
+   `spawn_blocking` 完整保留；`host_io/validate.rs`（`ImportIssue` + `validate_items` + `format_issues`）
+   本身接近 600 行，故把去重键与 `item_lines`/`hosts_array_start` 行号扫描拆到同目录
+   `validate_keys.rs`（`pub use validate_keys::*` 保持路径不变）。`host_io_test.rs`、
+   `import_export_acceptance.rs`、`commands_ipc_contract.rs` 与迁出内联测试零修改通过。
+
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
 | Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`transfer/` 已在 Batch 2C-3 拆完（`mod/task/engine/ledger/tests`，含台账并发落盘与并发管道拷贝修复）；`rdp/` 与 `vnc/` 已在 Batch 2D-1 拆完（`rdp/{mod,cert,settings,input,frame_out,session,session_io}`、`vnc/{mod,protocol,framebuffer,input,session}`，非 macOS 剪贴板轮询下线）；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs`、`rdp_test.rs`、`vnc_test.rs`、`rdp_clipboard/tests.rs` 不改一行仍通过 |
-| Batch 4 | 拆 `session_log.rs`（录像/日志边界）与前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared`（`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
+| Batch 4 | 拆前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared`（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/` 目录，`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
 
 ## 3. 核心 IPC 契约
 
