@@ -24,7 +24,13 @@ const entryArg = entryIdx >= 0 ? argv[entryIdx + 1] : null;
 // 默认读仓库入口 src/style.css;按 @import 链递归展开(兼容未来多文件拆分)
 const BASE = entryArg ? path.resolve(entryArg) : path.join(ROOT, 'src/style.css');
 
-function readTokens(css) {
+// 剥离块注释(保留换行,便于后续行号不变);注释里出现的 @import / 旧 token 不得参与解析
+function stripComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+}
+
+function readTokens(rawCss) {
+  const css = stripComments(rawCss);
   // 取出某个 token 块（选择器精确匹配，块内只认 --x: value）
   const grab = (sel) => {
     const i = css.indexOf(sel);

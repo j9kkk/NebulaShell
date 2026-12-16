@@ -327,10 +327,15 @@ for (const rel of targets) {
 }
 
 // 两阶段:先扫全部单元的声明并跨文件聚合 definedVars(允许跨文件引用 token),再跑规则
+// 同一源文件可能经菱形 @import 被多次引入(a/b 同引 tokens.css),按路径去重只检一次,
+// 保留首次出现的顺序;循环 @import 已由 expandCssImports 在展开阶段直接抛错。
 const prepared = [];
+const seenUnitPaths = new Set();
 definedVars = new Set();
 for (const entry of entries) {
   for (const unit of entry.units) {
+    if (seenUnitPaths.has(unit.path)) continue;
+    seenUnitPaths.add(unit.path);
     const css = unit.css;
     const srcLines = css.split('\n');
     const decls = scan(css);
