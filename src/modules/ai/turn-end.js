@@ -1,4 +1,4 @@
-import { aiPinned, isAiPinned } from './message-dom.js';
+import { isAiPinned } from './message-dom.js';
 import { buildTurnFoldFragment, createLiveNote, createThinkingItem, createTurnGroup, fmtClock, mkEl, paintTurnMeta } from './turn-dom.js';
 import { aiBridge } from './bridge.js';
 import { $, state } from '../core.js';

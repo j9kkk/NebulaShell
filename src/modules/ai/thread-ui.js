@@ -2,7 +2,7 @@ import { aiMaxThreads } from './config.js';
 import { releaseConfirmAnchor, syncConfirmAnchorForActiveThread } from './confirm-anchor.js';
 import { updateAiContextIndicator } from './context-meter.js';
 import { isAiDrawerOpen, renderAiDrawer, softDeleteThreads } from './drawer.js';
-import { aiBodyOf, aiPinned, isAiPinned, refreshAiCodeActions, restoreThreadScroll } from './message-dom.js';
+import { aiBodyOf, isAiPinned, refreshAiCodeActions, restoreThreadScroll } from './message-dom.js';
 import { renderAiMessage, setAiBusy } from './stream.js';
 import { refreshThreadScopeChips } from './thread-scope.js';
 import { activeAiThread, discardHolder, flushThreadPersist, historyScopeHostCount, persistThreadsDelete, scheduleThreadPersist, threadBusy, nextThreadSeq } from './threads.js';

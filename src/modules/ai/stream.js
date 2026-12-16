@@ -1,5 +1,5 @@
 import { AI_DOM_LIMIT, AI_PENDING_HINT_AFTER_SEC } from './config.js';
-import { aiBodyOf, aiForceStickScroll, aiPinned, handleAiCodeAction, isAiPinned, setAiBody } from './message-dom.js';
+import { aiBodyOf, aiForceStickScroll, handleAiCodeAction, isAiPinned, setAiBody } from './message-dom.js';
 import { activeAiThread } from './threads.js';
 import { makeMetaText, markTurnNode, paintTurnMeta, turnGroupOf, writeMetaParts } from './turn-dom.js';
 import { aiBridge } from './bridge.js';

@@ -3,7 +3,7 @@ import { aiBodyOf, refreshAiCodeActions, setAiBody } from './message-dom.js';
 import { clearBubbleState, finalizeThinking, flushThinking, recordThreadStats, setAiBusy, setAiMeta } from './stream.js';
 import { activeAiThread, detachedRequests, messageEntryOf, recordThreadEntry, scheduleThreadPersist, trimAiHistory } from './threads.js';
 import { aiBridge } from './bridge.js';
-import { $, api, state, toast } from '../core.js';
+import { api, state, toast } from '../core.js';
 import { resolveReasoningParams, trimMessagesForContext } from '../../shared/ai-context-reasoning.js';
 
 

@@ -7,7 +7,7 @@ import { icon } from '../../shared/icons.js';
 import { hostKeyOf, hostLabelOf, threadScope } from '../../shared/ai-target-state.js';
 import { clearThreadLinks, connectedAiHostKeys } from '../ai-links.js';
 import { filterThreads, threadExportName, threadToMarkdown } from '../../shared/ai-thread-store.js';
-import { createDebouncer, runSearchDebounced } from '../../shared/debounce.js';
+import { createDebouncer, runSearchDebounced } from './debounce.js';
 
 
 export function isAiDrawerOpen() {

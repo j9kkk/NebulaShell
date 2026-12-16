@@ -1,7 +1,7 @@
 import { confirmAnchorAwaiting } from './confirm-anchor.js';
 import { createLiveNote, createThinkingItem, markTurnNode, mkEl, paintTurnMeta } from './turn-dom.js';
 import { aiBridge } from './bridge.js';
-import { $, state } from '../core.js';
+import { state } from '../core.js';
 import { icon } from '../../shared/icons.js';
 
 

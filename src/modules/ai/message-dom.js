@@ -367,7 +367,7 @@ export function bindAiCodeActions() {
 const AI_STICK_THRESHOLD = 24;
 
 
-export let aiPinned = true;
+let aiPinned = true;
 
 // 「有新内容」态:未贴底时流式又吐了新内容 → 回底按钮展开成胶囊并亮呼吸点。
 let aiHasNew = false;

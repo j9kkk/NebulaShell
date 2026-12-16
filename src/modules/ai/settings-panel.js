@@ -1,21 +1,12 @@
 import { detectSecretsViaIpc, showAiSecretWarn } from './compact-guard.js';
 import { AI_TIMEOUT_DEFAULT_SEC, AI_TIMEOUT_MAX_SEC, AI_TIMEOUT_MIN_SEC, aiDraftState, aiEndpointIdentity, aiTimeoutSec, draftEndpoint, onAiEndpointChange, readAiDraft, resetModelFetchButton, savedAi, savedModels } from './config.js';
-import { appendLiveNote, appendLiveThinking, mountAgentStep, refreshLiveSteps } from './live-steps.js';
-import { aiRequest } from './request.js';
 import { aiSend } from './send.js';
-import { clearBubbleState, markBubblePending, renderAiMessage, setAiBusy } from './stream.js';
-import { refreshThreadScopeChips } from './thread-scope.js';
-import { focusAiInput } from './thread-ui.js';
-import { activeAiThread, messageEntryOf, recordAgentEditWritten, recordAgentToolStep, recordThreadEntry, scheduleThreadPersist, threadBusy, trimAiHistory } from './threads.js';
-import { beginAiTurn, setTurnScope } from './turn-dom.js';
-import { endAiTurn } from './turn-end.js';
 import { aiBridge } from './bridge.js';
 import { $, api, closeModal, openModal, state, toast } from '../core.js';
 import { stripTerminalNoise } from '../../shared/term-text.js';
 import { AI_PRESETS } from '../../shared/ai-presets.js';
 import { defaultExecModeOf, normalizeExecMode } from '../../shared/ai-target-state.js';
 import { normModel } from '../../shared/ai-context-reasoning.js';
-import { setAgentRunBridge } from '../ai-agent-run.js';
 
 
 export function closeAiSettings() {

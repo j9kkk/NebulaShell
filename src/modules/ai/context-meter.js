@@ -6,7 +6,7 @@ import { closeAnchoredPopover, openAnchoredPopover } from '../popover.js';
 import { getComposerText } from '../ai-composer.js';
 import { AI_SYSTEM_PROMPT } from '../../shared/ai-presets.js';
 import { calculateThreadContextTokens, formatCompactNumber, formatTokenCount, normModel } from '../../shared/ai-context-reasoning.js';
-import { createDebouncer } from '../../shared/debounce.js';
+import { createDebouncer } from './debounce.js';
 
 
 let contextPopoverTimer = null;
