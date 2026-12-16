@@ -322,7 +322,7 @@ export function tabListItems() {
         title: '关闭标签',
         label: `关闭标签 ${title}`,
         run: async () => {
-          await closeTab(tab.id);
+          await closeTab(tab.id, { keepMenu: true });
           return tabListRefreshItems();
         },
       },
@@ -583,14 +583,15 @@ function activateHeadlessSession(s, { focus = false } = {}) {
 /// 切换标签:只挂载目标标签的窗格,其余标签的终端保留在内存中不销毁
 let focusRevision = 0;
 
-export function activateTab(tabId, focus = true) {
+export function activateTab(tabId, focus = true, { keepMenu = false } = {}) {
   const tab = state.tabs.get(tabId);
   if (!tab) return;
   const changed = state.activeTabId !== tabId;
   setActiveTabId(tabId);
   // Tiled focus changes are chrome-only; never reparent an xterm on a click.
   if (changed && state.workspace?.mode !== 'tiled') renderLayout();
-  closeCtxMenu();
+  // 下拉列表里关标签时切到后备标签:保活菜单、不抢焦,列表才能原地刷新剩余项。
+  if (!keepMenu) closeCtxMenu();
   const empty = tab.activePaneId && tab.panes.get(tab.activePaneId);
   if (empty && !empty.sessionId && empty.kind !== 'file') activatePane(tab.id, empty.id, false);
   else {
@@ -667,7 +668,7 @@ function syncFocusedPane(tabId, paneId) {
 
 /// 关闭标签:释放该标签下所有会话。
 /// 有传输任务借用标签内连接时,先经确认底座(一次汇总,不逐会话打断)。
-export async function closeTab(tabId) {
+export async function closeTab(tabId, { keepMenu = false } = {}) {
   const tab = state.tabs.get(tabId);
   if (!tab) return;
   if (tab.transferConfirming) return;
@@ -701,7 +702,9 @@ export async function closeTab(tabId) {
     setActiveTabId([...state.tabs.keys()][0]);
   }
   if (wasActive || !state.tabs.size || state.workspace?.mode === 'tiled') renderLayout();
-  if (wasActive && state.activeTabId) activateTab(state.activeTabId);
+  // keepMenu:从「全部标签」下拉关闭当前活动标签时,切后备标签只换活动态,
+  // 不关下拉、不抢焦点(列表由调用方原地刷新剩余项)。
+  if (wasActive && state.activeTabId) activateTab(state.activeTabId, !keepMenu, { keepMenu });
   syncTabChrome();
   updateWelcome();
 }

@@ -104,7 +104,7 @@ async function fixture() {
     askConfirm: async () => false,
     askPrompt: async () => null,
     bindMenuButton: (target, items, opts) => { captured.menuButton = { target, items, opts }; },
-    closeCtxMenu: noop,
+    closeCtxMenu: () => { captured.closeCtxMenuCalls = (captured.closeCtxMenuCalls || 0) + 1; },
     closeModal: noop,
     copyText: async () => true,
     hasOpenModal: () => false,
@@ -259,4 +259,28 @@ test('bindTabStrip 将 #btn-tab-list 绑定为右对齐下拉并带空标签文�
   assert.equal(h.captured.menuButton.opts.label, '全部标签');
   assert.equal(h.captured.menuButton.opts.alignRight, true);
   assert.equal(h.captured.menuButton.opts.emptyText, '没有打开的标签');
+});
+
+test('关闭当前活动标签时保活下拉并原地返回剩余项,后备标签成为新活动项', async () => {
+  const h = await fixture();
+  h.state.tabs.set('tab-a', tabStub('tab-a', '主机 A'));
+  h.state.tabs.set('tab-b', tabStub('tab-b', '主机 B'));
+  h.state.tabs.set('tab-c', tabStub('tab-c', '主机 C'));
+  h.state.activeTabId = 'tab-b';
+  h.strip.scrollWidth = 300;
+  h.strip.clientWidth = 100;
+  h.bindTabStrip();
+  h.captured.closeCtxMenuCalls = 0;
+
+  const items = h.tabListItems();
+  assert.equal(items[1].checked, true);
+  const next = await items[1].action.run();
+  assert.equal(h.captured.closeCtxMenuCalls, 0, '切后备标签不关闭下拉菜单(keepMenu)');
+  assert.equal(h.state.tabs.has('tab-b'), false, '活动标签已关闭');
+  assert.equal(h.state.activeTabId, 'tab-a', '活动标签切到剩余首项');
+  assert.deepEqual(Array.from(next, (item) => item.label), ['主机 A', '主机 C'], '原地返回剩余项');
+  assert.equal(next[0].checked, true, '后备标签成为活动项');
+  assert.equal(next[0].key, '✓');
+  assert.equal(next[1].checked, false);
+  assert.equal(next[1].key, undefined);
 });

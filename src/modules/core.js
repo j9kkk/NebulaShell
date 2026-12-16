@@ -1102,6 +1102,11 @@ function menuRowWithAction(btn, it, menu) {
   action.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
+    // 刷新会重建行:记住被点行在可聚焦行里的序号与菜单滚动位置,
+    // 重建后落焦到原序号(删末尾则退到前一项)并用 preventScroll 保住视口。
+    const prevScroll = Number(menu.scrollTop) || 0;
+    const itemButtons = [...menu.querySelectorAll('.menu-items-host .ctx-item')];
+    const removedIndex = Math.max(0, itemButtons.indexOf(btn));
     Promise.resolve()
       .then(() => it.action.run?.())
       .then((nextItems) => {
@@ -1110,8 +1115,14 @@ function menuRowWithAction(btn, it, menu) {
           menu._menuItems = nextItems;
           menu._menuHasChecks = nextItems.some((x) => x && !isMenuSeparator(x) && x.checked !== undefined);
           renderMenuRows(menu);
-          (menu.querySelector('.menu-items-host .ctx-item:not([aria-disabled="true"])')
-            || menu.querySelector('.menu-items-host .ctx-row-action'))?.focus();
+          menu.scrollTop = prevScroll;
+          const nextItemsEls = [...menu.querySelectorAll('.menu-items-host .ctx-item')];
+          const usable = nextItemsEls.filter((el) => el.getAttribute('aria-disabled') !== 'true');
+          const target = usable[Math.min(removedIndex, usable.length - 1)]
+            || nextItemsEls[0]
+            || menu.querySelector('.menu-items-host .ctx-row-action');
+          target?.focus?.({ preventScroll: true });
+          menu.scrollTop = prevScroll;
         } else {
           closeCtxMenu();
         }
