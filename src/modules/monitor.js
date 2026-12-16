@@ -514,25 +514,100 @@ function setRing(id, pct) {
   ring.classList?.toggle('ring-danger', clamped >= 85);
 }
 
+/// 不用 Math.max(...arr):把上千个点展开进函数实参既慢又受调用栈上限约束。
+function maxOfSeriesValues(...arrays) {
+  let max = -Infinity;
+  let seen = false;
+  for (const arr of arrays) {
+    if (!Array.isArray(arr)) continue;
+    for (const raw of arr) {
+      seen = true;
+      const v = Number.isFinite(raw) ? raw : 0;
+      if (v > max) max = v;
+    }
+  }
+  return seen ? max : -Infinity;
+}
+
+/// 有序 x 序列上找离 target 最近的索引(二分 O(log n))。
+/// 与旧线性扫描完全同口径:距离相等时取靠前的点;点可为 [x, y] 数组或 { x } 对象。
+export function nearestIndexByX(points, target) {
+  const n = points?.length || 0;
+  if (!n) return -1;
+  const xOf = (p) => (Array.isArray(p) ? p[0] : p.x);
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (xOf(points[mid]) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  let idx = lo;
+  if (lo > 0) {
+    const dCur = Math.abs(xOf(points[lo]) - target);
+    const dPrev = Math.abs(xOf(points[lo - 1]) - target);
+    if (dPrev <= dCur) idx = lo - 1;
+  }
+  // 重复 x 且等距:旧线性扫描严格小于才替换,保留最早出现的那个点。
+  while (idx > 0 && xOf(points[idx - 1]) === xOf(points[idx])) idx--;
+  return idx;
+}
+
+/// 保极值分桶降采样:12h/1d 档单条曲线最多 1,440 点,直接铺进 120px 宽的
+/// 迷你图会生成 1,400+ 段贝塞尔指令。按 x 像素跨度分桶,每桶只保留 min/max
+/// 两点(峰值不丢),首尾点强制保留,输出段数收敛到像素尺度以内。
+/// 只作用于 SVG 路径字符串;悬停/快照仍用全分辨率 pts,吸附精度不变。
+function decimatePathPoints(pts) {
+  const n = pts.length;
+  if (n <= 2) return pts;
+  const firstX = pts[0].x;
+  const span = pts[n - 1].x - firstX;
+  const maxPts = Math.max(2, Math.ceil(span));
+  if (n <= maxPts) return pts;
+  const bucketCount = Math.max(1, Math.floor(maxPts / 2));
+  const step = span / bucketCount;
+  const out = [];
+  const push = (p) => { if (p && out[out.length - 1] !== p) out.push(p); };
+  push(pts[0]);
+  let i = 0;
+  for (let b = 0; b < bucketCount && i < n; b++) {
+    const bucketEnd = b === bucketCount - 1 ? Infinity : firstX + (b + 1) * step;
+    let high = null;
+    let low = null;
+    while (i < n && pts[i].x < bucketEnd) {
+      const p = pts[i++];
+      if (!high || p.y < high.y) high = p; // y 越小数值越高
+      if (!low || p.y > low.y) low = p;
+    }
+    if (!high) continue;
+    if (high === low) push(high);
+    else if (high.x <= low.x) { push(high); push(low); }
+    else { push(low); push(high); }
+  }
+  push(pts[n - 1]);
+  return out;
+}
+
 /// Catmull-Rom → 三阶贝塞尔平滑:控制点取相邻点的 1/6 差分,过点且不越界。
 /// 只有 1 个点时不生成线段(dLine/dArea 为空)——端点圆单独画,绝不把单点平拉成
 /// 一条假横线(诚实绘图)。baselineY 是面积闭合基线(H - padY)。
-function buildSmoothPath(pts, baselineY) {
+export function buildSmoothPath(pts, baselineY) {
   if (!pts || pts.length < 2) return { dLine: '', dArea: '' };
-  let dLine = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[Math.max(0, i - 1)];
-    const p1 = pts[i];
-    const p2 = pts[i + 1];
-    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+  const src = decimatePathPoints(pts);
+  let dLine = `M ${src[0].x.toFixed(2)} ${src[0].y.toFixed(2)}`;
+  for (let i = 0; i < src.length - 1; i++) {
+    const p0 = src[Math.max(0, i - 1)];
+    const p1 = src[i];
+    const p2 = src[i + 1];
+    const p3 = src[Math.min(src.length - 1, i + 2)];
     const cp1x = p1.x + (p2.x - p0.x) / 6;
     const cp1y = p1.y + (p2.y - p0.y) / 6;
     const cp2x = p2.x - (p3.x - p1.x) / 6;
     const cp2y = p2.y - (p3.y - p1.y) / 6;
     dLine += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
   }
-  const lastX = pts[pts.length - 1].x.toFixed(2);
-  const firstX = pts[0].x.toFixed(2);
+  const lastX = src[src.length - 1].x.toFixed(2);
+  const firstX = src[0].x.toFixed(2);
   const base = baselineY.toFixed(2);
   return { dLine, dArea: `${dLine} L ${lastX} ${base} L ${firstX} ${base} Z` };
 }
@@ -941,8 +1016,19 @@ export function dropSessionMetrics(sessionId) {
 
 /// 刷新右侧「监控」抽屉(E3):按聚合主机数自适应路由。
 /// 0 台 → 空态;1 台 → 直落 L2(无返回栏);>=2 台 → 默认 L1,用户点卡后 L2。
+/// 面板收起或停在 AI 页签时开头直接返回,不重建 DOM/SVG —— 底栏遥测条
+/// 仍由 renderMonitorBar 实时更新;切回监控页签时 right-panel.js 的 onShown
+/// 会立即调用本函数补一次完整刷新。
 /// 所有 DOM 访问均空值安全,兼容单元测试的轻量 DOM mock。
+function monitorDrawerVisible() {
+  const panel = $('#ai-panel');
+  if (!panel) return false;
+  if (panel.classList?.contains('hidden')) return false;
+  return panel.dataset?.tab === 'monitor';
+}
+
 export function renderMonitorDrawer() {
+  if (!monitorDrawerVisible()) return;
   const page = $('#rp-monitor');
   if (!page) return;
   const hosts = aggregateMonitoredHosts();
@@ -979,6 +1065,9 @@ const L1_PAD_Y = 3;
 // chartId -> 悬停快照(pts/txPts/尺寸);重绘时整体重建,不跨卡片复用
 const l1HoverStore = new Map();
 let l1HoverBound = false;
+// pointermove 合帧:一帧内多次指针事件只量一次 rect、只写一次 DOM/SVG 浮层
+let l1HoverRaf = 0;
+let l1HoverPending = null;
 
 function l1GradId(chartId) { return `mon-g-${String(chartId).replace(/[^a-zA-Z0-9_-]/g, '-')}`; }
 
@@ -1016,10 +1105,7 @@ function miniWaveCard(h, metricKey, labelText, valHtml) {
   const now = Date.now();
   let ceil = 100;
   if (isNet) {
-    ceil = calcNetCeiling(Math.max(
-      ...(series.rx || []).map((v) => (Number.isFinite(v) ? v : 0)),
-      ...(series.tx || []).map((v) => (Number.isFinite(v) ? v : 0)),
-    ));
+    ceil = calcNetCeiling(maxOfSeriesValues(series.rx, series.tx));
   }
   const primary = buildTimeAlignedSeries(h.hist, spec.key, isNet ? 'rx' : metricKey, W, H, L1_PAD_X, L1_PAD_Y, ceil, now);
   const secondary = isNet ? buildTimeAlignedSeries(h.hist, spec.key, 'tx', W, H, L1_PAD_X, L1_PAD_Y, ceil, now) : null;
@@ -1097,12 +1183,12 @@ function applyL1Hover(wrap, ratioU) {
     hideL1Hover(wrap);
     return false;
   }
-  let best = null;
-  for (const pt of snap.pts) {
-    if (!best || Math.abs(pt.x - svgX) < Math.abs(best.x - svgX)) best = pt;
-  }
-  if (!best) return false;
-  const txPt = snap.txPts && snap.txPts.length ? snap.txPts.reduce((acc, pt) => (Math.abs(pt.x - best.x) < Math.abs(acc.x - best.x) ? pt : acc), snap.txPts[0]) : null;
+  const bestIdx = nearestIndexByX(snap.pts, svgX);
+  if (bestIdx < 0) return false;
+  const best = snap.pts[bestIdx];
+  const txPt = snap.txPts && snap.txPts.length
+    ? snap.txPts[nearestIndexByX(snap.txPts, best.x)]
+    : null;
   const px = (best.x / snap.W) * wrapW;
   const py = (best.y / snap.H) * wrapH;
   wrap.dataset.hover = 'true';
@@ -1153,6 +1239,17 @@ function hideL1Hover(wrap) {
 
 /// 事件绑定只做一次(委托在 #rp-mon-grid 上):卡片 innerHTML 每次重绘都换新,
 /// 绑在卡片自身会随重绘丢失,而且会重复叠加监听器。
+function flushL1HoverMove() {
+  l1HoverRaf = 0;
+  const pending = l1HoverPending;
+  l1HoverPending = null;
+  if (!pending) return;
+  const { wrap, clientX } = pending;
+  const rect = typeof wrap.getBoundingClientRect === 'function' ? wrap.getBoundingClientRect() : null;
+  if (!rect || !rect.width) return;
+  applyL1Hover(wrap, (clientX - rect.left) / rect.width);
+}
+
 export function bindL1WaveHover() {
   if (l1HoverBound) return;
   const grid = $('#rp-mon-grid');
@@ -1162,17 +1259,19 @@ export function bindL1WaveHover() {
   grid.addEventListener('pointermove', (event) => {
     const wrap = wrapOf(event.target);
     if (!wrap || wrap.dataset.hasData !== 'true') return;
-    const rect = typeof wrap.getBoundingClientRect === 'function' ? wrap.getBoundingClientRect() : null;
-    if (!rect || !rect.width) return;
-    applyL1Hover(wrap, (event.clientX - rect.left) / rect.width);
+    l1HoverPending = { wrap, clientX: event.clientX };
+    if (l1HoverRaf) return;
+    l1HoverRaf = requestAnimationFrame(flushL1HoverMove);
   });
   grid.addEventListener('pointerout', (event) => {
     const wrap = wrapOf(event.target);
     if (!wrap) return;
     if (event.relatedTarget && wrap.contains?.(event.relatedTarget)) return;
+    l1HoverPending = null;
     hideL1Hover(wrap);
   });
   grid.addEventListener('pointerleave', () => {
+    l1HoverPending = null;
     for (const wrap of grid.querySelectorAll?.('.mon-mini-chart-wrap') || []) hideL1Hover(wrap);
   });
 }
@@ -1398,6 +1497,7 @@ function renderL1(hosts) {
   bindL1WaveHover();
   // 卡片重绘会换掉所有悬停节点:快照跟着重建,旧的 chartId 快照不能留
   l1HoverStore.clear();
+  l1HoverPending = null;
   const q = String(state.monitorQuery || '').trim().toLowerCase();
   const match = (h) => !q || `${h.name} ${h.addr}`.toLowerCase().includes(q);
 
@@ -1538,6 +1638,27 @@ const seriesSnapshots = new Map();
 const chartHoverState = new Map();
 let chartHostKey = null;
 const chartHoverBoundEls = new Set();
+// pointermove 合帧:同帧多次移动只保留最后坐标,一帧只跑一次吸附/浮层布局
+const pendingChartMoves = new Map();
+let chartHoverRaf = 0;
+
+function flushChartHoverMoves() {
+  chartHoverRaf = 0;
+  const pending = [...pendingChartMoves];
+  pendingChartMoves.clear();
+  for (const [key, clientX] of pending) {
+    const snap = seriesSnapshots.get(key);
+    if (!snap || !snap.count) continue;
+    chartHoverState.set(key, { active: true, clientX });
+    applyChartHover(key);
+  }
+}
+
+function scheduleChartHoverMove(key, clientX) {
+  pendingChartMoves.set(key, clientX);
+  if (chartHoverRaf) return;
+  chartHoverRaf = requestAnimationFrame(flushChartHoverMoves);
+}
 
 function hideChartHover(key) {
   const dom = CHART_DOM[key];
@@ -1641,15 +1762,7 @@ function applyChartHover(key) {
     hideChartHover(key);
     return;
   }
-  let idx = 0;
-  if (coords.length > 1) {
-    let bestD = Infinity;
-    for (let i = 0; i < coords.length; i++) {
-      const d = Math.abs(coords[i][0] - svgX);
-      if (d < bestD) { bestD = d; idx = i; }
-    }
-  }
-  const n = coords.length;
+  const idx = nearestIndexByX(coords, svgX);
   const primaryPt = coords[idx];
   if (!primaryPt) {
     chartHoverState.delete(key);
@@ -1759,9 +1872,17 @@ function bindChartHover() {
       chartHoverState.set(key, { active: true, clientX });
       applyChartHover(key);
     };
+    const trackMove = (e) => {
+      const snap = seriesSnapshots.get(key);
+      if (!snap || !snap.count) return;
+      const clientX = Number(e?.clientX);
+      if (!Number.isFinite(clientX)) return;
+      scheduleChartHoverMove(key, clientX);
+    };
     wrap.addEventListener('pointerenter', track);
-    wrap.addEventListener('pointermove', track);
+    wrap.addEventListener('pointermove', trackMove);
     const clear = () => {
+      pendingChartMoves.delete(key);
       chartHoverState.delete(key);
       applyChartHover(key);
     };
@@ -1773,6 +1894,7 @@ function bindChartHover() {
 /// 切主机 / 切 L1 总览 / 主机断连:立刻收掉三张图的悬停浮层与保存的指针坐标,
 /// 否则换一台主机后旧 clientX 会吸附到新主机毫不相干的历史点上。
 function clearChartHover() {
+  pendingChartMoves.clear();
   chartHoverState.clear();
   chartHostKey = null;
   for (const key of CHART_KEYS) hideChartHover(key);
@@ -1804,7 +1926,7 @@ function renderTrendCharts(host) {
   }, now);
   const cpuVals = winVals(cpu.pts);
   if (cpuVals.length) {
-    setText('#rp-mon-cpu-max', fmtDrawerPct(Math.max(...cpuVals)));
+    setText('#rp-mon-cpu-max', fmtDrawerPct(maxOfSeriesValues(cpuVals)));
     setText('#rp-mon-cpu-avg', fmtDrawerPct(cpuVals.reduce((a, b) => a + b, 0) / cpuVals.length));
   } else {
     setText('#rp-mon-cpu-max', '–');
@@ -1824,7 +1946,7 @@ function renderTrendCharts(host) {
   }, now);
   const memVals = winVals(mem.pts);
   if (memVals.length) {
-    setText('#rp-mon-mem-max', fmtDrawerPct(Math.max(...memVals)));
+    setText('#rp-mon-mem-max', fmtDrawerPct(maxOfSeriesValues(memVals)));
     // 重连/断线窗口:history 仍在(曲线要保留),但 metrics 已被删 → host.metrics 为 null。
     // 这里只能读历史点,不能再解引用 m(旧实现直接 m.memUsedMB,抛 TypeError 打断整张
     // 抽屉的渲染:CPU/磁盘/网络卡一起停在上一帧)。
@@ -1867,10 +1989,7 @@ function renderTrendCharts(host) {
   // 网络吞吐卡:↓/↑ 共用同一把标尺,两条线按同一时间窗口右对齐
   setText('#rp-mon-net-rx', m ? fmtBytes(m.rxBps) : '–');
   setText('#rp-mon-net-tx', m ? fmtBytes(m.txBps) : '–');
-  const ceiling = calcNetCeiling(Math.max(
-    ...(series.rx || []).map((v) => (Number.isFinite(v) ? v : 0)),
-    ...(series.tx || []).map((v) => (Number.isFinite(v) ? v : 0)),
-  ));
+  const ceiling = calcNetCeiling(maxOfSeriesValues(series.rx, series.tx));
   const netRx = plotTimeSeries(host.hist, 'rx', ceiling, {
     line: $('#rp-mon-net-rx-line'), area: $('#rp-mon-net-rx-area'), pt: $('#rp-mon-net-rx-pt'),
     rail: $('#rp-mon-net-rail'), tick: $('#rp-mon-net-tick'),
@@ -1879,8 +1998,8 @@ function renderTrendCharts(host) {
     line: $('#rp-mon-net-tx-line'), pt: $('#rp-mon-net-tx-pt'),
   }, now);
   if (netRx.pts.length || netTx.pts.length) {
-    setText('#rp-mon-net-max-rx', netRx.pts.length ? fmtBytes(Math.max(...winVals(netRx.pts))) : '–');
-    setText('#rp-mon-net-max-tx', netTx.pts.length ? fmtBytes(Math.max(...winVals(netTx.pts))) : '–');
+    setText('#rp-mon-net-max-rx', netRx.pts.length ? fmtBytes(maxOfSeriesValues(winVals(netRx.pts))) : '–');
+    setText('#rp-mon-net-max-tx', netTx.pts.length ? fmtBytes(maxOfSeriesValues(winVals(netTx.pts))) : '–');
     setText('#rp-mon-net-scale', `标尺 ${fmtBytes(ceiling)}`);
   } else {
     setText('#rp-mon-net-max-rx', '–');

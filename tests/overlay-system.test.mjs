@@ -185,10 +185,15 @@ async function createEnv() {
   const window = new EventTargetStub();
   Object.assign(window, { innerWidth: 1200, innerHeight: 800, nebula: { platform: 'linux' } });
 
+  const mutationObservers = [];
   const context = vm.createContext({
     console, document, window, navigator: { userAgent: '' }, performance,
     Event: class { constructor(type) { this.type = type; } },
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; this.target = null; this.options = null; mutationObservers.push(this); }
+      observe(target, options) { this.target = target; this.options = options; }
+      disconnect() {}
+    },
     setTimeout, clearTimeout,
   });
 
@@ -218,6 +223,7 @@ async function createEnv() {
   return {
     document,
     window,
+    mutationObservers,
     overlay: cache.get('../src/modules/overlay-manager.js').namespace,
     popover: cache.get('../src/modules/popover.js').namespace,
     core: cache.get('../src/modules/core.js').namespace,
@@ -409,4 +415,63 @@ test('静态模态规范防回归: 每个非命令面板模态均有头部关闭
   // 关于弹窗「关闭」钮不得标 primary
   const aboutBlock = sliceModal('modal-about');
   assert.equal(/id="btn-about-close"[^>]*primary/.test(aboutBlock), false, '#modal-about 关闭按钮不得误标 primary');
+});
+
+test('AC1 弹窗观察器收窄:body 只观察直接子节点增删,不再 subtree/attributes 全子树扫描', async () => {
+  const { core, document, mutationObservers } = await createEnv();
+  core.bindModalInteractions();
+  const bodyObserver = mutationObservers.find((o) => o.target === document.body);
+  assert.ok(bodyObserver, 'body 直接子节点观察器已注册');
+  assert.equal(bodyObserver.options.childList, true);
+  assert.notEqual(bodyObserver.options.subtree, true, 'body 观察器不得使用 subtree:true');
+  assert.notEqual(bodyObserver.options.attributes, true, 'body 观察器不得观察属性');
+  const src = await readFile(new URL('../src/modules/core.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /subtree\s*:\s*true/, 'core.js 不得再出现 subtree:true 观察');
+  assert.doesNotMatch(src, /\.observe\(document\.body,\s*\{[^}]*(attributes|childList:\s*true,\s*subtree)/, 'body 观察器仅 childList 直接子节点');
+});
+
+test('AC1 收窄后的弹窗栈:直接挂载动态弹窗、多层 Esc 关闭与焦点恢复、摘除弹窗即时收口', async () => {
+  const { core, document, mutationObservers } = await createEnv();
+  core.bindModalInteractions();
+  const add = (parent, tag, id = '', classes = '') => {
+    const el = document.createElement(tag); el.id = id; if (classes) el.className = classes; parent.appendChild(el); return el;
+  };
+  const bodyObserver = mutationObservers.find((o) => o.target === document.body);
+  const trigger = add(document.body, 'button', 'ac1-trigger');
+  trigger.focus();
+  const m1 = add(document.body, 'div', 'modal-ac1-one', 'modal hidden');
+  const m1Btn = add(m1, 'button', 'ac1-one-ok');
+  const m2 = add(document.body, 'div', 'modal-ac1-two', 'modal hidden');
+  const m2Btn = add(m2, 'button', 'ac1-two-ok');
+  // 1) 模拟直接挂到 body 的动态弹窗(广播 / 冲突确认形态):显式回调 body 观察器
+  const dyn = document.createElement('div');
+  dyn.id = 'modal-ac1-dynamic';
+  dyn.className = 'modal';
+  const dynBtn = add(dyn, 'button', 'ac1-dyn-ok');
+  document.body.appendChild(dyn);
+  bodyObserver.callback([{ type: 'childList', addedNodes: [dyn], removedNodes: [] }]);
+  assert.equal(core.topModal(), dyn, '动态挂载的可见弹窗进入栈顶');
+  assert.equal(dyn.getAttribute('role'), 'dialog');
+  assert.equal(dyn.getAttribute('aria-modal'), 'true');
+  assert.equal(document.body.classList.contains('modal-open'), true);
+  // 2) 摘除动态弹窗:观察器回调后收口
+  dyn.remove();
+  bodyObserver.callback([{ type: 'childList', addedNodes: [], removedNodes: [dyn] }]);
+  assert.equal(core.hasOpenModal(), false, '摘除后弹窗栈为空');
+  assert.equal(document.body.classList.contains('modal-open'), false);
+  // 3) 多层嵌套 Esc:先关顶层、焦点逐层恢复
+  trigger.focus();
+  core.openModal(m1);
+  assert.equal(document.activeElement, m1Btn);
+  core.openModal(m2);
+  assert.equal(document.activeElement, m2Btn);
+  document.dispatchEvent(makeEvent('keydown', m2Btn, { key: 'Escape' }));
+  assert.equal(core.topModal(), m1, '第一次 Esc 只关顶层');
+  assert.equal(m2.classList.contains('hidden'), true);
+  assert.equal(document.activeElement, m1Btn, '焦点回到下层弹窗');
+  document.dispatchEvent(makeEvent('keydown', m1Btn, { key: 'Escape' }));
+  assert.equal(core.hasOpenModal(), false, '第二次 Esc 关掉下层');
+  assert.equal(m1.classList.contains('hidden'), true);
+  assert.equal(document.activeElement, trigger, '焦点恢复打开前的触发器');
+  assert.equal(document.body.classList.contains('modal-open'), false);
 });

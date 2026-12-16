@@ -8,6 +8,15 @@ import * as snippetVars from '../src/shared/snippet-vars.js';
 // 固定时钟:所有种子时间戳都以 BASE 为「现在」,窗口不会随运行时刻漂移。
 const BASE = 1765451774000;
 const clock = { now: BASE };
+// 悬停 pointermove 已改为 rAF 合帧:单测用可手动冲刷的帧队列驱动,
+// 既能验证「同帧多次移动只刷一次」,也让既有断言能在 flush 后同步校验。
+const frameQueue = [];
+function flushFrames() {
+  while (frameQueue.length) {
+    const batch = frameQueue.splice(0);
+    for (const fn of batch) fn();
+  }
+}
 class FakeDate extends Date {
   constructor(...args) { if (args.length === 0) super(clock.now); else super(...args); }
   static now() { return clock.now; }
@@ -43,6 +52,7 @@ class Element {
 
 async function createMonitorModule({ nullDom = false } = {}) {
   clock.now = BASE;
+  frameQueue.length = 0;
   const domMap = new Map();
   const getEl = (sel) => {
     const id = sel.startsWith('#') ? sel.slice(1) : sel;
@@ -53,6 +63,11 @@ async function createMonitorModule({ nullDom = false } = {}) {
     }
     return domMap.get(id);
   };
+  // 监控抽屉的渲染门控读 #ai-panel(hidden / data-tab),与 right-panel.js 同一契约。
+  // 旧用例默认都在验证抽屉的 DOM 输出,所以默认按「面板已打开 + 停在监控页签」初始化。
+  const aiPanel = getEl('ai-panel');
+  aiPanel.classList.remove('hidden');
+  aiPanel.dataset.tab = 'monitor';
 
   const state = {
     activeId: 'sess-1',
@@ -130,6 +145,8 @@ async function createMonitorModule({ nullDom = false } = {}) {
     },
     setTimeout: (fn) => setTimeout(fn, 0),
     clearTimeout: (id) => clearTimeout(id),
+    requestAnimationFrame: (fn) => { frameQueue.push(fn); return frameQueue.length; },
+    cancelAnimationFrame: () => {},
     // 可注入时钟:模块内 Date.now() 全部读 clock.now —— 右对齐窗口是相对「现在」的,
     // 单测若用真实墙钟,种子时间戳会随运行时刻漂出窗口(曲线整段消失)。
     Date: FakeDate,
@@ -1055,6 +1072,7 @@ test('#3 空态:端点圆 visibility=hidden、时间轴隐藏、悬停静默', a
   assert.equal(getEl('rp-mon-cpu-tick').getAttribute('visibility'), 'hidden');
 
   getEl('rp-mon-cpu-wrap').listeners.get('pointermove')({ clientX: 150 });
+  flushFrames();
   assert.equal(getEl('rp-mon-cpu-wrap').dataset.hover, 'false', '没有样本点时悬停必须静默');
   assert.equal(getEl('rp-mon-cpu-tt').getAttribute('aria-hidden'), 'true');
 });
@@ -1099,6 +1117,7 @@ test('#3 悬停吸附:准星 / 高亮点 / 浮层按最近采样点刷新(CPU、
   // clientX=140 → u=(140-100)/80=0.5 → svgX=130 ≈ 中间那一帧(铺满窗口)
   const cpuWrap = getEl('rp-mon-cpu-wrap');
   cpuWrap.listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   assert.equal(cpuWrap.dataset.hover, 'true');
   assert.equal(getEl('rp-mon-cpu-hdot').dataset.visible, 'true');
   const midRes = mod.buildTimeAlignedSeries(mod.hostHistoryFor('sess-1'), '1h', 'cpu', CHART_W, CHART_H, CHART_PAD_X, 6, 100, BASE);
@@ -1111,6 +1130,7 @@ test('#3 悬停吸附:准星 / 高亮点 / 浮层按最近采样点刷新(CPU、
 
   // 内存:指针推到右端 → 吸附到最后一帧 60.0% → 已用 8.2GB / 可用 7.8GB
   getEl('rp-mon-mem-wrap').listeners.get('pointermove')({ clientX: 178 });
+  flushFrames();
   const memHtml = getEl('rp-mon-mem-tt').innerHTML;
   assert.ok(memHtml.includes('60.0%'));
   assert.ok(memHtml.includes('已用 8.2GB'), '浮层给出当帧已用内存');
@@ -1118,6 +1138,7 @@ test('#3 悬停吸附:准星 / 高亮点 / 浮层按最近采样点刷新(CPU、
 
   // 网络:↓ 蓝点 + ↑ 紫点同时高亮,浮层两行速率
   getEl('rp-mon-net-wrap').listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   assert.equal(getEl('rp-mon-net-hdot-rx').dataset.visible, 'true');
   assert.equal(getEl('rp-mon-net-hdot-tx').dataset.visible, 'true');
   const netHtml = getEl('rp-mon-net-tt').innerHTML;
@@ -1147,6 +1168,7 @@ test('#3 3s 新采样到达时悬停保活:同一同步栈内重算吸附点,不
   });
 
   wrap.listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   assert.equal(wrap.dataset.hover, 'true');
   const beforeHtml = getEl('rp-mon-cpu-tt').innerHTML;
   assert.ok(beforeHtml.includes('20.0%'));
@@ -1168,6 +1190,7 @@ test('#3 3s 新采样到达时悬停保活:同一同步栈内重算吸附点,不
 
   // 指针推到右端才能读到刚进来的那一帧
   wrap.listeners.get('pointermove')({ clientX: 180 });
+  flushFrames();
   assert.ok(getEl('rp-mon-cpu-tt').innerHTML.includes('40.0%'), '新帧可被吸附');
 });
 
@@ -1181,6 +1204,7 @@ test('#3 切主机 / 主机断连时清空悬停浮层', async () => {
   mod.renderMonitorDrawer();
 
   getEl('rp-mon-cpu-wrap').listeners.get('pointermove')({ clientX: 178 });
+  flushFrames();
   assert.equal(getEl('rp-mon-cpu-wrap').dataset.hover, 'true');
 
   mod.openMonitorHost('h-2');
@@ -1188,6 +1212,7 @@ test('#3 切主机 / 主机断连时清空悬停浮层', async () => {
   assert.equal(getEl('rp-mon-cpu-hdot').dataset.visible, 'false');
 
   getEl('rp-mon-cpu-wrap').listeners.get('pointermove')({ clientX: 178 });
+  flushFrames();
   assert.equal(getEl('rp-mon-cpu-wrap').dataset.hover, 'true');
   state.sessions.get('sess-2').status = 'disconnected';
   mod.renderMonitorDrawer();
@@ -1204,6 +1229,7 @@ test('#3 旧数据(无 ts / 无 memUsedMB)安全降级:不伪造时间也不伪�
   assert.equal(legacyCtx.getEl('rp-mon-cpu-axis').dataset.axis, 'empty', '旧队列没有 ts 就不显示时间轴');
   assert.equal(legacyCtx.getEl('rp-mon-cpu-axis-end').textContent, '');
   legacyCtx.getEl('rp-mon-cpu-wrap').listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   const legacyHtml = legacyCtx.getEl('rp-mon-cpu-tt').innerHTML;
   assert.ok(legacyHtml.includes('20.0%'), '值仍可读');
   assert.ok(!legacyHtml.includes('rp-mon-tt-time'), '无 ts 时不得凭空造时间行');
@@ -1214,6 +1240,7 @@ test('#3 旧数据(无 ts / 无 memUsedMB)安全降级:不伪造时间也不伪�
   noMemCtx.mod.renderMonitorDrawer();
   assert.equal(noMemCtx.getEl('rp-mon-mem-axis').dataset.axis, 'three', '有 ts 时时间轴照常');
   noMemCtx.getEl('rp-mon-mem-wrap').listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   const noMemHtml = noMemCtx.getEl('rp-mon-mem-tt').innerHTML;
   assert.ok(noMemHtml.includes('50.0%'));
   assert.ok(!noMemHtml.includes('已用'), '缺当帧已用内存时降级,绝不拿比例伪造 GB');
@@ -1246,6 +1273,7 @@ test('#3 旧 Array 队列升级后各图按自己的点数对齐 ts / memUsedMB(
   assert.equal(getEl('rp-mon-net-axis').dataset.axis, 'single', 'net 只有 1 个可定位点 → single');
 
   getEl('rp-mon-mem-wrap').listeners.get('pointermove')({ clientX: 180 });
+  flushFrames();
   const memHtml = getEl('rp-mon-mem-tt').innerHTML;
   assert.ok(memHtml.includes(mod.fmtTimeHMS(now)), 'mem 浮层显示本帧时间');
   assert.ok(memHtml.includes('55.0%'));
@@ -1253,6 +1281,7 @@ test('#3 旧 Array 队列升级后各图按自己的点数对齐 ts / memUsedMB(
   assert.ok(memHtml.includes('可用 7.3GB'), 'mem 浮层按本帧总量换算可用');
 
   getEl('rp-mon-net-wrap').listeners.get('pointermove')({ clientX: 180 });
+  flushFrames();
   const netHtml = getEl('rp-mon-net-tt').innerHTML;
   assert.ok(netHtml.includes(mod.fmtTimeHMS(now)), 'net 浮层显示本帧时间');
   assert.ok(netHtml.includes('20KB/s') && netHtml.includes('4KB/s'));
@@ -1278,6 +1307,7 @@ test('#3 单侧网络历史:可悬停,缺的一侧高亮点收起并显示「–
 
   const netWrap = getEl('rp-mon-net-wrap');
   netWrap.listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   const netHtml = getEl('rp-mon-net-tt').innerHTML;
   assert.ok(netHtml.includes(mod.fmtTimeHMS(tss[1])), '吸附到第 2 帧的时间');
   assert.ok(netHtml.includes('2KB/s'), '↑ 读到 tx[1]=2048');
@@ -1298,6 +1328,7 @@ test('#3 单侧网络历史:可悬停,缺的一侧高亮点收起并显示「–
   });
   ctx.mod.renderMonitorDrawer();
   ctx.getEl('rp-mon-net-wrap').listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   assert.equal(ctx.getEl('rp-mon-net-hdot-tx').dataset.visible, 'false', '没有 ↑ 点就不得留 visible=true');
   assert.ok(ctx.getEl('rp-mon-net-tt').innerHTML.includes('2KB/s'), '↓ 值照常可读');
 });
@@ -1310,6 +1341,7 @@ test('#3 容器不可见 / 数据清空时彻底清掉悬停态,新采样不会�
 
   const cpuWrap = getEl('rp-mon-cpu-wrap');
   cpuWrap.listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   assert.equal(cpuWrap.dataset.hover, 'true');
 
   // 面板收起 / 切到 AI 页签:图区宽度量到 0,浏览器不派发 pointerleave
@@ -1341,6 +1373,7 @@ test('#3 容器不可见 / 数据清空时彻底清掉悬停态,新采样不会�
 
   // 数据清空(主机断连/历史被清)同样要删掉悬停态:再来新采样也不复活
   cpuWrap.listeners.get('pointermove')({ clientX: 140 });
+  flushFrames();
   assert.equal(cpuWrap.dataset.hover, 'true');
   state.metricHistory.set(mod.historyKeyOf('sess-1'), hostHist([], [], [], [], []));
   state.metrics.set('sess-1', {
@@ -1367,6 +1400,7 @@ test('#3 隐藏态浮层归位到图区左上角(不再撑宽卡组)', async () 
   const tt = getEl('rp-mon-cpu-tt');
   tt.offsetWidth = 120; tt.offsetHeight = 40;
   getEl('rp-mon-cpu-wrap').listeners.get('pointermove')({ clientX: 178 });
+  flushFrames();
   assert.notEqual(tt.style.left, '0px', '悬停时浮层有真实定位');
 
   getEl('rp-mon-cpu-wrap').listeners.get('pointerleave')();
@@ -1460,10 +1494,12 @@ test('#3 R1 稀疏左空区不吸附:超出 [firstX-tol, lastX+tol] 收起准星
   mod.renderMonitorDrawer();
   const wrap = getEl('rp-mon-cpu-wrap');
   wrap.listeners.get('pointermove')({ clientX: 110 });
+  flushFrames();
   assert.equal(wrap.dataset.hover, 'false', '划过左侧空区不得吸到右端首点');
   assert.equal(getEl('rp-mon-cpu-hdot').dataset.visible, 'false');
   assert.equal(getEl('rp-mon-cpu-tt').getAttribute('aria-hidden'), 'true');
   wrap.listeners.get('pointermove')({ clientX: 178 });
+  flushFrames();
   assert.equal(wrap.dataset.hover, 'true', '回到真实曲线跨度内恢复吸附');
 
   // L1:同一份 6s 稀疏数据,走 #rp-mon-grid 委托
@@ -1474,10 +1510,13 @@ test('#3 R1 稀疏左空区不吸附:超出 [firstX-tol, lastX+tol] 收起准星
   ctx2.mod.renderMonitorDrawer();
   const grid = ctx2.getEl('rp-mon-grid');
   const fw = fakeL1Wrap(`${ctx2.mod.historyKeyOf('sess-1')}:cpu`);
-  const move = (clientX) => grid.listeners.get('pointermove')({
-    clientX,
-    target: { closest: (sel) => (sel === '.mon-mini-chart-wrap' ? fw : null) },
-  });
+  const move = (clientX) => {
+    grid.listeners.get('pointermove')({
+      clientX,
+      target: { closest: (sel) => (sel === '.mon-mini-chart-wrap' ? fw : null) },
+    });
+    flushFrames();
+  };
   move(1);
   assert.equal(fw.dataset.hover, 'false', 'L1 划过左侧虚线底轨必须收起浮层');
   assert.equal(fw.parts.tt.getAttribute('aria-hidden'), 'true');
@@ -1572,4 +1611,256 @@ test('renderMonitorBar/抽屉在 metrics 已删而 history 仍在(重连窗口)�
   assert.equal(getEl('rp-mon-mem-avail').textContent, '–', '无当前采样时内存可用量降级为 –');
   assert.equal(getEl('rp-mon-mem-max').textContent !== '', true, '历史点仍要画出内存峰值');
   assert.equal(getEl('rp-mon-state-pill').dataset.state, 'connected');
+});
+
+// ---------------------------------------------------------------- Batch 0B 性能止血回归
+
+test('AC3 抽屉隐藏/切 AI 页时 renderMonitorBar 不重建抽屉 DOM,底栏遥测照常实时;切回监控页立即补刷', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  // 两台主机 → L1 总览(网格 innerHTML 重写次数可观测)
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-1', hostId: 'h-a' });
+  seedChartHost(ctx, { n: 3, sessionId: 'sess-2', hostId: 'h-b' });
+  state.monitorView = 'l1';
+  const panel = getEl('ai-panel');
+  const grid = getEl('rp-mon-grid');
+
+  mod.renderMonitorBar();
+  const writes0 = grid._htmlWrites;
+  assert.ok(writes0 > 0, '监控页打开时正常渲染 L1 网格');
+
+  // 1) 右侧面板关闭:新采样仍刷新底栏遥测条,但不重建抽屉 DOM/SVG
+  panel.classList.add('hidden');
+  const m1 = state.metrics.get('sess-1');
+  state.metrics.set('sess-1', { ...m1, cpuPct: 77, latencyMs: 33, ts: BASE + 3000 });
+  clock.now = BASE + 3000;
+  mod.renderMonitorBar();
+  assert.ok(getEl('mon-cpu').textContent.startsWith('77'), '面板收起时底栏遥测仍实时更新');
+  assert.equal(grid._htmlWrites, writes0, '抽屉关闭时 renderMonitorBar 不得重建抽屉 DOM');
+
+  // 2) 面板打开但停在 AI 页签:同样跳过抽屉重建
+  panel.classList.remove('hidden');
+  panel.dataset.tab = 'ai';
+  const m2 = state.metrics.get('sess-1');
+  state.metrics.set('sess-1', { ...m2, cpuPct: 88, ts: BASE + 6000 });
+  clock.now = BASE + 6000;
+  mod.renderMonitorBar();
+  assert.ok(getEl('mon-cpu').textContent.startsWith('88'), 'AI 页签时底栏遥测仍实时更新');
+  assert.equal(grid._htmlWrites, writes0, 'AI 页签时 renderMonitorBar 不得重建监控抽屉');
+
+  // 3) 切回监控页签:right-panel.js onShown 会立即调用 renderMonitorDrawer → 立即补刷一次
+  panel.dataset.tab = 'monitor';
+  mod.renderMonitorDrawer();
+  assert.ok(grid._htmlWrites > writes0, '切回监控页立即完整刷新');
+
+  // 4) 监控页可见后的后续采样立即可见(不被门控吞掉)
+  const writes1 = grid._htmlWrites;
+  const m3 = state.metrics.get('sess-1');
+  state.metrics.set('sess-1', { ...m3, cpuPct: 91, ts: BASE + 9000 });
+  clock.now = BASE + 9000;
+  mod.renderMonitorBar();
+  assert.ok(grid._htmlWrites > writes1, '监控页可见时更新继续即时生效');
+});
+
+test('AC3 L2 单机抽屉:隐藏态跳过 DOM 重建,切回监控页立即补刷最新值', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  seedChartHost(ctx, { n: 3 });
+  mod.renderMonitorDrawer();
+  const panel = getEl('ai-panel');
+  const cpuVal = getEl('rp-mon-cpu-val');
+  const stale = cpuVal.textContent;
+  assert.ok(stale.includes('30'), 'L2 初始显示最新采样 30%');
+
+  panel.classList.add('hidden');
+  const m = state.metrics.get('sess-1');
+  state.metrics.set('sess-1', { ...m, cpuPct: 55, ts: BASE + 3000 });
+  clock.now = BASE + 3000;
+  mod.renderMonitorBar();
+  assert.ok(getEl('mon-cpu').textContent.startsWith('55'), '底栏仍实时更新');
+  assert.equal(cpuVal.textContent, stale, '抽屉隐藏时不重建 L2 DOM');
+
+  panel.classList.remove('hidden');
+  mod.renderMonitorDrawer();
+  assert.ok(cpuVal.textContent.includes('55'), '切回监控页立即补刷为最新值');
+});
+
+test('AC4 buildSmoothPath 保极值分桶降采样:1,440 点迷你图 ≤120 段且峰值/首尾不丢', async () => {
+  const { mod } = await createMonitorModule();
+  const n = 1440;
+  const W = 120; const H = 24; const padX = 2; const padY = 3;
+  const ts = spanTs(n, { win: WIN_12H });
+  const cpu = Array.from({ length: n }, (_, i) => 30 + (i % 17));
+  const spikeIdx = 777;
+  cpu[spikeIdx] = 100;
+  const hist = {
+    memTotalMB: null,
+    raw3s: mod.emptyMetricSeries(),
+    bucket30s: {
+      cpu,
+      mem: cpu.map(() => 40),
+      rx: cpu.map(() => 1024),
+      tx: cpu.map(() => 512),
+      ts,
+      memUsedMB: cpu.map(() => 8192),
+    },
+    bucket5m: mod.emptyMetricSeries(),
+  };
+  const series = mod.buildTimeAlignedSeries(hist, '12h', 'cpu', W, H, padX, padY, 100, BASE);
+  assert.equal(series.pts.length, n, '对齐序列仍是全分辨率 1,440 点(悬停吸附用)');
+  const segments = (series.dLine.match(/ C /g) || []).length;
+  assert.ok(segments <= 120, `120px 迷你图贝塞尔段数 ${segments} 应收敛到 ≤ 120`);
+  assert.ok(segments < (n - 1) / 8, '指令段数远低于原始 1,439 段');
+
+  // 解析路径端点坐标:首尾、全局峰值与最大/最小 y 都必须保留
+  const endpoints = [];
+  const start = series.dLine.match(/^M (-?[\d.]+) (-?[\d.]+)/);
+  assert.ok(start, '路径以 M 起点开始');
+  endpoints.push([Number(start[1]), Number(start[2])]);
+  for (const m of series.dLine.matchAll(/C [^,]+, [^,]+, (-?[\d.]+) (-?[\d.]+)/g)) {
+    endpoints.push([Number(m[1]), Number(m[2])]);
+  }
+  assert.equal(endpoints.length, segments + 1);
+  const first = series.pts[0];
+  const last = series.pts[n - 1];
+  const peak = series.pts[spikeIdx];
+  assert.deepEqual(endpoints[0], [Number(first.x.toFixed(2)), Number(first.y.toFixed(2))], '首点保留');
+  assert.deepEqual(endpoints.at(-1), [Number(last.x.toFixed(2)), Number(last.y.toFixed(2))], '尾点保留');
+  assert.ok(
+    endpoints.some(([x, y]) => x === Number(peak.x.toFixed(2)) && y === Number(peak.y.toFixed(2))),
+    '全局峰值采样点坐标必须出现在路径端点上',
+  );
+  assert.equal(Math.min(...endpoints.map((p) => p[1])), Number(peak.y.toFixed(2)), '最高值(最小 y)不丢');
+  const maxPtsY = Math.max(...series.pts.map((p) => p.y));
+  assert.equal(Math.max(...endpoints.map((p) => p[1])), Number(maxPtsY.toFixed(2)), '最低值(最大 y)不丢');
+  for (let i = 1; i < endpoints.length; i++) {
+    assert.ok(endpoints[i][0] >= endpoints[i - 1][0], '降采样后 x 仍按时间单调不减');
+  }
+  const base = (H - padY).toFixed(2);
+  assert.ok(series.dArea.endsWith(`L ${last.x.toFixed(2)} ${base} L ${first.x.toFixed(2)} ${base} Z`), '面积闭合基线正确');
+
+  // 260px L2 详情图同样收敛到像素尺度
+  const wide = mod.buildTimeAlignedSeries(hist, '12h', 'cpu', 260, 64, 8, 6, 100, BASE);
+  const wideSegments = (wide.dLine.match(/ C /g) || []).length;
+  assert.ok(wideSegments <= 246, `260px 详情图段数 ${wideSegments} 应收敛到像素尺度`);
+  assert.ok(wideSegments < n / 5);
+
+  // 短序列与单点保持原有行为
+  const two = mod.buildSmoothPath([{ x: 2, y: 10 }, { x: 50, y: 4 }], 21);
+  assert.equal((two.dLine.match(/ C /g) || []).length, 1, '2 点仍是一条贝塞尔段');
+  assert.equal(mod.buildSmoothPath([{ x: 1, y: 1 }], 21).dLine, '', '单点不画假线段');
+  assert.equal(mod.buildSmoothPath([], 21).dLine, '');
+});
+
+test('AC4 nearestIndexByX 二分查找与线性扫描精度一致(等距/重复 x/首尾越界)', async () => {
+  const { mod } = await createMonitorModule();
+  const linear = (points, target) => {
+    let idx = 0; let best = Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const x = Array.isArray(points[i]) ? points[i][0] : points[i].x;
+      const d = Math.abs(x - target);
+      if (d < best) { best = d; idx = i; }
+    }
+    return idx;
+  };
+  const objPts = [];
+  for (let i = 0; i < 1440; i++) objPts.push({ x: 8 + i * 0.17, y: i });
+  objPts.splice(400, 0, { x: objPts[399].x, y: -1 });
+  objPts.splice(900, 0, { x: objPts[899].x, y: -2 });
+  for (const target of [-5, 8, (objPts[0].x + objPts[1].x) / 2, objPts[399].x, objPts[401].x, 130, 252, objPts.at(-1).x + 3, 1e6]) {
+    assert.equal(mod.nearestIndexByX(objPts, target), linear(objPts, target), `obj target=${target}`);
+  }
+  for (let k = 0; k < 300; k++) {
+    const target = k % 2 ? (objPts[k].x + objPts[k + 1].x) / 2 : 8 + (k * 0.83) % 245;
+    assert.equal(mod.nearestIndexByX(objPts, target), linear(objPts, target), `sweep target=${target}`);
+  }
+  const tuplePts = objPts.map((p, i) => [p.x, i]);
+  for (const target of [8, 130, 250, objPts[399].x, objPts[399].x + 0.01, objPts.at(-1).x]) {
+    assert.equal(mod.nearestIndexByX(tuplePts, target), linear(tuplePts, target), `tuple target=${target}`);
+  }
+  assert.equal(mod.nearestIndexByX([], 10), -1, '空序列返回 -1');
+});
+
+test('AC4 L2 悬停二分定位精度与原行为一致(1,440 点 12h 序列多位置命中线性最近点)', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  const n = 1440;
+  const ts = spanTs(n, { win: WIN_12H });
+  const cpu = Array.from({ length: n }, (_, i) => 50 + 30 * Math.sin(i / 23));
+  const hist = {
+    memTotalMB: 16384,
+    raw3s: mod.emptyMetricSeries(),
+    bucket30s: {
+      cpu,
+      mem: cpu.map((v) => 40 + v / 10),
+      rx: cpu.map((v) => v * 1024),
+      tx: cpu.map((v) => v * 512),
+      ts,
+      memUsedMB: cpu.map((_, i) => 8000 + i),
+    },
+    bucket5m: mod.emptyMetricSeries(),
+  };
+  state.sessions.set('sess-1', { sessionId: 'sess-1', status: 'connected', host: hostOf('h-c1', 'host-h-c1', '10.0.1.11') });
+  state.metrics.set('sess-1', {
+    supported: true, cpuPct: cpu[n - 1], memPct: 60, memUsedMB: 8000, memTotalMB: 16384,
+    diskPct: 50, diskUsedGB: 50, diskTotalGB: 100, rxBps: 1024, txBps: 512, latencyMs: 20,
+  });
+  state.metricHistory.set(mod.historyKeyOf('sess-1'), hist);
+  state.monitorRange = '12h';
+  mod.renderMonitorDrawer();
+  const ref = mod.buildTimeAlignedSeries(hist, '12h', 'cpu', 260, 64, 8, 6, 100, BASE);
+  assert.equal(ref.pts.length, n);
+  const lineSegs = (getEl('rp-mon-cpu-line').getAttribute('d').match(/ C /g) || []).length;
+  assert.ok(lineSegs <= 246, `L2 渲染路径同样降采样(${lineSegs} 段)`);
+  const wrap = getEl('rp-mon-cpu-wrap');
+  const dot = getEl('rp-mon-cpu-hdot');
+  const rect = wrap.getBoundingClientRect();
+  const linear = (points, target) => {
+    let idx = 0; let best = Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const d = Math.abs(points[i].x - target);
+      if (d < best) { best = d; idx = i; }
+    }
+    return idx;
+  };
+  for (const frac of [0.1, 0.33, 0.5, 0.77, 0.9]) {
+    const clientX = rect.left + frac * rect.width;
+    wrap.listeners.get('pointermove')({ target: wrap, clientX });
+    flushFrames();
+    const svgX = frac * 260;
+    const idx = linear(ref.pts, svgX);
+    assert.equal(mod.nearestIndexByX(ref.pts, svgX), idx);
+    assert.equal(dot.style.left, `${((ref.pts[idx].x / 260) * 100).toFixed(3)}%`, `frac=${frac} 命中线性最近索引 ${idx}`);
+    assert.equal(dot.dataset.visible, 'true');
+  }
+});
+
+test('AC4 悬停 pointermove rAF 合帧:同帧多次移动只生效最后坐标,pointerleave 丢弃挂起帧', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, getEl } = ctx;
+  seedChartHost(ctx, { n: 3 });
+  mod.renderMonitorDrawer();
+  const wrap = getEl('rp-mon-cpu-wrap');
+  const dot = getEl('rp-mon-cpu-hdot');
+  const move = wrap.listeners.get('pointermove');
+  assert.equal(dot.dataset.visible, 'false', '渲染后尚未悬停:高亮点隐藏');
+  move({ clientX: 110 });
+  move({ clientX: 160 });
+  assert.equal(frameQueue.length, 1, '同帧多次 pointermove 只登记一个 rAF');
+  assert.equal(dot.dataset.visible, 'false', 'flush 前不写 DOM/SVG(仍保持未悬停态)');
+  flushFrames();
+  assert.equal(dot.dataset.visible, 'true');
+  const lastLeft = dot.style.left;
+  move({ clientX: 110 });
+  flushFrames();
+  const firstLeft = dot.style.left;
+  assert.notEqual(firstLeft, lastLeft);
+  move({ clientX: 160 });
+  flushFrames();
+  assert.equal(dot.style.left, lastLeft, '合帧结果与只用最后坐标完全等价');
+  // pointerleave 取消挂起帧:离开后未被冲刷的 move 不得把悬停复活
+  move({ clientX: 170 });
+  wrap.listeners.get('pointerleave')({});
+  flushFrames();
+  assert.equal(dot.dataset.visible, 'false', '离开后挂起帧被丢弃,悬停保持收起');
 });

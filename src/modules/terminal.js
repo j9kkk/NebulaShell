@@ -1015,6 +1015,23 @@ export function scheduleWorkspaceLayout() {
   setTimeout(run, 120);
 }
 
+/// #term-stack 与 #layout-root 共用一个 ResizeObserver:回调只触发上面的合帧
+/// 调度(布局 + fit + 防抖 ssh:resize),不再在回调里同步再 fit 一次。
+/// entry.js 的侧栏/AI 面板拖拽也走 scheduleWorkspaceLayout(),同一帧内多次
+/// 指针事件与观察器回调合并成一次 fit、一次防抖 resize 同步。
+export function bindWorkspaceResizeObserver(onResize = null) {
+  if (typeof ResizeObserver !== 'function') return null;
+  const observer = new ResizeObserver(() => {
+    scheduleWorkspaceLayout();
+    onResize?.();
+  });
+  const stack = $('#term-stack');
+  const root = $('#layout-root');
+  if (stack) observer.observe(stack);
+  if (root) observer.observe(root);
+  return observer;
+}
+
 function workspaceDimensions() {
   // Use the stable full parent box, not the root reduced by its overflow hint.
   const stack = $('#term-stack') || $('#layout-root');
@@ -1889,14 +1906,11 @@ export function removePaneFromTab(tab, paneId) {
 export function fitAllVisible() {
   // 只 fit 当前标签内已挂载的会话:隐藏标签的窗格不在 DOM 上,
   // fit() 会得到 0 尺寸并把 PTY 尺寸推成 0。
+  // SSH 尺寸同步统一交给去抖的 scheduleResizeSync():这里不再同步直发
+  // ssh:resize,否则拖拽缩放时每帧都会产生一次 fit + 一次 IPC(双重风暴)。
   for (const s of visibleSessions()) {
     try {
-      const before = { cols: s.term.cols, rows: s.term.rows };
       s.fit.fit();
-      // 布局/窗口变化后同步 PTY 尺寸(E3 关键:远端列行数必须跟随,否则全屏应用错乱)
-      if (s.status === 'connected' && (s.term.cols !== before.cols || s.term.rows !== before.rows)) {
-        api('ssh:resize', { sessionId: s.sessionId, cols: s.term.cols, rows: s.term.rows }).catch(() => {});
-      }
     } catch { /* ignore */ }
     // 格宽/行列变了,已画的灰字要按新几何重摆(否则缩放后停在旧格坐标)
     syncGhostPosition(s);
@@ -1905,15 +1919,24 @@ export function fitAllVisible() {
 }
 
 export let resizeSyncTimer = null;
+// 每个会话上一次已送达的 cols/rows:尺寸不变时跳过 IPC,拖拽/连续布局收敛
+// 只会在静止 150ms 后发一次;重连/新建会话(connected)清掉记录强制同步一次。
+const lastResizeSent = new WeakMap();
 export function scheduleResizeSync() {
   clearTimeout(resizeSyncTimer);
   resizeResizeSync();
 }
 export function resizeResizeSync() {
   resizeSyncTimer = setTimeout(() => {
+    resizeSyncTimer = null;
     for (const s of visibleSessions()) {
       if (s.status !== 'connected') continue;
-      api('ssh:resize', { sessionId: s.sessionId, cols: s.term.cols, rows: s.term.rows }).catch(() => {});
+      const cols = s.term.cols;
+      const rows = s.term.rows;
+      const prev = lastResizeSent.get(s);
+      if (prev && prev.cols === cols && prev.rows === rows) continue;
+      lastResizeSent.set(s, { cols, rows });
+      api('ssh:resize', { sessionId: s.sessionId, cols, rows }).catch(() => {});
     }
   }, 150);
 }
@@ -3592,11 +3615,14 @@ export function handleSessionStatus({ sessionId, state: status, error, reason, c
     cancelReconnect(s);
     s.everConnected = true;
     s.reconnectAttempt = 0;
+    // 新连接(含重连)的远端 PTY 是全新 shell:即使行列与上次相同也必须同步一次。
+    lastResizeSent.delete(s);
     scheduleResizeSync();
     // 后台/手动重连成功不一定会再收到 ssh:status 事件:在这里主动解除文件分屏
     // 的 stale 并强制刷新目录(含纯文件分屏的 headless 传输会话)。
     syncFilePanesForSession(sessionId);
   } else if (status === 'disconnected' || status === 'error' || status === 'exited') {
+    lastResizeSent.delete(s);
     hideGhost(s);
     // 日志跟会话走:断开只写标记并显示"已暂停",不停止录制,重连后继续写
     // 同一个文件。唯一停止入口是用户操作、关闭会话/标签和应用退出。
