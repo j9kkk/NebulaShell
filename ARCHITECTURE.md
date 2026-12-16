@@ -19,7 +19,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/src/state.rs` | 共享状态底座：`AppState`、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、连接生命周期注册表、会话日志记录桥接（`record_session_*` / 日志目录解析）与 AI 工具取消表 |
 | `src-tauri/src/session_meta.rs` | 会话元数据与远端路径纯工具：`Endpoint` / `label_of` / `host_summary_of`、`is_windows_drive_path` / `normalize_sftp_path`（原 `transfer.rs` / `sftp.rs` re-export 兼容） |
 | `src-tauri/src/commands/` | IPC 统一分发目录（Batch 2B-1 由单文件拆出）：`mod.rs` 仅做前缀路由 + 公开入口（`nebula_invoke` / `nebula_invoke_generic<R>`）与信封助手；领域子模块 `app.rs`（`app/clipboard/local/dialog/plugins/settings`）、`hosts.rs`（`hosts/bookmarks/history/fingerprints` + 导入导出数据层）、`ssh.rs`（`ssh/session:endpoint/forward/forwards/batch`）、`sftp.rs`（`sftp/transfer`）、`remote_desktop.rs`（`rdp/vnc`）、`logs.rs`（`log/sessionLog` + 录制桥接辅助）、`ai.rs`（`ai/cloud/updater` + `ai_data_invoke`）、`tests.rs`（迁出的内联单测）；`AppState` 等仍在此 `pub use` 兼容既有路径 |
-| `src-tauri/src/config.rs` | 配置与主机库（`Store`）：明文/加密落盘、主机 CRUD、设置校验与钳制、会话/同步/主题等配置形态 |
+| `src-tauri/src/config/` | 配置与主机库（`Store`，Batch 2B-2 由单文件 `config.rs` 拆出）：`mod.rs` 负责 `Store` 定义、默认值、`load`/`save`/`flush_*` 与 Batch 0C 异步快照原子落盘/备份清理及公共导出；`crypto.rs`（本机 AES 与导出 scrypt/内置密钥）、`history.rs`（命令历史清洗与 CRUD）、`bookmarks.rs`（SFTP 书签 CRUD）、`hosts.rs`（主机 CRUD/批量/字段归一化/跳板图校验与 merge）、`export.rs`（主机导出）、`import.rs` + `import_apply.rs` + `import_match.rs`（导出解析/预览 diff/导入落盘/匹配索引）、`settings.rs`（设置/云账号/主题/快捷键清洗）、`tests.rs`（迁出的内联单测）；`crate::config::*` 对外签名不变 |
 | `src-tauri/src/ssh.rs` | SSH 会话生命周期：连接/取消/探活、shell/exec 通道、`direct-tcpip`、`tcpip-forward`、`open_sftp`、断开回收；`RemoteTargets` 保存 R 转发注册表 |
 | `src-tauri/src/sftp.rs` | SFTP 文件操作（list/stat/read/write/mkdir/rename/remove/上传下载策略/编辑器读写）与按会话自愈（`forget_sftp`） |
 | `src-tauri/src/transfer.rs` | 远端到远端流式中继（跨主机复制）：任务队列、`.nbpart-*` 临时文件台账、冲突决策、并发与取消、epoch 防串台 |
@@ -53,21 +53,22 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
               │  ├─ ai.rs     (ai / cloud / updater + ai_data_invoke)
               │  └─ tests.rs  (内联单测)
               │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
-              │  │   ├─ config.rs / session_log.rs
+              │  │   ├─ config/ (Store / crypto / hosts / import / settings)
+              │  │   ├─ session_log.rs
               │  │   └─ ssh / rdp / vnc / forward / transfer / ai_threads / updater(UpdaterState)
-              │  ├─ config.rs  (Store: 主机/设置)
-              │  ├─ ssh.rs     ──► state.rs(日志桥接), session_meta.rs, events.rs, config.rs
+              │  ├─ config/    (Store: 主机/设置/导入导出)
+              │  ├─ ssh.rs     ──► state.rs(日志桥接), session_meta.rs, events.rs, config/
               │  ├─ sftp.rs    ──► ssh.rs, session_meta.rs(re-export), events.rs
               │  ├─ forward.rs ──► ssh.rs(RemoteTargets/direct_tcpip/tcpip_forward), events.rs
               │  ├─ transfer.rs ─► ssh.rs, session_meta.rs(re-export), events.rs
               │  ├─ session_log.rs (独立，仅 std/tokio)
-              │  ├─ monitor.rs ─► ssh.rs, config.rs
-              │  ├─ rdp.rs / vnc.rs ─► ssh.rs(隧道), config.rs, remote_frame.rs, events.rs
-              │  ├─ host_io.rs ─► config.rs
-              │  ├─ cloud.rs   ─► config.rs
-              │  ├─ ai.rs      ─► ai_wire.rs, ai_tools/, config.rs, events.rs
+              │  ├─ monitor.rs ─► ssh.rs, config/
+              │  ├─ rdp.rs / vnc.rs ─► ssh.rs(隧道), config/, remote_frame.rs, events.rs
+              │  ├─ host_io.rs ─► config/
+              │  ├─ cloud.rs   ─► config/
+              │  ├─ ai.rs      ─► ai_wire.rs, ai_tools/, config/, events.rs
               │  │   └─ ai_tools/ ─► state.rs, ssh/sftp/session_log/ai_exec_guard/session_meta
-              │  └─ updater.rs ─► state.rs, config.rs, signing.rs, events.rs
+              │  └─ updater.rs ─► state.rs, config/, signing.rs, events.rs
               └──────────────────────────────────────────────┘
 ```
 
@@ -100,8 +101,15 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 4. **`ssh.rs` 单体（约 4.1k 行）**：会话/通道/探活/SFTP 打开/端口转发原语/断开回收混在
    一起。拆分目标：`ssh/{session.rs,channel.rs,probe.rs,forward.rs}`（`open_sftp` 归
    `sftp` 或会话适配层），`ssh.rs` 只留公共门面。
-5. **`config.rs` 单体（约 3.6k 行）**：主机库、设置、加密、导入导出形态混在一起。拆分
-   目标：`config/{store.rs,settings.rs,secrets.rs,hosts.rs}`，`Store` 保持唯一锁与落盘点。
+5. **`config/` 目录模块（Batch 2B-2 已拆完）**：原 ~3.6k 行 `config.rs` 已拆为
+   `config/{mod.rs,crypto.rs,history.rs,bookmarks.rs,hosts.rs,export.rs,import.rs,import_apply.rs,import_match.rs,settings.rs,tests.rs}`，
+   每个生产子文件 ≤ 600 行。`mod.rs` 保留 `Store` 唯一 `data: Mutex` 锁、`load`/`save`/`snapshot`/
+   `write_data_at`/`flush_*` 与公共导出；Batch 0C 的短锁快照 + 唯一 `.tmp` 原子写 + 历史锁内过滤截断
+   优化 100% 保留；`crate::config::*` 对外公开导出签名不变（`encrypt_with_passphrase` / `clean_command` /
+   `clean_history` / `HISTORY_*` 由 `mod.rs` 重导出）。子模块间单向分层：`crypto`/`history`/`bookmarks`/
+   `settings`/`hosts` 依赖 `mod.rs`（`Store`、`validate_jump_graph`、`protocol_defaults`）；`export` 只依赖
+   `crypto` + `hosts::validate_jump_graph`；`import` 依赖 `crypto`；`import_match` 依赖 `import::cred_key` 与
+   `hosts::cloud_same_instance`；`import_apply` 依赖 `import` + `import_match` + `hosts::merge_host`。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
@@ -109,7 +117,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
 | Batch 3 | 拆 `ssh.rs` 与 `sftp.rs` 的会话/通道/探活/自愈边界（`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
-| Batch 4 | 拆 `config.rs` 与 `session_log.rs` 的存储/设置/加密/录像边界；前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared` | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
+| Batch 4 | 拆 `session_log.rs`（录像/日志边界）与前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared`（`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
 
 ## 3. 核心 IPC 契约
 
