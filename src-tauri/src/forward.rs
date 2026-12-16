@@ -88,7 +88,12 @@ mod runtime_state_tests {
     }
 }
 
-pub fn emit_state(app: &tauri::AppHandle, rule_id: &str, running: bool, port: u32) {
+pub fn emit_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    rule_id: &str,
+    running: bool,
+    port: u32,
+) {
     crate::ai::emit_evt(
         app,
         "forward:state",
@@ -179,15 +184,15 @@ impl ForwardService {
             .map_or_else(|| json!({ "running": false }), entry_runtime_state)
     }
 
-    fn emit_runtime_state(&self, app: &tauri::AppHandle, rule_id: &str) {
+    fn emit_runtime_state<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, rule_id: &str) {
         let mut value = self.runtime_state(rule_id);
         value["ruleId"] = json!(rule_id);
         crate::ai::emit_evt(app, "forward:state", value);
     }
 
-    pub async fn start(
+    pub async fn start<R: tauri::Runtime>(
         &self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         ssh: Arc<crate::ssh::SshService>,
         rule: &Value,
     ) -> Result<u32, String> {
@@ -375,9 +380,9 @@ impl ForwardService {
         }
     }
 
-    pub fn stop(
+    pub fn stop<R: tauri::Runtime>(
         &self,
-        app: &tauri::AppHandle,
+        app: &tauri::AppHandle<R>,
         _ssh: Arc<crate::ssh::SshService>,
         rule_id: &str,
     ) -> bool {
@@ -401,9 +406,9 @@ impl ForwardService {
         }
     }
 
-    pub fn stop_by_session(
+    pub fn stop_by_session<R: tauri::Runtime>(
         &self,
-        app: &tauri::AppHandle,
+        app: &tauri::AppHandle<R>,
         ssh: Arc<crate::ssh::SshService>,
         session_id: &str,
     ) {
