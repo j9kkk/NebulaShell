@@ -1,0 +1,393 @@
+/* ---------------- 远程文件在线编辑器 (#modal-remote-editor) ----------------
+   卡片吃满可用高度、编辑区内部滚动;不写任何组件级焦点环/边框/圆角变体 ——
+   textarea 的焦点态由全局「文本输入类」规则(1px accent 描边 + 3px 柔光)提供。 */
+.modal-card.modal-remote-editor-card {
+  width: 1000px;
+  max-width: calc(100vw - 48px);
+  height: 680px;
+  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* 路径是这扇窗的唯一身份:宽度跟内容走(上限仍受父级约束),脏态点紧贴其后 ——
+   旧写法 flex:1 会和后面的 .spacer 平分剩余空间,把 ● 漂到标题栏中央。 */
+.re-head { margin-bottom: 10px; }
+.re-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 顶栏/底栏的行内元信息:绝不能带 .small-note 的 margin-top(会把文字压沉 12px,
+   与同一行里的控件中轴错位) */
+.re-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.re-dirty {
+  flex: none;
+  line-height: 1;
+  font-size: var(--fs-2xs);
+  color: var(--warn);
+}
+.re-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.re-meta .re-mode { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--muted); }
+.re-eol {
+  --ctl-h: 26px;
+  height: var(--ctl-h);
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.re-toolbar { margin-bottom: 8px; }
+/* 查找条与编辑区同宽,浮在编辑区上方一行(不遮挡内容:它占布局高度) */
+.re-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.re-find .inp { flex: 1; min-width: 0; height: 26px; font-size: var(--fs-sm); }
+.re-find-hits { flex: none; font-family: var(--font-mono); font-size: var(--fs-xs); min-width: 42px; text-align: right; }
+.re-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  overflow: hidden;
+}
+/* 编辑区是组合控件(行号槽 + 正文 + 语法波浪线 + 缩进参考线),全部由 CodeMirror 6
+   在 #remote-editor-input 里渲染。字号/行高在这里定一次,行号槽与正文同源,
+   所以滚动同步后行号不会逐行漂移。焦点环仍走全局那一套(1px accent + 3px halo),
+   只把落点从单控件换成组合控件,内层 CM 自己的 focus 描边清掉。 */
+.re-cm {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  overflow: hidden;
+}
+.re-cm .cm-editor { height: 100%; }
+.re-cm .cm-editor.cm-focused { outline: none; box-shadow: none; }
+.re-cm .cm-scroller { overflow: auto; }
+/* 缩进参考线:每个 2 空格缩进边界一条竖线。颜色只到 border 级(不压过代码文字),
+   高度与行高齐平,连成一条不断开的导轨。 */
+.re-cm .cm-indent-guide {
+  display: inline-block;
+  height: 20px;
+  margin-left: -1px;
+  border-left: 1px solid var(--border-subtle);
+  vertical-align: top;
+  pointer-events: none;
+}
+/* YAML 的标量在语法树里是同一个 Literal 节点,数字/布尔靠字面量分类上色
+   (见 remote-editor.js classifyScalars),否则整片值只有一种颜色 */
+/* YAML 标量再分类的配色必须和 HighlightStyle 里的 syn() 公式一致(74% 语义色 + 26% --text):
+   亮色下 --warn/--net-rx 原值只有 3.3~3.9:1,拉到 AA 4.5 以上。 */
+.re-cm .cm-scalar-num { color: color-mix(in srgb, var(--warn) 74%, var(--text)); }
+.re-cm .cm-scalar-bool { color: color-mix(in srgb, var(--net-rx-color) 74%, var(--text)); }
+.re-body:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+.re-lang {
+  --ctl-h: 26px;
+  height: var(--ctl-h);
+  padding: 0 6px;
+  min-width: 132px;
+  font-size: var(--fs-xs);
+}
+/* 底栏语法校验徽标:正常态是只读文字(灰/绿),错误态才可点(点击跳到首个错误行) */
+.re-lint {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  font: inherit;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  cursor: default;
+  white-space: nowrap;
+}
+.re-lint.is-ok { color: var(--ok-color); }
+.re-lint.is-error {
+  color: var(--danger);
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.re-lint:disabled { opacity: 1; }
+.re-foot { flex: none; display: flex; align-items: center; gap: 10px; }
+.re-status { font-size: var(--fs-sm); color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.re-status.is-error { color: var(--danger); }
+.re-status.is-success { color: var(--muted); }
+.re-cursor { flex: none; font-family: var(--font-mono); }
+
+/* ==================== Asciicast 会话录像回放器(#modal-cast-player) ====================
+   复用全局 .modal / .modal-card / .inp / .btn / .switch 与 --radius / --border /
+   --fs-* / --dur-* 等 token;焦点环、边框、圆角全部走全局规则,组件段不做变体。 */
+.cast-player-card {
+  width: 860px;
+  max-width: calc(100vw - 48px);
+  height: 620px;
+  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+}
+.cast-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 录像栏标题/文件名的语义类:去掉 .small-note 的 margin-top:12px,标题与「打开本地」
+   按钮在 .cast-list-head 的 align-items:center 下几何中线对齐(误差 ≤1px) */
+.cast-list-title {
+  font-size: var(--fs-sm);
+  line-height: 1;
+  margin: 0;
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cast-player-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+}
+/* 左:紧凑录像选择器 */
+.cast-list-wrap {
+  flex: none;
+  width: 210px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 8px;
+  box-sizing: border-box;
+}
+.cast-list-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+}
+.cast-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* 单行录像项:静默态只有名字与时长/大小(0 个操作按钮),鼠标悬停或键盘焦点
+   落在行内时才浮现轻量「⋯」。行是横向 flex,文字块 .cast-item-main 竖排两行。 */
+.cast-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-2) var(--ease-out-expo);
+}
+.cast-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cast-item:hover {
+  background: var(--row-hover);
+}
+.cast-item.selected {
+  background: var(--row-active);
+}
+.cast-item-name {
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cast-item-meta {
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+/* 「⋯」:静默态完全不可见(不占视觉重量),hover / focus-within 才淡入;
+   边框/圆角/焦点环一律沿用全局规则,这里只控制可见性与配色。 */
+.cast-item-more {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease-out-expo),
+    background-color var(--dur-2) var(--ease-out-expo),
+    color var(--dur-2) var(--ease-out-expo);
+}
+.cast-item:hover .cast-item-more,
+.cast-item:focus-within .cast-item-more,
+.cast-item-more:focus-visible {
+  opacity: 1;
+}
+.cast-item-more:hover {
+  color: var(--text);
+  background: var(--row-active);
+}
+.cast-item-more svg {
+  width: 14px;
+  height: 14px;
+}
+.cast-list-empty {
+  padding: 10px 4px;
+  font-size: var(--fs-sm);
+}
+/* 右:终端舞台 */
+.cast-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+}
+/* addon-fit 直接量父容器的 computed 宽高,不扣 padding:内边距必须用 inset 实现,
+   否则会多算 +16px 高(底行被 .cast-stage-wrap 裁掉)与 +16px 宽(xterm-screen
+   盖住右侧滚动条)。与主终端 .term-surface 同一口径。 */
+.cast-term {
+  position: absolute;
+  inset: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+.cast-term .xterm {
+  height: 100%;
+}
+.cast-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-size: var(--fs-md);
+}
+/* 底:播放控制条 */
+.cast-controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.cast-time {
+  flex: none;
+  min-width: 44px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.cast-seek {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.cast-seek::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(to right, var(--accent) var(--cast-fill, 0%), var(--border) var(--cast-fill, 0%));
+}
+.cast-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.cast-seek::-moz-range-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+.cast-seek::-moz-range-progress {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.cast-seek::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.cast-speed {
+  flex: none;
+  width: 78px;
+}
+.cast-idle {
+  flex: none;
+}
+/* 设置 → 会话录制:回放按钮行(作为 form-grid 的值单元格) */
+.cast-replay-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+

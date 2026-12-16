@@ -1,0 +1,236 @@
+/* =========================================================================
+   7. 16 色可视化编辑器 + 轻量导入/导出抽屉
+   ========================================================================= */
+.term-subdrawer {
+  margin-top: 8px;
+  padding: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  transition: opacity var(--dur-3) var(--ease-out-expo), transform var(--dur-3) var(--ease-out-expo);
+}
+.term-subdrawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.term-name-edit-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.term-name-edit-wrap label {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.term-name-edit-wrap input {
+  height: 28px;
+  padding: 4px 8px;
+  font-size: var(--fs-sm);
+  flex: 1;
+  min-width: 0;
+}
+.term-contrast-warn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+}
+.term-contrast-warn-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.term-color-group-lbl {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--muted);
+  margin: 6px 0 4px;
+}
+.term-color-group-lbl:first-of-type { margin-top: 0; }
+.term-color-core-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.term-color-ansi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+.term-color-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 5px;
+  background: var(--panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  min-width: 0;
+}
+.term-color-cell-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.term-color-cell-lbl {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+input[type="color"].color-picker {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+}
+input[type="color"].color-picker::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"].color-picker::-webkit-color-swatch { border: 0; border-radius: var(--radius-xs); }
+.term-hex-input {
+  width: 100%;
+  height: 24px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  border-radius: var(--radius-xs);
+}
+
+/* 导入面板 */
+.term-import-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.term-import-samples {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.term-sample-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.term-sample-btn:hover { color: var(--text); border-color: var(--border-hover); }
+.term-import-textarea {
+  width: 100%;
+  min-height: 84px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  padding: 8px;
+}
+.term-import-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-xs);
+}
+.term-import-preview-bar.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: var(--danger-hover-bg);
+}
+.term-import-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.term-import-chip {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+}
+.term-import-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.term-import-foot input {
+  height: 28px;
+  padding: 4px 8px;
+  font-size: var(--fs-sm);
+  flex: 1;
+  min-width: 0;
+}
+
+/* 配套字体行 */
+.term-font-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.term-font-row {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.term-font-row select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+}
+.term-font-custom {
+  height: 32px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+
+/* 预览/编辑器里出现的色值全部来自调色板变量:这里给一份与「星云暗」一致的兜底,
+   保证 JS 尚未渲染(或渲染失败)时预览块仍是可读的终端配色,而不是一片空白。 */
+.term-preview-screen {
+  --tp-bg: var(--bg);
+  --tp-fg: var(--text);
+  --tp-cursor: var(--accent);
+  --tp-cursor-accent: var(--bg);
+  --tp-sel: var(--active-bg);
+  --tp-font: var(--font-mono);
+  --tp-yellow: var(--warn);
+  --tp-green: var(--ok-color);
+  --tp-magenta: var(--accent2);
+  --tp-bright-black: var(--muted);
+  --tp-bright-red: var(--danger);
+  --tp-bright-green: var(--ok-color);
+  --tp-bright-yellow: var(--warn);
+  --tp-bright-blue: var(--accent-sky);
+  --tp-bright-cyan: var(--accent-sky);
+}
+

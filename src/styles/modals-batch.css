@@ -1,0 +1,117 @@
+/* 文件面板扩展 */
+.file-drop-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--drag-accent); border: 2px dashed var(--accent); z-index: var(--z-pane-overlay); font-size: var(--fs-lg); color: var(--text); }
+.term-pane.file-pane { position: relative; }
+
+/* 批量执行顶部区:左右两列共享行轨道 —— 标签行/输入行/辅助行/主体行,
+   左右每行落在同一 grid 行上,天然水平对齐(标签对标签、输入框对输入框、
+   主机列表与命令块同起同止)。
+   只覆盖 #modal-batch 自己的卡片,不影响其他弹窗的 .modal-card 行为。 */
+.modal-card.batch-card { width: 900px; display: flex; flex-direction: column; overflow: hidden; }
+.batch-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  /* 聚焦外圈(outline 2px + offset 2px)画在元素框外 4px 处;100% 宽的输入框
+     贴住滚动容器边缘时外圈会被裁,留 4px 内距,负 margin 抵消保持与底栏对齐 */
+  padding: 4px; margin: -4px; }
+.batch-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 260px) minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-areas:
+    "host-lbl par-lbl  to-lbl"
+    "search   par-in   to-in"
+    "aux      cmd-lbl  cmd-lbl"
+    "hosts    cmd      cmd";
+  column-gap: 16px;
+  row-gap: 6px;
+}
+.batch-grid > * { min-width: 0; }
+.batch-pane-head { margin-bottom: 8px; }
+.batch-pane-title { font-size: var(--fs-sm); color: var(--muted); }
+/* 行内间距统一交给 row-gap,标签/工具行不再自带 margin,避免叠出不一致的间隙 */
+.batch-field-label { display: block; color: var(--muted); font-size: var(--fs-md); }
+.batch-grid > label[for="batch-search"] { grid-area: host-lbl; }
+.batch-grid > label[for="batch-parallel"] { grid-area: par-lbl; }
+.batch-grid > label[for="batch-timeout"] { grid-area: to-lbl; }
+#batch-search { grid-area: search; width: 100%; align-self: start; }
+/* 参数格:输入框 + 校验错误提示同格堆叠,错误提示不占独立行
+   (辅助行留给"已选/全选/清空"与"命令"标签对齐) */
+.batch-param { display: flex; flex-direction: column; gap: 4px; }
+.batch-param-par { grid-area: par-in; }
+.batch-param-to { grid-area: to-in; }
+#batch-parallel, #batch-timeout { width: 100%; }
+#batch-parallel { grid-area: par-in; }
+#batch-timeout { grid-area: to-in; }
+/* 辅助行:计数吃掉剩余宽度,全选/清空靠右 */
+.batch-host-tools { grid-area: aux; display: flex; align-items: center; gap: 6px; }
+.batch-host-tools .btn { flex: none; }
+#batch-sel-summary { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+/* "命令"标签与辅助行(已选/全选/清空)同轨,垂直居中对齐按钮文字 */
+.batch-cmd-label { grid-area: cmd-lbl; align-self: center; }
+.batch-param-err { color: var(--danger); font-size: var(--fs-xs); line-height: 1.4; min-height: 15px; }
+/* 左列:过滤输入框必须与下方主机列表框等宽对齐(左右缘一致)。
+   input 默认按内容宽渲染(size 属性),不会自动撑满 grid 列 —— 显式 100%。 */
+#batch-search { width: 100%; }
+/* 主机列表:min-height 而非固定高度 —— 命令块被拉高(或文本域手动加高)时
+   列表随共享行一起长高,两侧始终同底。 */
+.bc-scope { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 2px 0 10px; font-size: var(--fs-md); }
+.bc-scope label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.bc-scope label:has(input:disabled) { color: var(--muted); cursor: default; }
+.batch-hosts { grid-area: hosts; min-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
+.batch-hosts-empty { color: var(--muted); font-size: var(--fs-sm); padding: 10px 6px; line-height: 1.6; }
+/* 主机条目两层信息:名称 + 连接串,各自单行省略;复选框对齐首行而非整块垂直居中。 */
+.batch-hosts label { display: flex; gap: 8px; align-items: flex-start; padding: 4px 6px; font-size: var(--fs-md); cursor: pointer; border-radius: var(--radius-xs); }
+.batch-hosts label:hover { background: var(--hover-bg); }
+.batch-hosts label input { flex: none; margin-top: 2px; }
+.batch-hosts .bh-main { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-hosts .bh-sub { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-xs); }
+.batch-hosts.locked label { cursor: default; }
+.batch-hosts.locked label:hover { background: transparent; }
+/* 命令文本域独占共享行,与主机列表同起同止(上下缘对齐) */
+#batch-cmd { grid-area: cmd; resize: none; font-family: var(--font-mono); }
+/* 结果区:横跨整卡,不再挤在右列。表格自带滚动区与吸顶表头,
+   避免结果增多把标题/表单/操作栏推出视野。 */
+.batch-results-section { margin-top: 16px; }
+.batch-results-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.batch-results-head .batch-pane-title { flex: none; }
+#batch-summary { flex: 1; min-width: 0; font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.batch-results-actions { display: flex; gap: 8px; flex: none; }
+.batch-table-wrap { max-height: 40vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); overscroll-behavior: contain; }
+#batch-empty { padding: 14px 10px; font-size: var(--fs-sm); }
+#batch-results { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: var(--fs-sm); }
+#batch-results th, #batch-results td { border-bottom: 1px solid var(--border); padding: 5px 8px; text-align: left; overflow-wrap: anywhere; vertical-align: top; }
+#batch-results thead th { position: sticky; top: 0; z-index: var(--z-base); background: var(--panel); }
+/* 容器自带边框,末行下边框会叠出双线 */
+#batch-results tbody tr:last-child td { border-bottom: none; }
+#batch-results th:nth-child(1) { width: 26%; }
+#batch-results th:nth-child(2) { width: 17%; }
+#batch-results th:nth-child(3) { width: 11%; }
+#batch-results th:nth-child(5) { width: 88px; }
+#batch-results td.out { overflow: hidden; color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-xs); }
+#batch-results td.out > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#batch-results td.op { white-space: nowrap; overflow: hidden; }
+#batch-results .tag { display: inline-block; font-size: var(--fs-xs); margin-right: 4px; }
+#batch-results .tag.ok { color: var(--accent2); }
+#batch-results .tag.p1 { color: var(--warn); }
+#batch-results .tag.wait { color: var(--muted); }
+/* 单主机详情:全宽放在表格之后;输出框高度随内容伸缩,封顶 40vh 内部滚动 */
+#batch-result-detail { margin-top: 12px; padding: 12px; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+#batch-detail-title { margin-bottom: 6px; overflow-wrap: anywhere; }
+#batch-detail-note { color: var(--muted); font-size: var(--fs-sm); line-height: 1.5; margin-bottom: 8px; }
+#batch-detail-output { display: block; width: 100%; min-width: 0; max-width: 100%; max-height: 40vh; overflow: auto; resize: vertical; line-height: 1.5; margin-bottom: 8px; }
+.batch-detail-foot { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 底部固定操作栏:状态在左,执行/取消/关闭在右,不随中部内容滚动 */
+.batch-foot { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+#batch-status { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.batch-foot-btns { display: flex; gap: 10px; flex: none; }
+
+/* 转发/指纹表格 */
+.fp-table-wrap { overflow-x: auto; max-width: 100%; }
+#modal-fp .modal-card { width: min(840px, 92vw); }
+#fw-table, #fp-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); margin-top: 6px; }
+#fw-table th, #fw-table td, #fp-table th, #fp-table td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+/* SHA256 指纹必须单行完整展示:列宽不够时由 .fp-table-wrap 横向滚动兜底 */
+#fp-table th:nth-child(2), #fp-table td:nth-child(2) { white-space: nowrap; }
+#fp-table td.fp-actions { white-space: nowrap; }
+.fp-row-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.badge-run { color: var(--accent2); }
+.badge-stop { color: var(--muted); }
+.mono { font-family: var(--font-mono); font-size: var(--fs-xs); }
+

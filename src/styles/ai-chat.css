@@ -1,0 +1,263 @@
+/* 消息区外壳:承载"回到底部"浮动按钮的定位上下文;flex:1/min-height:0 的
+   尺寸职责从 #ai-messages 上移到这一层,滚动容器本身规则不变。
+   容器查询的名字留给回底胶囊:窄宽(<300px)时它回落成 28px 圆钮。 */
+.ai-messages-wrap { position: relative; flex: 1; min-width: 0; overflow: hidden; min-height: 0; display: flex; container-type: inline-size; container-name: messages; }
+/* overflow-anchor:none:滚动位置由 ai.js 滚动控制器全权管理。关掉浏览器滚动
+   锚定,否则流式收尾的全量 DOM 重写会触发锚定补偿把视图拽离底部(实测上跳
+   上千 px);旧引擎不认识该属性时自动忽略,无副作用。 */
+#ai-messages { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow-anchor: none; }
+
+/* 选中内容悬浮「解释」按钮:终端出现选区时浮现在选区末字符后方(terminal.js 定位)。
+   挂 body、fixed 定位;z-index 与模型菜单同档(局部浮层,远低于弹窗)。 */
+.ai-explain-bubble {
+  position: fixed; z-index: var(--z-popover);
+  width: 26px; height: 26px; padding: 0;
+  display: none; align-items: center; justify-content: center;
+  font-size: var(--fs-md); line-height: 1;
+  color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  box-shadow: var(--floating-shadow);
+  cursor: pointer;
+}
+.ai-explain-bubble.show { display: flex; }
+.ai-explain-bubble:hover { color: var(--accent); border-color: var(--accent); }
+/* "回到底部"按钮:仅当阅读位置离开底部时浮现(显隐由 ai.js 同步)。
+   局部浮层,z-index 与 .ai-code-menu-items 同档,远低于弹窗(50+)。
+   定位相对 .ai-messages-wrap:其底边就是 composer 顶边,与 composer 高度解耦。 */
+.ai-scroll-bottom {
+  position: absolute; right: 14px; bottom: 14px; z-index: var(--z-pane-overlay);
+  height: 28px; min-width: 28px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font-family: inherit; font-size: var(--fs-sm); line-height: 1;
+  color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  box-shadow: var(--floating-shadow);
+  cursor: pointer;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease), visibility var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), padding var(--dur-fast) var(--ease);
+}
+.ai-scroll-bottom.show { opacity: 1; visibility: visible; pointer-events: auto; }
+.ai-scroll-bottom:hover { color: var(--accent); border-color: var(--accent); }
+/* 「有新内容」态:未贴底且下方还在生成时展开成胶囊,呼吸点来自 --accent */
+.ai-scroll-bottom[data-has-new="true"] { padding: 0 10px; border-color: var(--accent); color: var(--accent); }
+.ai-scroll-dot { display: none; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: ai-breathe 1.6s ease-in-out infinite; }
+.ai-scroll-bottom[data-has-new="true"] .ai-scroll-dot { display: inline-block; }
+.ai-scroll-lbl { display: none; white-space: nowrap; font-weight: 500; font-size: var(--fs-xs); }
+.ai-scroll-bottom[data-has-new="true"] .ai-scroll-lbl { display: inline; }
+@keyframes ai-breathe { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
+/* 窄宽(<300px):胶囊回落成 28px 圆钮,呼吸点挪到右上角 */
+@container messages (max-width: 300px) {
+  .ai-scroll-bottom[data-has-new="true"] { padding: 0; width: 28px; }
+  .ai-scroll-bottom[data-has-new="true"] .ai-scroll-dot { position: absolute; top: 3px; right: 3px; }
+  .ai-scroll-bottom[data-has-new="true"] .ai-scroll-lbl { display: none; }
+}
+.ai-msg { flex-shrink: 0; display: flex; flex-direction: column; }
+.ai-msg { position: relative; max-width: 92%; font-size: var(--fs-md); line-height: 1.55; word-break: break-word; }
+/* 气泡行:.ai-row 现在只包气泡本体(头像已上移到元信息行,pending 态的
+   spinner 仍插在这一行、气泡左侧)。行内 32px 缩进(24px 头像列 + 8px 间距)
+   让气泡保持头像列让位的几何,并与时间文字对齐缘吻合。.ai-col 的
+   min-width:0 是关键 —— 没有 it,长模型名/长 URL 会把列撑破。 */
+.ai-row { display: flex; gap: 8px; align-items: flex-start; }
+.ai-msg.assistant .ai-row { padding-left: 32px; }
+.ai-msg.user .ai-row { padding-right: 32px; }
+.ai-avatar { flex: 0 0 auto; width: 24px; text-align: center; font-size: var(--fs-md); line-height: 1.4; user-select: none; }
+/* AI 对话精调头像(dist/ai-avatar.svg,粗描边 48 网格)与文字头像同占 24px 列,
+   块级显示避免基线空隙;16px 时 logo 细节会糊 */
+.ai-avatar img { display: block; width: 24px; height: 24px; }
+.ai-msg.user .ai-avatar { color: var(--muted); font-weight: 600; }
+/* 气泡本体是 .ai-col。position:relative 是复制按钮(.ai-copy)的锚定上下文。
+   圆角规则:直角在头像一侧 —— 用户气泡右上角直角(头像在元信息行尾),
+   助手气泡左上角直角(头像在行首),其余三角 12px 圆角。 */
+.ai-col { flex: 1 1 auto; min-width: 0; position: relative; padding: 8px 11px; border-radius: var(--radius-lg); }
+.ai-msg.user { align-self: flex-end; }
+.ai-msg.user .ai-col { background: var(--ai-user-bubble); color: var(--ai-user-text); border-top-right-radius: 0; }
+/* 元信息行(气泡外、气泡正上方):头像与时间同行 —— 助手应用图标在行首,
+   用户"我"经 row-reverse 渲染到行尾。16px 头像列 + 8px 行内间距正好让时间
+   文字落在气泡的对齐缘(助手=左缘、用户=右缘),无需额外 padding。
+   刻意低对比度(muted 再压一档),字号 11px,不抢正文视觉;
+   换行场景(模型名很长)用 overflow-wrap 顺断,不用 nowrap,避免撑出横向滚动。 */
+.ai-meta {
+  display: flex; align-items: center; gap: 8px;
+  color: var(--muted); opacity: 0.75;
+  font-size: var(--fs-xs); line-height: 1.5; margin-bottom: 4px;
+}
+.ai-meta-text { overflow-wrap: anywhere; min-width: 0; }
+.ai-msg.user .ai-meta { flex-direction: row-reverse; }
+/* 用户消息：时间靠右紧贴「我」头像 —— 全局 .ai-meta-text 的 flex:1 1 auto 会把
+   文字拉到行首（row-reverse 下主起点在右，撑满后文字仍左对齐，时间戳就飘到最左）。 */
+.ai-msg.user .ai-meta-text { flex: 0 0 auto; text-align: right; }
+/* 用户消息不走 Markdown,靠 pre-wrap 保留换行 */
+.ai-msg.user .ai-body { white-space: pre-wrap; }
+.ai-msg.assistant { align-self: flex-start; }
+.ai-msg.assistant .ai-col { background: var(--bg2); border: 1px solid var(--border); border-top-left-radius: 0; }
+
+/* 等待首个 token:转圈 + 文案。spinner 在 .ai-body 内部与文案同行 ——
+   挂在气泡外面(旧实现)会把气泡左缘推开约 28px,首个 token 移除 spinner
+   时又弹回去,表现为等待态与时间戳不对齐 + 转流式时横向暴跳。 */
+.ai-msg.pending { color: var(--muted); }
+.ai-msg.pending .ai-copy { display: none; }
+.ai-msg.pending .ai-body { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); }
+.ai-spinner {
+  flex: 0 0 auto; width: 12px; height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: ai-spin 0.7s linear infinite;
+}
+@keyframes ai-spin { to { transform: rotate(360deg); } }
+/* 流式输出中:气泡末尾跟一个闪烁光标,表示"还在继续写"(光标随气泡本体 .ai-col 走) */
+.ai-msg.streaming .ai-col { border-color: var(--accent); }
+.ai-msg.streaming .ai-col::after {
+  content: '▌'; margin-left: 1px; color: var(--accent);
+  animation: ai-caret 1s step-end infinite;
+}
+/* 纯思考阶段正文还没到:.ai-body 是空的,光标伪元素会在思考条下面撑出
+   一整行(约 20px)的空白 + 一颗无字可跟的孤儿光标。整个撤掉。 */
+.ai-msg.thinking-only .ai-col::after { content: none; }
+@keyframes ai-caret { 50% { opacity: 0; } }
+
+/* 思考内容(reasoning/thinking)折叠块:独立于 .ai-body,插在正文之前。
+   默认收起只留一行头部;流式期间头部带"思考中"动效,正文开始后 seal。
+   展开后为淡色小字,不与正文抢视觉;max-height 限制超长推理的占屏。
+   刻意不加闭合边框:气泡本体已有 1px 描边,里面再套一圈就是"框中框"。
+   改用左侧一条 2px 导引条 + 极弱底色,提示这是从属段落而非并列卡片。 */
+.ai-thinking {
+  margin: 0 0 6px; overflow: hidden;
+  border-left: 2px solid var(--accent);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+/* 纯思考阶段气泡里只有这一块:撤掉下外边距,气泡才贴得住 */
+.ai-msg.thinking-only .ai-thinking { margin-bottom: 0; }
+.ai-thinking-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; text-align: left;
+  font-family: inherit; font-size: var(--fs-sm); line-height: 1.4;
+  color: var(--accent); background: none; border: none;
+  padding: 5px 8px; cursor: pointer; user-select: none;
+}
+.ai-thinking-head:hover { color: var(--text); }
+.ai-thinking-label { flex: none; }
+/* 流中摘要:最新一句思考,单行省略 —— 头部高度恒定,不随 token 抖动 */
+.ai-thinking-summary {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-weight: 400;
+}
+.ai-thinking .ai-chev { flex: none; display: inline-flex; margin-left: auto; transition: transform var(--dur-fast) var(--ease); }
+.ai-thinking.open .ai-chev { transform: rotate(90deg); }
+.ai-thinking.open .ai-thinking-summary { display: none; }
+/* 封存态:正文开始后思考过程退成背景,导引条与文字一起降饱和 */
+.ai-thinking:not(.streaming) {
+  border-left-color: var(--border);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.ai-thinking:not(.streaming) .ai-thinking-head { color: var(--muted); }
+.ai-thinking-text {
+  display: none; padding: 6px 8px 8px;
+  color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 40vh; overflow-y: auto;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 15%, transparent);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+}
+.ai-thinking.open .ai-thinking-text { display: block; }
+
+/* D1-2 流式块级增量:每个 Markdown 块一个 .ai-block 节点;只有末尾活跃块
+   带 .ai-block-active 做 120ms 轻渐显,已闭合块的 DOM 冻结不动(划词/横滚稳定)。 */
+.ai-block-active { animation: ai-fade-in var(--dur-fade) var(--ease-out-expo); }
+@keyframes ai-fade-in { from { opacity: 0.42; } to { opacity: 1; } }
+
+/* D1-1 空态场景引导卡:按 scope 分关联主机态 / 纯对话态,首句发出即卸载 */
+.ai-empty-guide {
+  margin: auto 0; padding: 16px 6px; display: flex; flex-direction: column; gap: 10px;
+}
+.ai-empty-head { display: flex; align-items: center; gap: 8px; }
+.ai-empty-ico {
+  width: 28px; height: 28px; border-radius: var(--radius-sm);
+  background: var(--hover-bg); color: var(--accent);
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+}
+.ai-empty-title { font-size: var(--fs-md); font-weight: 600; color: var(--text); }
+.ai-empty-sub { font-size: var(--fs-xs); color: var(--muted); line-height: 1.45; }
+.ai-empty-prompts { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.ai-empty-card {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%;
+  padding: 8px 10px; text-align: left;
+  background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--text); cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.ai-empty-card:hover { background: var(--hover-bg); border-color: var(--accent); }
+.ai-empty-card-ico { color: var(--accent); margin-top: 2px; flex: none; display: inline-flex; }
+.ai-empty-card-body { flex: 1; min-width: 0; }
+.ai-empty-card-t { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
+.ai-empty-card-d {
+  font-size: var(--fs-xs); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* D1-3 工具准备态:模型拼工具参数时的一行提示,工具真正产出后让位给步骤行 */
+.ai-tool-prep {
+  flex-shrink: 0; align-self: flex-start; max-width: calc(100% - 32px); margin-left: 32px;
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 4px 8px; border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent); font-size: var(--fs-xs);
+}
+.ai-tool-prep .ai-spinner { width: 10px; height: 10px; }
+.ai-tool-prep code {
+  font-family: var(--font-mono); font-size: var(--fs-2xs);
+  color: var(--text); background: transparent; border: none; padding: 0;
+}
+
+/* D1-5 用户气泡原地编辑重发:多行 textarea + 保存/取消,保留原有 chip */
+.ai-edit-box { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-top: 4px; }
+.ai-msg.editing .ai-body { display: none; }
+.ai-edit-input {
+  width: 100%; box-sizing: border-box; padding: 6px 8px;
+  border: 1px solid var(--accent); border-radius: var(--radius-xs);
+  background: var(--field); color: var(--text);
+  font-family: inherit; font-size: var(--fs-sm); line-height: 1.45;
+  resize: none; overflow: hidden; display: block;
+}
+.ai-edit-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: var(--fs-2xs); color: var(--muted); }
+.ai-edit-acts { display: flex; gap: 6px; flex: none; margin-left: auto; }
+
+/* 每条消息的复制按钮:落在元信息行最右侧(.ai-meta 内 margin-left:auto),
+   与思考胶囊折叠头彻底分离 —— 早先锚定气泡右上角时,一旦思考块展开/收起,
+   两者会重叠。悬停气泡或键盘聚焦时显现,点击瞬切 ✓ 1.5s(ai.js 控制)。 */
+.ai-copy {
+  margin-left: auto; flex: none;
+  display: inline-flex; align-items: center; gap: 3px;
+  font-family: inherit; font-size: var(--fs-xs); line-height: 1;
+  color: var(--muted); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 3px 6px; cursor: pointer;
+  opacity: 0; transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.ai-copy svg { width: 12px; height: 12px; }
+.ai-msg:hover .ai-copy, .ai-copy:focus-visible { opacity: 1; }
+.ai-copy:hover { color: var(--text); border-color: var(--accent); }
+.ai-copy.copied { color: var(--ok-color); border-color: var(--ok-color); }
+/* 用户的元信息行是 row-reverse:同样把复制钮推到行尾(左端),不与头像叠 */
+.ai-msg.user .ai-copy { margin-left: 0; margin-right: auto; }
+
+/* 失败重发按钮:与 .ai-copy 同位同款,但只在失败态(data-response-state="failed")
+   随 hover 显现 —— 正常回复不该出现重发语义。带文字,与纯图标复制钮区分开。 */
+.ai-retry {
+  position: absolute; top: 4px; right: 4px;
+  display: inline-flex; align-items: center; gap: 3px;
+  font-family: inherit; font-size: var(--fs-sm); line-height: 1;
+  color: var(--muted); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 2px 5px; cursor: pointer;
+  opacity: 0; pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.ai-retry svg { width: 12px; height: 12px; }
+.ai-msg[data-response-state="failed"]:hover .ai-retry,
+.ai-msg[data-response-state="failed"] .ai-retry:focus-visible { opacity: 1; pointer-events: auto; }
+.ai-retry:hover { color: var(--text); border-color: var(--accent); }
+/* 失败态下复制钮让位给重发钮(同在右上角会叠) */
+.ai-msg[data-response-state="failed"] .ai-copy { display: none; }
+

@@ -1,0 +1,310 @@
+/* ── E3 右侧监控与故障诊断抽屉 ────────────────────────────────────────── */
+/* 抽屉体是容器查询的承接者(container-name: monpanel):L1 网格的 1/2/3 列
+   断点按抽屉自身宽度计算,与窗口宽度无关 —— 拖宽抽屉就换列数。 */
+.rp-mon-body {
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  padding: 0; display: flex; flex-direction: column;
+  container-type: inline-size;
+  container-name: monpanel;
+}
+
+/* ── L1 多机总览(>=2 台主机)与 L2 单机详情(1 台或点卡进入) ── */
+.rp-mon-l1 { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px; min-width: 0; }
+.rp-mon-l2 { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px; min-width: 0; }
+/* 极简顶条:左侧在线/异常计数,右侧排序段(两者都不换行) */
+.rp-mon-l1-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 24px; min-width: 0; }
+.rp-mon-summary {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+  font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rp-mon-summary-ok { color: var(--text); font-weight: 600; }
+.rp-mon-summary-err { color: var(--danger); font-weight: 600; }
+.rp-mon-sort-group {
+  display: inline-flex; align-items: center; gap: 2px; flex: none;
+  padding: 2px; border-radius: var(--radius-sm);
+  background: var(--field); border: 1px solid var(--border-subtle);
+}
+.rp-mon-sort-btn {
+  height: 20px; padding: 0 7px; border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); font-size: var(--fs-2xs); font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-sort-btn:hover { color: var(--text); }
+.rp-mon-sort-btn[aria-pressed="true"] { background: var(--active-bg); color: var(--accent); }
+
+/* ── 时间范围 1h / 12h / 1d 分段器:L1 与 L2 各一组,共用同一个全局范围态 ── */
+.rp-mon-range-group {
+  display: inline-flex; align-items: center; gap: 2px; flex: none;
+  padding: 2px; border-radius: var(--radius-sm);
+  background: var(--field); border: 1px solid var(--border-subtle);
+}
+.rp-mon-range-btn {
+  height: 20px; padding: 0 6px; min-width: 24px;
+  border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted);
+  font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer; white-space: nowrap;
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-range-btn:hover { color: var(--text); }
+.rp-mon-range-btn[aria-pressed="true"] { background: var(--active-bg); color: var(--accent); }
+/* 范围条行:左分段器 + 右采样说明(搜索框出现时让位给搜索) */
+.rp-mon-l1-range-bar,
+.rp-mon-l2-range-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 6px; min-height: 26px; min-width: 0;
+}
+.rp-mon-window-meta {
+  flex: 1 1 auto; min-width: 0; text-align: right;
+  font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 搜索过滤:只在主机 >=5 台时出现(否则空占一行高度);嵌在范围条内时占满剩余宽度 */
+.rp-mon-search-wrap { position: relative; display: flex; align-items: center; flex: 1 1 auto; min-width: 0; }
+.rp-mon-search-ico { position: absolute; left: 9px; color: var(--muted); pointer-events: none; display: inline-flex; }
+.rp-mon-search-ico svg { width: 12px; height: 12px; }
+.rp-mon-search {
+  width: 100%; height: 26px; padding: 0 26px 0 28px;
+  background: var(--field); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--text); font-family: inherit; font-size: var(--fs-sm);
+}
+.rp-mon-search::placeholder { color: var(--muted); opacity: 0.85; }
+.rp-mon-search-clear {
+  position: absolute; right: 4px; width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.rp-mon-search-clear:hover { color: var(--text); background: var(--surface-hover); }
+.rp-mon-search-clear svg { width: 11px; height: 11px; }
+
+/* 多列网格:<520px 1 列 / 520~779px 2 列 / >=780px 3 列。
+   align-items:start 保证 68px 的非支持 OS 卡不被同行 120px 在线卡拉高留白。 */
+.rp-mon-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: start; min-width: 0; }
+/* 手动断开折叠组的内层子网格:基础 1 列写在 @container 之前,
+   否则同权重的后置声明会覆盖宽抽屉的 2/3 列断点。 */
+.mon-manual-subgrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+@container monpanel (min-width: 520px) {
+  .rp-mon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mon-host-card[data-kind="error"] { grid-column: 1 / -1; }
+  .mon-manual-subgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container monpanel (min-width: 780px) {
+  .rp-mon-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mon-manual-subgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+/* 260px 最窄档:顶条只留计数,把宽度让给排序段 */
+@container monpanel (max-width: 300px) {
+  .rp-mon-summary-manual { display: none; }
+  .rp-mon-summary { font-size: var(--fs-2xs); }
+}
+
+/* ── L1 主机卡:整卡热区 .mon-host-hit 与行内按钮是兄弟节点,绝不嵌套 button ── */
+.mon-host-card {
+  position: relative; min-width: 0;
+  background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+}
+.mon-host-card:hover { border-color: var(--border-hover); }
+.mon-host-card[data-current="true"] { border-color: color-mix(in srgb, var(--accent) 34%, var(--border-subtle)); }
+.mon-host-card[data-current="true"]:hover { border-color: color-mix(in srgb, var(--accent) 56%, transparent); }
+.mon-host-card[data-kind="error"] {
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg2));
+  border-color: color-mix(in srgb, var(--danger) 24%, var(--border-subtle));
+}
+.mon-host-card[data-kind="error"]:hover { border-color: color-mix(in srgb, var(--danger) 48%, transparent); }
+.mon-host-card[data-kind="manual"] { opacity: 0.88; }
+.mon-host-card[data-kind="manual"]:hover { opacity: 1; }
+.mon-host-hit {
+  position: absolute; inset: 0; width: 100%; height: 100%; padding: 0;
+  border: 0; background: transparent; border-radius: inherit; cursor: pointer;
+  z-index: var(--z-base);
+}
+/* 内容层不吃指针事件,点击穿透到整卡热区;行内按钮各自开着 auto 并压在更上层 */
+.mon-host-body { position: relative; z-index: var(--z-raised); pointer-events: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mon-r1 { display: flex; align-items: center; gap: 6px; height: 22px; min-width: 0; }
+.mon-host-name {
+  flex: 1 1 auto; min-width: 0; font-size: var(--fs-md); font-weight: 600; line-height: 1.25;
+  color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mon-badge-cur {
+  flex: none; font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  padding: 3px 5px; border-radius: var(--radius-xs);
+  background: var(--active-bg); color: var(--accent);
+}
+.mon-badge-off {
+  flex: none; font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  padding: 3px 6px; border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger);
+}
+.mon-badge-off.manual { background: var(--surface-inset); color: var(--muted); }
+.mon-host-lat { flex: none; font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; color: var(--muted); }
+.mon-host-lat.lat-ok { color: var(--ok-color); }
+.mon-host-lat.lat-mid { color: var(--warn-text); }
+.mon-host-lat.lat-bad { color: var(--danger); }
+.mon-sess-chip { flex: none; color: var(--accent); font-size: var(--fs-2xs); font-weight: 600; font-family: var(--font-mono); }
+/* 行内单图标钮「切到终端」(兄弟节点,压在最上层) */
+.mon-act-icon {
+  position: relative; z-index: var(--z-indicator); pointer-events: auto; flex: none;
+  width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);
+  background: var(--panel); color: var(--muted); cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo);
+}
+.mon-act-icon svg { width: 12px; height: 12px; }
+.mon-act-icon:hover { border-color: var(--accent); color: var(--text); background: var(--hover-bg); }
+.mon-act-icon[data-active-term="true"] { color: var(--accent); border-color: transparent; background: var(--active-bg); cursor: default; }
+.mon-act-icon[data-active-term="true"]:hover { border-color: color-mix(in srgb, var(--accent) 32%, transparent); color: var(--accent); background: var(--active-bg); }
+/* 行内「重连」小按钮:与 R1 同高,不参与卡片热区 */
+.mon-act-reconn {
+  position: relative; z-index: var(--z-indicator); pointer-events: auto; flex: none;
+  height: 22px; padding: 0 8px; display: inline-flex; align-items: center; gap: 4px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--bg2); color: var(--text); font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo);
+}
+.mon-act-reconn svg { width: 11px; height: 11px; }
+.mon-act-reconn:hover { border-color: var(--accent); background: var(--hover-bg); }
+
+/* ── L1 多指标波形槽:CPU / 内存双列 + 网络双线 + 共用时间轴 + 磁盘紧凑条 ── */
+.mon-wave-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.mon-mini-card {
+  position: relative; min-width: 0;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 4px 6px; border-radius: var(--radius-xs);
+  background: var(--surface-inset-dim);
+  pointer-events: auto;
+}
+.mon-mini-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; height: 14px; min-width: 0; line-height: 1.2; }
+.mon-mini-lbl { font-size: var(--fs-2xs); color: var(--muted); white-space: nowrap; font-weight: 500; }
+.mon-mini-pct { font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+.mon-mini-net {
+  display: inline-flex; align-items: baseline; gap: 4px; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 600;
+  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* 波形容器:绝不 overflow:hidden —— 端点高亮圆与描边外扩 1px 会被裁成半圆 */
+.mon-mini-chart-wrap {
+  position: relative; width: 100%; height: 24px;
+  border-radius: var(--radius-xs);
+  touch-action: none; user-select: none;
+}
+.mon-mini-chart-wrap[data-has-data="true"] { cursor: crosshair; }
+.mon-mini-svg { width: 100%; height: 24px; display: block; overflow: visible; }
+/* 断线保护:虚线底轨 + 起点竖标(采集不足一个窗口时只覆盖右侧一段) */
+.mon-empty-rail {
+  stroke: color-mix(in srgb, var(--muted) 36%, transparent);
+  stroke-width: 1; stroke-dasharray: 2.5 2.5; fill: none;
+}
+.mon-start-tick { stroke: color-mix(in srgb, var(--muted) 56%, transparent); stroke-width: 1; }
+.mon-mini-line { fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.mon-mini-line.is-cpu { stroke: var(--accent); }
+.mon-mini-line.is-mem { stroke: var(--mem-color); }
+.mon-mini-line.is-rx { stroke: var(--net-rx-color); }
+.mon-mini-line.is-tx { stroke: var(--net-tx-color); stroke-width: 1.3; stroke-dasharray: 3 2.5; }
+.mon-mini-pt.is-cpu { fill: var(--accent); }
+.mon-mini-pt.is-mem { fill: var(--mem-color); }
+.mon-mini-pt.is-rx { fill: var(--net-rx-color); }
+.mon-mini-pt.is-tx { fill: var(--net-tx-color); }
+
+/* L1 轻量悬停:准星 + 6px 圆点 + 单行浮层(HTML 叠加层,不在拉伸 SVG 内) */
+.mon-mini-crosshair {
+  position: absolute; top: 1px; bottom: 1px; width: 1px;
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+  opacity: 0; pointer-events: none; transform: translateX(-0.5px);
+  z-index: var(--z-raised);
+}
+.mon-mini-chart-wrap[data-hover="true"] .mon-mini-crosshair { opacity: 1; }
+.mon-mini-hdot {
+  position: absolute; width: 6px; height: 6px;
+  border: 1.5px solid var(--bg2); border-radius: var(--radius-pill);
+  transform: translate(-50%, -50%);
+  opacity: 0; pointer-events: none; z-index: var(--z-indicator);
+}
+.mon-mini-chart-wrap[data-hover="true"] .mon-mini-hdot[data-visible="true"] { opacity: 1; }
+.mon-mini-hdot.is-cpu { background: var(--accent); }
+.mon-mini-hdot.is-mem { background: var(--mem-color); }
+.mon-mini-hdot.is-rx { background: var(--net-rx-color); }
+.mon-mini-hdot.is-tx { background: var(--net-tx-color); }
+.mon-mini-tt {
+  position: absolute; left: 0; top: 0;
+  padding: 2px 5px; border-radius: var(--radius-xs);
+  background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow-pop);
+  font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.25; color: var(--text);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  opacity: 0; pointer-events: none; z-index: var(--z-tooltip);
+}
+.mon-mini-chart-wrap[data-hover="true"] .mon-mini-tt { opacity: 1; }
+
+/* L1 卡片共用极简时间轴(三张图共用一组起止时刻) */
+.mon-card-axis {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  height: 12px; margin-top: 1px;
+  font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.1;
+  color: var(--muted); font-variant-numeric: tabular-nums; user-select: none;
+}
+.mon-card-axis-start, .mon-card-axis-end { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 磁盘紧凑预警条(无 Y 轴、无均值/峰值:L1 只做容量预警)。
+   上排一行 = 磁盘 / + 百分比(≥70% warn / ≥90% hot) + 右侧 host:port 或 N 会话,
+   下排 4px 占比条;合计 22px,与其余行同一节奏。 */
+.mon-r4-disk { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.mon-r4-disk-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  height: 15px; min-width: 0;
+}
+.mon-disk-pair { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.mon-disk-pct {
+  font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600;
+  color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.mon-disk-pct.warn { color: var(--warn-text); }
+.mon-disk-pct.hot { color: var(--danger); }
+.mon-thin-track { height: 4px; width: 100%; border-radius: var(--radius-pill); background: var(--progress-track); overflow: hidden; }
+.mon-thin-fill { height: 100%; border-radius: var(--radius-pill); background: var(--accent); }
+.mon-thin-fill.warn { background: var(--warn); }
+.mon-thin-fill.hot { background: var(--danger); }
+
+.mon-rx { color: var(--net-rx-color); }
+.mon-tx { color: var(--net-tx-color); }
+.mon-addr-meta {
+  flex: 0 1 auto; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: right; font-family: var(--font-mono); font-size: var(--fs-2xs);
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+
+/* 非支持 OS 卡(~68px):单行提示,不画空进度条/空 SVG */
+.mon-unsup-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 18px; font-size: var(--fs-xs); color: var(--muted); min-width: 0; }
+.mon-unsup-txt { flex: 1 1 auto; display: flex; align-items: center; gap: 5px; min-width: 0; }
+.mon-unsup-txt svg { flex: none; width: 12px; height: 12px; color: var(--accent); }
+.mon-unsup-txt > span:last-child { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-unsup-line .mon-addr-meta { flex: none; max-width: none; }
+
+/* 断开卡(~80px):R1(名称 + 断连徽标 + 重连) + R2 单行原因/地址 */
+.mon-host-card[data-kind="error"], .mon-host-card[data-kind="manual"] { padding: 12px; }
+.mon-host-card[data-kind="error"] .mon-host-body, .mon-host-card[data-kind="manual"] .mon-host-body { gap: 8px; }
+.mon-err-line { height: 24px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--muted); min-width: 0; }
+.mon-err-msg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-err-host { flex: none; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted); }
+
+/* 「已手动断开 (N)」折叠组:跨整行,展开后按列数铺开 */
+.mon-manual-group { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
+.mon-manual-toggle {
+  width: 100%; height: 32px; padding: 0 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--surface-inset-dim); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  color: var(--muted); font-size: var(--fs-xs); font-weight: 500; cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.mon-manual-toggle svg { width: 13px; height: 13px; }
+.mon-manual-toggle:hover { background: var(--surface-hover); border-color: var(--border-hover); color: var(--text); }
+.mon-manual-toggle-left { display: inline-flex; align-items: center; gap: 6px; }
+.mon-manual-toggle .chev { display: inline-flex; transition: transform var(--dur-2) var(--ease-out-expo); }
+.mon-manual-toggle[aria-expanded="true"] .chev { transform: rotate(180deg); }
+

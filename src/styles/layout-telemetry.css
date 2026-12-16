@@ -1,0 +1,110 @@
+/* 遥测胶囊(#monitor-bar,会话底条左侧):延迟 │ CPU 微环 + 占比 › ,整颗是一个按钮。
+   三态只作用在胶囊本身,内部不再有任何子块底色(旧版 CPU 段 hover 画 4px 方框,
+   套在全圆角胶囊里成了"圆角里套方框"):
+     默认  --surface-inset-dim + --border-subtle
+     悬停  中性微亮 --surface-hover + --border-hover
+     展开  右侧监控抽屉打开时品牌蓝 --active-bg + 48% accent 描边,箭头转 180°
+   胶囊左侧 1×12px 竖线用 ::before 画在胶囊外,随胶囊一起显隐。
+   胶囊不预留 42px 大空槽;但两处**可见**数值(延迟 / CPU 占比)各自的槽位宽度固定,
+   采样值字数变化只在槽内伸缩,胶囊内部几何恒定 —— 否则延迟从 – 变 999ms 会把后
+   面的 CPU 微环推开(见 T35)。隐藏槽(内存/磁盘/网络)在会话条里 display:none,
+   本就是 0 宽,不参与定长。 */
+#monitor-bar {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 6px;
+  flex: 0 0 auto; min-width: 0;
+  height: 22px; margin: 0 0 0 9px; padding: 0 8px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-pill);
+  background: var(--surface-inset-dim);
+  color: var(--muted); font: inherit; font-size: var(--fs-xs); line-height: 1;
+  white-space: nowrap; cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out-expo), border-color var(--dur-2) var(--ease-out-expo);
+}
+#monitor-bar::before {
+  content: ''; position: absolute; left: -10px; top: 50%; width: 1px; height: 12px;
+  transform: translateY(-50%);
+  background: var(--border-subtle); pointer-events: none;
+}
+#monitor-bar.hidden { display: none; }
+#monitor-bar:hover { background: var(--surface-hover); border-color: var(--border-hover); }
+body.rp-monitor-open #monitor-bar {
+  background: var(--active-bg);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+}
+#monitor-bar .mon-item { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+#monitor-bar .mon-val {
+  color: var(--text); font-weight: 600; font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+/* 可见数值槽定长(等宽字体 5 字符 + 2% 余量,覆盖 – / 45ms / 999ms / 1.5s 与 … / 5% /
+   100% / 12.5%):字数变化只改槽内文本,槽位与后面的 CPU 微环位置不动。余量用于吸收
+   子像素取整(5 字符文本恰为 5ch 时 clientWidth 可能差 1px,造成假裁切)。超出槽宽时
+   整段 title 仍带完整值(monitor.js setV),悬停可读。 */
+#monitor-bar #mon-lat,
+#monitor-bar #mon-cpu { width: 5.2ch; overflow: hidden; }
+.mon-pill-sep { width: 1px; height: 12px; background: var(--border); flex: none; }
+#monitor-bar .mon-ring { width: 15px; height: 15px; flex: 0 0 15px; }
+#monitor-bar .mon-ring svg { width: 15px; height: 15px; }
+#monitor-bar .mon-ring .mon-ring-bg { stroke: color-mix(in srgb, var(--muted) 32%, transparent); }
+.mon-pill-chev {
+  margin-left: 2px; color: var(--muted); flex: none;
+  transform: rotate(-90deg);
+  transition: transform var(--dur-3) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
+}
+.mon-pill-chev svg { width: 12px; height: 12px; }
+#monitor-bar:hover .mon-pill-chev { color: var(--text); }
+body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--accent); }
+.mon-note { color: var(--muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.mon-note:empty { display: none; }
+.mon-hidden-slots[hidden] { display: none; }
+
+/* 微型环状仪表(18×18px SVG 圆环;会话底条里缩到 15px,AI 上下文环在自己的
+   规则块里压成 12px —— 见 .ai-context-trigger .ai-context-ring) */
+.mon-ring {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; flex: 0 0 18px;
+}
+.mon-ring svg {
+  width: 18px; height: 18px;
+  transform: rotate(-90deg);
+  overflow: visible;
+}
+.mon-ring .mon-ring-bg {
+  fill: none;
+  stroke: var(--progress-track);
+  stroke-width: 2.2;
+}
+.mon-ring .mon-ring-fg {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-dasharray: 47.12;
+  stroke-dashoffset: 47.12;
+  transition: stroke-dashoffset var(--dur-4) var(--ease-out-expo), stroke var(--dur-4) var(--ease-out-expo);
+}
+.mon-ring.ring-warn .mon-ring-fg { stroke: var(--warn); }
+.mon-ring.ring-danger .mon-ring-fg { stroke: var(--danger); }
+
+.mon-val, .mon-det { display: inline-block; white-space: nowrap; }
+
+/* 连接延迟按阈值着色(阈值同 monitor.js setLat):#monitor-bar .mon-val 是类级颜色,
+   这里用 ID+类 压过它。 */
+#mon-lat.lat-ok { color: var(--accent2); }
+#mon-lat.lat-mid { color: var(--warn); }
+#mon-lat.lat-bad { color: var(--danger); }
+
+/* 窄宽档(容器 = #statusbar,宽度由 #main 决定):先收微环,再收「延迟 / CPU」文字标签,
+   最后整颗收起,保证连接文案与右侧动作按钮单行、不重叠。 */
+@container (max-width: 560px) { #monitor-bar .mon-ring { display: none; } }
+@container (max-width: 480px) { #monitor-bar .mon-lbl { display: none; } }
+@container (max-width: 380px) { #statusbar #monitor-bar { display: none; } }
+
+/* "暂不支持"是终态而非数值状态:只留延迟与说明 */
+#monitor-bar.mon-unsupported .mon-ring,
+#monitor-bar.mon-unsupported .mon-cpu-item { display: none; }
+/* (.mon-cpu-popover 已在 M3 移除，点击遥测胶囊直达右侧监控抽屉) */
+#mon-cpu-grad stop:first-child { stop-color: var(--accent); }
+#mon-cpu-grad stop:last-child { stop-color: var(--accent); }
+
+

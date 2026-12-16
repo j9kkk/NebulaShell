@@ -1,0 +1,391 @@
+/* 弹窗: 顶部留出标题栏高度，确保即使弹窗触顶也不会紧贴或被顶栏压住顶部圆角 */
+.modal {
+  position: fixed; inset: 0;
+  padding: calc(var(--titlebar-h) + 12px) 20px 20px;
+  background: var(--modal-backdrop);
+  display: flex; align-items: center; justify-content: center;
+  z-index: var(--z-modal);
+}
+.modal-card {
+  width: 520px; max-width: 100%;
+  max-height: 100%;
+  min-width: 0; min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  box-shadow: var(--card-shadow);
+}
+.modal-card.wide { width: 780px; }
+.modal-card h3 { margin-bottom: 14px; }
+.modal-head { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+.modal-head h3 { margin-bottom: 0; }
+.modal-head .spacer { flex: 1; }
+.about-card .about-head { margin-bottom: -6px; }
+.modal-toolbar { --ctl-h: 28px; display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.modal-toolbar .inp { flex: 1; min-width: 0; height: var(--ctl-h); box-sizing: border-box; }
+.modal-toolbar .btn { height: var(--ctl-h); box-sizing: border-box; }
+/* 图标按钮自带 --ctl-h: 26px,会把同一行的过滤框(28px)比下去 —— 按本行刻度还原 */
+.modal-toolbar .btn.icon { --ctl-h: 28px; }
+
+/* 搜索框内嵌清除按钮容器:全宽,内部右侧嵌入半透明圆形清空钮 */
+.search-field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.search-field .inp {
+  width: 100%;
+  padding-right: 28px !important;
+}
+.search-clear-btn {
+  position: absolute;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: color-mix(in srgb, var(--muted) 22%, transparent);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
+}
+.search-clear-btn:hover {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+.search-clear-btn .mi {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+}
+.search-clear-btn .mi svg {
+  width: 10px;
+  height: 10px;
+  stroke-width: 2.4;
+}
+/* 无输入内容时自动隐藏清除按钮 */
+.search-field input:placeholder-shown + .search-clear-btn {
+  display: none;
+}
+
+/* 命令历史与常用命令管理独立弹窗 */
+.modal-card.modal-history-card,
+.modal-card.modal-snippets-card {
+  width: 760px;
+  max-width: calc(100vw - 48px);
+  height: 580px;
+  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+}
+.modal-hist-list,
+.modal-snippet-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px;
+  background: var(--bg);
+}
+.modal-hist-list .hist-row,
+.modal-snippet-list .snippet-row {
+  padding: 6px 10px;
+  font-size: var(--fs-md);
+}
+.modal-hist-list .hist-row:hover .h-fav,
+.modal-hist-list .hist-row .h-fav.active {
+  visibility: visible;
+}
+.modal-hist-list .hist-row .h-cmd {
+  font-size: var(--fs-md);
+}
+.modal-snippet-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: var(--hover-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.modal-snippet-add input[type="text"] {
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--fs-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  color: var(--text);
+}
+.modal-snippet-add input#snippet-name {
+  width: 160px;
+  flex: none;
+}
+.modal-snippet-add input#snippet-cmd {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+/* 标题栏 hover 说明:与全局 .nb-help-tip 契约同源(14px info 图标,无边框透明底,
+   muted → text;焦点环交给全局规则)。 */
+.modal-snippets-card .nb-help-tip {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: var(--radius-xs); background: transparent;
+  color: var(--muted); cursor: help;
+  transition: color var(--dur-2) var(--ease);
+}
+.modal-snippets-card .nb-help-tip .mi,
+.modal-snippets-card .nb-help-tip .mi svg { width: 14px; height: 14px; }
+.modal-snippets-card .nb-help-tip:hover,
+.modal-snippets-card .nb-help-tip:focus-visible { color: var(--text); }
+/* 说明浮层:全局 #nb-tooltip 接入时由它统一渲染,此处为弹窗自包含的同视觉浮层 */
+.modal-snippets-tip {
+  position: fixed; left: 0; top: 0;
+  z-index: var(--z-tooltip);
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--titlebar-bg);
+  border: 1px solid var(--border-hover);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.modal-snippets-tip.show { opacity: 1; visibility: visible; }
+/* {{}} 参数模板开关:新增栏与行内编辑共用同一枚轻量复选盒 + 等宽字形,
+   关闭时原样直出,开启后才在含合法变量时弹填参框。 */
+.modal-snippet-add .snippet-param-toggle,
+.snippet-row.editing .s-param-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.modal-snippet-add .snippet-param-toggle:hover,
+.snippet-row.editing .s-param-toggle:hover { color: var(--text); }
+.modal-snippet-add .snippet-param-toggle:has(input:checked),
+.snippet-row.editing .s-param-toggle:has(input:checked) { color: var(--accent); }
+.modal-foot {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 常用命令变量填参:一行一个参数(名称右对齐 + 输入框),下方只读预览。
+   卡片宽度与填充/提示类弹窗同族;颜色、圆角、焦点环全部走 token 与全局规则。 */
+.modal-card.snippet-vars-card {
+  width: 560px;
+  max-width: calc(100vw - 48px);
+}
+.snippet-vars-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.snippet-var-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.snippet-var-field .snippet-var-name {
+  flex: none;
+  width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  text-align: right;
+}
+.snippet-var-field .inp {
+  flex: 1;
+  min-width: 0;
+}
+.snippet-vars-preview {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.snippet-vars-preview-head {
+  margin-bottom: 4px;
+}
+.snippet-vars-preview-cmd {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+/* 还有必填项没填:预览是半成品,用次要色声明它还不是最终命令 */
+.snippet-vars-preview.is-incomplete .snippet-vars-preview-cmd {
+  color: var(--muted);
+}
+
+/* 设置窗口:左侧分区导航 + 右侧分区内容。分区高度不同,给内容区定一个
+   最小高度,切换分区时卡片不上下跳。外层卡片严格 overflow:hidden,滚动只发生在分区内部 */
+.modal-card.settings-card { width: 680px; overflow: clip; }
+/* 高度锁定:六个页签同高(取 AI 页常态高度为基准),页签切换弹窗不再跳变。小屏收窄到视口;行高 minmax(0,1fr) 把分区钉在容器高内,使 .settings-sec 成为唯一真正的滚动容器(auto 行会按内容撑高、溢出被裁,表现为「没有滚动条也滚不动」)。dvh-150 为卡片留足标题+内边距余量,卡片永不越过自身 max-height 而被裁底。终端分区按 SPEC D-01 增 60px 可视高度:默认态同屏放下「实时预览 + 跟随应用 + 9 套经典预设」(应用外观与缓存目录已拆分到「常规」分区)。 */
+.settings-body {
+  display: grid; grid-template-columns: 128px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); gap: 18px;
+  height: min(580px, calc(100dvh - 150px));
+  min-height: 0; min-width: 0; overflow: clip;
+}
+.settings-nav { display: flex; flex-direction: column; gap: 2px; padding-right: 12px; border-right: 1px solid var(--border-subtle); }
+.settings-tab {
+  display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
+  border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font-size: var(--fs-md); text-align: left; cursor: pointer;
+}
+.settings-tab .mi { display: inline-flex; width: 15px; }
+.settings-tab svg { width: 15px; height: 15px; }
+.settings-tab:hover { color: var(--text); background: var(--hover-bg); }
+.settings-tab[aria-selected="true"] { color: var(--text); background: var(--active-bg); font-weight: 600; }
+/* 打开设置时程序化聚焦第一个页签:选中态已有 --active-bg 底色作为位置指示,
+   不需要额外的外圈。全局焦点规则只认 :focus-visible(键盘),程序化/鼠标
+   聚焦本就不匹配,这里不必再覆盖 outline。 */
+.settings-sec {
+  min-width: 0; display: flex; flex-direction: column; min-height: 0;
+  overflow-y: auto; overflow-x: hidden !important; scrollbar-width: thin;
+  /* 聚焦外圈(outline 2px + offset 2px)画在元素框外 4px 处,留内距防滚动容器边缘裁剪。
+     底部不留内距:底栏自己用 padding-bottom 兜住按钮焦点环,它的不透明背景要一直
+     铺到滚动口底边,否则底栏与容器之间会漏出 4px 滚进来的文字残影。 */
+  padding: 4px 6px 0 4px;
+}
+.settings-sec.hidden { display: none; }
+/* 全局轻量 hover 提示:设置页 6 个分区及后续全站弹窗统一复用。
+   触发器 14px info 图标,无边框透明底,muted → text;焦点环交给文末全局规则。 */
+.label-with-tip { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.nb-help-tip {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: var(--radius-xs); background: transparent;
+  color: var(--muted); cursor: help;
+  transition: color var(--dur-2) var(--ease);
+}
+.nb-help-tip .mi, .nb-help-tip .mi svg { width: 14px; height: 14px; }
+.nb-help-tip:hover, .nb-help-tip:focus-visible { color: var(--text); }
+/* 浮层单实例(core.js bindHelpTips 创建):fixed 挂 body,脱离 .settings-sec 滚动/吸附层裁切;
+   视觉 token 复用左轨 tooltip,支持多行换行,定位按 trigger rect 自动避让视口四边。 */
+#nb-tooltip {
+  position: fixed; left: 0; top: 0;
+  z-index: var(--z-tooltip);
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--titlebar-bg);
+  border: 1px solid var(--border-hover);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+#nb-tooltip.show { opacity: 1; visibility: visible; }
+.settings-sec > .modal-actions {
+  position: sticky; bottom: 0; margin-top: auto; padding-top: 18px;
+  margin-left: -4px; margin-right: -6px; margin-bottom: 0;
+  padding-left: 4px; padding-right: 6px; padding-bottom: 4px;
+  background: var(--panel); /* 滚动内容从按钮下方穿过时垫底,避免文字与按钮叠影 */
+}
+/* 快捷键表格占满分区剩余高度(搜索栏与底栏之间),移除底部说明释放的垂直空间全部给表格 */
+.keys-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.keys-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.keys-table th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; color: var(--muted); padding: 7px 10px; border-bottom: 1px solid var(--border); }
+.keys-table td { padding: 6px 10px; border-bottom: 1px solid var(--table-divider); }
+.keys-table td.keys-accel { white-space: nowrap; color: var(--text); letter-spacing: 0.5px; }
+/* 快捷键编辑:工具条、可录制的键位单元格 */
+.keys-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
+.keys-search { flex: 1; min-width: 0; height: 30px; padding: 0 10px; font-size: var(--fs-sm);
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+/* 聚焦交给「焦点规范」(描边+光晕),这里不再单独写 */
+.keys-conflict { flex: none; font-size: var(--fs-sm); color: var(--danger); }
+.keys-conflict:empty { display: none; }
+.keys-col-reset { width: 34px; }
+.keys-table tr.keys-hidden { display: none; }
+.keys-table td.keys-accel { cursor: pointer; border-radius: var(--radius-xs); }
+.keys-table td.keys-accel:hover { background: var(--hover-bg); }
+.keys-table td.keys-accel.keys-recording { color: var(--accent); font-style: italic; }
+.keys-table td.keys-accel.keys-conflict-cell { color: var(--danger); }
+.keys-table td.keys-accel.keys-accel-empty { color: var(--muted); }
+.keys-table tr.keys-custom td.keys-accel { color: var(--accent); }
+.keys-table tr.keys-custom td.keys-accel.keys-conflict-cell { color: var(--danger); }
+.keys-default { color: var(--muted); font-size: var(--fs-xs); letter-spacing: 0.3px; margin-left: 8px; }
+.keys-default::before { content: '· '; }
+.keys-row-reset { width: 26px; height: 26px; padding: 0; font-size: var(--fs-sm); line-height: 1;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); cursor: pointer; }
+.keys-row-reset:hover:not(:disabled) { color: var(--text); border-color: var(--border); }
+.keys-row-reset:disabled { opacity: 0.3; cursor: default; }
+.keys-table kbd, .settings-sec kbd { padding: 1px 5px; font-family: var(--font-mono); font-size: var(--fs-xs);
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-xs); }
+/* 标签列是「至少 110px、按内容长胖」而不是写死 110px:文案改长时(「用口令加密（推荐）」
+   自然宽 117px)标签必须保持单行,不能折成两行把该行撑高。列宽仍由同一个网格决定,
+   所以一张卡里各行标签依然对齐;其余网格现有标签最宽 107px,列宽保持 110px 不变。 */
+.form-grid { display: grid; grid-template-columns: minmax(110px, max-content) minmax(0, 1fr); gap: 10px 12px; align-items: center; }
+.form-grid > *, .form-row > * { min-width: 0; }
+.form-grid :is(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select, textarea) {
+  width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+}
+.form-grid :is(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not(textarea), select) {
+  height: 34px; line-height: 1.2;
+}
+.form-grid input:is([type="checkbox"], [type="radio"]) { justify-self: start; accent-color: var(--accent); }
+.form-grid label { color: var(--muted); font-size: var(--fs-md); line-height: 20px; }
+.form-row { display: contents; }
+.key-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.key-row > .btn { flex: none; }
+.key-row .key-path { flex: 1 1 120px; min-width: 0; }
+/* 敏感凭据输入框:右侧内嵌眼睛明文显隐按钮,占位与输入等宽 */
+.secret-input-wrap { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; }
+.secret-input-wrap input { width: 100%; padding-right: 34px !important; }
+.secret-input-wrap .btn-reveal-secret {
+  position: absolute; right: 4px; width: 26px; height: 26px; border: none;
+  background: transparent; color: var(--muted); cursor: pointer; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  /* 密码框内的显隐按钮也是控件:跟全局控件同一档圆角(8),不做 6px 变体 */
+  border-radius: var(--radius-sm);
+}
+

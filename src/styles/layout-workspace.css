@@ -1,0 +1,166 @@
+/* 主区域浮岛(D1):靠 --shadow-island 与 6px 画布缝隙分层;不加 overflow:hidden,
+   避免状态栏锚定的传输/监控浮层被裁;上下圆角分别落在 #tabbar 与底部 #statusbar,
+   中段 #term-stack 保持严格直角、零圆角裁剪、零 filter。 */
+#main {
+  flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  background: var(--bg);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-island);
+}
+#tabbar {
+  display: flex; flex: none; align-items: center;
+  overflow-x: auto; scrollbar-width: none;
+  background: var(--panel);
+  border-radius: var(--radius) var(--radius) 0 0;
+  border-bottom: 1px solid var(--border-subtle);
+  /* 高度锁定 --tabbar-h:与右侧 AI 面板 .ai-header 的底部分隔线横向对齐。 */
+  height: var(--tabbar-h);
+  padding: 0 8px;
+  gap: 8px;
+  position: relative;
+  z-index: var(--z-docked);
+  /* 标签是拖拽把手,标题文字不参与选区 */
+  user-select: none; -webkit-user-select: none;
+}
+#tabbar::-webkit-scrollbar { height: 0; }
+#tabs { display: flex; gap: 4px; flex: 0 1 auto; min-width: 0; overflow-x: auto; position: relative; }
+/* 活动标签滑动药丸(D2):用 ::before 承接平滑位移,不在 #tabs 里插额外子节点 */
+#tabs::before {
+  content: "";
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  width: var(--pill-w, 0px);
+  transform: translateX(var(--pill-x, 0px));
+  opacity: var(--pill-o, 0);
+  background: var(--tab-active-bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--tab-active-shadow);
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: 0;
+}
+#tabs[data-pill="ready"]::before {
+  transition: transform var(--dur-3) var(--ease-out-expo), width var(--dur-3) var(--ease-out-expo), opacity var(--dur-2) var(--ease-out-expo);
+}
+body.tab-dragging #tabs::before {
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease-in-out);
+}
+.tab {
+  position: relative;
+  z-index: var(--z-base);
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  max-width: 200px;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), box-shadow var(--dur-2) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.tab.tab-entering {
+  animation: tab-in var(--dur-3) var(--ease-spring) both;
+}
+.tab:hover:not(.active):not(.dragging) {
+  background: var(--surface-hover);
+  color: var(--text);
+  border-color: transparent;
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.tab:active:not(.dragging) {
+  transform: scale(0.985);
+}
+.tab.active {
+  color: var(--text);
+  background: var(--tab-active-bg);
+  border-color: var(--border-subtle);
+  font-weight: 500;
+  box-shadow: var(--tab-active-shadow);
+}
+#tabs[data-pill="ready"] .tab.active:not(.dragging) {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.tab.dragging {
+  color: var(--muted) !important;
+  background: var(--tab-inactive-bg) !important;
+  border: 2px dashed var(--accent) !important;
+  outline: none !important;
+  padding: 3px 9px;
+  font-weight: normal;
+  opacity: 0.42 !important;
+  box-shadow: none !important;
+  cursor: grabbing;
+}
+.tab.dragging .tab-title {
+  color: var(--muted) !important;
+  font-weight: normal;
+}
+.tab.dragging .tab-dot {
+  opacity: 0.45;
+}
+.tab.dragging .tab-close {
+  display: none !important;
+}
+.tab.tab-snapping {
+  opacity: 0 !important;
+}
+.tab-ghost {
+  position: fixed;
+  pointer-events: none;
+  z-index: var(--z-drag);
+  color: var(--text) !important;
+  background: linear-gradient(var(--drag-accent), var(--drag-accent)), var(--tab-active-bg) !important;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-pop);
+  font-weight: 600;
+  cursor: grabbing;
+  user-select: none;
+  -webkit-user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: var(--fs-sm);
+  box-sizing: border-box;
+  will-change: transform, left, top;
+}
+.tab-ghost .tab-title {
+  color: var(--text) !important;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-ghost .tab-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none;
+}
+.tab-ghost .tab-dot.connecting { background: var(--warn); }
+.tab-ghost .tab-dot.connected { background: var(--accent2); }
+.tab-ghost .tab-dot.exited, .tab-ghost .tab-dot.error, .tab-ghost .tab-dot.disconnected { background: var(--danger); }
+.tab-ghost .tab-close {
+  display: none !important;
+}
+.tab.drag-over-left { box-shadow: -2px 0 0 var(--accent); }
+.tab.drag-over-right { box-shadow: 2px 0 0 var(--accent); }
+.tab-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+.tab-dot.connecting { background: var(--warn); animation: pulse 1s infinite; }
+.tab-dot.connected { background: var(--accent2); }
+.tab-dot.exited, .tab-dot.error, .tab-dot.disconnected { background: var(--danger); }
+/* 会话录制标记:标签里任一会话在录时标题后小红点,已暂停时不闪 */
+.tab.tab-rec .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); animation: pulse 1s infinite; }
+.tab.tab-rec-paused .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); }
+@keyframes pulse { 50% { opacity: 0.3; } }
+.tab-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0;
+  background: none; border: none; color: var(--muted); cursor: pointer;
+  font-size: var(--fs-sm); line-height: 1; border-radius: var(--radius-xs);
+}
+.tab-close:hover { color: var(--danger); background: var(--danger-hover-bg); }

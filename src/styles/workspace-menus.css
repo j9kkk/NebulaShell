@@ -1,0 +1,309 @@
+/* 分屏容器可滚动:窗格有最小尺寸(.term-pane 的 min-width/min-height),
+   分到 6 个以上时总尺寸会超出终端区。若容器裁剪掉溢出部分,超出的窗格就
+   既看不到也点不到(既不能聚焦也不能关)。这里允许滚动,保证每个窗格都可达。 */
+#layout-root { position: absolute; inset: 0; display: flex; overflow: auto; }
+#layout-root:empty { display: none; }
+
+/* 标签平铺是外层布局,不改变标签内分屏的最小尺寸或拖动行为。 */
+.workspace-split-node { display: flex; position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; cursor: default; }
+.workspace-split-node.v { flex-direction: column; }
+.workspace-split-node > .workspace-divider { flex: 0 0 5px; background: var(--border); cursor: default; }
+.workspace-split-node.v > .workspace-divider { width: 100%; }
+.workspace-tile { display: flex; flex: 1 1 0; flex-direction: column; position: relative; min-width: 0; min-height: 0; border: 1px solid var(--border); box-sizing: border-box; overflow: hidden; background: var(--bg); }
+.workspace-tile.active { outline: 1px solid var(--accent); outline-offset: -1px; }
+.workspace-tile-header { display: flex; align-items: center; gap: 6px; height: 28px; min-height: 28px; flex: none; padding: 0 6px; box-sizing: border-box; background: var(--bg2); color: var(--muted); overflow: hidden; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.workspace-tile.active > .workspace-tile-header { color: var(--text); background: var(--tab-active-bg); font-weight: 500; }
+.workspace-tile.dragging {
+  border-color: var(--accent) !important;
+  outline: 2px dashed var(--accent) !important;
+  outline-offset: -2px;
+}
+.workspace-tile.dragging > .workspace-tile-header {
+  color: var(--text) !important;
+  background: linear-gradient(var(--drag-accent), var(--drag-accent)), var(--tab-active-bg) !important;
+  font-weight: 600;
+}
+.workspace-tile.dragging > .workspace-tile-content {
+  opacity: 0.5;
+}
+.workspace-tile.drop-target { outline: 2px dashed var(--accent) !important; outline-offset: -2px; }
+body.tab-dragging { user-select: none !important; cursor: grabbing !important; }
+/* 拖拽中标签不接收指针:换位会把别的标签和它的关闭钮滑到指针下,WebKit 在按住
+   鼠标期间挂上的悬停态松手后清不掉(关闭钮残留红底);拖拽逻辑只按坐标计算 */
+body.tab-dragging #tabs .tab { pointer-events: none; }
+.workspace-tile-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); }
+.workspace-tile-header button { flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted); cursor: pointer; }
+.workspace-tile-header button:is(:hover, :focus-visible) { color: var(--text); background: var(--hover-bg); }
+.workspace-tile-content { flex: 1 1 0; min-width: 0; min-height: 0; position: relative; display: flex; overflow: auto; }
+/* Global overflow notice is a sibling of layout-root, never part of tile geometry.
+   The renderer reserves this strip above the root when the notice is visible. */
+.workspace-layout-hint { position: absolute; top: 0; left: 0; right: 0; z-index: var(--z-pane-mid); height: 28px; box-sizing: border-box; display: flex; align-items: center; padding: 0 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-xs); color: var(--warn); background: var(--bg2); pointer-events: none; }
+.workspace-layout-hint.hidden { display: none; }
+
+/* ===== tab 栏优化:tab 第一要素 ===== */
+/* 标签条不显示滚动条:#tabs 带窗口拖拽属性,Tauri 把点在滚动条上算作点在元素自身,
+   拖滚动条会变成拖窗口。改用滚轮横向滚动、活动标签自动滚入、溢出时右端淡出 +
+   「全部标签」按钮(见 terminal.js bindTabStrip)。 */
+/* 标签条不再撑满整行:＋ 要跟在最后一个标签右侧(见 index.html)。标签多到超过
+   可用宽度时 #tabs 收缩并横向滚动,＋ 停在行尾始终可点。 */
+#tabs { flex: 0 1 auto; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tb-gap { flex: 1 1 auto; min-width: 8px; }
+/* 首页标签:未连接(还没有任何标签)时出现在最左。与 .tab 同高同圆角,只放图标、
+   没有标题与关闭 —— 它不是标签,是"这里就是首页"的锚点。有标签即 [hidden]。 */
+.tab-home {
+  flex: none; align-self: center; display: flex; align-items: center; justify-content: center;
+  width: 32px; height: 26px;
+  border-radius: var(--radius-sm);
+  background: var(--tab-active-bg); border: 1px solid var(--border-subtle);
+  box-shadow: var(--tab-active-shadow);
+  color: var(--muted);
+}
+.tab-home[hidden] { display: none; }
+.tab-home .mi { display: inline-flex; }
+.tab-home svg { width: 14px; height: 14px; }
+#tabs::-webkit-scrollbar { display: none; }
+#tabs.overflowing:not(.at-end) {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+}
+/* 全部标签(标签条溢出时的幽灵胶囊):与 ＋ 同档 26px 无边框触发钮,默认透明底,
+   hover / 展开(aria-expanded)时浮出 --surface-hover,与标签行 hover 语言一致。 */
+#btn-tab-list {
+  --ctl-h: 26px;
+  width: auto; min-width: 0; padding: 0 4px 0 5px; gap: 3px;
+  border: 1px solid transparent; background: transparent;
+  border-radius: var(--radius-sm); color: var(--muted);
+}
+#btn-tab-list:hover,
+#btn-tab-list[aria-expanded="true"] { background: var(--surface-hover); color: var(--text); }
+#btn-tab-list .tab-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: var(--radius-pill); background: var(--surface-inset);
+  color: var(--muted); font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+#btn-tab-list:hover .tab-count,
+#btn-tab-list[aria-expanded="true"] .tab-count { color: var(--text); }
+#btn-tab-list svg { width: 12px; height: 12px; }
+.tab { flex: 0 0 auto; max-width: 190px; }
+/* ＋ 紧跟最后一个标签:与标签同高、同节奏(标签 gap 4),且不画描边/底色 ——
+   它挨着的是"底部敞开的标签",再套一圈完整边框会像一颗甩在外面的悬浮按钮。
+   悬停/聚焦时才浮出底色,与标签的 hover 语言一致。 */
+#btn-newtab {
+  width: 26px; height: 26px; margin-left: -4px;
+  border: 1px solid transparent; background: none; color: var(--muted);
+  border-radius: var(--radius-tab);
+}
+#btn-newtab:hover { background: var(--surface-hover); color: var(--text); }
+.tab-title { display: inline-block; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.icon-tb { --ctl-h: 28px; width: var(--ctl-h); padding: 0; font-size: var(--fs-lg); flex: 0 0 auto; }
+.icon-tb.active { border-color: var(--accent); color: var(--accent); }
+/* 分体按钮(主按钮 + 右侧窄条 ▾):文件工具栏的书签组还在用
+   (.split-group.fp-bookmark-group)。标签行的分屏组已于 2026-11 下线,这里保留
+   规则本身 —— 删掉它会让书签组失去圆角缝合与负 margin,整行被撑到下一行。 */
+.split-group { display: inline-flex; flex: 0 0 auto; }
+.split-group > .btn:is(:hover, :focus-visible) { position: relative; z-index: var(--z-base); }
+.split-group > .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.split-group > .btn.split-caret { width: 16px; min-width: 16px; margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; color: var(--muted); }
+.split-group > .btn.split-caret .mi { display: inline-flex; width: 12px; }
+.split-group > .btn.split-caret svg { width: 12px; height: 12px; }
+.icon-tb .mi { display: inline-flex; align-items: center; justify-content: center; }
+/* 终端右键菜单(替代 WebView 原生菜单) */
+:is(#ctx-menu, #ctx-sub) {
+  position: fixed; z-index: var(--z-menu); min-width: min(168px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px);
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 1px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--menu-shadow);
+}
+:is(#ctx-menu, #ctx-sub).hidden { display: none; }
+/* 行容器:一级/二级/过滤后的列表都挂在这里,分隔线与空状态同层,菜单本体只负责
+   面板外观与滚动。抽成一层是为了过滤重绘时能整体替换而不动快捷区与搜索框。 */
+:is(#ctx-menu, #ctx-sub) .menu-items-host { display: flex; flex-direction: column; gap: 1px; min-height: 0; }
+:is(#ctx-menu, #ctx-sub) .ctx-item {
+  display: flex; align-items: center; gap: 8px;
+  flex: none; min-height: 28px; padding: 4px 10px; border: 0; border-radius: var(--radius-sm);
+  background: none; color: var(--text); font-size: var(--fs-sm); text-align: left;
+  cursor: pointer;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); }
+/* 行尾次操作(如标签下拉里的 × 关闭):与主行按钮并列成 flex 兄弟,不嵌套 <button>。
+   主行仍占满剩余宽度,× 固定 25px 点击区并用全局焦点环。 */
+:is(#ctx-menu, #ctx-sub) .ctx-row { display: flex; align-items: center; gap: 2px; flex: none; }
+:is(#ctx-menu, #ctx-sub) .ctx-row > .ctx-item { flex: 1 1 auto; min-width: 0; }
+:is(#ctx-menu, #ctx-sub) .ctx-row-action {
+  flex: none; width: 25px; height: 25px; margin-right: 2px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-sm); background: none;
+  color: var(--muted); cursor: pointer; font-size: var(--fs-md); line-height: 1;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-row-action:hover { background: var(--hover-bg); color: var(--text); }
+:is(#ctx-menu, #ctx-sub) .ctx-row-action svg { display: block; width: 12px; height: 12px; }
+/* 三列:①图标/状态槽 ②标签 ③快捷键或 ›。
+   槽宽恒定 18px(flex 不参与收缩):有没有图标、是不是开关项,标签左缘都在同一条竖线上
+   (旧版按 hasChecks 条件插入 .ctx-check,两种菜单会差一列)。 */
+:is(#ctx-menu, #ctx-sub) .ctx-icon {
+  flex: 0 0 18px; width: 18px; min-width: 18px;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--muted);
+}
+:is(#ctx-menu, #ctx-sub) .ctx-icon svg { display: block; width: 14px; height: 14px; }
+/* 常规态提亮必须排除 .danger 与已激活的 .on:这条规则的选择器带 :is(:hover,:focus-visible),
+   权重(1,4,0)压过 .ctx-item.danger .ctx-icon(1,3,0)与 .ctx-icon.on(1,2,0)——
+   不排除的话,危险项悬停时图标从红掉成白、勾选态悬停时从 accent2 掉成白,与文字割裂(R1 实测)。 */
+:is(#ctx-menu, #ctx-sub) .ctx-item:not(.danger):not([aria-disabled="true"]):is(:hover, :focus-visible) .ctx-icon:not(.on) { color: var(--text); }
+/* 开关激活:勾选 SVG 或图标本身用 accent2 上色,不再额外挤一个状态点。
+   只认 .on —— 若按「槽里有没有内容」判断,所有带图标的行都会被染成 accent2。 */
+:is(#ctx-menu, #ctx-sub) .ctx-icon.on { color: var(--accent2); }
+:is(#ctx-menu, #ctx-sub) .ctx-label { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:is(#ctx-menu, #ctx-sub) .ctx-item:is(:disabled, [aria-disabled="true"]) { opacity: 0.4; cursor: default; }
+/* 禁用原因:焦点或鼠标停在禁用项上时出现在菜单底部(core.showMenuReason) */
+:is(#ctx-menu, #ctx-sub) .menu-reason {
+  position: sticky; bottom: -6px; flex: none; margin: 4px -6px -6px; padding: 7px 16px;
+  border-top: 1px solid var(--border); background: var(--panel);
+  color: var(--muted); font-size: var(--fs-xs); line-height: 1.4; white-space: normal;
+}
+:is(#ctx-menu, #ctx-sub) .menu-reason.hidden { display: none; }
+/* 第三列:快捷键(.ctx-key,旧名)与 › 一起右对齐 —— 两者都是 margin-left:auto 的
+   最后一个子元素,右缘落在同一个 padding box 边上,误差 0。 */
+:is(#ctx-menu, #ctx-sub) .ctx-item :is(.ctx-key, .ctx-shortcut) {
+  flex: none; margin-left: auto; padding-left: 20px;
+  color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+/* 破坏性操作(删除)在菜单里标红,避免与"下载/重命名"混在一起误点 */
+:is(#ctx-menu, #ctx-sub) .ctx-item.danger .ctx-label,
+:is(#ctx-menu, #ctx-sub) .ctx-item.danger .ctx-icon { color: var(--danger); }
+:is(#ctx-menu, #ctx-sub) .ctx-sep { flex: none; height: 1px; margin: 4px 6px; background: var(--border); }
+/* 首屏高亮项(accent):左侧细指示条用内阴影画,不占布局 —— border-left 会让这一行
+   的标签左起点比其它行多 2px,正好破坏三列对齐。 */
+:is(#ctx-menu, #ctx-sub) .ctx-item.accent { box-shadow: inset 2px 0 0 var(--accent); }
+/* 二级菜单(标签右键 →「分屏与布局 ▸」):与一级同一套面板语言,窄一档;
+   z-index 略高,保证压在一级菜单之上。 */
+#ctx-sub { z-index: var(--z-menu-sub); min-width: 168px; }
+#ctx-sub .ctx-item[aria-expanded="true"] { background: var(--hover-bg); }
+:is(#ctx-menu, #ctx-sub) .ctx-parent :is(.ctx-sub-arrow, .ctx-arrow) {
+  flex: none; margin-left: auto; padding-left: 10px;
+  color: var(--muted); font-size: var(--fs-lg); line-height: 1;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-parent[aria-disabled="true"] :is(.ctx-sub-arrow, .ctx-arrow) { opacity: 0.6; }
+/* 二级菜单展开期间父项保持高亮:鼠标已经移到右边,若只靠 :hover,
+   父项会在子菜单开着时掉色,看起来像"没选中就展开了"(macOS 系统菜单一直是亮的)。 */
+:is(#ctx-menu, #ctx-sub) .ctx-parent[aria-expanded="true"] { background: var(--hover-bg); }
+
+/* 菜单内搜索框:可见项 > 8 时由 core 自动插入(.menu-filter-wrap)。
+   输入框自身 border:0,视觉边框与焦点环都画在外层 .menu-filter 上 —— 让整块像一只输入框。
+   若让全局文本输入规则(末尾 :where(input):is(:focus) 3px 光晕)打在裸 input 上,
+   环只套住文字区、把放大镜撇在环外,看起来是「框中框」双层边框(R1 实测)。 */
+.menu-filter-wrap { flex: none; padding: 0 0 6px; margin-bottom: 2px; border-bottom: 1px solid var(--border); }
+.menu-filter {
+  display: flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg2);
+}
+/* 与 .tag-input-container / .model-chips 同一套容器焦点环:边框变 accent + 3px --focus-halo */
+.menu-filter:focus-within { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--focus-halo); }
+.menu-filter-ico { display: flex; flex: none; color: var(--muted); }
+.menu-filter-input {
+  flex: 1 1 auto; min-width: 0; border: 0; background: none;
+  color: var(--text); font-size: var(--fs-sm);
+}
+/* 内层 input 清掉全局聚焦描边(权重 0,3,0 高于末尾那条 :where(...) 的 0,1,0) */
+.menu-filter .menu-filter-input:is(:focus, :focus-visible) { border-color: transparent; box-shadow: none; outline: none; }
+.menu-filter-input::placeholder { color: var(--muted); }
+/* 过滤后无命中:不要留一片空白让人以为菜单坏了 */
+.menu-empty { flex: none; display: flex; flex-direction: column; gap: 2px; padding: 10px; color: var(--muted); font-size: var(--fs-sm); }
+.menu-empty-title { color: var(--text); }
+.menu-empty-hint { font-size: var(--fs-xs); }
+
+/* 窗格工具条(terminal.js appendPaneButtons):右上角一条,右对齐,只有两个
+   「本窗格框架」动作 —— [✕ 关闭窗格][⤢ 放大窗格]。悬停/焦点窗格时浮现,
+   打字时不遮挡终端右上角(用 opacity:按钮位置固定不跳动)。
+   data-solo="1"(这个标签只有一格)时整条不画:关闭=关标签、放大无意义,
+   两个按钮在这里只会和标签行、标题栏的按钮连成"第三排"。
+   会话级动作(广播/日志/重连)在状态栏,布局类在标签行的 ▾,不在这里重复。 */
+.pane-toolbar {
+  position: absolute; top: 4px; right: 8px; z-index: var(--z-pane-top);
+  display: flex; align-items: center; gap: 6px; pointer-events: none;
+}
+.pane-toolbar[data-solo="1"] { display: none; }
+.pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  opacity: 0; pointer-events: none;
+  min-width: 28px; height: 28px; padding: 0; font-size: var(--fs-sm); line-height: 1;
+  background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--muted); cursor: pointer;
+}
+.pane-toolbar :is(.pane-close-btn, .pane-zoom-btn):disabled { cursor: default; }
+.pane-toolbar svg { display: block; flex: none; width: 14px; height: 14px; }
+.term-pane:is(:hover, .focused, :focus-within) .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
+/* 空窗格没有终端内容可遮挡:✕⤢ 常显,它是这个窗格唯一的关闭/放大入口
+   (选择器自己不再画 ✕)。 */
+.pane-toolbar[data-kind="empty"] :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
+/* 不可用的按钮在工具条浮现时半透明(原因在 title 里),隐藏时照样隐藏 */
+.term-pane:is(:hover, .focused, :focus-within) .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn):disabled { opacity: 0.45; }
+.pane-zoom-btn:not(:disabled):hover { color: var(--accent); border-color: var(--accent); }
+.pane-close-btn:not(:disabled):hover { color: var(--danger); border-color: var(--danger); }
+/* 触摸设备没有 hover:操作入口始终可见 */
+@media (hover: none), (any-pointer: coarse) {
+  .term-pane .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
+}
+.zoom-chip {
+  order: -1; display: inline-flex; align-items: center; height: 28px; cursor: pointer; pointer-events: auto;
+  font-size: var(--fs-xs); color: var(--accent); border: 1px solid var(--accent);
+  border-radius: var(--radius-xs); padding: 0 8px; background: var(--bg2);
+}
+/* 会话录制中的窗格(2026-11):内描边呼吸 + 右下角图标同频闪。
+   描边画在伪元素上 —— 不占 outline(焦点环是 outline:1px accent),也不会把
+   终端文字一起闪:动画只作用于伪元素与角标两个盒子。
+   角标节点常驻 DOM(默认 display:none),随 .pane-rec 同帧出现/起播,所以与
+   描边共用同一条 2.4s 时间轴时相位一致;若在录制开始时才创建节点,两者会差
+   一帧以上,看起来就是"各闪各的"。 */
+@keyframes rec-breath { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
+.term-pane.pane-rec::after {
+  /* inset 2px:焦点环是贴边 1px 的 outline,红框退到里面 2px 才不会被它压住 ——
+     录制中的窗格通常就是焦点窗格,两条线必须能同时看见。 */
+  content: ''; position: absolute; inset: 2px; z-index: var(--z-pane-mid); pointer-events: none;
+  box-shadow: inset 0 0 0 1px var(--danger), inset 0 0 16px color-mix(in srgb, var(--danger) 24%, transparent);
+  animation: rec-breath 2.4s ease-in-out infinite;
+}
+.pane-rec-badge {
+  position: absolute; right: 8px; bottom: 7px; z-index: var(--z-pane-top);
+  width: 20px; height: 20px; display: none; align-items: center; justify-content: center;
+  border-radius: var(--radius-sm); color: var(--danger); background: var(--bg2);
+  border: 1px solid currentColor; pointer-events: none;
+}
+.term-pane.pane-rec .pane-rec-badge { display: flex; animation: rec-breath 2.4s ease-in-out infinite; }
+.pane-rec-badge svg { display: block; width: 12px; height: 12px; }
+/* 断开横幅占据底部时角标上移让位(横幅高约 30px,底距 4px) */
+.term-pane.pane-rec:has(.pane-status-banner) .pane-rec-badge { bottom: 38px; }
+/* 窗格状态横幅:分屏后状态栏只反映活动会话,断开的窗格在这里就地说明原因与
+   重连方式。悬浮于底部避开右上角的常驻窗格按钮,也不遮盖中上部的最后输出。 */
+.pane-status-banner {
+  position: absolute; left: 8px; right: 8px; bottom: 4px; z-index: var(--z-pane-banner);
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 5px 10px; font-size: var(--fs-sm); line-height: 1.4;
+  background: var(--bg2); border: 1px solid var(--danger); border-radius: var(--radius-sm);
+  color: var(--text); cursor: default;
+}
+.pane-status-banner .psb-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+.pane-status-banner .psb-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pane-status-banner .psb-hint { flex: none; color: var(--accent); white-space: nowrap; }
+.pane-status-banner.connecting { border-color: var(--border); color: var(--muted); }
+.pane-status-banner.connecting .psb-dot { background: var(--warn); animation: pulse 1s infinite; }
+/* 应用内确认对话框 */
+.confirm-card { max-width: 400px; }
+/* pre-wrap:确认文案可含换行(如指纹变更时的新旧指纹对照) */
+.confirm-message { color: var(--text); font-size: var(--fs-md); line-height: 1.7; margin: 4px 0 8px; word-break: break-word; white-space: pre-wrap; max-height: 52vh; overflow-y: auto; }
+#modal-prompt .inp { width: 100%; margin: 2px 0 6px; }
+#modal-prompt .small-note { display: block; margin-bottom: 4px; }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: var(--btn-danger-text); }
+.btn.danger:hover { filter: brightness(1.1); }
+
+/* 窄窗口断点:@media (max-width:700px) / (max-width:480px) / (max-height:500px)
+   三块已删除(2026-11)—— 产品最小窗口 980×640(tauri.conf 的 minWidth/minHeight),
+   这三个条件在真机永不命中,属死代码;详见 docs/design-refactor/08-b5-media-sizing.md。
+   若将来放宽 minWidth,需按同一份文档重建单列重排规则。 */
+

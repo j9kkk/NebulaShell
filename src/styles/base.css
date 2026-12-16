@@ -1,0 +1,146 @@
+/* ── 亮色组件覆盖（B4 收口）────────────────────────────────────
+   口径:亮色与暗色的「色值」差异一律走 :root 的 token(见「亮色差异层」);
+   这里只保留「结构不同」的覆盖 —— 亮色下用实心底(--bg2)代替半透明叠加,
+   或压掉一个阴影。规则内只允许引用 token,lint 的 token-color 在这里守着。 */
+[data-theme="light"] .ai-context-trigger {
+  background: none; border: none; box-shadow: none;
+}
+[data-theme="light"] .ai-context-popover { background: var(--bg2); }
+/* AI 上下文环的底槽:同一个 .mon-ring-bg 在监控里要跟 --progress-track 走,
+   在触发钮里要跟 --ring-track 走,两条规则同特异性、后者位置更靠后 —— 
+   所以亮色下必须显式压一次(暗色两值相同,压不压都一样)。 */
+[data-theme="light"] .ai-context-trigger .ai-context-ring .mon-ring-bg { stroke: var(--ring-track); }
+
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: var(--font-ui);
+  background: var(--canvas);
+  color: var(--text);
+  font-size: var(--fs-lg);
+  overflow: hidden;
+}
+button { font-family: inherit; }
+/* 键盘焦点与悬停同样可见;不干扰终端自身的输入焦点。
+   全应用只有两套焦点语言(完整规范见文件末尾「焦点规范」):
+   1) 文本输入类(含 .model-chips / .jump-chips / .tag-input-container 这类
+      聚合成一个框的控件)→ 1px accent 描边 + 3px 柔光,光晕紧贴描边;
+   2) 按钮/标签/菜单项 → 2px accent 实线内嵌(outline-offset:-2px),压在
+      控件自身 1px 边框上 —— 只有一条边,不会出现"边框外再隔 2px 套一圈"
+      的双层框。实心按钮的环换成浅色(见 --focus-ring)。
+   [tabindex] 只收键盘可达元素:-1 是程序化聚焦落点(弹窗容器等),不画框。 */
+:where(button, [role="menuitem"], summary, [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: -2px;
+}
+/* 复选框/单选框/滑杆/文件选择不是"框内有文字"的语义:仍走 2px 外圈 */
+:where(input[type="checkbox"], input[type="radio"], input[type="range"], input[type="file"], input[type="color"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+input, select, textarea {
+  font-family: inherit;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: var(--fs-md);
+  outline: none;
+}
+/* 数字输入框:隐藏 WebKit/Blink 及 Firefox 原生微调箭头(端口/字号/回滚行等直接键盘输入更精准) */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+input[type="checkbox"], input[type="radio"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+/* 复选框统一规范(暗/亮同源):原生 checkbox 在深色 WebView 里由浏览器画成
+   浅白实心方块,与整体表面完全脱节。这里关掉原生外观,自己用
+   --field / --border / --accent 画方块 + 勾,批量管理与全部表单共用一条规则。 */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 14px; height: 14px; min-width: 14px;
+  padding: 0; margin: 0;
+  background: var(--field);
+  /* 未勾选描边用 border-strong：普通 border 在亮色浅灰底上几乎看不见，
+     勾选框等于消失（终审硬约束 #3）。 */
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+input[type="checkbox"]:hover:not(:disabled) { border-color: var(--border-hover); }
+input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after {
+  content: '';
+  width: 7px; height: 4px;
+  border-left: 2px solid var(--text-on-accent);
+  border-bottom: 2px solid var(--text-on-accent);
+  transform: rotate(-45deg) translate(0, -1px);
+}
+input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  background: var(--surface-inset-dim);
+  /* 描边保持可辨识：禁用不等于看不见勾选框（暗色下不能糊成一块）。
+     禁用态不叠 opacity：宿主行若也降透明度，两者相乘会把方框和徽标一起洗白。 */
+  border-color: var(--border-strong);
+}
+input[type="checkbox"]:disabled:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+/* 三态（目录半选）：与全局复选框同源，只换内部标记为 8×2 横杠 */
+input[type="checkbox"]:indeterminate {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type="checkbox"]:indeterminate::after {
+  content: '';
+  width: 8px; height: 2px;
+  border: 0;
+  background: var(--text-on-accent);
+  transform: none;
+}
+/* 密码输入框:隐藏 Windows/Edge WebView2 及 IE 原生密码眼睛与清除控件(统一走自研 secret-input-wrap + SVG 眼睛) */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+/* 聚焦指示见文件末尾「焦点规范」:描边变色 + 光晕,不叠加 outline。 */
+
+/* 下拉框:原生外观在深色主题下是浅色系统控件,且各平台箭头/内距不一致。
+   统一改为自定义外观 + 内联 SVG 箭头,并用 color-scheme 让系统弹出的
+   选项列表也走主题色(否则 macOS 上展开是一片白色,与界面割裂)。
+   multiple 的列表控件(跳板机)不是下拉语义,保持原生。 */
+select:not([multiple]) {
+  appearance: none;
+  -webkit-appearance: none;
+  color-scheme: var(--color-scheme);
+  padding-right: 30px;
+  cursor: pointer;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+}
+/* 悬停只做轻微提示,聚焦时由「焦点规范」接管描边与光晕(:not(:focus) 防止
+   hover 的描边色盖掉聚焦色)。 */
+select:not([multiple]):hover:not(:focus) { border-color: var(--border-hover); }
+/* 展开后的选项列表(能自定义的浏览器生效) */
+select option { background: var(--panel); color: var(--text); }
+select:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.hidden { display: none !important; }
+.muted { color: var(--muted); font-size: var(--fs-sm); }
+.spacer { flex: 1; }
+

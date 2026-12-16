@@ -1,0 +1,552 @@
+/* 结论气泡不再叠全局 .ai-row 的 32px 缩进：外层 .ai-turn-conclusion 已是唯一缩进，
+   否则 380px 下左偏 64px、260px 下偏 56px（与第 2 行/过程区错位）。 */
+.ai-turn-conclusion .ai-msg.assistant .ai-row { padding-left: 0; }
+.ai-turn-conclusion .ai-col {
+  background: var(--bg2); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); border-top-left-radius: 0;
+  padding: 9px 12px; font-size: var(--fs-md); line-height: 1.55;
+}
+/* 旧版折叠类只保留给同构断言/历史过渡（节点结构不再渲染）；待清理不留旧控件 */
+.ai-turn-fold-body > .ai-msg .ai-avatar,
+.ai-turn-fold-body > .ai-msg .ai-meta { display: none; }
+
+/* ============================================================================
+   交互确认卡底部锚定槽（SPEC §2.3）：needs-confirm/sudo/Diff/批量卡统一挂这里，
+   紧贴输入框上方、不被过程视窗裁剪；卡顶 .ai-confirm-context 关联所属步骤。
+   ============================================================================ */
+.ai-confirm-anchor {
+  flex: none; min-width: 0;
+  padding: 8px 12px 0;
+  background: var(--panel);
+  border-top: 1px solid var(--border-subtle);
+  max-height: 58%;
+  overflow-y: auto;
+  animation: ai-anchor-in var(--dur-3) var(--ease-out-expo);
+}
+.ai-confirm-anchor.hidden { display: none; }
+@keyframes ai-anchor-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+.ai-confirm-context {
+  display: flex; align-items: center; gap: 6px;
+  font-size: var(--fs-xs); color: var(--muted);
+  margin-bottom: 5px; padding: 0 2px; min-width: 0;
+}
+.ai-confirm-context-ico { flex: none; display: inline-flex; align-items: center; color: var(--warn); }
+.ai-confirm-context-ico svg { width: 12px; height: 12px; }
+.ai-confirm-context-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-confirm-anchor .ai-confirm,
+.ai-confirm-anchor .ai-sudo,
+.ai-confirm-anchor .ai-batch-confirm {
+  --tier: var(--accent);
+  position: relative; display: flex; flex-direction: column; gap: 6px;
+  margin: 0; padding: 8px 10px;
+  border: 1px solid var(--tier); border-radius: var(--radius-sm);
+  min-width: 0; outline: none;
+}
+.ai-confirm-anchor .ai-batch-confirm { --tier: var(--warn); }
+.ai-confirm-anchor .ai-confirm::before,
+.ai-confirm-anchor .ai-sudo::before,
+.ai-confirm-anchor .ai-batch-confirm::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit;
+  background: var(--tier); opacity: .07; pointer-events: none;
+}
+.ai-confirm-anchor .ai-confirm > *,
+.ai-confirm-anchor .ai-sudo > *,
+.ai-confirm-anchor .ai-batch-confirm > * { position: relative; }
+.ai-confirm-anchor .ai-confirm.tier-danger { --tier: var(--danger); border-width: 2px; }
+.ai-confirm-anchor .ai-confirm.tier-egress { --tier: var(--warn); }
+
+/* ---- P6 主机作用域声明条 / 越界拦截条 / 步骤行 @host 胶囊 / 确认卡主机切换 / 反问候选 ---- */
+.ai-notice {
+  flex-shrink: 0;
+  align-self: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 32px);
+  margin-left: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.ai-notice.warn {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: var(--bg2);
+}
+.ai-notice.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--bg2);
+}
+.ai-notice-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: inherit;
+}
+.ai-notice-text {
+  flex: 1 1 0;
+  min-width: 120px;
+}
+.ai-notice-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.ai-notice-act {
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  cursor: pointer;
+}
+.ai-notice-act:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* 确认卡卡头的主机胶囊（步骤行不再画 @主机 胶囊，只有多机回合的轻量前缀） */
+.ai-confirm-host-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--hover-bg);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.ai-confirm-host-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  margin-left: auto;
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-xs);
+  background: var(--bg2);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.ai-confirm-host-btn:hover {
+  background: var(--hover-bg);
+}
+.ai-confirm-host-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.ai-confirm-host-pick[hidden] { display: none; }
+.ai-confirm-host-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.ai-confirm-host-opt:hover {
+  background: var(--hover-bg);
+}
+.ai-confirm-host-opt.active {
+  color: var(--accent);
+  font-weight: 600;
+}
+.ai-confirm-host-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.ai-confirm-host-opt-name {
+  font-family: var(--font-mono);
+}
+.ai-confirm-host-opt-meta {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+}
+
+.ai-ask-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ai-ask-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.ai-ask-pick:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ai-ask-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.ai-ask-hint {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+.ai-msg-chip {
+  margin: 0 1px;
+  vertical-align: baseline;
+}
+/* ---- AI 上下文窗口指示器 (极简微型环状仪表，无外围胶囊背景) ---- */
+.ai-context-trigger {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; flex: 0 0 22px;
+  background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--muted); cursor: pointer; user-select: none;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.ai-context-trigger:hover {
+  background: var(--surface-hover-weak); color: var(--text);
+}
+.ai-context-trigger:disabled { opacity: 0.5; cursor: not-allowed; }
+/* 上下文环与右侧模型钮同属一组读数列:环只是「一眼占用率」,不该按 26px 的
+   独立按钮占位。收紧到 22px + 与模型钮 -3px 贴合,读数列才连成一串。 */
+.ai-context-trigger + .ai-model-trigger { margin-left: -3px; }
+
+/* 同一个 .mon-ring 在监控条里是 18px,在这里必须更小:12px 已足够读出占用率。
+   .mon-ring 的尺寸规则在本文件更靠后,所以这里用 .ai-context-trigger 前缀压住它
+   (这不是组件级变体,只是把「同一个微型环」在两处的尺寸分开)。 */
+.ai-context-trigger .ai-context-ring {
+  width: 12px; height: 12px; flex: 0 0 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.ai-context-trigger .ai-context-ring svg {
+  width: 12px; height: 12px;
+  transform: rotate(-90deg);
+  overflow: visible;
+}
+.ai-context-trigger .ai-context-ring .mon-ring-bg {
+  fill: none;
+  stroke-width: 2.4;
+}
+.ai-context-trigger .ai-context-ring .mon-ring-fg {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-dasharray: 47.12;
+  stroke-dashoffset: 47.12;
+  transition: stroke-dashoffset var(--dur-4) var(--ease-out-expo), stroke var(--dur-4) var(--ease-out-expo);
+}
+.ai-context-trigger[data-status="warn"] .ai-context-ring .mon-ring-fg {
+  stroke: var(--warn);
+}
+.ai-context-trigger[data-status="danger"] .ai-context-ring .mon-ring-fg {
+  stroke: var(--danger);
+}
+
+/* 上下文窗口详情卡片 (挂在 body, fixed 定位在触发钮上方) */
+.ai-context-popover {
+  position: fixed; z-index: var(--z-popover);
+  width: 270px;
+  background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-overlay);
+  padding: 12px 14px;
+  font-size: var(--fs-xs);
+  color: var(--text);
+  pointer-events: auto;
+}
+.ai-context-popover.hidden { display: none; }
+.ai-ctx-pop-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  margin-bottom: 8px; flex-wrap: wrap;
+}
+.ai-ctx-pop-title {
+  font-weight: 600; font-size: var(--fs-sm); color: var(--text);
+}
+/* 标题行的「已用 / 上限 (百分比)」:数值用等宽,百分比跟随状态色 */
+.ai-ctx-pop-usage {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs); color: var(--muted);
+  white-space: nowrap;
+}
+.ai-ctx-pop-usage[data-status="warn"] { color: var(--warn); }
+.ai-ctx-pop-usage[data-status="danger"] { color: var(--danger); }
+
+.ai-ctx-pop-bar-wrap {
+  width: 100%; height: 6px;
+  background: var(--surface-inset);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+.ai-ctx-pop-bar {
+  display: flex; width: 100%; height: 100%;
+}
+.ai-ctx-bar-seg {
+  height: 100%;
+  transition: width var(--dur-4) var(--ease-out-expo);
+}
+.ai-ctx-bar-seg.sys { background: var(--scope-sys); }
+.ai-ctx-bar-seg.hist { background: var(--scope-hist); }
+.ai-ctx-bar-seg.draft { background: var(--scope-draft); }
+
+/* 明细区不再自带下边框:它和下方的指标区、上方的进度条之间只应有一条分隔线,
+   由各分区用 border-top 单侧声明(见 .ai-ctx-pop-stats / .ai-ctx-pop-trimmed),
+   两侧都声明会叠成双线。 */
+.ai-ctx-pop-list {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 4px 0 8px;
+}
+.ai-ctx-pop-item {
+  display: flex; align-items: center; gap: 6px;
+}
+.ai-ctx-pop-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px;
+}
+.ai-ctx-pop-dot.sys { background: var(--scope-sys); }
+.ai-ctx-pop-dot.hist { background: var(--scope-hist); }
+.ai-ctx-pop-dot.draft { background: var(--scope-draft); }
+.ai-ctx-pop-name {
+  flex: 1 1 auto; min-width: 0; color: var(--muted);
+}
+.ai-ctx-pop-val {
+  flex: 0 0 auto; font-family: var(--font-mono); font-size: var(--fs-xs);
+}
+
+/* 性能指标区(速率 / 缓存命中率):字段缺失时整块隐藏,不留空分隔线 */
+.ai-ctx-pop-stats {
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border);
+  margin-top: 2px;
+}
+.ai-ctx-pop-stats.hidden { display: none; }
+.ai-ctx-pop-stat {
+  display: flex; align-items: center; justify-content: space-between;
+  color: var(--muted); font-size: var(--fs-xs);
+}
+.ai-ctx-pop-stat.hidden { display: none; }
+.ai-ctx-pop-stat-val {
+  font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text);
+}
+.ai-ctx-pop-trimmed {
+  font-size: var(--fs-2xs); color: var(--warn);
+  line-height: 1.4; margin-top: 8px;
+  padding-top: 8px; border-top: 1px solid var(--border);
+}
+.ai-ctx-pop-trimmed.hidden { display: none; }
+/* 手动压缩入口已下线(改走 `/compact` 斜杠指令),此处不再保留浮层底部按钮样式。 */
+
+/* 模型触发钮:无边框纯文字样式(当前模型名 + 下箭头),与参考稿一致。
+   宽度:弹性收缩但有保底(91px,窄档在 .ai-composer 的容器查询里逐档下调)——
+   原先是 flex-shrink:100 + min-width:0,窄面板下模型名会被压成 0 并把尾部控件顶出外框。 */
+.ai-model-trigger {
+  display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto;
+  height: 26px; padding: 0 5px; min-width: 91px;
+  background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--muted); font-size: var(--fs-sm); font-family: inherit;
+  cursor: pointer; white-space: nowrap;
+}
+.ai-model-trigger:hover { background: var(--surface-hover); color: var(--text); }
+.ai-model-trigger:disabled { opacity: 0.6; cursor: not-allowed; }
+/* 未配置模型态:文案是"点击配置"引导,用 accent 色暗示可点 */
+.ai-model-trigger.ai-model-unset { color: var(--accent); }
+.ai-model-trigger.ai-model-unset:hover { color: var(--accent); filter: brightness(1.15); }
+#ai-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 模型名右侧的思考强度档位:只在模型名完整显示时出现 —— 它是顺带一瞥的
+   附加信息,不该抢走模型名的空间(默认 360px 面板下模型名刚好占满)。
+   由 renderModelSwitch 实测名字是否被截断后切 .hidden,不靠固定断点。
+   样式取参考稿的纯文字形态(无胶囊背景),比模型名更弱一档。
+   显示名可由用户改成长中文:必须能收缩 + 省略,否则会把工具栏顶宽。 */
+.ai-model-effort {
+  flex: 0 1 auto; min-width: 0; max-width: 96px;
+  font-size: var(--fs-xs); color: var(--muted); opacity: 0.75;
+  white-space: nowrap; letter-spacing: 0.2px;
+  overflow: hidden; text-overflow: ellipsis;
+}
+/* 下箭头走 SVG 注册表(chevronDown),flex 容器内与文字天然同轴,
+   不再用文字符号 ⌄ + translateY 手工补偿 —— 那在不同字体度量下必然错位。 */
+.ai-model-caret { flex: none; display: inline-flex; }
+.ai-model-caret svg { width: 12px; height: 12px; }
+/* 模型菜单浮层:锚定在触发钮上方,z 与 .ai-code-menu-items 同档(局部浮层) */
+.ai-model-menu {
+  position: fixed; z-index: var(--z-popover);
+  min-width: 220px; max-height: 300px; overflow-y: auto;
+  padding: 4px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  box-shadow: var(--menu-shadow);
+}
+/* 模型菜单特例:改 flex 列布局、只有模型清单滚动 —— 思考强度区与「管理模型」
+   固定在底部,模型多时滚动列表不会把滑块区一起滚出视野/被 max-height 裁掉。
+   其余复用 .ai-model-menu 底座的菜单(会话/模式/目标)保持整体滚动不变。 */
+#ai-model-menu {
+  display: flex; flex-direction: column; overflow: hidden;
+  /* 固定 220px:菜单宽度曾随档位显示名长短变化,滑轨容器跟着变宽变窄,
+     同一档位的 thumb 位移被重算 —— 切 high/xhigh 时整条轨道会"闪"一下。
+     只锁这一个菜单;scope/mode 菜单走 .ai-model-menu 的内容宽度。 */
+  width: 220px; max-width: calc(100vw - 16px);
+}
+#ai-model-menu-list { overflow-y: auto; min-height: 0; }
+.ai-model-menu-item {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 7px 10px; background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--text); font-size: var(--fs-sm); font-family: inherit; text-align: left;
+  cursor: pointer;
+}
+/* 模型名容器:允许收缩并省略。菜单定宽后长模型名只能走省略号,
+   不能把菜单(以及里面的滑轨)顶宽。 */
+.ai-model-menu-name {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-model-menu-item:hover { background: var(--surface-hover); }
+.ai-model-menu-item.active { color: var(--accent); }
+.ai-model-menu-item .check { margin-left: auto; visibility: hidden; }
+.ai-model-menu-item.active .check { visibility: visible; }
+/* 分隔线:与思考强度区的 border-top 同为贯穿全宽(该区本身带 10px 内边距),
+   两线内缩一致,不再一长一短。此类仅模型菜单在用;其余菜单各有独立分隔类。 */
+.ai-model-menu-sep { height: 1px; margin: 4px 0; background: var(--border); }
+/* 模式菜单:沿用 .ai-model-menu 浮层底座(fixed/z-index/圆角/阴影),加头部行 */
+.ai-mode-menu { max-height: none; overflow: visible; min-width: 240px; }
+.ai-mode-menu-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 6px 4px 10px; margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.ai-mode-menu-ctx {
+  flex: 1 1 auto; min-width: 0; font-size: var(--fs-xs); color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ai-mode-menu-ctx .ai-root-badge { margin-left: 4px; }
+/* 「?」帮助钮:悬停/聚焦立即展开 #ai-mode-help-pop(重点:主机安全不泄露) */
+.ai-mode-help {
+  flex: none; width: 18px; height: 18px; padding: 0; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; border-radius: 50%; background: transparent;
+  color: var(--muted); font-size: var(--fs-xs); cursor: help;
+}
+.ai-mode-help:hover, .ai-mode-help:focus-visible { background: var(--surface-hover); color: var(--text); }
+/* 帮助浮层:与菜单同底座,z 高于菜单(70);图标 + 标题/说明两级字号表达层级 */
+.ai-mode-help-pop {
+  position: fixed; z-index: var(--z-popover-sub); width: 300px; max-width: calc(100vw - 16px);
+  padding: 12px 14px; background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--menu-shadow);
+  font-size: var(--fs-sm); line-height: 1.5;
+}
+.ai-mode-help-pop.hidden { display: none; }
+.ai-mode-help-pop .mh-head { margin-bottom: 10px; }
+.ai-mode-help-pop .mh-title { font-size: var(--fs-md); font-weight: 600; }
+.ai-mode-help-pop .mh-sub { font-size: var(--fs-xs); color: var(--muted); }
+.ai-mode-help-pop .mh-list { display: flex; flex-direction: column; gap: 10px; }
+.ai-mode-help-pop .mh-row { display: flex; align-items: flex-start; gap: 10px; }
+.ai-mode-help-pop .mh-icon {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border-radius: var(--radius-xs); background: var(--surface-hover); color: var(--muted);
+}
+.ai-mode-help-pop .mh-icon svg { width: 13px; height: 13px; }
+.ai-mode-help-pop .mh-mode-manual .mh-icon { color: var(--accent); }
+.ai-mode-help-pop .mh-mode-auto .mh-icon,
+.ai-mode-help-pop .mh-sec.warn .mh-icon { color: var(--warn); }
+.ai-mode-help-pop .mh-mode-full .mh-icon { color: var(--danger); }
+.ai-mode-help-pop .mh-body { flex: 1 1 auto; min-width: 0; }
+.ai-mode-help-pop .mh-name { font-weight: 600; }
+.ai-mode-help-pop .mh-desc { font-size: var(--fs-xs); color: var(--muted); }
+.ai-mode-help-pop .mh-sec .mh-desc { align-self: center; color: var(--text); }
+.ai-mode-help-pop .mh-note {
+  display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; padding: 6px 8px;
+  border-radius: var(--radius-xs); background: var(--surface-hover); font-size: var(--fs-xs); color: var(--muted);
+}
+.ai-mode-help-pop .mh-note-icon { flex: none; display: inline-flex; margin-top: 2px; color: var(--accent2); }
+.ai-mode-help-pop .mh-note-icon svg { width: 12px; height: 12px; }
+/* 托管档的风险说明:整块用危险色,与「和其他档位一样的灰底提示」区分开 */
+.ai-mode-help-pop .mh-note.warn { background: var(--danger-hover-bg); color: var(--text); }
+.ai-mode-help-pop .mh-note.warn .mh-note-icon { color: var(--danger); }
+.ai-mode-help-pop .mh-section {
+  display: flex; align-items: center; gap: 6px; margin: 12px 0 10px; padding-top: 10px;
+  border-top: 1px solid var(--border); font-size: var(--fs-sm); font-weight: 600;
+}
+.ai-mode-help-pop .mh-section-icon { display: inline-flex; color: var(--accent2); }
+.ai-mode-help-pop .mh-section-icon svg { width: 13px; height: 13px; }
+/* 两行式条目:图标 + 标题 + 描述 */
+.ai-mode-menu-item {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%;
+  padding: 7px 10px; background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--text); font-size: var(--fs-sm); font-family: inherit; text-align: left;
+  cursor: pointer;
+}
+.ai-mode-menu-item:hover:not(:disabled) { background: var(--surface-hover); }
+.ai-mode-menu-item.active { color: var(--accent); }
+.ai-mode-menu-item:disabled { opacity: 0.5; cursor: not-allowed; }
+.ai-mode-menu-item .mi {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  /* 图标与标题首行水平对齐:高度取标题行框(12px 字号 × 1.4 行高 ≈ 17px),行内居中 */
+  height: 17px; margin-top: 0;
+}
+.ai-mode-menu-item .mi svg { width: 14px; height: 14px; }
+.ai-mode-menu-item .mode-item-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ai-mode-menu-item .mode-item-title { display: flex; align-items: center; }
+.ai-mode-menu-item .mode-item-title .check { margin-left: auto; visibility: hidden; }
+.ai-mode-menu-item.active .mode-item-title .check { visibility: visible; }
+.ai-mode-menu-item .mode-item-desc { font-size: var(--fs-xs); color: var(--muted); }
+.ai-mode-menu-item .mode-item-lock { font-size: var(--fs-xs); color: var(--warn); }
+/* 本会话已授权：菜单底部列表，逐项可撤销 */
+.ai-mode-grants { margin-top: 2px; padding: 4px 4px 2px; border-top: 1px solid var(--border); }
+.ai-mode-grants[hidden] { display: none; }
+.ai-mode-grants-title { padding: 2px 6px 4px; font-size: var(--fs-xs); color: var(--muted); }
+.ai-mode-grant { display: flex; align-items: center; gap: 6px; padding: 2px 4px 2px 6px; border-radius: var(--radius-sm); font-size: var(--fs-sm); }
+.ai-mode-grant:hover { background: var(--surface-hover); }
+.ai-mode-grant-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-mode-grant-revoke {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; padding: 0; border: none; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.ai-mode-grant-revoke:hover { background: var(--danger-hover-bg); color: var(--danger); }
+/* 发送/停止同钮的四态视觉见文件上方 .ai-input-row .ai-send 段（圆形多态） */
+

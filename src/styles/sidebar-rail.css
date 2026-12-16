@@ -1,0 +1,90 @@
+/* 收起态：44px 窄条。
+   内容自下而上只有两段：主机 / 常用命令 / 批量执行 / 命令历史 / 端口转发 → 分隔线 → 会话状态胶囊。
+   窄条里不放固定与管理入口 —— 管理在展开态标题行的 ⋯ 里；空白处点按不做任何事。
+   点「主机」= 侧栏开关（展开态收起 / 收起态展开），与标题栏开关、⌘B、把手双击同一条
+   toggleSidebar 路径，不另浮停靠卡：同一个图标只有一种结果，永远不改变别的表面。
+   约束：#sidebar 宽度 ≤44（e2e T63f）。 */
+/* 收起时 #sidebar-resizer 隐藏,6px 列缝改由窄条自身右侧 margin 补上 */
+#sidebar.collapsed { width: 44px; min-width: 44px; max-width: 44px; margin-right: 6px; overflow: visible; z-index: var(--z-drawer-overlay); }
+#sidebar.collapsed .side-rail {
+  border-right-color: transparent;
+  border-radius: var(--radius);
+  background: transparent;
+}
+#sidebar.collapsed #rail-hosts { position: relative; }
+/* tooltip 挂在 30px 按钮外面的薄包装上：pseudo 元素不进入按钮 scrollWidth，
+   否则窄面板审计会把"悬停提示"误判成按钮文字溢出。 */
+.rail-tip { position: relative; display: flex; flex: none; }
+.rail-tip-host { margin-bottom: 2px; }
+#rail-session-tip[hidden] { display: none !important; }
+.rail-sep { width: 16px; height: 1px; background: var(--border); border: 0; margin: 2px 0; flex: none; }
+.rail-sep[hidden] { display: none; }
+/* 会话按钮：30×30 方块，和工具/主机按钮同一套 hover / 激活态；绿点 + 数量 */
+.rail-status {
+  width: 30px; height: 30px; flex: none; padding: 0; border-radius: var(--radius-sm);
+  border: 0; background: transparent; color: var(--muted); position: relative;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  font: var(--fs-2xs)/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+}
+.rail-status:hover { background: var(--surface-hover); color: var(--text); transition-duration: var(--dur-1); }
+.rail-status.rail-on { background: var(--hover-bg); color: var(--accent); }
+.rail-status .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent2); flex: none; }
+.rail-status .dot.connecting { background: var(--warn); animation: pulse 1.1s infinite; }
+#rail-session-status[hidden] { display: none; }
+/* 自定义 tooltip：不使用原生 title（延迟 1s 且会被浮层压住） */
+.side-rail [data-tip] { position: relative; }
+.side-rail [data-tip]::after {
+  content: attr(data-tip); position: absolute; left: calc(100% + 9px); top: 50%;
+  transform: translateY(-50%) translateX(-3px);
+  background: var(--titlebar-bg); border: 1px solid var(--border-hover); color: var(--text);
+  font: var(--fs-xs)/1 var(--font-ui); letter-spacing: .1px; padding: 5px 8px; border-radius: var(--radius-xs);
+  white-space: nowrap; opacity: 0; pointer-events: none; z-index: var(--z-tooltip);
+  box-shadow: var(--shadow-pop);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.side-rail [data-tip]:hover::after { opacity: 1; transform: translateY(-50%) translateX(0); }
+
+/* 未悬停时整个面板不渲染：零 rect，不参与布局与命中 */
+#sidebar.collapsed .side-panel { display: none; }
+
+/* 左轨活动会话轻量浮层（常用命令与批量执行已统一为直达全功能弹窗，不再重复实现卡片） */
+#sidebar .rail-pop {
+  position: absolute; left: 52px; top: calc(var(--tabbar-h) + 8px);
+  z-index: var(--z-popover); display: flex; flex-direction: column; width: 240px;
+  max-width: calc(100vw - 68px);
+  max-height: calc(100% - var(--tabbar-h) - 16px);
+  background: var(--panel); border: 1px solid var(--border-hover); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel);
+  overflow: hidden; animation: rail-pop-in var(--dur-2) var(--ease-out-expo) both;
+}
+@keyframes rail-pop-in { from { opacity: 0; transform: translateX(-6px); } }
+#sidebar .rail-pop[hidden] { display: none; }
+
+.rp-head { height: 44px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; border-bottom: 1px solid var(--border-subtle); }
+.rp-title { font-size: var(--fs-sm); font-weight: 600; letter-spacing: .1px; }
+.rp-count { font-size: var(--fs-2xs); color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 1px; }
+.rp-sp { flex: 1; }
+.rp-head .btn { width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; border-radius: var(--radius-sm); }
+.rp-head .btn svg { width: 13px; height: 13px; }
+.rp-body { padding: 10px 10px 10px 12px; min-height: 0; flex: 1 1 auto; overflow: auto; display: flex; flex-direction: column; }
+.rp-body::-webkit-scrollbar { width: 6px; }
+.rp-empty { padding: 26px 8px; text-align: center; color: var(--muted); font-size: var(--fs-xs); line-height: 1.7; }
+.rp-nm { font-size: var(--fs-xs); color: var(--text); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 会话卡片 */
+.rp-body-session { padding: 4px; }
+.rp-sess {
+  height: 40px; flex: none; width: 100%; display: flex; align-items: center; gap: 8px; padding: 0 8px;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text);
+  font: var(--fs-sm)/1 var(--font-ui); text-align: left; cursor: pointer; position: relative;
+}
+.rp-sess:hover { background: var(--row-hover); }
+.rp-sess.on { background: var(--row-active); }
+.rp-sess.on::before {
+  content: ''; position: absolute; left: 2px; top: 7px; bottom: 7px; width: 2px; border-radius: var(--radius-xs);
+  background: var(--accent);
+}
+.rp-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--accent2); }
+.rp-sess .rp-nm { font-size: var(--fs-sm); }
+

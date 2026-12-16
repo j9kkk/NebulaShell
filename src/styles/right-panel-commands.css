@@ -1,0 +1,39 @@
+/* 常用命令 / 命令历史:右侧工具栏的页签页(布局见 .rp-page)。
+   行内按钮几何统一 26×26 圆角方块:▶/✏/🗑 全部常显(0.4.x 起,悬停显隐
+   让编辑/删除入口太隐蔽)。整行点击不再执行命令(误触代价是在远程主机上
+   跑命令),行只是悬停容器。 */
+.snippet-row { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: var(--radius-sm); }
+.snippet-row:hover { background: var(--hover-bg); }
+.snippet-row .s-name { color: var(--text); font-size: var(--fs-md); font-weight: 600; white-space: nowrap; max-width: 45%; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.snippet-row .s-cmd { color: var(--muted); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-family: var(--font-mono); }
+.snippet-row .s-edit, .snippet-row .s-del { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; cursor: pointer; }
+.snippet-row .s-edit { color: var(--muted); }
+.snippet-row .s-del { color: var(--danger); }
+.snippet-row .s-del:hover { background: var(--danger-hover-bg); }
+.snippet-row .s-edit:hover { background: var(--muted-hover-bg); }
+.snippet-row .s-exec { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent); cursor: pointer; }
+.snippet-row .s-exec:hover { background: var(--hover-bg); }
+/* 含 {{变量}} 的常用命令:行尾只挂一枚轻量角标(参数个数,参数名进 title),
+   操作位仍是 ▶/✏/🗑 三格 —— 参数编辑发生在执行时的填参弹窗里,不堆第二个执行入口。 */
+.snippet-row .s-var-badge { flex: none; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--hover-bg); color: var(--muted); font-size: var(--fs-2xs); white-space: nowrap; }
+/* 行内编辑态:输入框原地替换名称/命令文本,单行、与展示行同构(行高不变);
+   保存/取消在行尾。input 走 flex 槽位,不依赖 UA 默认 width。 */
+.snippet-row.editing { align-items: center; }
+.snippet-row.editing .s-edit-name { flex: 0 1 38%; min-width: 0; height: 26px; padding: 0 8px; font-size: var(--fs-sm); box-sizing: border-box; }
+.snippet-row.editing .s-edit-cmd { flex: 1; min-width: 0; height: 26px; padding: 0 8px; font-size: var(--fs-sm); box-sizing: border-box; font-family: var(--font-mono); }
+.snippet-row.editing .s-save, .snippet-row.editing .s-cancel { flex: none; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.snippet-row.editing .s-save { color: var(--accent); }
+.snippet-row.editing .s-cancel { color: var(--muted); }
+.snippet-row.editing .s-save:hover { background: var(--hover-bg); }
+.snippet-row.editing .s-cancel:hover { background: var(--muted-hover-bg); }
+/* 添加行锁 --footer-h(含上边框):上边框与左侧状态栏上边框横向齐平 */
+.snippet-add { flex: none; display: flex; align-items: center; gap: 6px; height: var(--footer-h); padding: 0 12px; border-top: 1px solid var(--border); }
+.snippet-add input { flex: 1; min-width: 0; font-size: var(--fs-sm); }
+.hist-row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: var(--fs-sm); color: var(--text); }
+.hist-row:hover { background: var(--hover-bg); }
+.hist-row .h-cmd { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.hist-row .h-meta { color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
+.hist-row .h-fav { visibility: hidden; flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--muted); cursor: pointer; }
+.hist-row .h-fav:hover { background: var(--muted-hover-bg); }
+.hist-row .h-fav.active { color: var(--warn); }
+

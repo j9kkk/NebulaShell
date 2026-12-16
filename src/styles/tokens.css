@@ -1,0 +1,302 @@
+/* NebulaShell 渲染层样式 */
+:root, [data-theme="nebula"] {
+  --canvas: #04060b;
+  --bg:  #070a11;
+  --bg2:  #1a2333;
+  --panel:  #101722;
+  --border:  #333e4f;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-hover:  #4d5a73;
+  /* 强描边：禁用态复选框等「必须看得见边界」的控件用它（暗色下仍可辨识） */
+  --border-strong: #55637a;
+  --text: #e6edf3;
+  --muted:  #9aa5b6;
+  --accent: #5b8cff;
+  --accent2: #3ddc97;
+  /* 强调色块上的文字:反白。B2 收敛 14 处 #fff 时统一引用它 */
+  --text-on-accent:  #08101c;
+  /* 焦点光晕:文本输入类聚焦时 1px accent 描边外扩的 3px 柔光。
+     颜色随主题走,规范见下方「焦点规范」块。 */
+  --focus-halo: rgba(91, 140, 255, 0.3);
+  --danger: #ff6b6b;
+  --warn: #ffc24b;
+  --warn-text: #ffc24b;
+  --titlebar-bg: #04060b;
+  --color-scheme: dark;
+  --select-arrow: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 5.5l4 4 4-4' fill='none' stroke='%238b96a8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --surface-hover:  rgba(255, 255, 255, 0.09);
+  --row-hover:  #222d3f;
+  --row-active:  #2a3750;
+  --field:  #04060a;
+  /* 等宽代码块底色：暗色落在 --field（比卡片更深的终端黑），
+     亮色落在 --bg（浅灰），由 token 承担主题差异，组件段不写主题覆盖。 */
+  --code-bg: var(--field);
+  --btn-primary-solid:  #3a68d9;
+  --hover-bg: rgba(91, 140, 255, 0.12);
+  --active-bg: rgba(91, 140, 255, 0.18);
+  --btn-primary-bg:  linear-gradient(135deg, #3a68d9, #2f57c4);
+  --btn-primary-text: #ffffff;
+  --btn-danger-text: #ffffff;
+  --ai-user-bubble: #23407e;
+  --ai-user-text: #e6edf3;
+  --modal-backdrop: rgba(4, 8, 16, 0.65);
+  --modal-backdrop-stack: rgba(4, 8, 16, 0.5);
+  --modal-backdrop-palette: rgba(4, 8, 16, 0.45);
+  --card-shadow: var(--shadow-panel);
+  --menu-shadow: var(--shadow-pop);
+  --floating-shadow: var(--shadow-sm);
+  --scrollbar-thumb-hover: #2e3a52;
+  --table-divider:  rgba(58, 70, 90, 0.72);
+  --progress-track: rgba(128, 140, 160, 0.2);
+  /* 思考强度滑块的未走完沟槽:比 --progress-track 更实,否则在面板底色上
+     几乎看不出轨道存在(参考稿的灰槽是明确可见的实体块)。 */
+  --reasoning-track-empty: rgba(255, 255, 255, 0.1);
+  --drag-accent: rgba(91, 140, 255, 0.15);
+  --danger-hover-bg: rgba(255, 107, 107, 0.12);
+  --muted-hover-bg: rgba(139, 150, 168, 0.15);
+  --switch-off-bg: rgba(255, 255, 255, 0.14);
+  --tab-active-bg: #162032;
+  --tab-active-border: #3b5278;
+  --tab-active-indicator: #5b8cff;
+  --tab-active-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --tab-inactive-bg: rgba(19, 26, 38, 0.6);
+
+  /* ── 色值 token:语义色 / 厂商色 / 阴影 / 表面层 ──────────────────────
+     规则:组件里不写颜色字面量,一律引用这里;需要透明度时用
+     color-mix(in srgb, var(--某色) N%, transparent),不要再发明新的 rgba。
+     亮色主题的值在 [data-theme="light"] 里镜像(B4 才按亮色重挑)。 */
+  /* 本色:同一个天空蓝被上下文条、云厂商(腾讯)、云区强调共用,先立本色再给语义名 */
+  --accent-sky: #38bdf8;
+  /* 反白层:压在 accent/danger 实心色块上的文字与符号 */
+  --knob-bg: #ffffff;                  /* 开关滑块、滑杆拇指、勾选符号 */
+  /* 数据语义色 */
+  --scope-sys: #38bdf8;                /* 上下文条·系统提示 */
+  --scope-hist: #818cf8;               /* 上下文条·历史 */
+  --scope-draft: #34d399;              /* 上下文条·草稿 */
+  --ok-color:  #3ddc97;                 /* 成功态文字/圆点(与 --accent2 的绿不同色号,历史值) */
+  --reasoning-color: #46bf72;          /* 思考强度进度条 */
+  --reasoning-gradient-max: linear-gradient(90deg, #46bf72 0%, #12bf9a 22%, #00b4c4 42%, #00a3e8 64%, #0090f8 84%, #38a1ff 100%);
+  /* 云厂商品牌色 */
+  --vendor-tencent: var(--accent-sky);
+  --vendor-aliyun: #fb923c;
+  /* 模型能力徽章 */
+  --cap-vision: #60a5fa;
+  --cap-kind: #a78bfa;
+  --cap-reasoning: #c084fc;
+  /* 阴影:全站浮层与卡片收敛为三档语义阶梯（--shadow-xs/-sm 供微控件，--shadow-pop 供浮层/菜单，--shadow-panel 供大抽屉/弹卡）；
+     历史别名 --menu-shadow / --shadow-popover / --shadow-overlay 全部指向统一阶梯，消除 6 档阴影混用。 */
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.25);        /* 控件内小件:开关滑块、滑杆拇指 */
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.25);        /* 悬浮小件:分段滑块、返回底部钮 */
+  --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.32); /* 菜单、锚定浮层、Tooltip */
+  --shadow-island: 0 6px 24px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.045); /* 三栏浮岛外影 + 顶缘高光 + 发丝轮廓 */
+  --shadow-panel: 0 20px 56px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.04);  /* 模态卡片 / 浮动大抽屉 / 停靠浮层 */
+  --shadow-popover: var(--shadow-pop);
+  --shadow-inset: inset 0 1px 2px rgba(0, 0, 0, 0.18);  /* 内凹轨道 */
+  --ring-ok: 0 0 0 3px color-mix(in srgb, var(--accent2) 10%, transparent);
+  --ring-danger: 0 0 0 3px color-mix(in srgb, var(--danger) 10%, transparent);
+  /* 表面层:叠加(白)与内凹(黑);--surface-hover 已有 */
+  --surface-inset:  rgba(255, 255, 255, 0.07);
+  --surface-inset-dim: rgba(255, 255, 255, 0.04);
+  --surface-raise: rgba(255, 255, 255, 0.22);
+  --surface-sunken:  rgba(0, 0, 0, 0.28);
+  --surface-sunken-deep:  rgba(0, 0, 0, 0.38);
+  --pane-dim: rgba(0, 0, 0, 0.14);
+  --sheen: rgba(255, 255, 255, 0.07);
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --particle: rgba(255, 255, 255, 0.55);
+  --particle-strong: rgba(255, 255, 255, 0.8);
+
+  /* 亮色差异层(B4):同一组件在亮色下需要不同色值时只在这里给 light 值,
+     组件规则一律引用 token —— 组件段不再出现 [data-theme="light"] .某组件 的色值覆盖 */
+  --surface-hover-weak: rgba(255, 255, 255, 0.08);   /* 图标按钮 hover 叠加(亮色更淡) */
+  --ring-track: var(--progress-track);               /* 环形进度底槽 */
+  --shadow-overlay: var(--menu-shadow);              /* 浮层阴影(亮色另给一套) */
+  --shadow-hairline: none;                           /* 亮色给实心面板补的 1px 发丝影 */
+  --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.25);     /* 滑杆拇指(亮色需补描边) */
+  --glow-accent: 0 0 6px var(--accent);
+  --glow-mem: 0 0 6px var(--mem-color);
+  --glow-net: 0 0 6px var(--net-tx-color);
+  --mem-color: var(--accent2);                       /* 内存走势色(亮色换深绿) */
+  --net-rx-color: #38bdf8;                           /* 网络下行(亮色块里压深) */
+  --net-tx-color:  #9d8cff;                           /* 网络上行(亮色块里压深) */
+
+  /* 字号八档(B3):只允许引用这里,半像素档(11.5/10.5/12.5/9.5)一律归并 */
+  --fs-2xs: 10px;   /* 辅助/角标、密集表格里的次级信息 */
+  --fs-xs: 11px;    /* 次要文本:说明、标签、状态 */
+  --fs-sm: 12px;    /* 正文小号:列表、表单值 */
+  --fs-md: 13px;    /* 正文:默认阅读字号 */
+  --fs-lg: 14px;    /* 强调:弹层标题、按钮大号 */
+  --fs-xl: 16px;    /* 区块标题 */
+  --fs-2xl: 20px;   /* 页面标题 */
+  --fs-hero: 44px;  /* 空态/欢迎页大标题 */
+
+  --radius: 10px;
+  --radius-tab: 8px;   /* 标签上圆角:.tab / .tab-ghost / .tab-home 共用 */
+  /* 控件圆角:导入/导出卡里的提示块、分段控件等一直引用它却从没定义过,
+     实际一直是回落值 6px(第三种圆角)。补上定义,全局回到 8 —— 控件一套、卡 10、胶囊 999 */
+  --radius-sm: 8px;
+  --radius-xs: 4px;    /* 容器内标记:徽标、chip、分段滑块、滚动条拇指(永远比控件小一档) */
+  --radius-lg: 12px;   /* 大浮层/侧面板:只有弹层用,控件不用 */
+  --radius-pill: 999px;/* 胶囊:徽标、chip、开关轨道;圆形底也用它(会被钳成圆) */
+  /* 字体规范:UI 界面走 --font-ui(无衬线),终端命令/代码/路径等机器文本一律 --font-mono,
+     各模块不得自行内联等宽栈(历史上有三种写法导致弹窗间字体不一致)。 */
+  --font-ui: -apple-system, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  /* 控件高度刻度:按钮默认 30px,小号/图标 26px(在各自类里覆盖)。
+     这里给一个全局默认,让"非按钮但需与按钮等高"的元素
+     (模型 chip 容器、模型下拉)也能引用同一把尺子。 */
+  --ctl-h: 30px;
+  --footer-h: 45px;
+  --sessionbar-h: 28px;
+  /* 顶层标题栏(窗口级:logo、面板开关、一级菜单、拖拽区、窗口按钮) */
+  --titlebar-h: 36px;
+  /* 标签栏高度:#tabbar 与 AI 面板 .ai-header 共用,保证两者底部分隔线横向对齐
+     (两列分属不同 flex 容器,只能靠同一把尺子对齐,不能用内容自然高度)。 */
+  --tabbar-h: 36px;
+
+  /* ── 全局层叠阶梯（M2：单调递增，禁止组件写裸数字 z-index）────────────────
+     局部层(1..20) < 停靠面板(30) < 抽屉浮层(200) < 锚定浮层(300/310)
+     < 模态弹窗(400..480) < 顶栏(500) < 菜单(600/601)
+     < 提示(700) < 拖拽幽灵(800) < Toast(900) */
+  --z-base: 1;
+  --z-raised: 2;
+  --z-indicator: 3;
+  --z-local: 5;
+  --z-pane-mid: 6;
+  --z-pane-banner: 7;
+  --z-pane-top: 8;
+  --z-pane-overlay: 10;
+  --z-panel-drawer: 20;
+  --z-docked: 30;
+  --z-drawer-overlay: 200;
+  --z-popover: 300;
+  --z-popover-sub: 310;
+  --z-modal: 400;
+  --z-modal-stack: 420;
+  --z-titlebar: 500;
+  --z-menu: 600;
+  --z-menu-sub: 601;
+  --z-tooltip: 700;
+  --z-drag: 800;
+  --z-toast: 900;
+
+  /* ── 动效语言(D0):四档时长 + 两曲线 + 一条只用于出现的弹簧 ───────────────
+     组件层禁止写裸时长/裸缓动(由 lint:css 的 token-motion 守门)。
+     --dur-fast / --dur / --ease 保留为语义别名指向新刻度,保证存量规则无缝继承。 */
+  --dur-1: 80ms;                                     /* 按压、图标微转、焦点环展开 */
+  --dur-2: 140ms;                                    /* 颜色、描边、图标填充、hover 离开 */
+  --dur-3: 220ms;                                    /* 位移:指示器滑动、展开收起、抽屉进出 */
+  --dur-4: 320ms;                                    /* 整块切换、面板/浮层出现 */
+  --dur-fade: 120ms;                                 /* 流式增量块的轻渐显(低于感知延迟阈值) */
+  --stagger-1: 24ms;                                 /* 抽屉/列表交错步进 1 */
+  --stagger-2: 48ms;                                 /* 抽屉/列表交错步进 2 */
+  --stagger-3: 72ms;                                 /* 抽屉/列表交错步进 3 */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);    /* 进入:位移、展开、面板出现 */
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);     /* 退出:收起、消失 */
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);  /* 只用于出现/回弹,永不用于退出 */
+  --dur-fast: var(--dur-2);
+  --dur: var(--dur-3);
+  --ease: var(--ease-out-expo);
+}
+
+[data-theme="light"] {
+  --canvas: #cfd9e7;
+  --bg:  #f6f8fa;
+  --bg2: #ffffff;
+  --panel:  #eaedf4;
+  --border:  #c5cedb;
+  --border-subtle: rgba(31, 35, 40, 0.09);
+  --border-hover:  #9aa6b8;
+  --border-strong: #9aa6b8;
+  --text: #1f2328;
+  --muted:  #525b65;
+  --accent: #0969da;
+  --accent2: #1a7f37;
+  --text-on-accent: #ffffff;
+  --focus-halo: rgba(9, 105, 218, 0.22);
+  --danger: #cf222e;
+  --warn: #9a6700;
+  --warn-text: #7d5400;
+  --titlebar-bg: #cfd9e7;
+  --color-scheme: light;
+  --select-arrow: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 5.5l4 4 4-4' fill='none' stroke='%23656d76' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --surface-hover: rgba(31, 35, 40, 0.08);
+  --row-hover:  #dfe6f0;
+  --row-active: #cde0f8;
+  --field:  #dfe6f0;
+  /* 亮色下的等宽代码块底色走 --bg（#f6f8fa），不复用偏蓝的输入槽色。 */
+  --code-bg: var(--bg);
+  --btn-primary-solid: #0969da;
+  --hover-bg: rgba(9, 105, 218, 0.08);
+  --active-bg: rgba(9, 105, 218, 0.14);
+  --btn-primary-bg: linear-gradient(135deg, #0969da, #0550ae);
+  --btn-primary-text: #ffffff;
+  --btn-danger-text: #ffffff;
+  --ai-user-bubble: #ddf4ff;
+  --ai-user-text: #0550ae;
+  --modal-backdrop: rgba(31, 35, 40, 0.45);
+  --modal-backdrop-stack: rgba(31, 35, 40, 0.35);
+  --modal-backdrop-palette: rgba(31, 35, 40, 0.3);
+  --card-shadow: var(--shadow-panel);
+  --menu-shadow: var(--shadow-pop);
+  --floating-shadow: var(--shadow-sm);
+  --scrollbar-thumb-hover: #afb8c1;
+  --table-divider:  rgba(31, 35, 40, 0.16);
+  --progress-track: rgba(140, 150, 165, 0.25);
+  --reasoning-track-empty: rgba(31, 35, 40, 0.12);
+  --drag-accent: rgba(9, 105, 218, 0.12);
+  --danger-hover-bg: rgba(207, 34, 46, 0.12);
+  --muted-hover-bg: rgba(101, 109, 118, 0.15);
+  /* B2 色值 token:亮色先镜像暗色的值,保证零观感变化;调色在 B4 统一做 */
+  --accent-sky: #38bdf8;
+  --knob-bg: #ffffff;
+  --scope-sys: #38bdf8;
+  --scope-hist: #818cf8;
+  --scope-draft: #34d399;
+  --ok-color:  #1a7f37;
+  --reasoning-color: #46bf72;
+  --vendor-tencent: var(--accent-sky);
+  --vendor-aliyun: #fb923c;
+  --cap-vision: #60a5fa;
+  --cap-kind: #a78bfa;
+  --cap-reasoning: #c084fc;
+  --shadow-xs: 0 1px 3px rgba(31, 35, 40, 0.12);
+  --shadow-sm: 0 2px 8px rgba(31, 35, 40, 0.1);
+  --shadow-pop: 0 10px 30px rgba(31, 35, 40, 0.12), 0 1px 3px rgba(31, 35, 40, 0.08);
+  --shadow-island: 0 3px 12px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --shadow-panel: 0 18px 48px rgba(31, 35, 40, 0.16), 0 2px 8px rgba(31, 35, 40, 0.08);
+  --shadow-popover: var(--shadow-pop);
+  --shadow-inset: inset 0 1px 2px rgba(31, 35, 40, 0.1);
+  --ring-ok: 0 0 0 3px color-mix(in srgb, var(--accent2) 10%, transparent);
+  --ring-danger: 0 0 0 3px color-mix(in srgb, var(--danger) 10%, transparent);
+  --surface-inset: rgba(0, 0, 0, 0.08);
+  --surface-inset-dim: rgba(0, 0, 0, 0.04);
+  --surface-raise: rgba(255, 255, 255, 0.22);
+  --surface-sunken: rgba(0, 0, 0, 0.22);
+  --surface-sunken-deep: rgba(0, 0, 0, 0.3);
+  --pane-dim: rgba(15, 23, 42, 0.05);
+  --sheen: rgba(9, 105, 218, 0.08);
+  --chart-grid: rgba(31, 35, 40, 0.08);
+  --particle: rgba(255, 255, 255, 0.55);
+  --particle-strong: rgba(255, 255, 255, 0.8);
+  /* B4 亮色差异层:这些值原先散落在组件段的 [data-theme="light"] 覆盖里 */
+  --surface-hover-weak: rgba(0, 0, 0, 0.05);
+  --ring-track: rgba(0, 0, 0, 0.08);
+  --shadow-overlay: var(--shadow-pop);
+  --shadow-hairline: 0 1px 2px rgba(31, 35, 40, 0.04);
+  --shadow-thumb: 0 1px 4px rgba(0, 0, 0, 0.2), 0 0 0 1px rgba(31, 35, 40, 0.25);
+  --glow-accent: 0 0 4px rgba(9, 105, 218, 0.35);
+  --glow-mem: 0 0 4px rgba(5, 150, 105, 0.35);
+  --glow-net: 0 0 4px rgba(124, 58, 237, 0.35);
+  --mem-color: #059669;
+  --net-rx-color: #0284c7;                 /* 网络下行(亮色压深) */
+  --net-tx-color:  #6d4aff;                 /* 网络上行(亮色压深) */
+  --reasoning-gradient-max: linear-gradient(90deg, #46bf72 0%, #12bf9a 22%, #00b4c4 42%, #00a3e8 64%, #0090f8 84%, #38a1ff 100%);
+  --switch-off-bg: rgba(0, 0, 0, 0.12);
+  --tab-active-bg: #ffffff;
+  --tab-active-border: #c0c8d2;
+  --tab-active-indicator: #0969da;
+  --tab-active-shadow: 0 1px 3px rgba(31, 35, 40, 0.12), 0 1px 1px rgba(31, 35, 40, 0.06);
+  --tab-inactive-bg: rgba(235, 238, 242, 0.7);
+}
+

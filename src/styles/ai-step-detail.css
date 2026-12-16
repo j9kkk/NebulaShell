@@ -1,0 +1,327 @@
+/* ── 二级详情面板：轻面板承载完整思考 / 命令输出（一级展开区本身不画卡片） ──────── */
+.ai-step-detail-panel {
+  margin: 2px 0 6px 24px; padding: 8px 10px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg2);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ai-step-detail-panel[hidden] { display: none; }
+.ai-step[data-status="error"] .ai-step-detail-panel { border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+.ai-step-detail-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--muted); }
+.ai-step-detail-meta-left {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.ai-step-detail-meta-left.is-error { color: var(--danger); font-weight: 500; }
+.ai-step-copy-btn {
+  flex: none; height: 20px; padding: 0 6px; display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent;
+  color: var(--muted); font: inherit; font-size: var(--fs-xs); cursor: pointer; white-space: nowrap;
+}
+.ai-step-copy-btn:hover { border-color: var(--accent); color: var(--text); }
+.ai-step-copy-btn.copied { border-color: var(--ok-color); color: var(--ok-color); }
+.ai-step-detail-prose {
+  font-size: var(--fs-sm); line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto;
+}
+/* 等宽输出：表格类保留列对齐（white-space: pre + 横向滚动），非表格错误日志走 .is-wrap
+   折行。容器承载底色/边框/圆角/裁剪，<pre> 只负责滚动；横向还能滑动时
+   （JS 量 scrollWidth 后在容器上打 data-scrollable）右侧叠一条 18px 淡出提示。
+   淡出必须落在容器伪元素上：直接给带边框的 <pre> 上 mask 会把右边框、圆角一起
+   透明化，透出外层卡片底色（暗色泛灰雾、亮色被抹白）。 */
+.ai-step-detail-code {
+  position: relative; min-width: 0; border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs); background: var(--code-bg); overflow: hidden;
+}
+.ai-step-detail-code::after {
+  content: ''; position: absolute; top: 0; right: 0; bottom: 0; width: 18px;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: linear-gradient(to right, transparent, var(--code-bg));
+  opacity: 0; pointer-events: none; transition: opacity var(--dur-fast) var(--ease);
+}
+.ai-step-detail-code[data-scrollable="1"]::after { opacity: 1; }
+.ai-step-detail-pre {
+  margin: 0; padding: 7px 8px;
+  background: transparent; border: 0;
+  font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45; color: var(--text);
+  white-space: pre; overflow-x: auto; overflow-y: auto; max-height: 148px;
+}
+.ai-step-detail-pre.is-wrap { white-space: pre-wrap; word-break: break-word; }
+/* 运行中的实时输出尾行：单行省略，固定高度，不参与滚动高度抖动。 */
+.ai-live-stream-tail {
+  margin: 2px 4px 4px 24px; padding: 3px 8px;
+  border-left: 2px solid var(--accent); border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: var(--surface-inset-dim);
+  font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ai-live-stream-tail[hidden] { display: none; }
+
+.ai-confirm, .ai-sudo {
+  --tier: var(--accent);
+  position: relative; display: flex; flex-direction: column; gap: 6px;
+  margin: 0 8px 8px; padding: 8px 10px; border: 1px solid var(--tier); border-radius: var(--radius-sm); outline: none;
+}
+.ai-confirm::before, .ai-sudo::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit;
+  background: var(--tier); opacity: .07; pointer-events: none;
+}
+.ai-confirm > *, .ai-sudo > * { position: relative; }
+.ai-confirm.tier-egress { --tier: var(--warn); }
+.ai-confirm.tier-danger { --tier: var(--danger); border-width: 2px; }
+.ai-confirm-head { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--tier); }
+.ai-confirm-meta { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.ai-confirm-cmd, .ai-confirm-preview pre { max-height: 160px; overflow: auto; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--bg); }
+/* 命令框本身可编辑(改完直接点「执行」):平时只有底色,悬停才浮出 1px 描边,
+   聚焦仍由全局焦点规范画 accent 描边 + 柔光 —— 这里不写 :focus。 */
+textarea.ai-confirm-cmd {
+  display: block; box-sizing: border-box; width: 100%; min-height: 34px;
+  border: 1px solid transparent; resize: none;
+}
+textarea.ai-confirm-cmd:hover { border-color: var(--border); }
+/* 批量确认卡的命令框只读（同一命令多机执行）：不给悬停描边，光标也说明不可编辑。 */
+textarea.ai-confirm-cmd[readonly] { cursor: default; }
+textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
+.ai-confirm-reasons { margin: 0; padding-left: 18px; color: var(--tier); }
+.ai-confirm-preview-title { margin-bottom: 4px; color: var(--muted); }
+.ai-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ai-confirm-actions .btn { --ctl-h: 26px; padding: 0 10px; font-size: var(--fs-sm); }
+/* 图标靠左:图标不参与收缩,与文字之间的间距用 .btn 自带的 6px gap */
+.ai-confirm-actions .btn > svg { flex: none; }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.ghost:hover { color: var(--text); border-color: var(--border); }
+.ai-confirm-input {
+  box-sizing: border-box; width: 100%; padding: 5px 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--text);
+  font: var(--fs-sm)/1.45 var(--font-mono);
+}
+.ai-confirm-actions .ai-confirm-input, .ai-sudo-row .ai-confirm-input { flex: 1 1 160px; width: auto; }
+.ai-sudo-row { display: flex; align-items: center; gap: 8px; }
+.ai-sudo-remember { white-space: nowrap; }
+.ai-sudo-remember .switch-label { font-size: var(--fs-sm); color: var(--muted); }
+.ai-sudo-error { color: var(--danger); }
+.ai-sudo-hint { font-size: var(--fs-xs); color: var(--muted); }
+/* 「总是允许」按钮的站点可能很长：允许换行，不撑破确认卡 */
+.ai-confirm-actions .btn.ai-confirm-allow { height: auto; min-height: 26px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.ai-confirm-hint { font-size: var(--fs-xs); color: var(--muted); }
+.ai-confirm-targets { font-size: var(--fs-xs); color: var(--muted); overflow-wrap: anywhere; }
+
+/* ---- D2-4 edit_file：Diff 审阅卡 + 落定态撤销条 ----
+   步骤头 26px 高、单行不折：图标不收缩，目录可省略，文件名必须完整（中间省略）。
+   红删绿增只给内容行上色，行号列保持中性，亮色主题改走 --bg2 保清透对比。 */
+.ai-step-head { flex-wrap: nowrap; }
+/* Diff 卡等待确认时把这一行的图标点亮：过程区没有卡片边框，只能靠图标给焦点。 */
+.ai-step[data-confirm="true"] .ai-step-icon { color: var(--warn); }
+
+/* 标题行严格 nowrap（帧 09 硬约束）：左侧文件图标 flex-shrink:0、标题省略，
+   徽标（prod / root / @host）另起一行，任一宽度下都不会出现「图标孤立占首行、标题掉第二行」。 */
+.ai-confirm-diff .ai-confirm-head { flex-wrap: nowrap; align-items: center; }
+.ai-confirm-diff .ai-confirm-head > svg { flex: none; }
+.ai-confirm-diff .ai-confirm-title {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-confirm-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.ai-confirm-badges > * { flex: none; }
+/* 元信息按「标签 + 值」成对换行，不用独立 `·` 分隔符：窄宽下不会留下孤零零一个点 */
+.ai-confirm-diff .ai-confirm-meta { font-size: var(--fs-xs); flex-wrap: wrap; gap: 2px 12px; }
+.ai-diff-meta-item { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
+.ai-diff-meta-label { flex: none; }
+.ai-diff-meta-value { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.ai-confirm-meta-sha { gap: 6px; color: var(--muted); }
+.ai-diff-meta-hash { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--text); }
+.ai-diff-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--field);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+/* 360px 下要把宽度让给代码：卡片左右内/外边距各收 2px，行号列收窄 —— 常规 4 空格缩进的
+   配置行（如 worker_connections 1024;）在 360px 能完整读到行尾分号。 */
+.ai-confirm-diff { padding-left: 8px; padding-right: 8px; margin-left: 6px; margin-right: 6px; }
+/* 长配置行在 360/260px 下必须看得出「可横滚」：滚动条 + 右缘渐隐提示（滚到末尾渐隐消失） */
+.ai-diff-box::-webkit-scrollbar { height: 8px; width: 8px; }
+.ai-diff-box::-webkit-scrollbar-track { background: color-mix(in srgb, var(--muted) 14%, transparent); }
+.ai-diff-box::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 55%, transparent); border-radius: var(--radius-xs); }
+.ai-diff-wrap { position: relative; }
+/* 右缘渐隐 + 一个「›」指示还有内容；滚到末尾两者一起消失（is-scrollable 由 JS 维护） */
+.ai-diff-wrap::before {
+  content: ''; position: absolute; top: 1px; right: 1px; bottom: 1px; width: 26px;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: linear-gradient(to right, transparent, var(--field) 62%);
+  opacity: 0; pointer-events: none;
+}
+.ai-diff-wrap::after {
+  content: '›'; position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  font-size: var(--fs-sm); line-height: 1; color: var(--muted);
+  opacity: 0; pointer-events: none;
+}
+.ai-diff-wrap.is-scrollable::before, .ai-diff-wrap.is-scrollable::after { opacity: 1; }
+[data-theme="light"] .ai-diff-wrap::before { background: linear-gradient(to right, transparent, var(--bg2) 62%); }
+.diff-line { display: flex; padding: 0 4px; white-space: pre; }
+.diff-ln {
+  width: 26px; flex: none; text-align: right; padding-right: 4px;
+  color: var(--muted); opacity: .72; user-select: none;
+}
+.diff-code { flex: none; min-width: 0; }
+.diff-line.del { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.diff-line.add { background: color-mix(in srgb, var(--accent2) 14%, transparent); color: var(--accent2); }
+.ai-rollback-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border-top: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--accent2) 6%, transparent);
+  font-size: var(--fs-xs);
+}
+.ai-rollback-bar.rolled { background: color-mix(in srgb, var(--ok-color) 6%, transparent); }
+.ai-rollback-note { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.ai-rollback-note code, .ai-rollback-sha { font-family: var(--font-mono); color: var(--text); }
+.ai-rollback-note.bad { color: var(--danger); }
+.ai-rollback-bar .btn { flex: none; white-space: nowrap; }
+/* 亮色主题：Diff 底色回到纯白 --bg2（不发灰），删除/新增行用 11% 色调 + 加深文字保对比 */
+[data-theme="light"] .ai-diff-box { background: var(--bg2); }
+[data-theme="light"] .diff-ln { opacity: .88; }
+[data-theme="light"] .diff-line.del {
+  background: color-mix(in srgb, var(--danger) 11%, var(--bg2));
+  color: color-mix(in srgb, var(--danger) 92%, var(--text));
+}
+[data-theme="light"] .diff-line.add {
+  background: color-mix(in srgb, var(--accent2) 11%, var(--bg2));
+  color: color-mix(in srgb, var(--accent2) 92%, var(--text));
+}
+
+
+/* 上下文压缩提示行:历史被改写的动作注记,不属于任何一轮问答。
+   低调、无气泡、与消息同一左缘,滚动时随信息流一起移动。 */
+.ai-compact-notice {
+  flex-shrink: 0; align-self: flex-start;
+  display: flex; align-items: center; gap: 6px;
+  max-width: calc(92% - 32px); margin-left: 32px; padding: 2px 0;
+  color: var(--muted); font-size: var(--fs-xs); line-height: 1.5;
+}
+.ai-compact-notice svg { flex: none; }
+.ai-compact-notice[data-state="done"] { color: var(--accent2, var(--accent)); }
+.ai-compact-notice span { min-width: 0; }
+
+/* ============================================================================
+   2 行统一回合头（SPEC §2.1）：Logo 置顶 + 元信息行 + 去框作用域
+   ============================================================================ */
+.ai-turn-group {
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 4px;
+  width: 100%; min-width: 0;
+}
+.ai-turn-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ai-turn-head .ai-meta { margin-bottom: 0; align-items: flex-start; min-height: 24px; opacity: 1; }
+.ai-turn-head .ai-meta-text { padding-top: 4px; line-height: 1.35; }
+.ai-turn-head .ai-copy { margin-top: 2px; }
+/* 元信息分段：时间/模型/思考档位/tokens 各为 nowrap 原子段，整段折行不拆字段 */
+.ai-meta-text { flex: 1 1 auto; min-width: 0; overflow-wrap: normal; }
+.ai-meta-seg {
+  display: inline-block; max-width: 100%; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; vertical-align: top;
+}
+.ai-turn-group:hover .ai-copy, .ai-copy.always-visible { opacity: 1; }
+
+/* 第 2 行：32px 左对齐（24px Logo + 8px gap），折叠入口 + 去框作用域 */
+.ai-turn-subhead {
+  position: relative;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0;
+  padding-left: 32px; min-width: 0;
+  font-size: var(--fs-sm); line-height: 1.45; color: var(--muted);
+}
+.ai-turn-fold-head {
+  display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; max-width: 100%;
+  height: 22px; padding: 0 4px 0 0;
+  background: transparent; border: 0; border-radius: var(--radius-xs);
+  color: var(--muted); font: inherit; font-size: var(--fs-sm); font-weight: 400; line-height: 1.4;
+  cursor: pointer; user-select: none; white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease);
+}
+.ai-turn-fold-head:hover { color: var(--text); }
+.ai-turn-fold-label { flex: none; white-space: nowrap; }
+.ai-turn-fold-fail { flex: none; color: var(--danger); font-weight: 500; white-space: nowrap; }
+.ai-turn-fold-chev {
+  flex: none; width: 12px; height: 12px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); opacity: .78; transition: transform var(--dur-fast) var(--ease);
+}
+.ai-turn-fold-chev svg { width: 12px; height: 12px; }
+.ai-turn-fold-head[aria-expanded="true"] .ai-turn-fold-chev { transform: rotate(90deg); }
+
+/* 正常 target-scope：去框去底，融入第 2 行；异常通知仍保留带框 .ai-notice */
+.ai-turn-scope {
+  display: inline-flex; align-items: center; gap: 4px;
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  font-size: var(--fs-xs); color: var(--muted); line-height: 1.4;
+  background: transparent; border: none; padding: 0;
+  border-radius: var(--radius-xs);
+}
+.ai-turn-fold-head + .ai-turn-scope::before {
+  content: '·'; margin: 0 6px 0 2px; color: var(--muted); opacity: 0.7; flex: none;
+}
+.ai-turn-scope-ico { flex: none; display: inline-flex; align-items: center; color: var(--warn); }
+.ai-turn-scope-ico svg { width: 11px; height: 11px; }
+.ai-turn-scope-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-turn-scope[data-multi="true"] { cursor: help; }
+/* 提示浮层以第 2 行为定位上下文：left:32px 对齐文本列，宽度按容器内收，
+   窄栏/折叠头在前时都不会向左或向右越出 #ai-messages 被裁剪。 */
+.ai-turn-scope-tip {
+  position: absolute; left: 32px; right: auto; top: calc(100% + 4px); z-index: var(--z-tooltip);
+  min-width: 180px; max-width: min(260px, calc(100% - 32px)); padding: 6px 8px;
+  border-radius: var(--radius-xs); border: 1px solid var(--border-hover);
+  background: var(--titlebar-bg); color: var(--text); box-shadow: var(--shadow-pop);
+  font-size: var(--fs-xs); line-height: 1.45; white-space: normal;
+  opacity: 0; pointer-events: none;
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.ai-turn-scope-tip[hidden] { display: none; }
+.ai-turn-scope[data-multi="true"]:hover .ai-turn-scope-tip,
+.ai-turn-scope[data-multi="true"]:focus-within .ai-turn-scope-tip { opacity: 1; pointer-events: auto; }
+
+/* 轻量中间说明行（替代执行中重型气泡）：2px accent 竖条 + 单行正文 */
+.ai-live-note {
+  display: flex; align-items: flex-start; gap: 6px;
+  padding: 4px 6px 4px 4px; margin: 2px 0;
+  font-size: var(--fs-sm); line-height: 1.5; color: var(--text);
+  border-radius: var(--radius-xs); min-width: 0;
+}
+.ai-live-note-bar {
+  flex: none; width: 2px; align-self: stretch; min-height: 14px; margin: 2px 5.5px;
+  border-radius: var(--radius-pill); background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.ai-live-note-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.ai-live-note-text code {
+  font-family: var(--font-mono); font-size: var(--fs-xs);
+  background: var(--bg); border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs); padding: 0 4px;
+}
+
+/* 完成态折叠区（与执行中视窗共用同一 .ai-step-list 节点） */
+.ai-turn-fold-body {
+  display: flex; flex-direction: column; gap: 4px;
+  margin-left: 32px; margin-top: 2px; padding: 6px 0;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+.ai-turn-fold-body[hidden] { display: none; }
+.ai-turn-fold-body .ai-step,
+.ai-turn-fold-body .ai-step-list { width: auto; max-width: none; margin-left: 0; align-self: stretch; }
+.ai-turn-fold-body .ai-step > .ai-step-row,
+.ai-turn-fold-body .ai-step > .ai-step-detail-panel,
+.ai-turn-fold-body .ai-step > .ai-step-err { margin-left: 0; }
+.ai-turn-summary-row {
+  display: flex; align-items: center; gap: 6px;
+  height: 22px; min-height: 22px; padding: 0 4px;
+  color: var(--muted); font-size: var(--fs-sm); line-height: 1.4;
+}
+.ai-turn-summary-icon { flex: none; width: 13px; height: 13px; display: inline-flex; align-items: center; justify-content: center; }
+.ai-turn-summary-icon svg { width: 13px; height: 13px; }
+.ai-turn-summary-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-turn-summary-text .is-fail-txt { color: var(--danger); font-weight: 500; }
+.ai-turn-summary-time {
+  flex: none; color: var(--muted); opacity: .78;
+  font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.ai-turn-conclusion { padding-left: 32px; min-width: 0; }
+.ai-turn-conclusion .ai-msg { max-width: 100%; }

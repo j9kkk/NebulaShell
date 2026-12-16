@@ -1,0 +1,57 @@
+/* 纵向:顶层 #titlebar 在上,#app 承载画布底板(--canvas)与三块浮岛。
+   列缝只有一个来源:两条 .resizer 各占 6px 槽位,#app 自身 gap 为 0、面板不带横向
+   margin —— 此前 gap 8px 会在 0 宽把手两侧各算一次,再叠面板 8px margin,
+   实际列缝成了 8+8+8=24px,且关右栏时右缘比左缘多 8px。外框四周统一 6px(顶部贴标题栏 4px)。 */
+body { display: flex; flex-direction: column; }
+#app {
+  display: flex; flex: 1 1 auto; min-height: 0;
+  position: relative;
+  background: var(--canvas);
+  padding: 4px 6px 6px;
+  gap: 0;
+}
+
+/* 面板边界拖拽把手 = 两块浮岛之间唯一的 6px 缝。
+   热区左右各外扩 3px(共 12px);三态:
+     静止  中央 2×24 微胶囊(28% muted),只提示"这里能拖"
+     悬停  全高 1px 首尾渐隐导轨 + 胶囊伸到 3×40 点亮 accent + 柔光
+     拖动  导轨加粗到 2px + 胶囊拉长到 3×56 + 更强光晕
+   导轨上下各让 12px,避开浮岛 10px 圆角。 */
+.resizer {
+  flex: 0 0 6px; width: 6px; position: relative; z-index: var(--z-local);
+  cursor: col-resize; touch-action: none; user-select: none;
+}
+.resizer::after {
+  content: ''; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px;
+}
+.resizer::before {
+  content: ''; position: absolute; top: 12px; bottom: 12px; left: 50%; width: 1px;
+  transform: translateX(-50%);
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 45%, transparent) 18%, color-mix(in srgb, var(--accent) 45%, transparent) 82%, transparent 100%);
+  opacity: 0; pointer-events: none;
+  transition: opacity var(--dur-2) var(--ease-out-expo), width var(--dur-2) var(--ease-out-expo);
+}
+.resizer-grip {
+  position: absolute; left: 50%; top: 50%; width: 2px; height: 24px;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--muted) 28%, transparent);
+  pointer-events: none;
+  transition: width var(--dur-2) var(--ease-out-expo), height var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo), box-shadow var(--dur-2) var(--ease-out-expo);
+}
+.resizer:hover::before { opacity: 1; }
+.resizer:hover .resizer-grip {
+  width: 3px; height: 40px; background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.resizer.dragging::before {
+  opacity: 1; width: 2px;
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 78%, transparent) 18%, color-mix(in srgb, var(--accent) 78%, transparent) 82%, transparent 100%);
+}
+.resizer.dragging .resizer-grip {
+  width: 3px; height: 56px; background: var(--accent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 60%, transparent);
+}
+body.resizing { cursor: col-resize; user-select: none; }
+body.resizing iframe, body.resizing xterm { pointer-events: none; }
+

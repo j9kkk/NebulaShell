@@ -1,0 +1,328 @@
+/* AI 面板浮岛(D1):靠 --canvas → --panel 表面台阶 + --shadow-island + 8px 左缝隙分层,
+   不再画通栏左侧描边;与主区之间的 6px 缝由 #ai-resizer 承担。展开/收起做宽度过渡;visibility 一并过渡是关键:
+   收起时面板在整个动画期间保持可见,展开时立即可见。overflow:hidden 裁掉过渡期间的挤动。 */
+#ai-panel {
+  width: 360px; min-width: 260px; max-width: 60vw; flex-shrink: 0; min-height: 0;
+  background: var(--panel);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-island);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  transition: width var(--dur-4) var(--ease-out-expo), min-width var(--dur-4) var(--ease-out-expo), visibility var(--dur-4) var(--ease-out-expo);
+}
+/* 展开时内部区块方向性滑入 + 轻量交错(24ms);收起时快退且零延迟,拖拽调宽时禁用过渡 */
+#ai-panel > .ai-header,
+#ai-panel > .rp-pages {
+  transition: transform var(--dur-4) var(--ease-out-expo), opacity var(--dur-3) var(--ease-out-expo);
+}
+#ai-panel > .rp-pages { transition-delay: var(--stagger-1); }
+/* 收起态仍留在布局里(宽度压到 0 + visibility:hidden),宽度过渡才能双向生效,
+   因此显式覆盖 .hidden 的 display:none !important(width 需 !important 压过拖拽写入的内联宽)。 */
+#ai-panel.hidden {
+  display: flex !important;
+  width: 0 !important; min-width: 0 !important;
+  box-shadow: none;
+  visibility: hidden;
+  transition: width var(--dur-3) var(--ease-in-out), min-width var(--dur-3) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
+}
+#ai-panel.hidden > .ai-header,
+#ai-panel.hidden > .rp-pages {
+  transform: translateX(14px);
+  opacity: 0;
+  transition: transform var(--dur-2) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out);
+  transition-delay: 0s;
+}
+/* 980px 窄宽覆盖模式(E3):由 right-panel.js matchMedia('(max-width: 1100px)') 切换,
+   抽屉改为浮层滑入,不占用 flex 文档流,保护主终端可视宽度。 */
+body.rp-overlay #ai-resizer { display: none !important; }
+body.rp-overlay #ai-panel {
+  position: absolute; top: 4px; right: 6px; bottom: 6px; z-index: var(--z-drawer-overlay);
+  width: 340px; min-width: 280px; max-width: calc(100vw - 56px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-panel);
+  transform: translateX(0); opacity: 1;
+  transition: transform var(--dur-4) var(--ease-out-expo), opacity var(--dur-3) var(--ease-out-expo), visibility var(--dur-4) var(--ease-out-expo);
+}
+body.rp-overlay #ai-panel.hidden {
+  width: 340px !important; min-width: 280px !important;
+  transform: translateX(calc(100% + 16px));
+  opacity: 0; pointer-events: none; visibility: hidden;
+  transition: transform var(--dur-3) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
+}
+body.rp-overlay #ai-panel.hidden > .ai-header,
+body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
+/* 头部:页签(AI 助手 / 监控) + 当前页动作 + 关闭。
+   高度 = 左侧 #tabbar 的 --tabbar-h,内边距上下对称,两条底部分隔线横向对齐。 */
+.ai-header {
+  display: flex; flex: none; align-items: center; gap: 4px;
+  height: var(--tabbar-h); padding: 0 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ai-header .btn { flex: none; }
+.ai-header .spacer { flex: 1 1 0; min-width: 0; }
+/* 方案 2：顶栏不再有 AI 业务钮（全量收进 28px 会话条 + 抽屉），
+   .rp-head-acts / .rp-head-sep 已随旧 4 钮顶栏一起删除，不再保留占位样式。 */
+.rp-close-btn { color: var(--muted); }
+.rp-close-btn:hover { color: var(--text); }
+/* 28px 轻次级会话标题条(AI 页内,顶栏不再挂业务钮):
+   左=当前会话标题(点开历史抽屉) + 轻计数 + 后台生成/未读点;右=新建。
+   抽屉展开时由 #ai-drawer 的 inset:0 整面覆盖,不会出现双头。 */
+.ai-thread-subbar {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ai-thread-subbar .spacer { flex: 1 1 0; min-width: 0; }
+.ai-subbar-toggle {
+  position: relative; display: inline-flex; align-items: center; gap: 5px;
+  min-width: 0; max-width: 100%; height: 22px; padding: 0 6px;
+  border: none; border-radius: var(--radius-xs);
+  background: transparent; color: var(--text); cursor: pointer;
+  font-family: inherit; font-size: var(--fs-xs); font-weight: 600;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.ai-subbar-toggle:hover { background: var(--hover-bg); }
+.ai-subbar-toggle.active { background: var(--active-bg); color: var(--accent); }
+.ai-subbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-subbar-caret { flex: none; display: inline-flex; color: var(--muted); }
+.ai-subbar-caret svg { width: 11px; height: 11px; }
+.ai-subbar-new {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; border: none; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.ai-subbar-new:hover { background: var(--hover-bg); color: var(--accent); }
+.ai-subbar-new svg { width: 14px; height: 14px; }
+/* 标题条里的计数与圆点走行内排布(不是按钮角标):优先级高于 .ai-drawer-toggle 的绝对定位规则 */
+.ai-thread-subbar .ai-drawer-toggle .ai-thread-dot {
+  position: static; display: none; flex: none;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+}
+.ai-thread-subbar .ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: pulse 1s infinite; }
+.ai-thread-subbar .ai-drawer-toggle.has-unread .ai-thread-dot { display: block; }
+.ai-thread-subbar .ai-drawer-toggle .ai-thread-count-badge {
+  position: static; display: none; flex: none;
+  height: auto; min-width: 0; line-height: 14px; padding: 0 4px;
+}
+.ai-thread-subbar .ai-drawer-toggle .ai-thread-count-badge.visible { display: inline-block; }
+/* 极窄（260px 面板）防碰撞：标题自己单行省略，计数徽章与 ▾ 必须保留
+   （它们是在 260px 里判断「有几个会话/能不能展开」的唯一线索）；
+   右侧 [＋] 固定 22px 不被挤压。 */
+.ai-thread-subbar { container-type: inline-size; container-name: subbar; }
+.ai-thread-subbar .ai-drawer-toggle { flex: 0 1 auto; min-width: 0; }
+@container subbar (max-width: 308px) {
+  .ai-thread-subbar .ai-subbar-toggle { gap: 3px; padding: 0 4px; }
+  .ai-thread-subbar .ai-subbar-title { min-width: 24px; }
+}
+.ai-drawer-toggle { position: relative; }
+.ai-drawer-toggle.active { background: var(--active-bg); color: var(--accent); }
+.ai-drawer-toggle .ai-thread-dot {
+  display: none; position: absolute; top: 2px; left: 2px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent); pointer-events: none;
+}
+.ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: pulse 1s infinite; }
+.ai-drawer-toggle.has-unread .ai-thread-dot { display: block; }
+.ai-thread-count-badge {
+  display: none; position: absolute; top: 0; right: 0;
+  font-size: var(--fs-2xs); font-weight: 600; line-height: 12px;
+  padding: 0 4px; min-width: 12px; height: 12px; border-radius: var(--radius-xs);
+  background: var(--accent); color: var(--text-on-accent);
+  text-align: center; box-sizing: border-box; pointer-events: none;
+}
+.ai-thread-count-badge.visible { display: block; }
+
+/* 会话管理抽屉(相对 #rp-ai 定位,覆盖 AI 页主体但不遮挡顶部页签栏) */
+.ai-drawer {
+  position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: var(--z-panel-drawer);
+  background: var(--panel); display: flex; flex-direction: column; overflow: hidden;
+  box-shadow: var(--floating-shadow);
+}
+.ai-drawer:not(.hidden) {
+  animation: drawer-in-right var(--dur-3) var(--ease-out-expo) both;
+}
+.ai-drawer.hidden { display: none !important; }
+.ai-drawer-head {
+  display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle); background: var(--bg2); flex: none;
+}
+.ai-drawer-title { font-size: var(--fs-md); font-weight: 600; color: var(--text); }
+.ai-drawer-head .spacer { flex: 1; }
+.ai-drawer-search-row { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); flex: none; }
+.ai-drawer-search-row .inp { width: 100%; box-sizing: border-box; font-size: var(--fs-sm); }
+.ai-drawer-list {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 6px 6px 10px;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.ai-drawer-empty {
+  text-align: center; padding: 32px 12px; font-size: var(--fs-sm); color: var(--muted);
+}
+/* 四段轻分组头:只是文本标签,不抢行/不提按钮 */
+.ai-drawer-group-title {
+  padding: 8px 8px 3px; font-size: var(--fs-2xs); font-weight: 600;
+  color: var(--muted); letter-spacing: 0.02em; user-select: none;
+}
+.ai-drawer-group-title:first-child { padding-top: 3px; }
+/* 无外框紧凑行:常态 0 颗按钮;悬浮/聚焦才露右侧一颗 ⋯;活动行靠
+   --active-bg + 左侧 2px 竖条标识,不再画卡片边框。 */
+.ai-drawer-row {
+  position: relative; display: flex; align-items: flex-start; gap: 7px;
+  padding: 7px 8px; border-radius: var(--radius-sm); cursor: pointer;
+  border-left: 2px solid transparent;
+  transition: background var(--dur-fast) var(--ease);
+}
+.ai-drawer-row:hover { background: var(--hover-bg); }
+.ai-drawer-row.active { background: var(--active-bg); border-left-color: var(--accent); }
+.ai-drawer-row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ai-drawer-row-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.ai-drawer-pin { color: var(--accent); flex: none; display: inline-flex; align-items: center; }
+.ai-drawer-row-title {
+  flex: 1; min-width: 0; font-size: var(--fs-sm); font-weight: 500; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-drawer-row.active .ai-drawer-row-title { color: var(--accent); font-weight: 600; }
+.ai-drawer-host-tag {
+  flex: none; max-width: 112px; display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 5px; border-radius: var(--radius-xs);
+  background: var(--surface-hover); color: var(--muted);
+  font-size: var(--fs-2xs); white-space: nowrap; overflow: hidden;
+}
+.ai-drawer-host-tag .dot { flex: none; width: 5px; height: 5px; border-radius: 50%; }
+.ai-drawer-host-tag .dot.connected { background: var(--ok-color); }
+.ai-drawer-host-tag .dot.warn { background: var(--warn); }
+.ai-drawer-host-tag .dot.idle { background: var(--muted); }
+.ai-drawer-host-tag .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ai-drawer-row-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-height: 20px; font-size: var(--fs-2xs); color: var(--muted);
+}
+.ai-drawer-row-meta-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-drawer-row-more {
+  opacity: 0; visibility: hidden; pointer-events: none; flex: none;
+  width: 22px; height: 20px; padding: 0; border: none; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.ai-drawer-row:hover .ai-drawer-row-more,
+.ai-drawer-row:focus-within .ai-drawer-row-more,
+.ai-drawer-row.menu-open .ai-drawer-row-more {
+  opacity: 1; visibility: visible; pointer-events: auto;
+}
+.ai-drawer-row-more:hover, .ai-drawer-row.menu-open .ai-drawer-row-more {
+  background: var(--hover-bg); color: var(--text);
+}
+/* 抽屉头:← 返回 + 标题 + 轻计数 + ⋯ 更多(2 钮) */
+.ai-drawer-count {
+  font-size: var(--fs-2xs); font-weight: 600; color: var(--muted);
+  padding: 1px 5px; border-radius: var(--radius-pill);
+  background: var(--surface-hover); flex: none; user-select: none;
+}
+.ai-drawer-back { color: var(--muted); }
+.ai-drawer-back:hover { color: var(--text); }
+.ai-drawer-more.active { background: var(--active-bg); color: var(--accent); }
+/* ── P1 历史抽屉：单行搜索 + 内嵌漏斗 + 行内重命名 + 批量管理 ───────────── */
+.ai-drawer-search-row { position: relative; display: flex; align-items: center; gap: 6px; }
+.ai-drawer-search-ico {
+  position: absolute; left: 20px; display: inline-flex; color: var(--muted);
+  pointer-events: none;
+}
+.ai-drawer-search-ico svg { width: 13px; height: 13px; }
+.ai-drawer-search-row .inp { flex: 1 1 auto; min-width: 0; padding-left: 28px; }
+.ai-drawer-filter {
+  flex: none; width: 24px; height: 24px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.ai-drawer-filter svg { width: 13px; height: 13px; }
+.ai-drawer-filter:hover { background: var(--hover-bg); color: var(--text); }
+/* 漏斗激活（非「全部」）：图标转 --accent，与过滤标签同色呼应 */
+.ai-drawer-filter.active { color: var(--accent); background: var(--active-bg); border-color: var(--border-subtle); }
+.ai-drawer-filter-chip { display: flex; flex: none; padding: 6px 12px 0; }
+.ai-drawer-filter-chip.hidden { display: none; }
+.ai-drawer-filter-tag {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 20px; padding: 0 5px 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--surface-hover); color: var(--accent);
+  font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
+  cursor: pointer;
+}
+.ai-drawer-filter-tag:hover { border-color: var(--accent); background: var(--hover-bg); }
+.ai-drawer-filter-tag svg { width: 11px; height: 11px; }
+.ai-drawer-filter-tag-lbl {
+  max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 命中片段：1 行省略，命中词用 <mark> 提亮（不抢行高） */
+.ai-drawer-row-snippet {
+  font-size: var(--fs-2xs); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-drawer-row-snippet mark { background: transparent; color: var(--accent); font-weight: 600; }
+/* 行内就地重命名：输入框直接顶掉标题行，Enter 保存 / Esc 取消 */
+.ai-drawer-rename-inp {
+  width: 100%; box-sizing: border-box; height: 22px; padding: 0 6px;
+  border: 1px solid var(--accent); border-radius: var(--radius-xs);
+  background: var(--field); color: var(--text);
+  font-family: var(--font-ui); font-size: var(--fs-sm);
+}
+.ai-drawer-row-check { flex: none; margin: 2px 0 0; }
+/* 批量管理底栏：贴抽屉底部浮现，与顶部居中的撤销 Toast 天然不重叠 */
+.ai-batch-bar {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  height: 40px; padding: 0 10px;
+  border-top: 1px solid var(--border-subtle); background: var(--bg2);
+  animation: ai-batch-in var(--dur-2) var(--ease-out-expo) both;
+}
+.ai-batch-bar.hidden { display: none; }
+.ai-batch-count { font-size: var(--fs-xs); color: var(--muted); }
+.ai-batch-act {
+  flex: none; height: 24px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: transparent; color: var(--text);
+  font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
+  cursor: pointer;
+}
+.ai-batch-act:hover:not(:disabled) { background: var(--hover-bg); border-color: var(--border-hover); }
+.ai-batch-act.danger { color: var(--danger); }
+.ai-batch-act.danger:hover:not(:disabled) { border-color: var(--danger); }
+.ai-batch-act:disabled { opacity: 0.5; cursor: not-allowed; }
+@keyframes ai-batch-in { from { opacity: 0; transform: translateY(6px); } }
+/* 右侧上下文抽屉页签(E3:AI 助手 / 监控):极窄面板(<280px)退回纯图标 */
+.ai-header { container-type: inline-size; }
+.rp-tabs { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.rp-tab {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  height: 26px; padding: 0 9px; border: 1px solid transparent; border-radius: var(--radius-sm);
+  background: none; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo), border-color var(--dur-2) var(--ease-out-expo);
+}
+.rp-tab .mi { display: inline-flex; width: 13px; }
+.rp-tab svg { width: 13px; height: 13px; }
+.rp-tab:hover { color: var(--text); background: var(--hover-bg); }
+.rp-tab[aria-selected="true"] {
+  color: var(--text); background: var(--active-bg);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  font-weight: 600;
+}
+.rp-tab-dot {
+  width: 7px; height: 7px; border-radius: var(--radius-pill); flex: none;
+  background: var(--muted);
+}
+.rp-tab-dot[data-state="connected"] { background: var(--ok-color); }
+.rp-tab-dot[data-state="connecting"] { background: var(--warn); }
+.rp-tab-dot[data-state="disconnected"] { background: var(--danger); }
+/* 方案 2：顶栏只剩页签 + 关闭钮，页签文案在 260px 极窄面板里也不能藏起来
+   （SPEC §二 L44）。只有真的窄到放不下图标+两字以下时才退回纯图标。 */
+@container (max-width: 210px) { .rp-tab .rp-tab-lbl { display: none; } .rp-tab { padding: 0 7px; } }
+/* 页签页叠在同一格:非活动页只是不可见(visibility 而非 display:none),
+   滚动位置、过滤词、输入草稿原样保留,也不打断隐藏期间 AI 回复的贴底跟随。
+   子元素可能自设 visibility:visible(如"回到底部"按钮),一并压住。 */
+.rp-pages { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.rp-page { grid-area: 1 / 1; position: relative; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.rp-page:not(.active), .rp-page:not(.active) * { visibility: hidden !important; pointer-events: none !important; }
+.rp-toolbar { --ctl-h: 26px; flex: none; display: flex; gap: 6px; padding: 10px 12px 6px; }
+.rp-toolbar .inp { flex: 1; min-width: 0; font-size: var(--fs-sm); }
+.rp-list { flex: 1; min-height: 0; overflow: auto; padding: 4px 8px 8px; }
+#snippet-list { padding-top: 10px; }
+

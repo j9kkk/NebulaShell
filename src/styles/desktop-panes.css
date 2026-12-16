@@ -1,0 +1,373 @@
+/* ─────────── 远程桌面(RDP)窗格 ───────────
+   .pane-toolbar 与文件分屏不同:RDP 画布是满格内容,工具条按全局规则悬浮在
+   右上角(多窗格时才出现,单窗格整条隐匿)。画布本身铺满窗格,不留内边距。 */
+.term-pane.rdp-pane,
+.term-pane.vnc-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  background: var(--field);
+}
+/* 标题行:高度与标签栏一致(--tabbar-h),✕⤢ 落在行尾;不覆盖远端画面 */
+:is(.rdp-bar, .vnc-bar) {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: var(--tabbar-h);
+  padding: 0 8px 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+:is(.rdp-bar-title, .vnc-bar-title) {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+:is(.rdp-bar-addr, .vnc-bar-addr) {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+:is(.rdp-bar-state, .vnc-bar-state) {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="connected"] { color: var(--accent2); }
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="connecting"],
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="cert"] { color: var(--warn); }
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="down"] { color: var(--danger); }
+:is(.rdp-bar, .vnc-bar) .pane-toolbar { position: static; flex: none; margin-left: auto; gap: 4px; pointer-events: auto; }
+:is(.rdp-bar, .vnc-bar) .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
+:is(.rdp-surface, .vnc-surface) {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  outline: none;
+  overflow: hidden;
+  cursor: default;
+}
+:is(.rdp-surface, .vnc-surface):focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
+:is(.rdp-canvas, .vnc-canvas) { display: block; width: 100%; height: 100%; }
+/* 光标由前端画:remote = 用服务端下发的形状(--rdp-cursor 由 JS 以 PNG dataURL 写入),
+   local = 系统箭头,hidden = 不显示。三个图层都吃同一个变量,免得叠出双鼠标。 */
+:is(.rdp-surface, .vnc-surface)[data-pointer],
+:is(.rdp-surface, .vnc-surface)[data-pointer] :is(.rdp-canvas, .vnc-canvas),
+:is(.rdp-surface, .vnc-surface)[data-pointer] :is(.rdp-overlay, .vnc-overlay) { cursor: var(--rdp-cursor, auto); }
+/* 浮层只盖画面,不吃键鼠事件;卡片自己再收回事件 */
+:is(.rdp-overlay, .vnc-overlay) {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--modal-backdrop);
+  pointer-events: none;
+}
+:is(.rdp-overlay, .vnc-overlay):not([data-state="connected"]) { display: flex; }
+:is(.rdp-overlay, .vnc-overlay)[data-state="connecting"] { background: var(--modal-backdrop-stack); }
+
+:is(.rdp-card, .vnc-card) {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  width: min(520px, 100%);
+  padding: 18px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--card-shadow);
+}
+:is(.rdp-card-title, .vnc-card-title) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+:is(.rdp-card-title, .vnc-card-title) svg { flex: none; width: 16px; height: 16px; color: var(--warn); }
+:is(.rdp-card-sub, .vnc-card-sub) { font-size: var(--fs-sm); color: var(--muted); }
+:is(.rdp-chain, .vnc-chain) {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  padding: 6px 8px;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rdp-fp-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rdp-fp-row .rdp-fp { flex: 1 1 auto; min-width: 0; }
+.rdp-fp-row .rdp-fp-copy { --ctl-h: 28px; color: var(--muted); }
+.rdp-fp-row .rdp-fp-copy:hover { color: var(--text); }
+.rdp-fp {
+  font-size: var(--fs-xs);
+  color: var(--text);
+  padding: 8px 10px;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  /* 指纹按 16 字节一行折成固定两行(见 rdp.js fingerprintRows):单行 71 字符在
+     缺等宽字体的环境里会涨到近 700px 被截断,固定分行才能保证 32 字节始终可核对。
+     行数固定 = 高度固定,卡片不会因字体差异跳高。 */
+  overflow: hidden;
+  white-space: pre;
+  line-height: 1.55;
+  user-select: text;
+}
+.rdp-fp-line { display: block; }
+.rdp-cert-meta {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+.rdp-cert-meta > div { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 10px; }
+.rdp-cert-meta dt { color: var(--muted); }
+.rdp-cert-meta dd { margin: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rdp-card-note { font-size: var(--fs-sm); color: var(--muted); }
+:is(.rdp-card-err, .vnc-card-err) {
+  font-size: var(--fs-sm);
+  color: var(--danger);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+:is(.rdp-card-actions, .vnc-card-actions) { display: flex; justify-content: flex-end; gap: 8px; }
+:is(.rdp-card-actions, .vnc-card-actions) .btn { min-width: 84px; }
+:is(.rdp-card-btn, .vnc-card-btn) { align-self: center; }
+
+/* 连接中的雷达环:三层同心圆错相位扩散,只用 transform/opacity,不碰布局 */
+:is(.rdp-radar, .vnc-radar) {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  align-self: center;
+  margin: 2px 0 4px;
+}
+:is(.rdp-radar, .vnc-radar) > span {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  opacity: 0;
+  animation: rdp-radar 2.1s ease-out infinite;
+}
+:is(.rdp-radar, .vnc-radar) > span:nth-child(2) { animation-delay: 0.7s; }
+:is(.rdp-radar, .vnc-radar) > span:nth-child(3) { animation-delay: 1.4s; }
+@keyframes rdp-radar {
+  0% { transform: scale(0.28); opacity: 0.85; }
+  100% { transform: scale(1); opacity: 0; }
+}
+
+/* 协议徽标:主机列表与主机库共用。SSH 不打标(绝大多数),只标 RDP */
+.proto-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 6px;
+  box-sizing: border-box;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1;
+  letter-spacing: 0.02em;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--bg2);
+  vertical-align: middle;
+  flex: none;
+}
+.proto-badge.rdp { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.proto-badge.vnc { color: var(--accent2); border-color: color-mix(in srgb, var(--accent2) 45%, transparent); }
+
+/* VNC 专属:关闭「自适应窗口缩放」时画布 1:1 撑开(尺寸由 JS 按桌面写内联样式),超出滚动 */
+.vnc-surface.is-native { overflow: auto; }
+.vnc-surface.is-native .vnc-canvas { margin: 0 auto; }
+.vnc-shortcut-btn { flex: none; }
+
+/* 协议分段控件的滑块位移:与认证方式(第二档 = key)同一套机制 */
+.segmented-slider[data-value="rdp"] .segmented-thumb { transform: translateX(100%); }
+
+/* ── 远程桌面「显示与体验」:对标 mstsc 的显示/体验页 ───────────────── */
+.rdp-adv {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+}
+.rdp-adv-title { font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
+.rdp-adv-grid {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) 72px minmax(0, 1fr);
+  gap: 8px 12px;
+  align-items: center;
+}
+/* 4 列自动排布:label / 控件 / label / 控件,行内两对 */
+.rdp-adv-grid > label { font-size: var(--fs-sm); line-height: 18px; color: var(--muted); white-space: nowrap; }
+.rdp-adv-grid > select,
+.rdp-adv-grid > input { min-width: 0; width: 100%; }
+.rdp-adv-toggles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+.rdp-chk {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  line-height: 18px;
+  /* 原写 color: var(--fg)(该变量不存在,声明一直失效 → 靠继承)。这里删掉整条,
+     保持"继承父级色"的既有行为,不钉死具体 token —— 字体/字色统一留到 B3。 */
+  cursor: pointer;
+}
+.rdp-chk input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
+.rdp-chk span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rdp-adv-note { margin: 0; font-size: var(--fs-xs); line-height: 1.5; color: var(--muted); }
+.rdp-bar-stat { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* ---- 工具行四档自适应(唯一规则表:窄屏表现只改这一块) ----
+   面板宽可拖到 260px,工具行有 5 个控件;固定宽度 + 单向收缩必然溢出
+   (实测 280px 面板溢出 96px、默认 360px 仍溢出 16px,模型名被压成 0)。
+   策略:范围钮可收缩自截断、模型钮弹性 + 保底、其余控件按档位逐步收紧。
+   容器 = .ai-composer 的内容盒(≈ 面板 − 32);断点按「该档所需最小工具行宽」反推:
+   T1 需 419 / T2 需 318 / T3 需 258 / T4 需 216 → 面板 ≈ 412 / 354 / 294 / 252。
+   降级顺序:先丢可有可无的附加信息,最后才动安全语义(范围 > 模式 > 模型)。 */
+@container composer (max-width: 380px) {   /* 面板 < 412px（容器 = .ai-composer 内容盒 ≈ 面板 − 32） */
+  .ai-composer-tools { gap: 2px; padding: 0 0 2px; }
+  .ai-scope-tag { display: none; }
+  /* 模式钮的 ▼ 是纯装饰:它本身已是「点开菜单」的可点控件 */
+  .ai-mode-trigger .ai-model-caret { display: none; }
+  /* 范围钮的 ▼ 同理让位给「主机名 · 延迟」文案(340/360 档要求完整显示) */
+  .ai-scope-trigger .ai-scope-caret { display: none; }
+  .ai-scope-trigger { min-width: 93px; }
+  .ai-model-trigger { min-width: 78px; }
+  /* 底栏宽度预算(360 面板 = 326px 工具行)：
+     ① 范围钮按内容宽度显示（不给 flex-grow，空态不再被拉成一条输入框），
+        保留 server 图标；宽度不够时只让主机名 ellipsis，状态字（28ms / 已断开）不动；
+     ② 模式钮只留「手动 / 自动 / 托管」短档位名，完整名在 title 与下拉菜单里；
+     ③ 模型钮按内容宽度显示：「Claude 4」是底栏唯一的模型标识，一个字都不能截
+        （实测 fs-sm 下 53px 文字 + 2px gap + 12px ▾ + 6px 内距 = 73px，故保底 74px）。 */
+  .ai-scope-trigger { padding: 0 4px; flex: 0 1 auto; min-width: 0; gap: 3px; }
+  .ai-scope-name { flex: 0 1 auto; max-width: 96px; }
+  /* spacer 在本档隐藏（0 宽也会多算一个 gap）；右对齐改由右侧组首元素承担：
+     #ai-context-trigger 永不隐藏，给它 auto 外边距，发送钮才能始终贴住
+     .ai-composer 右内边距 —— 否则 360 空态 / 260 多机这类「左侧没撑满」的状态
+     整组控件左漂，发送钮右侧留下一大片空白。 */
+  .ai-composer-tools .spacer { display: none; }
+  .ai-context-trigger { margin-left: auto; }
+  /* 模式钮保留可读文字，但降级为短档位名（手动 / 自动 / 托管）——
+     图标单独一个锁不说明档位，完整名仍在 title 与菜单里。 */
+  .ai-mode-trigger { padding: 0 4px; }
+  .ai-mode-trigger .ai-mode-icon { display: none; }
+  .ai-mode-name { display: none; }
+  .ai-mode-short { display: inline; }
+  /* 模型钮：保底 74px = 完整「Claude 4」+ ▾，见上方 ③。 */
+  .ai-model-trigger { min-width: 74px; flex: 0 1 auto; padding: 0 3px; gap: 2px; }
+}
+@container composer (max-width: 322px) {   /* 面板 < 354px */
+  .ai-scope-trigger { min-width: 77px; }
+  .ai-scope-trigger .ai-scope-caret { display: none; }
+  .ai-model-trigger { min-width: 74px; max-width: none; padding: 0 3px; gap: 2px; }
+  /* 模型名可截，但 ▼ 必须永远在：它是「这里有下拉」的唯一视觉线索 */
+  .ai-model-trigger .ai-model-caret { display: inline-flex; }
+  /* 窄档占位文案单行省略:否则「…或直接提问」会在 260px 下折出孤字。
+     不能回落 display: block —— 伪元素一旦占普通流,窄档 caret 会被挤到第 2 行;
+     单行由 inset 的左右约束(8px 10px auto 10px)夹出的固定宽度保证。 */
+  #ai-input[data-empty="1"]:not([data-composing="1"])::before {
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+}
+/* 空态引导副标题在极窄消息区单行省略,避免「机」字孤行 */
+@container messages (max-width: 300px) {
+  .ai-empty-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* 260px 极窄档：步骤行与折叠块吃满可用宽度，正常态耗时与只读时间戳让位给
+     命令正文与失败提示（失败态的 .ai-step-status-error 永不隐藏）。 */
+  .ai-turn-subhead { padding-left: 32px; gap: 3px 0; }
+  .ai-turn-fold-head { flex: none; max-width: 100%; }
+  .ai-turn-scope { flex-basis: 100%; max-width: 100%; }
+  .ai-turn-fold-head + .ai-turn-scope::before { display: none; }
+  .ai-live-steps, .ai-turn-fold-body { margin-left: 24px; }
+  .ai-turn-conclusion { padding-left: 24px; }
+  .ai-notice { margin-left: 24px; max-width: calc(100% - 24px); }
+  .ai-live-steps-label { display: none; }
+  .ai-live-steps-label + .ai-live-label-short { display: inline; }
+  .ai-live-steps-toggle { display: none; }
+  .ai-live-steps-fail:not([hidden]) ~ .ai-live-toggle-short[hidden] { display: none; }
+  .ai-live-steps-fail:not([hidden]) + .ai-live-toggle-short { display: inline; }
+  .ai-live-toggle-short:not([hidden]) { display: inline; }
+  .ai-step-status-dur,
+  .ai-turn-summary-time { display: none; }
+  /* 图标左缘对齐是硬约束：窄档收紧内距后，汇总行与步骤行仍须同为 2px 起。
+     汇总行右内距归零 + gap 收到 4px，把「已执行 2 条命令，1 项环境识别」的
+     171px 文案放进 195px 折叠框（否则末尾会被省略号吃掉 2px）。 */
+  .ai-live-steps-head { padding: 0 2px; gap: 4px; }
+  .ai-turn-summary-row { gap: 4px; padding: 0 2px; }
+  .ai-step-row { padding-right: 2px; }
+  .ai-step-head { gap: 4px; padding: 0 0 0 2px; }
+  .ai-confirm-anchor .ai-confirm,
+  .ai-confirm-anchor .ai-sudo,
+  .ai-confirm-anchor .ai-batch-confirm { margin-left: 0; }
+  .ai-step-detail-panel { margin-left: 0; padding: 7px 8px; }
+  .ai-live-stream-tail { margin-left: 0; }
+}
+@container composer (max-width: 262px) {   /* 面板 < 294px · 260px 极窄档 */
+  /* 按已验收原型：极窄档把模式钮降为纯图标（24px lock，title 保留档位名），
+     腾出的宽度留给全站唯一的模型标识「Claude 4」—— 模型名在 260 档必须完整。 */
+  .ai-composer-tools { gap: 2px; padding: 0 1px 2px; }
+  .ai-scope-lat { display: none; }
+  .ai-scope-trigger { flex: 0 1 auto; min-width: 0; height: 24px; padding: 0 4px; gap: 3px; }
+  .ai-scope-name { display: none; }
+  /* 260 档的文字形态是「N 台 ●」/「主机名 ●」（SPEC §2.1），前置 server 图标在这里
+     只换得到 2 个字符的主机名 —— 让给名字，图标仍在 360+ 档保留。 */
+  .ai-scope-icon { display: none; }
+  /* 单机时长名收束（SPEC「<294px 收束主机名」）：给一个可读下限，
+     宽度再紧就压到 1 个字符的「w…」——那比截断更像坏了。完整名在 title 与弹框行里。 */
+  .ai-scope-short { display: inline; max-width: 78px; min-width: 34px; }
+  .ai-mode-trigger {
+    width: 24px; height: 24px; padding: 0; gap: 0; justify-content: center;
+    background: var(--surface-inset-dim); border: 1px solid var(--border-subtle);
+  }
+  /* 380 档为了省宽度把图标藏了；纯图标模式必须把它显示回来。 */
+  .ai-mode-trigger .ai-mode-icon { display: inline-flex; }
+  .ai-mode-name, .ai-mode-short { display: none; }
+  /* 260px：prod 徽标与 380 档一致让位（SPEC §2.1「<=380px 自动隐藏」），
+     腾出的宽度留给完整「Claude 4 ▾」—— 极窄档必须保住的三件事是
+     「N 台 + 状态点」「模型名」「▾」。 */
+  .ai-context-trigger { width: 20px; height: 20px; flex: 0 0 20px; }
+  .ai-model-trigger { flex: 0 1 auto; min-width: 74px; max-width: none; height: 24px; padding: 0 3px; gap: 2px; }
+  /* 极窄档发送钮收到 26px（原型 #1）：正圆不变，图标 14/12/13 保持同一留白比例 */
+  .ai-input-row .ai-send { width: 26px; height: 26px; }
+  .ai-input-row .ai-send svg { width: 14px; height: 14px; }
+  .ai-input-row .ai-send.stop svg { width: 12px; height: 12px; }
+  .ai-input-row .ai-send[data-submitting="true"] svg { width: 13px; height: 13px; }
+  /* 占位语换短句：长句在 260px 面板里只能显示半句，半句比没有更误导 */
+  #ai-input[data-empty="1"]:not([data-composing="1"])::before {
+    content: attr(data-placeholder-narrow);
+  }
+}
+
