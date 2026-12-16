@@ -50,7 +50,7 @@ function railButtons(markup) {
 // 左轨里没有走 data-command 的按钮，必须各自有显式的处理器（在哪个模块里写清）。
 const EXPLICIT = {
   'rail-session-status': { module: 'src/modules/rail-cards.js', why: '活动会话浮层' },
-  'rail-transfers': { module: 'src/modules/file-transfer.js', why: '传输任务浮层' },
+  'rail-transfers': { module: 'src/modules/file-transfer/popover.js', why: '传输任务浮层' },
 };
 
 test('R1 左轨每个可见按钮都有归属：要么 data-command 命中注册表，要么登记在显式处理器清单里', async () => {

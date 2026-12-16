@@ -2,287 +2,8 @@
 // Run: node --experimental-vm-modules --test e2e/file-tools.unit.test.mjs
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
 import * as format from '../src/shared/format.js';
-import * as snippetVars from '../src/shared/snippet-vars.js';
-import { ctxSections } from '../src/shared/menu-spec.js';
-
-class Element {
-  constructor() {
-    this.children = [];
-    this.elements = new Map();
-    this.listeners = new Map();
-    this.dataset = {};
-    this.value = '';
-    this.textContent = '';
-    this.disabled = false;
-    this.style = {};
-    this.offsetWidth = 420;
-    this.offsetHeight = 100;
-    this.scrollTop = 0;
-    this.getBoundingClientRect = () => ({ top: 1200, bottom: 1226, left: 1600, right: 1626 });
-    this.classes = new Set();
-    this.classList = {
-      add: (...names) => names.forEach((n) => this.classes.add(n)),
-      remove: (...names) => names.forEach((n) => this.classes.delete(n)),
-      contains: (n) => this.classes.has(n),
-      toggle: (n, force) => {
-        const add = force ?? !this.classes.has(n);
-        add ? this.classes.add(n) : this.classes.delete(n);
-        return add;
-      },
-    };
-  }
-  set innerHTML(value) { this.html = value; this.children = []; this.elements.clear(); this.scrollTop = 0; }
-  get innerHTML() { return this.html || ''; }
-  // 行是真实子节点,className 必须落进 classes:selected 断言与增量同步都靠它
-  set className(value) { this.classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
-  get className() { return [...this.classes].join(' '); }
-  // 可见性桩:窄窗格容器查询会把低频按钮收进 ⋯,折叠判定读的就是 getClientRects()。
-  getClientRects() { return this.visible === false ? [] : [this.getBoundingClientRect()]; }
-  appendChild(child) { child.remove(); child.parentElement = this; this.children.push(child); return child; }
-  append(...kids) { kids.forEach((k) => this.appendChild(k)); }
-  insertBefore(child, ref) {
-    child.remove();
-    child.parentElement = this;
-    const i = ref ? this.children.indexOf(ref) : -1;
-    if (i < 0) this.children.push(child);
-    else this.children.splice(i, 0, child);
-    return child;
-  }
-  get firstChild() { return this.children[0] || null; }
-  get nextSibling() {
-    const siblings = this.parentElement?.children || [];
-    const i = siblings.indexOf(this);
-    return i < 0 ? null : siblings[i + 1] || null;
-  }
-  replaceChildren(...children) { this.children = children; }
-  querySelector(selector) {
-    // 行必须是真实子节点:桩不能凭空造,否则 renderFileList 会以为列表里
-    // 还有行,「用 scroll 留底值还原滚动位置」的分支永远测不到。
-    if (selector.startsWith('.file-row')) return this.children.find((c) => c.classes.has('file-row')) || null;
-    // 「打开终端」入口同样按真实子节点查:显隐切换靠它判断是否已插入。
-    if (selector === '.fp-open-terminal') return this.children.find((c) => c.classes.has('fp-open-terminal')) || null;
-    if (!this.elements.has(selector)) this.elements.set(selector, new Element());
-    return this.elements.get(selector);
-  }
-  querySelectorAll(selector) {
-    if (selector === '.file-row[data-name]') {
-      return this.children.filter((c) => c.classes.has('file-row') && typeof c.dataset.name === 'string');
-    }
-    return [];
-  }
-  addEventListener(name, callback) { this.listeners.set(name, callback); }
-  setAttribute() {}
-  async fire(name, event = { target: { classList: { contains: () => false }, closest: () => null } }) {
-    return this.listeners.get(name)?.(event);
-  }
-  after() {}
-  focus(opts) { this.focused = true; this.focusOpts = opts; }
-  select() {}
-  close() {}
-  remove() {
-    const siblings = this.parentElement?.children;
-    const i = siblings ? siblings.indexOf(this) : -1;
-    if (i >= 0) siblings.splice(i, 1);
-    this.parentElement = null;
-  }
-  click() { return this.fire('click', { stopPropagation() {}, target: this }); }
-  showModal() {}
-}
-
-async function harness(moduleName, { invoke = async () => [], write = async () => true, confirm = async () => true, trusted = async () => ({ ok: true }), platform = 'linux' } = {}) {
-  const toasts = [];
-  const ctxMenus = [];
-  const elements = new Map();
-  const $ = (selector) => {
-    if (!elements.has(selector)) elements.set(selector, new Element());
-    return elements.get(selector);
-  };
-  const state = {
-    sessions: new Map(), activeId: null, hosts: [],
-    settings: { snippets: [] },
-    tabs: new Map(), activeTabId: 'tab-1', tabSeq: 0, paneSeq: 0,
-  };
-  const calls = [];
-  const api = async (channel, payload) => {
-    calls.push({ channel, payload });
-    return invoke(channel, payload);
-  };
-  const events = new Map();
-  const document = { createElement: () => new Element(), body: new Element(), getElementById: () => null, addEventListener: () => {}, dispatchEvent: () => {} };
-  const context = vm.createContext({
-    console, document, setTimeout, clearTimeout, Blob, URL,
-    // 任务中心的每秒刷新:unref 免得测试进程等它
-    setInterval: (fn, ms) => { const timer = setInterval(fn, ms); timer.unref(); return timer; },
-    clearInterval,
-    crypto: { randomUUID: () => 'test-uuid-' + Math.random() },
-    Event: class { constructor(type) { this.type = type; } },
-    window: {
-      nebula: { on: (name, fn) => { events.set(name, fn); return () => events.delete(name); } },
-      innerWidth: 1700, innerHeight: 1300,
-      addEventListener: () => {},
-    },
-  });
-  const imports = {
-    './core.js': { $, api, state, askConfirm: confirm, askPrompt: async (_msg, opts) => opts?.value ?? null, copyText: async () => true, toast: (...args) => toasts.push(args),
-      askConflict: ({ id = 'modal-conflict', title = '', message = '', checkboxChecked = false, buttons = [], cancelPolicy = 'cancel' }) => new Promise((resolve) => {
-        const sheet = document.createElement('div');
-        sheet.id = id;
-        sheet.className = 'modal';
-        sheet.querySelector('h3').textContent = title;
-        sheet.querySelector('p').textContent = message;
-        sheet.querySelector('input').checked = !!checkboxChecked;
-        let done = false;
-        const finish = (policy) => {
-          if (done) return;
-          done = true;
-          const applyToAll = !!sheet.querySelector('input').checked;
-          sheet.remove();
-          resolve({ policy, applyToAll });
-        };
-        for (const item of buttons) {
-          const btn = document.createElement('button');
-          btn.textContent = item.label;
-          btn.dataset.policy = item.policy;
-          btn.addEventListener('click', () => finish(item.policy));
-          sheet.querySelector('.modal-foot').appendChild(btn);
-        }
-        sheet.dismiss = () => finish(cancelPolicy);
-        document.body.appendChild(sheet);
-      }),
-      showCtxMenu: (x, y, items) => { ctxMenus.push(items); }, bindMenuButton: (button, items) => { button._menuItems = items; }, makeDraggable: () => {}, openModal: () => {}, closeModal: () => {},
-      setModalDismissHandler: (element, handler) => { element.dismiss = handler; },
-      hasOpenModal: () => false, stripFpMark: (s) => String(s || '').replace(/\[NB-FP [^\]]+\]/, '').trim(),
-      applyAccelTitles: () => {}, PLATFORM: platform },
-    './overlay-manager.js': { openOverlay: () => {}, closeOverlay: () => {}, closeAllOverlays: () => {}, closeOverlayGroup: () => {}, isOverlayOpen: () => false },
-    './hosts.js': { escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;') },
-    // SVG 图标注册表:vm 桩给最小实现(占位 svg 串),测试只断言结构不断言图形
-    '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>`, ICON_NAMES: ['stub'] },
-    '../shared/menu-spec.js': { ctxSections },
-    // 历史填入 / 常用命令执行走 feedTrusted(可信输入,与 AI 命令块同一条发送路径)
-    './terminal.js': {
-      writeSessionInput: write, feedTrusted: trusted,
-      reconnectSession: async (sessionId) => { calls.push({ channel: 'terminal:reconnect', payload: { sessionId } }); return true; },
-      openTerminalPane: async (tabId) => { calls.push({ channel: 'terminal:openTerminalPane', payload: { tabId } }); return {}; },
-    },
-    // file-transfer.js 由 e2e 覆盖真实链路;单测里用记录型桩,断言任务注册发生过
-    './file-transfer.js': {
-      registerUploadTask: ({ names }) => {
-        calls.push({ channel: 'task:registerUpload', payload: { names } });
-        return { taskId: 'up-stub', isCancelled: () => false, cancelRest: () => {}, mark: () => {}, finish: () => {} };
-      },
-      registerDownloadTask: ({ name }) => {
-        calls.push({ channel: 'task:registerDownload', payload: { name } });
-        return { taskId: 'dl-stub', done: () => {}, failed: () => {}, cancelled: () => {} };
-      },
-      registerTreeDownloadTask: ({ names, localRoot }) => {
-        calls.push({ channel: 'task:registerTreeDownload', payload: { names, localRoot } });
-        return { taskId: 'dt-stub', isCancelled: () => false, itemDone: () => {}, finish: () => {}, failed: () => {}, cancelled: () => {} };
-      },
-      revealLocalPath: async (path) => { calls.push({ channel: 'task:reveal', payload: { path } }); return true; },
-      openLocalPath: async (path) => { calls.push({ channel: 'task:open', payload: { path } }); return true; },
-      taskProgressFromEvent: () => false,
-      wasRecentDrag: () => false,
-      submitCopyTask: async (params) => { calls.push({ channel: 'task:submitCopy', payload: params }); return {}; },
-    },
-    './interaction.js': { popupPosition: () => ({ left: 100, top: 200 }) },
-    './commands.js': { refreshCommandStates: () => {} },
-    // tools.js 引 monitor.js 的收藏助手;桩记录调用并回"已收藏",点亮态断言用它驱动
-    './monitor.js': {
-      addSnippetFromCmd: async (cmd) => { calls.push({ channel: 'snippet:addFromCmd', payload: { cmd } }); return true; },
-      isSnippetCmd: (cmd) => cmd === 'echo favorited',
-    },
-    './snippets.js': {
-      addSnippetFromCmd: async (cmd) => { calls.push({ channel: 'snippet:addFromCmd', payload: { cmd } }); return true; },
-      isSnippetCmd: (cmd) => cmd === 'echo favorited',
-      snippetNameFor: (cmd) => String(cmd).slice(0, 16),
-    },
-    '../shared/host-util.js': {
-      PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
-      DEFAULT_GROUP: '我的主机',
-      escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'),
-      groupOf: (h) => h.group || (h.cloud ? ({ tencent: '腾讯云', aliyun: '阿里云' }[h.cloud.provider] || h.cloud.provider) : '') || '我的主机',
-      hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`),
-    },
-    // 显示格式是纯函数,用真实实现
-    '../shared/format.js': { ...format },
-    // 常用命令 {{变量}} 解析器同样是纯函数,单测用真实实现
-    '../shared/snippet-vars.js': { ...snippetVars },
-    // SVG 图标注册表:sftp.js/file-transfer.js 动态拼图标,单测只要 svg 串存在
-    '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>` },
-    '../shared/menu-spec.js': { ctxSections },
-    // sftp.js 右键菜单标签用 accelOf 渲染快捷键提示;单测断言不涉及具体键位
-    './keymap.js': { accelOf: () => '⌘A', matchAction: () => false, accelSpec: (s) => s },
-    // sftp.js 引 remote-editor.js(双击优先内置编辑器);测试只关心 sftp 侧路由
-    './remote-editor.js': {
-      openRemoteEditor: async () => ({ status: 'opened' }),
-    },
-    // file-transfer.js 引 sftp.js 的窗格查找;任务中心单测用不到,给空实现
-    './sftp.js': {
-      findFilePane: () => null, filePaneFromEl: () => null,
-      paneSession: () => null, refreshFilePanesFor: () => {},
-    },
-  };
-  const module = new vm.SourceTextModule(await readFile(new URL(`../src/modules/${moduleName}.js`, import.meta.url), 'utf8'), {
-    context,
-    importModuleDynamically: async (specifier) => {
-      const values = imports[specifier];
-      assert.ok(values, `Unexpected dynamic import ${specifier}`);
-      const synthetic = new vm.SyntheticModule(Object.keys(values), function () {
-        for (const [name, value] of Object.entries(values)) this.setExport(name, value);
-      }, { context });
-      await synthetic.link(() => {});
-      await synthetic.evaluate();
-      return synthetic;
-    },
-  });
-  await module.link(async (specifier) => {
-    const values = imports[specifier];
-    assert.ok(values, `Unexpected import ${specifier}`);
-    return new vm.SyntheticModule(Object.keys(values), function () {
-      for (const [name, value] of Object.entries(values)) this.setExport(name, value);
-    }, { context });
-  });
-  await module.evaluate();
-  const ElementClass = Element;
-  const connect = (id, cwd = '/') => {
-    const session = { sessionId: id, status: 'connected', host: { id, name: id, username: 'u', host: id, port: 22 }, lastFileDir: cwd, tabId: 'tab-' + id };
-    state.sessions.set(id, session);
-    state.activeId = id;
-    // 每个会话一个标签(与真实模型一致:一个标签 = 一台主机;分屏同属一个标签)
-    if (!state.tabs.has(session.tabId)) {
-      state.tabs.set(session.tabId, { id: session.tabId, el: new Element(), panes: new Map(), layout: null, activePaneId: null, zoomPaneId: null, sessionId: id });
-    }
-    return session;
-  };
-  /// 建一个文件分屏(浏览状态直接长在窗格对象上;el 为桩 Element,
-  /// querySelector 按选择器自动建子元素,渲染断言读这些桩)
-  const mkPane = (sessionId, { cwd = null, entries = [], hist = cwd ? [cwd] : [], loading = false, stale = false } = {}) => {
-    const tab = state.tabs.get('tab-' + sessionId)
-      || state.tabs.get([...state.tabs.keys()][0]);
-    assert.ok(tab, `tab for session ${sessionId}`);
-    const pane = {
-      id: 'fp-' + (++state.paneSeq),
-      kind: 'file',
-      el: new Element(),
-      tabId: tab.id,
-      ...module.namespace.createFilePaneState(),
-    };
-    Object.assign(pane, { cwd, entries, hist, histIdx: hist.length - 1, loading, stale, lastSessionId: sessionId });
-    tab.panes.set(pane.id, pane);
-    tab.activePaneId = pane.id;
-    return pane;
-  };
-  return { module: module.namespace, state, $, calls, events, connect, mkPane, document, toasts, ctxMenus, Element: ElementClass };
-}
-
-const deferred = () => {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-};
+import { Element, deferred, harness } from './helpers/file-tools-harness.mjs';
 
 test('directory switch keeps committed cwd until success; loading pane rejects destructive ops', async () => {
   const list = deferred();
@@ -1247,4 +968,46 @@ test('纯文件分屏工具栏提供「打开终端」入口;终端窗格存在�
   tab.panes.set('term-1', { id: 'term-1', sessionId: 'a', el: new h.Element() });
   h.module.syncFilePaneTerminalEntries(tab);
   assert.equal(bar.querySelector('.fp-open-terminal'), null);
+});
+
+test('SFTP 大目录:DocumentFragment 分批挂载 + Set 选区 O(1) + 事件委托点击/双击/右键一致', async () => {
+  const h = await harness('sftp');
+  h.connect('big', '/big');
+  const entries = Array.from({ length: 2000 }, (_, i) => ({
+    name: `f${i}`, dir: i % 10 === 0, size: i, perms: '-rw-r--r--',
+    mtime: 1700000000, btime: 1700000000, owner: 'u',
+  }));
+  const pane = h.mkPane('big', { cwd: '/big', entries });
+  const box = pane.el.querySelector('.file-list');
+  const mounts = [];
+  const append = box.appendChild.bind(box);
+  box.appendChild = (child) => { if (child.isFragment) mounts.push(child.children.length); return append(child); };
+  h.module.renderFileList(pane);
+  const rows = () => box.querySelectorAll('.file-row[data-name]');
+  for (let i = 0; i < 100 && rows().length < entries.length; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(rows().length, entries.length, '2000 行全部分批挂载'); assert.ok(mounts.length > 1, '大目录必须分多次 DocumentFragment 挂载');
+  assert.ok(mounts.every((n) => n <= 302), `每批不超过 FRAGMENT_BATCH(+表头/..):${mounts.join(',')}`);
+  const set = h.module.selectionSet(pane);
+  assert.equal(typeof set.has, 'function'); assert.equal(set.size, 0);
+  const allRows = rows();
+  const row = allRows[5]; const dirRow = allRows[10]; const ctxRow = allRows[6];
+  row.closest = (sel) => (sel === '.file-row' ? row : null);
+  await box.fire('click', { target: row, metaKey: false, shiftKey: false, ctrlKey: false });
+  assert.equal(pane.selectedNames.length, 1, '委托点击走同一套单选逻辑'); assert.equal(pane.selectedNames[0], entries[5].name);
+  const selectedSet = h.module.selectionSet(pane);
+  assert.equal(selectedSet.size, 1, '选区缓存的 Set 被 O(1) 命中');
+  assert.equal(h.module.selectionSet(pane), selectedSet, '未改 selectedNames 时复用同一 Set');
+  dirRow.closest = (sel) => (sel === '.file-row' ? dirRow : null);
+  await box.fire('dblclick', { target: dirRow });
+  for (let i = 0; i < 20 && !h.calls.some((c) => c.channel === 'sftp:list'); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(h.calls.some((c) => c.channel === 'sftp:list' && c.payload.path === '/big/f10'), '双击目录走 loadFileDir');
+  ctxRow.closest = (sel) => (sel === '.file-row' ? ctxRow : null);
+  await box.fire('contextmenu', {
+    target: ctxRow, preventDefault() {}, stopPropagation() {}, clientX: 12, clientY: 34,
+  });
+  assert.equal(h.ctxMenus.length, 1, '容器级 contextmenu 委托打开右键菜单');
 });
