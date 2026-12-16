@@ -94,6 +94,7 @@ async function fixture() {
     ['./terminal.js', synthetic({ connectHost: (id) => connections.push(id), rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers: () => {} })],
     ['../shared/icons.js', synthetic({ icon: (name) => `<svg data-icon="${name}"></svg>` })],
     ['../shared/menu-spec.js', synthetic({ ctxSections })],
+    ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: core.PROVIDER_LABEL, DEFAULT_GROUP: '我的主机', escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'), groupOf: (h) => h.group || (h.cloud ? (core.PROVIDER_LABEL[h.cloud.provider] || h.cloud.provider) : '') || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
   ]);
   for (const name of ['hosts', 'cloud']) {
     modules.set(`./${name}.js`, new vm.SourceTextModule(await readFile(new URL(`../src/modules/${name}.js`, import.meta.url), 'utf8'), { context }));

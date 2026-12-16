@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { posix } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { readAllCss } from '../../tests/helpers/source-bundle.mjs';
 import { webcrypto } from 'node:crypto';
@@ -170,6 +171,7 @@ async function fixture() {
   });
   const adapters = {
     './hosts.js': { escapeHtml: String, groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`), refreshPickers() {} },
+    '../shared/host-util.js': { escapeHtml: String, groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`), PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机' },
     './monitor.js': { closeSnippetMenu() {}, dropSessionMetrics() {}, renderMonitorBar() {}, renderMonitorDrawer() {} },
     './sftp.js': {
       activeConnectedSession: () => { const s = state.sessions.get(state.activeId); return s?.status === 'connected' ? s : null; },
@@ -184,6 +186,13 @@ async function fixture() {
     '@xterm/addon-image': { ImageAddon: Addon },
   };
   const cache = new Map(), pending = new Map();
+  function resolveId(specifier, referencingModule) {
+    if (!specifier.startsWith('.')) return specifier;
+    const parent = (referencingModule && referencingModule.identifier) || './terminal.js';
+    let rel = posix.normalize(posix.join(posix.dirname(parent), specifier));
+    if (!rel.startsWith('.')) rel = './' + rel;
+    return rel;
+  }
   function load(id) {
     if (pending.has(id)) return pending.get(id);
     const promise = (async () => {
@@ -195,7 +204,7 @@ async function fixture() {
         module = new vm.SourceTextModule(await readFile(new URL(id, import.meta.url), 'utf8'), { context, identifier: id });
       }
       cache.set(id, module);
-      await module.link((specifier) => load(specifier));
+      await module.link((specifier, ref) => load(resolveId(specifier, ref)));
       return module;
     })();
     pending.set(id, promise);

@@ -54,14 +54,14 @@ const EXPLICIT = {
 };
 
 test('R1 左轨每个可见按钮都有归属：要么 data-command 命中注册表，要么登记在显式处理器清单里', async () => {
-  const [html, entry] = await Promise.all([read('src/index.html'), read('src/modules/entry.js')]);
+  const [html, entry] = await Promise.all([read('src/index.html'), read('src/modules/entry/command-registry.js')]);
   const buttons = railButtons(railMarkup(html));
   assert.ok(buttons.length >= 8, `左轨按钮数量异常:${buttons.length}`);
   for (const btn of buttons) {
     assert.ok(btn.id, `<button> 缺 id，无法定位:${btn.tag}`);
     if (btn.command) {
       assert.ok(entry.includes(`registerCommand('${btn.command}'`),
-        `#${btn.id} 的 data-command='${btn.command}' 在 entry.js 里没有注册`);
+        `#${btn.id} 的 data-command='${btn.command}' 在 entry/command-registry.js 里没有注册`);
       continue;
     }
     const owner = EXPLICIT[btn.id];
@@ -73,7 +73,7 @@ test('R1 左轨每个可见按钮都有归属：要么 data-command 命中注册
 
 test('R1 左轨「主机」只做侧栏开关：直绑 panel.sidebar，不转发、不自己改 class / 宽度 / 另开表面', async () => {
   const [html, rail, entry] = await Promise.all([
-    read('src/index.html'), read('src/modules/rail-cards.js'), read('src/modules/entry.js'),
+    read('src/index.html'), read('src/modules/rail-cards.js'), read('src/modules/entry/resizers.js'),
   ]);
   const hosts = railButtons(railMarkup(html)).find((b) => b.id === 'rail-hosts');
   assert.equal(hosts.command, 'panel.sidebar', '「主机」按钮必须直绑 data-command="panel.sidebar"');

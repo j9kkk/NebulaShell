@@ -1,19 +1,23 @@
-// 命令面板检索与排序(纯函数)。命令数据取自 entry.js 的真实注册,
+// 命令面板检索与排序(纯函数)。命令数据取自真实入口注册模块
+// src/modules/entry/command-registry.js 的执行结果(不再从 entry.js 源码切片),
 // 改名或删关键词导致常见查询搜不到时,这里会失败。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
 import { fuzzyScore, matchScore, quickTargetOf, rankItems } from '../src/shared/palette-match.js';
+import { captureCommandRegistry } from './helpers/entry-wiring.mjs';
+
+const firstQuoted = (source) => {
+  const m = source.match(/'([^']+)'/) || source.match(/`([^`]+)`/);
+  return m ? m[1] : null;
+};
 
 async function registeredCommands() {
-  const entry = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  const wiring = entry.match(/^function setupWorkspaceCommands\(\) \{[\s\S]*?^\}/m)[0];
-  return wiring.split('registerCommand(').slice(1).map((chunk) => {
-    const id = chunk.match(/^'([^']+)'/)[1];
+  const { definitions } = await captureCommandRegistry();
+  return [...definitions].map(([id, def]) => {
     // 名称可以是字符串,也可以是 (ctx) => … 函数(取其中第一个字符串字面量)
-    const label = chunk.match(/label: '([^']+)'/)?.[1] || chunk.match(/label: \((?:ctx)?\) => [^']*?'([^']+)'/)?.[1] || id;
-    const keywords = JSON.parse((chunk.match(/keywords: (\[[^\]]*\])/)?.[1] || '[]').replace(/'/g, '"'));
-    return { id, name: label, keywords: [...keywords, id] };
+    const name = typeof def.label === 'string' ? def.label : firstQuoted(def.label.toString()) || id;
+    const keywords = Array.isArray(def.keywords) ? def.keywords : [];
+    return { id, name, keywords: [...keywords, id] };
   });
 }
 

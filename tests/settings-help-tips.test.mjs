@@ -14,7 +14,7 @@ const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
 const html = read('src/index.html');
 const css = readAllCss(path.join(root, 'src/style.css'));
-const core = read('src/modules/core.js');
+const core = read('src/modules/core/help-tips.js');
 const entry = read('src/modules/entry.js');
 
 const settingsStart = html.indexOf('<div id="modal-settings"');

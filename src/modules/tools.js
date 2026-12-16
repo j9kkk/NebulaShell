@@ -1,9 +1,9 @@
 // 批量执行、命令历史、端口转发
 import { $, api, askConfirm, closeModal, copyText, openModal, state, stripFpMark, toast } from './core.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
-import { escapeHtml } from './hosts.js';
+import { escapeHtml } from '../shared/host-util.js';
 import { feedTrusted } from './terminal.js';
-import { addSnippetFromCmd, isSnippetCmd } from './monitor.js';
+import { addSnippetFromCmd, isSnippetCmd } from './snippets.js';
 import { icon } from '../shared/icons.js';
 
 export let batchChecked = new Set();

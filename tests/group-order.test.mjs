@@ -20,6 +20,14 @@ const imports = {
   },
   '../shared/icons.js': { icon: () => '' },
   '../shared/menu-spec.js': { ctxSections },
+  '../shared/host-util.js': {
+    PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
+    DEFAULT_GROUP: '我的主机',
+    escapeHtml: (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    groupOf: (h) => h.group || (h.cloud ? ({ tencent: '腾讯云', aliyun: '阿里云' }[h.cloud.provider] || h.cloud.provider) : '') || '我的主机',
+    hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`),
+  },
+
   './overlay-manager.js': { openOverlay() {}, closeOverlay() {} },
   './terminal.js': { connectHost: async () => {}, rankPickerHosts: (x) => x, refreshPickers() {} },
 };

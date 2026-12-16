@@ -176,7 +176,7 @@ test('#5 回放弹窗已回归放本职:录制按钮与其死代码全部下线'
 });
 
 test('#5 录像列表:右键走统一 #ctx-menu,静默态不摆操作按钮', () => {
-  const entry = readSrc('./entry.js');
+  const entry = readSrc('./entry/context-menus.js');
   assert.ok(entry.includes("closest?.('#cast-list .cast-item')"), 'entry.js 全局 contextmenu 必须注册 .cast-item 分支');
   assert.ok(entry.includes('openCastItemMenu'), '分支要复用 cast-player 导出的菜单构造');
   const player = readSrc('./cast-player.js');

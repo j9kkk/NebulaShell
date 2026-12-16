@@ -96,7 +96,7 @@ test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 
 
 test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（防回流）', () => {
   const links = read('src/modules/ai-links.js');
-  const entry = read('src/modules/entry.js');
+  const entry = read('src/modules/entry/ipc-listeners.js');
   const html = read('src/index.html');
   const css = readAllCss(path.join(root, 'src/style.css'));
   // 断链只在池里标状态，绝不写 thread.scope

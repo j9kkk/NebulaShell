@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
-import { installEntryBindings } from './helpers/entry-wiring.mjs';
+import { posix } from 'node:path';
+import { captureCommandRegistry, importedSpecs, loadContextMenus, loadEntryWiring } from './helpers/entry-wiring.mjs';
 import { ctxSections } from '../src/shared/menu-spec.js';
 
 class DomEvent {
@@ -257,8 +258,17 @@ async function setup({ platform = 'darwin', width = 800, height = 600 } = {}) {
     ));
     return cache.get(name);
   }
+  const resolvedNames = new Map();
+  const resolveSpec = (specifier, referencingModule) => {
+    if (!specifier.startsWith('.')) return specifier;
+    const parent = (referencingModule && referencingModule.identifier) || 'menubar.js';
+    let rel = posix.normalize(posix.join(posix.dirname(parent), specifier));
+    if (rel.startsWith('./')) rel = rel.slice(2);
+    resolvedNames.set(`${parent} -> ${specifier}`, rel);
+    return rel;
+  };
   const entryModule = await load('menubar.js');
-  await entryModule.link((specifier) => load(specifier.startsWith('../') ? specifier : specifier.replace('./', '')));
+  await entryModule.link((specifier, ref) => load(resolveSpec(specifier, ref)));
   await entryModule.evaluate();
   const core = cache.get('core.js').namespace;
   const interaction = cache.get('interaction.js').namespace;
@@ -335,9 +345,9 @@ test('document-level select-all is only the selectstart that lands on body/html,
   assert.equal(interaction.isDocumentSelectAll({ target: trigger }), false);
   assert.equal(interaction.isDocumentSelectAll({ target: null }), false);
   assert.equal(interaction.isDocumentSelectAll(null), false);
-  // entry.js 把它接到 document 的 selectstart 上并取消
-  const entry = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  assert.match(entry, /document\.addEventListener\('selectstart', \(e\) => \{ if \(isDocumentSelectAll\(e\)\) e\.preventDefault\(\); \}\)/);
+  // 入口装配把它接到 document 的 selectstart 上并取消(实现位于 entry/ipc-listeners.js)
+  const ipcSource = await readFile(new URL('../src/modules/entry/ipc-listeners.js', import.meta.url), 'utf8');
+  assert.match(ipcSource, /document\.addEventListener\('selectstart', \(e\) => \{ if \(isDocumentSelectAll\(e\)\) e\.preventDefault\(\); \}\)/);
 });
 
 test('popup positioning aligns below, flips above, and clamps oversized popups and offscreen anchors', async () => {
@@ -626,12 +636,11 @@ test('terminal state notifications refresh the real statusbar session button aft
   context.renderHosts = () => {};
   context.uiPrefs = () => ({ favoriteHostIds: [], collapsedGroups: [], hostDensity: 'comfortable' });
   context.saveUiPrefs = () => {};
-  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
   const terminalSource = await readFile(new URL('../src/modules/terminal.js', import.meta.url), 'utf8');
-  const wiring = entrySource.match(/^function setupWorkspaceCommands\(\) \{[\s\S]*?^\}/m)?.[0];
   const notifier = terminalSource.match(/^export function notifyTerminalStateChange\(\) \{[\s\S]*?^\}/m)?.[0];
-  assert.ok(wiring); assert.ok(notifier);
-  vm.runInContext(`${wiring}\n${notifier.replace(/^export /, '')}\nsetupWorkspaceCommands();`, context);
+  assert.ok(notifier);
+  await loadEntryWiring(context);
+  vm.runInContext(`${notifier.replace(/^export /, '')}`, context);
   assert.equal(logBtn.disabled, true, '还没连上时不允许录制');
   const tileOff = () => tile.getAttribute('aria-disabled') === 'true';
   assert.equal(tileOff(), true, 'one untiled tab cannot enable tiling');
@@ -823,14 +832,10 @@ test('tab strip scroll does not dismiss the tab-list dropdown, other outside scr
 });
 
 test('every registered command with an availability condition also declares a disabled reason', async () => {
-  const entry = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  const wiring = entry.match(/^function setupWorkspaceCommands\(\) \{[\s\S]*?^\}/m)?.[0];
-  assert.ok(wiring);
-  const chunks = wiring.split('registerCommand(').slice(1);
-  assert.ok(chunks.length > 10);
-  for (const chunk of chunks) {
-    const id = chunk.match(/^'([^']+)'/)?.[1];
-    if (/\benabled:/.test(chunk)) assert.match(chunk, /\breason:/, `${id} has enabled() but no reason`);
+  const { definitions } = await captureCommandRegistry();
+  assert.ok(definitions.size > 10);
+  for (const [id, def] of definitions) {
+    if ('enabled' in def) assert.ok(Object.hasOwn(def, 'reason'), `${id} has enabled() but no reason`);
   }
 });
 
@@ -865,18 +870,16 @@ test('command palette modal does not block commands; other modals do, except all
 });
 
 test('every registered command has a category and keywords and is reachable from a menu bar (macOS or Windows/Linux)', async () => {
-  const entry = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
+  const { definitions } = await captureCommandRegistry();
   const { SEP, specFor, menuCommandIds } = await import('../src/shared/menu-spec.js');
-  const wiring = entry.match(/^function setupWorkspaceCommands\(\) \{[\s\S]*?^\}/m)?.[0];
-  const ids = [...wiring.matchAll(/registerCommand\('([^']+)'/g)].map((m) => m[1]);
+  const ids = [...definitions.keys()];
   const mac = new Set(menuCommandIds(specFor('mac')));
   const pc = new Set(menuCommandIds(specFor('pc')));
   const { LOCAL_ONLY } = await import('./menu-conventions.data.mjs');
   assert.ok(ids.length >= 30, `expected the full command list, got ${ids.length}`);
-  for (const chunk of wiring.split('registerCommand(').slice(1)) {
-    const id = chunk.match(/^'([^']+)'/)?.[1];
-    assert.match(chunk, /\bcategory: '(app|layout|panel|session|host)'/, `${id} needs a category`);
-    assert.match(chunk, /\bkeywords: \[/, `${id} needs search keywords`);
+  for (const [id, def] of definitions) {
+    assert.ok(['app', 'layout', 'panel', 'session', 'host'].includes(def.category), `${id} needs a category`);
+    assert.ok(Array.isArray(def.keywords), `${id} needs search keywords`);
     assert.ok(mac.has(id) || pc.has(id) || LOCAL_ONLY.includes(id), `${id} 既不在任何主菜单里,也不是 localOnly 微操作`);
   }
   // 反向:localOnly 允许不在菜单里,但绝不允许出现在菜单里
@@ -1196,11 +1199,11 @@ test('dropdown: placement top/auto 把菜单底边抬到触发器上方,#statusb
   assert.equal(parseFloat(ctx.style.top), window.innerHeight - ctx.rect.height - 8, 'placement bottom 不抬到上方');
   core.closeCtxMenu();
 
-  // 契约:entry.js 的 #btn-session-more 显式走 placement:'top' + alignRight
-  const entrySrc = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  assert.match(entrySrc,
+  // 契约:入口装配里的 #btn-session-more 显式走 placement:'top' + alignRight(实现位于 entry/ipc-listeners.js)
+  const ipcSrc = await readFile(new URL('../src/modules/entry/ipc-listeners.js', import.meta.url), 'utf8');
+  assert.match(ipcSrc,
     /bindMenuButton\(\$\('#btn-session-more'\),\s*sessionMoreItems,\s*\{\s*label:\s*'更多会话操作',\s*placement:\s*'top',\s*alignRight:\s*true\s*\}\)/,
-    'entry.js 必须给 #btn-session-more 显式传 placement:top + alignRight:true');
+    '#btn-session-more 必须显式传 placement:top + alignRight:true');
 });
 
 test('dropdown: 上翻菜单悬停禁用项加出 .menu-reason 后向上生长,底边仍不盖住 #statusbar', async () => {
@@ -1270,8 +1273,7 @@ test('dropdown: 上翻菜单布局位移后合成的 mouseover 被忽略,不会�
 // openTermCtxMenu() 取出来执行 —— 右键菜单项、禁用态与原因都是生产代码给的。
 async function termMenuSetup() {
   const h = await setup({ platform: 'windows', width: 1000, height: 700 });
-  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  const wiring = installEntryBindings(h.context, entrySource, {
+  const adapters = {
     registerCommand: h.commands.registerCommand,
     state: h.core.state,
     activeTab: () => null,
@@ -1289,10 +1291,22 @@ async function termMenuSetup() {
     commandMenuItem: h.commands.commandMenuItem,
     showCtxMenu: h.core.showCtxMenu,
     ctxSections,
-  });
-  vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, h.context);
-  const openSource = entrySource.match(/^export function openTermCtxMenu\([\s\S]*?^}/m)[0].replace(/^export /, '');
-  const openTermCtxMenu = vm.runInContext(`${openSource}\nopenTermCtxMenu`, h.context);
+  };
+  const registrySource = await readFile(new URL('../src/modules/entry/command-registry.js', import.meta.url), 'utf8');
+  for (const names of importedSpecs(registrySource).values()) {
+    for (const name of names) {
+      if (!(name in adapters)) {
+        const delegate = (...args) => {
+          const fn = h.context[name];
+          return typeof fn === 'function' && fn !== delegate ? fn(...args) : undefined;
+        };
+        adapters[name] = delegate;
+      }
+    }
+  }
+  await loadEntryWiring(h.context, adapters);
+  const menus = await loadContextMenus(h.context, adapters);
+  const { openTermCtxMenu } = menus;
   const makeSession = ({ selection = 'echo hello', status = 'connected', readOnly = false } = {}) => {
     const id = 's-' + Math.random().toString(36).slice(2);
     const paneId = 'p-' + id;

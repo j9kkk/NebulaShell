@@ -1,0 +1,102 @@
+// 入口:侧栏收起/展开与面板边界拖拽调宽。
+import { $, hasOpenModal } from '../core.js';
+import { closeAllOverlays } from '../overlay-manager.js';
+import { refreshCommandStates } from '../commands.js';
+import { fitAllVisible, scheduleResizeSync, scheduleWorkspaceLayout } from '../terminal.js';
+import { closeRailCard, refreshRailState } from '../rail-cards.js';
+
+/// 侧边栏收缩:面板 + 拖拽把手同步显隐。收起时侧栏塌缩为图标窄条;展开/收起
+/// 开关在顶层标题栏(位置固定,收起后仍可点),命令 panel.sidebar、快捷键与
+/// 把手双击共用这一个入口。
+let expandedSidebarWidth = null;
+export function toggleSidebar() {
+  const sb = $('#sidebar');
+  const collapsed = !sb.classList.contains('collapsed');
+  if (collapsed) {
+    expandedSidebarWidth = sb.getBoundingClientRect().width;
+    sb.style.width = '';
+  } else if (expandedSidebarWidth) {
+    sb.style.width = Math.min(Math.max(224, expandedSidebarWidth), window.innerWidth * 0.5) + 'px';
+  }
+  sb.classList.toggle('collapsed', collapsed);
+  sb.classList.remove('hidden');
+  // 侧栏收起/展开时活动会话浮层必须落掉:它贴在侧栏内部定位,留在屏上会悬空
+  closeRailCard();
+  refreshRailState();
+  $('#sidebar-resizer').classList.toggle('hidden', collapsed);
+  syncSidebarToggle(collapsed);
+  fitAllVisible();
+  scheduleResizeSync();
+  refreshCommandStates();
+}
+
+/// 左轨「主机」按钮的按下态(.active / aria-expanded)由命令注册表的 checked
+/// 驱动,这里只维护它与侧栏的展开关系。
+export function syncSidebarToggle(collapsed) {
+  $('#rail-hosts')?.setAttribute('aria-expanded', String(!collapsed));
+}
+
+/// 面板边界拖拽调宽:sidebar(左边界)、ai-panel(右边界)。
+/// 拖动时直接写面板的 width,上下限交给面板自己的 min/max-width 兜底;
+/// 结束后 fitAllVisible() 让 xterm 按新宽度重新排字。
+export function setupResizers() {
+  const panels = {
+    'sidebar-resizer': { el: () => $('#sidebar'), side: 'left' },
+    'ai-resizer': { el: () => $('#ai-panel'), side: 'right' },
+  };
+  for (const [id, { el, side }] of Object.entries(panels)) {
+    const grip = document.getElementById(id);
+    if (!grip) continue;
+    grip.addEventListener('pointerdown', (ev) => {
+      const panel = el();
+      if (!panel || panel.classList.contains('hidden') || panel.classList.contains('collapsed') || hasOpenModal()) return;
+      closeAllOverlays({ kinds: ['popover'], reason: 'resize-drag' });
+      ev.preventDefault();
+      grip.setPointerCapture(ev.pointerId);
+      grip.classList.add('dragging');
+      document.body.classList.add('resizing');
+      const startX = ev.clientX;
+      const startW = panel.getBoundingClientRect().width;
+      const move = (e) => {
+        const dx = e.clientX - startX;
+        const style = getComputedStyle(panel);
+        const minimum = parseFloat(style.minWidth) || 180;
+        const otherWidth = [...document.querySelectorAll('#sidebar, #ai-panel')]
+          .filter((element) => element !== panel && !element.classList.contains('hidden'))
+          .reduce((sum, element) => sum + element.getBoundingClientRect().width, 0);
+        const maximum = Math.max(minimum, Math.min(parseFloat(style.maxWidth) || Infinity, window.innerWidth - otherWidth - 340));
+        const requested = side === 'left' ? startW + dx : startW - dx;
+        panel.style.width = Math.round(Math.max(minimum, Math.min(maximum, requested))) + 'px';
+        if (id === 'sidebar-resizer') expandedSidebarWidth = panel.getBoundingClientRect().width;
+        // 拖动过程中只登记下一帧合帧(布局 + fit);同帧多次 pointermove 只 fit 一次,
+        // 尺寸同步由 scheduleResizeSync 的 150ms 防抖收敛为一次 IPC。
+        scheduleWorkspaceLayout();
+      };
+      const up = (e) => {
+        grip.removeEventListener('pointermove', move);
+        grip.removeEventListener('pointerup', up);
+        grip.removeEventListener('pointercancel', up);
+        grip.removeEventListener('lostpointercapture', up);
+        grip.classList.remove('dragging');
+        document.body.classList.remove('resizing');
+        if (e.type === 'pointerup') move(e);
+        if (grip.hasPointerCapture(ev.pointerId)) grip.releasePointerCapture(ev.pointerId);
+        scheduleWorkspaceLayout();
+        refreshCommandStates();
+      };
+      grip.addEventListener('pointermove', move);
+      grip.addEventListener('pointerup', up);
+      grip.addEventListener('pointercancel', up);
+      grip.addEventListener('lostpointercapture', up);
+    });
+    // 双击把手:sidebar 收起(拖到最窄的直觉延伸);其余面板恢复默认宽度。
+    // 收起走 toggleSidebar,让工具栏按钮的 active 态同步。
+    grip.addEventListener('dblclick', () => {
+      closeAllOverlays({ kinds: ['popover'], reason: 'resize-dblclick' });
+      if (id === 'sidebar-resizer') { toggleSidebar(); return; }
+      el().style.width = '';
+      fitAllVisible();
+      scheduleResizeSync();
+    });
+  }
+}

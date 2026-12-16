@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
+import { posix } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -64,19 +65,27 @@ async function setup(platform, settings = {}) {
   const window = { nebula: { platform }, innerWidth: 800, innerHeight: 600 };
   const context = vm.createContext({ console, document, window, navigator: { userAgent: '' } });
   const cache = new Map();
+  const resolveName = (specifier, referencingModule) => {
+    if (!specifier.startsWith('.')) return specifier;
+    const parent = (referencingModule && referencingModule.identifier) || 'core.js';
+    let rel = posix.normalize(posix.join(posix.dirname(parent), specifier));
+    if (rel.startsWith('./')) rel = rel.slice(2);
+    return rel;
+  };
   const load = async (name) => {
-    // '../shared/...' 相对 src/modules 解析;其余按 modules/ 内相对名
-    const file = name.startsWith('../') ? name.replace('../', '../src/') : `../src/modules/${name}`;
+    // '../shared/...' 相对 src/modules 解析;其余按 modules/ 内相对名(支持 core/ 等子目录)
+    const file = name.startsWith('../') ? `../src/${name.slice(3)}` : `../src/modules/${name}`;
     if (!cache.has(name)) cache.set(name, new vm.SourceTextModule(
       await readFile(new URL(file, import.meta.url), 'utf8'), { context, identifier: name },
     ));
     return cache.get(name);
   };
+  const linker = (s, ref) => load(resolveName(s, ref));
   const coreMod = await load('core.js');
-  await coreMod.link((s) => load(s.startsWith('../') ? s : s.replace('./', '')));
+  await coreMod.link(linker);
   await coreMod.evaluate();
   const keymapMod = await load('keymap.js');
-  await keymapMod.link((s) => load(s.startsWith('../') ? s : s.replace('./', '')));
+  await keymapMod.link(linker);
   await keymapMod.evaluate();
   const core = coreMod.namespace;
   const keymap = keymapMod.namespace;
@@ -245,9 +254,9 @@ test('防回归:UI 文案禁止写死 ⌘(core 符号表与 keymap 注释除外)
   const files = listFilesRecursive(srcDir, (p) => p.endsWith('.js') || p.endsWith('.html'))
     .map((p) => path.relative(srcDir, p).split(path.sep).join('/'))
     // 合法例外(不看平台差异、只服务单一平台):
-    //   - modules/core.js:⌘/Ctrl 键帽符号表集中定义处
+    //   - modules/core/base.js:⌘/Ctrl 键帽符号表集中定义处(原 modules/core.js,已拆分子模块)
     //   - modules/vnc.js:MAC_VNC_SHORTCUTS 是发给 macOS 远端的固定快捷键说明(仅 macOS ARD 菜单)
-    .filter((rel) => rel !== 'modules/core.js' && rel !== 'modules/vnc.js');
+    .filter((rel) => rel !== 'modules/core/base.js' && rel !== 'modules/vnc.js');
   assert.ok(files.length >= 20, `只扫描到 ${files.length} 个源文件,扫描规则可能失效`);
   for (const f of files) {
     const src = (await readFile(new URL(`../src/${f}`, import.meta.url), 'utf8'))

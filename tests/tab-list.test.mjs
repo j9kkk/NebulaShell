@@ -119,6 +119,7 @@ async function fixture() {
     ['./core.js', synthetic(core)],
     ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../shared/menu-spec.js', synthetic({ ctxSections: (sections) => sections.flat() })],
+    ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: () => '', hostAddressLabel: (h) => (h.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
     ['./keymap.js', synthetic({ accelOf: () => '', appShortcutOf: () => false, matchAction: () => false })],
     ['./commands.js', synthetic({ bindCommandButton: noop, commandMenuItem: () => ({}), refreshCommandStates: noop })],
     ['./terminal-layout.js', synthetic({ DIVIDER_SIZE: 6, layoutMinSize: () => 0, paneCapacity: () => 4, paneMinSize: () => 0, planGrid: () => ({}) })],

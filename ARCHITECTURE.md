@@ -12,8 +12,8 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | 路径 | 职责 |
 |---|---|
 | `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在） |
-| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / settings / monitor / keymap / theme 等；`entry.js` 为装配入口，`core.js` 为基础状态与工具 |
-| `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars 等），可被前端模块与单测直接 import |
+| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / settings / monitor / snippets / keymap / theme 等；`entry.js` 为薄装配门面（真实实现位于 `entry/` 子目录），`core.js` 为门面（状态/基础工具位于 `core/` 子目录） |
+| `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars、host-util 等），可被前端模块与单测直接 import |
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
 | `src-tauri/src/state.rs` | 共享状态底座：`AppState`、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、连接生命周期注册表、会话日志记录桥接（`record_session_*` / 日志目录解析）与 AI 工具取消表 |
@@ -171,6 +171,24 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    L/D 转发连接，`stop` 与 `stop_by_session` 同步取消活跃连接并释放 TCP，`pump` 改为双向
    `tokio::join!` 半关闭刷完后自然收尾（`forward.rs` 新增连接断开回归测试）。至此 Batch 2
    后端拆分的 >1,000 行生产 `.rs` 文件清零（仅剩测试/测试支撑文件不受限）。
+
+11. **前端底座解环与拆分（Batch 3A 已完成）**：`src/shared/host-util.js` 承接
+   `PROVIDER_LABEL` / `DEFAULT_GROUP` / `escapeHtml` / `groupOf` / `hostAddressLabel`（原
+   `core.js` / `hosts.js` 定义），`hosts.js` 保留 re-export；`terminal` / `monitor` / `sftp` /
+   `tools` / `transfer` / `cloud` / `file-transfer` / `host-library` / `rail-cards` / `ai` / `rdp`
+   改为直接引用该纯函数库，`hosts.js` 不再收到 9 个无关模块仅为 `escapeHtml` 的依赖，
+   `terminal ↔ hosts` 循环已消除。`src/modules/snippets.js`（440 行）承接原寄居在
+   `monitor.js` 的常用命令/填参弹窗/收藏逻辑，`monitor.js` 不再引用 `terminal.js`
+   （仅保留单向 `terminal → monitor` 读取指标面板），`terminal ↔ monitor` 循环已消除。
+   `core.js` 由 1,541 行拆为 8 行 re-export 门面 + `core/{state,base,modal-registry,modal-dialogs,
+   ctx-menu,menu-controls,help-tips}.js`（最大 `ctx-menu.js` 571 行）；`entry.js` 由 2,372 行拆为
+   109 行装配门面 + `entry/{about-modal,command-registry,context-menus,dom-bindings,e2e-probes,
+   e2e-ui-probes,ipc-listeners,resizers}.js`（最大 `dom-bindings.js` 501 行）。既有导出路径/签名
+   不变，Batch 0B 的单一 rAF `ResizeObserver` 合帧与弹窗观察器原样保留。测试侧
+   `tests/helpers/entry-wiring.mjs` 改为用 VM synthetic 模块直接执行真实
+   `entry/command-registry.js` / `context-menus.js`，`interaction-ux` / `updater` /
+   `menu-conventions` / `palette-match` 不再对 `entry.js` 做函数体正则切片；其余源码断言
+   指向各自新子模块（全量 `npm run test:unit` 1,191/1,191 通过）。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 

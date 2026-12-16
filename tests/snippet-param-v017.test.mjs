@@ -1,5 +1,5 @@
 // v0.17.0 #18 常用命令参数化重设计:默认直出、显式开关、Go 模板排雷、过滤态删除修复。
-// 用 vm 假 DOM 跑真实 monitor.js,变量解析器用真实 src/shared/snippet-vars.js。
+// 用 vm 假 DOM 跑真实 snippets.js,变量解析器用真实 src/shared/snippet-vars.js。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -115,7 +115,7 @@ async function harness(moduleName, { trusted = async () => ({ ok: true }), openM
 }
 
 test('旧数据缺 parameterized:含合法变量推断为 true,Go 模板 {{.Name}} 视为纯命令', async () => {
-  const { module: mod } = await harness('monitor');
+  const { module: mod } = await harness('snippets');
   const go = { name: 'stats', cmd: 'docker stats --no-stream --format "table {{.Name}}\\t{{.CPUPerc}}"' };
   assert.equal(mod.snippetIsParameterized(go), false);
   assert.deepEqual(JSON.parse(JSON.stringify(mod.snippetVarsFor(go))), []);
@@ -136,7 +136,7 @@ test('旧数据缺 parameterized:含合法变量推断为 true,Go 模板 {{.Name
 });
 
 test('新增与历史收藏默认 parameterized:false,新增栏 {{}} 开关显式开启才为 true', async () => {
-  const h = await harness('monitor');
+  const h = await harness('snippets');
   h.$('#snippet-name').value = 'stats';
   h.$('#snippet-cmd').value = 'docker stats --no-stream --format "table {{.Name}}\\t{{.CPUPerc}}"';
   assert.equal(h.$('#snippet-param-toggle').checked, false, '新增栏开关默认关闭');
@@ -162,7 +162,7 @@ test('新增与历史收藏默认 parameterized:false,新增栏 {{}} 开关显�
 
 test('执行路径:默认直出,仅显式开启且含合法变量时显示角标并弹填参框', async () => {
   const sent = [];
-  const h = await harness('monitor', {
+  const h = await harness('snippets', {
     trusted: async (...args) => { sent.push(args); return { ok: true }; },
   });
   h.state.settings.snippets = [
@@ -201,7 +201,7 @@ test('执行路径:默认直出,仅显式开启且含合法变量时显示角标
 });
 
 test('搜索过滤态删除只移除目标条目,未匹配的其他常用命令保留', async () => {
-  const h = await harness('monitor');
+  const h = await harness('snippets');
   h.state.settings.snippets = [
     { name: 'alpha', cmd: 'echo alpha', parameterized: false },
     { name: 'beta', cmd: 'echo beta', parameterized: false },
@@ -219,7 +219,7 @@ test('搜索过滤态删除只移除目标条目,未匹配的其他常用命令�
 });
 
 test('行内编辑 {{}} 开关:关闭含变量模板写 parameterized:false,开启写 true', async () => {
-  const h = await harness('monitor');
+  const h = await harness('snippets');
   h.state.settings.snippets = [{ name: 'tail', cmd: 'tail -n {{lines:100}} {{file}}' }];
   h.module.renderSnippets();
   await h.$('#snippet-list').children[0].querySelector('.s-edit').fire('click');
@@ -244,7 +244,7 @@ test('行内编辑 {{}} 开关:关闭含变量模板写 parameterized:false,开�
 });
 
 test('标题栏 hover 说明:未接入全局 #nb-tooltip 时本地浮层可显示/隐藏,接入后让位', async () => {
-  const h = await harness('monitor');
+  const h = await harness('snippets');
   const trigger = h.$('#modal-snippets').querySelector('.nb-help-tip[data-help-tip]');
   trigger.dataset.helpTip = '点击 ▶ 在当前终端直接执行';
   h.module.openSnippetsModal();
@@ -256,7 +256,7 @@ test('标题栏 hover 说明:未接入全局 #nb-tooltip 时本地浮层可显�
   await trigger.fire('pointerleave');
   assert.equal(tip.classList.contains('show'), false);
 
-  const h2 = await harness('monitor', { hasGlobalTooltip: true });
+  const h2 = await harness('snippets', { hasGlobalTooltip: true });
   h2.module.openSnippetsModal();
   assert.equal(h2.document.body.children.some((c) => c.classes.has('modal-snippets-tip')), false, '全局浮层接管时不重复创建');
 });

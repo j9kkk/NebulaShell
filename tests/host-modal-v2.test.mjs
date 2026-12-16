@@ -125,6 +125,7 @@ async function fixture() {
     ['./terminal.js', synthetic({ connectHost() {}, rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }), refreshPickers() {} })],
     ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../shared/menu-spec.js', synthetic({ ctxSections })],
+    ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
     ['./hosts.js', new vm.SourceTextModule(await readFile(new URL('../src/modules/hosts.js', import.meta.url), 'utf8'), { context })],
   ]);
   const hosts = modules.get('./hosts.js');

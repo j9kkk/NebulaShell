@@ -2,7 +2,8 @@
 import { $, PROVIDER_LABEL, api, askConfirm, closeModal, state, toast } from './core.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { connectHost } from './terminal.js';
-import { escapeHtml, refreshHosts, secretMask } from './hosts.js';
+import { refreshHosts, secretMask } from './hosts.js';
+import { escapeHtml } from '../shared/host-util.js';
 import { icon } from '../shared/icons.js';
 
 export const VENDOR_LABEL = { tencent: '腾讯云', aliyun: '阿里云' };

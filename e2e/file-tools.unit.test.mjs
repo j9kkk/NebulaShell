@@ -194,6 +194,18 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
       addSnippetFromCmd: async (cmd) => { calls.push({ channel: 'snippet:addFromCmd', payload: { cmd } }); return true; },
       isSnippetCmd: (cmd) => cmd === 'echo favorited',
     },
+    './snippets.js': {
+      addSnippetFromCmd: async (cmd) => { calls.push({ channel: 'snippet:addFromCmd', payload: { cmd } }); return true; },
+      isSnippetCmd: (cmd) => cmd === 'echo favorited',
+      snippetNameFor: (cmd) => String(cmd).slice(0, 16),
+    },
+    '../shared/host-util.js': {
+      PROVIDER_LABEL: { tencent: '腾讯云', aliyun: '阿里云' },
+      DEFAULT_GROUP: '我的主机',
+      escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'),
+      groupOf: (h) => h.group || (h.cloud ? ({ tencent: '腾讯云', aliyun: '阿里云' }[h.cloud.provider] || h.cloud.provider) : '') || '我的主机',
+      hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`),
+    },
     // 显示格式是纯函数,用真实实现
     '../shared/format.js': { ...format },
     // 常用命令 {{变量}} 解析器同样是纯函数,单测用真实实现
@@ -516,7 +528,7 @@ test('task terminal state refreshes only panes still browsing the target dir', a
 test('snippet page executes through the trusted command path and reports why it was declined', async () => {
   const sent = [];
   let result = { ok: false, reason: '目标会话处于只读模式' };
-  const h = await harness('monitor', { trusted: async (...args) => { sent.push(args); return result; } });
+  const h = await harness('snippets', { trusted: async (...args) => { sent.push(args); return result; } });
   h.connect('a');
   h.state.settings.snippets = [{ name: 'snippet', cmd: 'echo safe' }];
   h.module.renderSnippets();
@@ -535,7 +547,7 @@ test('snippet page executes through the trusted command path and reports why it 
 
 // 行内编辑:✏ 展开(同时只允许一行)、Enter 保存、Esc 取消、空值不发保存请求
 test('snippet inline edit commits through settings:save and Esc discards', async () => {
-  const h = await harness('monitor', { invoke: async (channel, payload) => (channel === 'settings:save' ? payload : []) });
+  const h = await harness('snippets', { invoke: async (channel, payload) => (channel === 'settings:save' ? payload : []) });
   h.state.settings.snippets = [{ name: 'old', cmd: 'df -h' }];
   h.module.renderSnippets();
   const row = h.$('#snippet-list').children[0];
@@ -570,7 +582,7 @@ test('snippet inline edit commits through settings:save and Esc discards', async
 
 // 收藏自历史:去重(命令相同不重复添加)、默认名截 16 字符、重名自动 (N) 后缀
 test('favorite from history dedupes by command and suffixes colliding names', async () => {
-  const h = await harness('monitor', { invoke: async (channel, payload) => (channel === 'settings:save' ? payload : []) });
+  const h = await harness('snippets', { invoke: async (channel, payload) => (channel === 'settings:save' ? payload : []) });
   h.state.settings.snippets = [{ name: 'df -h', cmd: 'df --human-readable' }];
   // 命令相同:提示已收藏,不新增
   assert.equal(await h.module.addSnippetFromCmd('df --human-readable'), false);

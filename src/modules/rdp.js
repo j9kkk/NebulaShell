@@ -12,6 +12,7 @@
 
 import { $, api, parseFpError, showCtxMenu, state, stripFpMark, toast } from './core.js';
 import { icon } from '../shared/icons.js';
+import { escapeHtml } from '../shared/host-util.js';
 
 export const FRAME_MAGIC = 0x5246424e;
 export const FRAME_HEADER_LEN = 24;
@@ -478,10 +479,6 @@ function chainText(pane) {
 function formatCertRange(meta) {
   if (!meta.validTo) return '—';
   return `${meta.validFrom || '—'} → ${meta.validTo}`;
-}
-
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
 /// 指纹按 16 字节一行折成固定两行(共 32 字节)。
