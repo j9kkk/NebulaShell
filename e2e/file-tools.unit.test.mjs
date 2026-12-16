@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import vm from 'node:vm';
 import * as format from '../src/shared/format.js';
 import * as snippetVars from '../src/shared/snippet-vars.js';
@@ -41,7 +42,15 @@ class Element {
   get className() { return [...this.classes].join(' '); }
   // 可见性桩:窄窗格容器查询会把低频按钮收进 ⋯,折叠判定读的就是 getClientRects()。
   getClientRects() { return this.visible === false ? [] : [this.getBoundingClientRect()]; }
-  appendChild(child) { child.remove(); child.parentElement = this; this.children.push(child); return child; }
+  appendChild(child) {
+    if (child?.isFragment) {
+      const kids = [...child.children];
+      child.children = [];
+      for (const k of kids) { k.parentElement = this; this.children.push(k); }
+      return child;
+    }
+    child.remove(); child.parentElement = this; this.children.push(child); return child;
+  }
   append(...kids) { kids.forEach((k) => this.appendChild(k)); }
   insertBefore(child, ref) {
     child.remove();
@@ -111,7 +120,8 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
     return invoke(channel, payload);
   };
   const events = new Map();
-  const document = { createElement: () => new Element(), body: new Element(), getElementById: () => null, addEventListener: () => {}, dispatchEvent: () => {} };
+  const makeFragment = () => { const f = new Element(); f.isFragment = true; return f; };
+  const document = { createElement: () => new Element(), createDocumentFragment: makeFragment, body: new Element(), getElementById: () => null, addEventListener: () => {}, dispatchEvent: () => {} };
   const context = vm.createContext({
     console, document, setTimeout, clearTimeout, Blob, URL,
     // 任务中心的每秒刷新:unref 免得测试进程等它
@@ -225,27 +235,55 @@ async function harness(moduleName, { invoke = async () => [], write = async () =
       paneSession: () => null, refreshFilePanesFor: () => {},
     },
   };
-  const module = new vm.SourceTextModule(await readFile(new URL(`../src/modules/${moduleName}.js`, import.meta.url), 'utf8'), {
-    context,
-    importModuleDynamically: async (specifier) => {
-      const values = imports[specifier];
-      assert.ok(values, `Unexpected dynamic import ${specifier}`);
+  const srcRoot = new URL('../src/', import.meta.url);
+  const srcPath = decodeURIComponent(srcRoot.pathname);
+  const relOf = (url) => {
+    const p = decodeURIComponent(new URL(url).pathname);
+    return p.startsWith(srcPath) ? path.posix.join('src', path.posix.relative(srcPath, p)) : null;
+  };
+  const stubMap = new Map();
+  for (const [spec, values] of Object.entries(imports)) {
+    const key = spec.startsWith('.') ? path.posix.normalize(path.posix.join('src/modules', spec)) : spec;
+    stubMap.set(key, values);
+  }
+  const stubCache = new Map();
+  const getStub = async (key) => {
+    if (!stubCache.has(key)) {
+      const values = stubMap.get(key);
       const synthetic = new vm.SyntheticModule(Object.keys(values), function () {
         for (const [name, value] of Object.entries(values)) this.setExport(name, value);
       }, { context });
       await synthetic.link(() => {});
       await synthetic.evaluate();
-      return synthetic;
-    },
-  });
-  await module.link(async (specifier) => {
-    const values = imports[specifier];
-    assert.ok(values, `Unexpected import ${specifier}`);
-    return new vm.SyntheticModule(Object.keys(values), function () {
-      for (const [name, value] of Object.entries(values)) this.setExport(name, value);
-    }, { context });
-  });
-  await module.evaluate();
+      stubCache.set(key, synthetic);
+    }
+    return stubCache.get(key);
+  };
+  const loaded = new Map();
+  const resolveImport = async (specifier, parentUrl) => {
+    const resolved = new URL(specifier, parentUrl);
+    const key = relOf(resolved);
+    if (key && stubMap.has(key)) return getStub(key);
+    assert.ok(key, `Unexpected external import ${specifier}`);
+    return loadRepoModule(resolved);
+  };
+  function loadRepoModule(url) {
+    const key = relOf(url);
+    if (loaded.has(key)) return loaded.get(key);
+    const pending = (async () => {
+      const mod = new vm.SourceTextModule(await readFile(url, 'utf8'), {
+        context,
+        identifier: key,
+        importModuleDynamically: (specifier) => resolveImport(specifier, url),
+      });
+      await mod.link((specifier) => resolveImport(specifier, url));
+      await mod.evaluate();
+      return mod;
+    })();
+    loaded.set(key, pending);
+    return pending;
+  }
+  const module = await loadRepoModule(new URL(`../src/modules/${moduleName}.js`, import.meta.url));
   const ElementClass = Element;
   const connect = (id, cwd = '/') => {
     const session = { sessionId: id, status: 'connected', host: { id, name: id, username: 'u', host: id, port: 22 }, lastFileDir: cwd, tabId: 'tab-' + id };
@@ -1247,4 +1285,46 @@ test('纯文件分屏工具栏提供「打开终端」入口;终端窗格存在�
   tab.panes.set('term-1', { id: 'term-1', sessionId: 'a', el: new h.Element() });
   h.module.syncFilePaneTerminalEntries(tab);
   assert.equal(bar.querySelector('.fp-open-terminal'), null);
+});
+
+test('SFTP 大目录:DocumentFragment 分批挂载 + Set 选区 O(1) + 事件委托点击/双击/右键一致', async () => {
+  const h = await harness('sftp');
+  h.connect('big', '/big');
+  const entries = Array.from({ length: 2000 }, (_, i) => ({
+    name: `f${i}`, dir: i % 10 === 0, size: i, perms: '-rw-r--r--',
+    mtime: 1700000000, btime: 1700000000, owner: 'u',
+  }));
+  const pane = h.mkPane('big', { cwd: '/big', entries });
+  const box = pane.el.querySelector('.file-list');
+  const mounts = [];
+  const append = box.appendChild.bind(box);
+  box.appendChild = (child) => { if (child.isFragment) mounts.push(child.children.length); return append(child); };
+  h.module.renderFileList(pane);
+  const rows = () => box.querySelectorAll('.file-row[data-name]');
+  for (let i = 0; i < 100 && rows().length < entries.length; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(rows().length, entries.length, '2000 行全部分批挂载'); assert.ok(mounts.length > 1, '大目录必须分多次 DocumentFragment 挂载');
+  assert.ok(mounts.every((n) => n <= 302), `每批不超过 FRAGMENT_BATCH(+表头/..):${mounts.join(',')}`);
+  const set = h.module.selectionSet(pane);
+  assert.equal(typeof set.has, 'function'); assert.equal(set.size, 0);
+  const allRows = rows();
+  const row = allRows[5]; const dirRow = allRows[10]; const ctxRow = allRows[6];
+  row.closest = (sel) => (sel === '.file-row' ? row : null);
+  await box.fire('click', { target: row, metaKey: false, shiftKey: false, ctrlKey: false });
+  assert.equal(pane.selectedNames.length, 1, '委托点击走同一套单选逻辑'); assert.equal(pane.selectedNames[0], entries[5].name);
+  const selectedSet = h.module.selectionSet(pane);
+  assert.equal(selectedSet.size, 1, '选区缓存的 Set 被 O(1) 命中');
+  assert.equal(h.module.selectionSet(pane), selectedSet, '未改 selectedNames 时复用同一 Set');
+  dirRow.closest = (sel) => (sel === '.file-row' ? dirRow : null);
+  await box.fire('dblclick', { target: dirRow });
+  for (let i = 0; i < 20 && !h.calls.some((c) => c.channel === 'sftp:list'); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(h.calls.some((c) => c.channel === 'sftp:list' && c.payload.path === '/big/f10'), '双击目录走 loadFileDir');
+  ctxRow.closest = (sel) => (sel === '.file-row' ? ctxRow : null);
+  await box.fire('contextmenu', {
+    target: ctxRow, preventDefault() {}, stopPropagation() {}, clientX: 12, clientY: 34,
+  });
+  assert.equal(h.ctxMenus.length, 1, '容器级 contextmenu 委托打开右键菜单');
 });

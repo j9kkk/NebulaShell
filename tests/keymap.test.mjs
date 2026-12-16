@@ -255,8 +255,8 @@ test('防回归:UI 文案禁止写死 ⌘(core 符号表与 keymap 注释除外)
     .map((p) => path.relative(srcDir, p).split(path.sep).join('/'))
     // 合法例外(不看平台差异、只服务单一平台):
     //   - modules/core/base.js:⌘/Ctrl 键帽符号表集中定义处(原 modules/core.js,已拆分子模块)
-    //   - modules/vnc.js:MAC_VNC_SHORTCUTS 是发给 macOS 远端的固定快捷键说明(仅 macOS ARD 菜单)
-    .filter((rel) => rel !== 'modules/core/base.js' && rel !== 'modules/vnc.js');
+    //   - modules/vnc.js / modules/desktop-pipeline.js:MAC_VNC_SHORTCUTS 是发给 macOS 远端的固定快捷键说明(仅 macOS ARD 菜单;拆分后落 desktop-pipeline)
+    .filter((rel) => rel !== 'modules/core/base.js' && rel !== 'modules/vnc.js' && rel !== 'modules/desktop-pipeline.js');
   assert.ok(files.length >= 20, `只扫描到 ${files.length} 个源文件,扫描规则可能失效`);
   for (const f of files) {
     const src = (await readFile(new URL(`../src/${f}`, import.meta.url), 'utf8'))

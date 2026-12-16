@@ -109,14 +109,14 @@ async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
     ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
     ['./vnc.js', new vm.SourceTextModule(await readFile(new URL('./vnc.js', import.meta.url), 'utf8'), { context })],
-    ['./rdp.js', new vm.SourceTextModule(await readFile(new URL('./rdp.js', import.meta.url), 'utf8'), { context })],
+    ['./desktop-pipeline.js', new vm.SourceTextModule(await readFile(new URL('./desktop-pipeline.js', import.meta.url), 'utf8'), { context })],
   ]);
-  for (const spec of ['./vnc.js']) {
+  for (const spec of ['./desktop-pipeline.js', './vnc.js']) {
     const mod = modules.get(spec);
     await mod.link((specifier) => modules.get(specifier));
     await mod.evaluate();
   }
-  return { vnc: modules.get('./vnc.js').namespace, rdp: modules.get('./rdp.js').namespace, calls, toasts, copies, ctxMenu, state, windowStub };
+  return { vnc: modules.get('./vnc.js').namespace, rdp: modules.get('./desktop-pipeline.js').namespace, calls, toasts, copies, ctxMenu, state, windowStub };
 }
 
 const keyEvent = (code, key, extra = {}) => ({ code, key, preventDefault() {}, ...extra });
