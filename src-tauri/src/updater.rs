@@ -3,7 +3,7 @@
 //! 契约(与前端卡、CI 卡 1:1 锁定,见 t_5c964b0e):
 //! - 5 条命令全部经 `nebula_invoke` 分发:`updater:status`、`updater:check`、
 //!   `updater:download`、`updater:restart`、`updater:skip`;
-//! - 进度事件名 `updater:progress`,经 `ai::emit_evt` 落成 `updater__progress`
+//! - 进度事件名 `updater:progress`,经 `events::emit_evt` 落成 `updater__progress`
 //!   (`nebula-shim.js` 负责 `:` ↔ `__` 映射);
 //! - 发布配置(pubkey/endpoints/createUpdaterArtifacts)只在
 //!   `src-tauri/tauri.release.conf.json`,主配置与 capabilities 零改动 ——
@@ -13,7 +13,7 @@
 //! 与重启都必须复用 lib.rs 里关窗用的同一个 `should_block_close`,否则活跃 SSH
 //! 会话会被无声强杀。
 
-use crate::commands::AppState;
+use crate::state::AppState;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -900,7 +900,7 @@ impl ProgressEmitter {
 
     fn emit(&mut self, phase: &str) {
         self.last_emit = Some(Instant::now());
-        crate::ai::emit_evt(
+        crate::events::emit_evt(
             &self.app,
             "updater:progress",
             json!({
@@ -1286,7 +1286,7 @@ mod tests {
     #[tokio::test]
     async fn live_counts_and_cleanup_cover_active_vnc_sessions() {
         let dir = std::env::temp_dir().join(format!("nb-updater-vnc-{}", uuid::Uuid::new_v4()));
-        let state = crate::commands::AppState::for_test(dir.clone());
+        let state = crate::state::AppState::for_test(dir.clone());
         assert_eq!(live_counts(&state).await, (0, 0), "空闲时无会话/传输");
 
         let mut rx = state.vnc.install_test_session("vnc-guard").await;

@@ -1,8 +1,8 @@
 //! 远端命令执行：包装脚本、流式读取、超时与中止、进程组清理、输出整理。
 
 use crate::ai_exec_guard::{redact, shell_quote, MASK};
-use crate::commands::AppState;
 use crate::ssh::ExecEvent;
+use crate::state::AppState;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +46,7 @@ pub(super) fn wrap(cwd: &str, cmd: &str, sudo: bool) -> String {
 pub(super) fn wrap_windows(cwd: &str, cmd: &str) -> String {
     use base64::Engine as _;
     let win_cwd = if let Some(stripped) = cwd.strip_prefix('/') {
-        if crate::sftp::is_windows_drive_path(stripped) {
+        if crate::session_meta::is_windows_drive_path(stripped) {
             stripped.replace('/', "\\")
         } else {
             cwd.to_string()
@@ -252,7 +252,7 @@ impl UiStream<'_> {
             text = text.replace(pw, MASK);
         }
         if !text.is_empty() {
-            crate::ai::emit_evt(
+            crate::events::emit_evt(
                 self.app,
                 "ai:tool-output",
                 json!({ "toolRunId": self.run_id, "chunk": text }),

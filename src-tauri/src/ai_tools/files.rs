@@ -29,8 +29,8 @@ pub(super) async fn resolve(sftp: &SftpSession, raw: &str) -> Result<String, Pat
         "~" => ".",
         r => r.strip_prefix("~/").unwrap_or(r),
     };
-    let rel_norm = if crate::sftp::is_windows_drive_path(rel) {
-        crate::sftp::normalize_sftp_path(rel)
+    let rel_norm = if crate::session_meta::is_windows_drive_path(rel) {
+        crate::session_meta::normalize_sftp_path(rel)
     } else {
         rel.to_string()
     };

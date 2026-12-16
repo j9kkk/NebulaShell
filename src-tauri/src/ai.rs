@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::events::emit_evt;
+
 /// 空闲超时的三档边界(秒)。语义不变:每个等待阶段单独计时,不是整请求上限 ——
 /// 持续吐字的请求可以跑任意久。用户可配,存于 settings.ai.requestTimeoutSec。
 pub const AI_TIMEOUT_DEFAULT_SECS: i64 = 180;
@@ -162,11 +164,6 @@ fn http_client() -> Result<reqwest::Client, String> {
                 .map_err(|e| format!("初始化 AI HTTP 客户端失败: {e}"))
         })
         .clone()
-}
-
-pub fn emit_evt<R: tauri::Runtime, E: tauri::Emitter<R>>(app: &E, evt: &str, payload: Value) {
-    let name = evt.replace(':', "__");
-    app.emit(&name, payload).ok();
 }
 
 /// 拉取可用模型。返回归一化后的对象数组,而非纯 id:
