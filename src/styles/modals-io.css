@@ -1,0 +1,353 @@
+/* ===== 主机导入 / 导出(简化版) =====
+   两张小卡片,取代原来的 960×620 迁移工作区:
+   - 导出 460 宽:范围在入口决定,卡片里只有数量/分组/凭据说明/路径;
+   - 导入 560 宽:选文件 → 列表 → 冲突(第三张小卡)→ 一次性写入。
+   卡片本身不滚动,只有主机列表内部滚动,保证高度可预期。 */
+.modal-card.io-card {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-height: calc(100vh - 110px);
+}
+/* 卡片宽度:永远不超出视口宽度(calc 兜底) */
+.modal-card.io-export { width: min(560px, calc(100vw - 24px)); }
+.modal-card.io-import,
+.modal-card.io-conflict { width: min(560px, calc(100vw - 24px)); }
+
+.io-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 16px 10px;
+  flex: none;
+}
+.io-head h3 {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--text);
+}
+.io-badge {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  color: var(--accent);
+}
+.io-body {
+  padding: 4px 16px 12px;
+  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.io-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 10px 16px;
+  background: var(--bg2);
+  flex: none;
+}
+.io-hint {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease);
+}
+/* 底栏左侧是唯一的问题提示位(口令位数不足等),危险态用危险色,不另起 toast;
+   warn 只用于「会导出未加密的密码」这种不致命但要说清的状态 */
+.io-hint.bad { color: var(--danger); }
+.io-hint.warn { color: var(--warn-text); }
+
+/* 导出卡的两列:几何不另起一套,直接复用设置页 .form-grid(≥110px 标签列 + 12px 列距 +
+   34px 控件),卡片里「范围/分组/保存到」与设置页各行落在同一条竖线上。标签列按内容长胖,
+   这张卡的「用口令加密（推荐）」会吃掉 117px,列对齐仍在同一网格内成立。 */
+.io-grid { row-gap: 10px; grid-auto-rows: minmax(34px, auto); }
+.io-label {
+  color: var(--muted);
+  font-size: var(--fs-md);
+  line-height: 20px;
+}
+.io-value {
+  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 开关行:display:contents 让「标签」和「开关+说明」各自落进网格的两列,
+   容器本身只剩选择器锚点(.io-switches 仍被 e2e 用作定位). */
+.io-grid .io-switches { display: contents; }
+/* 固定 34px 行高:口令输入框出现/消失都不改变行高,卡片不会跳一下 */
+.io-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  min-width: 0;
+}
+.io-cell > .switch { flex: none; }
+.io-switch-note {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- 导出卡三段(导出范围 / 打包内容 / 保存位置) ----
+   分区标题 11/600 + .04em,上 18 下 8;开关行「名字列 120 + 开关 + 说明」一条竖线到底,
+   口令两行缩进到开关列,出现/消失只影响自己那两行。 */
+.io-sec {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--muted);
+  margin: 18px 0 8px;
+}
+#io-export-config > .io-sec:first-child { margin-top: 8px; }
+/* 控件高度沿用其他弹窗(.form-grid 的 34),不在这张卡里另起一套;
+   宽度也要显式给足 —— 离开 form-grid 后 .inp 回到收缩宽度,文件名会被截成半截 */
+#io-export-config .inp { height: 34px; width: 100%; box-sizing: border-box; }
+/* 文件名是机器文本,走等宽;.mono 的 11px 是侧栏用的,这里要回到 13 */
+#io-export-config #io-export-name { font-size: var(--fs-md); line-height: 1.2; }
+.io-export-facts { display: block; }
+.io-sw-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+}
+.io-sw-name {
+  width: 120px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+  line-height: 20px;
+  color: var(--text);
+  cursor: pointer;
+}
+.io-tag-reco {
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  color: var(--accent);
+  background: var(--hover-bg);
+  border-radius: var(--radius-pill);
+  padding: 1px 7px;
+}
+/* 参数不勾就不该能点:口令加密在「包含密码」关着时整行禁用 */
+.io-sw-row .switch:has(input:disabled) { cursor: not-allowed; }
+.io-sw-row .switch input:disabled + .switch-slider { opacity: .45; }
+.io-sw-row .switch:has(input:disabled):hover .switch-slider { border-color: var(--border); }
+.io-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+}
+.io-row.between { justify-content: space-between; }
+.io-val {
+  font-size: var(--fs-md);
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.after-row { margin-top: 10px; }
+.io-passrow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+.io-pass-name {
+  width: 120px;
+  flex: none;
+  font-size: var(--fs-md);
+  line-height: 20px;
+  color: var(--muted);
+}
+.io-pass-inline {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+}
+/* 口令框外壳:.secret-input-wrap 自带 width:100%,在开关行/口令行里要能收缩到剩余宽度 */
+.io-pass-wrap { flex: 1 1 0%; width: auto; min-width: 0; }
+/* 口令位数不足:输入框边框转危险色(焦点态保持危险色,不回到蓝色描边) */
+.io-pass-inline.invalid,
+.io-pass-inline.invalid:focus { border-color: var(--danger); }
+
+/* 导入:拖放区(文件行已经在上面,空态只留一行提示,不再占大块高度) */
+.io-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 12px;
+  padding: 26px 16px 24px;
+  border: 1px dashed color-mix(in srgb, var(--text) 22%, transparent);
+  border-radius: var(--radius);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background-color var(--dur-2) var(--ease-out-expo);
+}
+.io-drop:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+.io-drop.io-drop-slim { margin: 12px 0 10px; padding: 14px 16px; gap: 0; }
+.io-drop-t { font-size: var(--fs-sm); color: var(--text); }
+.io-drop.io-drop-slim .io-drop-t { font-size: var(--fs-xs); color: var(--muted); }
+
+/* 导入:主机列表 */
+.io-list {
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.io-list-head,
+.io-item {
+  display: grid;
+  grid-template-columns: 1fr 148px 78px 32px 58px;
+  gap: 8px;
+  align-items: center;
+  padding: 0 10px;
+}
+.io-list-head {
+  height: 26px;
+  background: var(--bg2);
+  font-size: var(--fs-2xs);
+  color: var(--muted);
+}
+/* 最多只渲染 8 行(其余折叠成「还有 N 台」),所以常态不需要滚动条;
+   留 auto 只是兜底。滚动条一出现 WebKit 会让行宽算进滚动条宽度,
+   右侧状态列被裁 9px —— 用 8 行满高把这个路径从常态里去掉。 */
+.io-list-body { max-height: min(272px, 40vh); overflow-y: auto; overflow-x: hidden; }
+.io-list-head .hl-box { width: 14px; height: 14px; }
+.io-item {
+  height: 34px;
+  font-size: var(--fs-xs);
+}
+.io-item:last-child { border-bottom: 0; }
+.io-r-name,
+.io-r-addr,
+.io-r-group,
+.io-r-diff { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.io-r-name { color: var(--text); }
+.io-r-addr { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted); }
+.io-r-group { font-size: var(--fs-2xs); color: var(--muted); }
+.io-r-cred { font-size: var(--fs-2xs); }
+.io-r-cred.yes { color: var(--accent2); }
+.io-r-cred.no { color: var(--muted); }
+.io-r-kind {
+  justify-self: end;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-2xs);
+  line-height: 15px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.io-r-kind.add { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.io-r-kind.credOnly { color: var(--accent2); background: color-mix(in srgb, var(--accent2) 12%, transparent); }
+.io-r-kind.conflict { color: var(--warn-text); background: color-mix(in srgb, var(--warn-text) 12%, transparent); }
+.io-list-more {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  background: var(--bg2);
+  font: inherit;
+  font-size: var(--fs-2xs);
+  color: var(--accent);
+  text-align: center;
+  cursor: pointer;
+}
+.io-list-more:hover { background: var(--hover-bg); }
+
+/* 统计条 */
+.io-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 0 4px;
+}
+.io-chip {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-2xs);
+  line-height: 16px;
+  color: var(--muted);
+}
+.io-chip b { color: var(--text); font-family: var(--font-mono); font-weight: 500; }
+.io-chip.warn { color: var(--warn-text); }
+
+/* 导入:一次性写入(不伪造逐台百分比) */
+.io-progress { padding: 6px 0 10px; }
+.io-progress-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.io-bar {
+  margin-top: 8px;
+  height: 4px;
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.io-bar i {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: var(--radius-xs);
+  background: var(--accent);
+  animation: io-slide 1.15s ease-in-out infinite;
+}
+@keyframes io-slide {
+  from { transform: translateX(-105%); }
+  to { transform: translateX(290%); }
+}
+.io-progress-note { margin-top: 8px; font-size: var(--fs-2xs); color: var(--muted); }
+
+/* 差异最多两行:多行时不裁掉关键信息,超长再折 + title 兜底 */
+.io-r-diff {
+  font-size: var(--fs-2xs);
+  line-height: 1.4;
+  color: var(--warn-text);
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 主机库工具栏:导出所选用强调色 + 计数徽标,和「导出全部」区分;不填色,以免与新建主机抢层级 */
+.btn.is-scoped:not(:disabled) { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.btn-count {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 15px;
+}
+

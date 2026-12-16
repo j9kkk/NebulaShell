@@ -1,0 +1,21 @@
+/* ── 焦点规范(全应用唯一来源;新增控件不要再自己写 focus 描边/光晕) ────────
+   1. 文本输入类(input/select/textarea,以及 .model-chips / .jump-chips /
+      .tag-input-container 这类聚合成一个框的控件):
+        1px accent 描边 + 3px 柔光,光晕紧贴描边、中间不留缝 —— 视觉一条边。
+   2. 按钮族(button/[role=menuitem]/summary/可聚焦 tabindex 容器,见文件顶部):
+        2px accent 实线 outline + outline-offset:-2px —— 环向内压在自己 1px
+        边框上,边框被环盖住,整只控件只有一条边。实心按钮(主色/危险色底)
+        用 --focus-ring 换成"自身底色 40% + 白"的浅色环,几何完全相同。
+   两条互斥:文本输入类一律 outline:none。以前的写法是 2px outline + offset
+   2px(环浮在边框外 2px 处,中间一道缝),1px 边框 + 2px 硬线看着就是"双层
+   边框" —— 弹窗按钮、AI 面板小按钮、页签都踩过;统一成内嵌环后不再出现。
+   声明放文件末尾:选择器权重与组件规则同为 0,1,0,靠"最后声明"盖掉各组件的
+   默认描边色。需要例外的组件用更高权重自行覆盖:
+     .file-path:focus(只变亮)、#ai-input(一体外框,不加框)、
+     .model-chips-input / .tag-inner-input(容器内输入框,用 !important 清空)。 */
+:where(input, select, textarea):where(:not(.xterm-helper-textarea, [type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"])):is(:focus, :focus-visible) {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+

@@ -1,0 +1,491 @@
+/* 助手消息的 Markdown 排版:代码块是 SSH 场景的主体,给足对比度 */
+.ai-body > *:first-child { margin-top: 0; }
+.ai-body > *:last-child { margin-bottom: 0; }
+.ai-body p { margin: 4px 0; }
+.ai-body h3, .ai-body h4, .ai-body h5, .ai-body h6 { margin: 8px 0 4px; font-size: var(--fs-md); }
+.ai-body ul, .ai-body ol { margin: 4px 0; padding-left: 18px; }
+.ai-body blockquote { margin: 4px 0; padding: 2px 10px; border-left: 3px solid var(--accent); color: var(--muted); }
+.ai-body pre {
+  margin: 6px 0; padding: 8px 10px; overflow-x: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.ai-body pre code { font-family: var(--font-mono); font-size: var(--fs-sm); color: var(--accent2); }
+.ai-body code {
+  font-family: var(--font-mono); font-size: var(--fs-sm);
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 1px 4px;
+}
+.ai-body pre code { border: none; padding: 0; background: none; }
+.ai-code-block { min-width: 0; margin: 6px 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); }
+.ai-code-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+.ai-code-language { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: var(--fs-2xs); }
+.ai-code-warning { padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--warn); font-size: var(--fs-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-code-actions { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
+.ai-code-actions button, .ai-code-menu summary {
+  box-sizing: border-box; font: inherit; font-size: var(--fs-xs); line-height: 18px; padding: 0 5px;
+  color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xs); cursor: pointer; white-space: nowrap;
+}
+.ai-code-actions button:hover:not(:disabled), .ai-code-menu summary:hover { border-color: var(--accent); }
+.ai-code-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+.ai-code-actions .ai-code-execute { color: var(--accent); }
+.ai-code-menu { position: relative; }
+.ai-code-menu summary { list-style: none; }
+.ai-code-menu summary::-webkit-details-marker { display: none; }
+.ai-code-menu-items { position: absolute; bottom: calc(100% + 4px); top: auto; right: 0; z-index: var(--z-pane-overlay); min-width: 118px; padding: 4px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--floating-shadow); display: flex; flex-direction: column; gap: 2px; }
+.ai-code-menu-items button { display: block; width: 100%; padding: 3px 8px; }
+.ai-body .ai-code-block pre { margin: 0; border: none; border-radius: 0 0 var(--radius-sm) var(--radius-sm); white-space: pre; word-break: normal; }
+.ai-body a { color: var(--accent); }
+/* GFM 表格:AI 回复里的"报错-原因"对照常见,要能读;
+   气泡只有 92% 宽,宽表横向滚动而不是撑破布局 */
+.md-table-wrap { margin: 6px 0; overflow-x: auto; }
+/* 多机对比表：状态列（✓ 成功 / ⚠ 跳过）不折行，360px 下也不会折成「✓ 成/功」 */
+.md-table-wrap th.md-cell-status,
+.md-table-wrap td.md-cell-status { white-space: nowrap; }
+.ai-body table { border-collapse: collapse; font-size: var(--fs-sm); }
+.ai-body th, .ai-body td {
+  border: 1px solid var(--border);
+  padding: 4px 8px; text-align: left; white-space: nowrap;
+}
+.ai-body th { background: var(--bg); color: var(--muted); font-weight: 600; }
+.ai-body td:first-child code { color: var(--danger); }
+
+.ai-hint { color: var(--muted); font-size: var(--fs-sm); text-align: center; margin-top: 30px; padding: 0 20px; line-height: 1.6; }
+/* 发送按钮与输入框等高:textarea 是两行,按钮沿用 30px 刻度会矮一截 */
+/* 输入区 composer:上边框刻意去掉 —— 面板底部不再有分隔线,视觉与消息区连续;
+   底边与状态栏共享面板边缘(对齐靠"共享底边"而非锁高)。
+   .ai-composer 是一体外框:textarea 无自身边框,工具行嵌在同一圆角边框内。 */
+.ai-input-row {
+  display: flex; flex: none; padding: 10px 12px 10px;
+}
+.ai-composer {
+  position: relative;
+  flex: 1 1 0; min-width: 0;
+  /* 工具行四档自适应的容器:面板可拖到 260px,断点写在 .ai-composer-tools 之后 */
+  container-type: inline-size; container-name: composer;
+  display: flex; flex-direction: column; gap: 4px;
+  background: var(--bg2);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 4px;
+}
+/* 聚焦指示:composer 外框不变色、编辑器也不加描边/光晕 —— 一体外框下
+   再套一层聚焦框就是双框。#ai-input 显式清掉「焦点规范」的描边与光晕。 */
+#ai-input:focus, #ai-input:focus-visible { outline: none; box-shadow: none; }
+#ai-input {
+  /* contenteditable 富文本输入区:融进外框,无边框透明底,支持内联 .ai-chip(F10)。
+     默认最小高度 52px(对齐原 rows=2),随内容增高至 132px 后内部滚动。
+     position: relative 只作占位伪元素的定位容器 —— 占位语必须脱流,否则空态获焦
+     时 caret 会被排在行内伪元素之后(落到提示语末尾)。 */
+  position: relative;
+  flex: none; width: 100%; box-sizing: border-box;
+  min-height: 52px; max-height: 132px;
+  padding: 8px 10px; overflow-y: auto;
+  background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--text); font: inherit; font-size: var(--fs-sm); line-height: 20px;
+  white-space: pre-wrap; word-break: break-word;
+}
+/* 空态占位语:绝对定位脱流,inset 与 #ai-input 的 padding(8px 10px)精确对齐 ——
+   伪元素参与行内流时,空态获焦的 caret 会排在它之后(视觉落在提示语末尾)。
+   data-composing=1(IME 组合起手)时整条隐藏,避免预编辑文本与提示语重叠。 */
+#ai-input[data-empty="1"]:not([data-composing="1"])::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  inset: 8px 10px auto 10px;
+  color: var(--muted); pointer-events: none; user-select: none;
+}
+/* 内联 @主机 chip(F10/F13):contenteditable="false" 原子节点,18px 高,无删除叉 */
+.ai-chip {
+  position: relative; top: -1px;
+  display: inline-flex; align-items: center; gap: 3px;
+  height: 18px; padding: 0 6px; margin: 0 2px;
+  border-radius: var(--radius-pill);
+  background: var(--hover-bg); border: 1px solid var(--border-hover);
+  color: var(--accent); font: 600 var(--fs-xs)/1 var(--font-mono);
+  vertical-align: middle;
+  user-select: all; cursor: default; white-space: nowrap;
+}
+.ai-chip[data-out="true"] {
+  background: transparent; border: 1px dashed var(--muted);
+  color: var(--muted); text-decoration: line-through;
+}
+/* chip 移出范围阻塞提示条(F13/A4) */
+.ai-chip-warn {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 2px;
+  min-height: 24px; padding: 2px 6px;
+  font-size: var(--fs-xs); color: var(--warn);
+}
+.ai-chip-warn.hidden, .ai-chip-warn[hidden] { display: none; }
+.ai-chip-warn-icon { flex: none; display: inline-flex; color: var(--warn); }
+.ai-chip-warn-icon svg { width: 12px; height: 12px; }
+/* 360px 窄面板下允许两行：文案不能被截成「草稿里检测到口令键...」，
+   命中类别必须完整可读；按钮组整体换到第二行，不压掉文案。 */
+.ai-chip-warn-text {
+  flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere;
+}
+.ai-chip-warn-act {
+  flex: none; height: 20px; padding: 0 6px;
+  display: inline-flex; align-items: center;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--accent); background: transparent;
+  color: var(--accent); font: 500 var(--fs-xs)/1 var(--font-ui);
+  cursor: pointer; white-space: nowrap;
+}
+.ai-chip-warn-act:hover { background: var(--hover-bg); }
+/* P1：凭据脱敏守卫复用同一条提示条，只切换动作组 */
+.ai-chip-warn-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.ai-chip-warn-acts.hidden { display: none; }
+.ai-chip-warn-act.ghost { border-color: var(--border); color: var(--muted); }
+.ai-chip-warn-act.ghost:hover { border-color: var(--border-hover); color: var(--text); }
+/* 轻量引用 chip：文件/目录（红标=禁止、琥珀=读取时脱敏）、终端选区、指标快照 */
+.ai-chip-file, .ai-chip-dir { font-family: var(--font-mono); color: var(--text); }
+.ai-chip[data-redact="true"] { border-color: var(--warn); color: var(--warn); }
+.ai-chip[data-policy="deny"] { border-color: var(--danger); color: var(--danger); text-decoration: line-through; }
+.ai-chip-term { color: var(--accent2); }
+.ai-chip-snap { color: var(--accent2); }
+/* 历史回看时的轻量引用 chip 行：跟在用户消息正文下方，不与正文连成一行 */
+.ai-msg-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.ai-msg-refs .ai-chip { margin: 0; }
+/* Redact 档 chip 的琥珀盾牌（图标注册在 shared/icons.js） */
+.ai-chip-shield { display: inline-flex; align-items: center; color: var(--warn); }
+.ai-chip-shield svg { width: 10px; height: 10px; }
+/* `@主机:/路径` 补全行：目录/文件 + 大小 + 脱敏/禁止标 */
+.ai-path-ico { flex: none; width: 12px; display: inline-flex; justify-content: center; color: var(--muted); }
+.ai-path-row .nm { font-family: var(--font-mono); }
+.ai-path-row .meta.deny { color: var(--danger); }
+.ai-path-row .meta.redact { color: var(--warn); }
+/* 范围外显式扩权行：单一 `+` 图标 + 文案（文案里不再带 +，避免双加号） */
+.ai-path-add-scope {
+  margin-top: 2px; border-top: 1px solid var(--border-subtle);
+  border-radius: 0; color: var(--accent);
+}
+.ai-path-add-scope:hover { background: var(--hover-bg); }
+.ai-path-plus {
+  flex: none; width: 12px; display: inline-flex; justify-content: center;
+  font-weight: 700; color: var(--accent);
+}
+/* / 斜杠指令行：指令名 + 中文标签 + 一句说明
+   指令名定宽，中文标签紧随其后左对齐，说明吃满剩余宽度（不再被 .nm 的 flex:1 顶到最右，
+   也不会因 .meta 的 max-width:48% 把「故障诊断」这类说明截掉）。 */
+/* 说明：这三条必须比 `.ai-mention-row .nm/.meta` 更具体 —— 后者在文件后面，
+   同权重会被它的 flex:1/flex:none 覆盖回去，标签就又参差不齐了。 */
+.ai-mention-pop .ai-slash-row .nm { flex: none; width: 58px; min-width: 58px; }
+.ai-slash-label {
+  flex: none; padding: 1px 5px; border-radius: var(--radius-xs);
+  background: var(--surface-hover); color: var(--accent);
+  font-size: var(--fs-2xs); font-weight: 600;
+}
+.ai-mention-pop .ai-slash-row .meta {
+  flex: 1 1 auto; min-width: 0; max-width: none;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
+}
+/* SFTP 指针拖拽落点：拖入 .ai-composer 时整块虚线高亮（仅传路径，按需读取） */
+.ai-composer-drop {
+  position: absolute; inset: 0; z-index: var(--z-panel-drawer);
+  display: none; align-items: center; justify-content: center; gap: 6px;
+  box-sizing: border-box;
+  border: 1px dashed var(--accent); border-radius: var(--radius);
+  background: var(--bg2); color: var(--accent);
+  font-size: var(--fs-xs); pointer-events: none;
+}
+.ai-composer.drop-active .ai-composer-drop { display: flex; }
+.ai-composer-drop svg { width: 13px; height: 13px; }
+/* @ 候选浮层(F9/A2/A3):紧贴 .ai-composer 顶部向上展开 */
+.ai-mention-pop {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: var(--z-panel-drawer);
+  background: var(--bg2); border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--menu-shadow); padding: 4px;
+  max-height: 220px; overflow-y: auto;
+}
+.ai-mention-pop.hidden { display: none; }
+.ai-mention-hd {
+  font-size: var(--fs-xs); color: var(--muted); padding: 4px 8px 2px;
+  display: flex; align-items: center; justify-content: space-between;
+}
+.ai-mention-row {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; height: 32px; padding: 0 8px;
+  border: none; background: transparent;
+  border-radius: var(--radius-xs);
+  color: var(--text); font: inherit; text-align: left;
+  cursor: pointer;
+}
+.ai-mention-row:hover,
+.ai-mention-row.active {
+  background: var(--surface-hover);
+}
+.ai-mention-row .dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent2); flex: none;
+}
+.ai-mention-row .dot.off { background: var(--muted); }
+.ai-mention-row .nm {
+  font-size: var(--fs-sm); flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-mention-row.active .nm { color: var(--accent); font-weight: 600; }
+.ai-mention-row .meta { font-size: var(--fs-xs); color: var(--muted); flex: none; }
+.ai-mention-empty {
+  padding: 10px 8px; font-size: var(--fs-sm); color: var(--muted);
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+}
+.ai-mention-open-scope {
+  border: 1px solid var(--accent); background: transparent;
+  color: var(--accent); border-radius: var(--radius-xs);
+  height: 22px; padding: 0 8px; font: 500 var(--fs-xs)/1 var(--font-ui);
+  cursor: pointer;
+}
+.ai-mention-open-scope:hover { background: var(--hover-bg); }
+/* composer 工具行:左侧预留位 + 右侧模型触发钮/发送钮,嵌在外框内部 */
+.ai-composer-tools { display: flex; flex: none; align-items: center; gap: 5px; padding: 0 2px 2px; }
+.ai-composer-tools .spacer { flex: 1 1 0; min-width: 0; }
+/* 发送钮(参考 T3 Code 的圆形多态):28px 正圆,四态视觉分离 ——
+   ① 禁用(空草稿 / 范围阻断 / 凭据待确认):低对比柔和底 + not-allowed;
+   ② 就绪:实心主色 + 反白箭头;③ 生成中:克制危险圆钮 + 实心方停;
+   ④ 提交过渡:spinner 旋转 + pointer-events:none 防连点。
+   极窄档(面板 < 294px)26px,断点见文件末尾 @container composer (max-width: 262px)。 */
+.ai-input-row .ai-send {
+  flex: none; width: 28px; height: 28px; padding: 0;
+  border-radius: var(--radius-pill); border: 1px solid transparent;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    box-shadow var(--dur-2) var(--ease-in-out),
+    filter var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-input-row .ai-send svg { width: 15px; height: 15px; display: block; }
+
+/* ① 禁用态:不给整体 opacity(会啃掉正圆轮廓),用低对比底色表达不可点 */
+.ai-input-row .ai-send:disabled:not([data-submitting="true"]):not(.stop) {
+  opacity: 1;
+  background: color-mix(in srgb, var(--text) 9%, var(--bg2));
+  border-color: var(--border-subtle);
+  color: color-mix(in srgb, var(--muted) 78%, transparent);
+  cursor: not-allowed;
+  box-shadow: none;
+  filter: none;
+}
+
+/* ② 就绪态:高对比实心圆钮 */
+.ai-input-row .ai-send:not(:disabled):not(.stop):not([data-submitting="true"]) {
+  background: var(--btn-primary-bg);
+  border-color: transparent;
+  color: var(--btn-primary-text);
+  cursor: pointer;
+  --focus-ring: color-mix(in srgb, var(--accent) 40%, #fff);
+}
+.ai-input-row .ai-send:not(:disabled):not(.stop):not([data-submitting="true"]):hover {
+  filter: brightness(1.12);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.ai-input-row .ai-send:not(:disabled):not(.stop):not([data-submitting="true"]):active {
+  transform: scale(0.94);
+}
+
+/* ③ 停止态:克制危险圆钮 + 实心方停(图标由 setAiBusy 注入 stop) */
+.ai-input-row .ai-send.stop {
+  opacity: 1;
+  background: color-mix(in srgb, var(--danger) 16%, var(--bg2));
+  border-color: color-mix(in srgb, var(--danger) 48%, transparent);
+  color: var(--danger);
+  cursor: pointer;
+  --focus-ring: color-mix(in srgb, var(--danger) 40%, #fff);
+}
+.ai-input-row .ai-send.stop svg { width: 13px; height: 13px; }
+.ai-input-row .ai-send.stop svg rect { fill: currentColor; stroke: none; }
+.ai-input-row .ai-send.stop:hover {
+  background: color-mix(in srgb, var(--danger) 24%, var(--bg2));
+  border-color: var(--danger);
+  filter: none;
+}
+.ai-input-row .ai-send.stop:active { transform: scale(0.94); }
+
+/* ④ 提交过渡态:双击连发在这里被拦掉(pointer-events 不吃点击) */
+.ai-input-row .ai-send[data-submitting="true"] {
+  opacity: 1;
+  background: color-mix(in srgb, var(--btn-primary-solid) 72%, var(--bg2));
+  border-color: transparent;
+  color: var(--btn-primary-text);
+  pointer-events: none;
+  cursor: progress;
+}
+.ai-input-row .ai-send[data-submitting="true"] svg {
+  width: 14px; height: 14px;
+  animation: ai-spin calc(var(--dur-4) * 2.5) linear infinite;
+}
+
+/* ---- AI 工具回合:模式选择器 / 步骤行 / 确认卡(档位色由 --tier 决定) ---- */
+/* 模式触发钮(composer 工具行左端):「主机名 · 模式名」。主机名空间不足时
+   先截断(ellipsis),模式名 flex:none 永不截断 —— 模式是安全语义,必须可读。
+   收缩下限 = 触发钮 min-content(主机名经单列 grid 只计「…」宽),flex-shrink
+   远大于模型钮:与模型名争宽时主机名先截断,截到下限后才轮到模型名。 */
+.ai-mode-trigger {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  height: 26px; padding: 0 6px;
+  background: none; border: none; border-radius: var(--radius-sm);
+  color: var(--muted); font-size: var(--fs-sm); font-family: inherit;
+  cursor: pointer; white-space: nowrap;
+}
+.ai-mode-trigger:hover { background: var(--surface-hover); color: var(--text); }
+.ai-mode-trigger:disabled { opacity: 0.6; cursor: not-allowed; }
+.ai-mode-trigger[hidden] { display: none; }
+.ai-mode-icon { flex: none; display: inline-flex; }
+.ai-mode-icon svg { width: 13px; height: 13px; }
+.ai-mode-host-wrap { display: grid; grid-template-columns: minmax(14px, max-content); min-width: 0; }
+.ai-mode-host-wrap[hidden] { display: none; }
+.ai-mode-host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ai-mode-sep { flex: none; }
+.ai-mode-name { flex: none; color: var(--text); }
+.ai-mode-short { display: none; flex: none; color: var(--text); }
+.ai-mode-trigger[data-mode="auto"] .ai-mode-name,
+.ai-mode-trigger[data-mode="auto"] .ai-mode-icon { color: var(--warn); }
+/* 完全托管:没有确认卡兜底,触发钮用危险色常驻提示当前处于托管状态 */
+.ai-mode-trigger[data-mode="full"] .ai-mode-name,
+.ai-mode-trigger[data-mode="full"] .ai-mode-icon { color: var(--danger); }
+/* 锁定态(主机策略只允许手动) */
+.ai-mode-trigger[data-locked="true"] .ai-mode-icon { color: var(--muted); }
+.ai-mode-trigger[data-degraded="true"] { color: var(--warn); }
+/* root 徽标(菜单头部「将作用于 host · user」用) */
+.ai-root-badge { flex: none; padding: 0 5px; border-radius: var(--radius-xs); font-size: var(--fs-xs); line-height: 16px; color: var(--text-on-accent); background: var(--danger); }
+/* ── 单时间线过程视窗（SPEC §2.2）：固定 22px 状态条 + 180px 单滚动视窗 + 20px 顶部 mask ──
+   思考行 / 轻量中间说明行 / 22px 步骤行按时间顺序混排；自动贴底，点状态条原地展开全部。
+   收口时把共享 .ai-step-list 原样交给折叠区（行高 22px / 行距 2px 完全一致 → 0px 跳变）。 */
+.ai-live-steps {
+  flex-shrink: 0; align-self: stretch;
+  margin-left: 32px; min-width: 0; max-width: none; width: auto;
+  display: flex; flex-direction: column; font-size: var(--fs-sm);
+}
+.ai-live-steps-head {
+  display: flex; align-items: center; gap: 5px; width: 100%;
+  height: 22px; min-height: 22px; padding: 0 4px;
+  border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted);
+  font: inherit; font-size: var(--fs-sm); line-height: 1.4; text-align: left; cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ai-live-steps-head:hover { color: var(--text); background: var(--surface-hover-weak); }
+.ai-live-steps-dot {
+  flex: none; width: 6px; height: 6px; border-radius: var(--radius-pill);
+  background: var(--accent); animation: ai-breathe 1.6s var(--ease-in-out) infinite;
+}
+.ai-live-steps[data-awaiting="true"] .ai-live-steps-dot { background: var(--warn); animation: none; }
+.ai-live-steps-label, .ai-live-label-short { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-live-steps-fail { flex: none; color: var(--danger); font-weight: 500; white-space: nowrap; }
+.ai-live-steps-fail[hidden] { display: none; }
+.ai-live-label-short, .ai-live-toggle-short { display: none; }
+.ai-live-label-short[hidden], .ai-live-toggle-short[hidden] { display: none; }
+.ai-live-steps-toggle, .ai-live-toggle-short { flex: none; font-size: var(--fs-xs); color: var(--accent); font-weight: 500; white-space: nowrap; }
+.ai-live-steps-toggle[hidden] { display: none; }
+.ai-live-steps-chev {
+  flex: none; width: 12px; height: 12px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); opacity: .78; transition: transform var(--dur-fast) var(--ease);
+}
+.ai-live-steps-chev svg { width: 12px; height: 12px; }
+.ai-live-steps[data-expanded="true"] .ai-live-steps-chev { transform: rotate(90deg); }
+/* 固定最大高度 180px 的单滚动视窗：折叠=锁 180px + 顶部 20px mask 渐隐（不依赖底色 token） */
+.ai-live-steps-viewport {
+  margin-top: 3px; padding: 2px 2px 2px 0;
+  max-height: 180px; overflow-y: auto; overflow-x: hidden;
+}
+.ai-live-steps[data-overflow="true"][data-expanded="false"] .ai-live-steps-viewport {
+  height: 180px; max-height: 180px;
+  overflow-y: auto; overflow-x: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 100%);
+}
+.ai-live-steps[data-expanded="true"] .ai-live-steps-viewport {
+  height: auto; max-height: none; overflow: visible; padding: 5px 0;
+  border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle);
+  -webkit-mask-image: none; mask-image: none;
+}
+
+/* 共享步骤列表：执行中视窗与完成态折叠区走同一套行高/行距，收口迁移只换父容器 */
+.ai-step-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ai-step-list > .ai-step,
+.ai-step-list > .ai-live-note { width: 100%; max-width: 100%; margin-left: 0; align-self: stretch; }
+
+/* 步骤行 / 原子行：与 assistant 气泡同约束（align-self:flex-start + 92% 宽），
+   32px 左缩进（头像列）保持不变，右边界与气泡一致。
+   两级渐进披露下过程区不再画卡片：无底色、无外框，只靠 22px 扁平行高与折叠区的
+   1px 分隔线维持秩序 —— 三层边框套娃正是这次要消灭的问题。 */
+.ai-step { flex-shrink: 0; align-self: flex-start; width: calc(92% - 32px); max-width: calc(92% - 32px); margin-left: 32px; min-width: 0; display: flex; flex-direction: column; font-size: var(--fs-sm); }
+/* 行容器：展开/收起钮与运行中的停止钮并排。悬停底色只画这一层 —— head 必须保持透明，
+   否则父子两条半透明规则叠成两层 alpha，行尾停止钮那一段只有一层，出现明暗竖缝。 */
+.ai-step-row { display: flex; align-items: center; min-width: 0; padding-right: 4px; border-radius: var(--radius-xs); transition: background var(--dur-fast) var(--ease); }
+.ai-step-row:hover { background: var(--surface-hover-weak); }
+.ai-step-head {
+  display: flex; align-items: center; gap: 6px; flex: 1 1 auto; width: 100%; min-width: 0;
+  height: 22px; min-height: 22px; padding: 0 0 0 4px; border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted);
+  font: inherit; font-size: var(--fs-sm); line-height: 1.4; text-align: left; cursor: pointer;
+}
+.ai-step-head:hover { color: var(--text); }
+/* 13px 图标列：与汇总行图标同一条左缘（两者内距都是 4px）。 */
+.ai-step-icon { flex: none; width: 13px; height: 13px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
+.ai-step-icon svg { width: 13px; height: 13px; }
+.ai-step[data-status="running"] .ai-step-icon { color: var(--accent); animation: ai-step-pulse 1.2s ease-in-out infinite; }
+.ai-step[data-status="error"] .ai-step-icon { color: var(--danger); }
+@keyframes ai-step-pulse { 50% { opacity: .35; } }
+/* 预览：图标之后唯一可伸缩的内容（单行省略）；路径类拆「目录 + 文件名」中间省略。 */
+.ai-step-preview { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; overflow: hidden; }
+.ai-step-preview.is-mono { font-family: var(--font-mono); }
+.ai-step-preview-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-step-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-step-file { flex: none; white-space: nowrap; }
+.ai-step-note { flex: none; margin-left: 4px; opacity: .78; white-space: nowrap; }
+/* 多机回合的轻量主机前缀：无边框、等宽、--muted；单机整段不渲染（不再有亮蓝 @主机 胶囊）。 */
+.ai-step-host-prefix { flex: none; margin-right: 4px; color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 500; opacity: .85; white-space: nowrap; }
+.ai-step[data-status="error"] .ai-step-host-prefix { color: var(--danger); opacity: 1; }
+/* 状态位：正常态克制灰阶（纯耗时独占 .ai-step-status-dur，窄档让位给命令正文），
+   失败才用 danger 醒目提示。 */
+.ai-step-status { flex: none; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ai-step-status-muted { color: var(--muted); opacity: .72; }
+.ai-step-status-error { color: var(--danger); font-weight: 600; }
+/* 右侧 18px 槽位：收口后的 chevron 与运行中的停止钮等宽同理，右缘齐平（12px 图标居中）。
+   运行态隐藏 chevron（右列由停止钮占位），两态右缘齐平，收口瞬间不抖动。 */
+.ai-step-chev { flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); opacity: .68; transition: transform var(--dur-fast) var(--ease); }
+.ai-step-chev svg { width: 12px; height: 12px; }
+.ai-step-head[aria-expanded="true"] .ai-step-chev { transform: rotate(90deg); }
+.ai-step[data-status="running"] .ai-step-chev,
+.ai-step[data-status="pending"] .ai-step-chev { display: none; }
+/* 按会话授权免确认执行的命令：小标签，title 写明授权类别与站点 */
+.ai-step-tag {
+  flex: none; padding: 0 5px; border-radius: var(--radius-xs); font-size: var(--fs-2xs); line-height: 16px;
+  color: var(--warn); border: 1px solid var(--warn); cursor: help;
+}
+/* 完全托管下未经确认的高危命令：同一位置换成危险色，和「按授权」区分开 */
+.ai-step-tag.danger { color: var(--danger); border-color: var(--danger); }
+/* 停止钮：固定 18×18 槽位（与收口后的 chevron 等宽），且必须是 .ai-step-head 的兄弟节点
+   （button 里套 button 是非法 DOM）。运行态它顶替隐藏的 chevron，右列齐平。 */
+.ai-step-stop {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; margin-left: 6px; margin-right: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-xs);
+  background: transparent; color: var(--danger); cursor: pointer;
+}
+.ai-step-stop:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-hover-bg); }
+.ai-step-stop:disabled { opacity: .45; cursor: default; }
+.ai-step-card:empty { display: none; }
+/* 失败原因独立成行:不再挤进 26px 的步骤行(会压掉预览、与主机前缀叠字) */
+.ai-step-err {
+  display: flex; align-items: center; gap: 6px; min-height: 22px;
+  margin: 0 0 4px 22px; padding: 3px 7px; border-left: 2px solid var(--danger); border-radius: var(--radius-xs);
+  background: color-mix(in oklab, var(--danger) 7%, transparent);
+  color: var(--danger); font-size: var(--fs-xs);
+}
+.ai-step-err[hidden] { display: none; }
+/* 原因文字允许换行:360 宽面板里整句 20 字装不进一行,截断会把「请先重新连接」这句关键指令吃掉 */
+.ai-step-err-txt { flex: 1 1 auto; min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
+.ai-step-err-act {
+  flex: none; padding: 0 6px; height: 18px; border: 1px solid currentColor; border-radius: var(--radius-xs);
+  background: transparent; color: var(--danger); font: inherit; font-size: var(--fs-xs); cursor: pointer;
+}
+.ai-step-err-act:hover:not(:disabled) { background: var(--danger-hover-bg); }
+.ai-step-err-act:disabled { opacity: .6; cursor: default; }
+.ai-step-err-act[data-ok="true"] { color: var(--accent); }
+.ai-confirm-cmd, .ai-confirm-preview pre {
+  margin: 0; white-space: pre-wrap; word-break: break-all;
+  font: var(--fs-xs)/1.45 var(--font-mono); color: var(--text);
+}
+.ai-card-done { padding: 2px 8px 6px 28px; color: var(--muted); }
+

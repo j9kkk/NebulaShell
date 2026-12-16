@@ -1,0 +1,346 @@
+/* ===== 模型配置与思考强度 (阶段 2/3) ===== */
+.model-config-section {
+  display: flex; flex-direction: column; gap: 8px; width: 100%;
+}
+.model-config-toolbar {
+  display: flex; gap: 8px; align-items: center; width: 100%;
+}
+/* 工具栏右侧「拉取模型」:纯图标按钮 —— 文案进 title / aria-label,不占一行文字;
+   尺寸固定 32px,与左侧 .model-chips-quick 的 height:32px 精确等高对齐。 */
+.model-config-toolbar #btn-ai-fetch-models {
+  width: 32px; height: 32px; flex: none; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+/* 执行态:圆环原地转(复用已有的 ai-spin keyframes,reduced-motion 由全局块兜底) */
+.model-config-toolbar #btn-ai-fetch-models.is-loading svg { animation: ai-spin 0.9s linear infinite; }
+.model-chips-quick {
+  flex: 1; min-width: 0;
+  display: flex; align-items: center;
+  background: var(--bg2); border: 1px solid var(--border);
+  border-radius: var(--radius-xs); padding: 2px 6px; height: 32px;
+}
+.model-chips-quick:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-halo); }
+.model-table-wrap {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg2); max-height: 240px; overflow-y: auto;
+  scrollbar-width: thin;
+}
+.model-table-empty {
+  padding: 24px 16px; text-align: center; font-size: var(--fs-sm); color: var(--muted);
+}
+.model-table {
+  display: flex; flex-direction: column;
+}
+.model-table-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; border-bottom: 1px solid var(--border);
+  transition: background var(--dur-fast) var(--ease);
+  font-size: var(--fs-md);
+}
+.model-table-row:last-child { border-bottom: none; }
+.model-table-row:hover { background: var(--hover-bg); }
+.model-table-row.is-default { background: var(--surface-hover); }
+.model-row-radio {
+  cursor: pointer; margin: 0; flex: none;
+}
+.model-row-title-wrap {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px;
+  cursor: pointer;
+}
+.model-row-name {
+  font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.model-badge {
+  font-size: var(--fs-2xs); line-height: 1; padding: 2px 5px; border-radius: var(--radius-xs);
+  font-weight: 500; flex: none;
+}
+.badge-default { background: var(--accent); color: var(--text-on-accent); }
+.badge-ctx { background: var(--panel); border: 1px solid var(--border); color: var(--muted); }
+/* 本地推荐值(未从供应商拿到):虚线边框 + 弱化的问号提示,与权威值区分开 */
+.badge-ctx[data-source="inferred"] {
+  border-style: dashed;
+  color: var(--warn);
+}
+/* 弹窗顶部的能力值来源说明:跨满整行,弱化为注释 */
+.cfg-source-note {
+  grid-column: 1 / -1;
+  margin: -2px 0 2px;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--muted);
+}
+.cfg-source-note[data-source="inferred"] { color: var(--warn); }
+.cfg-source-note[data-source="upstream"] { color: var(--accent2, var(--accent)); }
+.badge-vision { background: color-mix(in srgb, var(--cap-vision) 15%, transparent); color: var(--cap-vision); border: 1px solid color-mix(in srgb, var(--cap-vision) 30%, transparent); }
+.badge-reasoning { background: color-mix(in srgb, var(--cap-reasoning) 15%, transparent); color: var(--cap-reasoning); border: 1px solid color-mix(in srgb, var(--cap-reasoning) 30%, transparent); }
+.model-row-actions {
+  display: flex; align-items: center; gap: 4px; flex: none;
+}
+.model-row-btn {
+  background: transparent; border: none; padding: 4px; border-radius: var(--radius-xs);
+  color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.model-row-btn:hover { background: var(--surface-hover); color: var(--text); }
+.model-row-btn.del:hover { background: var(--danger-hover-bg); color: var(--danger); }
+
+/* 编辑模型能力配置弹窗 */
+.model-config-card {
+  width: 540px; max-width: calc(100vw - 32px);
+}
+.field-with-unit {
+  display: flex; align-items: center; gap: 6px;
+}
+.field-with-unit .inp { flex: 1; min-width: 0; }
+.field-with-unit .unit-text { font-size: var(--fs-sm); color: var(--muted); }
+.reasoning-levels-wrap {
+  display: flex; flex-direction: column; gap: 6px;
+}
+/* 推理等级的「行标签」:标注的是一组档位行而不是单个控件,所以不是 label。
+   视觉与其他 .form-grid 标签列一致。 */
+.form-grid > .field-label { color: var(--muted); font-size: var(--fs-md); line-height: 20px; }
+/* 档位编辑行:左列只读等宽 key(等宽字体让 low/medium/high 长短可预期),
+   右列显示名输入框。列宽与表头严格同轨,避免 key 长短不同时输入框左右跳。 */
+.reasoning-levels { display: grid; gap: 4px; min-width: 0; }
+.reasoning-level-head,
+.reasoning-level-row {
+  display: grid;
+  grid-template-columns: minmax(56px, 0.62fr) minmax(0, 1fr) 24px;
+  gap: 6px; align-items: center; min-width: 0;
+}
+.reasoning-level-head {
+  font-size: var(--fs-2xs); color: var(--muted); padding: 0 2px;
+}
+.reasoning-level-key {
+  font-family: var(--font-mono); font-size: var(--fs-sm);
+  color: var(--muted); padding: 0 6px;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.reasoning-label-input { min-height: 26px; padding: 0 8px; font-size: var(--fs-sm); }
+.reasoning-level-del {
+  border: 0; border-radius: var(--radius-xs); background: none;
+  color: var(--muted); cursor: pointer; padding: 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.reasoning-level-del:hover { color: var(--danger); background: var(--surface-hover); }
+.reasoning-levels-empty { font-size: var(--fs-sm); color: var(--muted); }
+.reasoning-add-row {
+  display: flex; gap: 6px; align-items: center;
+}
+.reasoning-add-row .inp { width: 140px; }
+.mapping-editor-wrap {
+  display: flex; flex-direction: column; gap: 4px;
+}
+.mapping-editor-wrap textarea {
+  font-family: var(--font-mono, monospace) !important; font-size: var(--fs-sm);
+  tab-size: 2; line-height: 1.4;
+  /* 只允许竖向拖拽:横向拖会把参数映射框拉出表单网格,右侧压住「保存」行 */
+  resize: vertical;
+}
+.cfg-error { font-size: var(--fs-xs); color: var(--danger); min-height: 16px; }
+
+/* 底部模型菜单内的思考强度滑块:色彩渐变轨道 + 漂浮粒子 + 白色大滑块。
+   颜色本身编码强度(绿=轻 → 青=中 → 蓝=重),粒子让"思考在流动"可感;
+   原生 range 保持透明叠在上层,键盘操作与无障碍语义完全不变。 */
+.ai-model-reasoning-section {
+  padding: 8px 10px 10px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ai-reasoning-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: var(--fs-xs); color: var(--muted);
+}
+/* 收缩优先级:标题与档位值绝不压缩(它们是这张卡片的主信息),弹性 spacer
+   先归零;超长键位(Windows/Linux 的 Ctrl+Shift+Alt+T)由徽章自己省略,
+   完整组合键仍在 title 提示里。 */
+.ai-reasoning-title { flex: none; font-weight: 500; white-space: nowrap; }
+.ai-reasoning-head .spacer { flex: 1 1 auto; min-width: 0; }
+/* 当前档位:比标题大一号、白色加粗(截图里的「最高」)。
+   收缩优先级沿用头部既有约定:标题与档位值不压缩(主信息),快捷键徽章自己省略。
+   但显示名可由用户改成长中文 —— 用 max-width 封顶 + 省略号,既不会把定宽菜单
+   撑开(菜单一宽滑轨就跟着变),也不会把短名「超高」压成「超…」。 */
+.ai-reasoning-value {
+  flex: none; min-width: 0; max-width: 7.5em;
+  font-size: var(--fs-md); font-weight: 600; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* 快捷键徽章:文本由 applyAccelTitles 按平台渲染(⌘T / Ctrl+T / CtrlShift…),
+   字体必须走 --font-mono 规范 —— 不写会落到 UA 默认 monospace,
+   各平台解析出的实际字体不同,与设置页的 kbd 不一致。
+   宽度策略:优先完整显示(Windows/Linux 的 Ctrl+Shift+Alt+T 约 108px);
+   只有超出头部行时才省略,完整组合键仍在 title 提示里。 */
+.ai-reasoning-accel {
+  flex: 0 1 auto; min-width: 0; font-size: var(--fs-2xs); padding: 1px 5px; border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  background: var(--bg2); border: 1px solid var(--border); color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+/* 键位被用户清空时徽章无内容:隐藏,避免渲染成空心小条 */
+.ai-reasoning-accel:empty { display: none; }
+
+.ai-reasoning-slider-wrap {
+  position: relative; display: flex; align-items: center;
+  --thumb-s: 22px;
+  /* 轨道相对 wrap 的左右内缩:轨道帽半径 9px 比滑块半径 11px 小 2px,
+     内缩 2px 后滑块在两端时圆心与轨道端帽圆心重合。
+     JS 只写滑块圆心相对 wrap 的 --fill 像素值,填充层宽度由这里减掉内缩,
+     避免 JS 混用 wrap/track 两套坐标基准(曾导致进度边沿比球心右移 2px)。 */
+  --track-inset: 2px;
+}
+/* 轨道本体:未走完的部分是灰色沟槽,走完的部分由 --fill 宽度的渐变层覆盖。
+   --fill 是滑块圆心位置(JS 每次同步,相对 wrap 左缘),因此"轨道颜色随档位推进",
+   与参考稿一致:低/中/高档只见左侧绿色,最高档铺满绿→蓝渐变。
+   轨道比滑块矮,滑块略微探出轨道上下外缘。 */
+.ai-reasoning-track {
+  position: absolute; top: 0; bottom: 0;
+  left: var(--track-inset); right: var(--track-inset);
+  height: 18px; margin: auto 0;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--reasoning-track-empty);
+  box-shadow: var(--shadow-inset);
+}
+/* 已填充进度层:宽度 = 滑块圆心(--fill) - 轨道左内缩(--track-inset),
+   进度边沿因此逐帧贴合球心。配色按参考稿分两态:
+   - 常态(低/中/高档):纯绿实体填充,右侧是灰色沟槽 —— 颜色不表达强度,
+     长度表达;
+   - 最高档(.is-max):整条铺满绿→青→蓝渐变,颜色本身成为"冲刺态"的信号。
+   overflow 裁切在父级,圆角由父级统一收口。
+   宽度**不做 CSS 过渡**:位移与填充由 JS 同一个 rAF 逐帧写同一个像素值
+   (见 applyReasoningThumbPosition)。分开交给 CSS 过渡时两者永远差一帧以上,
+   拖拽时实测进度边沿落后球心 67px;而且系统 WKWebView 不保证对派生自
+   自定义属性的宽度做过渡。这里只留颜色过渡。 */
+.ai-reasoning-track::before {
+  content: '';
+  position: absolute; inset: 0 auto 0 0;
+  width: calc(var(--fill, 0px) - var(--track-inset));
+  border-radius: var(--radius-pill);
+  background: var(--reasoning-color);
+  transition: background-color var(--dur) var(--ease);
+}
+/* 最高档渐变:常驻一层预置渐变,只切 opacity。
+   以前渐变画在进度填充层上,并用 JS 每次采样写进 --track-w 当 background-size ——
+   填充宽度一变,背景就被重新缩放,最高档因此"闪"。这一层尺寸与填充无关:
+   渐变跨度对齐两端的滑块圆心(等宽 22px 的行程),轨道自己缩放即可。
+   绘制边沿必须和绿色填充共用同一条线:右侧用 clip-path 裁到 --fill
+   (相对 wrap 的球心,减掉轨道左内缩换算成轨道内坐标)。裁切只改可视范围、
+   不改背景尺寸,所以最高档依然不会因填充变化重新缩放渐变。裁切不做过渡:
+   --fill 每帧由 JS 写一次,这里当帧就跟上,与绿色边沿严格同一条线。 */
+.ai-reasoning-max-paint {
+  position: absolute; inset: 0;
+  background: var(--reasoning-gradient-max);
+  background-size: calc(100% - 18px) 100%;
+  background-position-x: 9px;
+  background-repeat: no-repeat;
+  clip-path: inset(0 calc(100% - var(--fill, 0px) + var(--track-inset)) 0 0);
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+  pointer-events: none;
+}
+.ai-reasoning-slider-wrap.is-max .ai-reasoning-max-paint { opacity: 1; }
+/* 粒子:低档位是静止的小点(垫在渐变之上,表示刻度感);
+   最高档(.is-max)只把粒子换成更亮的颜色,不启动任何动画 ——
+   已确认的原型明确要求最高档"渐变层只改变 opacity、粒子静止";
+   动起来的粒子会与轨道进度的采样竞争,制造视觉闪烁。 */
+.ai-reasoning-particle {
+  position: absolute;
+  left: var(--x); top: var(--y);
+  width: var(--s); height: var(--s);
+  border-radius: 50%;
+  background: var(--particle);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.ai-reasoning-slider-wrap.is-max .ai-reasoning-particle {
+  background: var(--particle-strong);
+}
+/* 可视 thumb:独立元素,档位切换(点击刻度/方向键)时沿轨道平移。
+   原生 range 的 thumb 伪元素读不到位移,只能靠它自己动。
+   位移由 JS 直写 inline translate,并与进度填充/渐变裁切共用同一个 rAF
+   里的同一个像素值 —— 三者任何一帧都不会错位。CSS 这里不写 transition:
+   再叠一层过渡只会让填充与球心重新分家(拖拽时旧实现落后 67px)。
+   位移必须用 translate 属性而不是 transform:独立变换属性的合成顺序固定为
+   translate → rotate → scale → transform,hover 的 scale 排在 transform 外层,
+   若把位移写进 transform,放大时位移会被一起放大(球心横向甩出 位移×0.08,
+   最高档达 13px)。translate 在 scale 内层,放大只影响球体本身。
+   垂直居中因此走 top,不能用 transform 的 -50%。
+   原生 thumb 保持透明但尺寸一致,保证命中区域与可视元素完全重合。 */
+.ai-reasoning-thumb {
+  position: absolute;
+  top: calc(50% - var(--thumb-s) / 2); left: 0;
+  width: var(--thumb-s); height: var(--thumb-s);
+  border-radius: 50%;
+  translate: 0 0;
+  background: var(--knob-bg);
+  /* 亮色下面板底色接近白色,纯白滑块仅靠阴影无法辨认 → --shadow-thumb 在亮色里带一圈灰描边 */
+  box-shadow: var(--shadow-thumb);
+  pointer-events: none;
+}
+/* 原生滑块:完全透明,只保留交互区域与键盘行为。
+   必须显式重置 border/padding/border-radius:不重置会继承全局 input 规则
+   (style.css 顶部),在渐变轨道外渲染出一圈 8px 圆角的输入框描边。 */
+.ai-reasoning-slider {
+  position: relative; z-index: var(--z-base);
+  width: 100%; height: 26px; margin: 0;
+  -webkit-appearance: none; appearance: none;
+  background: transparent; cursor: pointer;
+  border: 0; padding: 0; border-radius: 0;
+}
+.ai-reasoning-slider:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-pill); }
+.ai-reasoning-slider::-webkit-slider-runnable-track { background: transparent; height: 26px; }
+.ai-reasoning-slider::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 22px; height: 22px; border-radius: 50%;
+  background: transparent; border: none; cursor: grab;
+}
+.ai-reasoning-slider::-webkit-slider-thumb:active { cursor: grabbing; }
+/* 拖拽中/悬停:球体轻微放大提示可抓取(scale 与位移分轴,互不影响)。
+   位移与填充都在 JS 里逐帧写,不再需要按状态关过渡。 */
+.ai-reasoning-slider-wrap.dragging .ai-reasoning-thumb,
+.ai-reasoning-slider-wrap:hover .ai-reasoning-thumb { scale: 1.08; }
+/* Firefox 等价选择器(项目主用 WebKit,但别留半边坏掉) */
+.ai-reasoning-slider::-moz-range-track { background: transparent; height: 26px; }
+.ai-reasoning-slider::-moz-range-thumb {
+  width: 22px; height: 22px; border-radius: 50%;
+  background: transparent; border: none; cursor: grab;
+}
+
+.modal:not(.hidden) { animation: fade-in var(--dur-2) var(--ease-out-expo) both; }
+.modal:not(.hidden) .modal-card { animation: card-in var(--dur-3) var(--ease-out-expo) both; }
+
+/* 侧边面板(#sidebar / #ai-panel)展开与收起:宽度过渡,规则写在各自定义处。
+   早期版本用 transform 滑入规避宽度动画(每帧重排 + xterm fit 的开销),但
+   transform 撑不开布局,收起方向也无从动画;实际每帧 fit 与手动拖拽调宽走的是
+   同一条 ResizeObserver 路径,开销可接受,故改为双向宽度过渡。
+   拖拽调宽逐帧写 width,过渡必须关掉,否则拖动不跟手。 */
+body.resizing #sidebar,
+body.resizing #ai-panel,
+body.resizing #ai-panel > * { transition: none; }
+
+/* 窗格:聚焦描边淡入,减少分屏时焦点跳变的突兀感 */
+.term-pane { transition: outline-color var(--dur-2) var(--ease-out-expo), box-shadow var(--dur-3) var(--ease-out-expo); }
+
+/* 终端设置等表单控件与按钮的过渡已在 .btn 上;这里补齐输入控件的焦点反馈
+   (box-shadow 一并过渡,「焦点规范」的 3px 柔光才是渐显而不是硬跳) */
+input, select, textarea { transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease); }
+
+/* 系统开启"减弱动态效果"时全站统一收拢(无障碍要求,不是可选项;集中于此,不散落各模块) */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* 呼吸/雷达/按压形变类状态元素的静态可见兜底 */
+  .ai-thread-trigger.has-busy .ai-thread-dot { animation: none; }
+  .ai-scroll-dot { animation: none; }
+  .switch:active .switch-slider::after,
+  .switch input[type="checkbox"]:checked:active + .switch-slider::after { width: 16px; }
+  .term-pane.pane-rec::after,
+  .term-pane.pane-rec .pane-rec-badge { animation: none; opacity: 0.85; }
+  .fp-task-bar.is-running > i { animation: none; }
+  .rdp-radar > span,
+  .vnc-radar > span { animation: none; opacity: 0.5; }
+}
+

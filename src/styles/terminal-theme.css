@@ -1,0 +1,398 @@
+/* ================= 终端主题:实时预览 / 预设 / 16 色编辑器 / 导入导出 =================
+   视觉与尺寸全部对齐 .oil-ui/terminal-themes 原型(已验收):预览块贴顶吸附,
+   预设三列,自定义主题与编辑器为滚动内容。--tp-* 由 renderPreview() 按当前
+   调色板写入,这里只给「样式表里自己也用得到」的兜底值 —— 定义在本文件内,
+   lint-css-contract 才认这些变量已定义(单靠 JS setProperty 会被当成幽灵变量)。 */
+
+.settings-sec > .term-preview-wrap {
+  position: sticky;
+  top: -4px;
+  z-index: var(--z-base);
+  background: var(--panel);
+}
+/* 吸附后容器 4px 内距会漏出下滚的内容,用一条同色遮罩盖住这条缝 */
+.settings-sec > .term-preview-wrap::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: -5px;
+  height: 5px;
+  background: var(--panel);
+}
+.term-preview-meta { color: var(--muted); font-weight: 400; }
+/* 预览块底部轻注:说明示例只演示 ANSI 16 色,消除单色 bash 与彩色预览的预期差 */
+.term-preview-note {
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg2);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+}
+.term-follow-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.modal-foot-hint { margin-right: auto; font-size: var(--fs-xs); color: var(--muted); }
+.segmented-slider[data-value="light"] .segmented-thumb { transform: translateX(100%); }
+
+.term-preview-wrap {
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  margin-bottom: 12px;
+  margin-right: 4px;
+}
+.term-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.term-preview-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.term-preview-title strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.term-preview-screen {
+  padding: 10px 12px;
+  min-height: 108px;
+  max-height: 168px;
+  overflow: hidden;
+  background: var(--tp-bg);
+  color: var(--tp-fg);
+  font-family: var(--tp-font, var(--font-mono));
+  /* 字号默认走 UI 正文档;用户在设置里改终端字号时由 JS 内联覆盖(实时预览要跟着变) */
+  font-size: var(--fs-md);
+  /* 行高与 xterm 默认 cell 高度(1.2)对齐,预览与真实终端行距一致 */
+  line-height: 1.2;
+  transition: background var(--dur-2) var(--ease), color var(--dur-2) var(--ease);
+}
+.tp-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tp-user { color: var(--tp-green); }
+.tp-path { color: var(--tp-bright-blue); }
+.tp-git { color: var(--tp-magenta); }
+.tp-dim { color: var(--tp-bright-black); }
+.tp-dir { color: var(--tp-bright-blue); }
+.tp-exec { color: var(--tp-bright-green); }
+.tp-link { color: var(--tp-bright-cyan); }
+.tp-warn { color: var(--tp-yellow); }
+.tp-err { color: var(--tp-bright-red); }
+.tp-sel { background: var(--tp-sel); border-radius: var(--radius-xs); padding: 0 2px; }
+/* 光标对齐 xterm 直角块:填满一个字符格,不做圆角 */
+.tp-cursor {
+  display: inline-block;
+  width: 0.6em;
+  height: 1.2em;
+  vertical-align: top;
+  background: var(--tp-cursor);
+}
+/* 与真实终端的 .term-ghost 同观感:--muted + 0.75 透明度 + 关闭连字,不做额外加粗/高亮 */
+.tp-ghost {
+  color: var(--muted);
+  opacity: 0.75;
+  font-variant-ligatures: none;
+}
+
+/* =========================================================================
+   6. 分层设置：应用外观行 + 终端配色预设网格 + 自定义主题列表
+   ========================================================================= */
+/* 应用外观与缓存目录同处一个 .form-grid：标签列宽由该网格统一决定(≥110px),
+   不再给本行单独写死 104px 列宽或独立 flex 分列，否则两行右列左边缘错位。 */
+.term-appearance-row { min-width: 0; }
+.term-sec-label {
+  color: var(--muted);
+  font-size: var(--fs-md);
+  line-height: 20px;
+  flex: none;
+}
+.term-appearance-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+#term-appearance-slider {
+  width: 184px;
+  flex: none;
+}
+
+.term-palette-section {
+  margin-bottom: 14px;
+}
+.term-palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.term-palette-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.term-palette-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.term-mode-badge {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  background: var(--surface-inset-dim);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.term-palette-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 跟随应用外观选项条 */
+.term-follow-card {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+}
+.term-follow-card:hover { border-color: var(--border-hover); background: var(--surface-hover-weak); }
+.term-follow-card.active { background: var(--active-bg); border-color: var(--accent); }
+.term-follow-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.term-split-swatch {
+  width: 26px;
+  height: 22px;
+  flex: none;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+/* 跟随外观的示意:左半深色主题、右半浅色主题(色值由 JS 按 APP_PALETTES 填) */
+.term-split-half { display: block; height: 100%; }
+.term-follow-name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.term-follow-desc {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.term-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+/* 9 套经典预设网格（3列） */
+.term-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.term-preset-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 6px 8px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.term-preset-card:hover { border-color: var(--border-hover); background: var(--surface-hover-weak); }
+.term-preset-card:active { transform: scale(0.985); }
+.term-preset-card.active {
+  background: var(--active-bg);
+  border-color: var(--accent);
+}
+.term-swatch {
+  width: 24px;
+  height: 26px;
+  flex: none;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.term-swatch-dots {
+  display: flex;
+  gap: 2px;
+}
+.term-swatch-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+}
+.term-swatch-line {
+  height: 3px;
+  width: 14px;
+  border-radius: var(--radius-xs);
+}
+.term-preset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.term-preset-name {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  white-space: nowrap;
+}
+.term-preset-sub {
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 自定义主题列表 */
+.term-custom-wrap {
+  margin-top: 10px;
+}
+.term-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.term-custom-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--muted);
+}
+.term-custom-empty {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-inset-dim);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  line-height: 1.45;
+}
+.term-custom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.term-custom-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 46px;
+  padding: 6px 8px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+}
+.term-custom-card .term-preset-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.term-custom-card.active {
+  background: var(--active-bg);
+  border-color: var(--accent);
+}
+.term-custom-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+}
+.term-custom-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.term-mini-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color var(--dur-1) var(--ease), background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.term-mini-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+.term-mini-btn.danger:hover {
+  color: var(--danger);
+  background: var(--danger-hover-bg);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+}
+

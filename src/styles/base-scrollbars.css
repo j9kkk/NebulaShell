@@ -1,0 +1,22 @@
+/* 滚动条 */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: var(--radius-xs); }
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
+::-webkit-scrollbar-track { background: transparent; }
+/* 双轴滚动容器与可拖拽 textarea 的右下角:WebView 默认画一块不跟主题的纯白方块,
+   暗色下像贴了张纸。角落与拖拽柄都必须透明,走全局规则(不做单组件特例)。 */
+::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-resizer { background: transparent; }
+
+/* 全局:可滚行列表的底部渐隐 ----------------------------------------------------
+   容器高是定值(如导入预览 272px),行高却是 34 / 61px 两种,静止时最后一行
+   常被切一半 —— 看起来像渲染坏了。统一规则:给容器加 data-scroll-fade,只要
+   「下面还有内容」就底部 18px 渐隐提示还能滚,滚到底(或没溢出)立刻收回。
+   状态由 shared/scroll-fade.js 维护。不要为某个列表单独调容器高/行高去凑整行
+   (用户明确反对 per-component 特例)。 */
+[data-scroll-fade][data-scroll="start"],
+[data-scroll-fade][data-scroll="middle"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+

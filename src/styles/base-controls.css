@@ -1,0 +1,62 @@
+/* 按钮
+   尺寸统一走一套刻度:所有按钮高度由 --ctl-h 决定,字号/内距只调水平方向。
+   这样图标按钮与文字按钮、工具栏与表单按钮都能对齐,不会出现 27/28/42px 混杂。 */
+.btn {
+  --ctl-h: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--ctl-h);
+  box-sizing: border-box;
+  background: var(--bg2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 14px;
+  font-size: var(--fs-md);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.btn:hover {
+  border-color: var(--accent);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.btn:active:not(:disabled) { transform: scale(0.98); }
+.btn.primary {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  border-color: transparent;
+}
+.btn.primary:hover { filter: brightness(1.1); }
+/* 小号:侧边栏/状态栏/表格内操作 */
+.btn.small, .btn.sm { --ctl-h: 26px; padding: 0 10px; font-size: var(--fs-sm); }
+/* 同排的文本输入框跟随所在行的按钮档位:显式取当前作用域 --ctl-h,
+   抵消全局 input 纵向内距带来的"输入框比按钮高"。哪一行整体要 26px 档,
+   就在行容器上覆写 --ctl-h —— 输入框与行内按钮同时生效(picker 工具行
+   按钮已是 30px 档,输入框直接取默认;mkdir/chmod/片段行是 small 档)。 */
+.picker-toolbar .inp, .fp-input-row input, .snippet-add input, .rp-toolbar .inp {
+  height: var(--ctl-h);
+  padding: 0 10px;
+  line-height: 1;
+}
+.fp-input-row, .snippet-add { --ctl-h: 26px; }
+/* 图标按钮:正方形,仅靠内距控制 */
+/* flex: none —— 图标钮放在 flex 行里(如侧栏标题行的「⠇」)会被压缩成非正方形,
+   导致 layout-audit 的 deformed-icon 报警。宽度固定就不该参与收缩。 */
+.btn.icon { --ctl-h: 26px; width: var(--ctl-h); flex: none; padding: 0; font-size: var(--fs-md); }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.ghost:hover { color: var(--text); border-color: var(--border); }
+/* .btn.danger(文件后部,实心红底)优先级虽低但在文件后部,会盖掉 ghost 的透明背景,
+   与 ghost.danger 的红字叠加成"红底红字";此处显式压回 ghost 形态 */
+.btn.ghost.danger { background: transparent; border-color: transparent; color: var(--danger); }
+.btn.ghost.danger:hover { background: var(--danger-hover-bg); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+/* 实心按钮的聚焦环取"自身底色 40% + 白":在主色/危险色底上仍成一条清晰的浅色边,
+   放到深色背景上又足够亮(纯白环在深色主题里过亮、像描边装饰;纯 accent 环压在
+   同色底上几乎看不见)。环宽、内嵌位置与全局一致,只换颜色。 */
+.btn.primary, .model-chip.active { --focus-ring: color-mix(in srgb, var(--accent) 40%, #fff); }
+.btn.danger { --focus-ring: color-mix(in srgb, var(--danger) 40%, #fff); }
+

@@ -1,0 +1,47 @@
+/* ===== 交互动效 =====
+   原则:只做"解释状态变化"的动效,不做装饰性动画。
+   - 只动 transform / opacity(合成层属性):不触发布局重排,终端滚动与
+     fit() 重算不会被拖慢;宽高/位置类动效在终端区是性能雷区。
+   - 动效 token(--dur-1/2/3/4、--ease-out-expo/in-out/spring 及向后兼容别名)
+     统一定义在文件顶部的主 :root 块(禁止再开第二个 :root 块)。
+   - 尊重 prefers-reduced-motion:全站统一在下方单一块收拢兜底。 */
+
+/* 浮动面板/菜单/弹窗/标签/抽屉方向性进出 keyframes (D2) */
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes card-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes palette-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tab-in {
+  from { opacity: 0; transform: scale(0.92) translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes pop-in-up {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes pop-in-right {
+  from { opacity: 0; transform: translateX(-6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes drawer-in-right {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: none; }
+}
+#ctx-menu:not(.hidden) { animation: pop-in var(--dur-2) var(--ease-out-expo) both; }
+#ctx-sub:not(.hidden) { animation: pop-in-right var(--dur-2) var(--ease-out-expo) both; }
+:is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop):not(.hidden) {
+  animation: pop-in-up var(--dur-2) var(--ease-out-expo) both;
+}
+

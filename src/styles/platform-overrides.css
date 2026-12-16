@@ -1,0 +1,20 @@
+/* ================= 平台覆盖层 =================
+   契约 R5:platform-darwin / platform-nonmacos 只允许出现在这一段里。
+   其余规则一律写"平台无关的基准值",跨平台差异在这里覆盖 —— 这样
+   「这个平台到底哪里不一样」永远只有一处答案,review 和排查都不用全文件搜。
+
+   现状(均集中在标题栏,都是结构差异而非尺寸微调):
+   - macOS:原生红绿灯(不进 DOM 布局流,靠 padding-left 让位) + 隐藏菜单栏与窗口按钮
+   - Windows/Linux:隐藏红绿灯,显示菜单栏与原生风格窗口按钮(撑满行高、直角)
+   新增平台差异请补在这里,并同步 docs/ui-layout-contract.md §二 的平台差异清单。
+   守门:scripts/lint-css-contract.mjs 的 platform-section 规则会报本段之外的平台选择器。 */
+body.platform-nonmacos .tb-traffic { display: none; }
+body.platform-nonmacos .tb-mac { display: none; }
+body.platform-darwin :is(.tb-pc, #menubar) { display: none; }
+body.platform-darwin #win-controls { display: none; }
+/* 红绿灯占位:窗口化时标题栏左侧内距归零(红绿灯悬在内容之上),全屏时留 10px */
+body.platform-darwin #titlebar { padding-left: 0; }
+body.platform-darwin.is-fullscreen #titlebar { padding-left: 10px; }
+/* 红绿灯排到最左;标题栏右侧只剩窗口按钮(Windows/Linux 的 #win-controls) */
+body.platform-darwin .tb-traffic { order: -2; }
+

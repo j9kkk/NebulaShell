@@ -1,0 +1,28 @@
+/* 终端搜索条 */
+#term-search {
+  position: absolute; right: 18px; bottom: 40px; z-index: var(--z-popover);
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  background: var(--panel, var(--bg2)); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  box-shadow: var(--menu-shadow);
+}
+#term-search.hidden { display: none; }
+#term-search input { width: 180px; font-size: var(--fs-sm); }
+.cloud-tab {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 28px; padding: 0 14px;
+  background: var(--bg2); border: 1px solid var(--border); color: var(--muted);
+  border-radius: var(--radius-pill); cursor: pointer; font-size: var(--fs-md); line-height: 1;
+}
+.cloud-tab.active { color: var(--text); border-color: var(--accent); }
+.cloud-fetch-row { display: flex; align-items: center; gap: 12px; margin: 14px 0 10px; }
+#cloud-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); margin-top: 4px; }
+#cloud-table th {
+  text-align: left; color: var(--muted); font-weight: 500; font-size: var(--fs-sm);
+  border-bottom: 1px solid var(--border); padding: 6px 8px;
+}
+#cloud-table td { padding: 7px 8px; border-bottom: 1px solid var(--table-divider); }
+.badge { font-size: var(--fs-xs); padding: 1px 8px; border-radius: var(--radius-pill); border: 1px solid; }
+.badge.running { color: var(--accent2); border-color: var(--accent2); }
+.badge.stopped { color: var(--danger); border-color: var(--danger); }
+.badge.other { color: var(--muted); border-color: var(--muted); }
+
