@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -17,7 +18,7 @@ const html = read('src/index.html');
 const settings = read('src/modules/settings.js');
 const ai = read('src/modules/ai.js');
 const agentRun = read('src/modules/ai-agent-run.js');
-const css = read('src/style.css');
+const css = readAllCss(path.join(root, 'src/style.css'));
 
 const settingsStart = html.indexOf('<div id="modal-settings"');
 const settingsEnd = html.indexOf('<!-- 模型选择弹框', settingsStart);

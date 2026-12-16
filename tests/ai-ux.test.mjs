@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { renderMarkdownBlocks } from '../src/shared/markdown.js';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 class Element {
   constructor() {
@@ -3676,7 +3677,7 @@ test('#2b 收口把视窗里的共享列表原样交给折叠块，节点不重�
 });
 
 test('#2b 22px 行高 / 18px 右槽 / 28px 圆钮 的样式契约（执行中与完成态同源）', async () => {
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const blockOf = (selector) => {
     const i = css.indexOf(selector + ' {');
     assert.ok(i > -1, selector + ' 规则存在');
@@ -3710,7 +3711,7 @@ test('#2b 22px 行高 / 18px 右槽 / 28px 圆钮 的样式契约（执行中与
 });
 
 test('R1 阻塞项 CSS 契约：结论单缩进/焦点规则/tip 内收/subhead 无 min-height', async () => {
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const blockOf = (selector) => {
     const i = css.indexOf(selector + ' {');
     assert.ok(i > -1, selector + ' 规则存在');
@@ -3975,7 +3976,7 @@ test('历史回放用户消息时间戳：保留原始 entry.at 且 CSS 令其�
   assert.match(live.querySelector('.ai-meta-text').children[0].textContent, /^\d{2}:\d{2}$/);
 
   // CSS 契约：全局 .ai-meta-text 的 flex:1 1 auto 会把 row-reverse 行里的时间拉到最左
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const ruleRe = /\.ai-msg\.user \.ai-meta-text\s*\{([^}]*)\}/g;
   const hits = [...css.matchAll(ruleRe)].map((m) => m[1]);
   assert.equal(hits.length, 1, '用户消息 .ai-meta-text 只有一条覆盖规则（全局规则唯一的定向特例）');

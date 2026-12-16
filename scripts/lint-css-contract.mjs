@@ -8,13 +8,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { expandCssImports } from '../tests/helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const files = process.argv.slice(2).filter((a) => !a.startsWith('--'));
 const strict = process.argv.includes('--strict');
 const quiet = process.argv.includes('--quiet');
-// 检查面:只扫手写样式,产物(dist/)与依赖不参与
+// 检查面:只扫手写样式,产物(dist/)与依赖不参与。
+// 入口会按 @import 链递归展开(兼容当前单文件 src/style.css 与未来 src/styles/*.css)。
 const targets = files.length ? files : ['src/style.css'];
+
+// 平台覆盖层识别:文件名(platform*.css)或注释锚点「平台覆盖层」
+const PLATFORM_FILE = /^platform[^/]*\.css$/i;
+const PLATFORM_ANCHOR = '平台覆盖层';
 
 /* ---------------- 极简 CSS 扫描器 ---------------- */
 
@@ -253,12 +259,14 @@ const rules = [
   },
   {
     // R5:平台选择器必须集中在文件末尾的「平台覆盖层」段落(R5 的守门规则)
+    // 多文件拆分后:名为 platform*.css 的文件整份视为平台覆盖层,或由「平台覆盖层」注释锚点划界
     id: 'platform-section',
     level: 'warn',
-    check: ({ selector, atrules, prop, sectionLine, line }) => {
+    check: ({ selector, atrules, prop, sectionLine, line, platformFile }) => {
       if (prop.startsWith('--')) return null;
       const hit = PLATFORM_SCOPE.test(selector) || atrules.some((a) => PLATFORM_SCOPE.test(a));
       if (!hit) return null;
+      if (platformFile) return null;
       if (!Number.isFinite(sectionLine)) return '未找到「平台覆盖层」段落标记 —— 平台差异必须集中归档';
       if (line >= sectionLine) return null;
       return `平台选择器出现在「平台覆盖层」段落之外(第 ${line} 行 < ${sectionLine} 行)`;
@@ -298,55 +306,95 @@ function allowComment(srcLines, d, ruleId) {
   return false;
 }
 const findings = [];
+
+// 收集所有入口及其 @import 链展开出的源文件单元(跨文件聚合 definedVars / 全局唯一检查)
+const entries = [];
+const displayOf = (abs) => {
+  const relFromRoot = path.relative(root, abs);
+  return relFromRoot.startsWith('..') ? abs : relFromRoot.split(path.sep).join('/');
+};
 for (const rel of targets) {
   const file = path.isAbsolute(rel) ? rel : path.join(root, rel);
   if (!fs.existsSync(file)) { console.error(`[css-contract] 跳过不存在的文件 ${rel}`); continue; }
-  const css = fs.readFileSync(file, 'utf8');
-  const srcLines = css.split('\n');
-  const decls = scan(css);
-  // D0:全文件只允许一个 :root 块(补 token 回顶部块写,避免靠后的 :root 静默盖掉亮色值)
-  const rootStarts = [...new Set(decls.filter((d) => /^:root\b/.test(d.selector)).map((d) => d.scopeStartLine))].sort((a, b) => a - b);
-  for (const ln of rootStarts.slice(1)) {
-    const sample = decls.find((d) => d.scopeStartLine === ln);
-    if (sample && allowComment(srcLines, sample, 'single-root')) {
-      allowedByRule.set('single-root', (allowedByRule.get('single-root') || 0) + 1);
-      allowedTotal++;
-      continue;
-    }
-    findings.push({
-      rule: 'single-root', level: 'warn', file: rel, line: ln,
-      selector: sample?.selector || ':root', prop: ':root', value: '(duplicate block)',
-      msg: `第 ${ln} 行出现第二个 :root 块(主块在第 ${rootStarts[0]} 行) —— 补 token 请合回顶部主块`,
-    });
-    byRule.set('single-root', (byRule.get('single-root') || 0) + 1);
-    total++;
+  let units;
+  try {
+    units = expandCssImports(file);
+  } catch (err) {
+    console.error(`[css-contract] ${rel}: ${err.message}`);
+    process.exit(1);
   }
-  // D0:全文件只允许一个 @media (prefers-reduced-motion: reduce) 兜底块(集中收拢,不散落模块)
-  const cleanCss = blank(css);
-  const rmLines = [];
+  entries.push({ rel, units: units.map((u) => ({ ...u, display: displayOf(u.path) })) });
+}
+
+// 两阶段:先扫全部单元的声明并跨文件聚合 definedVars(允许跨文件引用 token),再跑规则
+const prepared = [];
+definedVars = new Set();
+for (const entry of entries) {
+  for (const unit of entry.units) {
+    const css = unit.css;
+    const srcLines = css.split('\n');
+    const decls = scan(css);
+    for (const d of decls) if (d.prop.startsWith('--')) definedVars.add(d.prop);
+    prepared.push({ ...unit, srcLines, decls });
+  }
+}
+
+// D0:全局只允许一个 :root 块(补 token 回主块写,避免靠后的 :root 静默盖掉亮色值)
+const rootStarts = prepared.flatMap((u) => [...new Set(u.decls.filter((d) => /^:root\b/.test(d.selector)).map((d) => d.scopeStartLine))]
+  .sort((a, b) => a - b)
+  .map((ln) => ({ line: ln, unit: u })));
+for (const dup of rootStarts.slice(1)) {
+  const sample = dup.unit.decls.find((d) => d.scopeStartLine === dup.line);
+  if (sample && allowComment(dup.unit.srcLines, sample, 'single-root')) {
+    allowedByRule.set('single-root', (allowedByRule.get('single-root') || 0) + 1);
+    allowedTotal++;
+    continue;
+  }
+  findings.push({
+    rule: 'single-root', level: 'warn', file: dup.unit.display, line: dup.line,
+    selector: sample?.selector || ':root', prop: ':root', value: '(duplicate block)',
+    msg: `第 ${dup.line} 行出现第二个 :root 块(主块在 ${rootStarts[0].unit.display}:${rootStarts[0].line}) —— 补 token 请合回主块`,
+  });
+  byRule.set('single-root', (byRule.get('single-root') || 0) + 1);
+  total++;
+}
+
+// D0:全局只允许一个 @media (prefers-reduced-motion: reduce) 兜底块(集中收拢,不散落模块)
+const rmBlocks = [];
+for (const unit of prepared) {
+  const cleanCss = blank(unit.css);
   for (const m of cleanCss.matchAll(/@media[^{]*prefers-reduced-motion\s*:\s*reduce/g)) {
-    rmLines.push(cleanCss.slice(0, m.index).split('\n').length);
+    rmBlocks.push({ line: cleanCss.slice(0, m.index).split('\n').length, unit });
   }
-  for (const ln of rmLines.slice(1)) {
-    const fakeDecl = { line: ln, scopeStartLine: ln };
-    if (allowComment(srcLines, fakeDecl, 'single-reduced-motion')) {
-      allowedByRule.set('single-reduced-motion', (allowedByRule.get('single-reduced-motion') || 0) + 1);
-      allowedTotal++;
-      continue;
-    }
-    findings.push({
-      rule: 'single-reduced-motion', level: 'warn', file: rel, line: ln,
-      selector: '@media (prefers-reduced-motion: reduce)', prop: '@media', value: '(duplicate block)',
-      msg: `第 ${ln} 行出现第二个 prefers-reduced-motion 块(主块在第 ${rmLines[0]} 行) —— 降级规则请集中写进全站单一兜底块`,
-    });
-    byRule.set('single-reduced-motion', (byRule.get('single-reduced-motion') || 0) + 1);
-    total++;
+}
+for (const dup of rmBlocks.slice(1)) {
+  const fakeDecl = { line: dup.line, scopeStartLine: dup.line };
+  if (allowComment(dup.unit.srcLines, fakeDecl, 'single-reduced-motion')) {
+    allowedByRule.set('single-reduced-motion', (allowedByRule.get('single-reduced-motion') || 0) + 1);
+    allowedTotal++;
+    continue;
   }
-  // 「平台覆盖层」段落起始行:平台选择器只允许出现在此行之后(见 R5)
-  const markIdx = css.indexOf('平台覆盖层');
-  const sectionLine = markIdx < 0 ? Infinity : css.slice(0, markIdx).split('\n').length;
-  for (const d of decls) d.sectionLine = sectionLine;
-  definedVars = new Set(decls.filter((d) => d.prop.startsWith('--')).map((d) => d.prop));
+  findings.push({
+    rule: 'single-reduced-motion', level: 'warn', file: dup.unit.display, line: dup.line,
+    selector: '@media (prefers-reduced-motion: reduce)', prop: '@media', value: '(duplicate block)',
+    msg: `第 ${dup.line} 行出现第二个 prefers-reduced-motion 块(主块在 ${rmBlocks[0].unit.display}:${rmBlocks[0].line}) —— 降级规则请集中写进全站单一兜底块`,
+  });
+  byRule.set('single-reduced-motion', (byRule.get('single-reduced-motion') || 0) + 1);
+  total++;
+}
+
+for (const unit of prepared) {
+  const { decls, srcLines, display, path: unitPath } = unit;
+  const platformFile = PLATFORM_FILE.test(path.basename(unitPath));
+  // 「平台覆盖层」段落起始行:平台选择器只允许出现在此行之后(见 R5)。
+  // 独立 platform*.css 文件整份即平台覆盖层,不再要求文件内锚点。
+  let sectionLine = Infinity;
+  if (platformFile) sectionLine = 1;
+  else {
+    const markIdx = unit.css.indexOf(PLATFORM_ANCHOR);
+    sectionLine = markIdx < 0 ? Infinity : unit.css.slice(0, markIdx).split('\n').length;
+  }
+  for (const d of decls) { d.sectionLine = sectionLine; d.platformFile = platformFile; }
   for (const d of decls) {
     // token 定义处(:root 里的 --x)是唯一允许出现裸值的地方
     if (d.prop.startsWith('--') || /^:root\b|^html\b/.test(d.selector)) continue;
@@ -354,7 +402,7 @@ for (const rel of targets) {
       const msg = rule.check(d);
       if (!msg) continue;
       if (allowComment(srcLines, d, rule.id)) { allowedByRule.set(rule.id, (allowedByRule.get(rule.id) || 0) + 1); allowedTotal++; continue; }
-      findings.push({ rule: rule.id, level: rule.level, file: rel, line: d.line, selector: d.selector, prop: d.prop, value: d.value, msg });
+      findings.push({ rule: rule.id, level: rule.level, file: display, line: d.line, selector: d.selector, prop: d.prop, value: d.value, msg });
       byRule.set(rule.id, (byRule.get(rule.id) || 0) + 1);
       total++;
     }

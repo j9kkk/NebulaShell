@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readAllCss } from './helpers/source-bundle.mjs';
 import { THEMES, TERM_PALETTES, TERM_COLOR_KEYS, TERM_FALLBACK_COLORS, FOLLOW_PALETTE_ID, findTermPalette, resolveTermTheme, termTheme, applyTheme, v } from '../src/modules/theme.js';
 
 test('THEMES 提供标准的两套主题定义', () => {
@@ -95,8 +96,7 @@ test('applyTheme 把原生窗口外观同步为主题的深浅色(macOS 红绿�
 });
 
 test('style.css 包含完整的两套主题定义与核心语义变量', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
 
   // 必须声明的两套主题选择器，且已彻底移除 forest
   assert.match(css, /\[data-theme="nebula"\]/);

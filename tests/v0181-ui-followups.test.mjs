@@ -6,12 +6,13 @@ import { readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFile(path.join(root, rel), 'utf8');
 
 test('全局 .btn.danger 文字走 --btn-danger-text 且暗/亮两套 token 都是纯白', async () => {
-  const css = await read('src/style.css');
+  const css = await readAllCss(path.join(root, 'src/style.css'));
   const tokenDefs = [...css.matchAll(/--btn-danger-text\s*:\s*([^;]+);/g)].map((m) => m[1].trim().toLowerCase());
   assert.equal(tokenDefs.length >= 2, true, '暗色与亮色块都要定义 --btn-danger-text');
   assert.equal(tokenDefs.every((value) => value === '#ffffff' || value === '#fff'), true, `token 必须纯白: ${tokenDefs}`);
@@ -30,7 +31,7 @@ test('全局 .btn.danger 文字走 --btn-danger-text 且暗/亮两套 token 都�
 });
 
 test('指纹弹窗放宽卡片、表格外层可横滚、SHA256 列单行不换行', async () => {
-  const css = await read('src/style.css');
+  const css = await readAllCss(path.join(root, 'src/style.css'));
   const html = await read('src/index.html');
   const hosts = await read('src/modules/hosts.js');
   assert.match(css, /#modal-fp \.modal-card\s*\{[^}]*width:\s*min\(840px,\s*92vw\)/);
@@ -42,7 +43,7 @@ test('指纹弹窗放宽卡片、表格外层可横滚、SHA256 列单行不换�
 
 test('主机分组条外层含左右箭头壳且箭头图标已注册', async () => {
   const html = await read('src/index.html');
-  const css = await read('src/style.css');
+  const css = await readAllCss(path.join(root, 'src/style.css'));
   assert.match(html, /<div class="host-group-strip-wrap">[\s\S]*id="host-group-prev"[\s\S]*id="host-group-strip"[\s\S]*id="host-group-next"[\s\S]*<\/div>/);
   assert.match(html, /id="host-group-prev"[^>]*class="host-group-arrow prev hidden"[^>]*type="button"/);
   assert.match(html, /id="host-group-next"[^>]*class="host-group-arrow next hidden"[^>]*type="button"/);

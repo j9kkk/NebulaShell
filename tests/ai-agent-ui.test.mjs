@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { readAllCss } from './helpers/source-bundle.mjs';
 import vm from 'node:vm';
 
 const MATCH = (node, sel) => sel.split(',').map((s) => s.trim()).filter(Boolean).some((one) => {
@@ -543,7 +544,7 @@ test('确认卡按线程登记：非活动线程不挂槽、结算后清掉登�
 // .ai-step-head:hover 同时命中时会在 head 区域叠成两层 alpha，行尾停止按钮那一段
 // 只有一层，视觉上出现明暗竖缝（已发生过一次回归，用规则层面钉死）。
 test('悬停底色单层：head 只改文字色，底色由 .ai-step-row:hover 承担', async () => {
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const hoverRule = css.match(/^\.ai-step-head:hover\s*\{[^}]*\}/m)?.[0] || '';
   assert.ok(hoverRule, '.ai-step-head:hover 仍然存在（只改文字色）');
   assert.equal(/background/.test(hoverRule), false, '.ai-step-head:hover 不得声明背景');

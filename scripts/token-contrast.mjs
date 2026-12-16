@@ -12,10 +12,17 @@
 //   正文/辅助文字 → 所在表面 ≥ 4.5:1（WCAG AA 常规字号）
 //   强调块上的反白 → 强调色 ≥ 4.5:1
 //   相邻表面 L* 台阶 ≥ 3（不足则两者视觉上黏在一起）
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readAllCss } from '../tests/helpers/source-bundle.mjs';
 
-const ROOT = new URL('..', import.meta.url).pathname;
-const BASE = `${ROOT}src/style.css`;
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const argv = process.argv.slice(2);
+const entryIdx = argv.indexOf('--entry');
+const entryArg = entryIdx >= 0 ? argv[entryIdx + 1] : null;
+// 默认读仓库入口 src/style.css;按 @import 链递归展开(兼容未来多文件拆分)
+const BASE = entryArg ? path.resolve(entryArg) : path.join(ROOT, 'src/style.css');
 
 function readTokens(css) {
   // 取出某个 token 块（选择器精确匹配，块内只认 --x: value）
@@ -55,11 +62,11 @@ function readTokens(css) {
   };
 }
 
-const overrides = process.argv.slice(2).filter((a) => !a.startsWith('-'));
-const base = readTokens(readFileSync(BASE, 'utf8'));
+const overrides = argv.filter((a, i) => !a.startsWith('-') && !(entryIdx >= 0 && i === entryIdx + 1));
+const base = readTokens(readAllCss(BASE));
 for (const f of overrides) {
   if (!existsSync(f)) { console.error(`找不到 ${f}`); process.exit(2); }
-  const o = readTokens(readFileSync(f, 'utf8'));
+  const o = readTokens(readAllCss(f));
   Object.assign(base.dark, o.dark);
   Object.assign(base.light, o.light);
 }

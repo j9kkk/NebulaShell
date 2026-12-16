@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const ROOT = join(import.meta.dirname, '..');
 const ICONS = join(ROOT, 'src-tauri/icons');
@@ -203,7 +204,7 @@ test('应用内品牌入口同源:标题栏/欢迎页/关于页为 icon-windows.
   assert.match(menubar, /mark\.setAttribute\('src', '\.\/icon-windows\.svg'\)/);
   assert.match(menubar, /mark\.setAttribute\('draggable', 'false'\)/);
   // macOS 标题栏位于 data-tauri-drag-region="deep" 内:.logo-mark 必须 pointer-events:none,防止按住图标触发原生拖图
-  const css = readFileSync(join(ROOT, 'src/style.css'), 'utf8');
+  const css = readAllCss(join(ROOT, 'src/style.css'));
   assert.match(css, /\.logo-mark \{[^}]*pointer-events: none;/);
   assert.match(ai, /<img src="\.\/ai-avatar\.svg" alt="" width="24" height="24">/);
   assert.ok(!html.includes('✦') && !menubar.includes('✦'), '旧字符徽记 ✦ 必须清零');

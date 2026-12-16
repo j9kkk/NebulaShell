@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { readAllCss } from './helpers/source-bundle.mjs';
 import {
   DEFAULT_TERM_FONT_FAMILY,
   DEFAULT_TERM_FONT_SIZE,
@@ -63,7 +64,7 @@ test('默认字体栈/字号不再在设置、终端、回放器、HTML 里各�
 });
 
 test('预览样式对齐真实终端:行高 1.2、直角块光标、灰字同 .term-ghost、高度兜底', async () => {
-  const css = await read('../src/style.css');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   assert.doesNotMatch(css, /\.term-contrast-badge/);
   assert.doesNotMatch(css, /\.term-font-tip/);
   assert.doesNotMatch(css, /\.tp-ghost-hint/);
@@ -84,7 +85,7 @@ test('预览样式对齐真实终端:行高 1.2、直角块光标、灰字同 .t
 });
 
 test('#6 开关隐藏 checkbox 锁在开关盒内,设置弹窗外壳禁止程序化滚动', async () => {
-  const css = await read('../src/style.css');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const sw = css.match(/\.switch\s*\{[^}]*\}/)?.[0] || '';
   assert.match(sw, /position:\s*relative;/);
   const input = css.match(/\.switch input\[type="checkbox"\]\s*\{[^}]*\}/)?.[0] || '';
@@ -146,7 +147,7 @@ test('applyTermTheme: 后台已摘除标签的 .term-pane 仍随配色同步底�
 
 test('终端预览与实机行距显式对齐 xterm lineHeight 1.2,并注明 ANSI 16 色示例', async () => {
   const html = await read('../src/index.html');
-  const css = await read('../src/style.css');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const terminal = await read('../src/modules/terminal.js');
   const screen = css.match(/\.term-preview-screen\s*\{[^}]*\}/)?.[0] || '';
   assert.match(screen, /line-height:\s*1\.2;/, '预览行高应为 1.2');
