@@ -17,11 +17,11 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
 | `src-tauri/src/state.rs` | 共享状态底座：`AppState`、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、连接生命周期注册表、会话日志记录桥接（`record_session_*` / 日志目录解析）与 AI 工具取消表 |
-| `src-tauri/src/session_meta.rs` | 会话元数据与远端路径纯工具：`Endpoint` / `label_of` / `host_summary_of`、`is_windows_drive_path` / `normalize_sftp_path`（原 `transfer.rs` / `sftp.rs` re-export 兼容） |
+| `src-tauri/src/session_meta.rs` | 会话元数据与远端路径纯工具：`Endpoint` / `label_of` / `host_summary_of`、`is_windows_drive_path` / `normalize_sftp_path`（原 `transfer.rs` / `sftp/` re-export 兼容） |
 | `src-tauri/src/commands/` | IPC 统一分发目录（Batch 2B-1 由单文件拆出）：`mod.rs` 仅做前缀路由 + 公开入口（`nebula_invoke` / `nebula_invoke_generic<R>`）与信封助手；领域子模块 `app.rs`（`app/clipboard/local/dialog/plugins/settings`）、`hosts.rs`（`hosts/bookmarks/history/fingerprints` + 导入导出数据层）、`ssh.rs`（`ssh/session:endpoint/forward/forwards/batch`）、`sftp.rs`（`sftp/transfer`）、`remote_desktop.rs`（`rdp/vnc`）、`logs.rs`（`log/sessionLog` + 录制桥接辅助）、`ai.rs`（`ai/cloud/updater` + `ai_data_invoke`）、`tests.rs`（迁出的内联单测）；`AppState` 等仍在此 `pub use` 兼容既有路径 |
 | `src-tauri/src/config/` | 配置与主机库（`Store`，Batch 2B-2 由单文件 `config.rs` 拆出）：`mod.rs` 负责 `Store` 定义、默认值、`load`/`save`/`flush_*` 与 Batch 0C 异步快照原子落盘/备份清理及公共导出；`crypto.rs`（本机 AES 与导出 scrypt/内置密钥）、`history.rs`（命令历史清洗与 CRUD）、`bookmarks.rs`（SFTP 书签 CRUD）、`hosts.rs`（主机 CRUD/批量/字段归一化/merge；调用 `mod.rs` 跳板图校验）、`export.rs`（主机导出）、`import.rs` + `import_apply.rs` + `import_match.rs`（导出解析/预览 diff/导入落盘/匹配索引）、`settings.rs`（设置/云账号/主题/快捷键清洗）、`tests.rs`（迁出的内联单测）；`crate::config::*` 对外签名不变 |
 | `src-tauri/src/ssh/` | SSH 会话生命周期（Batch 2C-1 由单文件 `ssh.rs` 拆出）：`mod.rs` 负责 `SshService` 定义、对外公开门面与 `pub` 类型转发导出（`crate::ssh::*` 外部签名不变）；`handler.rs`（`SshHandler`、TOFU 指纹确认、连接错误归一、通道拒绝诊断、`RemoteForward` 远端端口转发回调）；`session.rs`（`Session` / `SessionKind` / `PendingGuard` / 代次 epoch、断开回收与 shell 通道热路径）；`connect.rs`（连接建立、认证、跳板链、直连隧道与 shell 输出泵）；`exec.rs`（`exec` / `ExecChannel` / `BoundedOutput`、UTF-8 流式截断与通道超时收口）；`sftp_pool.rs`（SFTP 通道缓存、协商去重与失效清理）；`probe.rs`（`PingChannel`、配额让路降级、延迟探活与 cwd 探测）；`tests.rs`（lifecycle_tests）与 `tests_probe.rs` + `tests_probe/{fixtures,kind_tests,probe_tests,quota_tests}.rs`（迁出的原尾部 session_kind_tests 内联单测）；每个生产子文件 ≤ 600 行，子模块仅单向依赖基础层（`config` / `events` / `session_meta` / `state`），不反向依赖 `commands` / `transfer` / `sftp`；`RemoteTargets` 保存 R 转发注册表 |
-| `src-tauri/src/sftp.rs` | SFTP 文件操作（list/stat/read/write/mkdir/rename/remove/上传下载策略/编辑器读写）与按会话自愈（`forget_sftp`） |
+| `src-tauri/src/sftp/` | SFTP 文件操作（Batch 2C-2 由单文件 `sftp.rs` 拆出）：`mod.rs` 负责基础 CRUD（`list`/`mkdir`/`rename`/`remove`/`chmod`）、`parent_sftp_path` 与公开门面导出（`pub use crate::session_meta::{normalize_sftp_path, is_windows_drive_path}` 兼容导出，`crate::sftp::*` 外部签名不变）；`meta.rs`（权限格式化、`stat_meta`/`dir_size` 远端命令构造与输出解析、Windows 盘符探测）；`transfer.rs`（`upload`/`upload_with_policy`、`download` 含 ≥8 MiB 并发分段下载与 `remote.seek(start)`、`ProgressThrottle`）；`download_tree.rs`（`download_tree`/`download_one` 递归目录下载与 `.nbpart` 原子发布，由 `transfer.rs` 超 600 行拆出）；`editor.rs`（在线编辑 `read_text`/`write_text`、二进制探测、EOL 保留与 SHA-256 冲突检测）；`local_open.rs`（`open_remote`/`reveal`/系统程序打开、本机临时打开文件清洗与回收）；`tests.rs`（原 5 处内联测试块）；每个生产子文件 ≤ 600 行，子模块仅向下依赖 `ssh`/`session_meta`/`events`，彼此无循环依赖 |
 | `src-tauri/src/transfer.rs` | 远端到远端流式中继（跨主机复制）：任务队列、`.nbpart-*` 临时文件台账、冲突决策、并发与取消、epoch 防串台 |
 | `src-tauri/src/forward.rs` | 端口转发：L（本地监听 → `direct-tcpip`）、D（SOCKS5 → `direct_tcpip`）、R（`tcpip-forward` + `remote_targets`），运行态与事件 |
 | `src-tauri/src/session_log.rs` | 会话录像/日志：`.cast`（asciicast v2）、text、raw 三种格式、写入任务、扫描/重命名/删除/读取与目录内路径校验 |
@@ -55,10 +55,10 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
               │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
               │  │   ├─ config/ (Store / crypto / hosts / import / settings)
               │  │   ├─ session_log.rs
-              │  │   └─ ssh/ (mod, handler, session, connect, exec, sftp_pool, probe) / rdp / vnc / forward / transfer / ai_threads / updater(UpdaterState)
+              │  │   └─ ssh/ (mod, handler, session, connect, exec, sftp_pool, probe) / sftp/ (mod, meta, transfer, download_tree, editor, local_open, tests) / rdp / vnc / forward / transfer / ai_threads / updater(UpdaterState)
               │  ├─ config/    (Store: 主机/设置/导入导出)
               │  ├─ ssh/       ──► state.rs(日志桥接), session_meta.rs, events.rs, config/
-              │  ├─ sftp.rs    ──► ssh/, session_meta.rs(re-export), events.rs
+              │  ├─ sftp/      ──► ssh/, session_meta.rs(re-export), events.rs
               │  ├─ forward.rs ──► ssh/(RemoteTargets/direct_tcpip/tcpip_forward), events.rs
               │  ├─ transfer.rs ─► ssh/, session_meta.rs(re-export), events.rs
               │  ├─ session_log.rs (独立，仅 std/tokio)
@@ -75,7 +75,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 - 事件通道统一由 `events::emit_evt<R: Runtime, E: Emitter<R>>` 发出，事件名把 `:` 换成
   `__`（如 `transfer:event` → `transfer__event`、`forward:state` → `forward__state`）；
   非 AI 模块不再依赖 `ai.rs`。
-- `AppHandle` 在底层原语（`ssh/` / `sftp.rs` / `forward.rs` / `transfer.rs` /
+- `AppHandle` 在底层原语（`ssh/` / `sftp/` / `forward.rs` / `transfer.rs` /
   `session_log.rs` / `rdp.rs` / `vnc.rs` / `commands/*` 的多数助手）均为泛型
   `R: tauri::Runtime`；仅 `ai_tools::tool_exec` 与 `updater::handle` 仍绑定具体
   Wry `tauri::AppHandle`。
@@ -92,7 +92,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 2. **`ssh ↔ transfer` / `ssh ↔ sftp`（已解环）**：`Endpoint` / `label_of` /
    `host_summary_of` 与 `normalize_sftp_path` / `is_windows_drive_path` 移入
    `session_meta.rs`，`ssh/` 不再引用 `crate::transfer` / `crate::sftp`；
-   `transfer.rs` 与 `sftp.rs` 保留 re-export 兼容。
+   `transfer.rs` 与 `sftp/mod.rs` 保留 re-export 兼容。
 3. **`commands/` 目录模块（Batch 2B-1 已拆完）**：原 ~3.3k 行 `commands.rs` 巨型 `match`
    已拆为 `commands/{mod.rs,app.rs,hosts.rs,ssh.rs,sftp.rs,remote_desktop.rs,logs.rs,ai.rs,tests.rs}`，
    每个生产子文件 ≤ 600 行；`mod.rs` 只按 `前缀:` 分发，各领域子模块只向下调用
@@ -115,13 +115,21 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `validate_jump_graph`）；`import` 依赖 `crypto` + `mod.rs`（`Store`、`protocol_defaults`）；`import_match` 依赖
    `import::cred_key` 与 `hosts::cloud_same_instance`；`import_apply` 依赖 `import` + `import_match` + `mod.rs`
    （`Store`、`validate_jump_graph`）。`validate_jump_graph` 与 `normalize_exec_mode` 唯一定义在 `mod.rs`。
+6. **`sftp/` 目录模块（Batch 2C-2 已拆完）**：原 ~2.2k 行 `sftp.rs` 已拆为
+   `sftp/{mod.rs,meta.rs,transfer.rs,download_tree.rs,editor.rs,local_open.rs,tests.rs}`，
+   每个生产子文件 ≤ 600 行。`mod.rs` 保留基础 CRUD 与对外公开门面（`crate::sftp::*` 外部签名、
+   `normalize_sftp_path`/`is_windows_drive_path` re-export 100% 兼容）；Batch 0A 确立的 ≥8 MiB
+   分段下载 `remote.seek(start)`、失败/取消先 drop 本地句柄再删半成品、串行 `.await remove_file`
+   与上传独占 `.nbpart` 原子发布契约完整保留；依赖方向严格单向（`sftp/*` 只依赖
+   `ssh` / `session_meta` / `events`，子模块间无循环依赖）。`transfer.rs` 聚合 upload/download
+   超过 600 行上限，故将 `download_tree`/`download_one` 独立为 `download_tree.rs`。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
-| Batch 3 | 拆 `sftp.rs` 的会话/通道/自愈边界（`ssh/` 目录模块已在 Batch 2C-1 拆完；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
+| Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
 | Batch 4 | 拆 `session_log.rs`（录像/日志边界）与前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared`（`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
 
 ## 3. 核心 IPC 契约
