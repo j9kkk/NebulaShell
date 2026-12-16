@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
+import { loadModule } from './helpers/vm-module-loader.mjs';
 // 变量模板解析器是纯函数,单测用真实实现(与浏览器同一份代码)
-import * as snippetVars from '../src/shared/snippet-vars.js';
 import * as hostUtil from '../src/shared/host-util.js';
 import { readAllCss } from './helpers/source-bundle.mjs';
 
@@ -97,12 +96,6 @@ async function createMonitorModule({ nullDom = false } = {}) {
     state,
     toast: () => {},
   };
-  const interaction = {
-    popupPosition: () => ({ left: 120, top: 600 }),
-  };
-  const terminal = {
-    feedTrusted: async () => ({ ok: true }),
-  };
   const icons = {
     icon: () => '<svg></svg>',
   };
@@ -134,46 +127,36 @@ async function createMonitorModule({ nullDom = false } = {}) {
     ids: () => overlayStack.map((e) => e.id),
   };
 
-  const context = vm.createContext({
-    document: {
-      body: new Element(),
-      createElement: () => new Element(),
-      querySelector: (sel) => getEl(sel),
+  // 监控已拆为 monitor.js 薄门面 + monitor/ 子模块:共享 vm-module-loader 递归加载真实子模块
+  // (只 stub 外部边界 core / overlay-manager / icons / host-util),不重写 linker 样板。
+  const mod = await loadModule('src/modules/monitor.js', {
+    stubs: {
+      'src/modules/core.js': core,
+      'src/modules/overlay-manager.js': overlay,
+      'src/shared/icons.js': icons,
+      'src/shared/host-util.js': hostUtil,
     },
-    window: {
-      innerWidth: 1280,
-      innerHeight: 800,
-      addEventListener: () => {},
+    globals: {
+      document: {
+        body: new Element(),
+        createElement: () => new Element(),
+        querySelector: (sel) => getEl(sel),
+      },
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener: () => {},
+      },
+      setTimeout: (fn) => setTimeout(fn, 0),
+      clearTimeout: (id) => clearTimeout(id),
+      requestAnimationFrame: (fn) => { frameQueue.push(fn); return frameQueue.length; },
+      cancelAnimationFrame: () => {},
+      // 可注入时钟:模块内 Date.now() 全部读 clock.now —— 右对齐窗口是相对「现在」的,
+      // 单测若用真实墙钟,种子时间戳会随运行时刻漂出窗口(曲线整段消失)。
+      Date: FakeDate,
     },
-    setTimeout: (fn) => setTimeout(fn, 0),
-    clearTimeout: (id) => clearTimeout(id),
-    requestAnimationFrame: (fn) => { frameQueue.push(fn); return frameQueue.length; },
-    cancelAnimationFrame: () => {},
-    // 可注入时钟:模块内 Date.now() 全部读 clock.now —— 右对齐窗口是相对「现在」的,
-    // 单测若用真实墙钟,种子时间戳会随运行时刻漂出窗口(曲线整段消失)。
-    Date: FakeDate,
-    Math,
-    Number,
-    String,
-    Array,
-    Map,
-    Set,
   });
-
-  const code = await readFile(new URL('../src/modules/monitor.js', import.meta.url), 'utf8');
-  const mod = new vm.SourceTextModule(code, { context });
-  await mod.link(async (specifier) => {
-    if (specifier === './core.js') return new vm.SyntheticModule(Object.keys(core), function() { for (const [k, v] of Object.entries(core)) this.setExport(k, v); }, { context });
-    if (specifier === './interaction.js') return new vm.SyntheticModule(Object.keys(interaction), function() { for (const [k, v] of Object.entries(interaction)) this.setExport(k, v); }, { context });
-    if (specifier === './terminal.js') return new vm.SyntheticModule(Object.keys(terminal), function() { for (const [k, v] of Object.entries(terminal)) this.setExport(k, v); }, { context });
-    if (specifier === './overlay-manager.js') return new vm.SyntheticModule(Object.keys(overlay), function() { for (const [k, v] of Object.entries(overlay)) this.setExport(k, v); }, { context });
-    if (specifier === '../shared/icons.js') return new vm.SyntheticModule(Object.keys(icons), function() { for (const [k, v] of Object.entries(icons)) this.setExport(k, v); }, { context });
-    if (specifier === '../shared/snippet-vars.js') return new vm.SyntheticModule(Object.keys(snippetVars), function() { for (const [k, v] of Object.entries(snippetVars)) this.setExport(k, v); }, { context });
-    if (specifier === '../shared/host-util.js') return new vm.SyntheticModule(Object.keys(hostUtil), function() { for (const [k, v] of Object.entries(hostUtil)) this.setExport(k, v); }, { context });
-    throw new Error(`Unmapped import: ${specifier}`);
-  });
-  await mod.evaluate();
-  return { mod: mod.namespace, state, domMap, getEl, overlay };
+  return { mod, state, domMap, getEl, overlay };
 }
 
 test('fmtPct / fmtLat 格式化与边界处理', async () => {
