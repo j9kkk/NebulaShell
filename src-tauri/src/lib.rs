@@ -13,7 +13,7 @@ mod monitor;
 pub mod rdp;
 pub mod rdp_clipboard;
 pub mod remote_frame;
-mod session_log;
+pub mod session_log;
 pub mod sftp;
 pub mod signing;
 pub mod ssh;

@@ -85,6 +85,10 @@ struct TaskState {
     truncated: bool,
 }
 
+/// 事件出口:把 AppHandle<R> 的类型擦除成闭包,任务结构体对任意 Tauri runtime 通用。
+/// 生产路径仍经 `emit_evt(&app, …)` 发出同样的 `transfer:event` 事件。
+type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
 pub struct Task {
     id: String,
     batch_id: String,
@@ -103,7 +107,7 @@ pub struct Task {
     cancel: AtomicBool,
     /// 目标端本任务拥有的远端临时文件;发布/清理成功即移出
     temps: Mutex<Vec<String>>,
-    app: tauri::AppHandle,
+    emitter: EventSink,
 }
 
 impl Task {
@@ -133,8 +137,7 @@ impl Task {
     }
 
     fn emit_task(&self) {
-        emit_evt(
-            &self.app,
+        (self.emitter)(
             "transfer:event",
             json!({ "kind": "task", "task": self.snapshot() }),
         );
@@ -290,9 +293,9 @@ impl TransferManager {
     /// 提交跨主机复制任务。expected_src_epoch/expected_dst_epoch 由前端在
     /// 拖放/菜单点击时捕获:提交时连接已重连或换绑(代次变化)则拒绝,
     /// 防止"看着 A 拖的、落到重连后的 A′"。
-    pub async fn submit_copy(
+    pub async fn submit_copy<R: tauri::Runtime + 'static>(
         self: &Arc<Self>,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         src_session: &str,
         src_dir: &str,
         expected_src_epoch: Option<u64>,
@@ -393,7 +396,7 @@ impl TransferManager {
             }),
             cancel: AtomicBool::new(false),
             temps: Mutex::new(Vec::new()),
-            app,
+            emitter: Arc::new(move |evt, payload| emit_evt(&app, evt, payload)),
         });
         {
             let mut tasks = self.tasks.lock().unwrap();
@@ -996,8 +999,7 @@ impl TransferManager {
             let mut slot = task.conflict_slot.lock().await;
             *slot = Some((conflict_id.clone(), tx));
         }
-        emit_evt(
-            &task.app,
+        (task.emitter)(
             "transfer:event",
             json!({
                 "kind": "conflict",

@@ -737,7 +737,7 @@ fn uid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-pub async fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
+pub async fn notify<R: tauri::Runtime>(app: &tauri::AppHandle<R>, title: &str, body: &str) {
     if let Some(win) = app.get_webview_window("main") {
         // 使用原生通知的轻量途径:macOS 通知中心
         let script = format!(
@@ -749,9 +749,44 @@ pub async fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
     }
 }
 
+/// Wry 运行时专属分支（`ai:tool-exec` 与 `updater:*`，分别依赖 ai_tools / updater 的
+/// 具体 `tauri::AppHandle` 签名）在这里先行分发；其余通道统一委托给
+/// `nebula_invoke_generic`。信封、参数归一与业务行为与原实现逐分支一致。
 pub async fn nebula_invoke(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    channel: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let payload = if payload.is_null() {
+        json!({})
+    } else {
+        payload
+    };
+    match channel.as_str() {
+        // AI 主机工具：结果统一放在 data 里，status 字段区分完成/待确认/出错。
+        "ai:tool-exec" => ok(crate::ai_tools::tool_exec(&app, &state, &payload).await),
+        // 自动升级:状态 / 检查 / 下载安装 / 会话保护重启 / 跳过版本。
+        // 业务逻辑全在 updater.rs,这里只做信封包装。
+        "updater:status" | "updater:check" | "updater:download" | "updater:restart"
+        | "updater:skip" => {
+            match crate::updater::handle(&app, state.inner(), &channel, &payload).await {
+                Ok(data) => ok(data),
+                Err(e) => err_msg(e),
+            }
+        }
+        _ => nebula_invoke_generic(app, state.inner(), channel, payload).await,
+    }
+}
+
+/// IPC 统一分发主体：`channel → 处理器`，返回 `{ok, data|error}` 信封。
+///
+/// 与 `nebula_invoke` 共用同一份 match 实现，但不绑定具体 Tauri runtime ——
+/// 集成测试用 `tauri::test::MockRuntime` 的 `AppHandle` 直接调用
+/// `nebula_invoke_generic(handle, &state, channel, payload)` 即可黑盒覆盖真实分发。
+pub async fn nebula_invoke_generic<R: tauri::Runtime + 'static>(
+    app: tauri::AppHandle<R>,
+    state: &AppState,
     channel: String,
     payload: Value,
 ) -> Result<Value, String> {
@@ -2050,7 +2085,7 @@ pub async fn nebula_invoke(
 
         "log:start" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
-            let dir = resolve_log_dir(state.inner());
+            let dir = resolve_log_dir(state);
             std::fs::create_dir_all(&dir).map_err(|e| {
                 format!(
                     "无法创建录像目录 {}：{}",
@@ -2246,7 +2281,7 @@ pub async fn nebula_invoke(
         }
         // 解析日志目录(不存在则创建):「打开日志文件夹」与设置页共用
         "log:dir" => {
-            let dir = resolve_log_dir(state.inner());
+            let dir = resolve_log_dir(state);
             std::fs::create_dir_all(&dir).map_err(|e| {
                 format!(
                     "无法创建日志目录 {}：{}",
@@ -2260,7 +2295,7 @@ pub async fn nebula_invoke(
         }
         // 列出日志目录内的 .cast 录像(按修改时间倒序,只读头尾估时长)
         "sessionLog:list" => {
-            let dir = resolve_log_dir(state.inner());
+            let dir = resolve_log_dir(state);
             let scan_dir = dir.clone();
             let items: Vec<serde_json::Value> = match tokio::task::spawn_blocking(move || {
                 crate::session_log::scan_cast_dir(&scan_dir)
@@ -2303,7 +2338,7 @@ pub async fn nebula_invoke(
         // 重命名录像:只动录像目录内的 .cast,录制中拒绝,同名不覆盖。
         // 名字清洗与目录校验都在 session_log 里,前端只负责给新名。
         "sessionLog:renameCast" => {
-            let dir = resolve_log_dir(state.inner());
+            let dir = resolve_log_dir(state);
             let raw = payload["path"].as_str().unwrap_or("");
             let new_name = payload["newName"].as_str().unwrap_or("");
             let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
@@ -2324,7 +2359,7 @@ pub async fn nebula_invoke(
         }
         // 删除录像:同样只限录像目录内的 .cast,录制中拒绝。
         "sessionLog:deleteCast" => {
-            let dir = resolve_log_dir(state.inner());
+            let dir = resolve_log_dir(state);
             let raw = payload["path"].as_str().unwrap_or("");
             let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
             let busy = {
@@ -2580,7 +2615,7 @@ pub async fn nebula_invoke(
             ok(json!(null))
         }
         // AI 主机工具：结果统一放在 data 里，status 字段区分完成/待确认/出错。
-        "ai:tool-exec" => ok(crate::ai_tools::tool_exec(&app, &state, &payload).await),
+        // (`ai:tool-exec` 需要具体 runtime 的 AppHandle,在 nebula_invoke 包装层分发)
         "ai:tool-cancel" => ok(crate::ai_tools::tool_cancel(&payload)),
         "ai:tool-audit" => ok(crate::ai_tools::tool_audit(&state, &payload).await),
         "ai:rollback-edit" => ok(crate::ai_tools::rollback_edit(&state, &payload).await),
@@ -2590,14 +2625,12 @@ pub async fn nebula_invoke(
         // 这几条是纯数据分支（不碰 app / 窗口 / 对话框），统一走 ai_data_invoke ——
         // 单元测试可以直接传 &AppState 覆盖，不必构造 Tauri runtime。
         "ai:threads" | "ai:threadsSave" | "ai:threadsDelete" | "ai:threadsClear"
-        | "ai:guard-path" | "ai:redact" => {
-            ai_data_invoke(state.inner(), channel.as_str(), &payload)
-                .unwrap_or_else(|| err_msg("未知的 AI 数据命令"))
-        }
+        | "ai:guard-path" | "ai:redact" => ai_data_invoke(state, channel.as_str(), &payload)
+            .unwrap_or_else(|| err_msg("未知的 AI 数据命令")),
         // 导出 Markdown:测试模式落 NEBULA_TEST_SAVE_PATH(由 ai_data_invoke 处理)，
         // 否则走系统保存对话框。
         "ai:threadsExport" => {
-            if let Some(res) = ai_data_invoke(state.inner(), channel.as_str(), &payload) {
+            if let Some(res) = ai_data_invoke(state, channel.as_str(), &payload) {
                 return res;
             }
             let markdown = payload["markdown"].as_str().unwrap_or("");
@@ -2724,16 +2757,7 @@ pub async fn nebula_invoke(
             }
         }
 
-        // 自动升级:状态 / 检查 / 下载安装 / 会话保护重启 / 跳过版本。
-        // 业务逻辑全在 updater.rs,这里只做信封包装。
-        "updater:status" | "updater:check" | "updater:download" | "updater:restart"
-        | "updater:skip" => {
-            match crate::updater::handle(&app, state.inner(), &channel, &payload).await {
-                Ok(data) => ok(data),
-                Err(e) => err_msg(e),
-            }
-        }
-
+        // 自动升级 5 条通道需要具体 runtime 的 AppHandle,在 nebula_invoke 包装层分发。
         _ => err_msg(format!("IPC 通道未授权: {}", channel)),
     }
 }
@@ -2918,14 +2942,15 @@ fn sftp_channel_dead(e: &str) -> bool {
     e.contains("Timeout") || e.contains("session closed") || e.contains("UnexpectedEof")
 }
 
-async fn sftp_op<F, Fut>(
-    state: &tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
+async fn sftp_op<R, F, Fut>(
+    state: &AppState,
+    app: tauri::AppHandle<R>,
     payload: &Value,
     f: F,
 ) -> Result<Value, String>
 where
-    F: Fn(Arc<russh_sftp::client::SftpSession>, tauri::AppHandle, String, Value) -> Fut + Clone,
+    R: tauri::Runtime + 'static,
+    F: Fn(Arc<russh_sftp::client::SftpSession>, tauri::AppHandle<R>, String, Value) -> Fut + Clone,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
     let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
@@ -3039,9 +3064,9 @@ fn batch_output_result(code: i64, output: String, truncated: bool, original_byte
     })
 }
 
-fn batch_exec(
-    app: tauri::AppHandle,
-    state: &tauri::State<'_, AppState>,
+fn batch_exec<R: tauri::Runtime + 'static>(
+    app: tauri::AppHandle<R>,
+    state: &AppState,
     payload: &Value,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
     let ssh = state.ssh.clone();
@@ -3538,26 +3563,88 @@ mod integration_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn rename_and_delete_both_pass_the_active_recording_guard() {
-        // 命令体里两条分支都必须先过护栏再动文件:漏一条就会让正在录的录像被改名/删掉。
-        let src = include_str!("commands.rs");
-        for branch in [
-            "\"sessionLog:renameCast\" =>",
-            "\"sessionLog:deleteCast\" =>",
-        ] {
-            let start = src.find(branch).expect("命令分支缺失");
-            // 跳过分支字面量本身,否则下面找下一分支时会在位置 0 命中自己
-            let rest = &src[start + branch.len()..];
-            let end = rest.find("\"sessionLog:").unwrap_or(rest.len());
-            let body = &rest[..end];
-            let guard = body.find("cast_busy_reason").expect("分支未过活跃录制护栏");
-            let action = body
-                .find("rename_cast(")
-                .or_else(|| body.find("delete_cast("))
-                .unwrap();
-            assert!(guard < action, "{branch} 先动文件后过护栏");
-        }
+    /// 真实行为断言(取代旧的源码文本自读):活跃录制状态下经真实 IPC 分发调用
+    /// `sessionLog:renameCast` / `deleteCast` 必须被拒绝,文件原样保留;停止录制后放行。
+    #[tokio::test]
+    async fn active_recording_rejects_rename_and_delete_through_ipc() {
+        let dir =
+            std::env::temp_dir().join(format!("nebula-cast-guard-ipc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::for_test(dir.clone());
+        // test_mode=false + 显式录像目录:让 sessionLog:* 真实扫描/操作这本临时目录
+        state.test_mode = false;
+        state
+            .store
+            .save_settings(&json!({ "sessionLog": { "dir": dir.to_string_lossy() } }))
+            .unwrap();
+        let live = dir.join("live.cast");
+        std::fs::write(&live, "{\"version\": 2}\n").unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .unwrap();
+        let entry = LogEntry::new(
+            live.clone(),
+            handle,
+            crate::session_log::LogFormat::Cast,
+            true,
+            false,
+            false,
+            |_| {},
+        )
+        .unwrap();
+        assert!(entry.active());
+        state
+            .logs
+            .lock()
+            .unwrap()
+            .insert("sid-1".into(), entry.clone());
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap()
+            .handle()
+            .clone();
+        let raw = live.to_string_lossy().to_string();
+
+        let renamed = nebula_invoke_generic(
+            app.clone(),
+            &state,
+            "sessionLog:renameCast".into(),
+            json!({ "path": raw, "newName": "moved.cast" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed["ok"], json!(false), "录制中重命名必须被拒绝");
+        assert_eq!(renamed["error"], json!(CAST_RECORDING_BUSY));
+        assert!(live.exists(), "被拒绝时不得动文件");
+
+        let deleted = nebula_invoke_generic(
+            app.clone(),
+            &state,
+            "sessionLog:deleteCast".into(),
+            json!({ "path": raw }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["ok"], json!(false), "录制中删除必须被拒绝");
+        assert_eq!(deleted["error"], json!(CAST_RECORDING_BUSY));
+        assert!(live.exists(), "被拒绝时不得删文件");
+
+        // 停止录制后护栏放行:重命名真实生效
+        entry.stop("test").unwrap();
+        assert!(!entry.active());
+        let ok = nebula_invoke_generic(
+            app,
+            &state,
+            "sessionLog:renameCast".into(),
+            json!({ "path": raw, "newName": "moved.cast" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["ok"], json!(true), "停止录制后应允许重命名: {ok}");
+        assert!(dir.join("moved.cast").exists());
+        assert!(!live.exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
