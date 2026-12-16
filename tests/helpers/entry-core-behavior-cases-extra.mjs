@@ -460,3 +460,21 @@ test('vm-loader: 环状依赖（fixture 环与仓内 sftp↔file-transfer）通�
   assert.equal(typeof ft.registerUploadTask, 'function');
 });
 
+test('vm-loader: 菱形依赖共享模块单例（并发 link 下只实例化/求值一次，B/C 共享 D 状态）', async () => {
+  const F = 'tests/helpers/vm-fixtures';
+  const seen = new Map();
+  const mod = await loadModule(`${F}/diamond-a.js`, {
+    onModule: (resolved, namespace) => seen.set(resolved, namespace),
+  });
+  assert.equal(mod.dLoads, 1, 'diamond-d.js 顶层只能执行 1 次');
+  assert.equal(mod.first, 1);
+  assert.equal(mod.second, 2);
+  assert.equal(mod.shared, true);
+  // B/C 看到的应是同一个 D namespace 与同一份可变 state
+  const b = seen.get(`${F}/diamond-b.js`);
+  const c = seen.get(`${F}/diamond-c.js`);
+  assert.ok(b && c);
+  assert.equal(b.bumpB(), 3);
+  assert.equal(c.bumpC(), 4);
+});
+

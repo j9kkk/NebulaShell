@@ -220,6 +220,7 @@ export async function loadModule(relPath, { stubs = {}, globals = {}, onModule =
   };
   const context = vm.createContext(contextObj, { name: `vm-module-loader:${entryResolved}` });
   const moduleCache = new Map();
+  const pendingModules = new Map();
   const importsCache = new Map();
   const syntheticCache = new Map();
   const sourceCache = new Map();
@@ -251,17 +252,28 @@ export async function loadModule(relPath, { stubs = {}, globals = {}, onModule =
   }
 
   // 只实例化并缓存，不做 link/evaluate；link 生命周期完全交给顶层 entry.link()。
+  // 注意：Node 的 link 会对同层依赖并发调用 linker，因此必须在任何 await 之前
+  // 把 in-flight Promise 写入缓存，保证每个 resolved 在菱形依赖下只实例化/求值一次。
   async function instantiate(resolved) {
     if (moduleCache.has(resolved)) return moduleCache.get(resolved);
+    if (pendingModules.has(resolved)) return pendingModules.get(resolved);
     const full = path.join(REPO_ROOT, resolved);
     if (!existsSync(full) || !statSync(full).isFile()) {
       throw new Error(`[vm-module-loader] module not found: ${resolved}`);
     }
-    const code = await readSource(resolved);
-    importsCache.set(resolved, parseImports(code));
-    const mod = new vm.SourceTextModule(code, { context, identifier: resolved });
-    moduleCache.set(resolved, mod);
-    return mod;
+    const pending = (async () => {
+      try {
+        const code = await readSource(resolved);
+        importsCache.set(resolved, parseImports(code));
+        const mod = new vm.SourceTextModule(code, { context, identifier: resolved });
+        moduleCache.set(resolved, mod);
+        return mod;
+      } finally {
+        pendingModules.delete(resolved);
+      }
+    })();
+    pendingModules.set(resolved, pending);
+    return pending;
   }
 
   function syntheticFor(hit, requested) {
