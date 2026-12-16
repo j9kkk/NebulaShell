@@ -22,7 +22,7 @@ pub use framebuffer::FrameBuffer;
 pub use input::VncInputPayload;
 pub use protocol::{
     connector, map_vnc_error, start_client, validate_ard_credentials, AppleRfbVersionStream,
-    VncAuth, VncSettings,
+    CredFuture, VncAuth, VncSettings,
 };
 
 use std::collections::HashMap;
