@@ -23,7 +23,8 @@ fn defaults() -> Value {
         "history": [],
         "settings": {
             // requestTimeoutSec:AI 请求空闲超时(秒);陈旧配置缺该键时由读取端补默认值
-            "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100 },
+            // defaultExecMode:新建 AI 会话的默认执行档位 manual|auto|full,缺省 auto
+            "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "", "models": [], "apiKey": "", "requestTimeoutSec": 180, "maxThreads": 100, "defaultExecMode": "auto" },
             "terminal": { "fontSize": 12, "theme": "nebula", "scrollback": 2000, "inlineSuggest": true, "palette": "follow", "fontFamily": "", "customThemes": [] },
             // 会话录制:自动录制默认关;dir 空 = 主目录下 NebulaShell-logs;
             // format: cast(Asciicast 录像,默认,可在回放器里暂停/倍速/跳转) |
@@ -50,6 +51,15 @@ fn defaults() -> Value {
 }
 
 // ===== 命令历史清洗 =====
+
+/// AI 新建会话的默认执行模式:只接受 manual|auto|full,缺键/未知值一律回落 auto。
+fn normalize_exec_mode(value: Option<&Value>) -> &'static str {
+    match value.and_then(Value::as_str) {
+        Some("manual") => "manual",
+        Some("full") => "full",
+        _ => "auto",
+    }
+}
 
 /// 清洗一条命令历史:去控制序列;旧版采集把整串按键原样存下,这里按行编辑语义
 /// 重放 Ctrl+C / Ctrl+G / Ctrl+U(丢弃此前内容)、Ctrl+W(删前一个词)与退格,
@@ -964,6 +974,10 @@ impl Store {
         let raw_max = data["settings"]["ai"]["maxThreads"].as_i64();
         let clamped = crate::ai_threads::clamp_max_threads(raw_max);
         data["settings"]["ai"]["maxThreads"] = json!(clamped);
+        // AI 默认执行模式(2026-12-16):老配置缺键/手改成未知值一律归一为 auto,
+        // 显式写回以便导出/整份读回不丢字段,读端 get_settings 同口径兜底。
+        let exec_mode = normalize_exec_mode(data["settings"]["ai"].get("defaultExecMode"));
+        data["settings"]["ai"]["defaultExecMode"] = json!(exec_mode);
         if let Some(obj) = data["settings"]["ai"].as_object_mut() {
             obj.remove("temperature");
         }
@@ -2867,6 +2881,8 @@ impl Store {
                 // 会话历史上限同样是「读端兜底 + 写端钳制」：不在这里回传的话，
                 // 设置页保存后前端读回 undefined，看起来就像没存上。
                 "maxThreads": crate::ai_threads::clamp_max_threads(ai["maxThreads"].as_i64()),
+                // 默认执行模式:读端同样兜底(手改配置/老配置也稳落 auto)
+                "defaultExecMode": normalize_exec_mode(ai.get("defaultExecMode")),
                 "apiKeySet": api_key_set,
                 "apiKeyLen": api_key_len
             },
@@ -3390,6 +3406,10 @@ impl Store {
                 let raw = v.as_i64();
                 out["maxThreads"] = json!(crate::ai_threads::clamp_max_threads(raw));
             }
+            // 默认执行模式:白名单必须显式登记,否则设置页保存后静默丢弃。
+            if let Some(v) = ai.get("defaultExecMode").filter(|v| !v.is_null()) {
+                out["defaultExecMode"] = json!(normalize_exec_mode(Some(v)));
+            }
             if let Some(v) = ai.get("apiKey") {
                 let plain = v.as_str().unwrap_or("");
                 if !plain.is_empty()
@@ -3413,5 +3433,97 @@ impl Store {
             .as_object()
             .map(|m| m.iter().map(|(k, v)| json!({ "id": k, "fp": v })).collect())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nebula-config-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn ai_default_exec_mode_defaults_to_auto_and_roundtrips() {
+        let store = Store::load_plain(tmp_dir("exec-default"));
+        let s = store.get_settings();
+        assert_eq!(s["ai"]["defaultExecMode"], json!("auto"), "缺省必须为 auto");
+        for mode in ["manual", "auto", "full"] {
+            let s = store
+                .save_settings(&json!({ "ai": { "defaultExecMode": mode } }))
+                .unwrap();
+            assert_eq!(
+                s["ai"]["defaultExecMode"],
+                json!(mode),
+                "白名单必须落盘 {mode}"
+            );
+            let reloaded = Store::load_plain(store.dir.clone()).get_settings();
+            assert_eq!(
+                reloaded["ai"]["defaultExecMode"],
+                json!(mode),
+                "重启读回 {mode}"
+            );
+        }
+        // 非法值写端归一为 auto,不能静默保留脏字符串
+        let s = store
+            .save_settings(&json!({ "ai": { "defaultExecMode": "yolo" } }))
+            .unwrap();
+        assert_eq!(s["ai"]["defaultExecMode"], json!("auto"));
+        let _ = std::fs::remove_dir_all(&store.dir);
+    }
+
+    #[test]
+    fn ai_default_exec_mode_load_normalizes_legacy_and_invalid_values() {
+        let dir = tmp_dir("exec-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = json!({
+            "version": 1, "hosts": [], "snippets": [], "forwards": [], "bookmarks": [], "history": [],
+            "knownHosts": {},
+            "settings": { "ai": { "provider": "custom", "protocol": "openai", "baseUrl": "", "model": "m1", "models": [] } }
+        });
+        std::fs::write(
+            dir.join("nebulashell-config.json"),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let s = Store::load_plain(dir.clone()).get_settings();
+        assert_eq!(
+            s["ai"]["defaultExecMode"],
+            json!("auto"),
+            "老配置缺键补 auto"
+        );
+
+        let mut bogus = legacy.clone();
+        bogus["settings"]["ai"]["defaultExecMode"] = json!("bogus");
+        std::fs::write(
+            dir.join("nebulashell-config.json"),
+            serde_json::to_string_pretty(&bogus).unwrap(),
+        )
+        .unwrap();
+        let s = Store::load_plain(dir.clone()).get_settings();
+        assert_eq!(s["ai"]["defaultExecMode"], json!("auto"), "未知值回落 auto");
+
+        let mut manual = legacy;
+        manual["settings"]["ai"]["defaultExecMode"] = json!("manual");
+        std::fs::write(
+            dir.join("nebulashell-config.json"),
+            serde_json::to_string_pretty(&manual).unwrap(),
+        )
+        .unwrap();
+        let s = Store::load_plain(dir.clone()).get_settings();
+        assert_eq!(s["ai"]["defaultExecMode"], json!("manual"), "合法老值保留");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

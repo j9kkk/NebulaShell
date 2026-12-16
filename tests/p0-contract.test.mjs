@@ -196,11 +196,11 @@ test('B-5：窄档底栏恒右对齐 / 连接中呼吸点 / 胶囊条单行行�
   assert.match(css, /\.ai-pick-selected-bar \{[^}]*flex-wrap: nowrap; align-items: flex-start;/, '胶囊条本身不换行');
 });
 
-test('B-6：单点连接/断开/重连入范围同样复位授权、档位与落盘（安全不变量）', () => {
+test('B-6：单点连接/断开/重连入范围同样复位授权、full 档降级与落盘（安全不变量）', () => {
   assert.match(
     agentRun,
-    /function resetScopeGuards\(thread\) \{[\s\S]{0,200}?clearTargetGrants\(thread\);[\s\S]{0,80}?thread\.execMode = 'manual';[\s\S]{0,80}?thread\.sendBlocked = null;[\s\S]{0,80}?scheduleThreadPersist\(thread\);/,
-    '复位必须包含清授权 / 退回手动 / 清阻塞 / 落盘四件事',
+    /function resetScopeGuards\(thread\) \{[\s\S]{0,200}?clearTargetGrants\(thread\);[\s\S]{0,140}?thread\.execMode = scopeChangeExecMode\(thread\.execMode, defaultExecModeOf\(state\.settings\)\);[\s\S]{0,80}?thread\.sendBlocked = null;[\s\S]{0,80}?scheduleThreadPersist\(thread\);/,
+    '复位必须包含清授权 / full 档降级 / 清阻塞 / 落盘四件事',
   );
   assert.match(agentRun, /if \(!res\.reused\) resetScopeGuards\(t\);/, '单台新增（非 reused）复位');
   assert.match(agentRun, /await unlinkHost\(t, hostKey\);\s*resetScopeGuards\(t\);/, '单台移除复位');

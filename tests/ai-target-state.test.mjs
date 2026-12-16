@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_EXEC_MODE,
+  defaultExecModeOf,
   hostKeyOf,
   hostLabelOf,
+  normalizeExecMode,
+  scopeChangeExecMode,
   toolSupportKey,
   isModelToolsCapable,
   modelToolsCapable,
@@ -90,7 +94,7 @@ test('hostSummaryOf produces the three required scope copy variants (F1 / F6 / F
   assert.equal(hostSummaryOf({ scope: ['h1', 'h2', 'h3'], hosts }), '3 台可操作');
 });
 
-test('setThreadScope: changing scope clears grants and resets execMode to manual', () => {
+test('setThreadScope: changing scope clears grants, keeps manual/auto and downgrades full to auto', () => {
   const thread = {
     scope: ['host-a'],
     execMode: 'auto',
@@ -103,7 +107,7 @@ test('setThreadScope: changing scope clears grants and resets execMode to manual
   const changed = setThreadScope(thread, ['host-a', 'host-b']);
   assert.equal(changed, true);
   assert.deepEqual(thread.scope, ['host-a', 'host-b']);
-  assert.equal(thread.execMode, 'manual');
+  assert.equal(thread.execMode, 'auto', '自动档不因范围变动被强制降回手动');
   assert.equal(thread.autoAcked, false);
   assert.deepEqual(thread.allowlist, []);
   assert.deepEqual(thread.taint, []);
@@ -117,6 +121,48 @@ test('setThreadScope: changing scope clears grants and resets execMode to manual
   assert.equal(same, false);
   assert.equal(thread.execMode, 'full');
   assert.equal(thread.allowlist.length, 1);
+
+  // 范围变动:full 降级(全局默认非 manual → auto)
+  thread.execMode = 'full';
+  assert.equal(setThreadScope(thread, ['host-a']), true);
+  assert.equal(thread.execMode, 'auto', 'full 跨范围降级为 auto');
+
+  // 全局默认 manual 时,full 降级为 manual;manual / auto 保持
+  thread.execMode = 'full';
+  assert.equal(setThreadScope(thread, ['host-a', 'host-b', 'host-c'], [], 'manual'), true);
+  assert.equal(thread.execMode, 'manual', '全局默认 manual → full 降级 manual');
+  thread.execMode = 'manual';
+  assert.equal(setThreadScope(thread, ['host-b'], [], 'auto'), true);
+  assert.equal(thread.execMode, 'manual', 'manual 档保持不变');
+  thread.execMode = 'auto';
+  assert.equal(setThreadScope(thread, ['host-c'], [], 'manual'), true);
+  assert.equal(thread.execMode, 'auto', 'auto 档保持不变');
+});
+
+test('defaultExecModeOf / normalizeExecMode / scopeChangeExecMode: 缺省与未知值回落 auto', () => {
+  assert.equal(DEFAULT_EXEC_MODE, 'auto');
+  assert.equal(normalizeExecMode('manual'), 'manual');
+  assert.equal(normalizeExecMode('full'), 'full');
+  assert.equal(normalizeExecMode('auto'), 'auto');
+  assert.equal(normalizeExecMode('chat'), 'auto', '未知档位归一为 auto(与 threadExecMode 的 fail-safe manual 不同)');
+  assert.equal(normalizeExecMode(undefined), 'auto');
+  assert.equal(normalizeExecMode('chat', 'manual'), 'manual', '可指定 fallback');
+
+  assert.equal(defaultExecModeOf(null), 'auto');
+  assert.equal(defaultExecModeOf({}), 'auto');
+  assert.equal(defaultExecModeOf({ ai: {} }), 'auto');
+  assert.equal(defaultExecModeOf({ ai: { defaultExecMode: 'manual' } }), 'manual');
+  assert.equal(defaultExecModeOf({ ai: { defaultExecMode: 'full' } }), 'full');
+  assert.equal(defaultExecModeOf({ ai: { defaultExecMode: 'bogus' } }), 'auto');
+
+  // full 不能跨范围延续;manual / auto 原样保留
+  assert.equal(scopeChangeExecMode('full', 'auto'), 'auto');
+  assert.equal(scopeChangeExecMode('full', 'manual'), 'manual');
+  assert.equal(scopeChangeExecMode('full', 'full'), 'auto');
+  assert.equal(scopeChangeExecMode('full', undefined), 'auto');
+  assert.equal(scopeChangeExecMode('manual', 'auto'), 'manual');
+  assert.equal(scopeChangeExecMode('auto', 'manual'), 'auto');
+  assert.equal(scopeChangeExecMode(undefined, 'auto'), 'manual', '未知当前档按 fail-safe manual 不变');
 });
 
 test('resolveAiTarget: empty scope enters plain chat mode and hides mode control (F6)', () => {

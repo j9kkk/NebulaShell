@@ -1475,16 +1475,16 @@ async function aiTargetRegressions() {
       && tg2.placeholder.includes('先在左下角选择主机'),
       JSON.stringify(tg2));
 
-    // T-TG3: 重新选主机 → 恢复手动档。目录行的批量钮在全连通时是「全断」,
+    // T-TG3: 重新选主机 → 恢复默认执行档(settings.ai.defaultExecMode,缺省 auto)。目录行的批量钮在全连通时是「全断」,
     // 拿它重建范围会切断后续用例要用的连接;所以走主机行(不在范围=加入)。
     await ensureHostScope();
-    await waitEval(`return document.querySelector('#ai-mode-trigger')?.dataset?.mode`, 'manual');
+    await waitEval(`return document.querySelector('#ai-mode-trigger')?.dataset?.mode`, 'auto');
     const tg3ModeHidden = await evalJs(`return document.querySelector('#ai-mode-trigger')?.hidden`);
-    check('T-TG3 重新勾选主机范围: 恢复手动档且档位钮可见',
+    check('T-TG3 重新勾选主机范围: 恢复默认档(默认配置为自动执行)且档位钮可见',
       tg3ModeHidden === false,
       JSON.stringify({ tg3ModeHidden }));
 
-    // T-TG7: v2 新对话默认 0 台范围、手动档、授权为空。
+    // T-TG7: v2 新对话默认 0 台范围、默认执行档(缺省 auto)、授权为空。
     // 当前会话为空时「新对话」是空操作(不产生新线程),所以先让它有内容再新建。
     const curTh = asObj(await evalJs(`return JSON.stringify(window.__nbTest.aiThreads().find(t => t.active))`));
     if (!curTh.historyLength) {
@@ -1494,9 +1494,9 @@ async function aiTargetRegressions() {
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
     await sleep(200);
     const newTh = asObj(await evalJs(`return JSON.stringify(window.__nbTest.aiThreads().find(t => t.active))`));
-    check('T-TG7 新对话默认 0 台范围、手动档且授权为空',
+    check('T-TG7 新对话默认 0 台范围、默认执行档(auto)且授权为空',
       newTh.id !== curTh.id && Array.isArray(newTh.scope) && newTh.scope.length === 0
-      && newTh.execMode === 'manual' && newTh.allowlistLength === 0,
+      && newTh.execMode === 'auto' && newTh.allowlistLength === 0,
       JSON.stringify({ curTh, newTh }));
 
     // T-TM4: 按目录分组主机范围选择器 v2 — 目录分组 + 连接语义主机行（无复选框）+ 搜索框。
@@ -4352,7 +4352,7 @@ async function main() {
   check('T43f ✕ 清空过滤:过滤词清空、列表还原', filterVal === '' && f.rows.length >= 2 && f.rows.includes(favCmd) && f.empty === '', JSON.stringify({ filterVal, ...f }));
   await evalJs(`document.querySelector('#modal-snippets').classList.add('hidden'); document.querySelector('#modal-history').classList.add('hidden'); return 1`);
 
-  // 设置窗口:⌘, / Ctrl+, 在终端里打开(终端分区);三个分区;⚙ 直接到 AI 分区
+  // 设置窗口:⌘, / Ctrl+, 在终端里打开(终端分区);六个分区;⚙ 直接到 AI 分区
   const isMac = (await evalJs(`return window.nebula.platform`)) === 'darwin';
   await evalJs(`document.querySelector('.term-pane[data-session="' + window.__nbTest.workspaceState().activeId + '"] .xterm-helper-textarea')?.focus(); return 1`);
   const comma = asObj(await evalJs(`return JSON.stringify(await window.__nbTest.termKeyProbe(${JSON.stringify({ key: ',', code: 'Comma', keyCode: 188, ...(isMac ? { meta: true } : { ctrl: true }) })}))`));
@@ -4363,7 +4363,7 @@ async function main() {
     focus: document.activeElement?.id, oldModals: !!document.querySelector('#modal-term, #modal-ai') })`));
   check('T46b ⌘, / Ctrl+, 在终端内打开设置窗口(终端分区,焦点在分区页签),不发给 shell;旧的两个设置弹窗已合并',
     comma.prevented && comma.emitted === '' && JSON.stringify(comma.commands) === '["settings.open"]'
-      && settingsSnap.open && settingsSnap.section === 'terminal' && JSON.stringify(settingsSnap.tabs) === '["terminal","ai","cloud","log","keys"]'
+      && settingsSnap.open && settingsSnap.section === 'terminal' && JSON.stringify(settingsSnap.tabs) === '["general","terminal","ai","cloud","log","keys"]'
       && settingsSnap.termForm && !settingsSnap.aiForm && settingsSnap.focus === 'settings-tab-terminal' && !settingsSnap.oldModals,
     JSON.stringify({ comma, settingsSnap }));
   await focusedKey('End'); await sleep(100);
@@ -4376,7 +4376,7 @@ async function main() {
   const upToCloud = asObj(await evalJs(`return JSON.stringify({ cloud: window.__nbTest.settingsSection() === 'cloud', countText: !!document.querySelector('#settings-cloud-count') })`));
   await focusedKey('ArrowUp'); await sleep(100);
   const upToAi = asObj(await evalJs(`return JSON.stringify({ ai: window.__nbTest.aiSettingsOpen(), aiForm: !!document.querySelector('#ai-provider').getClientRects().length })`));
-  check('T46c 设置窗口五个分区:快捷键分区按平台只读列出键位,方向键切换分区(含云账号与会话录制)',
+  check('T46c 设置窗口六个分区:快捷键分区按平台只读列出键位,方向键切换分区(含云账号与会话录制)',
     keys.section === 'keys' && keys.focus === 'settings-tab-keys' && keys.rows.length >= 10
       && keyOf('settings.open') === (isMac ? '⌘,' : 'Ctrl+,') && keyOf('palette.open') === (isMac ? '⌘⇧P' : 'Ctrl+Shift+P')
       && upToLog.log && upToLog.dirInput && upToCloud.cloud && upToCloud.countText && upToAi.ai && upToAi.aiForm, JSON.stringify({ keys, upToLog, upToCloud, upToAi }));

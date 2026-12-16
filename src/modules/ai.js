@@ -36,9 +36,11 @@ import { stripTerminalNoise } from '../shared/term-text.js';
 import { classifyCommandBlock } from '../shared/ai-command-blocks.js';
 import { AI_PRESETS, AI_SYSTEM_PROMPT } from '../shared/ai-presets.js';
 import {
+  defaultExecModeOf,
   defaultScopeForNewThread,
   hostKeyOf,
   hostLabelOf,
+  normalizeExecMode,
   scopeSummary,
   threadScope,
 } from '../shared/ai-target-state.js';
@@ -1843,8 +1845,8 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
     history: [],
     containerEl: container,
     req: null,
-    // 默认「手动确认」:AI 可走工具循环,但每条命令先确认;要全自动再切自动档。
-    execMode: 'manual',
+    // 新建会话继承「设置 → AI → 默认执行模式」(缺省 auto);底栏仍可单会话临时切换。
+    execMode: defaultExecModeOf(state.settings),
     scroll: { top: 0, pinned: true },
     draft: '',
     unread: false,
@@ -1969,8 +1971,9 @@ export function clearCurrentAiThread() {
   thread.title = '新对话';
   thread.autoTitle = true;
   thread.unread = false;
-  // 清空即开始新任务：撤销自动执行与会话授权、下载污点，执行模式回到默认「手动确认」。
-  thread.execMode = 'manual';
+  // 清空即开始新任务：撤销自动执行确认与会话授权、下载污点，
+  // 执行模式回到「设置 → AI → 默认执行模式」(缺省 auto)。
+  thread.execMode = defaultExecModeOf(state.settings);
   thread.autoAcked = false;
   thread.allowlist = [];
   thread.taint = [];
@@ -6285,6 +6288,8 @@ export function openAiSettings() {
   $('#ai-protocol').value = s.protocol || 'openai';
   const timeoutInput = $('#ai-timeout');
   if (timeoutInput) timeoutInput.value = String(aiTimeoutSec());
+  const execModeSel = $('#ai-default-exec-mode');
+  if (execModeSel) execModeSel.value = defaultExecModeOf(state.settings);
   $('#ai-apikey').value = '';
   aiDraft = { endpoint: aiEndpointIdentity(draftEndpoint()) };
   onAiEndpointChange();
@@ -6340,6 +6345,7 @@ export async function saveAiSettings() {
       protocol: draft.protocol, baseUrl: draft.baseUrl, model,
       models: state.aiSelected.map((m) => ({ ...m })),
       requestTimeoutSec: timeoutSec,
+      defaultExecMode: normalizeExecMode($('#ai-default-exec-mode')?.value),
     },
   };
   if (draft.apiKey) payload.ai.apiKey = draft.apiKey;

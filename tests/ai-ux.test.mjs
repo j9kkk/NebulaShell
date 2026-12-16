@@ -689,6 +689,60 @@ test('saving AI settings persists the timeout and refuses out-of-range input', a
   assert.ok(toasts.some((t) => /整数秒/.test(t.message)));
 });
 
+test('saving AI settings persists defaultExecMode and new threads inherit it', async () => {
+  const { ai, $, calls, state } = await setup();
+  ai.openAiSettings();
+  assert.equal($('#ai-default-exec-mode').value, 'auto', '未配置时表单默认填 auto');
+  $('#ai-default-exec-mode').value = 'manual';
+  await ai.saveAiSettings();
+  const saved = calls.filter((c) => c.channel === 'settings:save').pop();
+  assert.equal(saved.payload.ai.defaultExecMode, 'manual');
+  assert.equal(state.settings.ai.defaultExecMode, 'manual', '保存后内存 settings 同步更新');
+  const th = ai.createAiThread({ title: '继承默认档位' });
+  assert.equal(th.execMode, 'manual', '新建会话继承 settings.ai.defaultExecMode');
+  // 草稿选择未保存不影响新建会话
+  ai.openAiSettings();
+  $('#ai-default-exec-mode').value = 'full';
+  assert.equal(ai.createAiThread({ title: '草稿不生效' }).execMode, 'manual');
+  // 非法值保存前归一为 auto
+  ai.openAiSettings();
+  $('#ai-default-exec-mode').value = 'bogus';
+  await ai.saveAiSettings();
+  const saved2 = calls.filter((c) => c.channel === 'settings:save').pop();
+  assert.equal(saved2.payload.ai.defaultExecMode, 'auto');
+  assert.equal(ai.createAiThread({ title: '非法回落' }).execMode, 'auto');
+});
+
+test('new and cleared AI threads inherit settings.ai.defaultExecMode (缺省 auto)', async () => {
+  const { ai, state } = await setup();
+  const t0 = ai.ensureDefaultAiThread();
+  assert.equal(t0.execMode, 'auto', '未配置 defaultExecMode → 默认 auto');
+  t0.execMode = 'full';
+  t0.autoAcked = true;
+  t0.allowlist = [{ pattern: 'x' }];
+  ai.clearCurrentAiThread();
+  assert.equal(t0.execMode, 'auto', '清空即新任务 → 恢复默认 auto');
+  assert.equal(t0.autoAcked, false);
+  assert.equal(t0.allowlist.length, 0);
+
+  state.settings.ai.defaultExecMode = 'manual';
+  const t1 = ai.createAiThread({ title: 'manual-default' });
+  assert.equal(t1.execMode, 'manual');
+  t1.execMode = 'full';
+  ai.clearCurrentAiThread();
+  assert.equal(t1.execMode, 'manual', '清空恢复全局默认 manual');
+
+  state.settings.ai.defaultExecMode = 'full';
+  const t2 = ai.createAiThread({ title: 'full-default' });
+  assert.equal(t2.execMode, 'full');
+  state.settings.ai.defaultExecMode = 'unknown';
+  const t3 = ai.createAiThread({ title: 'unknown-default' });
+  assert.equal(t3.execMode, 'auto', '未知值回落 auto');
+  // 底栏单会话临时切换仍直接改写当前线程
+  t3.execMode = 'manual';
+  assert.equal(t3.execMode, 'manual');
+});
+
 test('test response does not contaminate assistant conversation history and usage stays available', async () => {
   const { ai, state } = await setup();
   ai.openAiSettings();

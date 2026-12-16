@@ -1063,12 +1063,44 @@
       </div>
       <div class="settings-body">
         <nav class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置分区">
+          <button id="settings-tab-general" class="settings-tab" type="button" role="tab" data-section="general" aria-controls="settings-sec-general"><span class="mi" data-icon="settings"></span><span>常规</span></button>
           <button id="settings-tab-terminal" class="settings-tab" type="button" role="tab" data-section="terminal" aria-controls="settings-sec-terminal"><span class="mi" data-icon="terminal"></span><span>终端</span></button>
           <button id="settings-tab-ai" class="settings-tab" type="button" role="tab" data-section="ai" aria-controls="settings-sec-ai"><span class="mi" data-icon="sparkles"></span><span>AI</span></button>
           <button id="settings-tab-cloud" class="settings-tab" type="button" role="tab" data-section="cloud" aria-controls="settings-sec-cloud"><span class="mi" data-icon="cloud"></span><span>云账号</span></button>
           <button id="settings-tab-log" class="settings-tab" type="button" role="tab" data-section="log" aria-controls="settings-sec-log"><span class="mi" data-icon="circleDot"></span><span>会话录制</span></button>
           <button id="settings-tab-keys" class="settings-tab" type="button" role="tab" data-section="keys" aria-controls="settings-sec-keys"><span class="mi" data-icon="keyboard"></span><span>快捷键</span></button>
         </nav>
+        <section id="settings-sec-general" class="settings-sec hidden" role="tabpanel" data-section="general" aria-labelledby="settings-tab-general">
+          <!-- 应用外观:全局窗口 chrome 与原生标题栏(只管应用主题,终端配色在「终端」分区) -->
+          <div class="term-appearance-row" id="term-appearance-row">
+            <span class="label-with-tip term-appearance-label">
+              <span class="term-sec-label">应用外观</span>
+              <button type="button" class="nb-help-tip" data-help-tip="仅控制窗口与标题栏；终端配色在「终端」分区单独设置，外观与配色切换即时预览，「取消」自动回滚未保存的更改。" aria-label="应用外观说明"><span class="mi" data-icon="info"></span></button>
+            </span>
+            <div class="term-appearance-ctrl">
+              <div id="term-appearance-slider" class="segmented-slider" role="radiogroup" aria-label="应用外观" data-value="nebula">
+                <span class="segmented-thumb"></span>
+                <button class="segmented-item active" type="button" role="radio" data-value="nebula" aria-checked="true">星云暗</button>
+                <button class="segmented-item" type="button" role="radio" data-value="light" aria-checked="false">日蚀亮</button>
+              </div>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="label-with-tip">
+              <label for="term-open-tempdir">文件打开缓存目录</label>
+              <button type="button" class="nb-help-tip" data-help-tip="「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。" aria-label="缓存目录说明"><span class="mi" data-icon="info"></span></button>
+            </div>
+            <div class="dir-field">
+              <input id="term-open-tempdir" type="text" class="dir-path" placeholder="" spellcheck="false" autocomplete="off" />
+              <button id="btn-term-tempdir-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择缓存目录"><span class="mi" data-icon="folder"></span></button>
+            </div>
+          </div>
+          <div class="modal-actions">
+            <span class="modal-foot-hint" id="general-draft-status">未修改</span>
+            <button id="btn-general-cancel" class="btn">取消</button>
+            <button id="btn-general-save" class="btn primary">保存</button>
+          </div>
+        </section>
         <section id="settings-sec-terminal" class="settings-sec" role="tabpanel" data-section="terminal" aria-labelledby="settings-tab-terminal">
           <!-- 顶部固定:实时终端预览(滚动内容从它下方穿过,预览始终可见) -->
           <div id="term-preview-wrap" class="term-preview-wrap">
@@ -1086,21 +1118,7 @@
               <div class="tp-line">$ <span class="tp-sel">echo "Hello NebulaShell"</span><span class="tp-cursor"></span></div>
               <div class="tp-line">$ docker compose <span class="tp-ghost">up -d --build</span></div>
             </div>
-          </div>
-
-          <!-- 应用外观:只管窗口 chrome 与原生标题栏 -->
-          <div class="term-appearance-row" id="term-appearance-row">
-            <span class="label-with-tip term-appearance-label">
-              <span class="term-sec-label">应用外观</span>
-              <button type="button" class="nb-help-tip" data-help-tip="仅控制窗口与标题栏；终端配色在下方单独设置，外观与配色切换即时预览，「取消」自动回滚未保存的更改。" aria-label="应用外观说明"><span class="mi" data-icon="info"></span></button>
-            </span>
-            <div class="term-appearance-ctrl">
-              <div id="term-appearance-slider" class="segmented-slider" role="radiogroup" aria-label="应用外观" data-value="nebula">
-                <span class="segmented-thumb"></span>
-                <button class="segmented-item active" type="button" role="radio" data-value="nebula" aria-checked="true">星云暗</button>
-                <button class="segmented-item" type="button" role="radio" data-value="light" aria-checked="false">日蚀亮</button>
-              </div>
-            </div>
+            <div class="term-preview-note">ANSI 16 色示例（提示符着色取决于远端 Shell 配置）</div>
           </div>
 
           <!-- 终端配色:跟随应用 + 9 套经典预设 + 自定义 -->
@@ -1242,14 +1260,6 @@
               <input id="term-inlinesuggest" type="checkbox" checked />
               <span class="switch-slider"></span>
             </label>
-            <div class="label-with-tip">
-              <label for="term-open-tempdir">缓存目录</label>
-              <button type="button" class="nb-help-tip" data-help-tip="「缓存目录」是文件管理双击打开文件时临时副本的存放位置，留空用系统临时目录。" aria-label="缓存目录说明"><span class="mi" data-icon="info"></span></button>
-            </div>
-            <div class="dir-field">
-              <input id="term-open-tempdir" type="text" class="dir-path" placeholder="" spellcheck="false" autocomplete="off" />
-              <button id="btn-term-tempdir-pick" class="btn icon dir-pick" type="button" title="选择目录" aria-label="选择缓存目录"><span class="mi" data-icon="folder"></span></button>
-            </div>
           </div>
           <div class="modal-actions">
             <span class="modal-foot-hint" id="term-draft-status">未修改</span>
@@ -1294,6 +1304,15 @@
           <input id="ai-timeout" class="inp" type="number" min="30" max="900" step="30" value="180" />
           <span class="unit-text">秒</span>
         </div>
+        <div class="label-with-tip">
+          <label for="ai-default-exec-mode">默认执行模式</label>
+          <button type="button" class="nb-help-tip" data-help-tip="新建 AI 会话的默认执行档位。手动确认：每条命令执行前都要你确认；自动执行：普通命令直接执行，高危、外联、覆盖已有文件等仍会停下确认；完全托管：不再逐条确认，任何命令直接生效（主机范围变动时自动降级）。单台主机在「编辑主机」设为仅手动确认（aiAccess = manual）时始终强制手动，不受此处设置影响。" aria-label="默认执行模式说明"><span class="mi" data-icon="info"></span></button>
+        </div>
+        <select id="ai-default-exec-mode">
+          <option value="manual">手动确认</option>
+          <option value="auto" selected>自动执行</option>
+          <option value="full">完全托管</option>
+        </select>
         <!-- 默认模型:由"模型"一栏里点选的芯片决定,不再直接编辑 -->
         <input id="ai-model" type="hidden" />
       </div>

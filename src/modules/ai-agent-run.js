@@ -2,8 +2,8 @@
 import { $, api, askConfirm, state, toast } from './core.js';
 import { buildHostSystemPrompt, runAgentTurn } from './ai-agent.js';
 import {
-  clearTargetGrants, groupHostsByFolder, hostKeyOf, hostLabelOf,
-  isModelToolsCapable, resolveAiTarget, setGroup, setThreadScope, snapshotRunScope,
+  clearTargetGrants, defaultExecModeOf, groupHostsByFolder, hostKeyOf, hostLabelOf,
+  isModelToolsCapable, resolveAiTarget, scopeChangeExecMode, setGroup, setThreadScope, snapshotRunScope,
   threadExecMode, threadScope, toggleHost, toolSupportKey, validateToolHost,
 } from '../shared/ai-target-state.js';
 import {
@@ -536,24 +536,25 @@ export async function applyScopeSelection(thread, nextScope) {
   if (!next.length) await clearThreadLinks(thread).catch(() => {});
 
   if (toAdd.length || toRemove.length) {
-    // 范围变了：会话授权、下载污点与执行档位按老规则一起复位。
+    // 范围变了：会话授权、下载污点一起复位；full 档降级(全局默认 manual 时降为 manual,
+    // 否则降为 auto),manual / auto 保持用户当前选择。
     clearTargetGrants(thread);
-    thread.execMode = 'manual';
+    thread.execMode = scopeChangeExecMode(thread.execMode, defaultExecModeOf(state.settings));
     thread.sendBlocked = null;
   }
-  setThreadScope(thread, threadScope(thread, state.hosts), state.hosts);
+  setThreadScope(thread, threadScope(thread, state.hosts), state.hosts, defaultExecModeOf(state.settings));
 }
 
 /// 单点连接/断开、断链主机「重连」入范围、通知条「移出范围」都会真实改写 thread.scope。
 /// 它们必须和 applyScopeSelection / setThreadScope 走同一条安全不变量：
-/// 范围一变 → 清会话授权与下载污点 → 执行档位退回手动确认 → 落盘。
+/// 范围一变 → 清会话授权与下载污点 → full 档降级(见 scopeChangeExecMode) → 落盘。
 /// 漏掉这一步时，full（完全托管）档的 allowlist 会直接作用到刚加入的生产主机上，
 /// 而且重启后连「范围被改过」都看不到。已在本轮范围内的断链主机原位重连不改 scope，
 /// 不能走这里，否则用户刚切的档位会被无声清掉。
 function resetScopeGuards(thread) {
   if (!thread) return;
   clearTargetGrants(thread);
-  thread.execMode = 'manual';
+  thread.execMode = scopeChangeExecMode(thread.execMode, defaultExecModeOf(state.settings));
   thread.sendBlocked = null;
   scheduleThreadPersist(thread);
 }

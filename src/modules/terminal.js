@@ -2147,6 +2147,9 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
   const term = new Terminal({
     fontSize: clampTermFontSize(ts.fontSize),
     fontFamily: termFontStack(ts.fontFamily),
+    // 行距与设置页预览 .term-preview-screen 的 line-height: 1.2 显式对齐,
+    // 不依赖 xterm 内部默认值变动导致预览与实机行距不一致。
+    lineHeight: 1.2,
     cursorBlink: true,
     scrollback: Number(ts.scrollback) || 2000,
     theme: termTheme(),
