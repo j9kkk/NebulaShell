@@ -18,7 +18,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
 | `src-tauri/src/state.rs` | 共享状态底座：`AppState`、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、连接生命周期注册表、会话日志记录桥接（`record_session_*` / 日志目录解析）与 AI 工具取消表 |
 | `src-tauri/src/session_meta.rs` | 会话元数据与远端路径纯工具：`Endpoint` / `label_of` / `host_summary_of`、`is_windows_drive_path` / `normalize_sftp_path`（原 `transfer.rs` / `sftp.rs` re-export 兼容） |
-| `src-tauri/src/commands.rs` | IPC 统一分发、日志与录像命令编排、批量/导入导出助手（`AppState` 定义在 `state.rs`，此处 `pub use` 兼容既有路径） |
+| `src-tauri/src/commands/` | IPC 统一分发目录（Batch 2B-1 由单文件拆出）：`mod.rs` 仅做前缀路由 + 公开入口（`nebula_invoke` / `nebula_invoke_generic<R>`）与信封助手；领域子模块 `app.rs`（`app/clipboard/local/dialog/plugins/settings`）、`hosts.rs`（`hosts/bookmarks/history/fingerprints` + 导入导出数据层）、`ssh.rs`（`ssh/session:endpoint/forward/forwards/batch`）、`sftp.rs`（`sftp/transfer`）、`remote_desktop.rs`（`rdp/vnc`）、`logs.rs`（`log/sessionLog` + 录制桥接辅助）、`ai.rs`（`ai/cloud/updater` + `ai_data_invoke`）、`tests.rs`（迁出的内联单测）；`AppState` 等仍在此 `pub use` 兼容既有路径 |
 | `src-tauri/src/config.rs` | 配置与主机库（`Store`）：明文/加密落盘、主机 CRUD、设置校验与钳制、会话/同步/主题等配置形态 |
 | `src-tauri/src/ssh.rs` | SSH 会话生命周期：连接/取消/探活、shell/exec 通道、`direct-tcpip`、`tcpip-forward`、`open_sftp`、断开回收；`RemoteTargets` 保存 R 转发注册表 |
 | `src-tauri/src/sftp.rs` | SFTP 文件操作（list/stat/read/write/mkdir/rename/remove/上传下载策略/编辑器读写）与按会话自愈（`forget_sftp`） |
@@ -42,7 +42,16 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
             │ lib.rs (装配 / 窗口 / 托盘 / bridge / 事件回调) │
             └───────┬───────────────────────────┬──────────┘
                     │                           │
-              commands.rs (IPC 分发 + 日志/批量编排)│ 直接调用
+              commands/ (按 channel 前缀分区路由)     │ 直接调用
+              │  ├─ mod.rs     (前缀路由 / 信封 / nebula_invoke(_generic))
+              │  ├─ app.rs    (app / clipboard / local / dialog / plugins / settings)
+              │  ├─ hosts.rs  (hosts / bookmarks / history / fingerprints + 导入导出)
+              │  ├─ ssh.rs    (ssh / session:endpoint / forward* / batch)
+              │  ├─ sftp.rs   (sftp + 自愈包装 / transfer)
+              │  ├─ remote_desktop.rs (rdp / vnc)
+              │  ├─ logs.rs   (log / sessionLog + 录制桥接辅助)
+              │  ├─ ai.rs     (ai / cloud / updater + ai_data_invoke)
+              │  └─ tests.rs  (内联单测)
               │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
               │  │   ├─ config.rs / session_log.rs
               │  │   └─ ssh / rdp / vnc / forward / transfer / ai_threads / updater(UpdaterState)
@@ -66,7 +75,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
   `__`（如 `transfer:event` → `transfer__event`、`forward:state` → `forward__state`）；
   非 AI 模块不再依赖 `ai.rs`。
 - `AppHandle` 在底层原语（`ssh.rs` / `sftp.rs` / `forward.rs` / `transfer.rs` /
-  `session_log.rs` / `rdp.rs` / `vnc.rs` / `commands.rs` 的多数助手）均为泛型
+  `session_log.rs` / `rdp.rs` / `vnc.rs` / `commands/*` 的多数助手）均为泛型
   `R: tauri::Runtime`；仅 `ai_tools::tool_exec` 与 `updater::handle` 仍绑定具体
   Wry `tauri::AppHandle`。
 
@@ -77,17 +86,17 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 1. **`commands ↔ ai_tools / updater`（已解环）**：`AppState` 与日志记录桥接移入
    `state.rs`，`ai_tools/` 与 `updater.rs` 只依赖 `crate::state`（以及 `events.rs`），
-   不再依赖 `crate::commands`；`commands.rs` 单向调用 `ai_tools::tool_exec` /
+   不再依赖 `crate::commands`；`commands/ai.rs` 单向调用 `ai_tools::tool_exec` /
    `updater::handle`。
 2. **`ssh ↔ transfer` / `ssh ↔ sftp`（已解环）**：`Endpoint` / `label_of` /
    `host_summary_of` 与 `normalize_sftp_path` / `is_windows_drive_path` 移入
    `session_meta.rs`，`ssh.rs` 不再引用 `crate::transfer` / `crate::sftp`；
    `transfer.rs` 与 `sftp.rs` 保留 re-export 兼容。
-3. **`commands.rs` 单体（约 3.3k 行）**：同时承载「IPC 分发 + 日志/批量编排
-   原语 + 日志/录像编排 + sftp/batch 助手 + 内联测试」。拆分目标：保留薄皮层
-   `commands/{mod.rs,hosts.rs,settings.rs,session_log.rs,sftp.rs,ai.rs,rdp.rs,vnc.rs,batch.rs,updater.rs}`，
-   每个领域只做参数校验与信封包装，业务进入对应领域模块；`nebula_invoke` 变为按前缀
-   查表路由。
+3. **`commands/` 目录模块（Batch 2B-1 已拆完）**：原 ~3.3k 行 `commands.rs` 巨型 `match`
+   已拆为 `commands/{mod.rs,app.rs,hosts.rs,ssh.rs,sftp.rs,remote_desktop.rs,logs.rs,ai.rs,tests.rs}`，
+   每个生产子文件 ≤ 600 行；`mod.rs` 只按 `前缀:` 分发，各领域子模块只向下调用
+   `state` / `events` / 各领域服务（子模块间为单向 DAG，唯一横向边 `ssh.rs → logs.rs`
+   复用「连接即录」辅助，无反向依赖）。
 4. **`ssh.rs` 单体（约 4.1k 行）**：会话/通道/探活/SFTP 打开/端口转发原语/断开回收混在
    一起。拆分目标：`ssh/{session.rs,channel.rs,probe.rs,forward.rs}`（`open_sftp` 归
    `sftp` 或会话适配层），`ssh.rs` 只留公共门面。
@@ -98,7 +107,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
-| Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；后续按领域拆分 IPC 处理器；`nebula_invoke_generic<R>` 入口签名保留 | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
+| Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
 | Batch 3 | 拆 `ssh.rs` 与 `sftp.rs` 的会话/通道/探活/自愈边界（`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs` 不改一行仍通过 |
 | Batch 4 | 拆 `config.rs` 与 `session_log.rs` 的存储/设置/加密/录像边界；前端 `src/modules` 大文件（`ai-agent*.js`、`terminal.js`、`sftp.js`）按状态机纯函数下沉到 `src/shared` | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义 |
 
@@ -115,12 +124,13 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
     全部委托给 `nebula_invoke_generic`。
   - `commands::nebula_invoke_generic<R: tauri::Runtime + 'static>(app: AppHandle<R>, state: &AppState, channel: String, payload: Value)`：
     与生产入口共用同一份 match，集成测试用 `tauri::test::MockRuntime` 直接黑盒调用。
-- channel 分组（以 `commands.rs` 的 match 分支为准）：`app:*`、`clipboard:readText`、
-  `local:reveal`、`hosts:*`、`sessionLog:*`、`ssh:*`（连接/断连/输入/只读/探活）、
-  `session:endpoint`、`sftp:*`、`rdp:*`、`vnc:*`、`forward:*` + `forwards:*`、
-  `transfer:*`、`log:*`、`ai:*`、`batch:*`、`cloud:*`、`bookmarks:*`、`history:*`、
-  `fingerprints:*`、`dialog:*`、`plugins:info`、`updater:*`、`settings:*`。变更 channel 名/分支顺序前先跑
-  `tests/commands_ipc_contract.rs` 与 `commands.rs` 内联 `integration_tests`。
+- channel 分组（以 `commands/*.rs` 各领域子模块的 match 分支为准，`mod.rs` 按 `前缀:`
+  路由）：`app:*`、`clipboard:readText`、`local:reveal`、`hosts:*`、`sessionLog:*`、
+  `ssh:*`（连接/断连/输入/只读/探活）、`session:endpoint`、`sftp:*`、`rdp:*`、`vnc:*`、
+  `forward:*` + `forwards:*`、`transfer:*`、`log:*`、`ai:*`、`batch:*`、`cloud:*`、
+  `bookmarks:*`、`history:*`、`fingerprints:*`、`dialog:*`、`plugins:info`、`updater:*`、
+  `settings:*`。变更 channel 名/分支顺序前先跑 `tests/commands_ipc_contract.rs` 与
+  `commands/tests.rs` 内联单测。
 - 测试模式：`NEBULA_TEST=1`、`NEBULA_USER_DATA`、`NEBULA_TEST_SAVE_PATH`；`test_mode`
   下日志目录隔离、`local:*` 不派生外部进程。集成测试需要真实扫描目录时用
   `test_mode=false` + `settings.sessionLog.dir=<绝对临时目录>` 隔离。
@@ -158,7 +168,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | 测试 | 保护对象 | 方式 |
 |---|---|---|
 | `src-tauri/tests/commands_ipc_contract.rs` | IPC 分发契约：未知 channel 信封、`hosts:*`/`settings:*`/`sessionLog:*` CRUD 与校验失败信封、只读不改状态、活跃录制护栏、本地路径/外链守卫 | `MockRuntime` + `nebula_invoke_generic` 黑盒 |
-| `src-tauri/src/commands.rs` `integration_tests::active_recording_rejects_rename_and_delete_through_ipc` | 活跃录制时 `renameCast`/`deleteCast` 拒绝（替代旧 `include_str!` 源码自读） | 真实 IPC 调用 + 真实临时录像目录 |
+| `src-tauri/src/commands/tests.rs` `active_recording_rejects_rename_and_delete_through_ipc` | 活跃录制时 `renameCast`/`deleteCast` 拒绝（替代旧 `include_str!` 源码自读） | 真实 IPC 调用 + 真实临时录像目录 |
 | `src-tauri/tests/transfer_relay.rs` | 跨主机单文件/嵌套目录字节一致、冲突策略 skip/rename/overwrite/目录 merge/applyToAll、取消清理 `.nbpart`、终态不可逆、epoch 过期拒绝 | 两台真实协议 mock sshd（内存 SFTP） |
 | `src-tauri/tests/ssh_forward_lifecycle.rs` | L 本地转发与 D SOCKS5（IPv4/域名编码）真实转发、停止后端口关闭、`ssh:disconnect` 回收转发与会话状态 | 真实协议 mock sshd + 回环 echo |
 | `src-tauri/tests/resource_lifecycle.rs` | 连接/通道不泄漏（russh `Handle::drop` 回归） | 计数型 mock sshd |
