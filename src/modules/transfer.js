@@ -7,7 +7,8 @@
 //   - 导出范围在卡内可改,入口只给默认值;凭据是否打包、附带几台跳板机必须写在卡上;
 //   - 报数只有一个来源:导入看结果态(不弹 toast),导出结果态与 toast 用同一句摘要。
 import { $, api, closeModal, copyText, openModal, setModalDismissHandler, state, toast } from './core.js';
-import { refreshHosts, groupOf, escapeHtml } from './hosts.js';
+import { refreshHosts } from './hosts.js';
+import { groupOf, escapeHtml } from '../shared/host-util.js';
 import { icon } from '../shared/icons.js';
 // 全局滚动容器规则(底部渐隐):导入预览列表静止时最后一行被切一半时,用它提示"还能滚"
 import { observeScrollFade } from '../shared/scroll-fade.js';

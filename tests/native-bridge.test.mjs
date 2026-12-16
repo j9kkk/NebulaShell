@@ -89,7 +89,7 @@ test('浏览器/测试环境(window.nebula 不存在)直接走 navigator.clipboa
 });
 
 test('粘贴路径统一:entry.js 复用 readClipboardText,terminal.js 只留一处降级调用', async () => {
-  const entry = await read('../src/modules/entry.js');
+  const entry = await read('../src/modules/entry/command-registry.js');
   const terminal = await read('../src/modules/terminal.js');
   assert.equal(entry.includes('navigator.clipboard.readText'), false,
     'entry.js 的 term.paste 必须复用 terminal.js 的 readClipboardText');
@@ -111,7 +111,7 @@ test('三层命名一致:shim ↔ Rust command ↔ 前端命令与菜单', async
     read('../src-tauri/src/lib.rs'),
     read('../src-tauri/src/commands/app.rs'),
     read('../src-tauri/src/win32.rs'),
-    read('../src/modules/entry.js'),
+    read('../src/modules/entry/command-registry.js'),
     read('../src/shared/menu-spec.js'),
   ]);
 

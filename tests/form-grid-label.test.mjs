@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { posix } from 'node:path';
 
 const stubDocument = (labels) => ({
   querySelectorAll: (sel) => (sel === '.form-grid label' ? labels : []),
@@ -28,15 +29,22 @@ async function loadCore(labels) {
     setTimeout,
   });
   const cache = new Map();
+  const resolveName = (specifier, referencingModule) => {
+    if (!specifier.startsWith('.')) return specifier;
+    const parent = (referencingModule && referencingModule.identifier) || 'core.js';
+    let rel = posix.normalize(posix.join(posix.dirname(parent), specifier));
+    if (rel.startsWith('./')) rel = rel.slice(2);
+    return rel;
+  };
   const load = async (name) => {
-    const file = name.startsWith('../') ? name.replace('../', '../src/') : `../src/modules/${name}`;
+    const file = name.startsWith('../') ? `../src/${name.slice(3)}` : `../src/modules/${name}`;
     if (!cache.has(name)) {
       cache.set(name, new vm.SourceTextModule(await readFile(new URL(file, import.meta.url), 'utf8'), { context, identifier: name }));
     }
     return cache.get(name);
   };
   const core = await load('core.js');
-  await core.link((s) => load(s.startsWith('./') ? s.slice(2) : s));
+  await core.link((s, ref) => load(resolveName(s, ref)));
   await core.evaluate();
   return core.namespace;
 }

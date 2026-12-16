@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import { loadEntryWiring } from './helpers/entry-wiring.mjs';
 
 // ---------------------------------------------------------------- DOM 桩
 
@@ -354,9 +355,9 @@ test('openAbout:用 app:info 的 releaseDate 渲染 #about-version,并交给 upd
       'updater:status': () => snapshot({ state: 'idle', currentVersion: '0.16.0', releaseDate: '2026-12-14' }),
     },
   });
-  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
+  const entrySource = await readFile(new URL('../src/modules/entry/about-modal.js', import.meta.url), 'utf8');
   const openAboutSource = entrySource.match(/export async function openAbout\([\s\S]*?\n\}/)?.[0];
-  assert.ok(openAboutSource, 'entry.js 里找不到 openAbout()');
+  assert.ok(openAboutSource, 'entry/about-modal.js 里找不到 openAbout()');
   const opened = [];
   const context = env.context;
   context.$ = env.core.$;
@@ -793,16 +794,6 @@ test('app.checkUpdate:注册为 dialog、菜单文案与 canonical 一致(零省
     },
   });
   const { context, commands, updater } = env;
-  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  const wiring = entrySource.match(/^function setupWorkspaceCommands\(\) \{[\s\S]*?^}/m)?.[0];
-  assert.ok(wiring, 'entry.js 里找不到 setupWorkspaceCommands()');
-
-  const stub = () => undefined;
-  const imported = new Set();
-  for (const line of entrySource.matchAll(/^import\s+(?:\{([^}]+)\}|(\w+))\s+from\s+['"]/gm)) {
-    if (line[1]) for (const part of line[1].split(',')) { const name = part.trim().split(/\s+as\s+/).pop(); if (name) imported.add(name); }
-    else if (line[2]) imported.add(line[2]);
-  }
   const adapters = {
     registerCommand: commands.registerCommand,
     refreshCommandStates: commands.refreshCommandStates,
@@ -812,17 +803,12 @@ test('app.checkUpdate:注册为 dialog、菜单文案与 canonical 一致(零省
     activeTab: () => null,
     focusedPaneId: () => null,
     paneOwner: () => null,
-    leafCount: stub,
+    leafCount: () => undefined,
     uiPrefs: () => ({ hostDensity: 'comfortable', favoriteHostIds: [], collapsedGroups: [] }),
     $: () => new El('div'),
     document: env.document,
   };
-  for (const [name, value] of Object.entries(adapters)) context[name] = value;
-  for (const name of imported) if (!(name in adapters) && !(name in context)) context[name] = stub;
-  for (const match of entrySource.matchAll(/^(?:export )?(?:async )?function (\w+)\s*\(/gm)) if (!(match[1] in context)) context[match[1]] = stub;
-  for (const match of entrySource.matchAll(/^(?:export )?const (\w+) =/gm)) if (!(match[1] in context)) context[match[1]] = stub;
-
-  vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, context);
+  await loadEntryWiring(context, adapters);
 
   const command = commands.listCommands().find((c) => c.id === 'app.checkUpdate');
   assert.ok(command, 'app.checkUpdate 必须注册');

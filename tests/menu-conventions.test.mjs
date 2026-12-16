@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import { posix } from 'node:path';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readAllCss, listFilesRecursive } from './helpers/source-bundle.mjs';
@@ -69,6 +70,7 @@ class DocumentStub {
 
 // 规范表的可执行副本与渲染验收脚本共用(tests/menu-conventions.data.mjs)。
 import { CONVENTIONS, DIALOGS, DYNAMIC, LOCAL_ONLY, ACCEL, CTX_GROUP_ORDER, PC_ROOT, MAC_COLUMNS } from './menu-conventions.data.mjs';
+import { importedSpecs, loadEntryWiring } from './helpers/entry-wiring.mjs';
 
 // ---------------------------------------------------------------- 装载真实模块
 
@@ -87,14 +89,21 @@ async function loadModules(platform = 'darwin') {
     requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
   });
   const cache = new Map();
+  const resolveName = (specifier, referencingModule) => {
+    if (!specifier.startsWith('.')) return specifier;
+    const parent = (referencingModule && referencingModule.identifier) || 'core.js';
+    let rel = posix.normalize(posix.join(posix.dirname(parent), specifier));
+    if (rel.startsWith('./')) rel = rel.slice(2);
+    return rel;
+  };
   const load = async (name) => {
-    const file = name.startsWith('../') ? name.replace('../', '../src/') : `../src/modules/${name}`;
+    const file = name.startsWith('../') ? `../src/${name.slice(3)}` : `../src/modules/${name}`;
     if (!cache.has(name)) cache.set(name, new vm.SourceTextModule(
       await readFile(new URL(file, import.meta.url), 'utf8'), { context, identifier: name },
     ));
     return cache.get(name);
   };
-  const linker = (specifier) => load(specifier.startsWith('../') ? specifier : specifier.replace('./', ''));
+  const linker = (specifier, referencingModule) => load(resolveName(specifier, referencingModule));
   for (const name of ['core.js', 'commands.js', 'keymap.js']) {
     const mod = await load(name);
     // commands.js 已经带起 keymap.js:同一模块不能再 link 一次
@@ -121,20 +130,8 @@ async function loadModules(platform = 'darwin') {
 async function loadRegistry(platform = 'darwin') {
   const env = await loadModules(platform);
   const { context, core, commands, document } = env;
-  const entrySource = await readFile(new URL('../src/modules/entry.js', import.meta.url), 'utf8');
-  const wiring = entrySource.match(/^function setupWorkspaceCommands\(\) \{[\s\S]*?^\}/m)?.[0];
-  assert.ok(wiring, 'entry.js 里找不到 setupWorkspaceCommands()');
-
+  const registrySource = await readFile(new URL('../src/modules/entry/command-registry.js', import.meta.url), 'utf8');
   const stub = () => undefined;
-  const imported = new Set();
-  for (const line of entrySource.matchAll(/^import\s+(?:\{([^}]+)\}|(\w+))\s+from\s+['"]/gm)) {
-    if (line[1]) {
-      for (const part of line[1].split(',')) {
-        const name = part.trim().split(/\s+as\s+/).pop();
-        if (name) imported.add(name);
-      }
-    } else if (line[2]) imported.add(line[2]);
-  }
   const adapters = {
     registerCommand: commands.registerCommand,
     state: core.state,
@@ -148,20 +145,21 @@ async function loadRegistry(platform = 'darwin') {
     refreshCommandStates: commands.refreshCommandStates,
     bindCommandButtons: commands.bindCommandButtons,
   };
-  for (const [name, value] of Object.entries(adapters)) context[name] = value;
-  for (const name of imported) if (!(name in adapters)) context[name] = stub;
-  // entry.js 自己的顶层函数(如 openAbout)也按名字解析:注册表里 `run: openAbout`
-  // 是立即求值的,缺了就会 ReferenceError;实现体不在本次断言范围内。
-  const locals = new Set([
-    ...[...entrySource.matchAll(/^(?:export )?(?:async )?function (\w+)\s*\(/gm)].map((m) => m[1]),
-    ...[...entrySource.matchAll(/^(?:export )?const (\w+) =/gm)].map((m) => m[1]),
-  ]);
-  for (const name of locals) if (!(name in context) && !(name in adapters)) context[name] = stub;
-
+  for (const names of importedSpecs(registrySource).values()) {
+    for (const name of names) {
+      if (!(name in adapters)) {
+        const delegate = (...args) => {
+          const fn = context[name];
+          return typeof fn === 'function' && fn !== delegate ? fn(...args) : undefined;
+        };
+        adapters[name] = delegate;
+      }
+    }
+  }
   // 注册表里每一条命令都是正式命令 —— 没有 internal 兼容别名层
-  assert.equal(entrySource.match(/^registerCommand\('panel\.[^\n]*$/gm), null,
-    'entry.js 顶层不允许再注册 internal 兼容别名');
-  vm.runInContext(`${wiring}\nsetupWorkspaceCommands();`, context);
+  assert.equal(registrySource.match(/^registerCommand\('panel\.[^\n]*$/gm), null,
+    'entry/command-registry.js 顶层不允许再注册 internal 兼容别名');
+  await loadEntryWiring(context, adapters);
   return env;
 }
 

@@ -7,7 +7,7 @@
 // 同时维护左轨激活态滑块指示器（.side-rail::before）。
 import { state, toast } from './core.js';
 import { closeOverlay, closeOverlayGroup, openOverlay } from './overlay-manager.js';
-import { escapeHtml } from './hosts.js';
+import { escapeHtml } from '../shared/host-util.js';
 import { icon } from '../shared/icons.js';
 import { activateSession } from './terminal.js';
 

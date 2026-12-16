@@ -16,7 +16,7 @@ import { icon } from '../shared/icons.js';
 import { ctxSections } from '../shared/menu-spec.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../shared/format.js';
 import { accelOf } from './keymap.js';
-import { escapeHtml } from './hosts.js';
+import { escapeHtml } from '../shared/host-util.js';
 import { openRemoteEditor } from './remote-editor.js';
 import { openLocalPath, registerUploadTask, registerDownloadTask, registerTreeDownloadTask, revealLocalPath, taskProgressFromEvent, wasRecentDrag, submitCopyTask } from './file-transfer.js';
 

@@ -1,5 +1,7 @@
 // 主机列表、主机编辑弹窗、指纹管理
-import { $, PROVIDER_LABEL, api, askConfirm, bindMenuButton, closeModal, copyText, hasOpenModal, openModal, showCtxMenu, state, toast } from './core.js';
+import { $, api, askConfirm, bindMenuButton, closeModal, copyText, hasOpenModal, openModal, showCtxMenu, state, toast } from './core.js';
+import { DEFAULT_GROUP, escapeHtml, groupOf, hostAddressLabel } from '../shared/host-util.js';
+export { DEFAULT_GROUP, escapeHtml, groupOf, hostAddressLabel } from '../shared/host-util.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { icon } from '../shared/icons.js';
 import { ctxSections } from '../shared/menu-spec.js';
@@ -9,21 +11,6 @@ import { connectHost, rankPickerHosts, refreshPickers } from './terminal.js';
 /// 这个名字**不能**成为 h.group 的值 —— 否则它会同时是虚拟分组和真实分组,
 /// 列表里出现两个同名目录(实施首日真实发生过的 bug)。
 export const STAR_NOTE = '⭐ 常用';
-
-/// h.group 为空且非云主机时的兜底分组名。导出常量供主机库等处引用,
-/// 避免各处硬编码中文字面量。
-export const DEFAULT_GROUP = '我的主机';
-
-export function groupOf(h) {
-  return h.group || (h.cloud ? PROVIDER_LABEL[h.cloud.provider] || h.cloud.provider : '') || DEFAULT_GROUP;
-}
-
-/// 主机地址显示:VNC 密码模式等无名主机(空用户名)不显示前导 `@`。
-export function hostAddressLabel(h) {
-  const host = String(h?.host ?? '');
-  const port = h?.port ?? '';
-  return h?.username ? `${h.username}@${host}:${port}` : `${host}:${port}`;
-}
 
 /// 界面偏好(收藏/折叠/密度)存在 settings.ui。读写都经这里,前端各处不必判空。
 export function uiPrefs() {
@@ -668,10 +655,6 @@ if (typeof window !== 'undefined') {
       try { renderHosts(); } catch { /* 启动早期 DOM 尚未就绪 */ }
     }, 120);
   });
-}
-
-export function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 /* ---------------- 主机编辑弹窗 ---------------- */

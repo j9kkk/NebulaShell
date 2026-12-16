@@ -7,7 +7,7 @@ import { bindCommandButton, commandMenuItem, refreshCommandStates } from './comm
 import { DIVIDER_SIZE, layoutMinSize, paneCapacity, paneMinSize, planGrid } from './terminal-layout.js';
 import { renderSplitTree, replaceLayoutContent } from './split-layout-renderer.js';
 import { planWorkspace, renderWorkspaceTree, syncWorkspaceChrome, tabMinimum, workspaceSignature } from './terminal-workspace.js';
-import { escapeHtml, groupOf, hostAddressLabel } from './hosts.js';
+import { escapeHtml, groupOf, hostAddressLabel } from '../shared/host-util.js';
 import { rankItems } from '../shared/palette-match.js';
 import { dropSessionMetrics, renderMonitorBar, renderMonitorDrawer } from './monitor.js';
 import { buildFilePane, initFilePane, createFilePaneState, syncFilePanesForSession, syncFilePaneTerminalEntries, syncFilePaneTerminalEntry } from './sftp.js';

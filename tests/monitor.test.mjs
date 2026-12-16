@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 // 变量模板解析器是纯函数,单测用真实实现(与浏览器同一份代码)
 import * as snippetVars from '../src/shared/snippet-vars.js';
+import * as hostUtil from '../src/shared/host-util.js';
 import { readAllCss } from './helpers/source-bundle.mjs';
 
 // 固定时钟:所有种子时间戳都以 BASE 为「现在」,窗口不会随运行时刻漂移。
@@ -168,6 +169,7 @@ async function createMonitorModule({ nullDom = false } = {}) {
     if (specifier === './overlay-manager.js') return new vm.SyntheticModule(Object.keys(overlay), function() { for (const [k, v] of Object.entries(overlay)) this.setExport(k, v); }, { context });
     if (specifier === '../shared/icons.js') return new vm.SyntheticModule(Object.keys(icons), function() { for (const [k, v] of Object.entries(icons)) this.setExport(k, v); }, { context });
     if (specifier === '../shared/snippet-vars.js') return new vm.SyntheticModule(Object.keys(snippetVars), function() { for (const [k, v] of Object.entries(snippetVars)) this.setExport(k, v); }, { context });
+    if (specifier === '../shared/host-util.js') return new vm.SyntheticModule(Object.keys(hostUtil), function() { for (const [k, v] of Object.entries(hostUtil)) this.setExport(k, v); }, { context });
     throw new Error(`Unmapped import: ${specifier}`);
   });
   await mod.evaluate();

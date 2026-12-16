@@ -13,7 +13,7 @@ import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { refreshCommandStates } from './commands.js';
 import { icon } from '../shared/icons.js';
 import { fmtClock, fmtDuration, fmtSize, fmtSpeed, pushSample, rateOf, remainingMs } from '../shared/format.js';
-import { escapeHtml } from './hosts.js';
+import { escapeHtml } from '../shared/host-util.js';
 import { findFilePane, filePaneFromEl, paneSession, refreshFilePanesFor } from './sftp.js';
 import { popupPosition } from './interaction.js';
 

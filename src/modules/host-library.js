@@ -13,7 +13,8 @@ import { $, api, askConfirm, askPrompt, bindMenuButton, closeModal, openModal, s
 import { openExportDialog, openImportDialog } from './transfer.js';
 import { icon } from '../shared/icons.js';
 import { ctxSections } from '../shared/menu-spec.js';
-import { DEFAULT_GROUP, escapeHtml, groupOf, isCloudGroup, openHostModal, refreshHosts, renderHosts, saveUiPrefs, sortGroupsByPref, STAR_NOTE, uiPrefs } from './hosts.js';
+import { isCloudGroup, openHostModal, refreshHosts, renderHosts, saveUiPrefs, sortGroupsByPref, STAR_NOTE, uiPrefs } from './hosts.js';
+import { DEFAULT_GROUP, escapeHtml, groupOf } from '../shared/host-util.js';
 import { startMouseDrag } from '../shared/drag.js';
 import { connectHost } from './terminal.js';
 

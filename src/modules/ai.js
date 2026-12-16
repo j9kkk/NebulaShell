@@ -4,7 +4,7 @@ import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { closeAnchoredPopover, openAnchoredPopover } from './popover.js';
 import { icon } from '../shared/icons.js';
 import { ctxSections } from '../shared/menu-spec.js';
-import { escapeHtml } from './hosts.js';
+import { escapeHtml } from '../shared/host-util.js';
 
 export const MASKED_SECRET = '••••••••';
 export function secretMask(len = 8) {
@@ -30,7 +30,7 @@ import {
   setComposerSegs,
 } from './ai-composer.js';
 import { commandBlockTargetStatus, getCommandBlockTarget, submitCommandBlock } from './terminal.js';
-import { addSnippetFromCmd } from './monitor.js';
+import { addSnippetFromCmd } from './snippets.js';
 import { renderMarkdown, renderMarkdownBlocks } from '../shared/markdown.js';
 import { stripTerminalNoise } from '../shared/term-text.js';
 import { classifyCommandBlock } from '../shared/ai-command-blocks.js';
