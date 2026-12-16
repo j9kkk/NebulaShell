@@ -1149,6 +1149,10 @@ impl RdpService {
 
         // 光标由谁画：默认跟随服务端指示，变化时才通知前端一次
         let mut pointer = PointerState::default();
+        // 剪贴板轮询定时器固定在循环外：旧实现每次循环重建 `sleep(CLIPBOARD_TICK)`，
+        // 高频 PDU/鼠标输入下其它分支不断就绪会把新 sleep 重置掉，剪贴板轮询长期饥饿。
+        let mut clip_tick = poll_interval(CLIPBOARD_TICK);
+        clip_tick.tick().await;
 
         loop {
             pointer.emit_if_changed(&emit, &session_id, None);
@@ -1217,7 +1221,7 @@ impl RdpService {
                     frames.flush(&image, true);
                 }
                 // 剪贴板结账：本机轮询改了文本、服务端来要数据、远端剪贴板变了都在这里发出
-                _ = tokio::time::sleep(CLIPBOARD_TICK), if clip.is_some() => {
+                _ = clip_tick.tick(), if clip.is_some() => {
                     if let Some(shared) = clip.as_ref() {
                         clipboard_tick(&mut stage, &mut writer, shared).await;
                     }
@@ -1785,6 +1789,13 @@ impl PointerState {
 
 /// 剪贴板结账节拍：轮询线程 1.2s 一次，这里 250ms 结一次账，手感上够「复制即生效」。
 const CLIPBOARD_TICK: Duration = Duration::from_millis(250);
+
+/// 构造固定周期定时器：missed tick 采用 Delay，不补发积压的 tick。
+pub(crate) fn poll_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
 
 /// 默认帧率：30fps。主机里可以改成 15/24/60 或不限，用来验证卡顿是否来自帧率。
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(30);

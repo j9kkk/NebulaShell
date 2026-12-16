@@ -11,11 +11,11 @@
 //!    超限时淘汰最旧的非置顶会话 —— 不看 busy 状态，前端负责把正在生成的会话置顶或延后保存。
 
 use crate::ai_exec_guard::redact;
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 pub const FILE_NAME: &str = "ai-threads.json";
 pub const DEFAULT_MAX_THREADS: usize = 100;
 pub const MIN_MAX_THREADS: usize = 20;
@@ -61,6 +61,11 @@ pub fn redact_value(value: &mut Value) -> usize {
 pub struct AiThreads {
     dir: PathBuf,
     threads: Mutex<Vec<Value>>,
+    /// 未变更会话的已脱敏缓存（id → 脱敏后的会话）：写盘时直接复用，
+    /// 避免每轮对 500 条历史全量重复脱敏。锁序固定 threads → clean_cache。
+    clean_cache: Mutex<HashMap<String, Arc<Value>>>,
+    /// 每次内存变更递增（在 clean_cache 锁内更新）：写盘期间若有变更则丢弃本次缓存回填。
+    generation: AtomicU64,
     dirty: AtomicBool,
 }
 
@@ -82,6 +87,8 @@ impl AiThreads {
         AiThreads {
             dir,
             threads: Mutex::new(threads),
+            clean_cache: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
         }
     }
@@ -92,8 +99,14 @@ impl AiThreads {
 
     /// 只在测试里用（断言原子写不留残片），生产路径不需要这个探针。
     #[cfg(test)]
-    fn tmp_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.tmp", FILE_NAME))
+    fn has_tmp_files(&self) -> bool {
+        std::fs::read_dir(&self.dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            })
+            .unwrap_or(false)
     }
 
     pub fn list(&self) -> Vec<Value> {
@@ -125,6 +138,10 @@ impl AiThreads {
             list.push(thread);
         }
         let evicted = enforce_limit(&mut list, max_threads);
+        let mut invalid: Vec<String> = Vec::with_capacity(evicted.len() + 1);
+        invalid.push(id);
+        invalid.extend(evicted.iter().cloned());
+        self.invalidate_locked(&invalid, false);
         drop(list);
         self.mark_dirty();
         evicted
@@ -136,11 +153,20 @@ impl AiThreads {
         }
         let mut list = self.threads.lock().unwrap();
         let before = list.len();
+        let mut removed_ids = Vec::new();
         list.retain(|t| {
             let id = t["id"].as_str().unwrap_or("");
-            !ids.iter().any(|x| x == id)
+            if ids.iter().any(|x| x == id) {
+                removed_ids.push(id.to_string());
+                false
+            } else {
+                true
+            }
         });
         let removed = before - list.len();
+        if removed > 0 {
+            self.invalidate_locked(&removed_ids, false);
+        }
         drop(list);
         if removed > 0 {
             self.mark_dirty();
@@ -170,6 +196,10 @@ impl AiThreads {
             }
         });
         let removed = before - list.len();
+        if removed > 0 {
+            // 批量清理是低频动作，直接整表失效脱敏缓存，避免漏删。
+            self.invalidate_locked(&[], true);
+        }
         drop(list);
         if removed > 0 {
             self.mark_dirty();
@@ -177,55 +207,171 @@ impl AiThreads {
         removed
     }
 
+    /// 调用方须持有 `threads` 锁：清掉受影响会话的脱敏缓存并推进代号。
+    fn invalidate_locked(&self, ids: &[String], clear_all: bool) {
+        let mut cache = self.clean_cache.lock().unwrap();
+        if clear_all {
+            cache.clear();
+        } else {
+            for id in ids {
+                cache.remove(id);
+            }
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// 落盘：整表脱敏 → 原子写。返回写入的会话数。
-    pub fn save(&self) -> Result<usize, String> {
-        let snapshot = {
-            let list = self.threads.lock().unwrap();
-            list.clone()
-        };
-        Self::write_at(&self.dir, &snapshot)?;
-        Ok(snapshot.len())
+    /// 写盘用快照：命中脱敏缓存的会话直接复用 Arc，只有未命中的才拷原始值待脱敏。
+    /// 锁序 threads → clean_cache，与变更路径一致，保证三者（线程列表/缓存/代号）同一时刻一致。
+    fn snapshot_for_save(&self) -> (Vec<SaveItem>, u64) {
+        let list = self.threads.lock().unwrap();
+        let cache = self.clean_cache.lock().unwrap();
+        let gen = self.generation.load(Ordering::SeqCst);
+        let items = list
+            .iter()
+            .map(|t| {
+                let id = t["id"].as_str().unwrap_or("");
+                match cache.get(id) {
+                    Some(clean) => SaveItem::Clean(clean.clone()),
+                    None => SaveItem::Raw(t.clone()),
+                }
+            })
+            .collect();
+        (items, gen)
     }
 
-    fn write_at(dir: &Path, threads: &[Value]) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let mut clean = threads.to_vec();
-        for t in &mut clean {
-            redact_value(t);
+    fn remember_fresh(&self, gen: u64, fresh: Vec<(String, Arc<Value>)>) {
+        if fresh.is_empty() {
+            return;
         }
-        let body = serde_json::to_string_pretty(&json!({
-            "version": 1,
-            "updatedAt": now_ms(),
-            "threads": clean,
-        }))
-        .map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{}.tmp", FILE_NAME));
-        let file = dir.join(FILE_NAME);
-        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+        let mut cache = self.clean_cache.lock().unwrap();
+        // 变更路径在同一把 cache 锁内推进代号并失效对应 id，这里代号不一致就整体放弃回填。
+        if self.generation.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        for (id, value) in fresh {
+            cache.insert(id, value);
+        }
     }
 
-    /// 去抖周期到达时调用：有脏数据才写，写失败重新置脏等下轮。
+    /// 落盘：短锁取快照（未变更会话复用脱敏缓存）→ 序列化与原子写在阻塞线程池执行。
+    /// 返回写入的会话数。
+    pub async fn save(&self) -> Result<usize, String> {
+        let (items, gen) = self.snapshot_for_save();
+        let count = items.len();
+        let dir = self.dir.clone();
+        let fresh = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let (clean, fresh) = prepare_clean(items);
+            write_clean(&dir, &clean)?;
+            Ok(fresh)
+        })
+        .await
+        .map_err(|e| format!("保存会话历史失败: {e}"))??;
+        self.remember_fresh(gen, fresh);
+        Ok(count)
+    }
+
+    /// 同步落盘：退出路径（`flush_now`）与同步单测使用，复用同一套唯一临时文件原子写。
+    pub fn save_blocking(&self) -> Result<usize, String> {
+        let (items, gen) = self.snapshot_for_save();
+        let count = items.len();
+        let (clean, fresh) = prepare_clean(items);
+        write_clean(&self.dir, &clean)?;
+        self.remember_fresh(gen, fresh);
+        Ok(count)
+    }
+
+    /// 去抖周期到达时调用：有脏数据才写，写失败重新置脏等下轮。(同步路径：退出事件)
     pub fn flush_if_dirty(&self) -> bool {
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return false;
         }
-        if self.save().is_err() {
+        if self.save_blocking().is_err() {
             self.dirty.store(true, Ordering::SeqCst);
             return false;
         }
         true
     }
 
-    /// 退出路径上的兜底刷盘：无论脏位如何都写一次。
+    /// 后台去抖任务的异步版本：写盘下放阻塞线程池，不占用 tokio worker。
+    pub async fn flush_if_dirty_async(&self) -> bool {
+        if !self.dirty.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        if self.save().await.is_err() {
+            self.dirty.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// 退出路径上的兜底刷盘：无论脏位如何都写一次（同步收尾）。
     pub fn flush_now(&self) {
         self.dirty.store(false, Ordering::SeqCst);
-        self.save().ok();
+        self.save_blocking().ok();
     }
+}
+
+/// 落盘快照项：命中脱敏缓存直接复用，未命中才拷贝原始会话待脱敏。
+enum SaveItem {
+    Clean(Arc<Value>),
+    Raw(Value),
+}
+
+/// 把快照整理为脱敏后的会话列表，并返回本次新脱敏的条目供回填缓存。
+fn prepare_clean(items: Vec<SaveItem>) -> (Vec<Arc<Value>>, Vec<(String, Arc<Value>)>) {
+    let mut clean = Vec::with_capacity(items.len());
+    let mut fresh = Vec::new();
+    for item in items {
+        match item {
+            SaveItem::Clean(value) => clean.push(value),
+            SaveItem::Raw(mut thread) => {
+                let id = thread["id"].as_str().unwrap_or("").to_string();
+                redact_value(&mut thread);
+                let arc = Arc::new(thread);
+                if !id.is_empty() {
+                    fresh.push((id, arc.clone()));
+                }
+                clean.push(arc);
+            }
+        }
+    }
+    (clean, fresh)
+}
+
+/// 只按引用序列化，避免为了拼文档再做一次深拷贝。
+struct CleanThreads<'a>(&'a [Arc<Value>]);
+
+impl serde::Serialize for CleanThreads<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for thread in self.0 {
+            seq.serialize_element(&**thread)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PersistDoc<'a> {
+    version: u32,
+    #[serde(rename = "updatedAt")]
+    updated_at: i64,
+    threads: CleanThreads<'a>,
+}
+
+fn write_clean(dir: &Path, clean: &[Arc<Value>]) -> Result<(), String> {
+    let doc = PersistDoc {
+        version: 1,
+        updated_at: now_ms(),
+        threads: CleanThreads(clean),
+    };
+    let body = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    crate::config::write_body_atomic(dir, FILE_NAME, &body)
 }
 
 /// 淘汰最旧的非置顶会话直到长度不超过 `max_threads`。
@@ -282,6 +428,7 @@ pub fn export_default_name(title: &str) -> String {
 mod tests {
     use super::*;
     use crate::ai_exec_guard::MASK;
+    use serde_json::json;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -351,8 +498,8 @@ mod tests {
         assert_eq!(pinned_only.len(), 25);
     }
 
-    #[test]
-    fn save_is_atomic_redacted_and_reloadable() {
+    #[tokio::test]
+    async fn save_is_atomic_redacted_and_reloadable() {
         let dir = temp_dir("save");
         let store = AiThreads::load(dir.clone());
         let mut t = thread("t1", 1, false);
@@ -364,18 +511,98 @@ mod tests {
             { "kind": "text", "text": "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3Nza\n-----END OPENSSH PRIVATE KEY-----" }
         ]);
         store.upsert(t, 100);
-        let written = store.save().unwrap();
+        let written = store.save().await.unwrap();
         assert_eq!(written, 1);
         let raw = std::fs::read_to_string(store.path()).unwrap();
         assert!(!raw.contains("hunter2"), "口令不能落盘: {raw}");
         assert!(!raw.contains("abcdefghijklmnop"), "Bearer token 不能落盘");
         assert!(!raw.contains("AAAAB3Nza"), "PEM 私钥不能落盘");
         assert!(raw.contains(MASK));
-        assert!(!store.tmp_path().exists(), "原子写不应留下 .tmp");
+        assert!(!store.has_tmp_files(), "原子写不应留下 .tmp");
 
         let reload = AiThreads::load(dir.clone());
         assert_eq!(reload.len(), 1);
         assert_eq!(reload.list()[0]["id"], json!("t1"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// AC1：并发 save 各用唯一 .tmp，不出现 rename 竞态；最终磁盘文件完整可解析。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_saves_use_unique_tmp_and_land_complete_data() {
+        let dir = temp_dir("concurrent-save");
+        let store = Arc::new(AiThreads::load(dir.clone()));
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..4 {
+                    let id = format!("t{i}-{round}");
+                    let mut t = thread(&id, 1000 + i as i64 * 10 + round, false);
+                    t["history"] = json!([{
+                        "role": "user",
+                        "content": format!("run {} PASSWORD=\"secret-{i}-{round}\"", "x".repeat(120)),
+                    }]);
+                    store.upsert(t, 100);
+                    store.save().await?;
+                }
+                Ok::<(), String>(())
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        // 收尾再写一次，保证最终快照包含全部并发 upsert。
+        store.save().await.unwrap();
+        assert!(!store.has_tmp_files(), "并发落盘不应残留 .tmp");
+        let raw = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("secret-"), "口令不能落盘");
+        let doc: Value =
+            serde_json::from_str(&raw).expect("并发 rename 后磁盘 JSON 必须完整可解析");
+        let threads = doc["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 32, "8×4 条会话必须完整落盘");
+        for i in 0..8 {
+            for round in 0..4 {
+                let id = format!("t{i}-{round}");
+                assert!(
+                    threads.iter().any(|t| t["id"] == json!(id)),
+                    "缺少会话 {id}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 脱敏缓存命中后不会把旧内容写回：更新过的会话必须重新脱敏并落盘新值。
+    #[tokio::test]
+    async fn save_reuses_redaction_cache_without_stale_values() {
+        let dir = temp_dir("cache");
+        let store = AiThreads::load(dir.clone());
+        let mut a = thread("a", 1, false);
+        a["history"] = json!([{ "role": "user", "content": "PASSWORD=\"first-secret\"" }]);
+        store.upsert(a, 100);
+        store.upsert(thread("b", 2, false), 100);
+        store.save().await.unwrap();
+
+        let mut a2 = thread("a", 3, false);
+        a2["history"] = json!([{ "role": "user", "content": "PASSWORD=\"second-secret\"" }]);
+        store.upsert(a2, 100);
+        store.save().await.unwrap();
+
+        let raw = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("first-secret"));
+        assert!(!raw.contains("second-secret"));
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let threads = doc["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 2);
+        let a_doc = threads.iter().find(|t| t["id"] == json!("a")).unwrap();
+        assert_eq!(a_doc["updatedAt"], json!(3), "更新后的会话必须落盘新版本");
+        assert!(
+            a_doc["history"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(MASK),
+            "新内容已脱敏"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

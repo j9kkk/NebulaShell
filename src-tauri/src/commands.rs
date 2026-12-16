@@ -933,14 +933,23 @@ pub async fn nebula_invoke(
             } else {
                 None
             };
-            let data =
-                match state
-                    .store
-                    .export_hosts_with(&scope, pass, with_passwords, with_key_paths)
-                {
-                    Ok(d) => d,
-                    Err(e) => return err_msg(e),
-                };
+            let store = state.store.clone();
+            let scope_for_export = scope.clone();
+            let pass_owned = pass.map(str::to_string);
+            let data = match tokio::task::spawn_blocking(move || {
+                store.export_hosts_with(
+                    &scope_for_export,
+                    pass_owned.as_deref(),
+                    with_passwords,
+                    with_key_paths,
+                )
+            })
+            .await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => return err_msg(e),
+                Err(e) => return err_msg(format!("导出失败：{e}")),
+            };
             let included_jumps = data["includedJumps"].as_u64().unwrap_or(0);
             let count = data["hosts"].as_array().map(|a| a.len()).unwrap_or(0);
             let default_name = payload["filename"]
@@ -957,8 +966,10 @@ pub async fn nebula_invoke(
             // 不再弹系统保存框 —— 用户要确认的"数量与路径"已经在那张小卡片里确认过了。
             if state.test_mode {
                 if let Ok(p) = std::env::var("NEBULA_TEST_SAVE_PATH") {
-                    std::fs::write(&p, serde_json::to_string_pretty(&data).unwrap_or_default())
-                        .ok();
+                    let body = serde_json::to_string_pretty(&data).unwrap_or_default();
+                    let write_path = p.clone();
+                    let _ = tokio::task::spawn_blocking(move || std::fs::write(&write_path, body))
+                        .await;
                     return ok(
                         json!({ "path": p, "count": count, "includedJumps": included_jumps,
                              "passwordsIncluded": with_passwords, "keyPathsIncluded": with_key_paths }),
@@ -966,40 +977,46 @@ pub async fn nebula_invoke(
                 }
             }
             if let Some(dir) = payload.get("dir").and_then(|v| v.as_str()) {
-                let raw = dir.trim();
-                let base = if raw.is_empty() {
-                    dirs::download_dir()
-                        .or_else(dirs::home_dir)
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                } else if let Some(rest) = raw.strip_prefix("~/") {
-                    // 用户手打的 ~/... 也要能用
-                    dirs::home_dir()
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                        .join(rest)
-                } else {
-                    std::path::PathBuf::from(raw)
-                };
-                if let Err(e) = std::fs::create_dir_all(&base) {
-                    return err_msg(e.to_string());
-                }
-                let (stem, ext) = match default_name.rsplit_once('.') {
-                    Some((a, b)) => (a.to_string(), b.to_string()),
-                    None => (default_name.clone(), "json".to_string()),
-                };
-                let mut path = base.join(&default_name);
-                let mut n = 2;
-                while path.exists() {
-                    path = base.join(format!("{}-{}.{}", stem, n, ext));
-                    n += 1;
-                }
-                let path_str = path.to_string_lossy().to_string();
-                if let Err(e) = write_export_file(&path, &data) {
-                    return err_msg(e.to_string());
-                }
-                return ok(
-                    json!({ "path": path_str, "count": count, "includedJumps": included_jumps,
+                let raw = dir.trim().to_string();
+                let write_name = default_name.clone();
+                let write_data = data.clone();
+                let written = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    let base = if raw.is_empty() {
+                        dirs::download_dir()
+                            .or_else(dirs::home_dir)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    } else if let Some(rest) = raw.strip_prefix("~/") {
+                        // 用户手打的 ~/... 也要能用
+                        dirs::home_dir()
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                            .join(rest)
+                    } else {
+                        std::path::PathBuf::from(&raw)
+                    };
+                    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+                    let (stem, ext) = match write_name.rsplit_once('.') {
+                        Some((a, b)) => (a.to_string(), b.to_string()),
+                        None => (write_name.clone(), "json".to_string()),
+                    };
+                    let mut path = base.join(&write_name);
+                    let mut n = 2;
+                    while path.exists() {
+                        path = base.join(format!("{}-{}.{}", stem, n, ext));
+                        n += 1;
+                    }
+                    let path_str = path.to_string_lossy().to_string();
+                    write_export_file(&path, &write_data).map_err(|e| e.to_string())?;
+                    Ok(path_str)
+                })
+                .await;
+                return match written {
+                    Ok(Ok(path_str)) => ok(
+                        json!({ "path": path_str, "count": count, "includedJumps": included_jumps,
                              "passwordsIncluded": with_passwords, "keyPathsIncluded": with_key_paths }),
-                );
+                    ),
+                    Ok(Err(e)) => err_msg(e),
+                    Err(e) => err_msg(format!("导出失败：{e}")),
+                };
             }
             let file = rfd::AsyncFileDialog::new()
                 .set_file_name(&default_name)
@@ -1009,8 +1026,16 @@ pub async fn nebula_invoke(
             match file {
                 Some(f) => {
                     let path = f.path().to_string_lossy().to_string();
-                    if let Err(e) = write_export_file(std::path::Path::new(&path), &data) {
-                        return err_msg(e.to_string());
+                    let write_path = path.clone();
+                    let write_data = data.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        write_export_file(std::path::Path::new(&write_path), &write_data)
+                    })
+                    .await;
+                    match write_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return err_msg(e.to_string()),
+                        Err(e) => return err_msg(format!("导出失败：{e}")),
                     }
                     ok(
                         json!({ "path": path, "count": count, "includedJumps": included_jumps,
@@ -1065,9 +1090,17 @@ pub async fn nebula_invoke(
             if paths.is_empty() {
                 return ok(json!(null));
             }
-            match import_inspect_paths(&state.store, &paths, pass) {
-                Ok(v) => ok(v),
-                Err(e) => err_msg(e),
+            let store = state.store.clone();
+            let paths_for_import = paths.clone();
+            let pass_owned = pass.map(str::to_string);
+            let inspect_result = tokio::task::spawn_blocking(move || {
+                import_inspect_paths(&store, &paths_for_import, pass_owned.as_deref())
+            })
+            .await;
+            match inspect_result {
+                Ok(Ok(v)) => ok(v),
+                Ok(Err(e)) => err_msg(e),
+                Err(e) => err_msg(format!("导入预检失败：{e}")),
             }
         }
         // 按决策落盘:decisions = { "<row key>": "skip" | "overwrite" }
@@ -1088,16 +1121,26 @@ pub async fn nebula_invoke(
             };
             let allow_partial = payload["allowPartial"] == json!(true);
             let digest = payload["digest"].as_str();
-            match import_apply_paths(
-                &state.store,
-                &paths,
-                pass,
-                &decisions,
-                allow_partial,
-                digest,
-            ) {
-                Ok(v) => ok(v),
-                Err(e) => err_msg(e),
+            let store = state.store.clone();
+            let paths_for_import = paths.clone();
+            let pass_owned = pass.map(str::to_string);
+            let decisions_for_import = decisions.clone();
+            let digest_owned = digest.map(str::to_string);
+            let apply_result = tokio::task::spawn_blocking(move || {
+                import_apply_paths(
+                    &store,
+                    &paths_for_import,
+                    pass_owned.as_deref(),
+                    &decisions_for_import,
+                    allow_partial,
+                    digest_owned.as_deref(),
+                )
+            })
+            .await;
+            match apply_result {
+                Ok(Ok(v)) => ok(v),
+                Ok(Err(e)) => err_msg(e),
+                Err(e) => err_msg(format!("导入落盘失败：{e}")),
             }
         }
 
@@ -2218,10 +2261,18 @@ pub async fn nebula_invoke(
         // 列出日志目录内的 .cast 录像(按修改时间倒序,只读头尾估时长)
         "sessionLog:list" => {
             let dir = resolve_log_dir(state.inner());
-            let items: Vec<serde_json::Value> = crate::session_log::scan_cast_dir(&dir)
-                .iter()
-                .map(|info| info.to_json())
-                .collect();
+            let scan_dir = dir.clone();
+            let items: Vec<serde_json::Value> = match tokio::task::spawn_blocking(move || {
+                crate::session_log::scan_cast_dir(&scan_dir)
+                    .iter()
+                    .map(|info| info.to_json())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return Err(format!("扫描录像目录失败：{e}")),
+            };
             ok(json!({ "dir": dir.to_string_lossy(), "items": items }))
         }
         // 读取指定 .cast 录像(日志目录内路径,或文件选择器选中的 .cast)
@@ -2239,9 +2290,13 @@ pub async fn nebula_invoke(
             if !ext_ok {
                 return err_msg("只能打开 .cast 录像文件".to_string());
             }
-            match crate::session_log::read_cast(path) {
-                Ok(v) => ok(v),
-                Err(e) => err_msg(e),
+            let cast_path = path.to_path_buf();
+            match tokio::task::spawn_blocking(move || crate::session_log::read_cast(&cast_path))
+                .await
+            {
+                Ok(Ok(v)) => ok(v),
+                Ok(Err(e)) => err_msg(e),
+                Err(e) => err_msg(format!("读取录像失败：{e}")),
             }
         }
 
@@ -2527,7 +2582,7 @@ pub async fn nebula_invoke(
         // AI 主机工具：结果统一放在 data 里，status 字段区分完成/待确认/出错。
         "ai:tool-exec" => ok(crate::ai_tools::tool_exec(&app, &state, &payload).await),
         "ai:tool-cancel" => ok(crate::ai_tools::tool_cancel(&payload)),
-        "ai:tool-audit" => ok(crate::ai_tools::tool_audit(&state, &payload)),
+        "ai:tool-audit" => ok(crate::ai_tools::tool_audit(&state, &payload).await),
         "ai:rollback-edit" => ok(crate::ai_tools::rollback_edit(&state, &payload).await),
         "ai:guard-classify" => ok(crate::ai_tools::guard_classify(&payload)),
 

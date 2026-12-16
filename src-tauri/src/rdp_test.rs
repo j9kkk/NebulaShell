@@ -959,3 +959,24 @@ fn pointer_state_emits_only_on_change() {
     state.emit_if_changed(&emit, "s1", None);
     assert_eq!(hits.load(Ordering::SeqCst), 2, "换状态要发一次");
 }
+
+/// AC3：select! 外用 pinned interval，高频其它分支就绪时剪贴板 tick 仍稳定触发。
+/// 旧实现每轮 select! 内重建 `sleep(10ms)`，其它分支立即就绪会让 sleep 永远重置 → ticks=0。
+#[tokio::test]
+async fn pinned_clipboard_interval_is_not_starved_by_other_ready_branches() {
+    let mut tick = crate::rdp::poll_interval(Duration::from_millis(10));
+    tick.tick().await; // 消耗 interval 的立即首 tick
+    let start = tokio::time::Instant::now();
+    let mut ticks = 0u32;
+    while start.elapsed() < Duration::from_millis(160) {
+        tokio::select! {
+            biased;
+            _ = tick.tick() => ticks += 1,
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    assert!(
+        ticks >= 4,
+        "pinned interval 在高频其它分支下仍应持续触发，实际 {ticks}"
+    );
+}

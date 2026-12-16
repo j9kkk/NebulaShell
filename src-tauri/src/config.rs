@@ -13,6 +13,40 @@ pub struct Store {
     dirty: std::sync::atomic::AtomicBool,
 }
 
+/// 进程内单调递增序号：与 pid、纳秒时间戳一起拼进临时文件名，保证并发落盘
+/// 各自持有唯一 `.tmp`，不会互相覆盖或在 rename 时抢同一个源文件。
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 原子写：写入唯一临时文件后 rename 覆盖目标；失败时清理临时文件。
+pub(crate) fn write_body_atomic(
+    dir: &std::path::Path,
+    file_name: &str,
+    body: &str,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        "{}.{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        seq,
+        nanos
+    ));
+    let file = dir.join(file_name);
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    match std::fs::rename(&tmp, &file) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.to_string())
+        }
+    }
+}
+
 fn defaults() -> Value {
     json!({
         "version": 1,
@@ -1100,28 +1134,34 @@ impl Store {
     }
 
     /// 命令历史列表(最新在前):host_id 非空时只看该主机;kw 按命令内容模糊过滤;
-    /// 截断到 limit 条。
+    /// 截断到 limit 条。直接在锁内从新到旧过滤并提前截断，不再先全量 clone 再筛选。
     pub fn history_list(&self, host_id: &str, kw: &str, limit: usize) -> Vec<Value> {
         let kw = kw.to_lowercase();
         let kw = kw.as_str();
+        let limit = limit.max(1);
         let data = self.data.lock().unwrap();
-        let mut list = match data["history"].as_array() {
-            Some(items) => items.clone(),
-            None => return Vec::new(),
+        let Some(items) = data["history"].as_array() else {
+            return Vec::new();
         };
-        list.reverse();
-        if !host_id.is_empty() {
-            list.retain(|h| history_host(h) == host_id);
+        let mut out = Vec::with_capacity(limit.min(items.len()));
+        for h in items.iter().rev() {
+            if !host_id.is_empty() && history_host(h) != host_id {
+                continue;
+            }
+            if !kw.is_empty() {
+                // 弹窗占位文案承诺「命令内容与主机名」:两者任一命中即保留
+                let hit = h["cmd"].as_str().unwrap_or("").to_lowercase().contains(kw)
+                    || h["host"].as_str().unwrap_or("").to_lowercase().contains(kw);
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(h.clone());
+            if out.len() >= limit {
+                break;
+            }
         }
-        if !kw.is_empty() {
-            // 弹窗占位文案承诺「命令内容与主机名」:两者任一命中即保留
-            list.retain(|h| {
-                h["cmd"].as_str().unwrap_or("").to_lowercase().contains(kw)
-                    || h["host"].as_str().unwrap_or("").to_lowercase().contains(kw)
-            });
-        }
-        list.truncate(limit.max(1));
-        list
+        out
     }
 
     /// 清空命令历史:host_id 非空时只清该主机。返回是否真的删除了条目(无命中不落盘)。
@@ -1264,19 +1304,32 @@ impl Store {
         s
     }
 
+    /// 短锁取一份快照，写盘在调用线程完成（同步变更接口与退出路径使用）。
+    /// 写盘失败不影响内存态；需要异步落盘的后台路径走 `save_async`。
     pub fn save(&self) -> Result<(), String> {
-        let data = self.data.lock().unwrap();
-        Self::write_data_at(&self.dir, &data)
+        let snapshot = self.snapshot();
+        Self::write_data_at(&self.dir, &snapshot)
     }
 
-    /// 把给定快照写到磁盘(先 tmp 再 rename,避免半写)。与 `save()` 分离,
-    /// 是为了让「先写盘成功、再换内存」的路径复用同一份序列化逻辑(F-05)。
+    /// 短锁取快照，供异步落盘（`save_async` / `flush_if_dirty_async`）使用。
+    fn snapshot(&self) -> Value {
+        self.data.lock().unwrap().clone()
+    }
+
+    /// 异步落盘：短锁取快照 → 序列化与原子写在阻塞线程池执行，不占用 tokio worker。
+    pub async fn save_async(&self) -> Result<(), String> {
+        let snapshot = self.snapshot();
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || Self::write_data_at(&dir, &snapshot))
+            .await
+            .map_err(|e| format!("保存配置失败: {e}"))?
+    }
+
+    /// 把给定快照写到磁盘(先写唯一 tmp 再 rename,避免半写与并发 rename 竞态)。
+    /// 与 `save()` 分离,是为了让「先写盘成功、再换内存」的路径复用同一份序列化逻辑(F-05)。
     fn write_data_at(dir: &std::path::Path, data: &Value) -> Result<(), String> {
-        let file = dir.join("nebulashell-config.json");
-        let tmp = dir.join("nebulashell-config.json.tmp");
         let body = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+        write_body_atomic(dir, "nebulashell-config.json", &body)
     }
 
     /// backup/ 里最多留多少份导入前快照。导入是低频动作,20 份足够回滚,
@@ -1324,13 +1377,25 @@ impl Store {
         self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// 若有未落盘的变更则立即写入;返回是否真的写了。
+    /// 若有未落盘的变更则立即写入;返回是否真的写了。(同步路径：退出事件/显式破坏性动作)
     pub fn flush_if_dirty(&self) -> bool {
         if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
         if self.save().is_err() {
             // 写失败则重新置脏,下个周期重试(避免静默丢数据)
+            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// 后台去抖任务的异步版本：脏位有值才快照并把写盘下放阻塞线程池。
+    pub async fn flush_if_dirty_async(&self) -> bool {
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        if self.save_async().await.is_err() {
             self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
             return false;
         }

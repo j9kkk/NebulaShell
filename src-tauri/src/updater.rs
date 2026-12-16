@@ -276,13 +276,24 @@ fn env_proxy_decision(env: &impl Fn(&str) -> Option<String>, target_host: &str) 
     .map_or(EnvDecision::Absent, EnvDecision::Choice)
 }
 
-fn resolve_proxy(explicit: Option<&str>, target_host: &str) -> Result<Option<ProxyChoice>, String> {
-    pick_proxy_choice(
-        explicit,
-        target_host,
-        |key| std::env::var(key).ok(),
-        || system_proxy(target_host),
-    )
+/// 解析代理选择：探测环境变量与 OS 系统代理（macOS 的 `scutil` 子进程 /
+/// Windows 注册表）全部下放阻塞线程池，避免卡住 tokio worker。
+async fn resolve_proxy(
+    explicit: Option<&str>,
+    target_host: &str,
+) -> Result<Option<ProxyChoice>, String> {
+    let explicit = explicit.map(str::to_string);
+    let target_host = target_host.to_string();
+    tokio::task::spawn_blocking(move || {
+        pick_proxy_choice(
+            explicit.as_deref(),
+            &target_host,
+            |key| std::env::var(key).ok(),
+            || system_proxy(&target_host),
+        )
+    })
+    .await
+    .map_err(|e| format!("代理探测失败: {e}"))?
 }
 
 /// 目标主机是否命中绕过规则(大小写不敏感,忽略末尾点号)。
@@ -979,7 +990,7 @@ pub fn flush_before_plugin_exit(app: &tauri::AppHandle) {
     app.cleanup_before_exit();
 }
 
-fn build_updater(
+async fn build_updater(
     app: &tauri::AppHandle,
     proxy: Option<&str>,
 ) -> Result<(tauri_plugin_updater::Updater, Option<ProxyChoice>), String> {
@@ -990,7 +1001,7 @@ fn build_updater(
     builder = builder.on_before_exit(move || flush_before_plugin_exit(&handle));
     let target_host = update_target_host(app.config());
     // resolve_proxy 返回的错误已含「代理地址无效 / 不支持的代理协议」前缀。
-    let choice = resolve_proxy(proxy, &target_host)?;
+    let choice = resolve_proxy(proxy, &target_host).await?;
     if let Some(choice) = &choice {
         let url =
             tauri::Url::parse(&choice.url).map_err(|error| format!("代理地址无效:{error}"))?;
@@ -1047,7 +1058,7 @@ async fn check(app: &tauri::AppHandle, state: &AppState, payload: &Value) -> Res
     if !state.updater.begin_check_if_idle() {
         return Ok(snapshot(app, state));
     }
-    let (updater, proxy_choice) = match build_updater(app, payload["proxy"].as_str()) {
+    let (updater, proxy_choice) = match build_updater(app, payload["proxy"].as_str()).await {
         Ok(built) => built,
         Err(detail) => {
             // 代理地址非法 / 插件构建失败:仍以快照回给前端(state=error),
@@ -1117,7 +1128,22 @@ async fn download(
     progress.emit("installing");
     state.updater.set_phase(Phase::Installing);
     // Windows:install 拉起 NSIS 后进程即退出(不返回);Linux AppImage:替换包体后返回。
-    if let Err(error) = update.install(&bytes) {
+    // 解压/写盘是同步阻塞 IO，下放阻塞线程池。
+    let install_version = update.version.clone();
+    let install_result = tokio::task::spawn_blocking(move || update.install(&bytes)).await;
+    let install = match install_result {
+        Ok(result) => result,
+        Err(join_error) => {
+            // 阻塞任务 panic/取消：按安装失败上报，避免静默卡在 installing。
+            let detail = format!("安装任务失败：{join_error}");
+            state
+                .updater
+                .fail("更新安装失败".to_string(), detail.clone());
+            progress.emit("error");
+            return Err(detail);
+        }
+    };
+    if let Err(error) = install {
         let (summary, detail) = describe(&error, proxy_choice.as_ref());
         state.updater.fail(summary, detail.clone());
         progress.emit("error");
@@ -1128,7 +1154,7 @@ async fn download(
     Ok(json!({
         "blocked": false,
         "state": Phase::Ready.id(),
-        "version": update.version,
+        "version": install_version,
     }))
 }
 

@@ -46,6 +46,33 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 /// 脏区瓦片边长。
 const DIRTY_TILE: u16 = 64;
+/// 空闲轮询退避档位（毫秒）：连续无帧时 2→8→20→50，有帧/事件/输入立即回到 2。
+const IDLE_BACKOFF_MS: [u64; 4] = [2, 8, 20, 50];
+
+/// 会话空闲轮询退避器（纯状态机，便于单测）：
+/// 旧实现空闲时固定 2ms（500 次/秒）忙轮询，改成按连续无帧次数渐进退避。
+#[derive(Debug, Default)]
+pub(crate) struct IdleBackoff {
+    step: usize,
+}
+
+impl IdleBackoff {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 有帧、有事件或有输入时回到最短间隔。
+    pub(crate) fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    /// 记录一次无帧轮询，返回本轮应等待的时长；连续空闲逐档拉长并封顶。
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let idx = self.step.min(IDLE_BACKOFF_MS.len() - 1);
+        self.step = (self.step + 1).min(IDLE_BACKOFF_MS.len() - 1);
+        Duration::from_millis(IDLE_BACKOFF_MS[idx])
+    }
+}
 
 /// 会话事件发射器：`(事件名, 载荷)`。生产环境映射到 `ai::emit_evt`，测试收集到内存。
 pub type VncEmitter = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
@@ -650,9 +677,10 @@ impl SessionCtx {
         }
     }
 
-    fn flush_frames(&mut self) {
+    /// 把缓冲里的脏瓦片合帧推给前端；返回本次是否真的发出了帧。
+    fn flush_frames(&mut self) -> bool {
         if !self.fb.has_dirty() || !self.fb.due(FRAME_INTERVAL) {
-            return;
+            return false;
         }
         let packets = self.fb.take_dirty_packets();
         if let Some(sink) = self.frame_sink.as_ref() {
@@ -660,6 +688,7 @@ impl SessionCtx {
                 sink(packet);
             }
         }
+        true
     }
 
     /// 处理一个 `VncEvent`；返回 `true` 表示需要向服务端发 `FullRefresh`。
@@ -1086,6 +1115,7 @@ async fn run_session(
             .map_err(map_vnc_error)?;
     }
     let mut last_refresh = Instant::now();
+    let mut backoff = IdleBackoff::new();
 
     loop {
         let mut had_event = false;
@@ -1105,7 +1135,7 @@ async fn run_session(
                 Err(e) => return Err(map_vnc_error(e)),
             }
         }
-        ctx.flush_frames();
+        let flushed = ctx.flush_frames();
         if last_refresh.elapsed() >= REFRESH_INTERVAL {
             client
                 .input(X11Event::Refresh)
@@ -1114,7 +1144,9 @@ async fn run_session(
             last_refresh = Instant::now();
         }
 
-        if had_event {
+        if had_event || flushed {
+            // 有帧或有事件：保持 2ms 高响应节奏，并重置退避档位。
+            backoff.reset();
             match cmd_rx.try_recv() {
                 Ok(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
                 Ok(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
@@ -1123,13 +1155,18 @@ async fn run_session(
             }
             tokio::task::yield_now().await;
         } else {
+            // 空闲：按连续无帧次数渐进退避，输入/断连事件仍即时唤醒。
+            let delay = backoff.next_delay();
             tokio::select! {
-                cmd = cmd_rx.recv() => match cmd {
-                    Some(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
-                    Some(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
-                    None => return Ok("会话已关闭".to_string()),
-                },
-                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                cmd = cmd_rx.recv() => {
+                    backoff.reset();
+                    match cmd {
+                        Some(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
+                        Some(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
+                        None => return Ok("会话已关闭".to_string()),
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
