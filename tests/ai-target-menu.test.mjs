@@ -128,13 +128,16 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
   return { linkMod, reviveStats };
 }
 
-async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false } = {}) {
+async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false, defaultExecMode } = {}) {
   const state = {
     hosts,
     sessions: new Map(sessions.map((s) => [s.id, s])),
     activeId: activeId ?? sessions[0]?.id ?? null,
     settings: {
-      ai: { provider: 'custom', protocol: 'openai', baseUrl: 'https://saved.example/v1', model: 'm1', models: ['m1'], apiKeySet: true },
+      ai: {
+        provider: 'custom', protocol: 'openai', baseUrl: 'https://saved.example/v1', model: 'm1', models: ['m1'], apiKeySet: true,
+        ...(defaultExecMode ? { defaultExecMode } : {}),
+      },
     },
     aiLinks: new Map(links.map((l) => [l.hostKey || l.hostId, l])),
     aiThreads: new Map(),
@@ -381,7 +384,7 @@ test('onConnectHost 兜底:禁止 AI 的主机即使被程序化触发也不建�
 // applyScopeSelection 与 setThreadScope 早就遵守它；单点连接/断开、断链重连入范围
 // 之前绕过了它，full（完全托管）档的 allowlist 会直接作用到刚加入的生产主机上。
 
-test('单点新增/移除主机：授权与污点清零、档位退回 manual 并落盘', async () => {
+test('单点新增/移除主机：授权与污点清零、full 档降级并落盘', async () => {
   const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'prod-b', '10.0.0.2', ['prod'])];
   const links = [{ hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' }];
   const thread = {
@@ -396,7 +399,7 @@ test('单点新增/移除主机：授权与污点清零、档位退回 manual �
 
   await run.targetMenuHandlers().onConnectHost('h2');
   assert.deepEqual([...thread.scope].sort(), ['h1', 'h2'], '单点新增真的进范围');
-  assert.equal(thread.execMode, 'manual', '范围变了 → 必须退回手动确认');
+  assert.equal(thread.execMode, 'auto', '范围变了 → full 档降级为 auto(全局默认非 manual)');
   // 数组由 vm 沙箱内的模块重建，跨 realm 不能 deepStrictEqual（原型不同），按长度断言。
   assert.equal(thread.allowlist.length, 0, '旧授权清零（否则会作用到新主机）');
   assert.equal(thread.taint.length, 0, '下载污点清零');
@@ -404,16 +407,36 @@ test('单点新增/移除主机：授权与污点清零、档位退回 manual �
   assert.equal(thread.autoAcked, false);
   assert.ok(persistCalls.length > 0, '范围变化必须落盘');
 
-  // 再切回 full，走「移除」路径同样要复位
+  // 再切回 full，走「移除」路径同样要降级
   persistCalls.length = 0;
   thread.execMode = 'full';
   thread.allowlist = [{ pattern: 'x' }];
   thread.taint = ['t'];
   await run.targetMenuHandlers().onDisconnectHost('h1');
   assert.deepEqual([...thread.scope], ['h2'], '单点移除真的出范围');
-  assert.equal(thread.execMode, 'manual');
+  assert.equal(thread.execMode, 'auto', '移除主机 → full 档降级 auto');
   assert.equal(thread.allowlist.length, 0, '移除主机同样清授权');
   assert.ok(persistCalls.length > 0);
+});
+
+test('全局默认 manual 时：单点改范围把 full 降级为 manual，manual/auto 保持当前选择', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'prod-b', '10.0.0.2', ['prod'])];
+  const links = [{ hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' }];
+  const thread = { ...threadWith(['h1']), execMode: 'full', allowlist: [{ pattern: 'x' }] };
+  const { run } = await setup({ hosts, links, thread, defaultExecMode: 'manual' });
+
+  await run.targetMenuHandlers().onConnectHost('h2');
+  assert.deepEqual([...thread.scope].sort(), ['h1', 'h2']);
+  assert.equal(thread.execMode, 'manual', '全局默认 manual → full 降级为 manual');
+  assert.equal(thread.allowlist.length, 0);
+
+  // manual / auto 不因范围变动被改写
+  thread.execMode = 'manual';
+  await run.targetMenuHandlers().onDisconnectHost('h2');
+  assert.equal(thread.execMode, 'manual');
+  thread.execMode = 'auto';
+  await run.targetMenuHandlers().onConnectHost('h2');
+  assert.equal(thread.execMode, 'auto', 'auto 档保持');
 });
 
 test('范围内断链主机原位重连：不改 scope，也不误清用户已选的执行档位', async () => {
@@ -430,7 +453,7 @@ test('范围内断链主机原位重连：不改 scope，也不误清用户已�
   assert.equal(persistCalls.length, 0, '没有范围变化就不落盘');
 });
 
-test('失败主机重连成功才首次入范围，此时同样复位档位', async () => {
+test('失败主机重连成功才首次入范围，此时 full 档降级', async () => {
   const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'prod-b', '10.0.0.2', ['prod'])];
   const links = [
     { hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' },
@@ -442,7 +465,7 @@ test('失败主机重连成功才首次入范围，此时同样复位档位', as
   const ok = await run.targetMenuHandlers().onReconnectHost('h2');
   assert.equal(ok, true);
   assert.deepEqual([...thread.scope].sort(), ['h1', 'h2'], 'error 主机重连成功必须真正入范围');
-  assert.equal(thread.execMode, 'manual', '新主机入范围 → 退回手动');
+  assert.equal(thread.execMode, 'auto', '新主机入范围 → full 降级为 auto');
   assert.equal(thread.allowlist.length, 0, '新主机入范围 → 旧授权清零');
 });
 

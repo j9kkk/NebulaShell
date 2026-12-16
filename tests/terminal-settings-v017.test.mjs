@@ -144,7 +144,24 @@ test('applyTermTheme: 后台已摘除标签的 .term-pane 仍随配色同步底�
   }
 });
 
-test('applyTermTheme: WebGL 终端清纹理图集并整屏刷新,.term-pane 背景跟随终端配色', () => {
+test('终端预览与实机行距显式对齐 xterm lineHeight 1.2,并注明 ANSI 16 色示例', async () => {
+  const html = await read('../src/index.html');
+  const css = await read('../src/style.css');
+  const terminal = await read('../src/modules/terminal.js');
+  const screen = css.match(/\.term-preview-screen\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(screen, /line-height:\s*1\.2;/, '预览行高应为 1.2');
+  const note = css.match(/\.term-preview-note\s*\{[^}]*\}/)?.[0] || '';
+  assert.ok(note, '缺少预览底部 ANSI 16 色示例轻注样式');
+  const sec = html.match(/<section id="settings-sec-terminal"[\s\S]*?<\/section>/)?.[0] || '';
+  assert.ok(sec.includes('<div class="term-preview-note">ANSI 16 色示例（提示符着色取决于远端 Shell 配置）</div>'), '预览块缺少 ANSI 16 色示例轻注');
+  const ctor = terminal.match(/const term = new Terminal\(\{[\s\S]*?\}\);/)?.[0] || '';
+  assert.ok(ctor, '找不到终实例化 new Terminal({...})');
+  assert.match(ctor, /lineHeight:\s*1\.2,/, 'xterm 实例必须显式设置 lineHeight: 1.2 对齐预览');
+  assert.match(ctor, /fontSize:\s*clampTermFontSize\(ts\.fontSize\)/);
+  assert.match(ctor, /fontFamily:\s*termFontStack\(ts\.fontFamily\)/);
+});
+
+test('applyTermTheme: WebGL 终端清纹理图集并整屏刷新,.term-pane 背景跟随终端配色', async () => {
   const panes = [
     { className: 'term-pane', classList: { contains: (c) => c === 'term-pane' }, style: {} },
     { className: 'term-pane file-pane', classList: { contains: (c) => c === 'file-pane' }, style: {} },

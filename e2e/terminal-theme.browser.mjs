@@ -237,10 +237,10 @@ async function main() {
     return file;
   };
 
-  const openSettings = async () => {
+  const openSettings = async (section = 'terminal') => {
     await page.waitForFunction(() => !!window.__nbTest, null, { timeout: 8000 });
-    await page.evaluate(() => window.__nbTest.openSettings('terminal'));
-    await page.waitForSelector('#settings-sec-terminal:not(.hidden)', { timeout: 8000 });
+    await page.evaluate((s) => window.__nbTest.openSettings(s), section);
+    await page.waitForSelector(`#settings-sec-${section}:not(.hidden)`, { timeout: 8000 });
     // 等一次预览渲染完成(元信息含字号才算就绪)
     await page.waitForFunction(() => {
       const meta = document.querySelector('#term-preview-meta');
@@ -274,7 +274,7 @@ async function main() {
     const acs = getComputedStyle(actions);
     return {
       scrollTop: sec.scrollTop,
-      appearanceVisible: within(appearance),
+      appearanceInTerminal: !!appearance && within(appearance),
       firstPresetVisible: within(firstPreset),
       barGap: Math.abs(actRect.bottom - secRect.bottom),
       barBg: acs.backgroundColor,
@@ -283,7 +283,7 @@ async function main() {
     };
   });
   check('打开终端设置初始滚动位置为 0', initialGeom.scrollTop === 0, `scrollTop=${initialGeom.scrollTop}`);
-  check('应用外观分段与预设首行完整可见', initialGeom.appearanceVisible && initialGeom.firstPresetVisible, JSON.stringify(initialGeom));
+  check('终端分区不再包含应用外观(已迁到常规)且预设首行完整可见', !initialGeom.appearanceInTerminal && initialGeom.firstPresetVisible, JSON.stringify(initialGeom));
   check('底栏与分区底零缝且背景不透明', initialGeom.barGap <= 0.5 && !/rgba\(0, 0, 0, 0\)|transparent/.test(initialGeom.barBg), `gap=${initialGeom.barGap} bg=${initialGeom.barBg}`);
   check('内容区高度按 D-01 放宽到 min(580px, 100dvh-150px)', Math.abs(initialGeom.bodyHeight - initialGeom.expectedHeight) <= 1, `height=${initialGeom.bodyHeight} expected=${initialGeom.expectedHeight}`);
 
@@ -350,8 +350,11 @@ async function main() {
   const beforeAppearance = s;
   // 双向验证:切到与当前不同的那一套外观(nebula / light 各跑一次都要成立)
   const altAppearance = beforeAppearance.appearance === 'light' ? 'nebula' : 'light';
+  // 应用外观已迁到「常规」分区:切到常规点击分段,再回终端核对预览/背景终端联动
+  await openSettings('general');
   await page.locator(`#term-appearance-slider .segmented-item[data-value="${altAppearance}"]`).click();
   await page.waitForTimeout(160);
+  await openSettings('terminal');
   s = await page.evaluate(SNAP);
   check(`切外观(${altAppearance})后 data-theme 跟随`, s.docTheme === altAppearance, `data-theme=${s.docTheme}`);
   check('切外观后预览底色随之改变', s.screenBg !== beforeAppearance.screenBg, `${beforeAppearance.screenBg} → ${s.screenBg}`);

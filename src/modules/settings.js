@@ -1,6 +1,7 @@
-// 设置窗口(#modal-settings):终端 / AI / 云账号 / 会话录制 / 快捷键 五个分区。
-// 四个分区各自保存、各自取消(保存后关闭窗口);快捷键分区支持录制与自定义。
-// 终端分区含文件双击打开的临时缓存目录;会话录制分区含录制目录/格式/时间戳/自动录制。
+// 设置窗口(#modal-settings):常规 / 终端 / AI / 云账号 / 会话录制 / 快捷键 六个分区。
+// 各分区独立保存、独立取消(保存后关闭窗口);快捷键分区支持录制与自定义。
+// 「常规」承载应用外观(全局窗口主题)与文件双击打开的缓存目录;「终端」只管终端预览/配色/字体;
+// 会话录制分区含录制目录/格式/时间戳/自动录制。
 import { $, accel, api, applyAccelTitles, closeModal, state, toast } from './core.js';
 import { closeAiSettings, openAiSettings } from './ai.js';
 import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
@@ -12,7 +13,7 @@ import { APP_PALETTES, DEFAULT_TERM_FONT_FAMILY, DEFAULT_TERM_FONT_SIZE, EDITOR_
 import { IMPORT_SAMPLES, contrastRatio, exportFileName, exportThemeJson, fillMissingTermColors, isDarkColor, normalizeColorToken, parseHexOrRgba, parseImportedTheme, toHex6, toHex8 } from './theme-io.js';
 import { openCastPlayer } from './cast-player.js';
 
-export const SETTINGS_SECTIONS = ['terminal', 'ai', 'cloud', 'log', 'keys'];
+export const SETTINGS_SECTIONS = ['general', 'terminal', 'ai', 'cloud', 'log', 'keys'];
 
 export const settingsOpen = () => !$('#modal-settings').classList.contains('hidden');
 export const settingsSection = () => document.querySelector('#modal-settings .settings-tab[aria-selected="true"]')?.dataset.section || '';
@@ -35,6 +36,7 @@ export function revertUnsavedTheme() {
     renderPreview();
     closeTermSubdrawers();
     markTermDirty(false);
+    markGeneralDirty(false);
   }
   // 取消未保存的字体/字号改动:把真实终端与回放器恢复成已保存配置。
   applySavedTermFont();
@@ -55,11 +57,6 @@ function fillTermSettings() {
   $('#term-scrollback').value = t.scrollback || 2000;
   const suggest = $('#term-inlinesuggest');
   if (suggest) suggest.checked = t.inlineSuggest !== false; // 缺省开
-  const tempdir = $('#term-open-tempdir');
-  // 真实可选可改可复制的路径直接显示;未配置时初始展示默认路径
-  const def = state.settings && state.settings.openTempDirDefaultDir;
-  tempdir.value = (state.settings && state.settings.openTempDir) || def || '';
-  tempdir.placeholder = '';
   // 主题部分:草稿从已保存设置重建,再一次性渲染(外观/字体/预设/自定义/预览)
   resetTermDraft();
   closeTermSubdrawers();
@@ -69,6 +66,17 @@ function fillTermSettings() {
   renderCustomThemes();
   renderPreview();
   markTermDirty(false);
+}
+
+/// 常规分区:应用外观(草稿在 termDraft.theme,由 fillTermSettings 一并重建) +
+/// 文件双击打开的缓存目录。两处改动都只在「常规」保存时落盘。
+function fillGeneralSettings() {
+  const tempdir = $('#term-open-tempdir');
+  // 真实可选可改可复制的路径直接显示;未配置时初始展示默认路径
+  const def = state.settings && state.settings.openTempDirDefaultDir;
+  tempdir.value = (state.settings && state.settings.openTempDir) || def || '';
+  tempdir.placeholder = '';
+  markGeneralDirty(false);
 }
 
 function fillLogSettings() {
@@ -338,6 +346,7 @@ export function openSettings(section = 'terminal') {
   const target = SETTINGS_SECTIONS.includes(section) ? section : 'terminal';
   const wasOpen = settingsOpen();
   if (!wasOpen) {
+    fillGeneralSettings();
     fillTermSettings();
     fillLogSettings();
     openAiSettings(); // 填 AI 表单并打开窗口
@@ -365,6 +374,9 @@ export function bindSettings() {
     });
   }
   bindTermThemeUI();
+  $('#btn-general-cancel').addEventListener('click', dismissSettings);
+  $('#btn-general-save').addEventListener('click', saveGeneralSettings);
+  $('#term-open-tempdir').addEventListener('input', () => markGeneralDirty(true));
   $('#btn-term-cancel').addEventListener('click', dismissSettings);
   $('#btn-term-save').addEventListener('click', saveTermSettings);
   $('#btn-log-cancel').addEventListener('click', dismissSettings);
@@ -387,7 +399,10 @@ export function bindSettings() {
     try {
       const current = $('#term-open-tempdir').value.trim();
       const picked = await api('dialog:pickDirectory', { defaultPath: current });
-      if (picked) $('#term-open-tempdir').value = picked;
+      if (picked) {
+        $('#term-open-tempdir').value = picked;
+        markGeneralDirty(true);
+      }
     } catch { /* 取消选择不提示 */ }
   });
   $('#btn-keys-close').addEventListener('click', dismissKeysSection);
@@ -452,6 +467,7 @@ export async function saveTermSettings() {
   const patch = {
     terminal: {
       fontSize,
+      // 与「常规」的实时预览共用同一份主题草稿,保存时任一份都同步落盘
       theme: termDraft.theme,
       scrollback: Number($('#term-scrollback').value) || 2000,
       inlineSuggest: !!($('#term-inlinesuggest') && $('#term-inlinesuggest').checked),
@@ -460,7 +476,6 @@ export async function saveTermSettings() {
       fontFamily: draftFontFamily(),
       customThemes: termDraft.customThemes.map(cloneTheme),
     },
-    openTempDir: $('#term-open-tempdir').value.trim(),
   };
   state.settings = await api('settings:save', patch);
   // 自定义键位可能随 settings 更新:清缓存让下一次匹配/提示重新解析。
@@ -489,6 +504,25 @@ export async function saveTermSettings() {
   // 行内补全开关即时生效:终端模块自己决定重画还是收起已显示的灰字
   window.dispatchEvent(new CustomEvent('nb:inline-suggest'));
   toast('终端设置已应用', 'success');
+}
+
+/// 「常规」分区保存:应用全局外观(窗口主题)与文件双击打开的缓存目录。
+export async function saveGeneralSettings() {
+  const patch = {
+    terminal: {
+      // 与预览共用同一份主题草稿,与终端分区保存同口径
+      theme: termDraft.theme,
+    },
+    openTempDir: $('#term-open-tempdir').value.trim(),
+  };
+  try {
+    state.settings = await api('settings:save', patch);
+    dismissSettings(); // 关窗口,同时回滚未保存的终端草稿并丢弃其它分区草稿
+    applyTheme((state.settings.terminal && state.settings.terminal.theme) || 'nebula');
+    toast('常规设置已保存', 'success');
+  } catch (e) {
+    toast(e?.message || '保存失败', 'error');
+  }
 }
 
 async function saveLogSettings() {
@@ -595,6 +629,12 @@ function fontLabelOf(stack) {
 
 function markTermDirty(dirty = true) {
   const hint = $('#term-draft-status');
+  if (hint) hint.textContent = dirty ? '有未保存的更改' : '未修改';
+}
+
+/// 常规分区(应用外观 / 缓存目录)的未保存提示;与终端分区各自独立显示。
+function markGeneralDirty(dirty = true) {
+  const hint = $('#general-draft-status');
   if (hint) hint.textContent = dirty ? '有未保存的更改' : '未修改';
 }
 
@@ -1031,7 +1071,8 @@ function bindTermThemeUI() {
   for (const btn of document.querySelectorAll('#term-appearance-slider .segmented-item')) {
     btn.addEventListener('click', () => {
       termDraft.theme = btn.dataset.value;
-      applyDraft();
+      applyDraft({ mark: false });
+      markGeneralDirty(true);
     });
   }
 

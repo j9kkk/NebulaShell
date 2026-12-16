@@ -1,5 +1,5 @@
-// 设置页 5 分区常驻提示收口为全局 hover 提示(.nb-help-tip + #nb-tooltip)的静态门禁:
-// 1) 5 个分区不再有常驻长段提示文字,所有说明收进带 data-help-tip/aria-label 的图标按钮;
+// 设置页 6 分区常驻提示收口为全局 hover 提示(.nb-help-tip + #nb-tooltip)的静态门禁:
+// 1) 6 个分区不再有常驻长段提示文字,所有说明收进带 data-help-tip/aria-label 的图标按钮;
 // 2) 契约标记统一(button.nb-help-tip + .mi[data-icon=info]),全局浮层样式与初始化接线齐全;
 // 3) 被移除的说明样式/旧结构不再回流。
 import test from 'node:test';
@@ -43,7 +43,7 @@ function textOnly(markup) {
   return markup.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-test('设置 5 个分区不存在常驻长段提示文字或旧的说明容器', () => {
+test('设置 6 个分区不存在常驻长段提示文字或旧的说明容器', () => {
   const text = textOnly(settingsMarkup);
   const removedPhrases = [
     '仅控制窗口与标题栏',
@@ -76,24 +76,52 @@ test('设置 5 个分区不存在常驻长段提示文字或旧的说明容器',
   }
 });
 
-test('终端分区:应用外观/终端字体/回滚行数/行内补全/缓存目录标签旁各有一枚契约图标', () => {
-  const sec = sectionMarkup('terminal');
+test('常规分区:应用外观/文件打开缓存目录各有一枚契约图标,且承载全局外观与缓存目录', () => {
+  const sec = sectionMarkup('general');
   const tips = tipButtons(sec);
-  assert.equal(tips.length, 5, `终端分区 .nb-help-tip 数量应为 5,实际 ${tips.length}`);
-  for (const expected of ['应用外观', '终端字体', '回滚行数', '行内补全', '缓存目录']) {
+  assert.equal(tips.length, 2, `常规分区 .nb-help-tip 数量应为 2,实际 ${tips.length}`);
+  for (const expected of ['应用外观', '文件打开缓存目录']) {
     assert.match(
       sec,
       new RegExp(`(?:<span class="term-sec-label">|<label[^>]*>)${expected}<\\/(?:span|label)>\\s*<button type="button" class="nb-help-tip"`),
       `标签「${expected}」旁缺少 .nb-help-tip`,
     );
   }
+  for (const id of ['term-appearance-slider', 'term-appearance-row', 'term-open-tempdir', 'btn-term-tempdir-pick', 'general-draft-status']) {
+    assert.ok(sec.includes(`id="${id}"`), `常规分区缺少 #${id}`);
+  }
+});
+
+test('终端分区:终端字体/回滚行数/行内补全标签旁各有一枚契约图标,不再承载应用外观与缓存目录', () => {
+  const sec = sectionMarkup('terminal');
+  const tips = tipButtons(sec);
+  assert.equal(tips.length, 3, `终端分区 .nb-help-tip 数量应为 3,实际 ${tips.length}`);
+  for (const expected of ['终端字体', '回滚行数', '行内补全']) {
+    assert.match(
+      sec,
+      new RegExp(`(?:<span class="term-sec-label">|<label[^>]*>)${expected}<\\/(?:span|label)>\\s*<button type="button" class="nb-help-tip"`),
+      `标签「${expected}」旁缺少 .nb-help-tip`,
+    );
+  }
+  for (const moved of ['term-appearance-slider', 'term-open-tempdir']) {
+    assert.ok(!sec.includes(`id="${moved}"`), `终端分区不应再包含 #${moved}`);
+  }
+  // 预览块底部轻注:明确是 ANSI 16 色示例,避免单色 bash 与彩色预览的预期差
+  assert.ok(sec.includes('ANSI 16 色示例（提示符着色取决于远端 Shell 配置）'), '终端预览缺少 ANSI 16 色示例轻注');
   // 导入抽屉不再有重复格式行
   assert.ok(!/term-import-bar[\s\S]*?term-inline-hint/.test(sec), '导入抽屉仍保留重复格式行');
 });
 
-test('AI 分区保留空态与动态状态,不追加常驻说明或多余提示图标', () => {
+test('AI 分区保留空态与动态状态,默认执行模式带一枚契约提示图标', () => {
   const sec = sectionMarkup('ai');
-  assert.equal(tipButtons(sec).length, 0, 'AI 分区不应有额外常驻提示图标');
+  const tips = tipButtons(sec);
+  assert.equal(tips.length, 1, 'AI 分区应只有默认执行模式 1 枚提示图标');
+  assert.match(sec, /<label[^>]*>默认执行模式<\/label>\s*<button type="button" class="nb-help-tip"/, '默认执行模式标签旁缺少 .nb-help-tip');
+  const tipText = attr(tips[0].attrs, 'data-help-tip') || '';
+  for (const phrase of ['手动确认', '自动执行', '完全托管', 'aiAccess = manual', '强制手动']) {
+    assert.ok(tipText.includes(phrase), `默认执行模式提示缺少文案:${phrase}`);
+  }
+  assert.match(sec, /<select id="ai-default-exec-mode">[\s\S]*?value="manual"[\s\S]*?value="auto"[\s\S]*?value="full"[\s\S]*?<\/select>/, '缺少三档默认执行模式下拉');
   assert.ok(sec.includes('id="ai-key-status"'), 'AI 分区缺少动态密钥状态位');
   assert.ok(!sec.includes('small-note'), 'AI 分区不应残留 small-note 常驻说明');
 });
@@ -143,7 +171,7 @@ test('快捷键分区:底部录制说明收进搜索栏右侧提示图标', () =
 
 test('全站提示触发器标记符合共享契约', () => {
   const tips = tipButtons(settingsMarkup);
-  assert.equal(tips.length, 12, `设置页 .nb-help-tip 总数应为 5+0+1+5+1=12,实际 ${tips.length}`);
+  assert.equal(tips.length, 13, `设置页 .nb-help-tip 总数应为 2+3+1+1+5+1=13,实际 ${tips.length}`);
   for (const tip of tips) {
     assert.equal(attr(tip.attrs, 'type'), 'button', '提示触发器必须是 type="button"');
     assert.match(tip.attrs, /\bclass="nb-help-tip"/, '提示触发器 class 必须是 nb-help-tip');
@@ -171,7 +199,10 @@ test('#nb-tooltip 全局浮层样式与 .nb-help-tip 全局规则契约', () => 
   assert.match(css, /\.nb-help-tip:hover, \.nb-help-tip:focus-visible\s*\{\s*color:\s*var\(--text\);/, '.nb-help-tip hover/focus 必须亮显 --text');
   assert.match(css, /\.nb-help-tip \.mi, \.nb-help-tip \.mi svg\s*\{\s*width:\s*14px;\s*height:\s*14px;/, '提示图标尺寸必须为 14px');
   assert.match(css, /\.label-with-tip\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;/, '缺少标签+提示图标行内布局');
-  assert.match(css, /\.term-appearance-row \.label-with-tip\s*\{[^}]*min-width:\s*104px;/, '应用外观标签列需保持 104px 列宽');
+  // 应用外观与缓存目录共用同一个 .form-grid:不再有独立行的 flex 分列或写死 104px 标签列宽
+  assert.doesNotMatch(css, /\.term-appearance-row\s*\{[^}]*display:\s*flex/, '应用外观行不得再独立 flex 分列(会与缓存目录行错位)');
+  assert.doesNotMatch(css, /\.term-appearance-row \.label-with-tip\s*\{[^}]*min-width/, '应用外观标签列不得再单独写死列宽');
+  assert.match(css, /\.term-appearance-ctrl\s*\{[^}]*display:\s*flex/, '应用外观控件单元格保留 flex 布局');
   // 被移除的旧提示样式不得回流
   for (const dead of ['.settings-cloud-intro', '.settings-cloud-desc', '.settings-sec-cloud-foot', '.term-inline-hint', '.term-font-tip']) {
     assert.ok(!css.includes(dead), `已移除的常驻说明样式仍在:${dead}`);

@@ -4774,12 +4774,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 /* 设置窗口:左侧分区导航 + 右侧分区内容。分区高度不同,给内容区定一个
    最小高度,切换分区时卡片不上下跳。外层卡片严格 overflow:hidden,滚动只发生在分区内部 */
 .modal-card.settings-card { width: 680px; overflow: clip; }
-/* 高度锁定:五个页签同高(取 AI 页常态高度为基准),页签切换弹窗不再跳变。
-   小屏收窄到视口;行高 minmax(0,1fr) 把分区钉在容器高内,使 .settings-sec 成为唯一
-   真正的滚动容器(auto 行会按内容撑高、溢出被裁,表现为「没有滚动条也滚不动」)。
-   dvh-150 为卡片留足标题+内边距余量,卡片永不越过自身 max-height 而被裁底。
-   终端分区按 SPEC D-01 增 60px 可视高度:默认态同屏放下「实时预览 + 应用外观 +
-   跟随应用 + 9 套经典预设」,无需先滚动。 */
+/* 高度锁定:六个页签同高(取 AI 页常态高度为基准),页签切换弹窗不再跳变。小屏收窄到视口;行高 minmax(0,1fr) 把分区钉在容器高内,使 .settings-sec 成为唯一真正的滚动容器(auto 行会按内容撑高、溢出被裁,表现为「没有滚动条也滚不动」)。dvh-150 为卡片留足标题+内边距余量,卡片永不越过自身 max-height 而被裁底。终端分区按 SPEC D-01 增 60px 可视高度:默认态同屏放下「实时预览 + 跟随应用 + 9 套经典预设」(应用外观与缓存目录已拆分到「常规」分区)。 */
 .settings-body {
   display: grid; grid-template-columns: 128px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr); gap: 18px;
@@ -4807,7 +4802,7 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   padding: 4px 6px 0 4px;
 }
 .settings-sec.hidden { display: none; }
-/* 全局轻量 hover 提示:设置页 5 个分区及后续全站弹窗统一复用。
+/* 全局轻量 hover 提示:设置页 6 个分区及后续全站弹窗统一复用。
    触发器 14px info 图标,无边框透明底,muted → text;焦点环交给文末全局规则。 */
 .label-with-tip { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .nb-help-tip {
@@ -9210,6 +9205,15 @@ body.platform-darwin .tb-traffic { order: -2; }
   background: var(--panel);
 }
 .term-preview-meta { color: var(--muted); font-weight: 400; }
+/* 预览块底部轻注:说明示例只演示 ANSI 16 色,消除单色 bash 与彩色预览的预期差 */
+.term-preview-note {
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg2);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+}
 .term-follow-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .modal-foot-hint { margin-right: auto; font-size: var(--fs-xs); color: var(--muted); }
 .segmented-slider[data-value="light"] .segmented-thumb { transform: translateX(100%); }
@@ -9293,25 +9297,19 @@ body.platform-darwin .tb-traffic { order: -2; }
 /* =========================================================================
    6. 分层设置：应用外观行 + 终端配色预设网格 + 自定义主题列表
    ========================================================================= */
-.term-appearance-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 14px;
-}
+/* 应用外观与缓存目录同处一个 .form-grid：标签列宽由该网格统一决定(≥110px),
+   不再给本行单独写死 104px 列宽或独立 flex 分列，否则两行右列左边缘错位。 */
+.term-appearance-row { min-width: 0; }
 .term-sec-label {
   color: var(--muted);
   font-size: var(--fs-md);
   line-height: 20px;
   flex: none;
 }
-/* 应用外观标签列保留原 104px 列宽:说明图标收进该列,分段控件起点不漂移 */
-.term-appearance-row .label-with-tip { min-width: 104px; flex: none; }
 .term-appearance-ctrl {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1;
   min-width: 0;
 }
 #term-appearance-slider {

@@ -50,6 +50,8 @@ export {
 };
 
 export const EXEC_MODES = ['manual', 'auto', 'full'];
+/// 新建 AI 会话未配置默认执行模式时的档位(设置页默认 auto)。
+export const DEFAULT_EXEC_MODE = 'auto';
 export const CHAT_SUMMARY = SCOPE_EMPTY_LABEL;
 
 export function toolSupportKey(aiSettings) {
@@ -69,6 +71,24 @@ export const modelToolsCapable = isModelToolsCapable;
 export function threadExecMode(thread) {
   const m = thread && thread.execMode;
   return EXEC_MODES.includes(m) ? m : 'manual';
+}
+
+/// 归一执行档位:只接受 manual / auto / full,缺省/未知值回落 fallback(默认 auto)。
+export function normalizeExecMode(value, fallback = DEFAULT_EXEC_MODE) {
+  return EXEC_MODES.includes(value) ? value : fallback;
+}
+
+/// 设置 → AI「默认执行模式」的值(settings.ai.defaultExecMode),缺省/未知一律 auto。
+export function defaultExecModeOf(settings) {
+  return normalizeExecMode(settings && settings.ai && settings.ai.defaultExecMode, DEFAULT_EXEC_MODE);
+}
+
+/// 主机范围变动/移出主机后的档位:manual / auto 保持不变,full 不能跨范围延续——
+/// 降级为 auto;若全局默认执行模式设为 manual 则降级为 manual。
+export function scopeChangeExecMode(currentMode, defaultMode) {
+  const current = EXEC_MODES.includes(currentMode) ? currentMode : 'manual';
+  if (current !== 'full') return current;
+  return normalizeExecMode(defaultMode, DEFAULT_EXEC_MODE) === 'manual' ? 'manual' : 'auto';
 }
 
 /// 完全托管档：任何命令都不再停下来确认，由 Rust 侧把 needs-confirm 一并放开。
@@ -96,8 +116,9 @@ export function threadScope(thread, hosts = []) {
 }
 
 /// 更新线程的 scope：当新范围与原范围不同（增删了主机或清空为纯对话）时，
-/// 撤销已累积的会话授权与下载污点，执行档位回到 manual。返回是否发生变化。
-export function setThreadScope(thread, nextScope, hosts = []) {
+/// 撤销已累积的会话授权与下载污点，full 档降级（见 scopeChangeExecMode），
+/// manual / auto 保持不变。返回是否发生变化。
+export function setThreadScope(thread, nextScope, hosts = [], defaultMode = DEFAULT_EXEC_MODE) {
   if (!thread) return false;
   const prev = threadScope(thread, hosts);
   const next = hosts && hosts.length
@@ -108,7 +129,7 @@ export function setThreadScope(thread, nextScope, hosts = []) {
   if (!same) {
     clearTargetGrants(thread);
     thread.sendBlocked = null;
-    thread.execMode = 'manual';
+    thread.execMode = scopeChangeExecMode(thread.execMode, defaultMode);
   }
   return !same;
 }

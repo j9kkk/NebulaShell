@@ -1,15 +1,15 @@
-// 真实浏览器回归:设置弹窗 5 分区常驻说明收口为全局 hover 提示(.nb-help-tip + #nb-tooltip)
+// 真实浏览器回归:设置弹窗 6 分区常驻说明收口为全局 hover 提示(.nb-help-tip + #nb-tooltip)
 //
 // 对象是**真实构建产物**(dist/ 的 app.js + style.css + index.html),只把 window.nebula
 // 换成假后端;渲染、CSS、事件绑定全是生产代码。
 //
 // 断言:
-// 0) 5 个分区静态 DOM 无常驻说明文字/旧提示类,提示图标数量与标签位置正确(终端5/AI0/云1/录制5/快捷键1);
+// 0) 6 个分区静态 DOM 无常驻说明文字/旧提示类,提示图标数量与标签位置正确(常规2/终端3/AI1/云1/录制5/快捷键1);
 //    AI 保留动态 #ai-key-status,云账号保留空态引导;
 // 1) 每枚图标默认 muted、无边框透明底、14px info 图标、cursor:help;hover 亮显 --text 并弹出 #nb-tooltip;
 //    浮层 fixed 挂 body、z-index 走 --z-tooltip(高于模态与 sticky 预览)、pointer-events:none、
 //    复用 --titlebar-bg / --border-hover / --radius-xs / --shadow-pop,长文案多行换行(max-width 280px);
-// 2) 全部 12 枚图标逐个真实 hover:浮层正文与 data-help-tip 一致、四边始终落在视口内(含 8px 边距),
+// 2) 全部 13 枚图标逐个真实 hover:浮层正文与 data-help-tip 一致、四边始终落在视口内(含 8px 边距),
 //    移开鼠标即收起;
 // 3) 键盘:Shift+Tab 聚焦到提示图标时弹出说明并走全局 focus-visible 焦点环(2px solid / -2px),
 //    Tab 离开即收起;
@@ -19,7 +19,7 @@
 //    容器顶边或 sticky 预览遮挡时浮层自动收起,不悬空在弹窗外/预览画面上;
 // 5) 边缘:800×600 视口下左侧(应用外观)与右侧(快捷键工具栏)提示自动夹在视口内不溢出;
 // 6) 快捷键表格弹性占满剩余高度(底栏无死白,短视口无溢出);
-// 7) 5 分区暗/亮双主题稳定态截图(SHOT_DIR)+ 控制台零报错。
+// 7) 6 分区暗/亮双主题稳定态截图(SHOT_DIR)+ 控制台零报错。
 //
 // 前置:npm run build:web
 // 用法:node e2e/settings-help-tips.browser.mjs          (SHOT_DIR=... 可指定截图目录)
@@ -95,7 +95,7 @@ function mockSource(theme) {
     terminal: { fontSize: 13, theme: ${JSON.stringify(theme)}, scrollback: 2000, inlineSuggest: true,
                 palette: 'follow', fontFamily: '', customThemes: [] },
     openTempDir: '',
-    ai: { provider: 'custom', protocol: 'openai', baseUrl: 'https://fake.example/v1', model: 'gpt-5', models: [] },
+    ai: { provider: 'custom', protocol: 'openai', baseUrl: 'https://fake.example/v1', model: 'gpt-5', models: [], defaultExecMode: 'auto' },
     sessionLog: { auto: false, dir: '', format: 'cast', timestamps: true, includeScreen: true },
     keybindings: {},
   };
@@ -150,8 +150,8 @@ function serve(dir) {
   });
 }
 
-const SECTIONS = ['terminal', 'ai', 'cloud', 'log', 'keys'];
-const EXPECT_TIPS = { terminal: 5, ai: 0, cloud: 1, log: 5, keys: 1 };
+const SECTIONS = ['general', 'terminal', 'ai', 'cloud', 'log', 'keys'];
+const EXPECT_TIPS = { general: 2, terminal: 3, ai: 1, cloud: 1, log: 5, keys: 1 };
 const MARGIN = 8;
 
 async function main() {
@@ -326,20 +326,48 @@ async function main() {
 
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => !!window.__nbTest, null, { timeout: 8000 });
-  await page.evaluate(() => window.__nbTest.openSettings('terminal'));
-  await page.waitForSelector('#settings-sec-terminal:not(.hidden)', { timeout: 8000 });
+  await page.evaluate(() => window.__nbTest.openSettings('general'));
+  await page.waitForSelector('#settings-sec-general:not(.hidden)', { timeout: 8000 });
   await page.waitForTimeout(150);
 
-  // ---- 0/1. 5 分区 DOM 契约 + 逐个 hover ----
+  // ---- 0/1. 6 分区 DOM 契约 + 逐个 hover ----
   for (const section of SECTIONS) {
     await openSection(section);
     await resetScroll(section);
     const s = await sectionSnapshot(section);
+    if (section === 'general') {
+      // 常规分区两行同处一个 .form-grid:标签列与右列控件左边缘必须严格对齐(resting 态,不依赖 hover)
+      const g = await page.evaluate(() => {
+        const q = (sel) => document.querySelector(sel);
+        const box = (el) => {
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { l: Math.round(r.left * 100) / 100, r: Math.round(r.right * 100) / 100, t: Math.round(r.top * 100) / 100 };
+        };
+        const rowA = q('#settings-sec-general #term-appearance-row');
+        const ctrl = q('#settings-sec-general .term-appearance-ctrl');
+        const slider = q('#settings-sec-general #term-appearance-slider');
+        const dirField = q('#settings-sec-general .dir-field');
+        const rowB = dirField ? dirField.previousElementSibling : null;
+        const grid = q('#settings-sec-general .form-grid');
+        return {
+          oneGrid: !!grid && rowA?.parentElement === grid && dirField?.parentElement === grid
+            && rowB?.parentElement === grid && ctrl?.parentElement === grid,
+          rows: document.querySelectorAll('#settings-sec-general .form-grid').length,
+          a: box(rowA), b: box(rowB), slider: box(slider), dirField: box(dirField),
+        };
+      });
+      const dLabel = g.a && g.b ? Math.abs(g.a.l - g.b.l) : 999;
+      const dRight = g.slider && g.dirField ? Math.abs(g.slider.l - g.dirField.l) : 999;
+      check('general: 两行共用 .form-grid,标签列与右列左边缘对齐(≤0.5px)',
+        g.oneGrid && g.rows === 1 && dLabel <= 0.5 && dRight <= 0.5,
+        JSON.stringify({ oneGrid: g.oneGrid, rows: g.rows, dLabel, dRight, sliderL: g.slider?.l, dirL: g.dirField?.l }));
+    }
     check(`${section}: 提示图标数量=${EXPECT_TIPS[section]}`, s.tips.length === EXPECT_TIPS[section],
       `actual=${s.tips.length}`);
     check(`${section}: 无常驻 small-note 说明文字`, s.smallNotes.length === 0, s.smallNotes.join(' | ').slice(0, 80));
     if (section === 'ai') {
-      check('ai: 保留动态 #ai-key-status 且无额外提示图标', s.aiStatus && s.tips.length === 0);
+      check('ai: 保留动态 #ai-key-status + 默认执行模式单枚提示图标', s.aiStatus && s.tips.length === 1);
     }
     if (section === 'cloud') {
       check('cloud: 计数旁单图标 + 空态引导保留', s.tips.length === 1 && s.countText.includes('共 0 个账号') && s.cloudEmpty.includes('尚未添加云账号'),
@@ -382,7 +410,9 @@ async function main() {
       }
       await hideTip();
     }
-    // 分区稳定态截图(有提示图标时悬停第一枚;AI 无图标只截分区)
+    // 常规分区额外留一张 resting 态(无 hover、无浮层)截图,核对两行对齐与视觉
+    if (section === 'general') await snap('section-general-resting');
+    // 分区稳定态截图(有提示图标时悬停第一枚)
     await resetScroll(section);
     if (s.tips.length) {
       await hoverTip(section, 0);
@@ -453,7 +483,7 @@ async function main() {
     const sec = document.querySelector('#settings-sec-terminal');
     const tips = sec.querySelectorAll('.nb-help-tip');
     sec.scrollTop = sec.scrollHeight;
-    tips[2].focus({ preventScroll: true });
+    tips[1].focus({ preventScroll: true }); // 中间一枚「回滚行数」:滚回 30px 后仍在可视区(末枚会落到 sticky 底栏下)
   });
   await page.waitForSelector('#nb-tooltip.show', { timeout: 3000 });
   await page.waitForTimeout(80);
@@ -524,7 +554,9 @@ async function main() {
     show: document.querySelector('#nb-tooltip').classList.contains('show'),
   }));
   await page.evaluate(() => {
-    document.querySelector('#settings-sec-terminal .nb-help-tip').focus({ preventScroll: true });
+    const tip = document.querySelector('#settings-sec-terminal .nb-help-tip');
+    tip.scrollIntoView({ block: 'center' });
+    tip.focus({ preventScroll: true });
   });
   await page.waitForTimeout(150);
   const reviveShow = await page.evaluate(() => document.querySelector('#nb-tooltip').classList.contains('show'));
@@ -535,14 +567,19 @@ async function main() {
     !zombieAfterDismiss.show && reviveShow && !reviveHide,
     JSON.stringify({ zombieAfterDismiss, reviveShow, reviveHide }));
 
-  // 聚焦「应用外观」后把分区滚到 sticky 预览/容器顶边遮挡处:浮层必须收起,不得盖在预览画面上
+  // 聚焦「终端字体」提示图标后把分区滚到 sticky 预览/容器顶边遮挡处:浮层必须收起,不得盖在预览画面上
   await resetScroll('terminal');
+  await page.evaluate(() => {
+    const sec = document.querySelector('#settings-sec-terminal');
+    const tip = sec.querySelector('.nb-help-tip');
+    tip.scrollIntoView({ block: 'center' });
+  });
   await page.evaluate(() => {
     document.querySelector('#settings-sec-terminal .nb-help-tip').focus({ preventScroll: true });
   });
   await page.waitForSelector('#nb-tooltip.show', { timeout: 3000 });
   await page.evaluate(() => {
-    document.querySelector('#settings-sec-terminal').scrollTop = 180;
+    document.querySelector('#settings-sec-terminal').scrollTop = 0; // 滚回顶部:该图标落到 sticky 底栏下方被遮挡
   });
   await page.waitForTimeout(160);
   const occluded = await page.evaluate(() => {
@@ -564,7 +601,7 @@ async function main() {
       scrollTop: sec.scrollTop,
     };
   });
-  check('1440×960 滚动后被容器/粘性预览遮挡的触发器:浮层自动收起且不悬空在弹窗外',
+  check('1440×960 滚动后被 sticky 底栏/粘性预览遮挡的触发器:浮层自动收起且不悬空在弹窗外',
     (occluded.covered || occluded.clipped) && !occluded.show && occluded.visibility === 'hidden',
     JSON.stringify(occluded));
   await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); });
@@ -574,9 +611,9 @@ async function main() {
   await page.waitForTimeout(160);
   await openSection('terminal');
   await resetScroll('terminal');
-  await hoverTip('terminal', 0); // 应用外观(长文案,靠左)
+  await hoverTip('terminal', 0); // 终端字体(长文案,靠左)
   const leftEdge = await measureTooltip();
-  check('800×600 终端应用外观提示完整落在视口内(不溢出/不裁切)',
+  check('800×600 终端字体提示完整落在视口内(不溢出/不裁切)',
     leftEdge && inViewport(leftEdge),
     leftEdge ? JSON.stringify({ left: leftEdge.rect.left, right: leftEdge.rect.right, vw: leftEdge.vw }) : 'no tooltip');
   await snap('edge-left-terminal');

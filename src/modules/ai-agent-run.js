@@ -2,8 +2,8 @@
 import { $, api, askConfirm, state, toast } from './core.js';
 import { buildHostSystemPrompt, runAgentTurn } from './ai-agent.js';
 import {
-  clearTargetGrants, groupHostsByFolder, hostKeyOf, hostLabelOf,
-  isModelToolsCapable, resolveAiTarget, setGroup, setThreadScope, snapshotRunScope,
+  clearTargetGrants, defaultExecModeOf, groupHostsByFolder, hostKeyOf, hostLabelOf,
+  isModelToolsCapable, resolveAiTarget, scopeChangeExecMode, setGroup, setThreadScope, snapshotRunScope,
   threadExecMode, threadScope, toggleHost, toolSupportKey, validateToolHost,
 } from '../shared/ai-target-state.js';
 import {
@@ -185,7 +185,7 @@ async function setExecMode(thread, mode) {
   if (mode === 'full') {
     const ok = await askConfirm(
       '完全托管后，AI 会连续在所选主机范围内执行命令，任何命令都不再逐条确认：删除数据、格式化、改配置、上传文件都会直接生效，出错无法撤销。\n'
-      + '仅在你能承受范围内主机被修改、并且随时盯着执行过程时使用。调整主机范围后会自动退回手动确认。',
+      + '仅在你能承受范围内主机被修改、并且随时盯着执行过程时使用。调整主机范围后会自动降级（默认降为自动执行；全局默认设为手动确认时降为手动确认）。',
       { title: '切换到完全托管', okText: '我了解风险，切到托管', danger: true },
     );
     if (!ok) return;
@@ -536,24 +536,25 @@ export async function applyScopeSelection(thread, nextScope) {
   if (!next.length) await clearThreadLinks(thread).catch(() => {});
 
   if (toAdd.length || toRemove.length) {
-    // 范围变了：会话授权、下载污点与执行档位按老规则一起复位。
+    // 范围变了：会话授权、下载污点一起复位；full 档降级(全局默认 manual 时降为 manual,
+    // 否则降为 auto),manual / auto 保持用户当前选择。
     clearTargetGrants(thread);
-    thread.execMode = 'manual';
+    thread.execMode = scopeChangeExecMode(thread.execMode, defaultExecModeOf(state.settings));
     thread.sendBlocked = null;
   }
-  setThreadScope(thread, threadScope(thread, state.hosts), state.hosts);
+  setThreadScope(thread, threadScope(thread, state.hosts), state.hosts, defaultExecModeOf(state.settings));
 }
 
 /// 单点连接/断开、断链主机「重连」入范围、通知条「移出范围」都会真实改写 thread.scope。
 /// 它们必须和 applyScopeSelection / setThreadScope 走同一条安全不变量：
-/// 范围一变 → 清会话授权与下载污点 → 执行档位退回手动确认 → 落盘。
+/// 范围一变 → 清会话授权与下载污点 → full 档降级(见 scopeChangeExecMode) → 落盘。
 /// 漏掉这一步时，full（完全托管）档的 allowlist 会直接作用到刚加入的生产主机上，
 /// 而且重启后连「范围被改过」都看不到。已在本轮范围内的断链主机原位重连不改 scope，
 /// 不能走这里，否则用户刚切的档位会被无声清掉。
 function resetScopeGuards(thread) {
   if (!thread) return;
   clearTargetGrants(thread);
-  thread.execMode = 'manual';
+  thread.execMode = scopeChangeExecMode(thread.execMode, defaultExecModeOf(state.settings));
   thread.sendBlocked = null;
   scheduleThreadPersist(thread);
 }
@@ -1040,6 +1041,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
               thread.hostId = left[0] || null;
               const firstH = hostForKey(thread.hostId);
               thread.hostName = firstH ? hostLabelOf(firstH) : null;
+              // 批量移出不可达主机同样真实缩减了范围：授权/污点清零、full 按全局默认降级并落盘。
+              resetScopeGuards(thread);
               if (row.__label) row.__label.textContent = `已将 ${names.join('、')} 从本会话允许范围移除`;
               row.querySelector('.ai-notice-actions')?.remove();
               refreshThreadScopeChips(thread);
@@ -1182,7 +1185,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           className: 'is-lost-ghost',
           onClick: async (_e, row) => {
             await unlinkHost(thread, key).catch(() => {});
-            // 移出范围 = 真实改变 thread.scope：授权/污点清零、档位退回手动、落盘。
+            // 移出范围 = 真实改变 thread.scope：授权/污点清零、full 档按全局默认降级、落盘。
             resetScopeGuards(thread);
             if (row.__label) row.__label.textContent = `${name} 已移出本会话主机范围`;
             row.querySelector('.ai-notice-actions')?.remove();
