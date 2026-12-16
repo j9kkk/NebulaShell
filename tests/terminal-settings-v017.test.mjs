@@ -28,6 +28,18 @@ const readSettingsFiles = async () => {
 };
 const readSettingsBundle = async () => (await readSettingsFiles()).join('\n');
 
+// terminal.js 已拆为薄门面 + terminal/ 子模块:同样逐文件列表 + 合集,
+// 静态契约(字体栈/字号来源、xterm 实例参数)不因拆分漏检。
+const readTerminalFiles = async () => {
+  const dir = new URL('../src/modules/terminal/', import.meta.url);
+  const subs = (await readdir(dir)).filter((n) => n.endsWith('.js')).sort();
+  return [
+    await read('../src/modules/terminal.js'),
+    ...(await Promise.all(subs.map((n) => readFile(new URL(`../src/modules/terminal/${n}`, import.meta.url), 'utf8')))),
+  ];
+};
+const readTerminalBundle = async () => (await readTerminalFiles()).join('\n');
+
 test('默认终端字号 12、默认等宽栈由 theme.js 单一常量导出', () => {
   assert.equal(DEFAULT_TERM_FONT_SIZE, 12);
   assert.equal(TERM_FONT_SIZE_MIN, 10);
@@ -55,7 +67,7 @@ test('clampTermFontSize 把越界/非法字号收敛到 [10,20],空值回落 12'
 test('默认字体栈/字号不再在设置、终端、回放器、HTML 里各硬写一份', async () => {
   const files = [
     ...(await readSettingsFiles()),
-    await read('../src/modules/terminal.js'),
+    ...(await readTerminalFiles()),
     await read('../src/modules/cast-player.js'),
   ];
   for (const src of files) {
@@ -158,7 +170,7 @@ test('applyTermTheme: 后台已摘除标签的 .term-pane 仍随配色同步底�
 test('终端预览与实机行距显式对齐 xterm lineHeight 1.2,并注明 ANSI 16 色示例', async () => {
   const html = await read('../src/index.html');
   const css = await readAllCss(new URL('../src/style.css', import.meta.url));
-  const terminal = await read('../src/modules/terminal.js');
+  const terminal = await readTerminalBundle();
   const screen = css.match(/\.term-preview-screen\s*\{[^}]*\}/)?.[0] || '';
   assert.match(screen, /line-height:\s*1\.2;/, '预览行高应为 1.2');
   const note = css.match(/\.term-preview-note\s*\{[^}]*\}/)?.[0] || '';

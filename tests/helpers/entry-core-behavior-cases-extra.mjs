@@ -168,41 +168,26 @@ test('entry.ipc: ssh:data/ssh:status/ssh:metrics 分发到终端、状态栏与�
   const env = await makeEntryEnv();
   const { calls, control, state, timers, handlers } = env;
   const reset = () => {
-    for (const k of ['handleSessionStatus', 'updateTab', 'syncFilePanesForSession', 'firstPaint', 'renderMonitorBar', 'renderMonitorDrawer', 'recordSessionMetrics', 'refreshAgentHostBar', 'handleLinkSessionStatus']) calls[k].length = 0;
+    for (const k of ['handleSessionStatus', 'updateTab', 'syncFilePanesForSession', 'firstPaint', 'enqueueSshData', 'flushSshData', 'renderMonitorBar', 'renderMonitorDrawer', 'recordSessionMetrics', 'refreshAgentHostBar', 'handleLinkSessionStatus']) calls[k].length = 0;
   };
 
-  // ssh:data
-  const writes = [];
+  // ssh:data:IPC 只负责把包按到达顺序交给终端域的合帧入口;合批/采集/首帧
+  // 的真实行为在 terminal/session.js,由 tests/terminal-stream.test.mjs 覆盖。
   const session = {
     sessionId: 's1', tabId: 't1', paneId: 'p1', status: 'connected',
-    term: { write: (d) => writes.push(d) },
+    term: { write: () => {} },
     pendingFirstPaint: true, collectOutput: true,
   };
   state.sessions.set('s1', session);
   env.emit('ssh:data', { sessionId: 'ghost', data: 'ignored' });
-  assert.deepEqual(writes, []);
+  assert.deepEqual(calls.enqueueSshData, [], '无会话的数据包直接丢弃,不进入终端域');
   env.emit('ssh:data', { sessionId: 's1', data: 'error: boom' });
-  assert.deepEqual(writes, ['error: boom']);
-  assert.equal(session.pendingFirstPaint, false);
-  assert.equal(calls.firstPaint.length, 1);
-  assert.equal(calls.firstPaint[0][0].sessionId, 's1');
-  assert.equal(session.lastOutput, 'error: boom');
-  const filter = session.seqFilter;
-  assert.ok(filter);
   env.emit('ssh:data', { sessionId: 's1', data: ' tail' });
-  assert.equal(session.lastOutput, 'error: boom tail');
-  assert.equal(session.seqFilter, filter);
-  assert.equal(calls.firstPaint.length, 1);
-  // 超 6000 字符只保留尾部
-  env.emit('ssh:data', { sessionId: 's1', data: 'x'.repeat(7000) });
-  assert.equal(session.lastOutput.length, 6000);
-  assert.ok(session.lastOutput.endsWith('x'));
-  // collectOutput=false 不累积 lastOutput
-  session.collectOutput = false;
-  const beforeOut = session.lastOutput;
-  env.emit('ssh:data', { sessionId: 's1', data: 'more' });
-  assert.equal(session.lastOutput, beforeOut);
-  assert.equal(writes.length, 4);
+  assert.equal(calls.enqueueSshData.length, 2, '每个 ssh:data 都必须委托给合帧入口');
+  assert.equal(calls.enqueueSshData[0][0], session);
+  assert.equal(calls.enqueueSshData[0][1], 'error: boom');
+  assert.equal(calls.enqueueSshData[1][0], session);
+  assert.equal(calls.enqueueSshData[1][1], ' tail', '委托保持到达顺序');
 
   // ssh:status：链接会话 → 链接池拦截
   reset();
@@ -235,6 +220,8 @@ test('entry.ipc: ssh:data/ssh:status/ssh:metrics 分发到终端、状态栏与�
   state.activeId = 's1';
   state.metrics.set('s1', { sessionId: 's1', cpuPct: 10 });
   env.emit('ssh:status', { sessionId: 's1', state: 'disconnected' });
+  assert.equal(calls.flushSshData.length, 1, '断开前必须把终端域的积压数据冲刷掉');
+  assert.equal(calls.flushSshData[0][0], session);
   assert.equal(state.metrics.has('s1'), false);
   assert.equal(calls.renderMonitorBar.length, 1);
   assert.equal(calls.renderMonitorDrawer.length, 0);

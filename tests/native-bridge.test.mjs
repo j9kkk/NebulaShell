@@ -1,32 +1,25 @@
 // 终端粘贴的原生剪贴板通道 + 「前置全部窗口」的桥接契约。
 //
-// 两件事都跨三层(frontend 命令 → 前端桥 → Rust command),任何一层改名都会
-// 静默变成「没反应」,所以这里既跑 readClipboardText 的真实实现(把源码里的函数
-// 体放进受控上下文执行,断言的是线上代码而不是测试里的副本),也钉住三层名字一致。
+// 剪贴板读取走真实实现:readClipboardText 已拆到 src/modules/terminal/clipboard.js,
+// 这里用 vm-module-loader 加载该模块并只注入 core 的 api 与 window/navigator 边界,
+// 断言的是线上代码而不是测试里的副本;三层名字一致性仍用源码契约钉住。
 //
 // Run: node --experimental-vm-modules --test tests/native-bridge.test.mjs
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import vm from 'node:vm';
+import { loadModule } from './helpers/vm-module-loader.mjs';
 
 const url = (p) => new URL(p, import.meta.url);
 const read = (p) => readFile(url(p), 'utf8');
 
-// 从 terminal.js 取出 readClipboardText 的函数体(含 export 本身),在独立作用域里
-// 用注入的 api / window / navigator 执行。函数靠自由变量取依赖,所以只能重包作用域,
-// 不能改签名 —— 这也是它可测的原因。
+// 加载真实的 readClipboardText(clipboard.js 只有 core.api 一个外部依赖)。
 async function runReadClipboard({ api, window, navigator }) {
-  const source = await read('../src/modules/terminal.js');
-  const start = source.indexOf('export async function readClipboardText()');
-  assert.ok(start > 0, 'terminal.js 里找不到 readClipboardText 定义');
-  const end = source.indexOf('\n}\n', start);
-  assert.ok(end > start, 'readClipboardText 函数体没找到结尾');
-  const body = source.slice(start, end + 3).replace('export ', '');
-  const runner = new vm.Script(
-    `(async (api, window, navigator) => { ${body}\n return readClipboardText(); })`,
-  );
-  return runner.runInNewContext({})(api, window, navigator);
+  const ns = await loadModule('src/modules/terminal/clipboard.js', {
+    stubs: { 'src/modules/core.js': { api } },
+    globals: { window, navigator },
+  });
+  return ns.readClipboardText();
 }
 
 const tauriWindow = { nebula: { invoke: async () => ({}) } };
@@ -88,19 +81,20 @@ test('浏览器/测试环境(window.nebula 不存在)直接走 navigator.clipboa
   assert.equal(channels, 0, '没有 window.nebula 时不该调用 IPC');
 });
 
-test('粘贴路径统一:entry.js 复用 readClipboardText,terminal.js 只留一处降级调用', async () => {
+test('粘贴路径统一:entry.js 复用 readClipboardText,clipboard.js 只留一处降级调用', async () => {
   const entry = await read('../src/modules/entry/command-registry.js');
-  const terminal = await read('../src/modules/terminal.js');
+  const clipboard = await read('../src/modules/terminal/clipboard.js');
+  const session = await read('../src/modules/terminal/session.js');
   assert.equal(entry.includes('navigator.clipboard.readText'), false,
     'entry.js 的 term.paste 必须复用 terminal.js 的 readClipboardText');
   // 只数代码行(注释里出现这个名字是文档,不是调用)
-  const code = terminal.split('\n').filter((line) => !line.trim().startsWith('//')).join('\n');
+  const code = clipboard.split('\n').filter((line) => !line.trim().startsWith('//')).join('\n');
   const hits = code.match(/navigator\.clipboard\.readText/g) || [];
   assert.equal(hits.length, 1,
-    `terminal.js 代码里 navigator.clipboard.readText 只应出现在 readClipboardText 降级分支,实际 ${hits.length} 处`);
-  assert.match(terminal, /api\('clipboard:readText'\)/, 'readClipboardText 必须调用 clipboard:readText 原生通道');
+    `clipboard.js 代码里 navigator.clipboard.readText 只应出现在降级分支,实际 ${hits.length} 处`);
+  assert.match(clipboard, /api\('clipboard:readText'\)/, 'readClipboardText 必须调用 clipboard:readText 原生通道');
   // 快捷键分支仍要 preventDefault:否则 keydown 默认粘贴 + 手动插入 = 双倍粘贴
-  assert.match(terminal,
+  assert.match(session,
     /if \(matchAction\('term\.paste', ev\)\) \{[\s\S]{0,400}?ev\.preventDefault\(\);[\s\S]{0,200}?readClipboardText\(\)/,
     'term.paste 分支必须先 preventDefault 再读剪贴板');
 });
