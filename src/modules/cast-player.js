@@ -26,15 +26,70 @@ export function compressTimeline(events, idleTimeLimit = 2) {
   return { items, duration: display };
 }
 
-/** 已展示到第几个事件：返回 at <= t 的事件数量(用于 seek 后重放前 N 条)。 */
+/** 已展示到第几个事件：返回 at <= t 的事件数量(用于 seek 后重放前 N 条)。
+ *  `at` 在 compressTimeline 中单调不减，用二分查找定位上界，
+ *  长录像拖动进度条时 O(log n) 而不是每条扫一遍。 */
 export function eventsUpTo(timeline, t) {
   const items = Array.isArray(timeline) ? timeline : (timeline && timeline.items) || [];
-  let n = 0;
-  for (const it of items) {
-    if (it.at <= t + 1e-9) n += 1;
-    else break;
+  const limit = (Number(t) || 0) + 1e-9;
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (items[mid].at <= limit) lo = mid + 1;
+    else hi = mid;
   }
-  return n;
+  return lo;
+}
+
+/** 单次 term.write 的字符上限(按 UTF-16 码元计,ASCII 输出即 64 KiB)。
+ *  超长输出拆块写入，避免一次 write 长时间阻塞主线程渲染。 */
+export const WRITE_CHUNK_LIMIT = 64 * 1024;
+
+/**
+ * 把 items[start..end) 编译成有序的终端操作序列:
+ * - 连续的 `o` 事件合并成尽量少的 write(单条上限 chunkLimit)；
+ * - `r` 事件在正确的位置断开合批，单独作为 resize 操作保留(顺序不能乱)；
+ * - 非法 resize 忽略，空输出不产出操作。
+ * 纯函数，供 seek 重放与播放增量喂入共用，便于单测。
+ */
+export function compileOps(items, start = 0, end, chunkLimit = WRITE_CHUNK_LIMIT) {
+  const list = Array.isArray(items) ? items : [];
+  const from = Math.max(0, Math.min(list.length, start | 0));
+  const to = Math.max(from, Math.min(list.length, end == null ? list.length : end | 0));
+  const cap = Math.max(1, chunkLimit | 0);
+  const ops = [];
+  let buf = '';
+  const drain = (final) => {
+    if (!buf) return;
+    if (!final) {
+      let i = 0;
+      while (buf.length - i >= cap) {
+        ops.push({ type: 'write', data: buf.slice(i, i + cap) });
+        i += cap;
+      }
+      buf = i ? buf.slice(i) : buf;
+      return;
+    }
+    ops.push({ type: 'write', data: buf });
+    buf = '';
+  };
+  for (let i = from; i < to; i += 1) {
+    const it = list[i];
+    if (!it) continue;
+    if (it.code === 'o') {
+      if (typeof it.data === 'string' && it.data) {
+        buf += it.data;
+        drain(false);
+      }
+    } else if (it.code === 'r') {
+      drain(true);
+      const d = parseResize(it.data);
+      if (d) ops.push({ type: 'resize', cols: d.cols, rows: d.rows });
+    }
+  }
+  drain(true);
+  return ops;
 }
 
 /** 倍速推进：cur 前进 dtMs 毫秒 * speed，夹在 [0, duration]。 */
@@ -117,6 +172,18 @@ const P = {
   api: null,
   core: null,
   termTheme: null,
+  // 回放终端的尺寸监听与重放调度
+  ro: null,
+  fitRaf: 0,
+  // 递增代次号:新的 seek 会让旧的重放作业在下一块前中止
+  seekGen: 0,
+  // 是否有一个重放作业正占用 term 写队列(串行化 reset/write)
+  busy: false,
+  pendingRender: null,
+  // 进度条拖动节流
+  seekRaf: 0,
+  dragging: false,
+  resumeAfterDrag: false,
 };
 
 import { icon as iconByName } from '../shared/icons.js';
@@ -225,41 +292,119 @@ function ensureTerm() {
   const host = el('cast-term');
   P.term.open(host);
   try { P.fit.fit(); } catch (_) { /* 尺寸为 0 时忽略 */ }
-}
-
-function feed(it) {
-  if (!P.term) return;
-  if (it.code === 'o') {
-    P.term.write(it.data);
-  } else if (it.code === 'r') {
-    const d = parseResize(it.data);
-    if (d) {
-      P.term.resize(d.cols, d.rows);
-      // 录制的原始列数可能大于回放窗口:立即按容器宽度重新 fit,避免终端横向越界被截断。
-      try { P.fit && P.fit.fit(); } catch (_) { /* 容器尺寸为 0 时忽略 */ }
+  // 窗口/弹窗尺寸变化时重算行列:addon-fit 只量父容器,不会自动跟随缩放
+  if (typeof ResizeObserver !== 'undefined' && host) {
+    if (!P.ro) {
+      P.ro = new ResizeObserver(() => scheduleFit());
     }
+    P.ro.observe(host);
   }
 }
 
+/// 合并同一帧内多次尺寸变化,下一帧统一 fit(避免 ResizeObserver 回调里同步 resize 触发环路)。
+function scheduleFit() {
+  if (P.fitRaf) return;
+  P.fitRaf = requestAnimationFrame(() => {
+    P.fitRaf = 0;
+    if (!P.fit) return;
+    try { P.fit.fit(); } catch (_) { /* 尺寸为 0 时忽略 */ }
+  });
+}
+
+/// 应用单个编译后的终端操作(供播放增量喂入使用)。
+function applyOp(op) {
+  if (!P.term) return;
+  if (op.type === 'write') {
+    if (op.data) P.term.write(op.data);
+  } else if (op.type === 'resize') {
+    try { P.term.resize(op.cols, op.rows); } catch (_) { return; }
+    // 录制的原始列数可能大于回放窗口:立即按容器宽度重新 fit,避免终端横向越界被截断。
+    try { P.fit && P.fit.fit(); } catch (_) { /* 容器尺寸为 0 时忽略 */ }
+  }
+}
+
+function applyOps(ops) {
+  for (const op of ops) applyOp(op);
+}
+
+/**
+ * 重放目标时间点:先同步更新进度与下标，真正的终端 reset + 分块写入
+ * 交给串行作业队列执行。新调用递增 seekGen，旧作业在下一块前看到代次不匹配
+ * 就自行中止，避免过时重放与新重放交错。
+ */
 function renderTo(t) {
   if (!P.term) return;
-  P.term.reset();
-  const n = eventsUpTo(P.items, t);
-  for (let i = 0; i < n; i += 1) feed(P.items[i]);
-  P.cur = Math.max(0, Math.min(P.duration, t));
-  P.idx = n;
+  P.seekGen += 1;
+  const target = Math.max(0, Math.min(P.duration, Number(t) || 0));
+  P.cur = target;
+  P.idx = eventsUpTo(P.items, target);
+  P.pendingRender = { gen: P.seekGen, t: target };
   updateProgress();
+  pumpRender();
+}
+
+/// 串行化重放作业:一次只允许一个作业占用 term 的写队列。
+function pumpRender() {
+  if (P.busy || !P.pendingRender || !P.term) return;
+  const job = P.pendingRender;
+  P.pendingRender = null;
+  P.busy = true;
+  const term = P.term;
+  // term.write 的写队列是 FIFO:先排一个空写回调作为栅栏,让播放/旧重放
+  // 已入队的数据先落完,再 reset,避免旧数据落到新画面之后。
+  term.write('', () => {
+    if (P.seekGen !== job.gen) {
+      P.busy = false;
+      pumpRender();
+      return;
+    }
+    term.reset();
+    const n = eventsUpTo(P.items, job.t);
+    P.idx = n;
+    const ops = compileOps(P.items, 0, n);
+    let i = 0;
+    const step = () => {
+      if (P.seekGen !== job.gen) {
+        P.busy = false;
+        pumpRender();
+        return;
+      }
+      while (i < ops.length) {
+        const op = ops[i];
+        i += 1;
+        if (op.type === 'resize') {
+          applyOp(op);
+          continue;
+        }
+        // 逐块写入并等回调:作业被新 seek 取代时最多只有一块还在解析中
+        term.write(op.data, step);
+        return;
+      }
+      P.busy = false;
+      pumpRender();
+    };
+    step();
+  });
 }
 
 function feedUntil(limit) {
-  while (P.idx < P.items.length && P.items[P.idx].at <= limit + 1e-9) {
-    feed(P.items[P.idx]);
-    P.idx += 1;
-  }
+  if (!P.term || P.busy) return;
+  const end = eventsUpTo(P.items, limit);
+  if (end <= P.idx) return;
+  const ops = compileOps(P.items, P.idx, end);
+  P.idx = end;
+  applyOps(ops);
 }
 
 function tick(ts) {
   if (!P.playing) return;
+  if (P.busy) {
+    // 重放作业占用写队列时只等不推进:否则 cur 先触达 duration 触发 pause,
+    // 作业落完后尾段事件再也无人 feedUntil,整段丢失。
+    P.lastTs = ts;
+    P.raf = requestAnimationFrame(tick);
+    return;
+  }
   if (!P.lastTs) P.lastTs = ts;
   const dt = ts - P.lastTs;
   P.lastTs = ts;
@@ -294,7 +439,16 @@ function pause() {
 
 function stop() {
   pause();
+  // 取消在途/排队重放:关窗后旧分块不得继续写 term 或覆盖 P.idx
+  P.seekGen += 1;
+  P.pendingRender = null;
   P.cur = 0;
+  P.dragging = false;
+  P.resumeAfterDrag = false;
+  if (P.seekRaf) {
+    cancelAnimationFrame(P.seekRaf);
+    P.seekRaf = 0;
+  }
 }
 
 function toggle() {
@@ -322,13 +476,14 @@ function updateProgress() {
   const seek = el('cast-seek');
   const cur = el('cast-cur');
   const total = el('cast-total');
-  if (seek) {
+  // 拖动进度条期间滑块/当前时间由用户输入驱动,避免渲染回填把滑块拽回去
+  if (seek && !P.dragging) {
     const max = 1000;
     const v = P.duration > 0 ? Math.round((P.cur / P.duration) * max) : 0;
     seek.value = String(Math.max(0, Math.min(max, v)));
     seek.style.setProperty('--cast-fill', `${(Math.max(0, Math.min(max, v)) / max) * 100}%`);
   }
-  if (cur) cur.textContent = formatTime(P.cur);
+  if (cur && !P.dragging) cur.textContent = formatTime(P.cur);
   if (total) total.textContent = formatTime(P.duration);
 }
 
@@ -342,6 +497,13 @@ function recompress() {
 }
 
 function loadRecording(data, displayName) {
+  // 切录像先收掉上一段遗留的拖动态与挂起节流帧,避免旧回调对新录像错位 seek
+  P.dragging = false;
+  P.resumeAfterDrag = false;
+  if (P.seekRaf) {
+    cancelAnimationFrame(P.seekRaf);
+    P.seekRaf = 0;
+  }
   const header = (data && data.header) || {};
   const rawEvents = (data && data.events) || [];
   P.header = header;
@@ -545,6 +707,12 @@ async function deleteItem(path, name) {
 /// 回到「空舞台」:停止播放、清空回放终端、隐藏文件标签并露出提示文案。
 function clearStage() {
   pause();
+  P.dragging = false;
+  P.resumeAfterDrag = false;
+  if (P.seekRaf) {
+    cancelAnimationFrame(P.seekRaf);
+    P.seekRaf = 0;
+  }
   P.loaded = false;
   P.events = [];
   P.items = [];
@@ -554,7 +722,8 @@ function clearStage() {
   P.header = null;
   P.fileName = '';
   P.currentPath = '';
-  if (P.term) P.term.reset();
+  // 走同一条串行重放队列清屏:避免和仍在排队的旧写入/reset 抢 xterm 写队列
+  renderTo(0);
   const tag = el('cast-player-file');
   if (tag) tag.textContent = '';
   const stage = el('cast-stage-empty');
@@ -597,10 +766,40 @@ function bindPlayerUi() {
   });
   const seek = el('cast-seek');
   if (seek) {
+    // input 拖动期间按帧节流重放,change 时取消挂起帧并立即落定
     seek.addEventListener('input', (e) => {
-      if (!P.loaded) return;
-      const t = (Number(e.target.value) / 1000) * P.duration;
-      seekTo(t);
+      if (!P.loaded || !P.duration) return;
+      const ratio = Math.max(0, Math.min(1, (Number(e.target.value) || 0) / 1000));
+      const t = ratio * P.duration;
+      if (!P.dragging) {
+        // 拖动开始时暂停播放,松手(change)后再按原状态恢复
+        P.resumeAfterDrag = P.playing;
+        if (P.playing) pause();
+        P.dragging = true;
+      }
+      seek.style.setProperty('--cast-fill', `${ratio * 100}%`);
+      const cur = el('cast-cur');
+      if (cur) cur.textContent = formatTime(t);
+      if (P.seekRaf) return;
+      P.seekRaf = requestAnimationFrame(() => {
+        P.seekRaf = 0;
+        if (!P.loaded) return;
+        const r = Math.max(0, Math.min(1, (Number(seek.value) || 0) / 1000));
+        seekTo(r * P.duration);
+      });
+    });
+    seek.addEventListener('change', (e) => {
+      if (!P.loaded || !P.duration) return;
+      if (P.seekRaf) {
+        cancelAnimationFrame(P.seekRaf);
+        P.seekRaf = 0;
+      }
+      const resume = P.resumeAfterDrag;
+      P.dragging = false;
+      P.resumeAfterDrag = false;
+      const ratio = Math.max(0, Math.min(1, (Number(e.target.value) || 0) / 1000));
+      seekTo(ratio * P.duration);
+      if (resume && !P.playing) play();
     });
   }
   const modal = el('modal-cast-player');
@@ -618,3 +817,18 @@ function bindPlayerUi() {
     });
   }
 }
+
+/// 仅供 node 单测驱动内部重放状态机(配合假 term / rAF / document),
+/// 生产代码不要调用。
+export const __castPlayerTestHooks = {
+  P,
+  renderTo,
+  pumpRender,
+  tick,
+  play,
+  pause,
+  seekTo,
+  stop,
+  loadRecording,
+  feedUntil,
+};

@@ -9040,11 +9040,14 @@ body.platform-darwin .tb-traffic { order: -2; }
   border-radius: var(--radius-sm);
   background: var(--field);
 }
+/* addon-fit 直接量父容器的 computed 宽高,不扣 padding:内边距必须用 inset 实现,
+   否则会多算 +16px 高(底行被 .cast-stage-wrap 裁掉)与 +16px 宽(xterm-screen
+   盖住右侧滚动条)。与主终端 .term-surface 同一口径。 */
 .cast-term {
   position: absolute;
-  inset: 0;
-  padding: 8px;
-  box-sizing: border-box;
+  inset: 8px;
+  min-width: 0;
+  min-height: 0;
 }
 .cast-term .xterm {
   height: 100%;
