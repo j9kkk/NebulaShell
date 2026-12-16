@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import { readAllCss } from '../../tests/helpers/source-bundle.mjs';
 import { webcrypto } from 'node:crypto';
 import { tabMinimum, planWorkspace, workspaceSignature } from './terminal-workspace.js';
 
@@ -694,8 +695,7 @@ test('workspace ResizeObserver + 拖拽合帧:同帧多次变化只 fit 一次�
 });
 
 test('style.css keeps drag handles out of text selection and tabs out of hit-testing while a tab is dragged', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const css = await readFile(new URL('../style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../style.css', import.meta.url));
   const rule = (selector) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.#]/g, '\\$&')}\\s*\\{([^}]*)\\}`))?.[1] || '';
   assert.match(rule('#tabbar'), /user-select:\s*none/);
   assert.match(rule('.workspace-tile-header'), /user-select:\s*none/);

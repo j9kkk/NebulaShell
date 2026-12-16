@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 // 变量模板解析器是纯函数,单测用真实实现(与浏览器同一份代码)
 import * as snippetVars from '../src/shared/snippet-vars.js';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 // 固定时钟:所有种子时间戳都以 BASE 为「现在」,窗口不会随运行时刻漂移。
 const BASE = 1765451774000;
@@ -1587,7 +1588,7 @@ test('#3 R1 L1 Row4:磁盘 / + 百分比(预警变色) + host:port 合成一行'
 });
 
 test('#3 R2 .mon-addr-meta 排版走 mono/2xs/muted(与原型 index.html:641-644 同等层级)', async () => {
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const at = css.indexOf('.mon-addr-meta {');
   assert.ok(at >= 0, 'style.css 里找不到 .mon-addr-meta 规则');
   const block = css.slice(at, css.indexOf('}', at) + 1);

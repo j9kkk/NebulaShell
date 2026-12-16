@@ -15,9 +15,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const css = fs.readFileSync(path.join(root, 'src/style.css'), 'utf8');
+const css = readAllCss(path.join(root, 'src/style.css'));
 
 // 粗略切规则:样式表里没有嵌套括号写法,足够覆盖本文件的用法。
 const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({

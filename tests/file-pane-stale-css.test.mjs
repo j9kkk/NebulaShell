@@ -2,9 +2,9 @@
 // 一键重新打开命令行窗格(验收标准 3),否则工具栏入口被 pointer-events:none 锁死。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
-const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+const css = await readAllCss(new URL('../src/style.css', import.meta.url));
 
 test('文件分屏 stale 灰显规则豁免 .fp-open-terminal', () => {
   const blocks = css.split('}').map((b) => `${b}}`).filter((b) => b.includes('.term-pane.file-pane.stale .file-toolbar'));

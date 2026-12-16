@@ -5,6 +5,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as snippetVars from '../src/shared/snippet-vars.js';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 class Element {
   constructor() {
@@ -274,7 +275,7 @@ test('静态契约:弹窗移除底部常驻 .small-note,标题栏挂 .nb-help-ti
   assert.ok(!block.includes('small-note'), '底部常驻长提示已移除');
   assert.ok(!block.includes('modal-foot'), '空 footer 一并移除');
 
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   assert.ok(css.includes('.modal-snippets-card .nb-help-tip'));
   assert.ok(css.includes('.modal-snippets-tip'));
   assert.ok(css.includes('.modal-snippet-add .snippet-param-toggle'));

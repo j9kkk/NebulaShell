@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { readAllCss } from './helpers/source-bundle.mjs';
 import {
   compressTimeline,
   eventsUpTo,
@@ -147,7 +148,7 @@ test('回放器调度源码约束:二分 seek + 合批 + 拖动节流 + 代次�
 });
 
 test('CSS 回归: .cast-term 用 inset: 8px 且无 padding,addon-fit 不再多算 16px', async () => {
-  const css = await read('../src/style.css');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const rule = css.match(/\.cast-term\s*\{[^}]*\}/)?.[0] || '';
   assert.ok(rule, '找不到 .cast-term 规则');
   assert.match(rule, /inset:\s*8px;/);

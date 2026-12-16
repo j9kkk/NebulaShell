@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { readAllCss } from './helpers/source-bundle.mjs';
 import vm from 'node:vm';
 
 class FakeNode {
@@ -577,7 +578,7 @@ test('ai-composer: 切线程/清空草稿清掉残留 data-composing（compositi
 test('ai-composer: 空态占位语脱流契约 —— #ai-input 定位上下文 + ::before 绝对定位对齐内边距', async () => {
   // 背景：占位伪元素留在行内流里时，空态获焦的 caret 会被排在它之后（视觉落在
   // 提示语末尾），窄档 `display: block` 更会把 caret 挤到第 2 行。这里把修法锁成静态契约。
-  const css = (await readFile(new URL('../src/style.css', import.meta.url), 'utf8'))
+  const css = (await readAllCss(new URL('../src/style.css', import.meta.url)))
     .replace(/\/\*[\s\S]*?\*\//g, '');
 
   const ruleAfter = (selector, from = 0) => {

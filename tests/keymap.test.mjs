@@ -12,6 +12,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { readAllCss, listFilesRecursive } from './helpers/source-bundle.mjs';
 
 // ---- 轻量 DOM/窗口桩(与 interaction-ux.test.mjs 同思路,只取需要的子集) ----
 
@@ -237,19 +239,18 @@ test('applyAccelTitles 给 data-accel-text 徽章补 title(省略号时可查看
 });
 
 test('防回归:UI 文案禁止写死 ⌘(core 符号表与 keymap 注释除外)', async () => {
-  const files = [
-    'src/index.html',
-    'src/modules/entry.js', 'src/modules/terminal.js', 'src/modules/sftp.js',
-    'src/modules/hosts.js', 'src/modules/settings.js', 'src/modules/keymap.js',
-    'src/modules/commands.js', 'src/modules/menubar.js', 'src/modules/monitor.js',
-    'src/modules/tools.js', 'src/modules/ai.js', 'src/modules/cloud.js',
-    'src/modules/file-transfer.js', 'src/modules/interaction.js',
-    'src/modules/palette.js', 'src/modules/native-menu.js', 'src/shared/palette-match.js',
-    'src/modules/right-panel.js', 'src/modules/window-controls.js', 'src/shared/menu-spec.js',
-    'src/modules/theme.js',
-  ];
+  // 递归扫描 src/ 下全部 .js 与 index.html,不再硬编码 22 文件清单:
+  // 拆分 src/modules/ 或新增子目录后不会漏扫
+  const srcDir = fileURLToPath(new URL('../src/', import.meta.url));
+  const files = listFilesRecursive(srcDir, (p) => p.endsWith('.js') || p.endsWith('.html'))
+    .map((p) => path.relative(srcDir, p).split(path.sep).join('/'))
+    // 合法例外(不看平台差异、只服务单一平台):
+    //   - modules/core.js:⌘/Ctrl 键帽符号表集中定义处
+    //   - modules/vnc.js:MAC_VNC_SHORTCUTS 是发给 macOS 远端的固定快捷键说明(仅 macOS ARD 菜单)
+    .filter((rel) => rel !== 'modules/core.js' && rel !== 'modules/vnc.js');
+  assert.ok(files.length >= 20, `只扫描到 ${files.length} 个源文件,扫描规则可能失效`);
   for (const f of files) {
-    const src = (await readFile(new URL(`../${f}`, import.meta.url), 'utf8'))
+    const src = (await readFile(new URL(`../src/${f}`, import.meta.url), 'utf8'))
       .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, '')) // HTML 注释整体清空(保留行号)
       .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, '')); // 块注释整体清空(保留行号)
     for (const [i, line] of src.split('\n').entries()) {
@@ -511,7 +512,7 @@ test('防回归:思考强度滑块位移必须走 translate 属性,不能写进 
   // 独立变换属性的合成顺序固定为 translate → rotate → scale → transform。
   // hover 的缩放写在 scale 上,若位移放在 transform 里,会被 scale 一起放大,
   // 球心横向甩出「位移 × 0.08」(最高档实测 13px,Windows 上同样明显)。
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const block = css.match(/\.ai-reasoning-thumb \{([\s\S]*?)\}/);
   assert.ok(block, '找不到 .ai-reasoning-thumb 规则');
   assert.match(block[1], /translate:\s*0 0/, '.ai-reasoning-thumb 必须用 translate 属性承载位移');
@@ -532,7 +533,7 @@ test('防回归:思考强度档位标签只在模型名完整时显示,且不挤
   assert.match(fn[0], /badge\.classList\.add\('hidden'\)/, '名字截断时应隐藏档位标签');
   assert.match(fn[0], /indexOf\(effort\)\s*<=\s*0/, '关闭/最低档不应显示标签');
 
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   // 粒子始终静止:最高档只换颜色,不启动任何动画(原型契约:渐变层只切 opacity)
   const partBlock = css.match(/\.ai-reasoning-particle \{[\s\S]*?\n\}/);
   assert.ok(partBlock, '找不到 .ai-reasoning-particle 规则');
@@ -545,7 +546,7 @@ test('防回归:思考强度档位标签只在模型名完整时显示,且不挤
 test('防回归:轨道进度填充宽度按轨道内缩换算(球心坐标不能直接当填充宽度)', async () => {
   // 填充层是 .ai-reasoning-track 的子元素,而 --fill 是滑块圆心相对 wrap 左缘的位置;
   // 轨道相对 wrap 左右各内缩 2px。直接把 --fill 当 width 会让进度边沿比球心右移 2px。
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   assert.match(css, /--track-inset:\s*2px/, '轨道内缩必须抽成 --track-inset 变量');
   const trackBlock = css.match(/\.ai-reasoning-track \{[\s\S]*?\n\}/);
   assert.ok(trackBlock, '找不到 .ai-reasoning-track 规则');
@@ -562,7 +563,7 @@ test('防回归:球心/绿色填充/渐变裁切由同一个 --fill 驱动,各�
   // 期间也会越过球心)。因此统一由 JS 一个 rAF 逐帧写 --fill,这里锁住契约:
   // 1) 填充宽度与球心的位移都不再有 transition;
   // 2) 渐变层的可视边沿由 clip-path 从 --fill 裁出来,且裁切本身不做过渡。
-  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
   const fillBlock = css.match(/\.ai-reasoning-track::before \{[\s\S]*?\n\}/);
   assert.ok(fillBlock, '找不到 .ai-reasoning-track::before 规则');
   assert.doesNotMatch(fillBlock[0], /transition:[^;]*\bwidth\b/,

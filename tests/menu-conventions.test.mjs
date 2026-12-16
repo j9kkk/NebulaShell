@@ -12,6 +12,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readAllCss, listFilesRecursive } from './helpers/source-bundle.mjs';
 
 // ---------------------------------------------------------------- DOM 桩
 
@@ -404,7 +407,7 @@ test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更�
   const [menubarSrc, coreSrc, cssSrc] = await Promise.all([
     readFile(new URL('../src/modules/menubar.js', import.meta.url), 'utf8'),
     readFile(new URL('../src/modules/core.js', import.meta.url), 'utf8'),
-    readFile(new URL('../src/style.css', import.meta.url), 'utf8'),
+    readAllCss(new URL('../src/style.css', import.meta.url)),
   ]);
   for (const [name, text] of [['menubar.js', menubarSrc], ['core.js', coreSrc], ['style.css', cssSrc]]) {
     for (const needle of ['quickActions', 'buildQuickBar', 'quickActionItems', 'menu-quick-bar', 'menu-quick-chip', 'has-quick']) {
@@ -539,20 +542,16 @@ test('G-2 menubarSnapshot() 完整反映渲染树(根层 + 全部子菜单),不�
 });
 
 test('G-4 零幽灵代理 DOM 与零 internal 别名:src/ 与 index.html 不再出现兼容残留', async () => {
-  const readdir = (await import('node:fs/promises')).readdir;
-  const dir = new URL('../src/modules/', import.meta.url);
-  const sharedDir = new URL('../src/shared/', import.meta.url);
+  // 递归扫描 src/ 下全部 JS(modules/ 子目录 + shared/):不再只 readdir 一层
+  const srcDir = fileURLToPath(new URL('../src/', import.meta.url));
   const [html, css] = await Promise.all([
     readFile(new URL('../src/index.html', import.meta.url), 'utf8'),
-    readFile(new URL('../src/style.css', import.meta.url), 'utf8'),
+    readAllCss(new URL('../src/style.css', import.meta.url)),
   ]);
   const sources = { 'src/index.html': html, 'src/style.css': css };
-  for (const name of await readdir(dir)) {
-    if (name.endsWith('.js')) sources[`src/modules/${name}`] = await readFile(new URL(name, dir), 'utf8');
-  }
-  // 共享层(src/shared)也算 src/:命令声明树、图标与格式工具里同样不许留兼容残留
-  for (const name of await readdir(sharedDir)) {
-    if (name.endsWith('.js')) sources[`src/shared/${name}`] = await readFile(new URL(name, sharedDir), 'utf8');
+  for (const full of listFilesRecursive(srcDir, (p) => p.endsWith('.js'))) {
+    const rel = path.relative(srcDir, full).split(path.sep).join('/');
+    sources[`src/${rel}`] = await readFile(full, 'utf8');
   }
   const FORBIDDEN = ['.session-cmd-proxies', 'btn-log-toggle', 'btn-clear', 'btn-readonly',
     'btn-file-tasks-status', 'btn-sidebar-toggle', 'btn-ai-toggle', 'panel.tools'];
@@ -598,15 +597,15 @@ const STATIC_DIALOGS = ['新建文件夹', '重命名', '权限', '管理书签'
 const STATIC_PLAIN = ['全选文件', '复制名称', '复制完整路径', '删除文件', '删除目录', '全不选', '前进', '打开目录', '查看大小'];
 
 test('静态菜单项:没有三个点,「…」只在结尾且只有一个(E1/N6)', async () => {
-  const files = (await import('node:fs/promises')).readdir;
-  const dir = new URL('../src/modules/', import.meta.url);
+  // 递归扫描 src/modules/(含子目录),拆分目录后不再漏扫
+  const dir = fileURLToPath(new URL('../src/modules/', import.meta.url));
   const labels = [];
   const seen = new Set();
   // 直接写法 `label: 'x'` / `label: `x``,以及三元里的 `label: cond ? `x…` : 'y…'`
   const PATTERNS = [/label:\s*'([^']*)'/g, /label:\s*`([^`]*)`/g, /label:[^,\n]*?'([^']*)'/g, /label:[^,\n]*?`([^`]*)`/g];
-  for (const name of await files(dir)) {
-    if (!name.endsWith('.js')) continue;
-    const source = await readFile(new URL(name, dir), 'utf8');
+  for (const full of listFilesRecursive(dir, (p) => p.endsWith('.js'))) {
+    const name = path.relative(dir, full).split(path.sep).join('/');
+    const source = await readFile(full, 'utf8');
     for (const pattern of PATTERNS) {
       for (const m of source.matchAll(pattern)) {
         if (seen.has(`${name}\u0000${m[1]}`)) continue;
@@ -669,11 +668,11 @@ test('HTML 与 JS 中所有 data-command 均命中已注册命令(防死按钮�
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   const refs = [];
   for (const m of html.matchAll(/data-command="([^"]+)"/g)) refs.push(['src/index.html', m[1]]);
-  const files = (await import('node:fs/promises')).readdir;
-  const dir = new URL('../src/modules/', import.meta.url);
-  for (const name of await files(dir)) {
-    if (!name.endsWith('.js')) continue;
-    const src = await readFile(new URL(name, dir), 'utf8');
+  // 递归扫描 src/modules/(含子目录)
+  const dir = fileURLToPath(new URL('../src/modules/', import.meta.url));
+  for (const full of listFilesRecursive(dir, (p) => p.endsWith('.js'))) {
+    const name = path.relative(dir, full).split(path.sep).join('/');
+    const src = await readFile(full, 'utf8');
     for (const m of src.matchAll(/dataset\.command\s*=\s*['"]([^'"]+)['"]/g)) refs.push([`src/modules/${name}`, m[1]]);
     for (const m of src.matchAll(/data-command="([^"]+)"/g)) refs.push([`src/modules/${name}`, m[1]]);
   }

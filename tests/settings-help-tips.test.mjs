@@ -7,12 +7,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
 const html = read('src/index.html');
-const css = read('src/style.css');
+const css = readAllCss(path.join(root, 'src/style.css'));
 const core = read('src/modules/core.js');
 const entry = read('src/modules/entry.js');
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { readAllCss } from '../../tests/helpers/source-bundle.mjs';
 import {
   compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize, shouldToggleOnSpace,
   SPACE_EXEMPT_SELECTOR, castFileName, castRenameOutcome, castDeleteClearsStage,
@@ -186,7 +187,7 @@ test('#5 录像列表:右键走统一 #ctx-menu,静默态不摆操作按钮', ()
   assert.ok(player.includes("askConfirm("), '删除走 askConfirm 二次确认');
   assert.ok(player.includes("revealLocalPath"), '「在文件夹中显示」复用 revealLocalPath');
   // 静默态 0 点教学按钮:⋯ 默认 opacity:0,hover/focus-within 才浮现
-  const css = readSrc('../style.css');
+  const css = readAllCss(new URL('../style.css', import.meta.url));
   assert.match(css, /\.cast-item-more \{[^}]*opacity: 0;/, '⋯ 必须在静默态不可见');
   assert.match(css, /\.cast-item:hover \.cast-item-more,[\s\S]{0,80}\.cast-item:focus-within \.cast-item-more/, '⋯ 由 hover/focus-within 唤出');
   assert.ok(!css.includes('.cast-record-btn'), '录制按钮的专属样式一并删除');

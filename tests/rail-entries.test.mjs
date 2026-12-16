@@ -23,6 +23,7 @@ import test from 'node:test';
 import { readFile, access } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFile(path.join(root, rel), 'utf8');
@@ -133,7 +134,7 @@ test('R2 常驻 Chrome 零重复：顶栏不再有侧栏/AI 开关，左轨只�
 test('停靠卡（peek）不得复活：sidebar-peek.js / .peek-open / --side-dock-w 全部下线', async () => {
   await assert.rejects(access(path.join(root, 'src/modules/sidebar-peek.js')), 'src/modules/sidebar-peek.js 已删除，不能重新引入');
   const [css, html, rail, entry] = await Promise.all([
-    read('src/style.css'), read('src/index.html'), read('src/modules/rail-cards.js'), read('src/modules/entry.js'),
+    readAllCss(path.join(root, 'src/style.css')), read('src/index.html'), read('src/modules/rail-cards.js'), read('src/modules/entry.js'),
   ]);
   const sources = { 'src/style.css': css, 'src/index.html': html, 'src/modules/rail-cards.js': rail, 'src/modules/entry.js': entry };
   for (const [name, text] of Object.entries(sources)) {

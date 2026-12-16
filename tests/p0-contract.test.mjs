@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderMarkdown } from '../src/shared/markdown.js';
+import { readAllCss } from './helpers/source-bundle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
-const css = read('src/style.css');
+const css = readAllCss(path.join(root, 'src/style.css'));
 const indexHtml = read('src/index.html');
 const agentRun = read('src/modules/ai-agent-run.js');
 const agent = read('src/modules/ai-agent.js');
@@ -97,7 +98,7 @@ test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（�
   const links = read('src/modules/ai-links.js');
   const entry = read('src/modules/entry.js');
   const html = read('src/index.html');
-  const css = read('src/style.css');
+  const css = readAllCss(path.join(root, 'src/style.css'));
   // 断链只在池里标状态，绝不写 thread.scope
   assert.ok(!/pruneDroppedScope/.test(links), '强制踢出范围的旧逻辑已删除');
   assert.match(links, /status === 'disconnecting'\) \{[\s\S]{0,120}continue;/, '自己发起的断开不再闪红灯');
