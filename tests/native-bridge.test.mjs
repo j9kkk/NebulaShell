@@ -109,7 +109,7 @@ test('三层命名一致:shim ↔ Rust command ↔ 前端命令与菜单', async
   const [shim, lib, commandsRs, win32Rs, entry, spec] = await Promise.all([
     read('../src/nebula-shim.js'),
     read('../src-tauri/src/lib.rs'),
-    read('../src-tauri/src/commands.rs'),
+    read('../src-tauri/src/commands/app.rs'),
     read('../src-tauri/src/win32.rs'),
     read('../src/modules/entry.js'),
     read('../src/shared/menu-spec.js'),

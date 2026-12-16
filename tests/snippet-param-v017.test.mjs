@@ -282,6 +282,6 @@ test('静态契约:弹窗移除底部常驻 .small-note,标题栏挂 .nb-help-ti
   assert.ok(css.includes('.snippet-row.editing .s-param-toggle'));
   assert.ok(css.includes('.modal-snippet-add input[type="text"]'), '复选框不被输入框规则误伤');
 
-  const rs = await readFile(new URL('../src-tauri/src/config.rs', import.meta.url), 'utf8');
+  const rs = await readFile(new URL('../src-tauri/src/config/settings.rs', import.meta.url), 'utf8');
   assert.ok(rs.includes('"parameterized"'), '后端持久化保留 parameterized 布尔');
 });

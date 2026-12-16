@@ -194,12 +194,12 @@ test('#5 录像列表:右键走统一 #ctx-menu,静默态不摆操作按钮', ()
 });
 
 test('#5 后端命令:renameCast/deleteCast 已注册且带路径穿越与录制中护栏', () => {
-  const cmds = readSrc('../../src-tauri/src/commands.rs');
+  const cmds = readSrc('../../src-tauri/src/commands/logs.rs');
   assert.ok(cmds.includes('"sessionLog:renameCast"'));
   assert.ok(cmds.includes('"sessionLog:deleteCast"'));
   assert.ok(cmds.includes('该录像正在录制中，请先停止录制'));
   assert.ok(cmds.includes('cast_in_log_dir'));
-  const log = readSrc('../../src-tauri/src/session_log.rs');
+  const log = readSrc('../../src-tauri/src/session_log/cast.rs');
   assert.ok(log.includes('pub fn sanitize_cast_name'));
   assert.ok(log.includes('pub fn cast_in_log_dir'));
   assert.ok(log.includes('pub fn rename_cast'));
