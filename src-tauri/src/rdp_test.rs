@@ -500,7 +500,7 @@ fn encode_full_frame_covers_the_whole_desktop_in_rgb24() {
     use ironrdp_session::image::DecodedImage;
     // 新建的图像全 0：alpha 字节也是 0（服务端 32bpp 位图的常见情况）
     let image = DecodedImage::new(PixelFormat::RgbA32, 4, 3);
-    let bytes = crate::rdp::encode_full_frame(&image).expect("整帧");
+    let bytes = crate::rdp::encode_full_frame(&image, true).expect("整帧");
     let packet = decode_frame_packet(&bytes).expect("解回帧");
     assert_eq!(packet.kind, crate::rdp::FRAME_KIND_FULL);
     assert_eq!((packet.x, packet.y), (0, 0));
@@ -533,9 +533,82 @@ fn rgb24_frames_are_a_quarter_smaller_on_the_wire() {
         use ironrdp_session::image::DecodedImage;
         DecodedImage::new(PixelFormat::RgbA32, 32, 32)
     };
-    let bytes = crate::rdp::encode_full_frame(&image).expect("整帧");
+    let bytes = crate::rdp::encode_full_frame(&image, true).expect("整帧");
     let packet = decode_frame_packet(&bytes).expect("解回帧");
     assert_eq!(packet.pixels.len(), 32 * 32 * 3, "每像素 3 字节");
+}
+
+#[test]
+fn rgb24_mode_switch_selects_uncompressed_and_deflate_headers() {
+    // compress=false:前端没有 DecompressionStream,只能收到 v3 裸 RGB24。
+    let pixels = vec![7u8; 64 * 64 * 3];
+    let raw = crate::rdp::encode_frame_packet_rgb24_mode(0, 0, 0, 64, 64, 64, 64, &pixels, false);
+    let packet = decode_frame_packet(&raw).expect("解回帧");
+    assert_eq!(
+        packet.version,
+        crate::rdp::FRAME_VERSION_RGB24,
+        "compress=false 必须输出未压缩 v3 帧"
+    );
+    assert_eq!(packet.pixels.len(), pixels.len(), "裸帧像素原样");
+
+    // compress=true:同样的大帧应走 v4 deflate。
+    let packed = crate::rdp::encode_frame_packet_rgb24_mode(0, 0, 0, 64, 64, 64, 64, &pixels, true);
+    let packet = decode_frame_packet(&packed).expect("解回帧");
+    assert_eq!(
+        packet.version,
+        crate::rdp::FRAME_VERSION_RGB24_DEFLATE,
+        "compress=true 大帧应压缩成 v4"
+    );
+    assert!(packet.pixels.len() < pixels.len());
+}
+
+#[test]
+fn frame_out_compress_flag_reaches_dirty_frames() {
+    use ironrdp_graphics::image_processing::PixelFormat;
+    use ironrdp_pdu::geometry::InclusiveRectangle;
+    use ironrdp_session::image::DecodedImage;
+    use std::sync::Mutex;
+
+    let capture = |compress: bool| -> Vec<u8> {
+        let captured: std::sync::Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
+        let sink: crate::rdp::FrameSink = {
+            let captured = captured.clone();
+            std::sync::Arc::new(move |bytes| captured.lock().unwrap().push(bytes))
+        };
+        let image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let mut frames =
+            crate::rdp::FrameOut::new(Some(sink), compress, std::time::Duration::from_millis(0));
+        frames.merge(&InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 63,
+            bottom: 63,
+        });
+        frames.flush(&image, true);
+        let packets = captured.lock().unwrap();
+        assert_eq!(packets.len(), 1);
+        packets[0].clone()
+    };
+
+    let uncompressed = decode_frame_packet(&capture(false)).expect("解回帧");
+    assert_eq!(uncompressed.version, crate::rdp::FRAME_VERSION_RGB24);
+    let compressed = decode_frame_packet(&capture(true)).expect("解回帧");
+    assert_eq!(compressed.version, crate::rdp::FRAME_VERSION_RGB24_DEFLATE);
+}
+
+#[test]
+fn encode_full_frame_honours_the_compress_switch() {
+    use ironrdp_graphics::image_processing::PixelFormat;
+    use ironrdp_session::image::DecodedImage;
+
+    let image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+    let raw = crate::rdp::encode_full_frame(&image, false).expect("整帧");
+    let packet = decode_frame_packet(&raw).expect("解回帧");
+    assert_eq!(packet.version, crate::rdp::FRAME_VERSION_RGB24);
+    assert_eq!(packet.pixels.len(), 64 * 64 * 3);
+    let packed = crate::rdp::encode_full_frame(&image, true).expect("整帧");
+    let packet = decode_frame_packet(&packed).expect("解回帧");
+    assert_eq!(packet.version, crate::rdp::FRAME_VERSION_RGB24_DEFLATE);
 }
 
 #[test]

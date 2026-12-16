@@ -1002,18 +1002,21 @@ fn build_updater(
     Ok((updater, choice))
 }
 
-/// 当前活跃会话数(SSH 已建立 + RDP)与进行中传输数。
+/// 当前活跃会话数(SSH 已建立 + RDP + VNC)与进行中传输数。
 async fn live_counts(state: &AppState) -> (usize, usize) {
     let transfers = crate::active_transfer_count(&state.transfers.list());
-    let sessions = state.ssh.sessions.lock().await.len() + state.rdp.active_sessions();
+    let sessions = state.ssh.sessions.lock().await.len()
+        + state.rdp.active_sessions()
+        + state.vnc.active_sessions();
     (sessions, transfers)
 }
 
-/// 重启/安装前的落盘收尾:日志排空、RDP 断开、配置与会话历史写盘。
+/// 重启/安装前的落盘收尾:日志排空、RDP/VNC 断开、配置与会话历史写盘。
 /// 调用后不得再持有任何锁 —— `app.restart()` 会直接退出进程。
 pub async fn cleanup_before_exit(state: &AppState) {
     crate::stop_session_logs(state);
     state.rdp.disconnect_all().await;
+    state.vnc.disconnect_all().await;
     state.store.flush_now();
     state.ai_threads.flush_now();
 }
@@ -1252,6 +1255,33 @@ mod tests {
         assert_eq!(value["blocked"], json!(true));
         assert_eq!(value["sessions"], json!(2));
         assert_eq!(value["transfers"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn live_counts_and_cleanup_cover_active_vnc_sessions() {
+        let dir = std::env::temp_dir().join(format!("nb-updater-vnc-{}", uuid::Uuid::new_v4()));
+        let state = crate::commands::AppState::for_test(dir.clone());
+        assert_eq!(live_counts(&state).await, (0, 0), "空闲时无会话/传输");
+
+        let mut rx = state.vnc.install_test_session("vnc-guard").await;
+        assert_eq!(state.vnc.active_sessions(), 1);
+        let (sessions, transfers) = live_counts(&state).await;
+        assert_eq!(
+            (sessions, transfers),
+            (1, 0),
+            "活跃 VNC 会话必须计入升级/退出守卫的会话数"
+        );
+        assert!(
+            session_guard(false, transfers, sessions).is_some(),
+            "存在活跃 VNC 会话时升级重启必须先拦一道确认"
+        );
+
+        cleanup_before_exit(&state).await;
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::vnc::VncCommand::Disconnect)),
+            "退出清理必须向 VNC 会话发出断开指令"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

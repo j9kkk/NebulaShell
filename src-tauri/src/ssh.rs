@@ -889,6 +889,37 @@ impl SshService {
             .map(|s| s.epoch)
     }
 
+    /// 单测钩子：模拟「同 sessionId 被新一代连接接管」——只替换会话表里的代次，
+    /// 不触碰旧连接，用于确定性覆盖「协商期间 epoch 变更」的竞态窗口。
+    #[cfg(test)]
+    pub(crate) async fn replace_session_epoch_for_test(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> Option<u64> {
+        let mut sessions = self.sessions.lock().await;
+        let old = sessions.get(session_id)?.clone();
+        let old_epoch = old.epoch;
+        let fresh = Arc::new(Session {
+            handle: old.handle.clone(),
+            writer: old.writer.clone(),
+            resize_tx: old.resize_tx.clone(),
+            host: old.host.clone(),
+            kind: old.kind,
+            // 夹具是直连主机没有跳板;Handle 不可 Clone,测试钩子不带跳板句柄
+            jump_handles: Vec::new(),
+            alive: AtomicBool::new(old.alive.load(Ordering::Relaxed)),
+            read_only: AtomicBool::new(old.read_only.load(Ordering::Relaxed)),
+            epoch,
+            ping: tokio::sync::Mutex::new(None),
+            ping_disabled: AtomicBool::new(old.ping_disabled.load(Ordering::Relaxed)),
+            ping_release: tokio::sync::Mutex::new(()),
+            generation: old.generation.clone(),
+        });
+        sessions.insert(session_id.to_string(), fresh);
+        Some(old_epoch)
+    }
+
     /// 文件面板/传输任务使用的端点描述:代次 + 展示名 + 主机摘要。
     pub async fn session_endpoint(&self, session_id: &str) -> Option<crate::transfer::Endpoint> {
         let sessions = self.sessions.lock().await;
@@ -1807,13 +1838,19 @@ impl ExecChannel {
 
 impl SshService {
     /// 命中且代次仍一致的缓存通道;不一致(被重连/替换)视为未命中。
-    async fn cached_sftp(&self, session_id: &str) -> Option<Arc<russh_sftp::client::SftpSession>> {
-        let (cache, sessions) = tokio::join!(self.sftp_sessions.lock(), self.sessions.lock());
-        let (epoch, s) = cache.get(session_id)?;
+    pub(crate) async fn cached_sftp(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<russh_sftp::client::SftpSession>> {
+        // 统一锁顺序:先 `sessions` 后 `sftp_sessions`(与 open_sftp 的入缓存路径
+        // 和 disconnect 一致),绝不能用 join! 同时拿两把锁 —— 两处顺序相反会 AB-BA 死锁。
+        let sessions = self.sessions.lock().await;
         let current = sessions
             .get(session_id)
             .filter(|s| s.alive.load(Ordering::Relaxed))
             .map(|s| s.epoch)?;
+        let cache = self.sftp_sessions.lock().await;
+        let (epoch, s) = cache.get(session_id)?;
         (current == *epoch).then(|| s.clone())
     }
 
@@ -1877,13 +1914,26 @@ impl SshService {
         // 即报 "Timeout"。放宽到 30s,大文件并发分段下载(见 sftp::download)
         // 已保证单点慢不拖垮整体。
         sftp.set_timeout(30);
-        let mut cache = self.sftp_sessions.lock().await;
+        // 入缓存前校验代次:先拿 sessions 再拿 sftp_sessions(统一锁顺序)。
         // 协商期间连接被替换/断开:这条通道挂在废弃的 SSH 连接上,直接报错,
-        // 让调用方(及下一轮调用)重建,绝不入缓存。
-        if self.session_epoch(session_id).await != Some(epoch) {
-            let _ = sftp.close().await;
-            return Err("会话连接已变化,请重试".into());
-        }
+        // 让调用方(及下一轮调用)重建,绝不入缓存;关闭动作必须在释放全部锁之后。
+        let mut cache = {
+            let sessions = self.sessions.lock().await;
+            let current = sessions
+                .get(session_id)
+                .filter(|s| s.alive.load(Ordering::Relaxed))
+                .map(|s| s.epoch);
+            if current != Some(epoch) {
+                drop(sessions);
+                let _ = sftp.close().await;
+                return Err("会话连接已变化,请重试".into());
+            }
+            let cache = self.sftp_sessions.lock().await;
+            // sessions 先于 sftp_sessions 获取,drop 顺序随意;这里显式释放 sessions
+            // 避免持锁进入后续逻辑。
+            drop(sessions);
+            cache
+        };
         Ok(cache
             .entry(session_id.to_string())
             .and_modify(|(e, _)| *e = epoch)

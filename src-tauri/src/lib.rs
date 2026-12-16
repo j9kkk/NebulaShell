@@ -34,6 +34,10 @@ mod monitor_test;
 #[cfg(test)]
 mod rdp_test;
 #[cfg(test)]
+mod sftp_mock;
+#[cfg(test)]
+mod sftp_test;
+#[cfg(test)]
 mod signing_test;
 #[cfg(test)]
 mod ssh_test;
@@ -121,13 +125,14 @@ pub fn run() {
     let remote_targets = ssh::RemoteTargets::default();
     let ssh = Arc::new(ssh::SshService::new(store.clone(), remote_targets.clone()));
     let rdp = rdp::RdpService::new(store.clone(), ssh.clone());
-    let vnc = vnc::service(&store, &ssh);
+    let vnc = vnc::VncService::new(store.clone(), ssh.clone());
     let test_results: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let state = AppState {
         store: store.clone(),
         ssh: ssh.clone(),
         rdp: rdp.clone(),
+        vnc: vnc.clone(),
         forwards: forward::ForwardService::new(remote_targets),
         transfers: Arc::new(transfer::TransferManager::new(
             ssh.clone(),
@@ -197,10 +202,7 @@ pub fn run() {
                     .try_lock()
                     .ok()
                     .map(|m| m.len())
-                    .map(|n| {
-                        n + state.rdp.active_sessions()
-                            + vnc::service(&state.store, &state.ssh).active_sessions()
-                    });
+                    .map(|n| n + state.rdp.active_sessions() + state.vnc.active_sessions());
                 if should_block_close(force, transfers, sessions) {
                     api.prevent_close();
                     ai::emit_evt(
@@ -264,9 +266,7 @@ pub fn run() {
                     stop_session_logs(&state);
                     // RDP / VNC 会话没有 SSH 那样的优雅关闭路径,退出前统一发断开信号
                     tauri::async_runtime::block_on(state.rdp.disconnect_all());
-                    tauri::async_runtime::block_on(
-                        vnc::service(&state.store, &state.ssh).disconnect_all(),
-                    );
+                    tauri::async_runtime::block_on(state.vnc.disconnect_all());
                     state.store.flush_now();
                     // AI 会话历史独立文件:退出前无条件写一次,避免去抖窗口内丢失
                     state.ai_threads.flush_now();
