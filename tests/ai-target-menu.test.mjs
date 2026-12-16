@@ -129,7 +129,7 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
   return { linkMod, reviveStats };
 }
 
-async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false, defaultExecMode } = {}) {
+async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false, defaultExecMode, busy = false } = {}) {
   const state = {
     hosts,
     sessions: new Map(sessions.map((s) => [s.id, s])),
@@ -231,7 +231,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('renderAiMessage', () => {});
     this.setExport('scheduleThreadPersist', (t) => persistCalls.push(t));
     this.setExport('setAiBusy', () => {});
-    this.setExport('threadBusy', () => false);
+    this.setExport('threadBusy', () => !!busy);
     this.setExport('trimAiHistory', (h) => h);
   }, { context });
 
@@ -259,7 +259,6 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
       './ai-links.js': linkMod,
     },
   });
-  runNs.setAgentRunBridge(ai.namespace);
   await ai.link(() => {});
   await ai.evaluate();
   runNs.setAgentRunBridge(ai.namespace);
@@ -583,4 +582,47 @@ test('自动续连失败：对话流给出清晰的「重连 / 移出范围」�
   assert.deepEqual([...notice.actions].map((a) => a.label), ['重连', '移出范围']);
   assert.equal(turnCalls.length, 0, '失败不发起注定失败的工具请求');
   assert.deepEqual([...thread.scope], ['h1'], '失败不自动移出范围，交给用户决定');
+});
+
+test('忙态切换范围：发出 scope-next-turn 提示条（createAiNoticeElement 已正确导入）', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1'), host('h2', 'prod-b', '10.0.0.2', ['prod'])];
+  const links = [{ hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'ailink-h1' }];
+  const thread = { ...threadWith(['h1']), agentRun: { firstStepEl: null } };
+  const { run, noticeCalls } = await setup({ hosts, links, thread, busy: true });
+
+  await run.targetMenuHandlers().onConnectHost('h2');
+  const notice = noticeCalls.find((n) => n.kind === 'scope-next-turn');
+  assert.ok(notice, '忙态切范围必须发出 scope-next-turn 提示（不得 ReferenceError）');
+  assert.match(notice.text, /已调整主机范围为/);
+  assert.match(notice.text, /下一轮消息起生效/);
+  assert.equal(notice.level, 'info');
+  assert.ok(thread.agentRun.scopeChangeNoticeEl, '提示条挂到 thread.agentRun.scopeChangeNoticeEl');
+});
+
+test('不可达提示「移出范围」调用 resetScopeGuards：清授权/污点、full 降级并落盘', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1')];
+  const thread = {
+    ...threadWith(['h1']),
+    execMode: 'full',
+    allowlist: [{ pattern: 'uptime' }],
+    taint: ['/tmp/dump.sql'],
+    sendBlocked: 'taint',
+    history: [],
+  };
+  const { run, noticeCalls, persistCalls } = await setup({ hosts, thread, connectFails: true });
+
+  await run.runAgentSend(thread, { session: null }, { content: '查看负载', display: '查看负载', md: false });
+  const notice = noticeCalls.find((n) => n.kind === 'unreachable-hosts');
+  assert.ok(notice, '续连失败插入不可达提示条');
+  const action = notice.actions.find((a) => a.action === 'remove-scope-all');
+  assert.ok(action, '提示条提供 remove-scope-all 动作');
+  const row = { dataset: {}, __label: { textContent: '' }, querySelector: () => null };
+  await action.onClick({}, row);
+  assert.deepEqual([...thread.scope], [], '移出范围真实清空 scope');
+  assert.equal(thread.execMode, 'auto', 'full 档按全局默认降级');
+  assert.equal(thread.allowlist.length, 0, '旧授权清零');
+  assert.equal(thread.taint.length, 0, '污点清零');
+  assert.equal(thread.sendBlocked, null, '阻塞标记清零');
+  assert.ok(persistCalls.length > 0, '范围变化必须落盘');
+  assert.equal(row.__label.textContent, '已将 web-a 从本会话允许范围移除');
 });

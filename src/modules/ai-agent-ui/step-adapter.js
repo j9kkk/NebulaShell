@@ -467,6 +467,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         if (refs.card.querySelector('.ai-confirm, .ai-sudo') || (refs.card.__anchor && refs.card.__anchorKey != null)) {
           settleCard(refs, '');
         }
+        onGrow?.();
       } finally {
         releaseStep(refs);
       }

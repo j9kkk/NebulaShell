@@ -628,3 +628,19 @@ test('ai-composer: 空态占位语脱流契约 —— #ai-input 定位上下文 
   assert.match(narrowBefore.body, /overflow:\s*hidden/);
   assert.equal(narrowBefore.at > narrowAt, true, '窄档规则确实写在 @container 作用域内');
 });
+
+test('ai-composer: paste 纯文本走 insertComposerText 插入并触发 onInput（不抛 ReferenceError）', async () => {
+  const { composer, input, pop } = await setupComposer();
+  let inputCalls = 0;
+  composer.bindComposerEvents(input, { onInput: () => { inputCalls += 1; } });
+  let prevented = false;
+  input.listeners.get('paste')?.({
+    clipboardData: { getData: (type) => (type === 'text/plain' ? '粘贴的纯文本' : '') },
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true, '接管粘贴必须 preventDefault');
+  assert.equal(composer.getComposerText(input), '粘贴的纯文本', '纯文本必须真的插进编辑器');
+  assert.equal(inputCalls, 1, '粘贴后触发 onInput 刷新草稿');
+  assert.equal(pop.classList.contains('hidden'), true, '粘贴后收起候选浮层');
+  assert.equal(input.dataset.empty, '0');
+});

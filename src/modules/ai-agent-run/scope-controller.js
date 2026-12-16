@@ -7,7 +7,7 @@ import {
   threadExecMode, threadScope, toolSupportKey,
 } from '../../shared/ai-target-state.js';
 import {
-  closeTargetMenu, renderTargetMenu, updateModePicker, updateTargetBar,
+  closeTargetMenu, createAiNoticeElement, renderTargetMenu, updateModePicker, updateTargetBar,
 } from '../ai-agent-ui.js';
 import {
   getComposerChips, getComposerText, refreshComposerChipsScope, removeOutChips,
@@ -390,7 +390,7 @@ export async function applyScopeSelection(thread, nextScope) {
   }
   setThreadScope(thread, threadScope(thread, state.hosts), state.hosts, defaultExecModeOf(state.settings));
 }
-function resetScopeGuards(thread) {
+export function resetScopeGuards(thread) {
   if (!thread) return;
   clearTargetGrants(thread);
   thread.execMode = scopeChangeExecMode(thread.execMode, defaultExecModeOf(state.settings));

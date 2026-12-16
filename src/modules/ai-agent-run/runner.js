@@ -8,7 +8,7 @@ import { clearThreadLinks, getLinkState, reviveLink, unlinkHost } from '../ai-li
 import { readTerminalLines } from '../terminal.js';
 import { bridge } from './bridge.js';
 import {
-  addGrant, addTaint, refreshAgentHostBar, redrawTargetMenu, sudoCache,
+  addGrant, addTaint, refreshAgentHostBar, redrawTargetMenu, resetScopeGuards, sudoCache,
 } from './scope-controller.js';
 import { agentChat, EXEC_MODE_LABELS } from './chat.js';
 import {

@@ -146,7 +146,7 @@ class El {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
 
-async function setup(extra = {}, { api } = {}) {
+async function setup(extra = {}, { api, timerThrow = false, failCreate = null } = {}) {
   const container = new El('div');
   // 确认卡底部锚定槽：生产 index.html 常驻 #ai-confirm-anchor
   const anchor = new El('div');
@@ -155,15 +155,22 @@ async function setup(extra = {}, { api } = {}) {
   // 假报「运行中 N 秒」（1s setInterval 还在跑）。
   const timers = new Map();
   let timerSeq = 0;
+  const hooks = { failCreate };
   const doc = {
     activeElement: null,
-    createElement: (tag) => new El(tag),
+    createElement: (tag) => {
+      if (hooks.failCreate && hooks.failCreate(tag)) throw new Error('createElement failed');
+      return new El(tag);
+    },
     querySelector: () => null,
   };
   const context = vm.createContext({
     console,
     document: doc,
-    setInterval: (fn) => { timerSeq += 1; timers.set(timerSeq, fn); return timerSeq; },
+    setInterval: (fn) => {
+      if (timerThrow) throw new Error('setInterval failed');
+      timerSeq += 1; timers.set(timerSeq, fn); return timerSeq;
+    },
     clearInterval: (id) => { timers.delete(id); },
     setTimeout: (fn) => { void fn; return 0; },
     clearTimeout: () => {},
@@ -207,7 +214,7 @@ async function setup(extra = {}, { api } = {}) {
     mount: (node) => { tagNode?.(node); container.append(node); },
     ...adapterOpts,
   });
-  return { adapter, container, anchor, timers };
+  return { adapter, container, anchor, timers, hooks };
 }
 
 const step = (id) => ({ id, tool: 'exec', args: { cmd: 'sudo apt-get install -y nginx' }, status: 'running' });
@@ -258,6 +265,113 @@ test('step-adapter 异常 / 取消 / 中断路径必须清除 refs.timer（1s se
     adapter.stepEnd(s, res);
     assert.equal(timers.size, 0, `${id}: 收口后不得残留 refs.timer`);
   }
+});
+
+test('step-adapter: stepRun 内部异常（setInterval 抛错）也停表并摘停止按钮', async () => {
+  const { adapter, container, timers } = await setup({}, { timerThrow: true });
+  const s = step('s-run-throw');
+  adapter.stepStart(s);
+  assert.throws(() => adapter.stepRun(s, 'run-throw'), /setInterval failed/);
+  assert.equal(timers.size, 0, 'stepRun 内部异常后不得残留计时器');
+  assert.equal(stops(container), 0, '异常后不得留下死停止按钮');
+});
+
+test('step-adapter: stepEnd 内部异常（res 非法）仍清除 refs.timer', async () => {
+  const { adapter, timers } = await setup();
+  const s = step('s-end-throw');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-end-throw');
+  assert.equal(timers.size, 1);
+  assert.throws(() => adapter.stepEnd(s, null), '非法 res 会让 stepEnd 内部抛错');
+  assert.equal(timers.size, 0, 'stepEnd 回调异常后不得残留 1s setInterval');
+});
+
+test('step-adapter: 确认卡构造异常也回滚并清掉正在跑的 refs.timer', async () => {
+  const { adapter, container, timers, hooks } = await setup();
+  const s = step('s-card-throw');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-card-throw');
+  assert.equal(timers.size, 1);
+  assert.equal(stops(container), 1);
+  hooks.failCreate = (tag) => tag === 'div';
+  const decision = await adapter.requestConfirm({ step: s, tier: 'normal', cmd: s.args.cmd });
+  hooks.failCreate = null;
+  assert.equal(decision.decision, 'skip', '确认卡构造失败要回落到跳过而不是卡死回合');
+  assert.equal(timers.size, 0, '异常路径必须清掉运行中的 refs.timer');
+  assert.equal(stops(container), 0, '异常路径必须摘掉停止按钮');
+});
+
+test('step-adapter: 确认 / sudo 密码 / 批量卡的 signal.abort 中断路径清除全部 refs.timer', async () => {
+  const { adapter, timers } = await setup();
+
+  const s1 = step('s-sig-confirm');
+  adapter.stepStart(s1);
+  adapter.stepRun(s1, 'run-sig1');
+  const ac1 = new AbortController();
+  const p1 = adapter.requestConfirm({ step: s1, tier: 'normal', cmd: s1.args.cmd, signal: ac1.signal });
+  ac1.abort();
+  assert.equal(await p1, null, 'abort 时确认卡按已中止收束');
+  assert.equal(timers.size, 0, '确认卡 abort 后不得残留计时器');
+
+  const s2 = step('s-sig-sudo');
+  adapter.stepStart(s2);
+  adapter.stepRun(s2, 'run-sig2');
+  const ac2 = new AbortController();
+  const p2 = adapter.requestSudoPassword({ step: s2, host: 'web-a', signal: ac2.signal });
+  ac2.abort();
+  assert.equal(await p2, null, 'abort 时密码卡按已中止收束');
+  assert.equal(timers.size, 0, '密码卡 abort 后不得残留计时器');
+
+  const batch = ['sb1', 'sb2'].map((id) => step(id));
+  for (const b of batch) {
+    adapter.stepStart(b);
+    adapter.stepRun(b, 'run-' + b.id);
+  }
+  assert.equal(timers.size, 2);
+  const ac3 = new AbortController();
+  const p3 = adapter.requestBatchConfirm({ steps: batch, hosts: ['web-01', 'web-02'], cmd: 'uptime', signal: ac3.signal });
+  ac3.abort();
+  assert.equal((await p3).decision, 'abort', '批量卡 abort 记成 aborted 而不是 skip');
+  assert.equal(timers.size, 0, '批量卡 abort 后所有步骤的计时器都要清零');
+});
+
+test('step-adapter: 预中止 signal 的确认 / 密码 / 批量请求不收卡，直接停表收口', async () => {
+  const { adapter, container, timers } = await setup();
+  const aborted = () => { const ac = new AbortController(); ac.abort(); return ac.signal; };
+
+  const s1 = step('s-pre-confirm');
+  adapter.stepStart(s1);
+  adapter.stepRun(s1, 'run-pre1');
+  assert.equal(timers.size, 1);
+  assert.equal((await adapter.requestConfirm({ step: s1, tier: 'normal', cmd: s1.args.cmd, signal: aborted() })).decision, 'skip');
+  assert.equal(timers.size, 0, '预中止确认请求不得留着 1s 计时器');
+  assert.equal(stops(container), 0);
+
+  const s2 = step('s-pre-sudo');
+  adapter.stepStart(s2);
+  adapter.stepRun(s2, 'run-pre2');
+  assert.equal(await adapter.requestSudoPassword({ step: s2, host: 'web-a', signal: aborted() }), null);
+  assert.equal(timers.size, 0, '预中止密码请求不得留着 1s 计时器');
+
+  const batch = ['pb1', 'pb2'].map((id) => step(id));
+  for (const b of batch) {
+    adapter.stepStart(b);
+    adapter.stepRun(b, 'run-' + b.id);
+  }
+  assert.equal(timers.size, 2);
+  assert.equal((await adapter.requestBatchConfirm({ steps: batch, hosts: ['web-01', 'web-02'], cmd: 'uptime', signal: aborted() })).decision, 'skip');
+  assert.equal(timers.size, 0, '预中止批量请求不得留着任何计时器');
+});
+
+test('step-adapter: stepEnd 收口末尾触发 onGrow 重排（高度/滚底）', async () => {
+  let grows = 0;
+  const { adapter } = await setup({ onGrow: () => { grows += 1; } });
+  const s = step('s-grow');
+  adapter.stepStart(s);
+  adapter.stepRun(s, 'run-grow');
+  const before = grows;
+  adapter.stepEnd(s, { status: 'done', exitCode: 0, durationMs: 5 });
+  assert.equal(grows, before + 1, 'stepEnd 末尾必须调用 onGrow，否则末步展开/收起后不重排');
 });
 
 test('不再提供「已连续执行 N 步，是否继续」这张卡', async () => {

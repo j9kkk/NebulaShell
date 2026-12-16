@@ -1,6 +1,6 @@
 // AI 输入区门面：键盘导航、粘贴/IME/输入事件装配；草稿模型与三大浮层已拆到 ./ai-composer/*。
 import { $ } from './core.js';
-import { composerEl, isComposerComposing, setComposerComposing, syncComposerState } from './ai-composer/draft.js';
+import { composerEl, insertComposerText, isComposerComposing, setComposerComposing, syncComposerState } from './ai-composer/draft.js';
 import {
   mentionState, closeMentionPop, mentionPopMode, isMentionPopOpen, detectMentionAtCursor,
   detectPathAtCursor, detectSlashAtCursor, insertChipAtMention, applySlashTemplate, applySlashAction,
