@@ -17,7 +17,7 @@ use russh::server::{Auth, Msg as ServerMsg, Session as ServerSession};
 use russh::Channel as ServerChannel;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use vnc::Rect;
+use vnc::{Rect, VncError};
 
 use crate::config::Store;
 use crate::host_io;
@@ -27,7 +27,8 @@ use crate::remote_frame::{
 };
 use crate::ssh::{BoxStream, SetupHandles, SshService};
 use crate::vnc::{
-    validate_ard_credentials, FrameBuffer, VncEmitter, VncInputPayload, VncService, VncSettings,
+    map_vnc_error, validate_ard_credentials, AppleRfbVersionStream, FrameBuffer, VncEmitter,
+    VncInputPayload, VncService, VncSettings,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -140,10 +141,24 @@ async fn vnc_password_server_handshake<S>(io: &mut S, password: &str)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    io.write_all(b"RFB 003.008\n").await.unwrap();
+    vnc_password_server_handshake_with_version(io, b"RFB 003.008\n", password).await;
+}
+
+/// 按服务端自报版本串做 Type 2（VNC 密码）握手，并断言客户端回的是 3.8。
+async fn vnc_password_server_handshake_with_version<S>(
+    io: &mut S,
+    server_version: &[u8; 12],
+    password: &str,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    io.write_all(server_version).await.unwrap();
     let mut version = [0u8; 12];
     io.read_exact(&mut version).await.unwrap();
-    assert_eq!(&version, b"RFB 003.008\n");
+    assert_eq!(
+        &version, b"RFB 003.008\n",
+        "客户端必须回 3.8 握手，macOS 15+ 才接受 VNC 密码认证"
+    );
     io.write_all(&[1, 2]).await.unwrap(); // 只提供 VNC Auth
     let mut selected = [0u8; 1];
     io.read_exact(&mut selected).await.unwrap();
@@ -734,6 +749,162 @@ async fn vnc_password_type2_connects_and_streams_frame() {
     })
     .await
     .expect("Type 2 回环超时");
+}
+
+/// macOS 15+ 屏幕共享在「VNC 密码」模式仍自报 `RFB 003.889`：若原样喂给
+/// vnc-rs，它按 RFC 6143 兜底解析成 3.3 并回 `RFB 003.003`，服务端直接拒连。
+#[tokio::test]
+async fn vnc_password_apple_rfb_003_889_handshake_normalized_to_3_8() {
+    tokio::time::timeout(TIMEOUT, async {
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            vnc_password_server_handshake_with_version(&mut server_io, APPLE_VERSION, "vncpw")
+                .await;
+            server_init(&mut server_io, 800, 600, "mac-apple-vnc").await;
+            read_client_setup(&mut server_io, 3).await;
+            drain_until_eof(&mut server_io).await;
+        });
+
+        let service = test_service();
+        let events = Events::default();
+        let frames = Frames::default();
+        let host = json!({
+            "id": "host-apple-type2",
+            "host": "192.168.1.12",
+            "protocol": "vnc",
+            "vncAuth": "vnc-password",
+            "password": "vncpw",
+        });
+        let result = start_test_session(
+            &service,
+            host,
+            "vnc-apple-type2-1",
+            Box::new(client_io),
+            events.emitter(),
+            Some(&frames),
+            true,
+        )
+        .await
+        .expect("macOS 003.889 + VNC 密码握手应成功");
+        assert_eq!(result["width"], json!(800));
+        assert_eq!(result["height"], json!(600));
+        assert_eq!(result["desktopName"], json!("mac-apple-vnc"));
+        assert_eq!(result["authMode"], json!("vnc-password"));
+
+        service.disconnect("vnc-apple-type2-1").await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("003.889 Type 2 回环超时");
+}
+
+// ───────────────── RFB 版本串流包装器 / ARD 拒认错误映射 ─────────────────
+
+/// 经 `AppleRfbVersionStream` 读取 mock 服务端按 `server_chunk` 字节分片写入的
+/// `payload`，调用方每次最多读 `client_chunk` 字节，返回读到的全部字节。
+async fn read_through_version_stream(
+    payload: &[u8],
+    normalize: bool,
+    server_chunk: usize,
+    client_chunk: usize,
+) -> Vec<u8> {
+    let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+    let payload = payload.to_vec();
+    let server = tokio::spawn(async move {
+        for chunk in payload.chunks(server_chunk) {
+            server_io.write_all(chunk).await.unwrap();
+            server_io.flush().await.unwrap();
+        }
+    });
+    let mut stream = AppleRfbVersionStream::new(client_io, normalize);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; client_chunk];
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    server.await.unwrap();
+    out
+}
+
+#[tokio::test]
+async fn apple_rfb_version_stream_normalizes_003_889_with_short_reads() {
+    let mut payload = APPLE_VERSION.to_vec();
+    payload.extend_from_slice(b"REST-OF-HANDSHAKE");
+    let mut expected = b"RFB 003.008\n".to_vec();
+    expected.extend_from_slice(b"REST-OF-HANDSHAKE");
+
+    // 3 字节分片到达 + 调用方每次只读 1 字节：首 12 字节归一，后续字节原样透传
+    let out = read_through_version_stream(&payload, true, 3, 1).await;
+    assert_eq!(out, expected);
+
+    // 整段一次到达 + 大缓冲读取，结果一致
+    let out = read_through_version_stream(&payload, true, payload.len(), 4096).await;
+    assert_eq!(out, expected);
+}
+
+#[tokio::test]
+async fn apple_rfb_version_stream_passes_through_other_versions_and_ard_mode() {
+    for version in [&b"RFB 003.008\n"[..], b"RFB 003.003\n", b"RFB 003.007\n"] {
+        let mut payload = version.to_vec();
+        payload.extend_from_slice(b"TAIL");
+        let out = read_through_version_stream(&payload, true, 5, 3).await;
+        assert_eq!(out, payload, "非 003.889 版本串必须原样透传");
+    }
+
+    // ARD 模式（normalize=false）：003.889 也不替换，交给 vnc-rs 自己识别
+    let mut payload = APPLE_VERSION.to_vec();
+    payload.extend_from_slice(b"TAIL");
+    let out = read_through_version_stream(&payload, false, 4, 2).await;
+    assert_eq!(out, payload, "ARD 模式必须原样透传 RFB 003.889");
+}
+
+#[tokio::test]
+async fn apple_rfb_version_stream_passes_through_truncated_eof() {
+    // 服务端不足 12 字节就断开：已读部分原样放出，不吞字节也不误归一
+    let out = read_through_version_stream(b"RFB 003", true, 2, 4).await;
+    assert_eq!(out, b"RFB 003");
+}
+
+#[test]
+fn ard_auth_failed_reason_maps_to_chinese_troubleshooting() {
+    let msg = map_vnc_error(VncError::ArdAuthFailed(
+        "Authentication or authorization failure".to_string(),
+    ));
+    assert!(
+        msg.contains("ARD 认证失败: Authentication or authorization failure"),
+        "必须保留服务端原始原因: {msg}"
+    );
+    assert!(
+        msg.contains("whoami"),
+        "应提示用 whoami 核对短用户名: {msg}"
+    );
+    assert!(
+        msg.contains("系统登录密码"),
+        "应提示核对系统登录密码: {msg}"
+    );
+    assert!(
+        msg.contains("系统设置 → 通用 → 共享"),
+        "应提示共享设置路径: {msg}"
+    );
+    assert!(msg.contains("屏幕共享"), "应提示开启屏幕共享并授权: {msg}");
+    assert!(
+        msg.contains("VNC 密码"),
+        "应提示独立 VNC 密码改选「VNC 密码」模式: {msg}"
+    );
+
+    // 命中判定不区分大小写
+    let lower = map_vnc_error(VncError::ArdAuthFailed(
+        "authentication or authorization failure".to_string(),
+    ));
+    assert!(lower.contains("whoami"), "小写原因也要附中文排障指引");
+
+    // 其它原因保持原文案，不误附指引
+    let other = map_vnc_error(VncError::ArdAuthFailed("connection closed".to_string()));
+    assert_eq!(other, "ARD 认证失败: connection closed");
 }
 
 /// ZRLE 的「一个连接一条 zlib 流」语义：每个 rect 前有 4 字节长度前缀，
