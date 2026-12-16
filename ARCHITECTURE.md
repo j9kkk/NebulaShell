@@ -11,8 +11,8 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 | 路径 | 职责 |
 |---|---|
-| `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在） |
-| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / settings / monitor / snippets / keymap / theme 等；`entry.js` 为薄装配门面（真实实现位于 `entry/` 子目录），`core.js` 为门面（状态/基础工具位于 `core/` 子目录） |
+| `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在）；`style.css` 为 46 行 `@import` 入口，43 个域 partial 在 `src/styles/*.css`（单测 `readAllCss` 按入口顺序拼接） |
+| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / transfer / rdp / vnc / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/` 子目录） |
 | `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars、host-util 等），可被前端模块与单测直接 import |
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
@@ -189,6 +189,24 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `entry/command-registry.js` / `context-menus.js`，`interaction-ux` / `updater` /
    `menu-conventions` / `palette-match` 不再对 `entry.js` 做函数体正则切片；其余源码断言
    指向各自新子模块（全量 `npm run test:unit` 1,191/1,191 通过）。
+
+12. **`monitor/`、`settings/` 目录模块（Batch 3C-1 已完成）**：`src/modules/monitor.js`（1,962 行）
+   拆为 21 行薄门面 + `monitor/{format,store,charts,cards,l2,drawer}.js`（最大 `charts.js` 550 行）：
+   `format.js` 数值/时间格式化与 spark/latClass；`store.js` 三层时序桶、多主机聚合与
+   `monitorDotHosts` 轻量摘要；`charts.js` 时间对齐/保极值降采样 `buildSmoothPath`、SVG 几何、
+   L1/L2 rAF 合帧悬停与二分定位（`seriesSnapshots`/悬停态封装于此）；`cards.js` L1 迷你波形卡与
+   主机卡 HTML + `renderL1` 装配；`l2.js` 诊断卡、L2 折线图（`renderTrendCharts`/`plotTimeSeries`/
+   时间轴）与顶栏主机快切；`drawer.js` `renderMonitorDrawer` 路由（Batch 0B 隐藏态早退 +
+   `#rp-mon-dot` 轻量同步 + 悬停清场）、空态/红点/交互与 `renderMonitorBar` 底栏遥测。
+   `src/modules/settings.js`（1,223 行）拆为 275 行门面 + `settings/{keymap-ui,term-draft,term-font,term-theme}.js`
+   （最大 `term-theme.js` 517 行）：`keymap-ui.js` 快捷键录制/冲突检测/冲突表与保存；`term-draft.js`
+   草稿态与派生助手（`termDraft`/`savedTerminal`/`draftColors`/`mark*Dirty`）；`term-font.js` 字体/字号
+   实时预览与套用（由 `term-theme.js` 拆出以满足 ≤600 行）；`term-theme.js` 应用外观/实时预览/
+   10 套预设/16 色编辑器/导入导出。全部子文件 ≤ 600 行，依赖单向（`monitor.js`/`settings.js` 只做
+   re-export；原 `settings` 门面与 `l2` 需要的回滚/重绘用 `configureKeymapUI` / `bindMonitorRedraw`
+   在模块初始化注入回调消环）。`tests/monitor.test.mjs` 改用 `vm-module-loader` 递归加载真实子模块；
+   `settings-general-ai-default` / `terminal-settings-v017` 静态契约改为对门面 + `settings/*.js`
+   源码合集断言（断言一条不弱化）。前端全量门禁 1,192/1,192 通过。
 
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 

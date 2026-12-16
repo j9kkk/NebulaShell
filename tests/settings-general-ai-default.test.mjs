@@ -15,7 +15,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
 const html = read('src/index.html');
-const settings = read('src/modules/settings.js');
+// settings.js 已拆为薄门面 + settings/ 子模块:静态契约对门面与全部子模块源码合集生效。
+const settings = [
+  read('src/modules/settings.js'),
+  ...fs.readdirSync(path.join(root, 'src/modules/settings'))
+    .filter((f) => f.endsWith('.js'))
+    .sort()
+    .map((f) => read(`src/modules/settings/${f}`)),
+].join('\n');
 const ai = read('src/modules/ai.js');
 const agentRun = read('src/modules/ai-agent-run.js');
 const css = readAllCss(path.join(root, 'src/style.css'));

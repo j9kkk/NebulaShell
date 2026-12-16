@@ -3,7 +3,7 @@
 // 字号越界钳制与隐藏开关不顶动弹窗外壳。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { readAllCss } from './helpers/source-bundle.mjs';
 import {
   DEFAULT_TERM_FONT_FAMILY,
@@ -17,6 +17,16 @@ import {
 } from '../src/modules/theme.js';
 
 const read = (rel) => readFile(new URL(rel, import.meta.url), 'utf8');
+// settings.js 已拆为薄门面 + settings/ 子模块:逐文件列表 + 合集,静态契约不因拆分漏检。
+const readSettingsFiles = async () => {
+  const dir = new URL('../src/modules/settings/', import.meta.url);
+  const subs = (await readdir(dir)).filter((n) => n.endsWith('.js')).sort();
+  return [
+    await read('../src/modules/settings.js'),
+    ...(await Promise.all(subs.map((n) => readFile(new URL(`../src/modules/settings/${n}`, import.meta.url), 'utf8')))),
+  ];
+};
+const readSettingsBundle = async () => (await readSettingsFiles()).join('\n');
 
 test('默认终端字号 12、默认等宽栈由 theme.js 单一常量导出', () => {
   assert.equal(DEFAULT_TERM_FONT_SIZE, 12);
@@ -44,7 +54,7 @@ test('clampTermFontSize 把越界/非法字号收敛到 [10,20],空值回落 12'
 
 test('默认字体栈/字号不再在设置、终端、回放器、HTML 里各硬写一份', async () => {
   const files = [
-    await read('../src/modules/settings.js'),
+    ...(await readSettingsFiles()),
     await read('../src/modules/terminal.js'),
     await read('../src/modules/cast-player.js'),
   ];
@@ -98,7 +108,7 @@ test('#6 开关隐藏 checkbox 锁在开关盒内,设置弹窗外壳禁止程序
 });
 
 test('settings.js 预览字号走钳制、字体/字号实时套到终端,取消时恢复已保存字体', async () => {
-  const src = await read('../src/modules/settings.js');
+  const src = await readSettingsBundle();
   assert.match(src, /screen\.style\.fontSize = size \+ 'px'/);
   assert.match(src, /screen\.style\.fontFamily = termFontStack\(family\)/);
   assert.match(src, /if \(!stack \|\| stack === DEFAULT_TERM_FONT_FAMILY\) return '系统默认等宽'/);
