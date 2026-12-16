@@ -3928,3 +3928,76 @@ test('历史回放用户消息时间戳：保留原始 entry.at 且 CSS 令其�
   assert.match(hits[0], /flex:\s*0 0 auto;/, '不吃 flex:1 spare space，紧跟「我」头像');
   assert.match(hits[0], /text-align:\s*right;/, '折行时仍靠右');
 });
+
+test('实时 endAiTurn：mountAgentStep 后中止占位气泡清场，已达步骤折进折叠区且不留空壳', async () => {
+  const { ai, state, doc } = await setup();
+  const th = ai.createAiThread({ title: '中止收口' });
+  state.activeThreadId = th.id;
+  const token = ai.beginAiTurn(th);
+  const step = doc.createElement('div');
+  step.className = 'ai-step';
+  step.dataset.tool = 'exec';
+  step.dataset.status = 'aborted';
+  ai.mountAgentStep(th, step);
+  const placeholder = ai.renderAiMessage('assistant', '（已停止生成）', { thread: th });
+  placeholder.dataset.responseState = 'aborted';
+  const live = th.containerEl.querySelector('.ai-live-steps');
+  assert.ok(live, '执行中过程视窗已挂载');
+
+  ai.endAiTurn(th, token);
+
+  const group = th.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(group, '回合容器仍在');
+  assert.equal(group.dataset.state, 'done');
+  assert.equal(group.querySelector('.ai-live-steps'), null, '执行中视窗已收口，不再停在「正在执行」');
+  assert.equal(group.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'assistant').length, 0,
+    '占位气泡已清场，不留空壳 assistant 气泡');
+  assert.equal(group.querySelector('.ai-turn-conclusion'), null, '占位文本不当结论气泡');
+  const foldBody = group.querySelector('.ai-turn-fold-body');
+  assert.ok(foldBody && foldBody.hidden === true, '过程折进默认收起的折叠区');
+  assert.equal(foldBody.querySelectorAll('.ai-step').length, 1, '已执行步骤保留在折叠区');
+  assert.equal(foldBody.querySelectorAll('.ai-live-note').length, 0, '「（已停止生成）」不得降级成过程说明行');
+
+  // 无过程步骤时保持原样：占位气泡照常早退可见，不生成折叠区
+  const th2 = ai.createAiThread({ title: '纯中止' });
+  state.activeThreadId = th2.id;
+  const token2 = ai.beginAiTurn(th2);
+  const only = ai.renderAiMessage('assistant', '（已停止生成）', { thread: th2 });
+  only.dataset.responseState = 'aborted';
+  ai.endAiTurn(th2, token2);
+  const g2 = th2.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(g2, '无过程时回合组保留');
+  assert.equal(g2.dataset.state, 'done');
+  assert.ok(g2.contains(only), '无过程时占位气泡原样保留');
+  assert.equal(g2.querySelector('.ai-turn-fold-body'), null, '无过程不生成折叠区');
+});
+
+test('历史回放：turnDurationMs 为 null/空串时折叠头回退「已执行 N 步」，不误显「工作了 1 秒」', async () => {
+  const { ai, state } = await setup();
+  const t = new Date(2026, 0, 5, 11, 0, 0).getTime();
+  const th = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '查一下负载', mentions: [], chips: [], at: t },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t + 500 },
+    { kind: 'message', role: 'assistant', text: '负载偏高', agentTurn: true, turnDurationMs: null, at: t + 1000 },
+  ]);
+  const group = th.containerEl.children.find((c) => c.className === 'ai-turn-group');
+  assert.ok(group, '回放生成回合容器');
+  const label = group.querySelector('.ai-turn-fold-label');
+  assert.equal(label.textContent, '已执行 1 步', 'turnDurationMs:null 经 Number(null)===0 误显「工作了 1 秒」的回归已堵');
+  assert.equal(group.querySelector('.ai-msg[data-role="assistant"]').querySelector('.ai-body').textContent, '负载偏高');
+
+  // 空串同样视为无有效耗时；有真实耗时仍按耗时展示
+  const th2 = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '再看一次', mentions: [], chips: [], at: t },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t + 500 },
+    { kind: 'message', role: 'assistant', text: '正常', agentTurn: true, turnDurationMs: '', at: t + 1000 },
+  ]);
+  assert.equal(th2.containerEl.querySelector('.ai-turn-fold-label').textContent, '已执行 1 步', '空串不误判为 0ms');
+
+  const th3 = replayThread(ai, state, [
+    { kind: 'message', role: 'user', text: '第三次', mentions: [], chips: [], at: t },
+    { kind: 'tool', name: 'exec', command: 'uptime', status: 'ok', exitCode: 0, at: t + 500 },
+    { kind: 'message', role: 'assistant', text: '好了', agentTurn: true, turnDurationMs: 12000, at: t + 12000 },
+  ]);
+  assert.equal(th3.containerEl.querySelector('.ai-turn-fold-label').textContent, '工作了 12 秒', '有效耗时照常展示');
+});

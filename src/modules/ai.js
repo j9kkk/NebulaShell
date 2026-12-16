@@ -1190,14 +1190,25 @@ export function endAiTurn(thread, token) {
     paintTurnMeta(group);
     return;
   }
-  const conclusion = keep ? (keep.querySelector('.ai-body')?.textContent || '').trim() : '';
-  if (keep && /^（(已停止生成|AI 未返回内容)）$/.test(conclusion)) {
-    group.dataset.state = 'done';
-    paintTurnMeta(group);
-    return;
-  }
 
   const liveShell = [...group.children].find((n) => n.classList?.contains('ai-live-steps')) || null;
+  let conclusion = keep ? (keep.querySelector('.ai-body')?.textContent || '').trim() : '';
+  let placeholderBubble = null;
+  if (keep && /^（(已停止生成|AI 未返回内容)）$/.test(conclusion)) {
+    // 占位气泡（停止/空返）不是结论：无过程步骤时保留占位早退；
+    // 已执行过程在 .ai-live-steps / 过程行里时必须清场占用气泡，把过程正常折进折叠区。
+    const hasProcess = !!liveShell || [...group.children].some((n) => n !== keep
+      && (n.classList?.contains('ai-step') || n.classList?.contains('ai-live-note')));
+    if (!hasProcess) {
+      group.dataset.state = 'done';
+      paintTurnMeta(group);
+      return;
+    }
+    placeholderBubble = keep;
+    keep = null;
+    conclusion = '';
+  }
+
   const liveList = liveShell?.__list || liveShell?.querySelector?.('.ai-step-list') || null;
   const pinned = [...group.children].filter((n) => n !== keep && n.classList?.contains('ai-notice'));
   const otherChildren = [...group.children].filter((n) => n !== keep
@@ -1212,6 +1223,14 @@ export function endAiTurn(thread, token) {
   };
   const extra = [];
   for (const n of otherChildren) {
+    if (n === placeholderBubble) {
+      // 占位气泡清场：只保留其中可能存在的思考片段，不把「（已停止生成）」当说明行。
+      const thinkBox = n.querySelector?.('.ai-thinking');
+      const pThink = (thinkBox?.querySelector('.ai-thinking-text')?.textContent || '').trim();
+      if (pThink) extra.push(createThinkingItem({ text: pThink, durationMs: thinkDuration(thinkBox) }));
+      n.remove?.();
+      continue;
+    }
     if (n.classList?.contains('ai-msg') && n.dataset?.role === 'assistant') {
       // 兜底清场：中间助手气泡不再留在时间线，思考/正文转为过程行
       const thinkBox = n.querySelector('.ai-thinking');
@@ -1593,7 +1612,9 @@ function buildHistoryTurnGroup(thread, entries, pendingSteps, container) {
   group.dataset.hasTools = hasTimeline ? 'true' : 'false';
   // 作用域 / 整轮耗时挂在收口那条助手消息上；断连回放末尾只剩步骤时向前找最近一条带元信息的。
   const scopeSource = [...entries].reverse().find((e) => e && e.scopeText) || last;
-  const durSource = [...entries].reverse().find((e) => e && e.turnDurationMs != null) || last;
+  // 无有效回合耗时（缺失/ null / 空串）→ 传 null，让折叠头回退「已执行 N 步」；
+  // 不能回退到 last：last.turnDurationMs === null 会被 Number(null) === 0 误显「工作了 1 秒」。
+  const durSource = [...entries].reverse().find((e) => e && e.turnDurationMs != null && e.turnDurationMs !== '') || null;
   if (scopeSource.scopeText) {
     setTurnScopeOnGroup(group, {
       text: scopeSource.scopeText,
@@ -1604,9 +1625,9 @@ function buildHistoryTurnGroup(thread, entries, pendingSteps, container) {
     });
   }
   if (hasTimeline) {
-    const dur = Number(durSource.turnDurationMs);
+    const dur = durSource ? Number(durSource.turnDurationMs) : NaN;
     const { head, body } = buildTurnFoldFragment({
-      durationMs: Number.isFinite(dur) ? dur : null,
+      durationMs: durSource && Number.isFinite(dur) ? dur : null,
       time: last.at ? fmtClock(last.at) : '',
       steps: pendingSteps,
       hostCount: historyScopeHostCount(scopeSource, pendingSteps),
