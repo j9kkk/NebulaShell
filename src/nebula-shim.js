@@ -5,13 +5,24 @@
   const tauri = window.__TAURI__;
   if (!tauri) return;
   const map = (c) => String(c).replace(/:/g, '__');
+  // 主文档凭据:原生响应钩子注入到 <head> 的 meta(先于任何脚本)。缺失时不带 pageNonce,
+  // 由原生侧对 AiLink 做有界失败;其他通道不依赖它。
+  const pageNonce = () => {
+    const meta = document.querySelector('meta[name="nebula-page-nonce"]');
+    const value = meta && meta.getAttribute('content');
+    return value ? value : null;
+  };
   window.__NB_E2E__ = true;
   window.nebula = {
-    invoke: (channel, payload) =>
-      tauri.core.invoke('nebula_invoke', {
+    invoke: (channel, payload) => {
+      const args = {
         channel: map(channel),
         payload: payload === undefined ? null : payload,
-      }),
+      };
+      const nonce = pageNonce();
+      if (nonce) args.pageNonce = nonce;
+      return tauri.core.invoke('nebula_invoke', args);
+    },
     // 仅测试模式:主窗口跟随所有 Space 并聚焦(e2e 可见性预检用)
     testPinWindow: () => tauri.core.invoke('nebula_test_pin_window'),
     // 还原并前置全部窗口:系统 arrangeInFront: 不会把最小化到 Dock 的窗口拉回来,

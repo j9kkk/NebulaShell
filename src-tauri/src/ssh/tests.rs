@@ -11,7 +11,6 @@ mod lifecycle_tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
-    use tokio::sync::Mutex as AsyncMutex;
 
     type ForwardRequests = Arc<std::sync::Mutex<Vec<(bool, String, u32)>>>;
 
@@ -79,12 +78,13 @@ mod lifecycle_tests {
         assert!(handle.authenticate_none("test").await.unwrap());
         server.await.unwrap().unwrap();
         Arc::new(Session {
-            handle: Arc::new(AsyncMutex::new(handle)),
+            handle: Arc::new(tokio::sync::RwLock::new(handle)),
             writer: tokio::sync::mpsc::unbounded_channel().0,
             resize_tx: tokio::sync::mpsc::unbounded_channel().0,
             host: json!({"id": "host"}),
             kind: SessionKind::Terminal,
             jump_handles: Vec::new(),
+            transport: None,
             alive: AtomicBool::new(true),
             read_only: AtomicBool::new(false),
             epoch: next_epoch(),
@@ -92,6 +92,7 @@ mod lifecycle_tests {
             ping_disabled: AtomicBool::new(false),
             ping_release: tokio::sync::Mutex::new(()),
             generation: Arc::new(PendingConnection::default()),
+            page: None,
         })
     }
 

@@ -3,6 +3,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "NebulaShell 星云终端",
         "width": 1280,
         "height": 820,

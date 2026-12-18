@@ -10,16 +10,18 @@
 // - probe.rs       PingChannel、配额让路、延迟探活与 cwd 探测;
 // - tests.rs       lifecycle_tests 内联单测;
 // - tests_probe/   session_kind_tests 内联单测(fixtures.rs mock sshd + kind/probe/quota 三组用例)。
+mod auth;
 mod connect;
 mod exec;
 mod handler;
+mod page;
 mod probe;
 mod session;
 mod sftp_pool;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_probe;
+pub(crate) mod tests_probe;
 
 #[cfg(test)]
 pub(crate) use exec::take_utf8;
@@ -30,6 +32,8 @@ pub use handler::{
     AsyncReadWrite, BoxStream, FpMismatch, HandlerError, RemoteForward, RemoteTargets, SshHandler,
     EXEC_TIMEOUT_MSG, OPEN_CHANNEL_TIMEOUT_MSG,
 };
+pub use page::{PageAuth, PageBinding};
+pub(crate) use page::{RevokedPageConn, PAGE_AUTH_REQUIRED_MSG, PAGE_STALE_MSG};
 pub use probe::{PingChannel, PING_ECHO_CMD};
 #[cfg(test)]
 pub(crate) use session::pump_exit_reason;
@@ -38,35 +42,159 @@ pub use session::{Session, SessionKind};
 use russh::client::Handle;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::session_meta::Endpoint;
 
-use session::PendingConnection;
+use session::{PendingConnection, PendingGuard};
 
-// Dropping a setup future must close every already-open transport: russh Handle::drop
-// does not disconnect. This guard also covers errors midway through a jump chain.
-#[derive(Default)]
-pub struct SetupHandles(pub Vec<Handle<SshHandler>>);
-impl SetupHandles {
-    pub fn take(&mut self) -> Vec<Handle<SshHandler>> {
-        std::mem::take(&mut self.0)
+/// 建连总预算(含跳板链:每跳握手+认证+直连,末跳再开 PTY/shell)。
+/// 没有它,一条对端只接 TCP 不做握手的连接会把建连 IPC 永久挂住,
+/// 后续同一 sessionId 的重连也拿不到结果。
+pub const CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// 关闭路径等 `handle` 读写锁的上限:关闭要读锁,转发要写锁。转发请求本身另有
+/// `FORWARD_REQUEST_TIMEOUT`,这里防的是「某人把锁攥死」。
+pub const HANDLE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// 建连超时文案(与前端取消区分:它不是用户取消)。
+pub const CONNECT_TIMEOUT_MSG: &str = "连接超时";
+/// 打开 session 通道等待服务端确认的上限。超时意味着「请求已在途、确认可能迟到」,
+/// 必须终止该代 transport(见 exec::open_session_channel)。
+pub const OPEN_CHANNEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// `tcpip_forward` 需要 `&mut Handle`(持写锁),必须有界,否则关闭路径会排在它后面。
+pub const FORWARD_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 发完 SSH_MSG_DISCONNECT 后等对方收尾的上限。
+pub const TRANSPORT_DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// 断开时「优雅收尾(发 DISCONNECT)」的**整段**预算:拿不到 Handle 锁(有转发
+/// 请求正持写锁)或对端不回应时不再等,直接落到 fd 强制关闭。
+/// 必须明显小于「断开要有界返回」的体感上限,否则一次被占死的写锁就会把断开放慢。
+pub const GRACEFUL_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+/// SFTP 协商总预算(等协商锁 + 开通道 + 子系统 + SFTP 握手)。
+pub const SFTP_NEGOTIATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// SFTP 会话 close 的等待上限。
+pub const SFTP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// `exec_open`(流式通道:开通道 + exec 请求 + stdin + EOF)的默认总预算。
+pub const EXEC_OPEN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 自建 TCP 的 fd 副本强关器。
+///
+/// 关闭路径不能只依赖 `russh::client::Handle`:
+/// - `tcpip_forward` 需要写锁,别人把写锁攥住时关闭连 `read()` 都拿不到;
+/// - `Handle::drop` 什么都不做,`disconnect()` 只是「发一条消息再等」,对端不理就干等。
+///
+/// `shutdown(Both)` 只作用于 fd:不需要任何锁、不 await,写锁被占死/对端装死时
+/// 也能立刻让对端看到连接关闭。这是「断开有界返回且 TCP 归零」唯一可靠的手段。
+pub struct TransportKiller {
+    socket: std::net::TcpStream,
+    killed: std::sync::atomic::AtomicBool,
+}
+
+impl TransportKiller {
+    /// 把一条已连接的 tokio socket 拆成「连接本体」+「它的 fd 副本」。
+    /// 两个 fd 指向同一个 TCP 连接:副本上 shutdown 等于关掉这条连接。
+    fn duplicate_of(
+        sock: tokio::net::TcpStream,
+    ) -> std::io::Result<(tokio::net::TcpStream, TransportKiller)> {
+        let std_sock = sock.into_std()?;
+        let dup = std_sock.try_clone()?;
+        Ok((
+            tokio::net::TcpStream::from_std(std_sock)?,
+            TransportKiller {
+                socket: dup,
+                killed: std::sync::atomic::AtomicBool::new(false),
+            },
+        ))
+    }
+
+    /// 同步强关。幂等:重复调用只生效一次。
+    pub fn kill(&self) {
+        if !self.killed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
+
+impl Drop for TransportKiller {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// 建连过程中已建立的跳板/主连接句柄。
+///
+/// 每个句柄连同它那条自建 TCP 的强关器一起持有:Drop 时先同步 `shutdown` 全部
+/// 连接(不等对端、不需要锁),再用**逐跳有界**的 DISCONNECT 收尾。
+/// 以前这里是串行无超时 `disconnect()`:`tcpip_forward` 卡住或对端不回应时,
+/// 整个 Drop 会一直挂住,连接也就一直活着。
+#[derive(Default)]
+pub struct SetupHandles(pub Vec<SetupHop>);
+pub struct SetupHop {
+    handle: Handle<SshHandler>,
+    killer: Option<TransportKiller>,
+}
+
+impl SetupHandles {
+    pub fn push(&mut self, handle: Handle<SshHandler>, killer: Option<TransportKiller>) {
+        self.0.push(SetupHop { handle, killer });
+    }
+
+    /// 最近一跳的句柄(在它上面开 direct-tcpip 通道)。
+    pub fn last_mut(&mut self) -> &mut Handle<SshHandler> {
+        &mut self.0.last_mut().expect("setup 里至少已有一跳").handle
+    }
+
+    /// 拆成「主连接句柄、跳板句柄、整条链路的强关器」。
+    ///
+    /// 链路上只有第一跳自建了 TCP socket,其余跳都是它之上的 direct-tcpip 通道,
+    /// 因此整条链只有一个强关器;把它交给 Session,断开时才不受句柄锁影响。
+    pub fn into_session_parts(
+        mut self,
+    ) -> (
+        Handle<SshHandler>,
+        Vec<Handle<SshHandler>>,
+        Option<TransportKiller>,
+    ) {
+        let hops = std::mem::take(&mut self.0);
+        let mut killer = None;
+        let mut handles = Vec::with_capacity(hops.len());
+        for hop in hops {
+            if killer.is_none() && hop.killer.is_some() {
+                killer = hop.killer;
+            }
+            handles.push(hop.handle);
+        }
+        let main = handles.pop().expect("建连成功后必有主句柄");
+        (main, handles, killer)
+    }
+}
+
 impl Drop for SetupHandles {
     fn drop(&mut self) {
-        let handles = std::mem::take(&mut self.0);
-        if !handles.is_empty() {
-            tokio::spawn(async move {
-                for handle in handles {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "", "en")
-                        .await;
-                }
-            });
+        let hops = std::mem::take(&mut self.0);
+        if hops.is_empty() {
+            return;
         }
+        // Drop 不能 await:先同步强关(零锁依赖),再把优雅收尾交给运行时分片 ——
+        // 每一跳各有自己的上限,不会因为某一跳不回应而无限挂住。
+        for hop in &hops {
+            if let Some(killer) = &hop.killer {
+                killer.kill();
+            }
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            for hop in hops {
+                let _ = tokio::time::timeout(
+                    TRANSPORT_DISCONNECT_TIMEOUT,
+                    hop.handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+            }
+        });
     }
 }
 
@@ -74,7 +202,7 @@ pub struct SshService {
     /// 值为 Arc<Session>:write/resize/exec 等热路径只从表里克隆句柄副本即放锁,
     /// 数据泵持有同代 Arc 做存活判断,均不长期占用这张表。
     pub sessions: AsyncMutex<std::collections::HashMap<String, Arc<Session>>>,
-    pending: AsyncMutex<HashMap<String, Arc<PendingConnection>>>,
+    pub(crate) pending: AsyncMutex<HashMap<String, Arc<PendingConnection>>>,
     /// 按 sessionId 缓存的 SFTP 会话(值含建立该通道时的连接代次)。
     ///
     /// 每次 SFTP 操作都新开一条通道要付"channel_open_session + sftp 子系统协商"
@@ -86,7 +214,12 @@ pub struct SshService {
     /// 连接预热(连接成功即后台 open_sftp)与首个 sftp:list 并发未命中时,
     /// 只有持锁者真正协商,其余等锁后直接命中缓存,不会各开一条通道。
     /// 外层 std Mutex 只保护表本身;内层锁跨 await 持有。
-    sftp_open_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    ///
+    /// 值是 `(连接代次, 闸门)`:登记**按代次**建立与回收。上一代的慢握手不能把
+    /// 新一代排在它后面(换代即换闸门),而回收也不需要「等最后一个持有者」——
+    /// 旧实现只在 strong_count==1 时删除,一旦回收时有人正在持锁/排队就永远删不掉,
+    /// 登记随唯一 SID 无界积累。
+    sftp_open_locks: std::sync::Mutex<HashMap<String, (u64, Arc<AsyncMutex<()>>)>>,
     /// AiLink 轻量延迟探活任务,按 sessionId 一台一条,值里带上登记时的连接代次。
     ///
     /// 与 `AppState::monitors` 同理:JoinHandle 被 drop 只是解绑、不取消,
@@ -95,7 +228,13 @@ pub struct SshService {
     ///
     /// 代次不能省:旧代际的收尾(reclaim_session / PendingGuard)可能在重连建好
     /// 新代际之后才跑到这里,无条件 remove+abort 会杀掉新代际正在跑的循环。
-    latency_probes: std::sync::Mutex<HashMap<String, (u64, tauri::async_runtime::JoinHandle<()>)>>,
+    pub(crate) latency_probes:
+        std::sync::Mutex<HashMap<String, (u64, tauri::async_runtime::JoinHandle<()>)>>,
+    /// 主文档绑定:已验签 AI 建连的弱引用登记(视图实例 + 代次),供文档租约
+    /// 失效回调同步撤销在途令牌 / 已发布会话(强关 TCP),不依赖异步锁。
+    pub(in crate::ssh) page_bindings: std::sync::Mutex<page::PageRegistry>,
+    /// 建连总预算(毫秒)。生产固定 [`CONNECT_BUDGET`];单测可调小以便观察超时收口。
+    connect_budget_ms: AtomicU64,
     pub store: Arc<crate::config::Store>,
     pub remote_targets: RemoteTargets,
 }
@@ -108,6 +247,8 @@ impl SshService {
             sftp_sessions: AsyncMutex::new(std::collections::HashMap::new()),
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
             latency_probes: std::sync::Mutex::new(HashMap::new()),
+            page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
+            connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
             store,
             remote_targets,
         }
@@ -120,6 +261,8 @@ impl SshService {
             sftp_sessions: AsyncMutex::new(std::collections::HashMap::new()),
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
             latency_probes: std::sync::Mutex::new(HashMap::new()),
+            page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
+            connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
             store: self.store.clone(),
             remote_targets: self.remote_targets.clone(),
         })
@@ -183,16 +326,14 @@ impl SshService {
         // VNC 端口，构造一份只替换端口的副本。
         let mut ssh_host = host_full.clone();
         ssh_host["port"] = json!(ssh_port);
-        let handle = self
+        let (handle, killer) = self
             .connect_one(self.store.clone(), &ssh_host, None)
             .await
             .map_err(|e| format!("同主机 SSH 隧道 {}:{} 失败: {}", host_addr, ssh_port, e))?;
         let mut setup = SetupHandles::default();
-        setup.0.push(handle);
+        setup.push(handle, killer);
         let ch = setup
-            .0
-            .last()
-            .unwrap()
+            .last_mut()
             .channel_open_direct_tcpip("127.0.0.1", u32::from(dest_port), "127.0.0.1", 0)
             .await
             .map_err(|e| format!("同主机 SSH 隧道建立直连失败: {}", e))?;
@@ -204,5 +345,128 @@ impl SshService {
         sessions
             .get(session_id)
             .map(|s| s.host["id"].as_str().unwrap_or("").to_string())
+    }
+}
+
+// 建连入口(门面)与页面绑定登记:具体握手/发布点在 `connect` 模块。
+impl SshService {
+    /// 连接(支持跳板链 host.jumpIds):返回跳板连接数。
+    ///
+    /// 终端与批量任务走这里(不绑定主文档租约);AI 链接必须走
+    /// [`Self::connect_verified`] 携带当前主文档凭据。
+    pub async fn connect<R: tauri::Runtime>(
+        self: &Arc<Self>,
+        app: tauri::AppHandle<R>,
+        host_full: Value,
+        session_id: String,
+    ) -> Result<usize, String> {
+        self.connect_inner(app, host_full, session_id, None, None)
+            .await
+    }
+
+    /// 在已验签的主文档租约下建连(AiLink):首个 await 前登记 pending 与页面
+    /// 绑定,换代失效回调同步撤销;发布点在会话表锁的同一临界区内复验租约。
+    pub async fn connect_verified<R: tauri::Runtime>(
+        self: &Arc<Self>,
+        app: tauri::AppHandle<R>,
+        host_full: Value,
+        session_id: String,
+        auth: PageAuth,
+        lifecycle: Option<Arc<AtomicBool>>,
+    ) -> Result<usize, String> {
+        if SessionKind::from_session_id(&session_id) != SessionKind::AiLink {
+            return Err("只有 AI 临时会话需要主文档租约".to_string());
+        }
+        self.connect_inner(app, host_full, session_id, Some(auth), lifecycle)
+            .await
+    }
+
+    async fn connect_inner<R: tauri::Runtime>(
+        self: &Arc<Self>,
+        app: tauri::AppHandle<R>,
+        host_full: Value,
+        session_id: String,
+        page: Option<PageAuth>,
+        lifecycle: Option<Arc<AtomicBool>>,
+    ) -> Result<usize, String> {
+        // 类型在建连之前定死:后续所有分流(PTY/shell、断连监控、转发)都以它为准。
+        let kind = SessionKind::from_session_id(&session_id);
+        let binding = page.as_ref().map(PageAuth::binding);
+        // 入口复验(首个 await 前):页面已换代立即拒绝,不登记任何令牌/连接。
+        if let Some(auth) = &page {
+            if auth.check_current().is_err() {
+                return Err(PAGE_STALE_MSG.to_string());
+            }
+        }
+        let token = Arc::new(PendingConnection::new(binding, lifecycle));
+        {
+            let mut pending = self.pending.lock().await;
+            if let Some(previous) = pending.insert(session_id.clone(), token.clone()) {
+                previous.cancel();
+            }
+        }
+        // 首次登记与租约换代同一同步临界区:换代回调要么看到本令牌并取消,要么
+        // 这里的 with_current 已失败(此时撤掉刚登记的 pending,零残留)。
+        let registration = match (&page, binding) {
+            (Some(auth), Some(binding)) => {
+                match auth
+                    .with_current(|_| self.register_page_connect(binding, &session_id, &token))
+                {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        let mut pending = self.pending.lock().await;
+                        if pending
+                            .get(&session_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &token))
+                        {
+                            pending.remove(&session_id);
+                        }
+                        drop(pending);
+                        return Err(PAGE_STALE_MSG.to_string());
+                    }
+                }
+            }
+            _ => None,
+        };
+        let mut pending_guard = PendingGuard {
+            service: Arc::downgrade(self),
+            session_id: session_id.clone(),
+            token: token.clone(),
+            completed: false,
+        };
+        // 建连总预算:对端只接 TCP 不做握手 / 跳板链某一跳不返回时,必须有界收口。
+        // 超时直接返回,由 PendingGuard 的 Drop 回收已建立的跳板与主连接句柄。
+        let budget =
+            std::time::Duration::from_millis(self.connect_budget_ms.load(Ordering::Relaxed));
+        let outcome = tokio::select! {
+            biased;
+            _ = token.cancellation() => Ok(Err("连接已取消".to_string())),
+            result = tokio::time::timeout(
+                budget,
+                self.connect_pending(
+                    app,
+                    host_full,
+                    session_id.clone(),
+                    token.clone(),
+                    kind,
+                    page.as_ref(),
+                    registration,
+                ),
+            ) => result.map_err(|_| ()),
+        };
+        let result = match outcome {
+            Ok(result) => result,
+            Err(()) => return Err(CONNECT_TIMEOUT_MSG.to_string()),
+        };
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(&session_id)
+            .map(|current| Arc::ptr_eq(current, &token))
+            .unwrap_or(false)
+        {
+            pending.remove(&session_id);
+        }
+        pending_guard.completed = true;
+        result
     }
 }

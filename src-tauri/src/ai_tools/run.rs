@@ -202,6 +202,32 @@ pub(super) fn finalize(text: &str, password: Option<&str>) -> (String, usize) {
     (out, n)
 }
 
+/// 等一个 future 完成,同时每 50ms 检查一次中止标记。
+///
+/// 返回 `None` = 调用方要中止:future(可能正卡在开通道)随之被丢弃,迟到的通道
+/// 确认由 ssh 侧的开通道任务接管关闭。中止标记是跨工具调用的共享状态,
+/// 不能用 select 直接等它 —— 这里是唯一能同时兼顾「及时响应」与「不泄漏」的写法。
+async fn await_abortable<F: std::future::Future>(
+    abort: Option<&AtomicBool>,
+    fut: F,
+) -> Option<F::Output> {
+    let Some(flag) = abort else {
+        return Some(fut.await);
+    };
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        tokio::select! {
+            output = &mut fut => return Some(output),
+            _ = tick.tick() => {
+                if flag.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct RunSpec<'a> {
     pub sid: &'a str,
     pub cmd: &'a str,
@@ -295,10 +321,32 @@ pub(super) async fn run(
     } else {
         wrap(spec.cwd, spec.cmd, spec.sudo_password.is_some())
     };
-    let mut ch = state
-        .ssh
-        .exec_open(spec.sid, &wrapped, stdin.as_deref())
-        .await?;
+    let mut ch = match await_abortable(
+        spec.abort,
+        tokio::time::timeout_at(tokio::time::Instant::from_std(started + spec.hard), {
+            state.ssh.exec_open(spec.sid, &wrapped, stdin.as_deref())
+        }),
+    )
+    .await
+    {
+        // 开通道 + exec + stdin + EOF 全都在 `hard` 预算内;超时直接把 future
+        // 丢掉,迟到的通道确认由 ssh 侧的开通道任务接管关闭。
+        Some(Ok(opened)) => opened?,
+        Some(Err(_elapsed)) => return Err("远端命令超时".to_string()),
+        None => {
+            // 开通道阶段就收到中止:不能让工具卡到 15s 预算耗尽才收手。
+            // 被丢弃的 exec_open 由 ssh 侧收口(迟到确认当场关通道)。
+            return Ok(RunResult {
+                end: RunEnd::Aborted,
+                exit_code: None,
+                signal: None,
+                output: String::new(),
+                truncated: false,
+                total_bytes: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    };
     let mut collector = HeadTail::new(spec.head_cap, spec.tail_cap);
     let mut ui = spec.ui_run_id.map(|run_id| UiStream {
         app,

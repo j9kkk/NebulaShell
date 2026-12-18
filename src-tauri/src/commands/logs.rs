@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::Manager;
 
+mod guard;
+#[cfg(test)]
+mod tests;
+
 /// 改名前/删除前的活跃录制护栏文案。
 pub(super) const CAST_RECORDING_BUSY: &str = "该录像正在录制中，请先停止录制";
 
@@ -257,6 +261,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
     channel: &str,
     payload: Value,
 ) -> Result<Value, String> {
+    // AiLink 临时无 PTY 会话不拥有终端录制元数据：在任何录制副作用
+    //（建目录/建文件/入 logs 表/写 log_hosts/发事件）之前隔离，
+    // 判型只认 sessionId 前缀，不信 payload 声明，也不查当前 epoch。
+    if guard::isolates_channel(channel, &payload) {
+        return guard::isolated_target_error();
+    }
     match channel {
         "log:start" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();

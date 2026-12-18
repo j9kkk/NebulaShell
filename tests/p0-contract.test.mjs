@@ -28,6 +28,7 @@ const agent = read('src/modules/ai-agent.js');
 const agentUi = bundle('src/modules/ai-agent-ui.js', 'src/modules/ai-agent-ui');
 const ai = bundle('src/modules/ai.js', 'src/modules/ai');
 const composer = bundle('src/modules/ai-composer.js', 'src/modules/ai-composer');
+const linksBundle = bundle('src/modules/ai-links.js', 'src/modules/ai-links');
 
 test('多机对比表：状态列（✓ 成功 / ⚠ 跳过）不折行', () => {
   const md = [
@@ -106,7 +107,7 @@ test('B-2：主机行 7 态严格由 AI 连接池驱动（不再用 unreachable 
 });
 
 test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（防回流）', () => {
-  const links = read('src/modules/ai-links.js');
+  const links = linksBundle;
   const entry = read('src/modules/entry/ipc-listeners.js');
   const html = read('src/index.html');
   const css = readAllCss(path.join(root, 'src/style.css'));
@@ -115,9 +116,12 @@ test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（�
   assert.match(links, /status === 'disconnecting'\) \{[\s\S]{0,120}continue;/, '自己发起的断开不再闪红灯');
   assert.match(links, /entry\.status = wasConnected \? 'disconnected' : 'error'/, '掉线保留范围；建连中失败记 error');
   assert.match(links, /entry\.error = reason \|\| entry\.error/, 'ssh:status 的 error 文案必须落地');
-  // 单飞：await 之后二次检查范围，避免同 thread 并发双计 refs / 重复写 scope
-  assert.match(links, /const \{ entry, error \} = await ensureEntry\(key\)[\s\S]{0,600}if \(ids\.includes\(key\)\) return \{ ok: true, reused: true/,
-    'linkHost 单飞后二次检查范围');
+  // 单飞：每主机一个在途 connectOp，普通/强制/自动恢复共享；owners 用真实对话身份。
+  assert.match(links, /entry\.owners\.add\(claim\.ownerId\)/, 'owners 用真实对话身份集合登记');
+  assert.match(links, /currentOp && !currentOp\.settled && currentOp\.accepting[\s\S]{0,80}return currentOp\.promise/,
+    '普通/强制/自动恢复共享每主机在途操作');
+  assert.match(links, /claim\.revoked/, 'pending 持有可撤销意图');
+  assert.match(links, /epochOf\(claim\.threadRef\) === claim\.epoch/, 'link 意图带范围代次校验');
   // 延迟：首枚读数必须重绘；按需探测带 3s 节流
   assert.ok(!/entry\.justConnectedUntil === 0/.test(links), '重绘条件不再被「刚连上」窗口吞掉');
   assert.match(links, /PROBE_MIN_INTERVAL_MS = 3000/, '按需探测 3s 节流');
@@ -126,10 +130,13 @@ test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（�
   assert.match(entry, /ssh:latency[\s\S]{0,200}setLinkLatency/, 'ssh:latency 必须落到连接池');
   assert.match(agentUi, /targetHandlers\.onProbeLatency\?\.\(\)/, '打开弹框触发按需探测');
   assert.match(agentRun, /onProbeLatency: \(\) => probeConnectedLinks\(\)/, 'onProbeLatency 真正调用批量探测');
-  // error 态「重连」= 重新建链并写入范围（否则留 refs=0 孤儿连接）
-  assert.match(links, /if \(force && !inScope\) \{[\s\S]{0,200}await linkHost\(thread, key\)/,
-    '不在范围内的主机重连必须顺带进入范围');
-  assert.match(agentRun, /const reconnectOne = async \(t, hostKey\) => \{[\s\S]{0,400}reviveLink\(t, hostKey, \{ force: true \}\)/,
+  // 自动恢复（reviveLink）绝不补写已移除主机；显式选主机入口（linkHost）才允许入范围
+  assert.match(links, /code: 'out_of_scope'[\s\S]{0,120}主机不在当前会话允许范围/,
+    'reviveLink 对范围外主机直接拒绝，不重新添加');
+  assert.ok(!/if \(force && !inScope\)/.test(links), '旧的「强制重连顺带入范围」分支已删除');
+  assert.match(agentRun, /makeReconnect\(\{[\s\S]{0,400}linkHost\(t, hostKey\)/,
+    '显式选主机入口仍可入范围（只有 UI 明确点击才走 linkHost）');
+  assert.match(agentRun, /makeReconnect\(\{[\s\S]{0,1200}reviveLink\(t, hostKey, \{ force: true \}\)/,
     '原位重连只有一条 reviveLink(force) 路径（不再重写范围分流）');
   assert.match(agentRun, /onReconnectHost: async \(hostKey\) => \{[\s\S]{0,200}reconnectOne\(t, hostKey\)/,
     'onReconnectHost 复用 reconnectOne');
@@ -150,7 +157,7 @@ test('B-3：断链保范围 / 重连入范围 / 延迟接线 / 弹框等宽（�
 });
 
 test('B-0：AI 连接态只有一个事实源（ai-links 连接池），范围/目标模块不读 state.sessions', () => {
-  const links = read('src/modules/ai-links.js');
+  const links = linksBundle;
   const targetState = read('src/shared/ai-target-state.js');
   const scope = read('src/shared/ai-scope.js');
   for (const [name, src] of [['ai-links.js', links], ['ai-target-state.js', targetState], ['ai-scope.js', scope]]) {
@@ -170,8 +177,8 @@ test('B-0：AI 连接态只有一个事实源（ai-links 连接池），范围/�
 });
 
 test('B-1：批量勾选统一走 linkHosts / unlinkHost / clearThreadLinks', () => {
-  assert.match(agentRun, /await linkHosts\(thread, toAdd\)/, '批量新增必须建链并占引用');
-  assert.match(agentRun, /for \(const key of toRemove\) await unlinkHost\(thread, key\)/, '移除必须走 unlinkHost');
+  assert.match(agentRun, /await linkHosts\(thread, toAdd\)/, '批量新增必须建链并占 owner');
+  assert.match(agentRun, /for \(const key of toRemove\) \{[\s\S]{0,120}await unlinkHost\(thread, key\)/, '移除必须走 unlinkHost（并校验范围代次）');
   assert.match(agentRun, /if \(!next\.length\) await clearThreadLinks\(thread\)/, '清空范围必须 clearThreadLinks');
   for (const fn of ['onSelectSearchResults', 'onToggleAll', 'onClearHosts', 'onDirAction']) {
     const body = new RegExp(`${fn}: async[\\s\\S]{0,700}?applyScopeSelection\\(`).test(agentRun);

@@ -4,9 +4,10 @@ import { buildHostSystemPrompt, runAgentTurn } from '../ai-agent.js';
 import { hostLabelOf, snapshotRunScope, threadExecMode, threadScope, validateToolHost } from '../../shared/ai-target-state.js';
 import { createAgentAdapter, createAiNoticeElement } from '../ai-agent-ui.js';
 import { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI } from '../../shared/ai-tools-schema.js';
-import { clearThreadLinks, getLinkState, reviveLink, unlinkHost } from '../ai-links.js';
+import { clearThreadLinks, ensureScopeOwners, reviveLink, unlinkHost } from '../ai-links.js';
 import { readTerminalLines } from '../terminal.js';
 import { bridge } from './bridge.js';
+import { createRunGuard, recoverGoneTarget } from './run-guard.js';
 import {
   addGrant, addTaint, refreshAgentHostBar, redrawTargetMenu, resetScopeGuards, sudoCache,
 } from './scope-controller.js';
@@ -23,19 +24,11 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   const unreachableEntries = [];
   const hostIndex = new Map();
   const connectedScopeNames = [];
-  // 预检补连：范围里的主机若链接池显示 disconnected/error/idle（合盖睡眠、网络切换后 连接被后端回收、上次重连失败），发回合前先就地重连一次 —— 用户放进范围的主机 就应该能用，而不是回一句「会话已断开」。整轮最多等 6s，超时按不可达处理。
-  const needsRevive = runScope.filter((key) => {
-    const h = hostForKey(key);
-    if (h && h.aiAccess === 'deny') return false;
-    const st = getLinkState(key).status;
-    return st === 'disconnected' || st === 'error' || st === 'idle';
-  });
-  if (needsRevive.length) {
-    await Promise.race([
-      Promise.allSettled(needsRevive.map((key) => reviveLink(thread, key))),
-      new Promise((resolve) => setTimeout(resolve, 6000)),
-    ]);
-  }
+  // 预检补连 + 共享 owner 登记：范围内主机若在连接池里是 disconnected/error/idle，先就地重连一次 ——
+  // 用户放进范围的主机就应该能用，而不是回一句「会话已断开」。整轮最多等 6s，超时按不可达处理。
+  // 若主机已是健康连接（可能由其它对话或历史恢复握着），也必须先登记本对话 owner（ensureScopeOwners），
+  // 否则唯一持有者离开时 refs 归零会把本轮仍在消费的共享 SID 误断（历史共享范围恢复 2→1→0）。
+  await ensureScopeOwners(thread, runScope, { reviveTimeoutMs: 6000 });
   for (const key of runScope) {
     const h = hostForKey(key) || { id: key, name: key };
     const name = hostLabelOf(h) || h.name || key;
@@ -192,7 +185,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   const isMultiTurn = runScope.length > 1;
   const allowedIds = [...new Set(reachableEntries.map((e) => e.session?.sessionId).filter(Boolean))];
   const ctrl = new AbortController();
-  thread.agentRun = {
+  const agentRun = {
     ctrl,
     runScope,
     runExecMode,
@@ -201,9 +194,11 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     scopeChangeNoticeEl: null,
     firstStepEl: null,
   };
+  thread.agentRun = agentRun;
   if (thread.id === state.activeThreadId) bridge.setAiBusy(true);
   bridge.refreshThreadUi();
-  const isActive = () => thread.id === state.activeThreadId;
+  const guard = createRunGuard({ thread, agentRun, ctrl, runScope, state });
+  const { isActive, hostStillAllowed, staleResult } = guard;
   const host = session?.host || primaryEntry?.host || {};
   const getTurnMode = () => (host.aiAccess === 'manual' ? 'manual' : (thread.agentRun?.runExecMode || threadExecMode(thread)));
   const recordTouchedHost = (hostName) => {
@@ -376,8 +371,10 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       try {
         res = await rollback(target.sessionId);
         if (res && (res.code === 'session_gone' || res.code === 'host_not_linked')) {
-          const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
-          if (revived?.ok && revived.sessionId) {
+          const revived = hostStillAllowed(target.hostKey)
+            ? await reviveLink(thread, target.hostKey, { force: true }).catch(() => null)
+            : null;
+          if (revived?.ok && revived.sessionId && hostStillAllowed(target.hostKey)) {
             syncHostIndex(target.hostKey, revived.sessionId);
             res = await rollback(revived.sessionId);
           }
@@ -507,18 +504,17 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           runScope,
           linkedSessions: allowedIds,
         });
-        const GONE = new Set(['session_gone', 'host_not_linked']);
-        let res = await send(target.sessionId);
-        if (res && GONE.has(res.code)) {
-          const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
-          if (revived?.ok && revived.sessionId && revived.sessionId !== target.sessionId) {
-            target.sessionId = revived.sessionId;
-            if (!allowedIds.includes(revived.sessionId)) allowedIds.push(revived.sessionId);
-            syncHostIndex(target.hostKey, revived.sessionId);
-            res = await send(revived.sessionId);
-          }
-          if (res && GONE.has(res.code)) demoteHost(target.hostKey, res.message);
-        }
+        const res = await recoverGoneTarget({
+          target,
+          thread,
+          send,
+          reviveLink,
+          hostStillAllowed,
+          allowedIds,
+          syncHostIndex,
+          demoteHost,
+          staleResult,
+        });
         if (res && typeof res === 'object') {
           if (!res.host && target.hostName) res.host = target.hostName;
           if (!res.hostKey && target.hostKey) res.hostKey = target.hostKey;

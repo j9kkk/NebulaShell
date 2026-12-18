@@ -194,6 +194,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
     state: &AppState,
     channel: &str,
     payload: Value,
+    page: Option<crate::ssh::PageAuth>,
 ) -> Result<Value, String> {
     match channel {
         "ssh:connect" | "ssh:connectQuick" => {
@@ -219,6 +220,24 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Ok(kind) => kind,
                 Err(e) => return err_msg(e),
             };
+            // AI 链接必须携带当前主文档租约(入口已验一次,这里在首个 await 前复验,
+            // 过时/缺失立即有界失败,不登记 lifecycle、不写日志、不动会话表);
+            // 终端与 batch 不查租约、零等待。
+            let page = if kind == crate::ssh::SessionKind::AiLink {
+                let Some(auth) = page else {
+                    return err_msg(crate::ssh::PAGE_AUTH_REQUIRED_MSG);
+                };
+                if let Err(err) = auth.check_current() {
+                    return err_msg(format!("{} ({})", err.message(), err.code()));
+                }
+                Some(auth)
+            } else {
+                None
+            };
+            // lifecycle 登记在首个 await 前完成:自动录制/建连期间到达的断开或
+            // 页面换代不能从登记窗口插队。
+            let lifecycle = state.connection_lifecycle(&session_id);
+            let token = lifecycle.begin();
             // 会话日志"连接即录"(J1 自动记录):建在连接之前,登录欢迎信息也能录到。
             // 目录/文件建不了只把错误带给前端(logError),不影响连接本身。
             // 主机元信息在连接成功后缓存(手动开始日志时文件头/文件名要用)
@@ -233,15 +252,26 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             } else {
                 None
             };
-            let lifecycle = state.connection_lifecycle(&session_id);
-            let token = {
-                let _activation = lifecycle.activation.lock().await;
-                lifecycle.begin()
-            };
             let result = tokio::select! {
                 biased;
                 _ = wait_for_cancel(&token) => Err("连接已取消".to_string()),
-                result = state.ssh.connect(app.clone(), host, session_id.clone()) => result,
+                result = async {
+                    match page.as_ref() {
+                        Some(auth) => {
+                            state
+                                .ssh
+                                .connect_verified(
+                                    app.clone(),
+                                    host,
+                                    session_id.clone(),
+                                    auth.clone(),
+                                    Some(token.clone()),
+                                )
+                                .await
+                        }
+                        None => state.ssh.connect(app.clone(), host, session_id.clone()).await,
+                    }
+                } => result,
             };
             let _activation = lifecycle.activation.lock().await;
             // Cancellation is not a connection failure. A stale invoke error must not
@@ -309,11 +339,15 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                             return ok(json!({ "sessionId": session_id, "cancelled": true }));
                         }
                     }
-                    state
-                        .log_hosts
-                        .lock()
-                        .unwrap()
-                        .insert(session_id.clone(), host_meta);
+                    // AI 链接是临时会话:不拥有终端录制元数据(AiLink 成功不得写
+                    // 终端 log_hosts;终端与 batch 行为不变)。
+                    if kind != crate::ssh::SessionKind::AiLink {
+                        state
+                            .log_hosts
+                            .lock()
+                            .unwrap()
+                            .insert(session_id.clone(), host_meta);
+                    }
                     ok(json!({ "sessionId": session_id, "logError": auto_log_error }))
                 }
                 Err(e) if e == "连接已取消" => {
@@ -363,6 +397,21 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         }
         "ssh:disconnect" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
+            // AI 链接的断开必须来自当前主文档:旧页迟到的断开直接拒绝,不触碰
+            // lifecycle/会话表/元数据;终端与 batch 不查租约。
+            let binding = if crate::ssh::SessionKind::from_session_id(&sid)
+                == crate::ssh::SessionKind::AiLink
+            {
+                let Some(auth) = page.as_ref() else {
+                    return err_msg(crate::ssh::PAGE_AUTH_REQUIRED_MSG);
+                };
+                if let Err(err) = auth.check_current() {
+                    return err_msg(format!("{} ({})", err.message(), err.code()));
+                }
+                Some(auth.binding())
+            } else {
+                None
+            };
             // 日志跟会话走,断开不停录(前端显示"已暂停",重连后继续写同一个文件);
             // 但要在连接还活着时留下"已手动断开"标记:数据泵随后不会再发状态。
             let was_alive = state
@@ -376,16 +425,32 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             if was_alive {
                 record_session_event(&app, &sid, "已手动断开");
             }
-            // 主机元信息缓存随会话一并清理(重连会重新写入)
-            state.log_hosts.lock().unwrap().remove(&sid);
             let lifecycle = state.connection_lifecycle(&sid);
-            lifecycle.cancel();
+            if binding.is_none() {
+                lifecycle.cancel();
+            }
             let _activation = lifecycle.activation.lock().await;
-            state.ssh.disconnect(&sid).await;
-            state.stop_monitor(&sid);
-            state
-                .forwards
-                .stop_by_session(&app, state.ssh.clone(), &sid);
+            match binding {
+                // 只撤该视图代次的 pending/会话(及其生命周期令牌);同 SID 新代
+                // 不受旧绑定断开影响,缓存/元数据由下面按「是否仍有新代」决定。
+                Some(binding) => {
+                    state.ssh.disconnect_page(&sid, binding).await;
+                }
+                None => {
+                    // 主机元信息缓存随会话一并清理(重连会重新写入)
+                    state.log_hosts.lock().unwrap().remove(&sid);
+                    state.ssh.disconnect(&sid).await;
+                    state.stop_monitor(&sid);
+                }
+            }
+            // 同 SID 已重新登记(新代会话/在途建连)时不清全局元数据与挂载能力。
+            if !state.ssh.has_live_or_pending(&sid).await {
+                state.log_hosts.lock().unwrap().remove(&sid);
+                state.stop_monitor(&sid);
+                state
+                    .forwards
+                    .stop_by_session(&app, state.ssh.clone(), &sid);
+            }
             ok(json!(null))
         }
         // 会话端点(代次 + 展示名 + 主机摘要):文件面板/传输任务锁定真实连接

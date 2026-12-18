@@ -101,8 +101,12 @@ pub(super) async fn bounded<F: std::future::Future>(
     }
 }
 
-/// 打开 session 通道的失败原因:超时(等锁 / 等待服务端确认)或服务端拒绝。
-enum OpenChannelError {
+/// 打开 session 通道的失败原因:等锁超时 / 等待服务端确认超时 / 服务端拒绝。
+pub(super) enum OpenChannelError {
+    /// 等 `handle` 读锁超时(有人在发 `tcpip_forward` 写请求):没开通道,无副作用。
+    LockTimeout,
+    /// 通道打开请求已发出、服务端迟迟不确认。迟到确认会在服务端留下无主通道,
+    /// 因此这条路径已经终止了本代 transport。
     Timeout,
     Failed(russh::Error),
 }
@@ -111,10 +115,46 @@ impl OpenChannelError {
     /// 转成用户可见文案:超时给统一文案,行政拒绝给中文诊断,其余原样透出。
     fn message(self) -> String {
         match self {
-            OpenChannelError::Timeout => OPEN_CHANNEL_TIMEOUT_MSG.to_string(),
+            OpenChannelError::LockTimeout | OpenChannelError::Timeout => {
+                OPEN_CHANNEL_TIMEOUT_MSG.to_string()
+            }
             OpenChannelError::Failed(e) => channel_open_error(&e),
         }
     }
+}
+
+/// 等锁时取消不会发请求；发出后由独立任务持有到确认或截止。
+/// 回执携带关闭守卫，覆盖「已发送成功但接收方尚未取走」的取消窗口。
+async fn open_channel_detached(
+    session: &Arc<Session>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<PendingChannel, OpenChannelError> {
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    let session = session.clone();
+    let deadline =
+        deadline.unwrap_or_else(|| tokio::time::Instant::now() + super::OPEN_CHANNEL_TIMEOUT);
+    tokio::spawn(async move {
+        let handle = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            result = bounded(Some(deadline), session.handle.read()) => match result {
+                Ok(handle) if tokio::time::Instant::now() < deadline => handle,
+                _ => { let _ = tx.send(Err(OpenChannelError::LockTimeout)); return; }
+            }
+        };
+        let opened = bounded(Some(deadline), handle.channel_open_session()).await;
+        drop(handle);
+        let result = match opened {
+            Ok(Ok(channel)) => Ok(PendingChannel::new(channel, session.clone())),
+            Ok(Err(error)) => Err(OpenChannelError::Failed(error)),
+            Err(()) => {
+                session.kill_transport();
+                Err(OpenChannelError::Timeout)
+            }
+        };
+        let _ = tx.send(result);
+    });
+    rx.await.unwrap_or(Err(OpenChannelError::Timeout))
 }
 
 impl SshService {
@@ -181,7 +221,8 @@ impl SshService {
         // 数秒,旧实现全程持有全局会话锁,期间所有会话的输入/输出一并冻结。
         // 这里只克隆会话指针,通道打开即放锁,读输出期间不占任何锁。
         let session = self.session_arc(session_id).await?;
-        let mut channel = Self::open_exec_channel(&session, deadline).await?;
+        let mut guard = Self::open_exec_channel(&session, deadline).await?;
+        let channel = guard.channel_mut();
         // `russh 0.46` 的 `Channel::exec` 只是把请求塞进本地无界发送队列(不在这里
         // 等 `CHANNEL_SUCCESS`,确认消息由下面的读循环消费),所以真正会挂住的是
         // 「开通道确认」与「读循环」;这里仍套一层 deadline 兜住发送队列异常阻塞,
@@ -190,12 +231,10 @@ impl SshService {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 // 开通道成功但 exec 请求发不出去:显式关掉,别让它占着配额。
-                shut_down_channel(&channel).await;
                 return Err(format!("发送命令失败: {}", e));
             }
             Err(()) => {
                 // 确认请求超时:通道已经开着,同样必须显式关掉再返回。
-                shut_down_channel(&channel).await;
                 return Err(EXEC_TIMEOUT_MSG.into());
             }
         }
@@ -207,7 +246,6 @@ impl SshService {
                     Ok(msg) => msg,
                     Err(_) => {
                         // 超时:必须显式关通道(裸 drop 会泄漏服务端 session 名额)。
-                        shut_down_channel(&channel).await;
                         return Err(EXEC_TIMEOUT_MSG.into());
                     }
                 },
@@ -223,6 +261,7 @@ impl SshService {
                 _ => {}
             }
         }
+        let _ = guard.take(); // 已收到 CLOSE 或 transport 已结束。
         let (text, truncated, original_bytes) = output.finish();
         Ok((code, text, truncated, original_bytes))
     }
@@ -236,23 +275,12 @@ impl SshService {
             .ok_or_else(|| "会话不存在或已断开".to_string())
     }
 
-    /// 打开一条 session 通道(只做 open,失败原样返回类型化错误)。
-    ///
-    /// 等 `handle` 锁与 `channel_open_session()` 都可能无界:另一条探测/业务命令
-    /// 正持锁做往返,或远端 sshd 卡在开通道确认阶段。调用方给了 `deadline` 时
-    /// 两段都有界,超期返回 `Timeout` —— 否则 `probe_cwd` / `batch_exec` /
-    /// 资源监控的超时参数会被这一步吃掉。
-    async fn try_open_session_channel(
-        session: &Session,
+    /// 打开 session 通道，确认超时由独立任务强关本代连接。
+    pub(super) async fn open_session_channel(
+        session: &Arc<Session>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<russh::Channel<russh::client::Msg>, OpenChannelError> {
-        let h = bounded(deadline, session.handle.lock())
-            .await
-            .map_err(|_| OpenChannelError::Timeout)?;
-        bounded(deadline, h.channel_open_session())
-            .await
-            .map_err(|_| OpenChannelError::Timeout)?
-            .map_err(OpenChannelError::Failed)
+    ) -> Result<PendingChannel, OpenChannelError> {
+        open_channel_detached(session, deadline).await
     }
 
     /// 开一条业务通道,配额打满时先让路再重试一次。
@@ -264,17 +292,19 @@ impl SshService {
     /// 第二次仍被拒(真策略限制:ForceCommand/PermitOpen/堡垒机)就带着中文诊断
     /// 返回,绝不进入重试循环。
     pub(super) async fn open_exec_channel(
-        session: &Session,
+        session: &Arc<Session>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<russh::Channel<russh::client::Msg>, String> {
-        match Self::try_open_session_channel(session, deadline).await {
+    ) -> Result<PendingChannel, String> {
+        match Self::open_session_channel(session, deadline).await {
             Ok(channel) => Ok(channel),
-            Err(OpenChannelError::Timeout) => Err(OPEN_CHANNEL_TIMEOUT_MSG.into()),
+            Err(e @ (OpenChannelError::Timeout | OpenChannelError::LockTimeout)) => {
+                Err(e.message())
+            }
             Err(OpenChannelError::Failed(e)) if is_admin_prohibited(&e) => {
                 if !session.yield_ping_quota().await {
                     return Err(channel_open_error(&e));
                 }
-                Self::try_open_session_channel(session, deadline)
+                Self::open_session_channel(session, deadline)
                     .await
                     .map_err(OpenChannelError::message)
             }
@@ -293,28 +323,48 @@ impl SshService {
         command: &str,
         stdin: Option<&[u8]>,
     ) -> Result<ExecChannel, String> {
+        let deadline = tokio::time::Instant::now() + super::EXEC_OPEN_BUDGET;
+        self.exec_open_bounded(session_id, command, stdin, deadline)
+            .await
+    }
+
+    /// `exec_open` 的有界 + 可取消版本:整个「开通道 → exec → stdin → EOF」共用
+    /// 一个 deadline,且本函数在任意 await 点被丢弃时由 `PendingChannel` 补发
+    /// 有界的 `CHANNEL_CLOSE`(AI 中止 / 页面换代都会直接丢 future)。
+    pub async fn exec_open_bounded(
+        &self,
+        session_id: &str,
+        command: &str,
+        stdin: Option<&[u8]>,
+        deadline: tokio::time::Instant,
+    ) -> Result<ExecChannel, String> {
         let session = self.session_arc(session_id).await?;
         if !session.alive.load(Ordering::Relaxed) {
             return Err("会话不存在或已断开".to_string());
         }
-        let channel = Self::open_exec_channel(&session, None).await?;
-        // 开通道之后的每一步失败都必须显式关通道:裸 drop 会把一个 session
-        // 名额永久留在服务端(MaxSessions 打满的直接成因)。
-        if let Err(e) = channel.exec(true, command).await {
-            shut_down_channel(&channel).await;
-            return Err(format!("发送命令失败: {}", e));
+        let mut guard = Self::open_exec_channel(&session, Some(deadline)).await?;
+        // `russh 0.46` 的 `Channel::exec` 只把请求塞进本地无界发送队列(确认由
+        // 读循环消费),这里仍套 deadline 兜住发送队列异常阻塞。
+        match bounded(Some(deadline), guard.channel_mut().exec(true, command)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("发送命令失败: {}", e)),
+            Err(()) => return Err(EXEC_TIMEOUT_MSG.into()),
         }
         if let Some(bytes) = stdin {
-            if let Err(e) = channel.data(bytes).await {
-                shut_down_channel(&channel).await;
-                return Err(format!("发送 stdin 失败: {}", e));
+            match bounded(Some(deadline), guard.channel_mut().data(bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("发送 stdin 失败: {}", e)),
+                Err(()) => return Err(EXEC_TIMEOUT_MSG.into()),
             }
         }
-        if let Err(e) = channel.eof().await {
-            shut_down_channel(&channel).await;
-            return Err(format!("关闭 stdin 失败: {}", e));
+        match bounded(Some(deadline), guard.channel_mut().eof()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("关闭 stdin 失败: {}", e)),
+            Err(()) => return Err(EXEC_TIMEOUT_MSG.into()),
         }
-        Ok(ExecChannel { channel })
+        Ok(ExecChannel {
+            channel: guard.take(),
+        })
     }
 }
 
@@ -352,5 +402,54 @@ impl ExecChannel {
         // 收尾统一 1s 上限:连接僵死时 close 会一直等发送队列,不能卡住工具调用。
         // 超时即放弃 —— 连接已经不可用,服务端通道随之作废。
         let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, self.channel.close()).await;
+    }
+}
+
+/// exec 通道「开完但还没交出去」期间的守卫。
+///
+/// `exec_open_bounded` 会在开通道之后还有 exec / stdin / EOF 三个 await 点,
+/// 而它自己可能被调用方(中止、页面换代)直接丢弃。`russh::Channel` 没有 `Drop`,
+/// 裸丢一个已开通道 = 服务端留下一条收不到 `CHANNEL_CLOSE` 的 session 通道。
+/// 这里在 drop 时补一次有界 `eof + close`,把「打开中被打断」的通道收掉。
+pub(super) struct PendingChannel {
+    session: Arc<Session>,
+    channel: Option<russh::Channel<russh::client::Msg>>,
+}
+
+impl PendingChannel {
+    fn new(channel: russh::Channel<russh::client::Msg>, session: Arc<Session>) -> Self {
+        Self {
+            session,
+            channel: Some(channel),
+        }
+    }
+
+    pub(super) fn channel_mut(&mut self) -> &mut russh::Channel<russh::client::Msg> {
+        self.channel.as_mut().expect("通道只在 take 之前存在")
+    }
+
+    pub(super) fn take(mut self) -> russh::Channel<russh::client::Msg> {
+        self.channel.take().expect("通道只在 take 之前存在")
+    }
+}
+
+impl Drop for PendingChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let session = self.session.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.eof()).await;
+                    if !matches!(
+                        tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await,
+                        Ok(Ok(()))
+                    ) {
+                        session.kill_transport();
+                    }
+                });
+            } else {
+                session.kill_transport();
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 // SSH 协议 handler:TOFU 主机指纹确认、连接错误归一、通道拒绝诊断与远端端口转发回调。
 use russh::client::{self, Handle};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::RwLock as AsyncRwLock;
 
 use super::SshService;
 use serde_json::json;
@@ -293,16 +293,23 @@ pub(super) fn channel_open_error(err: &russh::Error) -> String {
 /// A remote registration owns the exact transport that accepted it. Session IDs
 /// can be reused before asynchronous stop cleanup gets a chance to run.
 pub struct RemoteForward {
-    handle: Arc<AsyncMutex<Handle<SshHandler>>>,
+    handle: Arc<AsyncRwLock<Handle<SshHandler>>>,
     bind_host: String,
     bound_port: u32,
 }
 impl RemoteForward {
     pub async fn cancel(self) {
-        let handle = self.handle.lock().await;
-        let _ = handle
-            .cancel_tcpip_forward(&self.bind_host, self.bound_port)
-            .await;
+        // 读锁即可发 cancel_tcpip_forward(&self);两段都要有界,否则关闭路径会
+        // 排在一条卡住的转发请求后面。
+        let Ok(handle) = tokio::time::timeout(super::HANDLE_LOCK_WAIT, self.handle.read()).await
+        else {
+            return;
+        };
+        let _ = tokio::time::timeout(
+            super::FORWARD_REQUEST_TIMEOUT,
+            handle.cancel_tcpip_forward(&self.bind_host, self.bound_port),
+        )
+        .await;
     }
 }
 
@@ -315,19 +322,32 @@ impl SshService {
         src_ip: &str,
         src_port: u32,
     ) -> Result<BoxStream, String> {
-        let handle = {
+        let session = {
             let sessions = self.sessions.lock().await;
             sessions
                 .get(session_id)
+                .cloned()
                 .ok_or("会话不存在或已断开")?
-                .handle
-                .clone()
         };
         let ch = {
-            let h = handle.lock().await;
-            h.channel_open_direct_tcpip(dest_host, dest_port, src_ip, src_port)
+            let h = tokio::time::timeout(super::HANDLE_LOCK_WAIT, session.handle.read())
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|_| OPEN_CHANNEL_TIMEOUT_MSG.to_string())?;
+            match tokio::time::timeout(
+                super::OPEN_CHANNEL_TIMEOUT,
+                h.channel_open_direct_tcpip(dest_host, dest_port, src_ip, src_port),
+            )
+            .await
+            {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => {
+                    // 迟到确认会留下无主通道:结束本代 transport 兜底回收。
+                    drop(h);
+                    session.disconnect_transport(OPEN_CHANNEL_TIMEOUT_MSG).await;
+                    return Err(OPEN_CHANNEL_TIMEOUT_MSG.into());
+                }
+            }
         };
         Ok(Box::new(ch.into_stream()) as BoxStream)
     }
@@ -346,12 +366,19 @@ impl SshService {
                 .handle
                 .clone()
         };
-        let allocated_port = handle
-            .lock()
+        // `tcpip_forward` 需要 `&mut Handle`:唯一走写锁的地方,必须有界。
+        let allocated_port = {
+            let mut h = tokio::time::timeout(super::HANDLE_LOCK_WAIT, handle.write())
+                .await
+                .map_err(|_| "开始远端转发超时".to_string())?;
+            tokio::time::timeout(
+                super::FORWARD_REQUEST_TIMEOUT,
+                h.tcpip_forward(bind_host, bind_port),
+            )
             .await
-            .tcpip_forward(bind_host, bind_port)
-            .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "开始远端转发超时".to_string())?
+            .map_err(|e| e.to_string())?
+        };
         // SSH replies include an allocated port only for a port-0 request;
         // russh returns 0 on successful fixed-port registrations.
         let bound_port = if bind_port == 0 {

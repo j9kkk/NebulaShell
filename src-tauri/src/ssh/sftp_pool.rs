@@ -4,15 +4,105 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::exec::shut_down_channel;
 use super::handler::BoxStream;
-use super::SshService;
+use super::{Session, SshService};
+
+// into_stream 消费通道句柄；握手到缓存接管之间如被取消，强关这一代。
+struct UnpublishedSftp(Option<Arc<Session>>);
+impl Drop for UnpublishedSftp {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.kill_transport();
+        }
+    }
+}
 
 impl SshService {
-    /// 丢弃指定会话的 SFTP 缓存(连接被替换/回收/断开时调用)
+    /// 无条件丢弃指定会话的 SFTP 缓存(显式失效:用户在文件面板触发重建)。
+    /// 生命周期回收(替换/断开/页面换代)一律走 `forget_sftp_for`,按代次保护。
     pub async fn forget_sftp(&self, session_id: &str) {
-        self.sftp_sessions.lock().await.remove(session_id);
-        self.sftp_open_locks.lock().unwrap().remove(session_id);
+        let removed = self.sftp_sessions.lock().await.remove(session_id);
+        // 显式失效保留本代协商闸门，避免与在途协商并发开两条通道。
+        if let Some((_, sftp)) = removed {
+            let _ = tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, sftp.close()).await;
+        }
+    }
+
+    /// 丢弃指定会话的 SFTP 缓存,但只当它仍属于 `epoch` 这一代时。
+    ///
+    /// 代次校验不能省:回收旧会话与新一代建连/预热可以并发,无条件 remove 会把
+    /// 新代刚协商好的通道从缓存里抹掉(下一位用户再协商一次,旧 Arc 还被别人用着),
+    /// 既浪费一个通道也不再有统一收口。
+    pub async fn forget_sftp_for(&self, session_id: &str, epoch: u64) {
+        self.reclaim_open_lock_for(session_id, epoch);
+        let removed = {
+            let mut cache = self.sftp_sessions.lock().await;
+            match cache.get(session_id) {
+                Some((cached, sftp)) if *cached == epoch => {
+                    let sftp = sftp.clone();
+                    cache.remove(session_id);
+                    Some(sftp)
+                }
+                _ => None,
+            }
+        };
+        // 关闭在锁外做:SFTP close 要等对端确认,不能持缓存锁。
+        if let Some(sftp) = removed {
+            let _ = tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, sftp.close()).await;
+        }
+    }
+
+    /// 按代次移除协商闸门登记。
+    ///
+    /// 不再设「只有最后一个持有者才删」的条件:回收那一刻正有人在协商/排队是
+    /// 常态,旧实现因此几乎总是删不掉,登记随每条唯一 SID(AI 每轮重连都是新
+    /// SID)无界积累。按代次判归属就够了 —— 在途持有者手里的 Arc 继续有效(它
+    /// 自己会在代次校验处失败退出),后来者拿到的是新一代的闸门。
+    fn reclaim_open_lock_for(&self, session_id: &str, epoch: u64) {
+        let mut locks = self.sftp_open_locks.lock().unwrap();
+        if matches!(locks.get(session_id), Some((cached, _)) if *cached == epoch) {
+            locks.remove(session_id);
+        }
+    }
+
+    /// 取/建该会话在**当前代次**上的协商闸门。
+    ///
+    /// 代次变了就换闸门:上一代可能还卡在慢握手上,新一代不该排在它后面。
+    fn open_lock_for(&self, session_id: &str, epoch: u64) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.sftp_open_locks.lock().unwrap();
+        if let Some((cached, lock)) = locks.get(session_id) {
+            if *cached == epoch {
+                return lock.clone();
+            }
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(session_id.to_string(), (epoch, lock.clone()));
+        lock
+    }
+
+    /// 测试用:当前协商闸门登记数(按 SID 计)。
+    #[cfg(test)]
+    pub(super) fn open_lock_registrations(&self) -> usize {
+        self.sftp_open_locks.lock().unwrap().len()
+    }
+
+    /// 测试用:模拟「有人正持有本代闸门」,返回该 Arc。
+    #[cfg(test)]
+    pub(super) fn hold_open_lock_for_test(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> Arc<AsyncMutex<()>> {
+        self.open_lock_for(session_id, epoch)
+    }
+
+    /// 会话当前代次(不存在/已断开 → None)。
+    async fn live_epoch(&self, session_id: &str) -> Option<u64> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .filter(|s| s.alive.load(Ordering::Relaxed))
+            .map(|s| s.epoch)
     }
 
     /// 命中且代次仍一致的缓存通道;不一致(被重连/替换)视为未命中。
@@ -38,9 +128,13 @@ impl SshService {
     /// 都走这里,按 sessionId 复用可省掉反复协商的往返与通道开销。
     /// 缓存携带连接代次:命中时校验会话仍存活且代次一致(协商期间连接被
     /// 重连/替换的旧通道不得重新入缓存),不一致即丢弃重建。
-    /// 连接失效时缓存由 forget_sftp 清理。
-    /// 同会话并发未命中由协商锁去重:连接预热与首次列目录同时到达时,
+    /// 同会话并发未命中由协商闸门去重:连接预热与首次列目录同时到达时,
     /// 只有持锁者真正协商,其余等锁后直接命中缓存。
+    ///
+    /// 整段协商共用一个总预算(等协商锁 + 开通道 + 子系统 + SFTP 握手):
+    /// 服务端卡在任一步时不能让文件面板永远转圈;超时按「迟到确认会在服务端留下
+    /// 无主通道」处理 —— 已拿到的通道显式关,握手阶段的通道由 stream 持有,
+    /// 只能结束本代 transport 收口。调用方被取消时由开通道任务接管迟到确认。
     pub async fn open_sftp(
         &self,
         session_id: &str,
@@ -48,54 +142,58 @@ impl SshService {
         if let Some(s) = self.cached_sftp(session_id).await {
             return Ok(s);
         }
-        let lock = {
-            let mut locks = self.sftp_open_locks.lock().unwrap();
-            locks
-                .entry(session_id.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
+        let deadline = tokio::time::Instant::now() + super::SFTP_NEGOTIATE_TIMEOUT;
+        // 会话指针与代次必须在同一临界区取:后面的每一条校验都以这个 epoch 为准。
+        let (session, epoch, lock) = {
+            let sessions = self.sessions.lock().await;
+            let s = sessions
+                .get(session_id)
+                .filter(|s| s.alive.load(Ordering::Relaxed))
+                .ok_or("会话不存在或已断开")?;
+            (s.clone(), s.epoch, self.open_lock_for(session_id, s.epoch))
         };
-        let _negotiating = lock.lock().await;
+        let _negotiating = tokio::time::timeout_at(deadline, lock.lock())
+            .await
+            .map_err(|_| "打开 SFTP 通道超时".to_string())?;
         if let Some(s) = self.cached_sftp(session_id).await {
             return Ok(s);
         }
+        // 等闸门期间连接可能被替换/断开:旧句柄上协商出来的通道只会挂在废弃连接上。
+        if self.live_epoch(session_id).await != Some(epoch) {
+            return Err("会话连接已变化,请重试".into());
+        }
         // 通道协商(channel_open + 子系统 + SFTP 握手)在高 RTT 下要好几个往返,
         // 与 exec 同理:取 Handle 副本后立刻放锁,不阻塞终端输入/输出。
-        // epoch 必须在取 Handle 的同一临界区内捕获,后续校验才有意义。
-        let (session, epoch) = {
-            let sessions = self.sessions.lock().await;
-            let s = sessions.get(session_id).ok_or("会话不存在或已断开")?;
-            if !s.alive.load(Ordering::Relaxed) {
-                return Err("会话不存在或已断开".into());
-            }
-            (s.clone(), s.epoch)
-        };
-        let sftp = {
-            // 与业务 exec 同一条开通道路径:配额打满时让路(关掉常驻探活)再试一次。
-            let channel = Self::open_exec_channel(&session, None).await?;
-            if let Err(e) = channel.request_subsystem(true, "sftp").await {
-                // 通道已开成功,子系统被拒:显式关掉,别把名额留在服务端。
-                shut_down_channel(&channel).await;
-                return Err(format!("请求 sftp 子系统失败: {}", e));
-            }
-            let stream: BoxStream = Box::new(channel.into_stream());
-            // 握手阶段通道已经交给 stream 持有,失败时无法再单独 close(见
-            // Channel::into_stream 消费语义);SFTP 握手失败极少见,且调用方会
-            // 重连重建会话。
-            Arc::new(
-                russh_sftp::client::SftpSession::new(stream)
-                    .await
-                    .map_err(|e| format!("打开 SFTP 通道失败: {}", e))?,
-            )
-        };
+        let mut channel = Self::open_exec_channel(&session, Some(deadline)).await?;
+        match tokio::time::timeout_at(
+            deadline,
+            channel.channel_mut().request_subsystem(true, "sftp"),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("请求 sftp 子系统失败: {}", e)),
+            Err(_) => return Err("打开 SFTP 通道超时".into()),
+        }
+        let mut unpublished = UnpublishedSftp(Some(session.clone()));
+        let stream: BoxStream = Box::new(channel.take().into_stream());
+        let sftp =
+            match tokio::time::timeout_at(deadline, russh_sftp::client::SftpSession::new(stream))
+                .await
+            {
+                Ok(Ok(sftp)) => Arc::new(sftp),
+                Ok(Err(e)) => return Err(format!("打开 SFTP 通道失败: {}", e)),
+                Err(_) => return Err("打开 SFTP 通道超时".into()),
+            };
         // 库默认单请求 10s 超时,对高 RTT 链路(新加坡等)偏紧:一次网络抖动
         // 即报 "Timeout"。放宽到 30s,大文件并发分段下载(见 sftp::download)
         // 已保证单点慢不拖垮整体。
         sftp.set_timeout(30);
-        // 入缓存前校验代次:先拿 sessions 再拿 sftp_sessions(统一锁顺序)。
+        // 入缓存前再校验一次代次:先拿 sessions 再拿 sftp_sessions(统一锁顺序)。
         // 协商期间连接被替换/断开:这条通道挂在废弃的 SSH 连接上,直接报错,
         // 让调用方(及下一轮调用)重建,绝不入缓存;关闭动作必须在释放全部锁之后。
-        let mut cache = {
+        let mut stale: Option<Arc<russh_sftp::client::SftpSession>> = None;
+        {
             let sessions = self.sessions.lock().await;
             let current = sessions
                 .get(session_id)
@@ -103,20 +201,32 @@ impl SshService {
                 .map(|s| s.epoch);
             if current != Some(epoch) {
                 drop(sessions);
-                let _ = sftp.close().await;
+                if matches!(
+                    tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, sftp.close()).await,
+                    Ok(Ok(()))
+                ) {
+                    // SFTP 的关闭任务已接管该 stream，不再强关其 transport。
+                    unpublished.0 = None;
+                }
                 return Err("会话连接已变化,请重试".into());
             }
-            let cache = self.sftp_sessions.lock().await;
+            let mut cache = self.sftp_sessions.lock().await;
             // sessions 先于 sftp_sessions 获取,drop 顺序随意;这里显式释放 sessions
             // 避免持锁进入后续逻辑。
             drop(sessions);
-            cache
-        };
-        Ok(cache
-            .entry(session_id.to_string())
-            .and_modify(|(e, _)| *e = epoch)
-            .or_insert((epoch, sftp))
-            .1
-            .clone())
+            // 缓存里若躺着别的代次的旧通道(上一代回收漏掉/并发竞态),显式关掉再
+            // 覆盖 —— 直接 and_modify 覆盖会把它裸 drop,服务端通道就没人关了。
+            if let Some((cached, _)) = cache.get(session_id) {
+                if *cached != epoch {
+                    stale = cache.remove(session_id).map(|(_, s)| s);
+                }
+            }
+            cache.insert(session_id.to_string(), (epoch, sftp.clone()));
+            unpublished.0 = None;
+        }
+        if let Some(old) = stale {
+            let _ = tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, old.close()).await;
+        }
+        Ok(sftp)
     }
 }

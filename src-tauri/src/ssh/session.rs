@@ -8,6 +8,7 @@ use crate::events::emit_evt;
 use crate::state::record_session_event;
 
 use super::handler::SshHandler;
+use super::page::PageBinding;
 use super::probe::PingChannel;
 use super::SshService;
 
@@ -34,18 +35,53 @@ pub(crate) fn pump_exit_reason(st: &serde_json::Value) -> String {
 ///
 /// 必须显式调用:russh 的 `Handle::drop` 只打一条 debug 日志,**不会**关闭连接。
 /// 被替换或被遗弃的会话若只靠 drop,会一直占着 TCP 连接与通道接收窗口。
+///
+/// 分两步,顺序不能反:
+/// 1. **有界优雅**:整段(含跳板)只给 [`super::GRACEFUL_CLOSE_BUDGET`]。拿不到
+///    Handle 的读锁(有 `tcpip_forward` 正持写锁)或对端不回应就立刻放弃;
+/// 2. **无条件强关**:fd 副本 `shutdown(Both)`。评审 #4 的复现正是「第 1 步超时后
+///    什么都没发生」—— 会话表已摘除、断开了 ~15s,服务端 TCP 还活着。
 pub(super) async fn shut_down_session(session: Arc<Session>) {
-    for j in &session.jump_handles {
-        let _ = j
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+    struct CloseOnDrop(Arc<Session>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            self.0.kill_transport();
+        }
     }
-    let _ = session
-        .handle
-        .lock()
-        .await
-        .disconnect(russh::Disconnect::ByApplication, "", "en")
+    let guard = CloseOnDrop(session);
+    let _ = tokio::time::timeout(super::GRACEFUL_CLOSE_BUDGET, graceful_close(&guard.0)).await;
+}
+
+/// 尽力发一条 `SSH_MSG_DISCONNECT` 并等对端收尾。每一跳各带短超时。
+async fn graceful_close(session: &Session) {
+    for j in &session.jump_handles {
+        let _ = tokio::time::timeout(
+            super::TRANSPORT_DISCONNECT_TIMEOUT,
+            j.disconnect(russh::Disconnect::ByApplication, "", "en"),
+        )
         .await;
+    }
+    // 读锁:关闭只需要 &Handle,不该和「开通道」的读锁互斥,更不能因为有人在
+    // 等 `tcpip_forward` 的写锁而永久排在后面。
+    if let Ok(handle) = tokio::time::timeout(super::HANDLE_LOCK_WAIT, session.handle.read()).await {
+        let _ = tokio::time::timeout(
+            super::TRANSPORT_DISCONNECT_TIMEOUT,
+            handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+        )
+        .await;
+    }
+}
+
+/// 退役一代会话(同 SID 替换):缓存与协商登记按代次回收 + 有界断开。
+///
+/// 调用点必须**先**同步强关旧代传输(见 connect::connect_pending),这里负责
+/// 剩下的收尾 —— 它跑在独立任务里,调用方被取消也不会漏。
+impl SshService {
+    pub(super) async fn retire_session(&self, session_id: String, session: Arc<Session>) {
+        let epoch = session.epoch;
+        shut_down_session(session).await;
+        self.forget_sftp_for(&session_id, epoch).await;
+    }
 }
 
 /// 从会话表回收"这一代"连接:表里仍是同一个 Arc 时才移除并显式断开。
@@ -70,8 +106,9 @@ pub(super) async fn reclaim_session(
     // 只回收这一代的探活:`.await` 期间同 sessionId 可能已经重连出新一代并挂上
     // 自己的循环,按 epoch 匹配才不会误杀新代际、也不留下死会话的句柄。
     service.stop_latency_probe_for(session_id, removed.epoch);
-    service.forget_sftp(session_id).await;
+    let epoch = removed.epoch;
     shut_down_session(removed).await;
+    service.forget_sftp_for(session_id, epoch).await;
     true
 }
 
@@ -101,7 +138,7 @@ pub(super) fn watch_internal_transport<R: tauri::Runtime>(
             }
             let closed = session
                 .handle
-                .try_lock()
+                .try_read()
                 .map(|handle| handle.is_closed())
                 .unwrap_or(false);
             if closed {
@@ -124,14 +161,36 @@ pub(super) fn watch_internal_transport<R: tauri::Runtime>(
 }
 
 #[derive(Default)]
-pub(super) struct PendingConnection {
+pub(crate) struct PendingConnection {
     pub(super) cancelled: AtomicBool,
     pub(super) notify: tokio::sync::Notify,
+    /// 已验签 AI 建连所属的主文档绑定;终端/Batch 无页面绑定(None)。
+    pub(super) page: Option<PageBinding>,
+    /// 命令层为该次建连登记的生命周期令牌:页面失效/定向断开/被替换时随
+    /// `cancel()` 同步置位,只作用于这一代(新代有它自己的令牌)。
+    pub(super) lifecycle: Option<Arc<AtomicBool>>,
 }
 impl PendingConnection {
+    pub(super) fn new(page: Option<PageBinding>, lifecycle: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+            page,
+            lifecycle,
+        }
+    }
+    pub(super) fn page_binding(&self) -> Option<PageBinding> {
+        self.page
+    }
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.store(true, Ordering::Release);
+        }
         self.notify.notify_one();
+    }
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
     pub(super) async fn cancellation(&self) {
         // notify_one retains a permit when disconnect precedes this await.
@@ -194,11 +253,13 @@ impl SessionKind {
 }
 
 pub struct Session {
-    /// Handle 不可 Clone(内含 receiver),tcpip_forward 需要 &mut 而其余方法
-    /// 只要 &self,故以 Arc<tokio::sync::Mutex<_>> 共享:exec/open_sftp/转发只在
-    /// "开通道/子系统/转发请求"这一个往返期间持互斥,数据读写不经过它,
-    /// 不会阻塞终端热路径。
-    pub handle: Arc<tokio::sync::Mutex<Handle<SshHandler>>>,
+    /// Handle 不可 Clone(内含 receiver);`tcpip_forward` 需要 `&mut`,其余方法
+    /// 只要 `&self`(多个 AI exec 并发开通道是常态),故用 **读写锁** 共享:
+    /// 开通道/exec/子系统/PING 全部走读锁,只有 `tcpip_forward` 走写锁。
+    /// 以前用互斥锁,一条在途的 `channel_open_session`(服务端卡住不确认)会把
+    /// 关闭路径、其他页面的 exec 以及探活一起堵死 —— 这就是「断开被在途开通道
+    /// 阻塞近 1s」的根因。数据读写不经由此锁,终端热路径不受影响。
+    pub handle: Arc<tokio::sync::RwLock<Handle<SshHandler>>>,
     pub writer: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
     pub host: Value,
@@ -206,6 +267,12 @@ pub struct Session {
     /// `find_by_host`、`write`/`resize` 都按它分流。
     pub kind: SessionKind,
     pub jump_handles: Vec<Handle<SshHandler>>,
+    /// 本代传输的强关器(链路根 TCP 的 fd 副本)。
+    ///
+    /// `russh` 不暴露底层 socket,而关闭路径随时可能撞上被占死的 `handle` 写锁
+    /// (`tcpip_forward`)或一个不回应 DISCONNECT 的对端。持有这条 fd 副本,
+    /// 才能在任何时序下保证「断开后服务端 TCP 归零」。见 [`super::TransportKiller`]。
+    pub transport: Option<super::TransportKiller>,
     /// 存活标记(代际身份)。数据泵靠它判断"自己是否仍是该会话的主人",
     /// 置 false 的时机:被新会话替换(connect)、主动断开(disconnect)、
     /// 远端关闭后的自回收(数据泵收尾)。热路径上只做原子读。
@@ -245,6 +312,9 @@ pub struct Session {
     /// 锁序固定 `ping` → `ping_release`,两者都不与 `handle` 锁交叉持有。
     pub(super) ping_release: tokio::sync::Mutex<()>,
     pub(super) generation: Arc<PendingConnection>,
+    /// 建连时所属的主文档绑定(`PageBinding`)。只有经文档租约验签的 AI 建连
+    /// 有值;终端会话与 Batch 为 None,不受页面换代影响(由显式断开/重连接管)。
+    pub page: Option<PageBinding>,
 }
 
 impl Session {
@@ -288,6 +358,34 @@ impl Session {
         // 重试才有意义 —— 真实 sshd 上提前撞墙就是在这里丢的。
         self.release_ping(stale).await;
         true
+    }
+
+    /// 有界地终止本代 transport。
+    ///
+    /// 用于「请求已在途、确认可能迟到」的失败:`russh 0.46` 的 `Channel` 没有 `Drop`,
+    /// `channel_open_session` 超时后即使本地丢弃 future,服务端一旦确认就会留下一条
+    /// 谁也不认领的 session 通道(MaxSessions 名额泄漏)。此时唯一能保证回收的动作
+    /// 是结束整条连接 —— 服务端随之清掉它的全部通道。
+    ///
+    /// 先做 fd 强关:连接一旦关掉,`disconnect()` 那句消息发不发得出去都不再影响
+    /// 「TCP 是否还活着」,而 `disconnect` 自己可能被写锁/对端拖住。
+    pub(super) async fn disconnect_transport(&self, reason: &str) {
+        self.kill_transport();
+        let handle = tokio::time::timeout(super::HANDLE_LOCK_WAIT, self.handle.read()).await;
+        if let Ok(handle) = handle {
+            let _ = tokio::time::timeout(
+                super::TRANSPORT_DISCONNECT_TIMEOUT,
+                handle.disconnect(russh::Disconnect::ByApplication, reason, "en"),
+            )
+            .await;
+        }
+    }
+
+    /// 同步强关本代传输(fd 副本 `shutdown(Both)`):不加锁、不 await、不可被取消。
+    pub fn kill_transport(&self) {
+        if let Some(transport) = &self.transport {
+            transport.kill();
+        }
     }
 }
 
@@ -339,8 +437,9 @@ impl Drop for PendingGuard {
                 drop(pending);
                 if let Some(session) = removed {
                     crate::ai_tools::hostinfo::clear_session_cache(&sid);
-                    service.forget_sftp(&sid).await;
+                    let epoch = session.epoch;
                     shut_down_session(session).await;
+                    service.forget_sftp_for(&sid, epoch).await;
                 }
             });
         }
@@ -376,6 +475,8 @@ impl SshService {
             kind: old.kind,
             // 夹具是直连主机没有跳板;Handle 不可 Clone,测试钩子不带跳板句柄
             jump_handles: Vec::new(),
+            // 强关器不可复制:测试钩子只模拟"代次被接管",真连接仍归旧 Arc 所有
+            transport: None,
             alive: AtomicBool::new(old.alive.load(Ordering::Relaxed)),
             read_only: AtomicBool::new(old.read_only.load(Ordering::Relaxed)),
             epoch,
@@ -383,6 +484,7 @@ impl SshService {
             ping_disabled: AtomicBool::new(old.ping_disabled.load(Ordering::Relaxed)),
             ping_release: tokio::sync::Mutex::new(()),
             generation: old.generation.clone(),
+            page: old.page,
         });
         sessions.insert(session_id.to_string(), fresh);
         Some(old_epoch)
@@ -454,8 +556,9 @@ impl SshService {
         crate::ai_tools::hostinfo::clear_session_cache(session_id);
         if let Some(s) = removed {
             drop(sessions);
-            self.forget_sftp(session_id).await;
+            let epoch = s.epoch;
             shut_down_session(s).await;
+            self.forget_sftp_for(session_id, epoch).await;
         }
     }
 

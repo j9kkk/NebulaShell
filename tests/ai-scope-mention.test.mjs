@@ -70,6 +70,7 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
   const aiLinks = new vm.SyntheticModule([
     'clearThreadLinks', 'connectedAiHostKeys', 'getLinkState', 'aiLinkSession', 'linkHost',
     'linkHosts', 'linkedSessionIds', 'linksForThread', 'probeConnectedLinks', 'reviveLink', 'unlinkHost',
+    'beginThreadScopeChange', 'isThreadScopeTokenCurrent', 'threadAlive', 'ensureScopeOwners',
   ], function () {
     this.setExport('clearThreadLinks', () => {});
     this.setExport('connectedAiHostKeys', () => { calls.connected += 1; return [...connectedKeys]; });
@@ -78,7 +79,11 @@ async function bootAiAgentRun({ state, thread, connectedKeys }) {
     this.setExport('linkedSessionIds', () => []);
     this.setExport('linksForThread', () => []);
     this.setExport('probeConnectedLinks', async () => 0);
+    this.setExport('beginThreadScopeChange', () => 0);
+    this.setExport('isThreadScopeTokenCurrent', () => true);
+    this.setExport('threadAlive', () => true);
     for (const name of ['linkHost', 'linkHosts', 'reviveLink', 'unlinkHost']) this.setExport(name, async () => ({ ok: true }));
+    this.setExport('ensureScopeOwners', async () => []);
   }, { context });
 
   const ai = new vm.SyntheticModule([

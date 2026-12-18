@@ -350,6 +350,25 @@ test('停止也会结束等待中的确认卡', async () => {
   assertPaired(thread.history);
 });
 
+test('停止：并发的多个只读工具全部取消，不只取消最后一个', async () => {
+  const ac = new AbortController();
+  const pending = [];
+  const { ctx, thread, cancels } = harness({
+    rounds: [{ toolCalls: [call('a', 'read_file', { path: '/a' }), call('b', 'read_file', { path: '/b' })] }],
+    signal: ac.signal,
+    onExec: () => new Promise((resolve) => { pending.push(resolve); }),
+  });
+  const p = runAgentTurn(ctx);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pending.length, 2, '两个只读工具同时在途');
+  ac.abort();
+  assert.deepEqual([...cancels].sort(), ['run1', 'run2'], '停止必须取消全部活跃工具');
+  for (const resolve of pending) resolve({ status: 'aborted', output: 'partial' });
+  const r = await p;
+  assert.equal(r.status, 'aborted');
+  assertPaired(thread.history);
+});
+
 test('模型不支持工具：标记线程并以无工具重发', async () => {
   let flagged = 0;
   const err = Object.assign(new Error('nope'), { code: 'tools_unsupported' });

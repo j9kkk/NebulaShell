@@ -7,6 +7,7 @@ mod bridge;
 mod cloud;
 pub mod commands;
 pub mod config;
+pub mod document_lease;
 pub mod events;
 pub mod forward;
 pub mod host_io;
@@ -224,6 +225,14 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            // 主文档身份租约:配置里的主窗口 create=false,由 assemble_main_window 先装
+            // on_navigation / on_web_resource_request 再 build —— 首载响应同样受租约约束
+            // (不能等窗口建好再装钩,那样首载文档拿不到凭据)。
+            let lease = Arc::new(document_lease::DocumentLease::new());
+            app.manage(lease.clone());
+            // 主文档换代/销毁 → 同步撤销该视图代次的 AI 连接 + 异步元数据收口。
+            crate::state::install_document_reclaimer(&handle, &lease);
+            document_lease::assemble_main_window(app, &lease)?;
             if test_mode {
                 // 测试桥:HTTP eval 通道 + 端口写文件
                 let port_file = std::env::var("NEBULA_TEST_BRIDGE_FILE")
@@ -450,11 +459,32 @@ fn nebula_set_appearance(window: tauri::WebviewWindow, theme: String) -> Result<
 #[tauri::command]
 async fn nebula_invoke(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
+    lease: tauri::State<'_, Arc<document_lease::DocumentLease>>,
     channel: String,
     payload: serde_json::Value,
+    page_nonce: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    commands::nebula_invoke(app, state, channel.replace("__", ":"), payload).await
+    let channel = channel.replace("__", ":");
+    // 只有 AiLink 建连/断开需要主文档身份：缺证/失效 → 有界失败信封（不建连、不等待）；
+    // 其它通道不查租约、不等。过时文档（旧页零前置 IPC 迟到抵达）在这里被拒。
+    let page = match commands::authorize_page(
+        lease.inner(),
+        webview.label(),
+        page_nonce.as_deref(),
+        &channel,
+        &payload,
+    ) {
+        Ok(page) => page,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "error": format!("{} ({})", err.message(), err.code()),
+            }));
+        }
+    };
+    commands::nebula_invoke(app, state, channel, payload, page).await
 }
 
 // 监控任务管理(随连接启停,3s 采样)

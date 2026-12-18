@@ -12,7 +12,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | 路径 | 职责 |
 |---|---|
 | `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在）；`style.css` 为 46 行 `@import` 入口，43 个域 partial 在 `src/styles/*.css`（单测 `readAllCss` 按入口顺序拼接） |
-| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / file-transfer / remote-editor / rdp / desktop-pipeline / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` / `terminal.js` / `sftp.js` / `file-transfer.js` / `remote-editor.js` / `rdp.js` / `ai-agent-ui.js` / `ai-agent-run.js` / `ai-composer.js` / `ai.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/`、`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai/` 子目录） |
+| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / file-transfer / remote-editor / rdp / desktop-pipeline / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` / `terminal.js` / `sftp.js` / `file-transfer.js` / `remote-editor.js` / `rdp.js` / `ai-agent-ui.js` / `ai-agent-run.js` / `ai-composer.js` / `ai-links.js` / `ai.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/`、`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai-links/`、`ai/` 子目录） |
 | `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars、host-util 等），可被前端模块与单测直接 import |
 | `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
@@ -99,11 +99,20 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `state` / `events` / 各领域服务（子模块间为单向 DAG，唯一横向边 `ssh.rs → logs.rs`
    复用「连接即录」辅助，无反向依赖）。
 4. **`ssh/` 目录模块（Batch 2C-1 已拆完）**：原 ~4.1k 行 `ssh.rs`（含 ~1.6k 行内联测试）已拆为
-   `ssh/{mod.rs,handler.rs,session.rs,connect.rs,exec.rs,sftp_pool.rs,probe.rs,tests.rs,tests_probe.rs,tests_probe/}`，
+   `ssh/{mod.rs,auth.rs,handler.rs,session.rs,connect.rs,exec.rs,sftp_pool.rs,probe.rs,page.rs,tests.rs,tests_probe.rs,tests_probe/}`，
    每个生产子文件 ≤ 600 行；`mod.rs` 保留 `SshService` 定义与对外公开门面，`crate::ssh::*` 外部签名
    100% 兼容。Batch 0A 确立的 `sessions → sftp_sessions` 锁序与锁外 `sftp.close().await` 完整保留；
    依赖方向严格单向（`ssh/*` 只依赖 `config` / `events` / `session_meta` / `state` 等基础层，
    不反向依赖 `commands` / `transfer` / `sftp`）。
+   - `auth.rs`（密码/私钥认证与键盘交互降级）与 `page.rs`（主文档租约凭据 `PageAuth` / `PageBinding`、
+     按视图实例代次的同步撤销登记与上一代 AI 会话/元数据回收）是随「P0 SSH 资源回收」新增的两个
+     子文件；`tests_probe/reclaim_tests.rs` 为对应的进程内 mock sshd 回收用例组。
+   - **`Session.handle` 是 `Arc<tokio::sync::RwLock<Handle<SshHandler>>>`**：开通道 / exec / 子系统 /
+     探活全部走读锁（并发常态），只有 `tcpip_forward` 走写锁。以前用互斥锁时，一条在途的
+     `channel_open_session`（服务端不确认）会把关闭路径、其他页面的 exec 与探活一起堵死。
+   - **所有可能无界的往返都有常量预算**（`CONNECT_BUDGET` / `OPEN_CHANNEL_TIMEOUT` /
+     `HANDLE_LOCK_WAIT` / `FORWARD_REQUEST_TIMEOUT` / `TRANSPORT_DISCONNECT_TIMEOUT` /
+     `SFTP_NEGOTIATE_TIMEOUT` / `SFTP_CLOSE_TIMEOUT` / `EXEC_OPEN_BUDGET`）。
 5. **`config/` 目录模块（Batch 2B-2 已拆完）**：原 ~3.6k 行 `config.rs` 已拆为
    `config/{mod.rs,crypto.rs,history.rs,bookmarks.rs,hosts.rs,export.rs,import.rs,import_apply.rs,import_match.rs,settings.rs,tests.rs}`，
    每个生产子文件 ≤ 600 行。`mod.rs` 保留 `Store` 唯一 `data: Mutex` 锁、`load`/`save`/`snapshot`/
@@ -277,13 +286,39 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    白名单，杜绝拆分子模块漏 import 在运行时抛 `ReferenceError` 的同类回归。全仓 `src/` 非测试
    `.js`/`.css` 已无 >1,000 行文件（最大 834 行）。前端全量门禁 1,232/1,232 通过。
 
+16. **AI 连接池 `ai-links/` 目录模块与生命周期修复（P0）**：`src/modules/ai-links.js`（旧 532 行）拆为
+   171 行薄门面 + `ai-links/{pool,operations}.js`（298 / 618 行）：`pool.js` 承担条目形状/owners 身份集合/
+   代次与可撤销 pending 意图/每主机串行队列/统一建链限流与失败清理台账；`operations.js` 承担
+   `linkHost`/`linkHosts`/`reviveLink`/`unlinkHost`/`clearThreadLinks`/`ensureScopeOwners` 与超时撤销；
+   门面保留 `handleLinkSessionStatus`/`setLinkLatency`/`probeLinkLatency`/`probeConnectedLinks` 与全部原导出签名。
+   修复：① 普通/强制/自动恢复共享每主机在途 connectOp，等待旧 SID 断开后才建新链，过期成功只补断自身
+   SID；② 范围替换用 `beginThreadScopeChange` 推进代次，首连期间清空/删除/批量后续任务不会把迟到成功写回
+   `thread.scope`，最后 owner 离开后 pending 与连接均归零；③ `runner` 的自动恢复与工具重试前后复核当前
+   run/线程/取消/实时范围，已移除主机绝不被自动连回，停止时 `activeRuns` 取消全部活跃工具（不再只取消最后
+   一个）；④ 失败断开保留可重试清理，下一次建链前先补清理，避免新旧 SID 叠加。同时把 runner 的
+   run 守卫/工具重试收口抽为 `ai-agent-run/run-guard.js`（67 行）、单台重连语义抽为
+   `ai-agent-run/reconnect.js`（34 行），三个被改的生产文件（`ai-agent.js` 599 行、`runner.js` 594 行、
+   `scope-controller.js` 600 行）均控制在 ≤600 行。
+   **R1 返修（reviewer #405）**：⑤ `recoverGoneTarget` 在首个工具 IPC 之前、revive 等待之后各复核一次
+   `hostStillAllowed`，被停止/换轮/移除后不再发第 2 次 IPC、不写 SID/索引、不误断共享 owner；⑥ 回合预检改走
+   `ensureScopeOwners`：范围内健康共享 SID 也先登记本对话 owner（SID 复用绝不当作范围复用），历史共享范围
+   真实调用路径 refs 2→1→0 不误断，idle 主机仍走限流 revive；⑦ 单选连续切换在第一次 await 前取代次
+   （token）并撤销旧 pending，旧选择返回后不得覆盖最新选择；⑧ `applyScopeSelection` 把授权复位
+   （清授权/下载污点/full 档降级/清 sendBlocked/落盘）排到 `clearThreadLinks` 之前，清空范围与新增共享主机
+   都会真实复位。新增 `tests/ai-links.test.mjs`（真实模块 VM + 可挂起/可失败的独立后端 SID 桩 +
+   `ensureScopeOwners` 用例）、`tests/ai-links-lifecycle.test.mjs`（真实 scope-controller 范围替换/首连清空/
+   单选竞态/清空复位/共享主机复位时序）、`tests/ai-run-guard.test.mjs`（自动恢复前后范围/取消复核、
+   revive 期间停止/换轮不重试不写索引与 untilAbort）与 `tests/ai-agent.test.mjs` 多工具同时取消用例；
+   `tests/p0-contract.test.mjs` 改读门面+子模块源码合集并加 owners/代次/范围外拒绝断言。
+   前端全量门禁 1,253/1,253 通过。
+
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
 | Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`transfer/` 已在 Batch 2C-3 拆完（`mod/task/engine/ledger/tests`，含台账并发落盘与并发管道拷贝修复）；`rdp/` 与 `vnc/` 已在 Batch 2D-1 拆完（`rdp/{mod,cert,settings,input,frame_out,session,session_io}`、`vnc/{mod,protocol,framebuffer,input,session}`，非 macOS 剪贴板轮询下线）；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs`、`rdp_test.rs`、`vnc_test.rs`、`rdp_clipboard/tests.rs` 不改一行仍通过 |
-| Batch 4 | 拆前端 `src/modules` 大文件已完成：`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai/` 全部按域拆为 ≤600 行子模块并保留薄门面（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/` 目录，`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义；全前端 0 循环依赖 |
+| Batch 4 | 拆前端 `src/modules` 大文件已完成：`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai-links/`、`ai/` 全部按域拆为 ≤600 行子模块并保留薄门面（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/` 目录，`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义；全前端 0 循环依赖 |
 
 ## 3. 核心 IPC 契约
 
@@ -308,16 +343,59 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 - 测试模式：`NEBULA_TEST=1`、`NEBULA_USER_DATA`、`NEBULA_TEST_SAVE_PATH`；`test_mode`
   下日志目录隔离、`local:*` 不派生外部进程。集成测试需要真实扫描目录时用
   `test_mode=false` + `settings.sessionLog.dir=<绝对临时目录>` 隔离。
+- 主文档身份租约（`document_lease.rs`，不依赖 `ssh` / `commands` / `AppState`）：
+  - 窗口装配：`tauri.conf.json` / `tauri.macos.conf.json` 的主窗口 `create:false`；`lib.rs`
+    的 `setup` 用 `WebviewWindowBuilder::from_config` 先装 `on_navigation` /
+    `on_web_resource_request` 再 `build`（首载响应与后续导航同受约束），窗口销毁事件 →
+    `destroy_view`。每次本地可信顶层入口导航同步撤销该视图前代并预留唯一导航票据，
+    凭据随该代主 HTML 响应交付（`<meta name="nebula-page-nonce">`），不按 URL / 到达顺序 /
+    Finished / 事后 eval 认领。
+  - `nebula_invoke` 实际签名：`nebula_invoke(app, webview, state, lease, channel, payload,
+    page_nonce)`；`page_nonce: Option<String>` 是**顶层**可选参数（`src/nebula-shim.js` 从
+    meta 读取后附加），不混入业务 `payload`；`commands::nebula_invoke_generic<R>` 与
+    `{ok,data|error}` 信封不变。
+  - 只有 AiLink 建连/断开（`ssh:connect` / `ssh:connectQuick` / `ssh:disconnect`，`sessionId` 以
+    `ailink-` 开头或 `kind == "ailink"`）校验租约：入口 `commands::authorize_page` 取
+    `lease.verify(&view_for_label(webview.label()), nonce)` 并把 `(Arc<DocumentLease>, PageLease)`
+    包成 `ssh::PageAuth` 经 `nebula_invoke_with_page` → `commands::ssh::dispatch` 下沉到
+    `SshService::connect_verified` / `disconnect_page`；缺证/过时/未知视图返回
+    `{ok:false,error:"… (document_lease_missing|stale|unknown_view)"}` 有界失败。旧文档即使此前
+    零业务 IPC、在 Started 之后迟到抵达也因 nonce 已换代在入口被拒；其它通道（终端/batch/settings/
+    hosts）不查租约、零等待，`commands::nebula_invoke_generic<R>` 与信封不变。
+  - **发布屏障与回收（页面租约 → SSH 生命周期）**：
+    - `SshService::connect_inner` 在首个 `await` 前登记生命周期 token 并按 `PageBinding{instance,
+      generation}` 写入 `page_bindings: Mutex<PageRegistry>`（同步短锁，不跨 await）；`PageAuth::
+      with_current` 在 `connect_pending` 持有 `sessions` 锁的同一同步短临界区内复验当前文档，过时
+      连接绝不入表、不发 `connected`、不写 `log_hosts`、不留 pending/探活，返回有界取消错误并交
+      异步有界清理。
+    - 文档换代/窗口销毁的租约失效订阅由 `state::install_document_reclaimer` 安装：回调同步调用
+      `revoke_page(instance, generation)`（取消该视图该代在途 token、把已发布会话标记 `alive=false`
+      并强关 fd 副本，不持异步锁），随后 `spawn` 异步 `cleanup_revoked` 按子代次/`SID`+`epoch`
+      定向摘会话、pending、SFTP 缓存与轻量探活；仅当 `!has_live_or_pending(sid)` 时才清理
+      `log_hosts` / `stop_monitor` / `forwards.stop_by_session`，避免旧代回收误伤同 SID 新代。
+    - `ssh:disconnect` 的 AiLink 分支凭 `PageAuth` 复验后走 `disconnect_page(&sid, binding)`；AiLink
+      成功建连不写终端 `log_hosts`（仅非 AiLink 写），终端/batch 行为不变。
+  - 原生入口信号（锁版 tauri 2.11.6 / wry 0.55.1）：三端 `on_navigation` 只给 URL（无导航 id /
+    主框架标记）；`on_web_resource_request` 只在 `tauri` 自定义协议生效、三端都可改写响应体与
+    响应头；主文档请求判据 = `Sec-Fetch-Dest: document`（Chromium/WebView2）或
+    `Upgrade-Insecure-Requests`（WebKit 系，Fetch forbidden header，JS 不可伪造）；交付的入口
+    文档响应带 `Content-Security-Policy: frame-src 'none'; child-src 'none'`（子框架在引擎层
+    被拦，不会触发原生入口换代）与 `Cache-Control: no-store`。
+  - 三端入口信号证据（锁版源码 `wry 0.55.1` / `tauri 2.11.6`）：
+    - Linux WebKitGTK 2.50.6（**实测**：真窗口 + wkprobe 1–4）：`on_navigation` = `decide-policy`（只给 URI，可取消）；`on_web_resource_request` 可读 method/headers、可改 body 与响应头；主文档判据 `Upgrade-Insecure-Requests`（fetch 无此头，JS 伪造 `Accept` 无效）。
+    - Windows WebView2（仅源码，**未实测**）：`NavigationStarting` + `SetCancel`（`wry/webview2/mod.rs:675`）；`WebResourceRequested` 带 headers 迭代器（`:955`/`:1056`）；主文档判据 `Sec-Fetch-Dest: document`。
+    - macOS WKWebView（仅源码，**未实测**）：`decidePolicyForNavigationAction`；`WKURLSchemeHandler` 把 `allHTTPHeaderFields` 传入请求、响应头全量回写（`wry/wkwebview/class/url_scheme_handler.rs:125-248`）；WK 无 `Sec-Fetch-*` → 走 URI 头判据。
+    - 未实测端复跑：`npm run build:web` → `cargo tauri build`（或 `tauri dev`）→ DevTools 取 `<meta name="nebula-page-nonce">` → `location.reload()` 后旧值应得 `document_lease_stale`；`window.open('index.html')` 应为 `null`；`iframe` 应被 CSP 拦。
 
 ## 4. 共享状态与并发契约（`AppState`，定义于 `state.rs`）
 
 | 字段 | 职责与并发规则 |
 |---|---|
 | `store: Arc<Store>` | 主机库与设置唯一读写口；`data: Mutex<Value>`，落盘在 Store 内部串行 |
-| `ssh: Arc<SshService>` | 会话表 `sessions: AsyncMutex<HashMap<String, Arc<Session>>>`；`connect` 用 pending token 取消旧连接；`disconnect` 顺序：摘 pending → cancel token → 摘 session → `alive=false` → 停探活 → `forget_sftp` → `shut_down_session` |
+| `ssh: Arc<SshService>` | 会话表 `sessions: AsyncMutex<HashMap<String, Arc<Session>>>`；`connect` 用 pending token 取消旧连接；`disconnect` 顺序：摘 pending → cancel token → 摘 session → `alive=false` → 停探活 → `forget_sftp` → `shut_down_session`；`page_bindings: Mutex<PageRegistry>`（同步短锁）登记已验签 AI 连接与视图代次，供租约失效回调同步撤销（`revoke_page`）后异步定点清理（`cleanup_revoked`） |
 | `forwards: ForwardService` | `running: Mutex<HashMap<ruleId, RunningEntry>>` + `conns: Mutex<HashMap<ruleId, Arc<ConnTracker>>>`；`entry_is_running` 对 `kind=='R'` 视为仍在运行（远端监听靠 `RemoteForward` 句柄）；`stop_by_session` 在 `ssh:disconnect` 内调用，停止监听同时取消既有活跃连接 |
 | `transfers: Arc<TransferManager>` + `transfer_aborts` | 任务台账 `GLOBAL_CONCURRENCY=2`（`transfer/mod.rs` 唯一并发信号量），锁按 `sessionId` 排序防死锁；临时文件 `.nbpart-*` 记 `temps`，清理台账落盘走 `ledger_io` 串行闸 + pid/seq 唯一 `.tmp` + `spawn_blocking`；`epoch` 在 submit 时校验，重连后旧操作被拒 |
-| `logs: Mutex<HashMap<sid, LogEntry>>` + `log_hosts` | 活跃录制表；`LogEntry::active()` 为真时 `sessionLog:renameCast` / `deleteCast` 返回 `该录像正在录制中，请先停止录制`；断开不停录（日志跟会话走） |
+| `logs: Mutex<HashMap<sid, LogEntry>>` + `log_hosts` | 活跃录制表；`LogEntry::active()` 为真时 `sessionLog:renameCast` / `deleteCast` 返回 `该录像正在录制中，请先停止录制`；断开不停录（日志跟会话走）；**AiLink 临时无 PTY 会话不拥有终端录制元数据**：`log:start` / `log:stop` / `log:status` 在 `logs/guard.rs` 按 `SessionKind::from_session_id`（sessionId 前缀，不信 payload 类型声明、不查当前 epoch）在任何录制副作用之前隔离 `ailink-` 目标并返回 `AI 临时会话不支持终端录制`，不得仅凭 sid 新建、覆盖或删除其 `log_hosts`；AiLink 成功建连也不写 `log_hosts`，页面回收仅在无同 SID 存活/在途会话时清其 `log_hosts`/monitor/forward；终端（启动/停止/断开不停录）与 batch 行为不变 |
 | `monitors: Mutex<HashMap<sid, JoinHandle>>` | 会话探活任务，重复 `start_monitor` 先 abort 旧任务（见 `tests/monitor_lifecycle.rs`） |
 | `connection_lifecycle(sid)` | 进程级 `OnceLock` 弱引用表；`activation: tokio::sync::Mutex<()>` 串行化连接/断连，`begin()` 生成新 token 并使旧 token 置位 |
 | `ai_aborts` / `batch_aborts` / `ai_threads` / `updater` / `test_results` / `force_exit` | 按流/按批取消注册表、AI 线程存储、升级状态机、测试模式结果、强制退出标志 |
@@ -328,6 +406,16 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 ## 5. 流式与文件数据路径不变量
 
+- **句柄移交与会话发布同一临界区**：`connect_pending` 在 `sessions` 锁内移交 SetupHandles 并登记
+  会话，二者之间没有 `await`。同 SID 替换在释放发布屏障前强关旧代 TCP，独立任务按代次清理旧 SFTP
+  缓存和协商闸门；发布者取消不影响旧代收尾。
+- **开通道时取消**：独立任务负责接收迟到的通道确认，回执携带关闭守卫；确认到期未返回，或无法发送
+  CHANNEL_CLOSE 时，通过 fd 副本结束对应代次的 transport。SFTP stream 移交缓存前也有强关守卫。
+- **断开上限**：整段优雅断开预算 250 ms；调用被取消或超时时，fd 副本仍执行 `shutdown(Both)`，
+  无需等待 russh 的句柄读写锁。**主文档发布屏障**：`connect_pending` 在 `sessions` 锁内通过
+  `PageAuth::with_current` 同步复验租约后才移交句柄与入表（闭包内零 await）；租约失效回调只用同步
+  `PageRegistry` 撤销在途 token / 强关已发布会话 fd，再 `spawn` 异步按代次清理，旧代绝不误伤同 SID
+  新代；页面换代后旧文档的迟到建连/断开在入口与发布点双重被拒。
 - 终端字节只走 `ssh/connect.rs` 的 shell 通道回调 → 前端事件，不经 SFTP/文件接口。
 - `sftp_op` 对死通道（`Timeout` / `session closed` / `UnexpectedEof`）做一次
   `forget_sftp` + 重试；上传下载默认不覆盖、`EXCLUDE` 独占创建、发布用 rename。
@@ -347,6 +435,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/src/transfer/tests.rs` | 类型位分类/远端路径助手、终态不可逆守卫、台账双并发 `ledger_add`/`ledger_remove` 原子落盘无 `.tmp` 残留、1.5MB 管道字节逐字节一致、中途 cancel 无死锁及时退出 | 纯 Rust 单测（含 4 worker 多线程 runtime 与 duplex 慢源） |
 | `src-tauri/tests/ssh_forward_lifecycle.rs` | L 本地转发与 D SOCKS5（IPv4/域名编码）真实转发、停止后端口关闭、`ssh:disconnect` 回收转发与会话状态 | 真实协议 mock sshd + 回环 echo |
 | `src-tauri/tests/resource_lifecycle.rs` | 连接/通道不泄漏（russh `Handle::drop` 回归） | 计数型 mock sshd |
+| `src-tauri/src/ssh/tests_probe/reclaim_tests.rs` | 建连取消/页面换代/通道超时/迟到发布/跳板清理的资源回收：真实 TCP 连接计数（服务端 accept→会话结束、Linux 客户端 `/proc/net/tcp` ESTABLISHED，排除 TIME_WAIT）、`Observed.active` 在收到 `CHANNEL_CLOSE` 或连接结束后回落、100 轮同目标独立 AI SID 顺序重连活跃恒为 1；同址重载旧文档凭据被拒、新文档正例、在途 AI 建连被同步撤销、旧代清理迟到不误删同 SID 新代会话/探活；`commands/tests_page_lease.rs` 的 `page_*` 三项走 IPC 覆盖旧页零前置 IPC 迟到拒绝、换代替换不发 `connected`/不入表/不写 `log_hosts`、多 WebView 隔离与终端/batch 不受影响 | 进程内 russh mock sshd（`port: 0`）+ 动态回环 + MockRuntime IPC |
 | `src-tauri/tests/slow_download.rs` | 慢链路大文件下载与自愈 | mock sshd SFTP 读延迟 |
 | `src-tauri/tests/monitor_lifecycle.rs` | 重复 `start_monitor` 不累积探活任务 | MockRuntime |
 | `src-tauri/tests/{ai_threads_ipc,credential_roundtrip,host_config_ux,import_export_acceptance,integration,latency_probe,ops_note_field,persistence_across_restart,sftp_editor}.rs` | AI 线程 IPC、凭据往返、主机配置/导入导出、SFTP 编辑器、持久化等 | 单元/集成混合 |

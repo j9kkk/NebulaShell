@@ -46,7 +46,8 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
   const linkMod = new vm.SyntheticModule(
     ['clearThreadLinks', 'getLinkState', 'aiLinkSession', 'linkHost', 'linkHosts',
       'linkedSessionIds', 'linksForThread', 'connectedAiHostKeys', 'probeConnectedLinks',
-      'reviveLink', 'unlinkHost'],
+      'reviveLink', 'unlinkHost', 'beginThreadScopeChange', 'isThreadScopeTokenCurrent', 'threadAlive',
+      'ensureScopeOwners'],
     function () {
       this.setExport('connectedAiHostKeys', () => [...pool().values()]
         .filter((e) => e.status === 'connected')
@@ -87,7 +88,7 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
         if (t) t.scope = [];
         return 0;
       });
-      this.setExport('reviveLink', async (t, key) => {
+      const reviveImpl = async (t, key) => {
         linkCalls.push({ op: 'revive', key });
         reviveStats.active += 1;
         reviveStats.maxActive = Math.max(reviveStats.maxActive, reviveStats.active);
@@ -108,6 +109,21 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
         } finally {
           reviveStats.active -= 1;
         }
+      };
+      this.setExport('reviveLink', reviveImpl);
+      // 回合预检：已连主机仅登记 owner（这里桩简化为不重建），idle/断链主机走 revive。
+      this.setExport('ensureScopeOwners', async (t, keys) => {
+        const out = [];
+        for (const key of keys || []) {
+          const entry = pool().get(key);
+          if (entry && entry.status === 'connected') {
+            out.push({ key, status: 'connected', reused: true });
+            continue;
+          }
+          await reviveImpl(t, key);
+          out.push({ key, status: pool().get(key)?.status || 'idle' });
+        }
+        return out;
       });
       this.setExport('linkedSessionIds', () => [...pool().values()]
         .filter((l) => l.status === 'connected' && l.sessionId)
@@ -123,6 +139,10 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
         return entry && entry.status === 'connected' && entry.sessionId ? entry : null;
       });
       this.setExport('probeConnectedLinks', () => 0);
+      let scopeToken = 0;
+      this.setExport('beginThreadScopeChange', () => { scopeToken += 1; return scopeToken; });
+      this.setExport('isThreadScopeTokenCurrent', () => true);
+      this.setExport('threadAlive', () => true);
     },
     { context },
   );

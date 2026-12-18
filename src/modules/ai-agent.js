@@ -3,6 +3,7 @@
 // 历史只写线程对象本身（thread.history，中立格式），不得写 state.aiHistory/aiReq 视图。
 import { AI_AGENT_TOOLS, AI_EXEC_TOOL, AI_EDIT_TOOL } from '../shared/ai-tools-schema.js';
 import { AI_SYSTEM_PROMPT_BASE } from '../shared/ai-presets.js';
+import { untilAbort } from './ai-agent-run/run-guard.js';
 
 const KNOWN_TOOLS = new Set(AI_AGENT_TOOLS.map((t) => t.name));
 // 「使用已保存的登录密码」：只传标记，明文留在后端。
@@ -180,18 +181,6 @@ export function formatToolResult(tool, args, res) {
   return (head.length ? head.join('；') + '\n' : '') + wrapUntrusted(output || '（无输出）');
 }
 
-// 让等待中的用户交互（确认卡、密码框）也能被「停止」打断。
-function untilAbort(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    const onAbort = () => resolve(null);
-    signal.addEventListener('abort', onAbort, { once: true });
-    Promise.resolve(promise).then((v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
-      () => { signal.removeEventListener('abort', onAbort); resolve(null); });
-  });
-}
-
 export async function runAgentTurn(ctx) {
   const { thread, adapter = {}, signal } = ctx;
   const uuid = ctx.uuid || (() => crypto.randomUUID());
@@ -199,14 +188,11 @@ export async function runAgentTurn(ctx) {
   const sudoCache = ctx.sudoCache instanceof Map ? ctx.sudoCache : null;
   const steps = [];
   let useTools = Array.isArray(ctx.tools) && ctx.tools.length > 0;
-  let currentRun = null;
-  let status = 'done';
-  let error = null;
-  let oobCount = 0;
+  const activeRuns = new Set(); let status = 'done'; let error = null; let oobCount = 0;
   const maxOob = ctx.maxOutOfScope ?? 2;
   const aborted = () => !!signal?.aborted;
-  // 停止必须立刻结束正在跑的远端命令：execTool 要等命令结束才返回，不能等它。
-  const onAbort = () => { if (currentRun && ctx.cancelTool) Promise.resolve(ctx.cancelTool(currentRun)).catch(() => {}); };
+  // 停止必须立刻结束正在跑的远端命令：并发的多个只读/编辑工具全部取消，不能只留最后一个。
+  const onAbort = () => { if (ctx.cancelTool) for (const id of [...activeRuns]) Promise.resolve(ctx.cancelTool(id)).catch(() => {}); };
   signal?.addEventListener?.('abort', onAbort);
 
   function trackScopeOutcome(step, args, res) {
@@ -227,7 +213,7 @@ export async function runAgentTurn(ctx) {
 
   async function exec(step, req) {
     const toolRunId = uuid();
-    currentRun = toolRunId;
+    activeRuns.add(toolRunId);
     adapter.stepRun?.(step, toolRunId);
     try {
       const res = await ctx.execTool({ toolRunId, sessionId: ctx.sessionId, mode: getMode(), ...req });
@@ -240,7 +226,7 @@ export async function runAgentTurn(ctx) {
     } catch (e) {
       return { status: 'error', code: 'failed', message: e?.message || String(e) };
     } finally {
-      if (currentRun === toolRunId) currentRun = null;
+      activeRuns.delete(toolRunId);
     }
   }
 

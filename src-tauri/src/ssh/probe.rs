@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::events::emit_evt;
 
-use super::exec::{bounded, close_channel_quietly};
+use super::exec::{close_channel_quietly, OpenChannelError};
 use super::handler::{
     is_admin_prohibited, ADMIN_PROHIBITED_MSG, CHANNEL_CLOSE_TIMEOUT, CHANNEL_EOF_TIMEOUT,
 };
@@ -97,7 +97,7 @@ impl SshService {
     /// 打开、还没来得及显式关闭"之间,那条通道就被裸 drop 了,服务端的
     /// `MaxSessions` 名额永久少一个。
     pub(super) async fn probe_session_latency(
-        session: &Session,
+        session: &Arc<Session>,
         budget: std::time::Duration,
     ) -> Result<u64, String> {
         if !is_alive(session) {
@@ -349,24 +349,17 @@ impl SshService {
     /// 超时都先把通道显式关掉再返回 —— 已开通道裸 drop 等于在服务端泄漏一个
     /// `MaxSessions` 名额(见 `CHANNEL_CLOSE_TIMEOUT`)。
     async fn open_ping(
-        session: &Session,
+        session: &Arc<Session>,
         deadline: tokio::time::Instant,
     ) -> Result<PingChannel, String> {
         if session.ping_disabled.load(Ordering::SeqCst) {
             return Err(Self::PING_DISABLED_MSG.into());
         }
-        let opened = {
-            // 等 handle 锁也要受 deadline 约束:另一条探测/业务命令可能正持锁做
-            // 往返。这里还没开通道,超时不影响配额,不必降级。
-            let handle = match bounded(Some(deadline), session.handle.lock()).await {
-                Ok(handle) => handle,
-                Err(()) => return Err("延迟探测超时".into()),
-            };
-            tokio::time::timeout_at(deadline, handle.channel_open_session()).await
-        };
-        let channel = match opened {
-            Ok(Ok(channel)) => channel,
-            Ok(Err(e)) => {
+        let mut guard = match Self::open_session_channel(session, Some(deadline)).await {
+            Ok(channel) => channel,
+            // 等读锁超时:还没开出通道,没有配额副作用,不必降级。
+            Err(OpenChannelError::LockTimeout) => return Err("延迟探测超时".into()),
+            Err(OpenChannelError::Failed(e)) => {
                 if is_admin_prohibited(&e) {
                     // 服务端连探活通道都不给:配额已经打满,探活不重试,永久让路。
                     session.ping_disabled.store(true, Ordering::SeqCst);
@@ -374,34 +367,31 @@ impl SshService {
                 }
                 return Err(e.to_string());
             }
-            Err(_) => {
-                // 打开请求在途被取消:服务端可能已经把通道建好了,客户端却拿不到
-                // 句柄去关闭它。这种状态下继续探活只会继续抢占配额,直接降级。
+            Err(OpenChannelError::Timeout) => {
+                // 打开请求在途超时:transport 已经被终止(迟到的通道确认在服务端
+                // 会变成无主通道),继续探活只会继续抢占配额,直接降级。
                 session.ping_disabled.store(true, Ordering::SeqCst);
                 return Err("延迟探测超时".into());
             }
         };
-        match tokio::time::timeout_at(deadline, channel.exec(true, PING_ECHO_CMD)).await {
+        match tokio::time::timeout_at(deadline, guard.channel_mut().exec(true, PING_ECHO_CMD)).await
+        {
             Ok(Ok(())) => {
                 // 读 stdin 直到 EOF,不需要写 EOF/close:通道随会话一起结束。
                 Ok(PingChannel {
-                    channel,
+                    channel: guard.take(),
                     seq: 0,
                     buf: Vec::new(),
                 })
             }
             Ok(Err(e)) => {
-                close_channel_quietly(&channel).await;
                 if is_admin_prohibited(&e) {
                     session.ping_disabled.store(true, Ordering::SeqCst);
                     return Err(ADMIN_PROHIBITED_MSG.to_string());
                 }
                 Err(e.to_string())
             }
-            Err(_) => {
-                close_channel_quietly(&channel).await;
-                Err("延迟探测超时".into())
-            }
+            Err(_) => Err("延迟探测超时".into()),
         }
     }
 

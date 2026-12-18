@@ -13,10 +13,12 @@ import {
   getComposerChips, getComposerText, refreshComposerChipsScope, removeOutChips,
 } from '../ai-composer.js';
 import {
-  clearThreadLinks, connectedAiHostKeys, getLinkState, linkHost, linkHosts, linksForThread,
-  probeConnectedLinks, reviveLink, unlinkHost,
+  beginThreadScopeChange, clearThreadLinks, connectedAiHostKeys, getLinkState,
+  isThreadScopeTokenCurrent, linkHost, linkHosts, linksForThread, probeConnectedLinks,
+  reviveLink, threadAlive, unlinkHost,
 } from '../ai-links.js';
 import { bridge } from './bridge.js';
+import { makeReconnect } from './reconnect.js';
 import { agentBinding, hostForKey, primarySessionFor } from './sessions.js';
 export const sudoCache = new Map();
 function currentToolSupportKey() {
@@ -365,29 +367,35 @@ function hostDeniedForAi(key) {
   const host = (state.hosts || []).find((h) => hostKeyOf(h) === key);
   return !!host && host.aiAccess === 'deny';
 }
-/// 把「目标范围」落到实处：新增主机走 linkHosts（建连 + 占引用），移除主机走 unlinkHost
-/// （引用归零才真断），清空时走 clearThreadLinks。B-1 的修复就落在这里 ——
-export async function applyScopeSelection(thread, nextScope) {
+/// 把「目标范围」落到实处：新增主机走 linkHosts（建连+占引用），移除走 unlinkHost，清空走 clearThreadLinks。
+export async function applyScopeSelection(thread, nextScope, { token = null } = {}) {
   const cur = threadScope(thread, state.hosts);
   const next = (Array.isArray(nextScope) ? nextScope.filter(Boolean) : []).filter((k) => !hostDeniedForAi(k));
   const nextSet = new Set(next);
   const toAdd = next.filter((k) => !cur.includes(k));
   const toRemove = cur.filter((k) => !nextSet.has(k));
+  // 范围替换推进代次作废旧建链意图；单选连续切换由调用方传入更早 token，旧选择不得覆盖新选择。
+  const myToken = token == null ? beginThreadScopeChange(thread) : token;
+  const stillCurrent = () => isThreadScopeTokenCurrent(thread, myToken) && threadAlive(thread);
+  if (!stillCurrent()) return;
   if (toAdd.length) {
     const results = await linkHosts(thread, toAdd).catch(() => []);
-    const failed = (results || []).filter((r) => r && r.ok === false);
+    if (!stillCurrent()) return;
+    const failed = (results || []).filter((r) => r && r.ok === false && !r.cancelled);
     if (failed.length) {
       const names = failed.map((f) => hostLabelOf(hostForKey(f.hostId)) || f.hostId).join('、');
       toast(`${names} 连接失败，未加入范围`, 'error');
     }
   }
-  for (const key of toRemove) await unlinkHost(thread, key).catch(() => {});
-  if (!next.length) await clearThreadLinks(thread).catch(() => {});
-  if (toAdd.length || toRemove.length) {
-    clearTargetGrants(thread);
-    thread.execMode = scopeChangeExecMode(thread.execMode, defaultExecModeOf(state.settings));
-    thread.sendBlocked = null;
+  for (const key of toRemove) {
+    if (!stillCurrent()) return;
+    await unlinkHost(thread, key).catch(() => {});
   }
+  if (!stillCurrent()) return;
+  // 真实范围变化（增/删/清空）必须执行原有授权复位；必须排在 clearThreadLinks 之前（它会推进代次）。
+  if (toAdd.length || toRemove.length) resetScopeGuards(thread);
+  if (!next.length) await clearThreadLinks(thread).catch(() => {});
+  if (!stillCurrent()) return;
   setThreadScope(thread, threadScope(thread, state.hosts), state.hosts, defaultExecModeOf(state.settings));
 }
 export function resetScopeGuards(thread) {
@@ -451,18 +459,10 @@ export function targetMenuHandlers() {
     toast(`${name} 连接失败：${reason}`, 'error');
     return false;
   };
-  const reconnectOne = async (t, hostKey) => {
-    const res = await reviveLink(t, hostKey, { force: true }).catch(() => null);
-    const ok = !!res?.ok;
-    if (ok) {
-      if (res?.added) resetScopeGuards(t);
-      syncAfterScopeChange(t, { focusHostId: hostKey });
-    } else {
-      redrawTargetMenu({ focusHostId: hostKey });
-      toast(`${hostLabelOf(hostForKey(hostKey)) || hostKey} 重连失败：${res?.error || '连接失败'}`, 'error');
-    }
-    return ok;
-  };
+  const reconnectOne = makeReconnect({
+    threadScope, state, linkHost, reviveLink, resetScopeGuards,
+    syncAfterScopeChange, redrawTargetMenu, toast, hostLabelOf, hostForKey,
+  });
   return {
     onConnectHost: async (hostKey) => {
       const t = thread();
@@ -488,9 +488,13 @@ export function targetMenuHandlers() {
         toast(`${host ? hostLabelOf(host) : hostKey} 已禁止 AI 访问，未加入范围`, 'warn');
         return;
       }
+      // 单选连续切换：第一次 await 前取得代次并撤销上一选遗留意图，旧选择返回后不得覆盖新选择。
+      const token = beginThreadScopeChange(t);
+      const stillCurrent = () => isThreadScopeTokenCurrent(t, token) && threadAlive(t);
       const ok = await connectOne(t, hostKey);
-      if (!ok) return;
-      await applyScopeSelection(t, [hostKey]);
+      if (!ok || !stillCurrent()) return;
+      await applyScopeSelection(t, [hostKey], { token });
+      if (!stillCurrent()) return;
       syncAfterScopeChange(t);
       closeTargetMenu({ focusTrigger: true });
       bridge.focusAiInput();

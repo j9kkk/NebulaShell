@@ -369,6 +369,49 @@ impl AppState {
     }
 }
 
+/// 订阅主文档租约失效:同步撤销该视图代次的 AI 连接(取消在途令牌、判死会话、
+/// 强关 fd),再异步收口会话表、探活/SFTP 缓存与 AppState 元数据(log_hosts/
+/// monitor/forward)。租约在释放其锁之后才回调,回调内不重入租约。
+pub(crate) fn install_document_reclaimer<R: tauri::Runtime + 'static>(
+    app: &tauri::AppHandle<R>,
+    lease: &crate::document_lease::DocumentLease,
+) {
+    let handle = app.clone();
+    lease.subscribe(move |inv| {
+        let Some(state) = handle.try_state::<AppState>() else {
+            return;
+        };
+        let revoked = state.ssh.revoke_page(inv.view.instance(), inv.generation);
+        if revoked.is_empty() {
+            return;
+        }
+        let app = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            finish_document_reclaim(&app, revoked).await;
+        });
+    });
+}
+
+async fn finish_document_reclaim<R: tauri::Runtime + 'static>(
+    app: &tauri::AppHandle<R>,
+    revoked: Vec<crate::ssh::RevokedPageConn>,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let state = state.inner();
+    for conn in revoked {
+        let sid = conn.session_id.clone();
+        state.ssh.cleanup_revoked(conn).await;
+        // 同 SID 的新代(新会话或新在途建连)已存在时不碰全局元数据,避免误伤。
+        if !state.ssh.has_live_or_pending(&sid).await {
+            state.log_hosts.lock().unwrap().remove(&sid);
+            state.stop_monitor(&sid);
+            state.forwards.stop_by_session(app, state.ssh.clone(), &sid);
+        }
+    }
+}
+
 /// 正在执行的 AI 工具调用的取消标记（toolRunId → flag）。
 pub(crate) fn ai_tool_runs() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     static R: std::sync::OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =

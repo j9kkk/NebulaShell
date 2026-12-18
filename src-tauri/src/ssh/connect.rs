@@ -10,11 +10,17 @@ use crate::state::{record_session_connected, record_session_event, record_sessio
 
 use super::exec::{shut_down_channel, take_utf8};
 use super::handler::{channel_open_error, connect_err, BoxStream, FpMismatch, SshHandler};
+use super::page::{PageAuth, PAGE_STALE_MSG};
 use super::session::{
-    is_alive, next_epoch, pump_exit_reason, reclaim_session, shut_down_session,
-    watch_internal_transport, PendingConnection, PendingGuard, Session, SessionKind,
+    is_alive, next_epoch, pump_exit_reason, reclaim_session, watch_internal_transport,
+    PendingConnection, Session, SessionKind,
 };
-use super::{SetupHandles, SshService};
+use super::{SetupHandles, SshService, TransportKiller};
+
+/// 同 SID 替换时,调用方等旧代收口(缓存/登记/优雅断开)的上限。
+/// 旧代 TCP 在发布点已经被同步强关,这里只是「等清理跑完」的体面等待 ——
+/// 超过上限就由独立任务继续跑,绝不把它变成重连或断开的阻塞点。
+const REPLACED_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl SshService {
     pub(super) fn make_config() -> Arc<client::Config> {
@@ -29,72 +35,15 @@ impl SshService {
         Arc::new(config)
     }
 
-    async fn auth(handle: &mut Handle<SshHandler>, user: &str, host: &Value) -> Result<(), String> {
-        let auth_type = host["authType"].as_str().unwrap_or("password");
-        let password = host["password"].as_str().unwrap_or("");
-        if auth_type == "key" {
-            let pem = host["privateKey"].as_str().unwrap_or("");
-            if pem.is_empty() {
-                return Err("未配置私钥,请编辑主机补全".into());
-            }
-            let pem = if !pem.contains('\n') && pem.contains("\\n") {
-                pem.replace("\\n", "\n")
-            } else {
-                pem.to_string()
-            };
-            let passphrase = host["passphrase"].as_str().filter(|s| !s.is_empty());
-            let key = russh::keys::decode_secret_key(&pem, passphrase)
-                .map_err(|e| format!("私钥解析失败: {}", e))?;
-            let ok = handle
-                .authenticate_publickey(user, Arc::new(key))
-                .await
-                .map_err(|e| e.to_string())?;
-            if !ok {
-                return Err("私钥认证失败".into());
-            }
-            Ok(())
-        } else {
-            if password.is_empty() {
-                return Err("未配置密码,请编辑主机补全".into());
-            }
-            let ok = handle
-                .authenticate_password(user, password)
-                .await
-                .map_err(|e| e.to_string())?;
-            if !ok {
-                // 退化到键盘交互(与 Electron 版 keyboard-interactive 自动应答一致)
-                use russh::client::KeyboardInteractiveAuthResponse as Kir;
-                let mut r = handle
-                    .authenticate_keyboard_interactive_start(user, None)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                loop {
-                    match r {
-                        Kir::InfoRequest { .. } => {
-                            r = handle
-                                .authenticate_keyboard_interactive_respond(vec![
-                                    password.to_string()
-                                ])
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        }
-                        Kir::Success => break,
-                        Kir::Failure => {
-                            return Err("All configured authentication methods failed".into())
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
+    /// 建一条 SSH 连接(认证完成),连同它那条自建 TCP 的强关器一起返回。
+    /// 跳板链上每一跳都可能复用上一跳的通道流(此时没有自己的 socket,强关器为 None),
+    /// 只有**根**连接自建 TCP —— 关掉它就等于结束整条链。
     pub(super) async fn connect_one(
         &self,
         store: Arc<crate::config::Store>,
         host: &Value,
         sock: Option<BoxStream>,
-    ) -> Result<Handle<SshHandler>, String> {
+    ) -> Result<(Handle<SshHandler>, Option<TransportKiller>), String> {
         let host_addr = host["host"].as_str().unwrap_or("");
         let port = host["port"].as_i64().unwrap_or(22);
         let user = host["username"].as_str().unwrap_or("root");
@@ -111,10 +60,8 @@ impl SshService {
             remote_pump: None,
             fp_mismatch: fp_mismatch.clone(),
         };
-        let handle = match sock {
-            Some(stream) => client::connect_stream(Self::make_config(), stream, handler)
-                .await
-                .map_err(|e| connect_err(host_addr, e, &fp_mismatch))?,
+        let (stream, killer) = match sock {
+            Some(stream) => (stream, None),
             None => {
                 let addr = format!("{}:{}", host_addr, port);
                 // 不用 client::connect:russh 不代设 socket 选项,默认 Nagle 会把
@@ -125,14 +72,22 @@ impl SshService {
                     .await
                     .map_err(|e| format!("{}:连接失败: {}", host_addr, e))?;
                 let _ = sock.set_nodelay(true);
-                client::connect_stream(Self::make_config(), sock, handler)
-                    .await
-                    .map_err(|e| connect_err(host_addr, e, &fp_mismatch))?
+                // 这里复制一份 fd 作为强关器:russh 的 Handle 不暴露底层 socket,
+                // 一旦句柄锁被攥住或对端不理会 DISCONNECT,就只有这个副本能保证
+                // 「断开后 TCP 归零」。
+                let (sock, killer) = TransportKiller::duplicate_of(sock)
+                    .map_err(|e| format!("{}:初始化传输强关失败: {}", host_addr, e))?;
+                (Box::new(sock) as BoxStream, Some(killer))
             }
         };
-        let mut guard = SetupHandles(vec![handle]);
-        Self::auth(&mut guard.0[0], user, host).await?;
-        Ok(guard.0.pop().unwrap())
+        let handle = client::connect_stream(Self::make_config(), stream, handler)
+            .await
+            .map_err(|e| connect_err(host_addr, e, &fp_mismatch))?;
+        let mut guard = SetupHandles::default();
+        guard.push(handle, killer);
+        Self::auth(guard.last_mut(), user, host).await?;
+        let (handle, _, killer) = guard.into_session_parts();
+        Ok((handle, killer))
     }
 
     /// 打开到 `host_full` 的底层字节流（支持无跳板 TCP 直连，或多跳 SSH `direct_tcpip` 隧道）。
@@ -196,11 +151,9 @@ impl SshService {
                 .connect_one(self.store.clone(), &jump, prev_sock.take())
                 .await
                 .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.0.push(jh);
+            setup.push(jh.0, jh.1);
             let ch = setup
-                .0
-                .last()
-                .unwrap()
+                .last_mut()
                 .channel_open_direct_tcpip(&target_host, target_port, "127.0.0.1", 0)
                 .await
                 .map_err(|e| format!("跳板 {} 建立直连失败: {}", jhost, e))?;
@@ -209,52 +162,15 @@ impl SshService {
         Ok((prev_sock.expect("jump_ids non-empty"), setup))
     }
 
-    /// 连接(支持跳板链 host.jumpIds):返回 (sessionId, 跳板连接数)
-    pub async fn connect<R: tauri::Runtime>(
-        self: &Arc<Self>,
-        app: tauri::AppHandle<R>,
-        host_full: Value,
-        session_id: String,
-    ) -> Result<usize, String> {
-        // 类型在建连之前定死:后续所有分流(PTY/shell、断连监控、转发)都以它为准。
-        let kind = SessionKind::from_session_id(&session_id);
-        let token = Arc::new(PendingConnection::default());
-        {
-            let mut pending = self.pending.lock().await;
-            if let Some(previous) = pending.insert(session_id.clone(), token.clone()) {
-                previous.cancel();
-            }
-        }
-        let mut pending_guard = PendingGuard {
-            service: Arc::downgrade(self),
-            session_id: session_id.clone(),
-            token: token.clone(),
-            completed: false,
-        };
-        let result = tokio::select! {
-            biased;
-            _ = token.cancellation() => Err("连接已取消".to_string()),
-            result = self.connect_pending(app, host_full, session_id.clone(), token.clone(), kind) => result,
-        };
-        let mut pending = self.pending.lock().await;
-        if pending
-            .get(&session_id)
-            .map(|current| Arc::ptr_eq(current, &token))
-            .unwrap_or(false)
-        {
-            pending.remove(&session_id);
-        }
-        pending_guard.completed = true;
-        result
-    }
-
-    async fn connect_pending<R: tauri::Runtime>(
+    pub(super) async fn connect_pending<R: tauri::Runtime>(
         self: &Arc<Self>,
         app: tauri::AppHandle<R>,
         host_full: Value,
         session_id: String,
         token: Arc<PendingConnection>,
         kind: SessionKind,
+        page: Option<&PageAuth>,
+        registration: Option<u64>,
     ) -> Result<usize, String> {
         let host_addr = host_full["host"].as_str().unwrap_or("").to_string();
         let user = host_full["username"].as_str().unwrap_or("root").to_string();
@@ -288,11 +204,9 @@ impl SshService {
                 .connect_one(self.store.clone(), &jump, prev_sock.take())
                 .await
                 .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.0.push(jh);
+            setup.push(jh.0, jh.1);
             let ch = setup
-                .0
-                .last()
-                .unwrap()
+                .last_mut()
                 .channel_open_direct_tcpip(
                     target["host"].as_str().unwrap_or(""),
                     target["port"].as_i64().unwrap_or(22) as u32,
@@ -305,7 +219,7 @@ impl SshService {
             prev_sock = Some(stream);
         }
 
-        let handle = self
+        let (handle, killer) = self
             .connect_one(self.store.clone(), &host_full, prev_sock)
             .await
             .map_err(|e| {
@@ -316,7 +230,7 @@ impl SshService {
                 }
             })?;
 
-        setup.0.push(handle);
+        setup.push(handle, killer);
         // 终端会话:开 PTY + shell,之后由数据泵接管读写。
         // 内部通道(AiLink/Batch)只在远端跑 exec:申请 PTY 会白开一个登录 shell
         // 进程 + 100x30 的 pty,再挂一条永远没人读的 ssh:data 泵。
@@ -324,9 +238,7 @@ impl SshService {
             None
         } else {
             let channel = setup
-                .0
-                .last()
-                .unwrap()
+                .last_mut()
                 .channel_open_session()
                 .await
                 .map_err(|e| channel_open_error(&e))?;
@@ -361,59 +273,103 @@ impl SshService {
         // (russh 的 Handle::drop 不做任何关闭动作)。
         // Keep pending locked through publication and connected emit. A disconnect
         // either cancels setup or removes this published generation, never misses it.
+        let binding = page.map(PageAuth::binding);
         let pending = self.pending.lock().await;
         let current = pending
             .get(&session_id)
             .map(|p| Arc::ptr_eq(p, &token))
             .unwrap_or(false);
-        if !current || token.cancelled.load(Ordering::SeqCst) {
+        if !current || token.is_cancelled() {
             return Err("连接已取消".into());
         }
-        self.forget_sftp(&session_id).await;
-        let handle = setup.0.pop().unwrap();
-        let session = Arc::new(Session {
-            handle: Arc::new(tokio::sync::Mutex::new(handle)),
-            writer: writer_tx,
-            resize_tx,
-            host: host_full,
-            kind,
-            jump_handles: std::mem::take(&mut setup.0),
-            alive: AtomicBool::new(true),
-            read_only: AtomicBool::new(false),
-            epoch: next_epoch(),
-            ping: tokio::sync::Mutex::new(None),
-            ping_disabled: AtomicBool::new(false),
-            ping_release: tokio::sync::Mutex::new(()),
-            generation: token.clone(),
-        });
-        let replaced = {
-            let mut sessions = self.sessions.lock().await;
-            let old = sessions.insert(session_id.clone(), session.clone());
+        // 发布屏障:句柄移交、会话入表、connected 通知、探活登记与旧代退休全部落在
+        // 与租约换代互斥的同步临界区(持 pending/sessions 两把锁,闭包内零 await):
+        // - 租约已换代时闭包不执行,闭包(连同 setup 句柄)随 `with_current` drop →
+        //   同步强关 fd + 有界断开,绝不入表、不发 connected、不登记探活;
+        // - 换代回调在本闭包释放租约后同步触发,看到的就是已发布的这一代(强关它),
+        //   或尚未发布(令牌已被取消,在闭包外直接拒绝)。
+        let mut sessions = self.sessions.lock().await;
+        let (pub_app, pub_sid) = (app.clone(), session_id.clone());
+        let publish = move |sessions: &mut std::collections::HashMap<String, Arc<Session>>| {
+            let (handle, jump_handles, transport) = setup.into_session_parts();
+            let session = Arc::new(Session {
+                handle: Arc::new(tokio::sync::RwLock::new(handle)),
+                writer: writer_tx,
+                resize_tx,
+                host: host_full,
+                kind,
+                jump_handles,
+                transport,
+                alive: AtomicBool::new(true),
+                read_only: AtomicBool::new(false),
+                epoch: next_epoch(),
+                ping: tokio::sync::Mutex::new(None),
+                ping_disabled: AtomicBool::new(false),
+                ping_release: tokio::sync::Mutex::new(()),
+                generation: token.clone(),
+                page: binding,
+            });
+            let old = sessions.insert(pub_sid.clone(), session.clone());
+            if let Some(registration) = registration {
+                self.bind_page_session(registration, &session);
+            }
             if let Some(old) = old.as_ref() {
                 old.alive.store(false, Ordering::Relaxed);
             }
-            old
+            // 同 SID 替换:旧代必须在**发布的同时**被强关,而不是等清理 future 跑完。
+            // 旧实现的清理(`forget_sftp_for` 的 await)一旦被调用方取消(重连/页面
+            // 换代/外层 abort),`shut_down_session` 就永远不会被执行 —— 会话表已经
+            // 换成新代,旧 TCP 却一直活着。这里同步 shutdown 旧代 fd,再用独立任务
+            // 做缓存/协商登记与优雅断开(JoinHandle 被 drop 只是解绑,不取消任务)。
+            let retired = old.map(|old| {
+                old.kill_transport();
+                self.stop_latency_probe_for(&pub_sid, old.epoch);
+                crate::ai_tools::hostinfo::clear_session_cache(&pub_sid);
+                let svc = Arc::clone(self);
+                let sid = pub_sid.clone();
+                tokio::spawn(async move { svc.retire_session(sid, old).await })
+            });
+            emit_evt(
+                &pub_app,
+                "ssh:status",
+                json!({ "sessionId": pub_sid.clone(), "state": "connected", "label": format!("{}@{}", user, host_addr) }),
+            );
+            // 重连续录:先写标记再启动数据泵,保证标记排在新连接的第一个字节之前
+            record_session_connected(&pub_app, &pub_sid, &format!("{}@{}", user, host_addr));
+            // AiLink 内部通道建连即开轻量延迟探活(终端走 start_monitor,Batch 不开)。
+            // 在发布临界区内登记:页面失效回调要么在它之前取消令牌(不发布),
+            // 要么在租约释放后看到这一代(连同探活一起回收)。
+            if kind == SessionKind::AiLink {
+                self.start_ailink_latency_probe(&pub_app, &pub_sid, &session);
+            }
+            (session, retired)
         };
-        emit_evt(
-            &app,
-            "ssh:status",
-            json!({ "sessionId": session_id.clone(), "state": "connected", "label": format!("{}@{}", user, host_addr) }),
-        );
-        // 重连续录:先写标记再启动数据泵,保证标记排在新连接的第一个字节之前
-        record_session_connected(&app, &session_id, &format!("{}@{}", user, host_addr));
-        // AiLink 内部通道建连即开轻量延迟探活(终端走 start_monitor 的指标采样,
-        // Batch 是一次性通道,两者都不在这里启动)。
-        //
-        // 必须在 `drop(pending)` 之前登记:并发的 disconnect 要么取消这次建连
-        // (此时 start 根本不会跑),要么等这把锁、在我们的登记之后把这一代连同
-        // 探活一起清掉;放到锁外就会出现「disconnect 已扫完、探活才登记」的泄漏。
-        if kind == SessionKind::AiLink {
-            self.start_ailink_latency_probe(&app, &session_id, &session);
-        }
+        let (session, retired) = match page {
+            Some(auth) => {
+                let mut published = None;
+                let verdict = auth.with_current(|_| {
+                    published = Some(publish(&mut sessions));
+                });
+                match (verdict, published) {
+                    (Ok(()), Some(published)) => published,
+                    _ => {
+                        // 闭包与其中的 setup 句柄已在 with_current 内 drop(同步强关 +
+                        // 有界断开);过时连接绝不返回 Ok。
+                        drop(sessions);
+                        drop(pending);
+                        return Err(PAGE_STALE_MSG.to_string());
+                    }
+                }
+            }
+            None => publish(&mut sessions),
+        };
+        drop(sessions);
         drop(pending);
-        if let Some(old) = replaced {
-            crate::ai_tools::hostinfo::clear_session_cache(&session_id);
-            tokio::spawn(shut_down_session(old));
+        // 有界等待旧代收口(缓存/协商登记/优雅断开)。放在 pending 锁之外:
+        // 卡住的 SFTP 回收不能连带阻塞同 SID 的断开或下一次重连;而等待本身
+        // 被取消也不影响清理 —— 它跑在独立任务里。
+        if let Some(retired) = retired {
+            let _ = tokio::time::timeout(REPLACED_CLEANUP_WAIT, retired).await;
         }
 
         // 终端会话才有 shell 通道;内部通道到这儿就收工 —— 它没有可泵的通道,

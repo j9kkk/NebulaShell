@@ -6,6 +6,7 @@
 //! - 各领域子模块只向下调用 `state` / `events` / 各领域服务；子模块间单向 DAG，
 //!   唯一横向边是 `ssh` → `logs`（连接即录辅助），不存在反向依赖。
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tauri::Manager;
 
 #[cfg(test)]
@@ -25,6 +26,8 @@ mod sftp;
 mod ssh;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_page_lease;
 
 pub use ai::ai_data_invoke;
 pub use app::is_allowed_external_url;
@@ -57,6 +60,27 @@ pub async fn notify<R: tauri::Runtime>(app: &tauri::AppHandle<R>, title: &str, b
     }
 }
 
+/// AiLink 建连/断开的主文档入口校验:只有 `ssh:connect*` / `ssh:disconnect` 的
+/// ailink 请求查租约(缺证/过时/未知视图 → Err,由调用方返回有界失败信封);其它
+/// 通道 `Ok(None)`(零查证、零等待),终端与 batch 不受影响。
+pub(crate) fn authorize_page(
+    lease: &Arc<crate::document_lease::DocumentLease>,
+    label: &str,
+    page_nonce: Option<&str>,
+    channel: &str,
+    payload: &Value,
+) -> Result<Option<crate::ssh::PageAuth>, crate::document_lease::LeaseError> {
+    if !crate::document_lease::is_ai_link_request(channel, payload) {
+        return Ok(None);
+    }
+    let view = lease
+        .view_for_label(label)
+        .ok_or(crate::document_lease::LeaseError::UnknownView)?;
+    let nonce = page_nonce.ok_or(crate::document_lease::LeaseError::MissingNonce)?;
+    let page_lease = lease.verify(&view, nonce)?;
+    Ok(Some(crate::ssh::PageAuth::new(lease.clone(), page_lease)))
+}
+
 /// Wry 运行时专属分支（`ai:tool-exec` 与 `updater:*`，分别依赖 ai_tools / updater 的
 /// 具体 `tauri::AppHandle` 签名）由 `ai::dispatch_wry` 先行分发；其余通道统一委托给
 /// `nebula_invoke_generic`。信封、参数归一与业务行为与原实现逐分支一致。
@@ -65,6 +89,7 @@ pub async fn nebula_invoke(
     state: tauri::State<'_, AppState>,
     channel: String,
     payload: Value,
+    page: Option<crate::ssh::PageAuth>,
 ) -> Result<Value, String> {
     let payload = if payload.is_null() {
         json!({})
@@ -74,7 +99,7 @@ pub async fn nebula_invoke(
     if let Some(result) = ai::dispatch_wry(&app, state.inner(), &channel, &payload).await {
         return result;
     }
-    nebula_invoke_generic(app, state.inner(), channel, payload).await
+    nebula_invoke_with_page(app, state.inner(), channel, payload, page).await
 }
 
 /// IPC 统一分发主体：按 channel 前缀路由到各领域子模块，返回 `{ok, data|error}` 信封。
@@ -88,6 +113,18 @@ pub async fn nebula_invoke_generic<R: tauri::Runtime + 'static>(
     state: &AppState,
     channel: String,
     payload: Value,
+) -> Result<Value, String> {
+    nebula_invoke_with_page(app, state, channel, payload, None).await
+}
+
+/// 与 `nebula_invoke_generic` 相同，但可携带已验签的主文档租约（AI 建连/断开
+/// 的页面归属屏障）；终端、batch 与其他通道忽略它。
+pub async fn nebula_invoke_with_page<R: tauri::Runtime + 'static>(
+    app: tauri::AppHandle<R>,
+    state: &AppState,
+    channel: String,
+    payload: Value,
+    page: Option<crate::ssh::PageAuth>,
 ) -> Result<Value, String> {
     let payload = if payload.is_null() {
         json!({})
@@ -103,7 +140,7 @@ pub async fn nebula_invoke_generic<R: tauri::Runtime + 'static>(
             hosts::dispatch(app, state, &channel, payload).await
         }
         "ssh" | "session" | "forward" | "forwards" | "batch" => {
-            ssh::dispatch(app, state, &channel, payload).await
+            ssh::dispatch(app, state, &channel, payload, page).await
         }
         "sftp" | "transfer" => sftp::dispatch(app, state, &channel, payload).await,
         "rdp" | "vnc" => remote_desktop::dispatch(app, state, &channel, payload).await,
