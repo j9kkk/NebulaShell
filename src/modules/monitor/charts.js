@@ -156,6 +156,25 @@ let l1HoverBound = false;
 // pointermove 合帧:一帧内多次指针事件只量一次 rect、只写一次 DOM/SVG 浮层
 let l1HoverRaf = 0;
 let l1HoverPending = null;
+let lastL1Wrap = null;
+// 首次入图先定位再置 data-hover-ready="true",防止准星从 left:0 飞入;离图/清场即撤销
+const hoverReadyRafs = new WeakMap();
+function resetHoverReady(wrap) {
+  if (!wrap) return;
+  const id = hoverReadyRafs.get(wrap);
+  if (id) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); hoverReadyRafs.delete(wrap); }
+  if (wrap.dataset) wrap.dataset.hoverReady = 'false';
+}
+function markHoverReady(wrap, wasHover) {
+  if (!wrap?.dataset) return;
+  if (wasHover) { wrap.dataset.hoverReady = 'true'; return; }
+  resetHoverReady(wrap);
+  if (typeof requestAnimationFrame !== 'function') return;
+  hoverReadyRafs.set(wrap, requestAnimationFrame(() => {
+    hoverReadyRafs.delete(wrap);
+    if (wrap.dataset.hover === 'true') wrap.dataset.hoverReady = 'true';
+  }));
+}
 
 /// 稀疏右对齐吸附守卫(SPEC §2.3):只有指针落在真实曲线时间跨度
 /// [firstX - tol, lastX + tol] 内才允许吸附。左侧虚线空区没有样本,划过那里
@@ -189,6 +208,9 @@ function applyL1Hover(wrap, ratioU) {
     : null;
   const px = (best.x / snap.W) * wrapW;
   const py = (best.y / snap.H) * wrapH;
+  const wasHover = wrap.dataset.hover === 'true';
+  if (lastL1Wrap && lastL1Wrap !== wrap) hideL1Hover(lastL1Wrap);
+  lastL1Wrap = wrap;
   wrap.dataset.hover = 'true';
   const cross = wrap.querySelector('.mon-mini-crosshair');
   const dot = wrap.querySelector('[data-role="hdot-main"]');
@@ -220,11 +242,14 @@ function applyL1Hover(wrap, ratioU) {
     tt.style.left = `${left.toFixed(1)}px`;
     tt.style.top = `${(wrapH + 3).toFixed(1)}px`;
   }
+  markHoverReady(wrap, wasHover);
   return true;
 }
 
 function hideL1Hover(wrap) {
   if (!wrap) return;
+  if (wrap === lastL1Wrap) lastL1Wrap = null;
+  resetHoverReady(wrap);
   wrap.dataset.hover = 'false';
   for (const el of wrap.querySelectorAll?.('[data-visible]') || []) el.dataset.visible = 'false';
   const tt = wrap.querySelector('.mon-mini-tt');
@@ -333,7 +358,7 @@ function scheduleChartHoverMove(key, clientX) {
 export function hideChartHover(key) {
   const dom = CHART_DOM[key];
   const wrap = $(dom.wrap);
-  if (wrap) wrap.dataset.hover = 'false';
+  if (wrap) { resetHoverReady(wrap); wrap.dataset.hover = 'false'; }
   for (const sel of [dom.dot, dom.dot2]) {
     const el = sel ? $(sel) : null;
     if (el) el.dataset.visible = 'false';
@@ -399,6 +424,7 @@ export function applyChartHover(key) {
 
   const xSvg = primaryPt[0];
   const ySvg = primaryPt[1];
+  const wasHover = wrap.dataset.hover === 'true';
   const xPct = (xSvg / CHART_VIEW_W) * 100;
   const cross = $(dom.cross);
   if (cross) cross.style.left = `${xPct.toFixed(3)}%`;
@@ -482,6 +508,7 @@ export function applyChartHover(key) {
   tt.style.left = `${Math.round(leftPx)}px`;
   tt.style.top = `${Math.round(topPx)}px`;
   tt.dataset.side = leftPx < anchorXPx ? 'left' : 'right';
+  markHoverReady(wrap, wasHover);
 }
 
 /// 指针进出/取消只改状态再刷一次浮层;监听按元素去重(静态节点只绑一次)。
@@ -522,6 +549,7 @@ export function bindChartHover() {
 /// 否则换一台主机后旧 clientX 会吸附到新主机毫不相干的历史点上。
 export function clearChartHover() {
   pendingChartMoves.clear();
+  if (chartHoverRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(chartHoverRaf); chartHoverRaf = 0; }
   chartHoverState.clear();
   chartHostKey = null;
   for (const key of CHART_KEYS) hideChartHover(key);
@@ -533,18 +561,26 @@ export function clearChartHover() {
 export function registerL1HoverSnapshot(chartId, snap) { l1HoverStore.set(chartId, snap); }
 
 /// L1 卡片重绘前清掉旧 chartId 快照与挂起的 rAF 指针。
-export function clearL1HoverState() { l1HoverStore.clear(); l1HoverPending = null; }
+export function clearL1HoverState() {
+  l1HoverStore.clear(); l1HoverPending = null;
+  if (lastL1Wrap) hideL1Hover(lastL1Wrap);
+}
 
 /// 抽屉隐藏态早退判定:是否还残留/挂起 L1 或 L2 悬停态。
 export function hasActiveMonitorHover() { return chartHoverState.size > 0 || pendingChartMoves.size > 0 || !!l1HoverPending; }
 
 /// 抽屉隐藏态悬停清场:L1 挂起指针与 L2 悬停态一起清掉。
-export function clearMonitorHover() { l1HoverPending = null; clearChartHover(); }
+export function clearMonitorHover() {
+  l1HoverPending = null;
+  if (l1HoverRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(l1HoverRaf); l1HoverRaf = 0; }
+  if (lastL1Wrap) hideL1Hover(lastL1Wrap);
+  for (const wrap of $('#rp-mon-grid')?.querySelectorAll?.('.mon-mini-chart-wrap') || []) hideL1Hover(wrap);
+  clearChartHover();
+}
 
 /// 换主机 / 换范围时清掉旧悬停坐标(renderTrendCharts 调用)。
 export function syncChartHostKey(hoverKey) {
-  if (chartHostKey !== hoverKey) {
-    chartHoverState.clear();
-    chartHostKey = hoverKey;
-  }
+  if (chartHostKey === hoverKey) return;
+  pendingChartMoves.clear(); chartHoverState.clear(); chartHostKey = hoverKey;
+  for (const key of CHART_KEYS) hideChartHover(key);
 }

@@ -1,9 +1,11 @@
 // 云主机导入:多账号凭据 + 全区域一键拉取
 import { $, PROVIDER_LABEL, api, askConfirm, closeModal, state, toast } from './core.js';
+import { prefersReducedMotion, setFoldOpen } from './core/motion.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { connectHost } from './terminal.js';
 import { refreshHosts, secretMask } from './hosts.js';
 import { escapeHtml } from '../shared/host-util.js';
+import { classifyCloudCredential } from '../shared/credential-paste.js';
 import { icon } from '../shared/icons.js';
 
 export const VENDOR_LABEL = { tencent: '腾讯云', aliyun: '阿里云' };
@@ -31,9 +33,24 @@ export async function refreshCloudAccounts() {
   renderCloudImportStrip();
 }
 
+let formParkTimer = null;
+
+function cancelParkForm() {
+  if (formParkTimer != null) { clearTimeout(formParkTimer); formParkTimer = null; }
+}
+
+function parkCloudForm(form) {
+  cancelParkForm();
+  if (!form || !form.classList.contains('hidden')) return;
+  form.classList.remove('inline');
+  const list = $('#cloud-accounts');
+  if (list) list.after(form);
+}
+
 export function renderCloudAccounts() {
   const box = $('#cloud-accounts');
   if (!box) return;
+  cancelParkForm();
   // 编辑器可能被移动到账号行下方,list 重建前先摘下,渲染完按当前编辑态归位
   const form = $('#cloud-account-form');
   const formOpen = form && !form.classList.contains('hidden');
@@ -45,7 +62,11 @@ export function renderCloudAccounts() {
     box.innerHTML = '<div class="muted small-note" style="padding:10px 4px;">尚未添加云账号。添加后即可一键拉取该账号下所有地域的主机（腾讯云自动包含 CVM 与轻量）。</div>';
     if (form) {
       if (formOpen) attachCloudForm(form);
-      else { box.after(form); form.classList.add('hidden'); }
+      else {
+        form.classList.remove('inline');
+        setFoldOpen(form, false, { useHiddenClass: true });
+        box.after(form);
+      }
     }
     return;
   }
@@ -80,7 +101,7 @@ export function renderCloudAccounts() {
       testBtn.disabled = true;
       testResultEl.className = 'cloud-card-test-result';
       testResultEl.classList.remove('hidden');
-      testResultEl.textContent = '正在探测所有地域并校验凭据…';
+      testResultEl.innerHTML = '<span class="nb-shimmer-text">正在探测所有地域并校验凭据…</span>';
       try {
         const r = await api('cloud:testAccount', { id: a.id });
         testResultEl.className = 'cloud-card-test-result success';
@@ -109,7 +130,7 @@ export function renderCloudAccounts() {
     if (formOpen) attachCloudForm(form);
     else {
       form.classList.remove('inline');
-      form.classList.add('hidden');
+      setFoldOpen(form, false, { useHiddenClass: true });
       box.after(form);
     }
   }
@@ -120,21 +141,22 @@ export function renderCloudAccounts() {
 /// 账号行已被删除等找不到目标时收起编辑器。
 function attachCloudForm(form) {
   const list = $('#cloud-accounts');
-  if (!list) return;
+  if (!list) return false;
   if (state.cloudEditing) {
     const row = list.querySelector(`.cloud-account-row[data-account-id="${CSS.escape(state.cloudEditing.id)}"]`);
     if (row) {
       row.appendChild(form);
       form.classList.add('inline');
-      return;
+      return true;
     }
     closeCloudForm();
-    return;
+    return false;
   }
   form.classList.remove('inline');
   const first = list.querySelector('.cloud-account-row');
   if (first) first.before(form);
   else list.appendChild(form);
+  return true;
 }
 
 /// 云导入向导瘦身横条与零账号引导状态
@@ -177,6 +199,14 @@ export function renderCloudImportStrip() {
 /// 明文在用户点眼睛时经 cloud:revealSecret 按需取回;掩码原样提交 = 保持不变。
 let cloudSecret = { len: 0, mask: '', revealed: false };
 
+function setRevealBtn(btn, shown) {
+  if (!btn) return;
+  const label = shown ? '隐藏密钥' : '显示密钥';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+  btn.innerHTML = icon(shown ? 'eye' : 'eyeOff');
+}
+
 /// 伸缩折叠编辑器:点「编辑」在对应账号卡片内部展开(与信息区融为一体)、
 /// 再点同一个「编辑」折叠;「＋ 添加账号」(existing 为空)在列表顶部独立展开。
 export function editCloudAccount(existing) {
@@ -185,10 +215,7 @@ export function editCloudAccount(existing) {
   const sameTarget = state.cloudEditing && existing
     ? state.cloudEditing.id === existing.id
     : state.cloudEditing === existing;
-  if (form && !form.classList.contains('hidden') && sameTarget) {
-    closeCloudForm();
-    return;
-  }
+  if (form && !form.classList.contains('hidden') && sameTarget) { closeCloudForm(); return; }
   state.cloudEditing = existing || null;
   const vendor = existing ? existing.vendor : 'tencent';
   $('#cloud-form-vendor').value = vendor;
@@ -200,45 +227,33 @@ export function editCloudAccount(existing) {
   if (existing?.secretSet) {
     cloudSecret = { len: existing.secretLen || 8, mask: secretMask(existing.secretLen), revealed: false };
     secInput.value = cloudSecret.mask;
-    if (revBtn) {
-      revBtn.classList.remove('hidden');
-      revBtn.title = '显示密钥';
-      revBtn.setAttribute('aria-label', '显示密钥');
-      revBtn.innerHTML = icon('eyeOff');
-    }
+    if (revBtn) { revBtn.classList.remove('hidden'); setRevealBtn(revBtn, false); }
   } else {
     cloudSecret = { len: 0, mask: '', revealed: false };
     secInput.value = '';
-    if (revBtn) revBtn.classList.add('hidden');
+    revBtn?.classList.add('hidden');
   }
   $('#cloud-form-endpoint').value = existing ? existing.endpoint || '' : '';
   const titleEl = $('#cloud-form-title');
-  if (titleEl) {
-    titleEl.textContent = existing
-      ? `编辑云账号：${existing.label || existing.keyId}`
-      : '添加云账号';
-  }
+  if (titleEl) titleEl.textContent = existing ? `编辑云账号：${existing.label || existing.keyId}` : '添加云账号';
   syncCloudFormLabels();
-  form.classList.remove('hidden');
+  bindCloudCredentialPaste();
+  cancelParkForm();
   markEditingRow();
-  attachCloudForm(form);
+  if (!attachCloudForm(form)) return;
+  // 搬移父节点后先提交 0fr 起始帧再切展开,确保浏览器播放 0fr -> 1fr 平滑折展
+  setFoldOpen(form, false, { useHiddenClass: true });
+  void form.offsetHeight;
+  setFoldOpen(form, true, { useHiddenClass: true });
   openOverlay({
-    id: 'cloud-account-form',
-    kind: 'modal-sub',
-    group: 'modal-sub',
-    el: form,
-    closeOnOutside: false,
-    closeOnResize: false,
-    closeOnEsc: true,
-    close: () => {
-      if (!form.classList.contains('hidden')) closeCloudForm();
-    },
+    id: 'cloud-account-form', kind: 'modal-sub', group: 'modal-sub', el: form,
+    closeOnOutside: false, closeOnResize: false, closeOnEsc: true,
+    close: () => { if (!form.classList.contains('hidden')) closeCloudForm(); },
   });
   // 不抢焦点:展开即聚焦会把键盘输入/输入法从用户当前操作中夺走
   const sec = $('#settings-sec-cloud');
   if (sec) {
-    const top = form.offsetTop - sec.offsetTop;
-    sec.scrollTo({ top: Math.max(0, top - 8), left: 0, behavior: 'smooth' });
+    sec.scrollTo({ top: Math.max(0, form.offsetTop - sec.offsetTop - 8), left: 0, behavior: 'smooth' });
     sec.scrollLeft = 0;
   }
 }
@@ -259,11 +274,7 @@ export async function toggleCloudSecretVisibility() {
   if (!input || !btn) return;
   if (input.type === 'password') {
     // 首次揭示:值仍是掩码时才向后端按需取明文(掩码本身不含密钥)
-    if (
-      state.cloudEditing
-      && cloudSecret.mask
-      && input.value === cloudSecret.mask
-    ) {
+    if (state.cloudEditing && cloudSecret.mask && input.value === cloudSecret.mask) {
       try {
         const r = await api('cloud:revealSecret', { id: state.cloudEditing.id });
         cloudSecret.revealed = true;
@@ -278,15 +289,11 @@ export async function toggleCloudSecretVisibility() {
       cloudSecret.revealed = true;
     }
     input.type = 'text';
-    btn.title = '隐藏密钥';
-    btn.setAttribute('aria-label', '隐藏密钥');
-    btn.innerHTML = icon('eye');
+    setRevealBtn(btn, true);
   } else {
     input.type = 'password';
     cloudSecret.revealed = false;
-    btn.title = '显示密钥';
-    btn.setAttribute('aria-label', '显示密钥');
-    btn.innerHTML = icon('eyeOff');
+    setRevealBtn(btn, false);
   }
 }
 
@@ -298,11 +305,7 @@ export function onCloudSecretInput() {
   if (input.value.length === 0 && cloudSecret.revealed) {
     input.type = 'password';
     cloudSecret.revealed = false;
-    if (btn) {
-      btn.title = '显示密钥';
-      btn.setAttribute('aria-label', '显示密钥');
-      btn.innerHTML = icon('eyeOff');
-    }
+    setRevealBtn(btn, false);
   }
 }
 
@@ -337,17 +340,69 @@ export function syncCloudFormLabels() {
   }
   $('#cloud-form-help').innerHTML =
     (CLOUD_KEY_HELP[vendor] || '') + '<br />' + CLOUD_KEY_HELP_FOOT;
+  setCloudPasteNote('');
+}
+
+const boundCloudPasteInputs = new WeakSet();
+let cloudPasteApplying = false;
+
+function setCloudPasteNote(text, warn = false) {
+  const box = $('#cloud-paste-note');
+  if (!box) return;
+  const p = box.querySelector('.nb-paste-note-text');
+  if (p) p.textContent = text || '';
+  if (box.dataset) box.dataset.tone = warn ? 'warn' : 'info';
+  setFoldOpen(box, !!text);
+}
+
+function applyCloudFieldValue(el, val) {
+  if (!el) return;
+  el.value = val;
+  el.dispatchEvent?.(new Event('input', { bubbles: true }));
+}
+
+export function bindCloudCredentialPaste() {
+  for (const [field, el] of [['keyId', $('#cloud-form-keyid')], ['secret', $('#cloud-form-secret')]]) {
+    if (!el || boundCloudPasteInputs.has(el)) continue;
+    boundCloudPasteInputs.add(el);
+    el.addEventListener('input', () => { if (!cloudPasteApplying) setCloudPasteNote(''); });
+    el.addEventListener('paste', (e) => {
+      const raw = e.clipboardData?.getData?.('text/plain') || e.clipboardData?.getData?.('text') || '';
+      const res = classifyCloudCredential(raw, field, $('#cloud-form-vendor')?.value || 'tencent');
+      if (!res) return;
+      e.preventDefault?.();
+      const keyEl = $('#cloud-form-keyid'), secEl = $('#cloud-form-secret');
+      cloudPasteApplying = true;
+      try {
+        if (res.pair) {
+          applyCloudFieldValue(keyEl, res.pair.keyId);
+          applyCloudFieldValue(secEl, res.pair.secret);
+          onCloudSecretInput();
+          secEl?.focus?.({ preventScroll: true });
+        } else {
+          const dst = res.target === 'keyId' ? keyEl : secEl;
+          applyCloudFieldValue(dst, res.cleaned);
+          if (res.target === 'secret') onCloudSecretInput();
+          dst?.focus?.({ preventScroll: true });
+        }
+      } finally { cloudPasteApplying = false; }
+      setCloudPasteNote(res.note, !!res.vendorMismatch);
+    });
+  }
 }
 
 export function closeCloudForm() {
   state.cloudEditing = null;
+  setCloudPasteNote('');
   const form = $('#cloud-account-form');
-  form.classList.add('hidden');
-  form.classList.remove('inline');
+  cancelParkForm();
+  if (form) setFoldOpen(form, false, { useHiddenClass: true });
   closeOverlay('cloud-account-form');
-  // 收起时把编辑器挪回账号列表之后的常驻位置,列表刷新不会误伤它
-  const list = $('#cloud-accounts');
-  if (list && form) list.after(form);
+  // 真实浏览器等 0fr 收起动画结束后再归位到列表之后,避免搬移节点打断折起动效;
+  // VM / 减弱动态无动画,立即归位。
+  const canAnimate = !!form && typeof form.getAnimations === 'function' && !prefersReducedMotion();
+  if (canAnimate) formParkTimer = setTimeout(() => parkCloudForm(form), 260);
+  else parkCloudForm(form);
   markEditingRow();
   const sec = $('#settings-sec-cloud');
   if (sec) sec.scrollLeft = 0;
@@ -533,9 +588,3 @@ export async function cloudImportSelected() {
     toast('导入失败：' + e.message, 'error');
   }
 }
-
-/* ---------------- AI 助手 ---------------- */
-
-// 对话上下文窗口:只保留最近 N 轮往返。
-// 旧实现里 aiHistory 无上限,且每次请求都全量发给模型 —— 长会话会既吃内存
-// 又持续抬高请求体(直到超出模型上下文而报错)。

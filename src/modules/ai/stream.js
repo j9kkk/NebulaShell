@@ -1,9 +1,11 @@
 import { AI_DOM_LIMIT, AI_PENDING_HINT_AFTER_SEC } from './config.js';
+import { createPixelLoader, formatElapsed, startElapsedTimer } from './loader.js';
 import { aiBodyOf, aiForceStickScroll, handleAiCodeAction, isAiPinned, setAiBody } from './message-dom.js';
 import { activeAiThread } from './threads.js';
 import { makeMetaText, markTurnNode, paintTurnMeta, turnGroupOf, writeMetaParts } from './turn-dom.js';
 import { aiBridge } from './bridge.js';
 import { $, copyText, state, toast } from '../core.js';
+import { setFoldOpen } from '../core/motion.js';
 import { icon } from '../../shared/icons.js';
 import { hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
 import { formatTokenCount, reasoningLevelLabel } from '../../shared/ai-context-reasoning.js';
@@ -262,17 +264,23 @@ export function markBubblePending(bubble) {
   bubble.classList.add('pending');
   bubble.dataset.responseState = 'pending';
   bubble.dataset.pending = '1';
-  const sp = document.createElement('span');
-  sp.className = 'ai-spinner';
-  sp.setAttribute('aria-hidden', 'true');
-  // spinner 和文案一起放在 .ai-body 内部:挂到 .ai-row(气泡之外)会把气泡
-  // 左缘整体推开约 28px,首个 token 到达移除 spinner 时再弹回来 —— 那一跳
-  // 就是"等待态气泡与时间戳不对齐、转流式时横向暴跳"的成因。
+  const loader = createPixelLoader({ variant: 'drive' });
+  // 微加载器、文案与实时计时器一起放在 .ai-body 内部:避免挂在气泡外造成横向跳动。
   const label = document.createElement('span');
+  label.className = 'ai-pending-label nb-shimmer-text';
   label.textContent = '正在思考…';
+  const timer = document.createElement('span');
+  timer.className = 'ai-pending-timer';
   // body 已被上面的 textContent 判空,这里直接追加即可
-  body.appendChild(sp);
+  body.appendChild(loader);
   body.appendChild(label);
+  body.appendChild(timer);
+  stopPendingHint(bubble);
+  if (typeof globalThis.setInterval === 'function') {
+    bubble.__pendingStop = startElapsedTimer(timer, Date.now());
+  } else {
+    timer.textContent = formatElapsed(0);
+  }
   startPendingHint(bubble, label);
   // 占位写入让气泡长高约一行:与 renderAiMessage 里的首次贴底相隔同帧,
   // 不收口就会从第一条回复起差出一点。调用方保证只对活动线程的气泡调用。
@@ -280,27 +288,40 @@ export function markBubblePending(bubble) {
 }
 
 
-/// 长等待的可感知证据:静默超过 AI_PENDING_HINT_AFTER_SEC 秒才把"正在思考…"补上计时,
-/// 免得短请求也每秒跳一下。定时器挂在气泡上,撤等待态/清空气泡时一并停掉;
+/// 长等待的可感知证据:静默超过 AI_PENDING_HINT_AFTER_SEC 秒标记慢响应态,
+/// 实时耗时已由独立 .ai-pending-timer 走表。定时器挂在气泡上,撤等待态/清空气泡时一并停掉;
 /// 元素被移除(长会话裁掉旧气泡)时下一次 tick 自己收摊。
 function startPendingHint(bubble, label) {
-  stopPendingHint(bubble);
+  if (bubble.__pendingTimer != null) {
+    const clear = globalThis.clearInterval;
+    if (typeof clear === 'function') clear(bubble.__pendingTimer);
+    bubble.__pendingTimer = null;
+  }
   const tick = globalThis.setInterval;
   if (typeof tick !== 'function') return;
   let waited = 0;
   bubble.__pendingTimer = tick(() => {
     if (label.isConnected === false) { stopPendingHint(bubble); return; }
     waited += 1;
-    if (waited >= AI_PENDING_HINT_AFTER_SEC) label.textContent = `正在思考…（已等待 ${waited}s）`;
+    if (waited >= AI_PENDING_HINT_AFTER_SEC) {
+      bubble.dataset.slow = '1';
+      label.textContent = '仍在思考…';
+    }
   }, 1000);
 }
 
 
 function stopPendingHint(bubble) {
-  if (!bubble || bubble.__pendingTimer == null) return;
-  const clear = globalThis.clearInterval;
-  if (typeof clear === 'function') clear(bubble.__pendingTimer);
-  bubble.__pendingTimer = null;
+  if (!bubble) return;
+  if (typeof bubble.__pendingStop === 'function') {
+    bubble.__pendingStop();
+    bubble.__pendingStop = null;
+  }
+  if (bubble.__pendingTimer != null) {
+    const clear = globalThis.clearInterval;
+    if (typeof clear === 'function') clear(bubble.__pendingTimer);
+    bubble.__pendingTimer = null;
+  }
 }
 
 
@@ -308,10 +329,11 @@ function stopPendingHint(bubble) {
 export function markBubbleStreaming(bubble) {
   if (!bubble) return;
   stopPendingHint(bubble);
+  delete bubble.dataset.slow;
   bubble.dataset.responseState = 'streaming';
   if (bubble.dataset.pending) {
     delete bubble.dataset.pending;
-    const sp = bubble.querySelector('.ai-spinner');
+    const sp = bubble.querySelector('.nb-pixel-loader, .ai-spinner');
     if (sp) sp.remove();
     aiBodyOf(bubble).textContent = '';
   }
@@ -369,13 +391,21 @@ export function aiShowThinking(bubble, text, opts = {}) {
     chev.className = 'ai-chev';
     chev.innerHTML = icon('chevronRight', { size: 12 });
     head.append(label, summary, chev);
+    const fold = document.createElement('div');
+    fold.className = 'ai-thinking-fold nb-fold';
+    const foldInner = document.createElement('div');
+    foldInner.className = 'nb-fold-inner';
+    const pre = document.createElement('div');
+    pre.className = 'ai-thinking-text';
+    foldInner.appendChild(pre);
+    fold.appendChild(foldInner);
+    setFoldOpen(fold, false);
     head.addEventListener('click', () => {
       const open = box.classList.toggle('open');
       head.setAttribute('aria-expanded', String(open));
+      setFoldOpen(fold, open);
     });
-    const pre = document.createElement('div');
-    pre.className = 'ai-thinking-text';
-    box.append(head, pre);
+    box.append(head, fold);
     body.parentElement.insertBefore(box, body);
   }
   // 纯思考阶段(.ai-body 还是空的):此时正文光标是一条悬在空白里的孤儿,
@@ -454,8 +484,9 @@ export function finalizeThinking(bubble) {
 export function clearBubbleState(bubble) {
   if (!bubble) return;
   stopPendingHint(bubble);
+  delete bubble.dataset.slow;
   bubble.classList.remove('pending', 'streaming', 'thinking-only');
-  const sp = bubble.querySelector('.ai-spinner');
+  const sp = bubble.querySelector('.nb-pixel-loader, .ai-spinner');
   if (sp) sp.remove();
   if (bubble.dataset.pending) {
     delete bubble.dataset.pending;

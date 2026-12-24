@@ -48,11 +48,27 @@
    容器查询挂在这里而不是 #sidebar：两种形态共用这份 DOM，查询必须按面板实际宽度
    评估 —— #sidebar 收起后恒为 40px，挂在它上面会让查询永远命中「窄」档。 */
 .side-panel {
-  flex: 1; min-width: 0; min-height: 0;
+  flex: 1 1 0; min-width: 0; min-height: 0;
   display: flex; flex-direction: column;
   overflow: hidden;
   border-radius: 0 var(--radius) var(--radius) 0;
   container-type: inline-size; container-name: sidebar;
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transition: opacity var(--dur-sidebar-copy) var(--ease-out-expo), visibility 0s linear 0s;
+}
+/* 侧栏收起/展开文案位移动效(C2):展开时顺滑右移淡入,拖拽调宽时禁用过渡 */
+.side-panel > .side-header,
+.side-panel > .side-body {
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity var(--dur-sidebar-copy) var(--ease-out-expo) var(--stagger-1),
+    transform var(--dur-sidebar-copy) var(--ease-out-expo) var(--stagger-1);
+}
+body.resizing #sidebar .side-panel,
+body.resizing #sidebar .side-panel > .side-header,
+body.resizing #sidebar .side-panel > .side-body {
+  transition: none;
 }
 /* E1 常驻 44px 全局图标轨：展开/收起均常驻左缘；::before 为滑动激活指示条 */
 .side-rail {
@@ -113,12 +129,14 @@
 .rail-badge.hidden, #rail-transfers-tip[hidden], #rail-transfers.hidden { display: none; }
 /* E8 主机列表分组小标题（多分组「全部」视图显现，活动指示条跨组连续滑移） */
 .host-group-hd {
+  position: relative; z-index: var(--z-base);
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
   padding: 8px 10px 3px;
   font-size: var(--fs-2xs); font-weight: 600; color: var(--muted);
   letter-spacing: 0.3px; user-select: none;
 }
-.host-group-hd:first-child { padding-top: 2px; }
+.host-group-hd:first-child,
+.nb-glide-layer + .host-group-hd { padding-top: 2px; }
 .host-group-hd .hg-cnt { font-weight: 500; opacity: 0.78; font-variant-numeric: tabular-nums; }
 /* 收缩档位：标题 26 + 计数 26 + 两个 24px 按钮 + 间距 ≈ 26+22+24+24+18 = 114px，
    180px 面板只有 156px 内容宽，仍有余量；≤200px 时去掉「新建」文字。 */
@@ -217,6 +235,10 @@
   flex: 1; min-height: 0; overflow-y: auto; padding: 8px;
   position: relative;
 }
+#host-list .host-glide-layer {
+  background: var(--glide-host-bg);
+  z-index: 0;
+}
 /* 活动主机滑动指示条(D2):靠 ::before + --ind-y/--ind-h 跟随激活行平滑滑移,不增加子节点 */
 #host-list::before {
   content: "";
@@ -239,12 +261,14 @@
 .host-item {
   display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 8px;
   border-radius: var(--radius-sm); cursor: pointer; border: 0; position: relative; overflow: hidden;
-  margin-bottom: 1px;
+  margin-bottom: 1px; z-index: var(--z-base);
   transition: background var(--dur-2) var(--ease-in-out), box-shadow var(--dur-2) var(--ease-in-out), transform var(--dur-2) var(--ease-in-out);
 }
 .host-item:hover {
-  background: var(--row-hover);
   transition: background var(--dur-1) var(--ease-out-expo), box-shadow var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+#host-list:not(.nb-glide-host) .host-item:hover {
+  background: var(--row-hover);
 }
 .host-item:active {
   transform: scale(0.985);

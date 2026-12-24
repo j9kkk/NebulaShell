@@ -1,13 +1,75 @@
 import { detectSecretsViaIpc, showAiSecretWarn } from './compact-guard.js';
-import { AI_TIMEOUT_DEFAULT_SEC, AI_TIMEOUT_MAX_SEC, AI_TIMEOUT_MIN_SEC, aiDraftState, aiEndpointIdentity, aiTimeoutSec, draftEndpoint, onAiEndpointChange, readAiDraft, resetModelFetchButton, savedAi, savedModels } from './config.js';
+import { AI_TIMEOUT_DEFAULT_SEC, AI_TIMEOUT_MAX_SEC, AI_TIMEOUT_MIN_SEC, aiDraftState, aiEndpointIdentity, aiTimeoutSec, draftEndpoint, onAiApiKeyInput, onAiEndpointChange, readAiDraft, resetModelFetchButton, savedAi, savedModels } from './config.js';
 import { aiSend } from './send.js';
 import { aiBridge } from './bridge.js';
 import { $, api, closeModal, openModal, state, toast } from '../core.js';
+import { setFoldOpen } from '../core/motion.js';
+import { classifyAiCredential } from '../../shared/credential-paste.js';
 import { stripTerminalNoise } from '../../shared/term-text.js';
 import { AI_PRESETS } from '../../shared/ai-presets.js';
 import { defaultExecModeOf, normalizeExecMode } from '../../shared/ai-target-state.js';
 import { normModel } from '../../shared/ai-context-reasoning.js';
 
+
+const boundAiPasteInputs = new WeakSet();
+let aiPasteApplying = false;
+
+function setAiPasteNote(text) {
+  const box = $('#ai-paste-note');
+  if (!box) return;
+  const p = box.querySelector('.nb-paste-note-text');
+  if (p) p.textContent = text || '';
+  setFoldOpen(box, !!text);
+}
+
+export function bindAiCredentialPaste() {
+  const pairs = [
+    ['baseUrl', $('#ai-baseurl')],
+    ['apiKey', $('#ai-apikey')],
+  ];
+  for (const [field, el] of pairs) {
+    if (!el || boundAiPasteInputs.has(el)) continue;
+    boundAiPasteInputs.add(el);
+    el.addEventListener('input', () => { if (!aiPasteApplying) setAiPasteNote(''); });
+    el.addEventListener('paste', (e) => {
+      const raw = e.clipboardData?.getData?.('text/plain') || e.clipboardData?.getData?.('text') || '';
+      const res = classifyAiCredential(raw, field);
+      if (!res) return;
+      e.preventDefault?.();
+      const urlEl = $('#ai-baseurl');
+      const keyEl = $('#ai-apikey');
+      aiPasteApplying = true;
+      try {
+        if (res.pair) {
+          if (urlEl) {
+            urlEl.value = res.pair.baseUrl;
+            onAiEndpointChange();
+            urlEl.dispatchEvent?.(new Event('input', { bubbles: true }));
+          }
+          if (keyEl) {
+            keyEl.value = res.pair.apiKey;
+            onAiApiKeyInput();
+            keyEl.dispatchEvent?.(new Event('input', { bubbles: true }));
+            keyEl.focus?.({ preventScroll: true });
+          }
+        } else if (res.target === 'baseUrl' && urlEl) {
+          urlEl.value = res.cleaned;
+          onAiEndpointChange();
+          urlEl.dispatchEvent?.(new Event('input', { bubbles: true }));
+          urlEl.focus?.({ preventScroll: true });
+        } else if (res.target === 'apiKey' && keyEl) {
+          keyEl.value = res.cleaned;
+          onAiApiKeyInput();
+          keyEl.dispatchEvent?.(new Event('input', { bubbles: true }));
+          keyEl.focus?.({ preventScroll: true });
+        }
+      } finally {
+        aiPasteApplying = false;
+      }
+      setAiPasteNote(res.note);
+    });
+  }
+}
 
 export function closeAiSettings() {
   aiDraftState.draft = null;
@@ -15,6 +77,7 @@ export function closeAiSettings() {
   resetModelFetchButton();
   state.aiModels = savedModels();
   $('#ai-apikey').value = '';
+  setAiPasteNote('');
   aiBridge.closeModelPicker();
   closeModal('#modal-settings');
   syncSelectedModelsFromSettings();
@@ -119,11 +182,14 @@ export function openAiSettings() {
   $('#ai-apikey').value = '';
   aiDraftState.draft = { endpoint: aiEndpointIdentity(draftEndpoint()) };
   onAiEndpointChange();
+  bindAiCredentialPaste();
+  setAiPasteNote('');
   openModal('#modal-settings');
 }
 
 
 export function fillPreset(key) {
+  setAiPasteNote('');
   const p = AI_PRESETS[key] || AI_PRESETS.custom;
   if (key !== 'custom') {
     $('#ai-baseurl').value = p.baseUrl;

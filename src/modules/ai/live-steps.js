@@ -1,4 +1,5 @@
 import { confirmAnchorAwaiting } from './confirm-anchor.js';
+import { createPixelLoader, formatElapsed, startElapsedTimer } from './loader.js';
 import { createLiveNote, createThinkingItem, markTurnNode, mkEl, paintTurnMeta } from './turn-dom.js';
 import { aiBridge } from './bridge.js';
 import { state } from '../core.js';
@@ -27,6 +28,13 @@ function liveStepsLabel({ done, failed, hasConfirm, expanded, overflow }) {
 }
 
 
+export function stopLiveStepsTimer(root) {
+  if (!root || typeof root.__stopTimer !== 'function') return;
+  root.__stopTimer();
+  root.__stopTimer = null;
+}
+
+
 export function ensureLiveSteps(thread) {
   if (thread?.liveStepsEl?.parentNode) return thread.liveStepsEl;
   const root = mkEl('div', 'ai-live-steps');
@@ -36,8 +44,11 @@ export function ensureLiveSteps(thread) {
   head.type = 'button';
   head.setAttribute('aria-expanded', 'false');
   const dot = mkEl('span', 'ai-live-steps-dot');
-  const label = mkEl('span', 'ai-live-steps-label');
-  const labelShort = mkEl('span', 'ai-live-label-short');
+  dot.setAttribute('aria-hidden', 'true');
+  dot.append(createPixelLoader({ variant: 'dots' }));
+  const label = mkEl('span', 'ai-live-steps-label nb-shimmer-text');
+  const labelShort = mkEl('span', 'ai-live-label-short nb-shimmer-text');
+  const timer = mkEl('span', 'ai-live-steps-timer');
   const fail = mkEl('span', 'ai-live-steps-fail');
   fail.hidden = true;
   const toggle = mkEl('span', 'ai-live-steps-toggle');
@@ -46,7 +57,7 @@ export function ensureLiveSteps(thread) {
   toggleShort.hidden = true;
   const chev = mkEl('span', 'ai-live-steps-chev');
   chev.innerHTML = icon('chevronRight', { size: 12 });
-  head.append(dot, label, labelShort, fail, toggle, toggleShort, chev);
+  head.append(dot, label, labelShort, timer, fail, toggle, toggleShort, chev);
   head.addEventListener('click', () => {
     root.__userExpanded = !root.__userExpanded;
     refreshLiveSteps(thread);
@@ -58,6 +69,11 @@ export function ensureLiveSteps(thread) {
   root.append(head, viewport);
   root.__list = list;
   root.__viewport = viewport;
+  if (typeof globalThis.setInterval === 'function') {
+    root.__stopTimer = startElapsedTimer(timer, Number(thread?.turnStartedAt) || Date.now());
+  } else {
+    timer.textContent = formatElapsed(0);
+  }
   // 视觉顺序：放在回合头之后、其他内容之前；收口前一直留在回合容器里。
   const group = thread?.turnGroupEl?.parentNode ? thread.turnGroupEl : null;
   if (group) {
@@ -111,8 +127,10 @@ export function refreshLiveSteps(thread) {
   const text = liveStepsLabel({ done, failed, hasConfirm, expanded, overflow });
   const label = root.querySelector('.ai-live-steps-label');
   label.textContent = text.label;
+  label.classList?.toggle('nb-shimmer-text', !hasConfirm);
   const labelShort = root.querySelector('.ai-live-label-short');
   labelShort.textContent = text.labelShort;
+  labelShort.classList?.toggle('nb-shimmer-text', !hasConfirm);
   const fail = root.querySelector('.ai-live-steps-fail');
   fail.textContent = text.fail;
   fail.hidden = !text.fail;
@@ -134,6 +152,7 @@ export function appendLiveNote(thread, text) {
   const root = ensureLiveSteps(thread);
   markTurnNode(thread, root);
   const note = createLiveNote(text);
+  note.classList?.add('ai-step-enter');
   note.__turn = thread?.turnToken || undefined;
   root.__list.appendChild(note);
   refreshLiveSteps(thread);
@@ -148,6 +167,7 @@ export function appendLiveThinking(thread, { text = '', durationMs = null } = {}
   const root = ensureLiveSteps(thread);
   markTurnNode(thread, root);
   const item = createThinkingItem({ text, durationMs });
+  item.classList?.add('ai-step-enter');
   item.__turn = thread?.turnToken || undefined;
   root.__list.appendChild(item);
   refreshLiveSteps(thread);
@@ -160,6 +180,7 @@ export function appendLiveThinking(thread, { text = '', durationMs = null } = {}
 /// 返回宿主的 DOM 节点（注记要插在视窗之前，而不是插进步骤列表里）。
 export function mountAgentStep(thread, step) {
   const root = ensureLiveSteps(thread);
+  step.classList?.add('ai-step-enter');
   markTurnNode(thread, step);
   root.__list.append(step);
   // 回合头元信息：有工具步骤的回合第 1 行省略末尾单步耗时

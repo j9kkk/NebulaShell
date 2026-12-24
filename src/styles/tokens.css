@@ -87,7 +87,7 @@
      历史别名 --menu-shadow / --shadow-popover / --shadow-overlay 全部指向统一阶梯，消除 6 档阴影混用。 */
   --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.25);        /* 控件内小件:开关滑块、滑杆拇指 */
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.25);        /* 悬浮小件:分段滑块、返回底部钮 */
-  --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.32); /* 菜单、锚定浮层、Tooltip */
+  --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 10px 30px rgba(0, 0, 0, 0.52), 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06); /* 菜单、锚定浮层、Tooltip（双环海拔） */
   --shadow-island: 0 6px 24px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.045); /* 三栏浮岛外影 + 顶缘高光 + 发丝轮廓 */
   --shadow-panel: 0 20px 56px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.04);  /* 模态卡片 / 浮动大抽屉 / 停靠浮层 */
   --shadow-popover: var(--shadow-pop);
@@ -188,12 +188,43 @@
   --dur-3: 220ms;                                    /* 位移:指示器滑动、展开收起、抽屉进出 */
   --dur-4: 320ms;                                    /* 整块切换、面板/浮层出现 */
   --dur-fade: 120ms;                                 /* 流式增量块的轻渐显(低于感知延迟阈值) */
+  --dur-fold: 240ms;                                 /* nb-fold Grid 展开/收起时长 */
+  --dur-glide: 160ms;                                /* bindGlideHighlight 滑块移动时长 */
+  --dur-exit: 120ms;                                 /* 模态/浮层/Toast/抽屉退场时长 */
+  --dur-pixel: 650ms;                                /* 3×3 像素波前微加载器单周期 */
+  --dur-shimmer: 1400ms;                             /* shimmer-text 扫光周期 */
+  --dur-step-in: 260ms;                              /* 步骤行 fade-up 入场时长 */
+  --dur-morph: 240ms;                                /* 选区胶囊 WAAPI 宽度形变参考时长 */
+  --dur-sidebar-copy: 160ms;                         /* 侧栏收起/展开时文案位移与淡出时长 */
+  --sidebar-copy-offset: 8px;                        /* 侧栏收起时文案水平位移量 */
   --stagger-1: 24ms;                                 /* 抽屉/列表交错步进 1 */
   --stagger-2: 48ms;                                 /* 抽屉/列表交错步进 2 */
   --stagger-3: 72ms;                                 /* 抽屉/列表交错步进 3 */
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);    /* 进入:位移、展开、面板出现 */
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);     /* 退出:收起、消失 */
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);  /* 只用于出现/回弹,永不用于退出 */
+  --ease-glide: cubic-bezier(0.2, 0, 0, 1);          /* 滑块顺滑跟随曲线 */
+  --press-scale: 0.97;                               /* 按钮/胶囊/触发器统一按压缩放比 */
+  --press-scale-sm: 0.94;                            /* 22-30px 小型图标按钮按压缩放比 */
+  --glide-bg: var(--surface-hover);                  /* 菜单/列表悬停滑块底色 */
+  --glide-host-bg: var(--row-hover);                 /* #host-list 悬停滑块底色 */
+  --glide-active-bg: var(--active-bg);               /* 键盘激活态滑块底色 */
+  --shimmer-fg: var(--muted);                        /* 扫光文字基底色 */
+  --shimmer-hi: var(--text);                         /* 扫光文字高光峰值色 */
+  --timeline-rail: color-mix(in srgb, var(--border) 75%, transparent); /* AI 步骤列表左侧 1px 垂直时间线 */
+  --diff-add-bar: var(--accent2);                    /* Diff 新增行 3px 实心绿条 */
+  --diff-del-hatch: repeating-linear-gradient(45deg, var(--danger) 0, var(--danger) 1.5px, transparent 1.5px, transparent 3px); /* Diff 删除行 3px 斜纹红条 */
+  --diff-word-add-bg: color-mix(in srgb, var(--accent2) 26%, transparent); /* 词级 Diff 新增片段高亮底色 */
+  --diff-word-del-bg: color-mix(in srgb, var(--danger) 28%, transparent);  /* 词级 Diff 删除片段高亮底色 */
+  --kbd-bg: var(--surface-inset);                    /* 确认卡键位提示徽章底色 */
+  --kbd-border: var(--border-subtle);                /* 确认卡键位提示徽章边框 */
+  --settled-ok-bg: color-mix(in srgb, var(--accent2) 12%, transparent);    /* 确认落定胶囊(已批准)底色 */
+  --settled-muted-bg: var(--surface-inset-dim);      /* 确认落定胶囊(已跳过/中止)底色 */
+  --seg-thumb-bg: var(--active-bg);                  /* 分段器滑动胶囊拇指底色 */
+  --seg-thumb-border: color-mix(in srgb, var(--accent) 34%, transparent);  /* 分段器滑动胶囊细描边 */
+  --seg-thumb-shadow: var(--shadow-xs);              /* 分段器滑动胶囊轻抬升阴影 */
+  --chart-crosshair: color-mix(in srgb, var(--text) 28%, transparent);     /* 监控折线图悬停垂直引导线 */
+  --chart-hover-ring: color-mix(in srgb, var(--bg2) 85%, transparent);     /* 监控折线图悬停圆点隔离环 */
   --dur-fast: var(--dur-2);
   --dur: var(--dur-3);
   --ease: var(--ease-out-expo);
@@ -262,7 +293,7 @@
   --cap-reasoning: #c084fc;
   --shadow-xs: 0 1px 3px rgba(31, 35, 40, 0.12);
   --shadow-sm: 0 2px 8px rgba(31, 35, 40, 0.1);
-  --shadow-pop: 0 10px 30px rgba(31, 35, 40, 0.12), 0 1px 3px rgba(31, 35, 40, 0.08);
+  --shadow-pop: 0 0 0 1px rgba(31, 35, 40, 0.08), 0 10px 28px rgba(31, 35, 40, 0.12), 0 2px 6px rgba(31, 35, 40, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.7);
   --shadow-island: 0 3px 12px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.08);
   --shadow-panel: 0 18px 48px rgba(31, 35, 40, 0.16), 0 2px 8px rgba(31, 35, 40, 0.08);
   --shadow-popover: var(--shadow-pop);
@@ -298,5 +329,24 @@
   --tab-active-indicator: #0969da;
   --tab-active-shadow: 0 1px 3px rgba(31, 35, 40, 0.12), 0 1px 1px rgba(31, 35, 40, 0.06);
   --tab-inactive-bg: rgba(235, 238, 242, 0.7);
+  --glide-bg: var(--surface-hover);
+  --glide-host-bg: var(--row-hover);
+  --glide-active-bg: var(--active-bg);
+  --shimmer-fg: var(--muted);
+  --shimmer-hi: var(--text);
+  --timeline-rail: color-mix(in srgb, var(--border) 85%, transparent);
+  --diff-add-bar: var(--accent2);
+  --diff-del-hatch: repeating-linear-gradient(45deg, var(--danger) 0, var(--danger) 1.5px, transparent 1.5px, transparent 3px);
+  --diff-word-add-bg: color-mix(in srgb, var(--accent2) 22%, transparent);
+  --diff-word-del-bg: color-mix(in srgb, var(--danger) 22%, transparent);
+  --kbd-bg: var(--surface-inset);
+  --kbd-border: var(--border);
+  --settled-ok-bg: color-mix(in srgb, var(--accent2) 12%, transparent);
+  --settled-muted-bg: var(--surface-inset-dim);
+  --seg-thumb-bg: var(--bg2);
+  --seg-thumb-border: color-mix(in srgb, var(--border-hover) 55%, transparent);
+  --seg-thumb-shadow: var(--shadow-xs);
+  --chart-crosshair: color-mix(in srgb, var(--text) 26%, transparent);
+  --chart-hover-ring: var(--bg2);
 }
 

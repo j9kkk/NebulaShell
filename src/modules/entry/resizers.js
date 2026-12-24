@@ -31,15 +31,21 @@ export function toggleSidebar() {
 }
 
 /// 左轨「主机」按钮的按下态(.active / aria-expanded)由命令注册表的 checked
-/// 驱动,这里只维护它与侧栏的展开关系。
+/// 驱动,这里维护它与侧栏的展开关系并同步 .side-panel.inert 防止收起态被 Tab 聚焦。
 export function syncSidebarToggle(collapsed) {
-  $('#rail-hosts')?.setAttribute('aria-expanded', String(!collapsed));
+  const isCollapsed = !!collapsed;
+  $('#rail-hosts')?.setAttribute('aria-expanded', String(!isCollapsed));
+  const sidePanel = $('#sidebar')?.querySelector?.('.side-panel')
+    || (typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document.querySelector('.side-panel') : null);
+  if (sidePanel) sidePanel.inert = isCollapsed;
 }
 
 /// 面板边界拖拽调宽:sidebar(左边界)、ai-panel(右边界)。
 /// 拖动时直接写面板的 width,上下限交给面板自己的 min/max-width 兜底;
 /// 结束后 fitAllVisible() 让 xterm 按新宽度重新排字。
 export function setupResizers() {
+  const sb = $('#sidebar');
+  if (sb) syncSidebarToggle(sb.classList.contains('collapsed'));
   const panels = {
     'sidebar-resizer': { el: () => $('#sidebar'), side: 'left' },
     'ai-resizer': { el: () => $('#ai-panel'), side: 'right' },

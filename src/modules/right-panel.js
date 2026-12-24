@@ -1,6 +1,7 @@
 // 右侧上下文抽屉(E3):统一承接 AI 助手与主机监控/故障诊断两页签(容器沿用 #ai-panel)。
 // 980px 窄宽档(<= 1100px)自动切换为浮动覆盖抽屉(body.rp-overlay),避免挤压终端可视宽度。
 import { $, state } from './core.js';
+import { syncSegmentedThumb } from './core/motion.js';
 import { closeAllOverlays, closeOverlay, openOverlay } from './overlay-manager.js';
 import { refreshCommandStates } from './commands.js';
 import { aiStickScroll, focusAiInput } from './ai.js';
@@ -27,15 +28,31 @@ function onShown(tab, triggerEl = null) {
   } else if (tab === 'monitor') renderMonitorDrawer();
 }
 
+function syncTabsThumb(root = panel(), activeBtn = undefined) {
+  const group = root?.querySelector?.('.rp-tabs');
+  if (!group) return;
+  if (root.classList?.contains('hidden')) {
+    syncSegmentedThumb(group, null);
+    return;
+  }
+  const active = activeBtn !== undefined
+    ? activeBtn
+    : ([...root.querySelectorAll('.rp-tab')].find((b) => b.getAttribute('aria-selected') === 'true') || null);
+  syncSegmentedThumb(group, active);
+}
+
 function selectTab(tab) {
   const root = panel();
   root.dataset.tab = tab;
+  let activeBtn = null;
   for (const button of root.querySelectorAll('.rp-tab')) {
     const on = button.dataset.tab === tab;
     button.setAttribute('aria-selected', String(on));
     button.tabIndex = on ? 0 : -1;
+    if (on) activeBtn = button;
   }
   for (const page of root.querySelectorAll('.rp-page')) page.classList.toggle('active', page.dataset.page === tab);
+  syncTabsThumb(root, activeBtn);
 }
 
 function focusTerminal() {
@@ -70,7 +87,7 @@ function syncOverlayMode() {
   document.body.classList.toggle('rp-overlay', overlay);
   syncOverlayRegistration();
   // 浮层与停靠切换时刷新终端尺寸(从停靠切到浮层会释放右侧 360px 给主终端)
-  if (changed && rightPanelOpen()) { fitAllVisible(); scheduleResizeSync(); }
+  if (changed && rightPanelOpen()) { syncTabsThumb(panel()); fitAllVisible(); scheduleResizeSync(); }
 }
 
 /// 打开或收起面板;tab 给出时切到该页签(ai / monitor)。收起时焦点若在面板里,还给终端。
@@ -80,13 +97,14 @@ export function setRightPanel(open, tab = null) {
   // 记下这次打开动作的触发器(鼠标点击已把焦点交给它),给 focusAiInput 做豁免。
   const triggerEl = typeof document !== 'undefined' ? document.activeElement : null;
   const target = RIGHT_TABS.includes(tab) ? tab : before;
-  if (open) selectTab(target);
   if (!open && wasOpen && panel().contains(document.activeElement)) focusTerminal();
   if (!open || target !== 'ai') {
     closeAllOverlays({ kinds: ['popover'], reason: 'right-panel' });
   }
   panel().classList.toggle('hidden', !open);
   $('#ai-resizer')?.classList.toggle('hidden', !open);
+  if (open) selectTab(target);
+  else if (wasOpen) syncTabsThumb(panel(), null);
   document.body?.classList?.toggle('rp-monitor-open', open && target === 'monitor');
   syncOverlayRegistration();
   if (open && (!wasOpen || target !== before)) onShown(target, triggerEl);
@@ -126,6 +144,12 @@ export function bindRightPanel() {
     });
   }
   $('#rp-close')?.addEventListener('click', () => setRightPanel(false));
+  // 抽屉宽度/位移动画落定后复算页签滑块(覆盖 <210px 纯图标断点切换后的最终宽度)。
+  root.addEventListener('transitionend', (event) => {
+    if (event.target !== root) return;
+    if (event.propertyName !== 'width' && event.propertyName !== 'transform') return;
+    if (rightPanelOpen()) syncTabsThumb(root);
+  });
   // 停靠模式下 Esc 把焦点还给终端；浮层模式与内部浮层 Esc 已统一交由 overlay-manager 栈处理。
   root.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;

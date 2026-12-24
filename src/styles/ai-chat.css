@@ -7,20 +7,6 @@
    上千 px);旧引擎不认识该属性时自动忽略,无副作用。 */
 #ai-messages { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow-anchor: none; }
 
-/* 选中内容悬浮「解释」按钮:终端出现选区时浮现在选区末字符后方(terminal.js 定位)。
-   挂 body、fixed 定位;z-index 与模型菜单同档(局部浮层,远低于弹窗)。 */
-.ai-explain-bubble {
-  position: fixed; z-index: var(--z-popover);
-  width: 26px; height: 26px; padding: 0;
-  display: none; align-items: center; justify-content: center;
-  font-size: var(--fs-md); line-height: 1;
-  color: var(--text); background: var(--panel);
-  border: 1px solid var(--border); border-radius: var(--radius-sm);
-  box-shadow: var(--floating-shadow);
-  cursor: pointer;
-}
-.ai-explain-bubble.show { display: flex; }
-.ai-explain-bubble:hover { color: var(--accent); border-color: var(--accent); }
 /* "回到底部"按钮:仅当阅读位置离开底部时浮现(显隐由 ai.js 同步)。
    局部浮层,z-index 与 .ai-code-menu-items 同档,远低于弹窗(50+)。
    定位相对 .ai-messages-wrap:其底边就是 composer 顶边,与 composer 高度解耦。 */
@@ -98,6 +84,12 @@
 .ai-msg.pending { color: var(--muted); }
 .ai-msg.pending .ai-copy { display: none; }
 .ai-msg.pending .ai-body { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); }
+.ai-pending-label { font-weight: 500; }
+.ai-pending-timer {
+  flex: none; margin-left: auto;
+  font-family: var(--font-mono); font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums; color: var(--muted);
+}
 .ai-spinner {
   flex: 0 0 auto; width: 12px; height: 12px;
   border: 2px solid var(--border);
@@ -152,15 +144,15 @@
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 .ai-thinking:not(.streaming) .ai-thinking-head { color: var(--muted); }
+.ai-thinking:not(.streaming) .ai-thinking-label { animation: fade-in var(--dur-2) var(--ease-out-expo); }
 .ai-thinking-text {
-  display: none; padding: 6px 8px 8px;
+  padding: 6px 8px 8px;
   color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5;
   white-space: pre-wrap; overflow-wrap: anywhere;
   max-height: 40vh; overflow-y: auto;
   border-top: 1px solid color-mix(in srgb, var(--accent) 15%, transparent);
   background: color-mix(in srgb, var(--bg) 60%, transparent);
 }
-.ai-thinking.open .ai-thinking-text { display: block; }
 
 /* D1-2 流式块级增量:每个 Markdown 块一个 .ai-block 节点;只有末尾活跃块
    带 .ai-block-active 做 120ms 轻渐显,已闭合块的 DOM 冻结不动(划词/横滚稳定)。 */

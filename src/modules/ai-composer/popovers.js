@@ -1,8 +1,38 @@
 // 主机 / 路径 / 斜杠三大候选浮层渲染（共用 #ai-mention-pop 与 overlay manager）。
 import { $ } from '../core.js';
+import { bindGlideHighlight } from '../core/glide.js';
 import { matchSlashCommands } from '../../shared/ai-slash.js';
 import { composerEl, insertComposerChip, insertComposerText, syncComposerState } from './draft.js';
 import { mentionState, closeMentionPop, showMentionPop, replaceTriggerWithText } from './model.js';
+
+const mentionGlides = new WeakMap();
+
+function syncMentionGlide(pop, hasRows) {
+  if (!pop) return;
+  let glide = mentionGlides.get(pop);
+  if (!glide) {
+    glide = bindGlideHighlight(pop, {
+      itemSelector: '.ai-mention-row',
+      activeSelector: '.ai-mention-row.active',
+      insetX: 4,
+      trackFocus: true,
+      trackHover: true,
+      hideOnLeave: true,
+    });
+    if (typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(() => {
+        if (pop.classList?.contains?.('hidden')) glide.hide();
+        else glide.sync();
+      });
+      try {
+        mo.observe(pop, { subtree: true, attributes: true, attributeFilter: ['class', 'aria-selected'] });
+      } catch { /* mock DOM */ }
+    }
+    mentionGlides.set(pop, glide);
+  }
+  if (!hasRows) { glide.hide(); return; }
+  glide.sync({ instant: true });
+}
 
 /// 渲染 `#ai-mention-pop` 候选浮层（只展示当前会话 `scope` 内的主机，F9 / A2 / A3）。
 export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSelectAll, onOpenScope } = {}) {
@@ -58,6 +88,7 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSele
     empty.appendChild(btn);
     pop.appendChild(empty);
     showMentionPop(pop);
+    syncMentionGlide(pop, false);
     return;
   }
 
@@ -67,6 +98,7 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSele
     empty.textContent = `范围内无匹配「@${query}」的主机`;
     pop.appendChild(empty);
     showMentionPop(pop);
+    syncMentionGlide(pop, false);
     return;
   }
 
@@ -134,6 +166,7 @@ export function renderMentionPop({ scopeHosts = [], query = '', onSelect, onSele
   });
 
   showMentionPop(pop);
+  syncMentionGlide(pop, true);
 }
 
 /// `@主机:/路径` 补全浮层：目录在前、文件在后；
@@ -242,6 +275,7 @@ export function renderPathPop({
   }
 
   showMentionPop(pop);
+  syncMentionGlide(pop, ordered.length > 0 || Boolean(host && !inScope));
 }
 
 /// 在 `@主机:/路径` 补全浮层里选中一项（键盘 Enter 与鼠标点击共用）：
@@ -328,6 +362,7 @@ export function renderSlashPop({ query = '', onPick = null, hit = null } = {}) {
   });
 
   showMentionPop(pop);
+  syncMentionGlide(pop, list.length > 0);
 }
 
 function formatChipSize(size) {

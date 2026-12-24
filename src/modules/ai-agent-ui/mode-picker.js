@@ -1,6 +1,7 @@
 // 执行模式选择器：三档菜单、帮助浮层、本会话授权撤销。
 import { icon } from '../../shared/icons.js';
 import { $ } from '../core.js';
+import { bindGlideHighlight } from '../core/glide.js';
 import { el, btn, iconBox, menuKeydown } from './dom.js';
 import { closeAnchoredPopover, openAnchoredPopover } from '../popover.js';
 
@@ -214,6 +215,20 @@ function renderGrants(info) {
   });
 }
 
+let modeMenuGlide = null;
+
+function syncModeMenuGlide(list, { instant = false } = {}) {
+  if (!list) return;
+  modeMenuGlide = bindGlideHighlight(list, {
+    itemSelector: '.ai-mode-menu-item:not(:disabled)',
+    trackFocus: true,
+    trackHover: true,
+    hideOnLeave: true,
+  });
+  if ($('#ai-mode-menu')?.classList?.contains?.('hidden')) modeMenuGlide.hide();
+  else modeMenuGlide.sync({ instant });
+}
+
 export function renderModeMenu(info) {
   const list = $('#ai-mode-menu-list');
   if (!list) return;
@@ -255,6 +270,7 @@ export function renderModeMenu(info) {
     item.append(ic, body);
     list.append(item);
   }
+  syncModeMenuGlide(list, { instant: true });
   renderGrants(info);
 }
 
@@ -275,14 +291,16 @@ export function openModeMenu(info = lastPickerInfo) {
     width: 240,
     height: 220,
     reparent: false,
-    onClose: () => hideModeHelp(),
+    onClose: () => { hideModeHelp(); modeMenuGlide?.hide(); },
   });
   const active = menu.querySelector('.ai-mode-menu-item.active');
   if (active) active.focus();
+  syncModeMenuGlide($('#ai-mode-menu-list'), { instant: true });
 }
 
 export function closeModeMenu({ focusTrigger = false } = {}) {
   hideModeHelp();
+  modeMenuGlide?.hide();
   const closed = closeAnchoredPopover('ai-mode-menu', { focusTrigger });
   if (!closed) {
     const menu = $('#ai-mode-menu');

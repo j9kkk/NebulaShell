@@ -123,13 +123,18 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 /* 行容器:一级/二级/过滤后的列表都挂在这里,分隔线与空状态同层,菜单本体只负责
    面板外观与滚动。抽成一层是为了过滤重绘时能整体替换而不动快捷区与搜索框。 */
 :is(#ctx-menu, #ctx-sub) .menu-items-host { display: flex; flex-direction: column; gap: 1px; min-height: 0; }
+:is(#ctx-menu, #ctx-sub) .menu-items-host.nb-glide-host :is(.ctx-item, .ctx-row-action, .ctx-sep, .menu-empty) {
+  position: relative;
+  z-index: var(--z-base);
+}
 :is(#ctx-menu, #ctx-sub) .ctx-item {
   display: flex; align-items: center; gap: 8px;
   flex: none; min-height: 28px; padding: 4px 10px; border: 0; border-radius: var(--radius-sm);
   background: none; color: var(--text); font-size: var(--fs-sm); text-align: left;
   cursor: pointer;
 }
-:is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); }
+/* 绑定 .nb-glide-host 后由 .nb-glide-layer 承接悬停/聚焦底色;保留未绑定兜底、[aria-expanded="true"]、.accent 与 .ctx-icon 提亮 */
+:is(#ctx-menu, #ctx-sub) .menu-items-host:not(.nb-glide-host) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); }
 /* 行尾次操作(如标签下拉里的 × 关闭):与主行按钮并列成 flex 兄弟,不嵌套 <button>。
    主行仍占满剩余宽度,× 固定 25px 点击区并用全局焦点环。 */
 :is(#ctx-menu, #ctx-sub) .ctx-row { display: flex; align-items: center; gap: 2px; flex: none; }

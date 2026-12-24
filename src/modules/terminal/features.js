@@ -9,118 +9,14 @@ import { appendTrusted, resetLine } from '../../shared/cmdline.js';
 import { stripTerminalNoise } from '../../shared/term-text.js';
 import { hub } from './hub.js';
 import { commandCollections } from './shared-state.js';
+import {
+  bindSelectionExplain,
+  explainBubbleEl,
+  hideExplainBubble,
+  releaseSelectionExplain,
+} from './selection-bar.js';
 
-/// 全局唯一悬浮按钮:任一会话出现选区时,定位到选区末字符后方。
-/// 挂 body(fixed 定位),不随任何窗格 transform/滚动容器裁切。
-let explainBubble = null;
-
-let explainBubbleFor = null; // 当前按钮归属的 session(切会话/清选区时隐藏)
-const explainReleases = new WeakMap(); // session -> 解绑函数(closeSession 显式清理)
-
-function explainBubbleEl() {
-  if (explainBubble) return explainBubble;
-  explainBubble = document.createElement('button');
-  explainBubble.id = 'ai-explain-bubble';
-  explainBubble.type = 'button';
-  explainBubble.className = 'ai-explain-bubble';
-  explainBubble.textContent = '🔍';
-  // tips 与原「解释选中内容」按钮一致
-  explainBubble.title = '解释选中内容';
-  explainBubble.setAttribute('aria-label', '解释选中内容');
-  // 点击即用当前归属会话的选区发起解释;mousedown 先行,避免点击时先清掉 xterm 选区
-  explainBubble.addEventListener('mousedown', (e) => e.preventDefault());
-  explainBubble.addEventListener('click', (e) => {
-    e.stopPropagation();
-    // 先取归属会话再隐藏:hideExplainBubble 会清空 explainBubbleFor
-    const s = explainBubbleFor;
-    hideExplainBubble();
-    const sel = s ? s.term.getSelection() : '';
-    if (!sel) return toast('请先在终端中选中要解释的内容', 'error');
-    (bindSelectionExplain._aiSend || ((sel) => console.warn('aiSend 未注入')))(sel, 'explain', { session: s });
-  });
-  document.body.appendChild(explainBubble);
-  return explainBubble;
-}
-
-function hideExplainBubble() {
-  if (explainBubble) explainBubble.classList.remove('show');
-  explainBubbleFor = null;
-}
-
-export function bindSelectionExplain(session) {
-  const compute = () => {
-    const term = session.term;
-    let sel = '';
-    try { sel = term.getSelection(); } catch { /* ignore */ }
-    if (!sel || session.paneId !== hub.focusedPaneId() || !session.pane?.isConnected) {
-      if (explainBubbleFor === session) hideExplainBubble();
-      return;
-    }
-    // 选区末字符的视口坐标:走 xterm 内部选择服务的 selectionEnd([x, y],
-    // y 为含 ybase 的绝对 buffer 行),换算到可视行列再乘 cell 尺寸
-    let x = 0, y = 0, ok = false;
-    try {
-      const svc = term._core?._selectionService;
-      const end = svc?.selectionEnd;
-      if (end) {
-        const [endX, endAbsY] = end;
-        const buf = term.buffer.active;
-        const viewY = endAbsY - buf.viewportY;
-        // 只处理可视区内的选区末尾(滚出视口的选区不弹按钮)
-        if (viewY >= 0 && viewY < term.rows) {
-          const rowsEl = term.element.querySelector('.xterm-rows');
-          const dim = rowsEl?.getBoundingClientRect();
-          const cellW = dim ? (dim.width / term.cols) : 8;
-          const cellH = dim ? (dim.height / term.rows) : 16;
-          const paneRect = session.pane.getBoundingClientRect();
-          x = paneRect.left + (endX + 1) * cellW;
-          y = paneRect.top + (viewY + 1) * cellH;
-          ok = true;
-        }
-      }
-    } catch { /* 内部 API 不可用:不弹按钮 */ }
-    if (!ok) { if (explainBubbleFor === session) hideExplainBubble(); return; }
-    const bubble = explainBubbleEl();
-    explainBubbleFor = session;
-    bubble.classList.add('show');
-    const bw = bubble.offsetWidth || 28, bh = bubble.offsetHeight || 28;
-    bubble.style.left = Math.min(x + 6, window.innerWidth - bw - 8) + 'px';
-    bubble.style.top = Math.max(8, y - bh - 4) + 'px';
-  };
-  let selDisposable = null, scrollDisposable = null;
-  try {
-    selDisposable = session.term.onSelectionChange(compute) || null;
-  } catch { /* 老版本 xterm 无此事件:功能降级为无悬浮按钮 */ }
-  // 选区随滚动/会话切换变化:滚轮与焦点切换时重算或隐藏
-  try {
-    scrollDisposable = session.term.onScroll?.(() => { if (explainBubbleFor === session) compute(); }) || null;
-  } catch { /* ignore */ }
-  // 用户滚动(滚轮/拖滚动条)不触发 term.onScroll;捕获阶段的 scroll 又早于 xterm 自己的
-  // 处理,此刻 viewportY 还是滚动前的值。推到下一帧再算,否则按钮总落后一格,选区刚滚出
-  // 视口时还留在旧位置压住文字。
-  let scrollFrame = 0;
-  const onPaneScroll = () => {
-    if (explainBubbleFor !== session || scrollFrame) return;
-    scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; if (explainBubbleFor === session) compute(); });
-  };
-  session.pane?.addEventListener?.('scroll', onPaneScroll, true);
-  // 关闭会话时必须显式解绑:否则 pane 的 scroll 监听、term 的两个 Disposable 和
-  // 待执行的 rAF 会一直持有已销毁的 session(features 域里唯一的手动清理点)。
-  explainReleases.set(session, () => {
-    if (scrollFrame) { try { cancelAnimationFrame(scrollFrame); } catch { /* ignore */ } scrollFrame = 0; }
-    try { selDisposable?.dispose?.(); } catch { /* ignore */ }
-    try { scrollDisposable?.dispose?.(); } catch { /* ignore */ }
-    try { session.pane?.removeEventListener?.('scroll', onPaneScroll, true); } catch { /* ignore */ }
-    if (explainBubbleFor === session) hideExplainBubble();
-  });
-}
-
-/// 解开选中悬浮解释的全部监听(closeSession 调用),避免已关闭会话被闭包持有。
-export function releaseSelectionExplain(session) {
-  const release = session ? explainReleases.get(session) : null;
-  if (release) { explainReleases.delete(session); release(); return; }
-  if (explainBubbleFor === session) hideExplainBubble();
-}
+export { bindSelectionExplain, releaseSelectionExplain };
 
 /// 历史行点击填入 / 常用命令点击执行:作用于当前活动终端,走 AI 命令块同一条
 /// 发送路径(bracketed paste 包裹、拒绝控制字符与无 bracketed 时的多行),作为

@@ -1,5 +1,6 @@
 // 主机侧栏:分组条、主机列表过滤/排序/渲染、活动指示条与欢迎页发射台。
 import { $, api, askConfirm, bindMenuButton, copyText, hasOpenModal, showCtxMenu, state, toast } from '../core.js';
+import { bindGlideHighlight } from '../core/glide.js';
 import { DEFAULT_GROUP, escapeHtml, groupOf, hostAddressLabel } from '../../shared/host-util.js';
 import { icon } from '../../shared/icons.js';
 import { ctxSections } from '../../shared/menu-spec.js';
@@ -10,6 +11,12 @@ import { openHostModal } from './modal.js';
 import { refreshHosts, setHostListRenderer } from './refresh.js';
 
 let activeSidebarGroup = '';
+
+const ensureHostListGlide = (nav) => bindGlideHighlight(nav, {
+  itemSelector: '.host-item',
+  insetX: 8,
+  layerClass: 'nb-glide-layer host-glide-layer',
+});
 
 /// 云地域代码 → 可读区域名。副标题空间只有一行，`ap-shanghai` 这类代码
 /// 会把「上海 / 新加坡」都截成 `ap-s…`，两台同云主机反而无法区分。
@@ -166,6 +173,7 @@ export function renderHosts() {
   // 重绘自身对 #host-list 的 childList 变更会触发 MutationObserver 二次量测;
   // 先暂停观察器,统一在本次渲染末尾 syncHostIndicator() 量测一次。
   pauseHostIndicatorObserver();
+  const hostGlide = ensureHostListGlide(nav);
   nav.innerHTML = '';
   nav.classList.toggle('dense', density === 'compact');
   const countEl = $('#host-count');
@@ -223,6 +231,7 @@ export function renderHosts() {
       document.getElementById('btn-welcome-cloud')?.click();
     });
     nav.scrollTop = keepTop;
+    hostGlide.hide();
     // 空态同样要把活动指示条归零(否则清空筛选后残留上一帧的位置)
     syncHostIndicator();
     return;
@@ -419,6 +428,7 @@ export function renderHosts() {
   }
   if (frag) nav.appendChild(frag);
   nav.scrollTop = keepTop;
+  hostGlide.sync();
   syncHostIndicator();
 }
 

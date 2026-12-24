@@ -4,6 +4,7 @@ import { state } from './state.js';
 import { topModal } from './modal-registry.js';
 import { closeCtxMenu } from './ctx-menu.js';
 import { closeAllOverlays, handleOverlayEscape } from '../overlay-manager.js';
+import { cancelExitTransition, runExitTransition } from './motion.js';
 import { icon } from '../../shared/icons.js';
 
 const dialogQueues = new Map();
@@ -74,6 +75,8 @@ function unwatchModalOpenState(modal) {
 export function openModal(id) {
   const modal = typeof id === 'string' ? $(id) : id;
   if (!modal) return;
+  cancelExitTransition(modal);
+  modal._closing = false;
   closeCtxMenu();
   closeAllOverlays({ kinds: ['popover', 'drawer-overlay'], reason: 'modal' });
   document.dispatchEvent(new Event('nebula:close-menus'));
@@ -125,19 +128,30 @@ export function closeModal(id) {
   }
   activeModals.delete(modal);
   unwatchModalOpenState(modal);
-  modal.classList.add('hidden');
-  if (modal.tagName === 'DIALOG' && modal.open) modal.close();
-  modal.style.zIndex = '';
-  syncModalScope();
-  const target = modalReturns.get(modal);
-  const top = topModal();
-  const owner = modalOwners.get(modal);
-  const sameOwner = !owner || owner.every((value, index) => value === [state.activeTabId, state.activeId, state.activePaneId][index]);
-  // An awaited picker/operation may finish after the user selected a different
-  // tile. Restoring its old terminal would activate that tile and steal focus.
-  if (target?.isConnected && (!top || top.contains(target)) && (top || sameOwner)) target.focus();
-  else if (top) top.focus();
-  if (modal.dataset.removeOnClose === '1' && modal.isConnected) modal.remove();
+  const finalizeClose = () => {
+    modal._closing = false;
+    modal.classList.add('hidden');
+    if (modal.tagName === 'DIALOG' && modal.open) modal.close();
+    modal.style.zIndex = '';
+    syncModalScope();
+    const target = modalReturns.get(modal);
+    const top = topModal();
+    const owner = modalOwners.get(modal);
+    const sameOwner = !owner || owner.every((value, index) => value === [state.activeTabId, state.activeId, state.activePaneId][index]);
+    // An awaited picker/operation may finish after the user selected a different
+    // tile. Restoring its old terminal would activate that tile and steal focus.
+    if (target?.isConnected && (!top || top.contains(target)) && (top || sameOwner)) target.focus();
+    else if (top && !top.contains(document.activeElement)) top.focus();
+    if (modal.dataset.removeOnClose === '1' && modal.isConnected) modal.remove();
+  };
+  if (!modal.isConnected || modal.classList.contains('hidden') || (modal.tagName === 'DIALOG' && !modal.open)) {
+    cancelExitTransition(modal);
+    finalizeClose();
+    return;
+  }
+  modal._closing = true;
+  modal.inert = true;
+  runExitTransition(modal, 'is-closing', finalizeClose);
 }
 
 /// 给表单里的「裸标签」补 for:标签自己不带控件、也没有 for 时,指向同一行的控件。

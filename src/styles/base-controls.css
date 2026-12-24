@@ -24,7 +24,7 @@
   border-color: var(--accent);
   transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
-.btn:active:not(:disabled) { transform: scale(0.98); }
+.btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .btn.primary {
   background: var(--btn-primary-bg);
   color: var(--btn-primary-text);

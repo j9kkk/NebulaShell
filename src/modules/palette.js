@@ -4,6 +4,7 @@
 // 焦点始终留在输入框。执行时先关面板(焦点回到打开前的位置),再执行 ——
 // 命令若打开弹窗,弹窗记下的归还目标就是原位置。
 import { $, closeCtxMenu, closeModal, IS_MAC, openModal, state, toast, topModal } from './core.js';
+import { bindGlideHighlight } from './core/glide.js';
 import { CATEGORY_LABEL, executeCommand, listCommands, PALETTE_MODAL_ID } from './commands.js';
 import { accelOf } from './keymap.js';
 import { activateTab, connectHost, quickConnect } from './terminal.js';
@@ -18,6 +19,14 @@ const CATEGORY_ORDER = ['app', 'layout', 'panel', 'session', 'host'];
 const recent = [];
 let rows = [];
 let active = -1;
+const PALETTE_GLIDE_OPTS = { itemSelector: '.pal-row', activeSelector: '.pal-row.active' };
+let glide = null;
+
+function ensurePaletteGlide(list = $('#palette-list')) {
+  if (!list) return null;
+  glide = bindGlideHighlight(list, PALETTE_GLIDE_OPTS);
+  return glide;
+}
 
 const modal = () => document.getElementById(PALETTE_MODAL_ID);
 
@@ -150,13 +159,15 @@ function render() {
   }
   const firstEnabled = rows.findIndex((row) => !row.disabled);
   setActive(firstEnabled >= 0 ? firstEnabled : rows.length ? 0 : -1);
+  ensurePaletteGlide(list)?.sync({ instant: true });
   syncScrollFade(list);
 }
 
 function setActive(index) {
   active = index;
   const input = $('#palette-input');
-  for (const el of $('#palette-list').querySelectorAll('.pal-row')) {
+  const list = $('#palette-list');
+  for (const el of list.querySelectorAll('.pal-row')) {
     const on = Number(el.dataset.index) === index;
     el.classList.toggle('active', on);
     el.setAttribute('aria-selected', String(on));
@@ -164,6 +175,7 @@ function setActive(index) {
   }
   if (index >= 0) input.setAttribute('aria-activedescendant', `pal-opt-${index}`);
   else input.removeAttribute('aria-activedescendant');
+  ensurePaletteGlide(list)?.sync();
 }
 
 function move(delta, wrap = true) {
@@ -204,6 +216,8 @@ export function openPalette(query = '') {
   input.value = query;
   render();
   openModal(modal());
+  // render() 在面板仍 .hidden 时运行(offsetHeight=0),打开后立即瞬移对齐首项滑块
+  ensurePaletteGlide()?.sync({ instant: true });
   input.focus();
 }
 
@@ -216,6 +230,7 @@ export function bindPalette() {
   const list = $('#palette-list');
   if (!input || !list) return;
   observeScrollFade(list);
+  ensurePaletteGlide(list);
   $('#palette-foot').textContent = `↑↓ 选择 · ↵ 连接 · ${accelOf('palette.connectNewTab')} 在新标签中连接 · Esc 关闭`;
   input.addEventListener('input', render);
   input.addEventListener('keydown', (event) => {

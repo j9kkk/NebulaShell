@@ -1,4 +1,5 @@
 import { $, api, askConfirm, toast } from '../core.js';
+import { setFoldOpen } from '../core/motion.js';
 import { closeOverlay, openOverlay } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
 import { fmtClock, fmtDuration, fmtSize, fmtSpeed, rateOf, remainingMs } from '../../shared/format.js';
@@ -186,6 +187,82 @@ async function runTaskAction(taskId, action) {
   else await revealLocalPath(loc.path);
 }
 
+const NON_TERMINAL_STAGES = new Set(['queued', 'transferring', 'waiting', 'cancelling']);
+const SETTLE_STAGES = new Set(['done', 'done-partial', 'partial', 'failed', 'interrupted']);
+
+function buildDetailRows(t) {
+  const rows = [];
+  const itemNames = Array.isArray(t.items) && t.items.length
+    ? t.items.map((it) => it?.name).filter(Boolean).join(', ')
+    : '';
+  if (t.kind === 'download') {
+    const remote = t.remotePath || t.srcDir || itemNames;
+    const local = t.localPath || t.localRoot || '';
+    if (remote) rows.push(['远端路径', remote]);
+    if (local) rows.push(['本地路径', local]);
+  } else if (t.kind === 'upload') {
+    const src = t.localPath || t.srcDir || itemNames;
+    const dst = t.dstDir || t.remotePath || '';
+    if (src) rows.push([t.localPath || t.srcDir ? '本地路径' : '上传条目', src]);
+    if (dst) rows.push(['远端路径', dst]);
+  } else {
+    const src = t.srcDir || t.remotePath || itemNames;
+    const dst = t.dstDir || t.localPath || t.localRoot || '';
+    if (src) rows.push(['源路径', src]);
+    if (dst) rows.push(['目标路径', dst]);
+  }
+  const f = t.files || {};
+  const done = (!isTerminal(t) && t.kind === 'download' && isMulti(t)) ? (t.filesDone || 0) : (f.done || 0);
+  const totalItems = Array.isArray(t.items) ? t.items.length : 0;
+  const hasDir = Array.isArray(t.items) && t.items.some((it) => it?.isDir);
+  if (done || f.skipped || f.failed || f.cancelled || totalItems) {
+    const count = totalItems > 0 && !hasDir && done <= totalItems ? `${done}/${totalItems}` : String(done);
+    const fp = [`完成 ${count}`];
+    if (f.skipped) fp.push(`跳过 ${f.skipped}`);
+    if (f.failed) fp.push(`失败 ${f.failed}`);
+    if (f.cancelled) fp.push(`取消 ${f.cancelled}`);
+    rows.push(['文件', fp.join(' · ')]);
+  }
+  const sizeStr = t.total > 0 ? `${fmtSize(t.bytes)} / ${fmtSize(t.total)}` : (fmtSize(t.bytes) || '0 B');
+  const rate = isTerminal(t)
+    ? (t.bytes > 0 && t.finishedAt > t.createdAt ? (t.bytes * 1000) / Math.max(100, t.finishedAt - t.createdAt) : 0)
+    : liveRate(t);
+  const speedStr = fmtSpeed(rate);
+  rows.push(['传输', speedStr ? `${sizeStr} · ${isTerminal(t) ? '均速 ' : ''}${speedStr}` : sizeStr]);
+  if (t.createdAt) {
+    const endAt = t.finishedAt || Date.now();
+    const dur = fmtDuration(Math.max(0, endAt - t.createdAt));
+    const span = t.finishedAt
+      ? `${dur} (${fmtClock(t.createdAt)} → ${fmtClock(t.finishedAt)})`
+      : `${dur} (始于 ${fmtClock(t.createdAt)})`;
+    rows.push(['耗时', span]);
+  }
+  const err = t.error || t.lastFailure;
+  if (err) rows.push(['错误', err, 'is-error']);
+  return rows;
+}
+
+function updateTaskDetail(r, t) {
+  const rows = buildDetailRows(t);
+  const key = rows.map((x) => x.join('\x1f')).join('\x1e');
+  if (key === r.detailKey) return;
+  r.detailKey = key;
+  r.detailBody.innerHTML = '';
+  for (const [k, v, tone] of rows) {
+    const item = document.createElement('div');
+    item.className = tone ? `fp-task-kv ${tone}` : 'fp-task-kv';
+    const kEl = document.createElement('span');
+    kEl.className = 'fp-task-kv-k';
+    kEl.textContent = k;
+    const vEl = document.createElement('span');
+    vEl.className = 'fp-task-kv-v';
+    vEl.textContent = v;
+    vEl.title = v;
+    item.append(kEl, vEl);
+    r.detailBody.appendChild(item);
+  }
+}
+
 function createTaskRow(taskId) {
   const el = (tag, cls) => {
     const node = document.createElement(tag);
@@ -198,19 +275,47 @@ function createTaskRow(taskId) {
   const dot = el('span', 'fp-task-dot');
   const label = el('span', 'fp-task-label');
   const actions = el('span', 'fp-task-actions');
-  head.append(dot, label, actions);
+  const expandBtn = el('button', 'btn icon fp-task-btn fp-task-expand');
+  expandBtn.type = 'button';
+  expandBtn.setAttribute('aria-expanded', 'false');
+  expandBtn.setAttribute('aria-label', '展开传输详情');
+  expandBtn.title = '展开传输详情';
+  expandBtn.innerHTML = icon('chevronDown');
+  head.append(dot, label, actions, expandBtn);
   const bar = el('div', 'fp-task-bar hidden');
   const fill = el('i', '');
   bar.appendChild(fill);
   const info = el('div', 'fp-task-info muted');
-  row.append(head, bar, info);
+  const detail = el('div', 'fp-task-detail nb-fold');
+  const detailInner = el('div', 'nb-fold-inner');
+  const detailBody = el('div', 'fp-task-detail-body');
+  detailInner.appendChild(detailBody);
+  detail.appendChild(detailInner);
+  setFoldOpen(detail, false);
+  row.append(head, bar, info, detail);
+  const rec = {
+    row, dot, label, actions, expandBtn, bar, fill, info, detail, detailInner, detailBody,
+    stage: null, settled: false, expanded: false, actionKey: '', detailKey: '',
+  };
+  expandBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    rec.expanded = !rec.expanded;
+    expandBtn.setAttribute('aria-expanded', rec.expanded ? 'true' : 'false');
+    const tip = rec.expanded ? '收起传输详情' : '展开传输详情';
+    expandBtn.setAttribute('aria-label', tip);
+    expandBtn.title = tip;
+    setFoldOpen(detail, rec.expanded);
+    const cur = findTask(taskId);
+    if (cur) updateTaskDetail(rec, cur);
+    positionTaskPopover();
+  });
   // 整行点击只用于打开待处理的冲突;取消只走 ⏹
   row.addEventListener('click', () => {
     const t = findTask(taskId);
     const pending = t && pendingConflicts.find((c) => c.task === t);
     if (pending && !conflictOpen) openConflictDialog(pending.task, pending.conflict);
   });
-  return { row, dot, label, actions, bar, fill, info, stage: null, actionKey: '' };
+  return rec;
 }
 
 function setText(node, text) {
@@ -219,8 +324,11 @@ function setText(node, text) {
 
 function updateTaskRow(r, t) {
   if (r.stage !== t.stage) {
+    const prevStage = r.stage;
     const si = STAGE_ICON[t.stage] || { glyph: 'circleDot', cls: 'muted' };
-    r.dot.className = 'fp-task-dot ' + si.cls;
+    const shouldSettle = !r.settled && NON_TERMINAL_STAGES.has(prevStage) && SETTLE_STAGES.has(t.stage);
+    if (shouldSettle) r.settled = true;
+    r.dot.className = 'fp-task-dot ' + si.cls + (shouldSettle ? ' is-settled' : '');
     r.dot.innerHTML = icon(si.glyph);
     r.dot.title = STAGE_TEXT[t.stage] || t.stage;
     r.stage = t.stage;
@@ -246,6 +354,7 @@ function updateTaskRow(r, t) {
   const text = isTerminal(t) ? summaryText(t) : progressText(t);
   setText(r.info, text);
   r.info.title = infoTitle(t, text);
+  updateTaskDetail(r, t);
   const actions = taskActions(t);
   const key = actions.map((a) => `${a.action}:${a.title}`).join('|');
   if (key === r.actionKey) return;

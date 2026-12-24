@@ -138,8 +138,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: var(--panel); display: flex; flex-direction: column; overflow: hidden;
   box-shadow: var(--floating-shadow);
 }
-.ai-drawer:not(.hidden) {
+.ai-drawer:not(.hidden):not(.is-closing) {
   animation: drawer-in-right var(--dur-3) var(--ease-out-expo) both;
+}
+.ai-drawer.is-closing {
+  animation: drawer-out-right var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
 }
 .ai-drawer.hidden { display: none !important; }
 .ai-drawer-head {
@@ -172,6 +176,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   transition: background var(--dur-fast) var(--ease);
 }
 .ai-drawer-row:hover { background: var(--hover-bg); }
+.ai-drawer-list.nb-glide-host .ai-drawer-group-title,
+.ai-drawer-list.nb-glide-host .ai-drawer-row { position: relative; z-index: var(--z-base); }
+.ai-drawer-list.nb-glide-host .ai-drawer-row:hover:not(.active) { background: transparent; }
 .ai-drawer-row.active { background: var(--active-bg); border-left-color: var(--accent); }
 .ai-drawer-row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ai-drawer-row-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
@@ -290,7 +297,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 @keyframes ai-batch-in { from { opacity: 0; transform: translateY(6px); } }
 /* 右侧上下文抽屉页签(E3:AI 助手 / 监控):极窄面板(<280px)退回纯图标 */
 .ai-header { container-type: inline-size; }
-.rp-tabs { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.rp-tabs { position: relative; display: flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.rp-tabs.nb-seg-group > .nb-seg-thumb {
+  top: 0;
+  bottom: 0;
+  border-radius: var(--radius-sm);
+}
 .rp-tab {
   display: inline-flex; align-items: center; gap: 5px; flex: none;
   height: 26px; padding: 0 9px; border: 1px solid transparent; border-radius: var(--radius-sm);
@@ -304,6 +316,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   color: var(--text); background: var(--active-bg);
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);
   font-weight: 600;
+}
+.rp-tabs.nb-seg-group[data-seg="ready"] .rp-tab[aria-selected="true"],
+.rp-tabs.nb-seg-group[data-seg="ready"] .rp-tab[aria-selected="true"]:hover {
+  background: transparent;
+  border-color: transparent;
 }
 .rp-tab-dot {
   width: 7px; height: 7px; border-radius: var(--radius-pill); flex: none;

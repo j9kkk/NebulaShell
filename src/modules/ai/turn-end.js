@@ -1,4 +1,6 @@
 import { isAiPinned } from './message-dom.js';
+import { renderTurnDiffChips } from './diff-chips.js';
+import { stopLiveStepsTimer } from './live-steps.js';
 import { buildTurnFoldFragment, createLiveNote, createThinkingItem, createTurnGroup, fmtClock, mkEl, paintTurnMeta } from './turn-dom.js';
 import { aiBridge } from './bridge.js';
 import { $, state } from '../core.js';
@@ -42,13 +44,14 @@ export function endAiTurn(thread, token) {
     if (n.dataset?.role !== 'assistant') continue;
     if ((n.querySelector('.ai-body')?.textContent || '').trim()) { keep = n; break; }
   }
+  const liveShell = [...group.children].find((n) => n.classList?.contains('ai-live-steps')) || null;
   if (keep && keep.dataset.responseState === 'failed') {
+    stopLiveStepsTimer(liveShell);
     group.dataset.state = 'done';
     paintTurnMeta(group);
     return;
   }
 
-  const liveShell = [...group.children].find((n) => n.classList?.contains('ai-live-steps')) || null;
   let conclusion = keep ? (keep.querySelector('.ai-body')?.textContent || '').trim() : '';
   let placeholderBubble = null;
   if (keep && /^（(已停止生成|AI 未返回内容)）$/.test(conclusion)) {
@@ -118,6 +121,7 @@ export function endAiTurn(thread, token) {
   const items = [...(list.children || [])];
   const hasTimeline = items.some((n) => n.classList?.contains('ai-step') || n.classList?.contains('ai-live-note'));
   if (!hasTimeline) {
+    stopLiveStepsTimer(liveShell);
     if (liveShell) liveShell.remove?.();
     if (!keep) {
       // 断连/中止且没有任何过程与结论：空壳回合一并移除（有通知则保留回合头 + 通知）
@@ -160,6 +164,8 @@ export function endAiTurn(thread, token) {
     nodes: [...(list.children || [])],
     onToggle: () => { if (active) aiBridge.aiStickScroll(); },
   });
+  foldHead.classList?.add('is-settled');
+  renderTurnDiffChips(body.querySelector?.('.ai-turn-fold-content') || body, { nodes: items });
   attachTurnFoldHead(group, foldHead);
   if (keep) finalizeTurnConclusion(group, keep, conclusion);
   const wrap = group.__conclusionWrap || null;
@@ -169,6 +175,7 @@ export function endAiTurn(thread, token) {
     if (wrap) group.insertBefore(n, wrap);
     else group.append(n);
   }
+  stopLiveStepsTimer(liveShell);
   if (liveShell) liveShell.remove?.();
   group.dataset.state = 'done';
   group.dataset.hasTools = 'true';

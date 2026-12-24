@@ -2,6 +2,8 @@ import { releaseConfirmAnchor } from './confirm-anchor.js';
 import { activeAiThread, discardHolder, persistThreadsDelete, scheduleThreadPersist, threadBusy } from './threads.js';
 import { aiBridge } from './bridge.js';
 import { $, api, copyText, showCtxMenu, state, toast } from '../core.js';
+import { cancelExitTransition, runExitTransition } from '../core/motion.js';
+import { bindGlideHighlight } from '../core/glide.js';
 import { closeOverlay, openOverlay } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
 import { hostKeyOf, hostLabelOf, threadScope } from '../../shared/ai-target-state.js';
@@ -10,9 +12,24 @@ import { filterThreads, threadExportName, threadToMarkdown } from '../../shared/
 import { createDebouncer, runSearchDebounced } from './debounce.js';
 
 
+let drawerGlide = null;
+
+function hideAiDrawer(drawer, toggleBtn, focusTrigger) {
+  drawerGlide?.hide();
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', 'false');
+    toggleBtn.classList.remove('active');
+    if (focusTrigger && typeof toggleBtn.focus === 'function') toggleBtn.focus();
+  }
+  if (!drawer) return;
+  runExitTransition(drawer, 'is-closing', () => {
+    drawer.classList.add('hidden');
+  });
+}
+
 export function isAiDrawerOpen() {
   const drawer = $('#ai-drawer');
-  return !!drawer && !drawer.classList.contains('hidden');
+  return !!drawer && !drawer.classList.contains('hidden') && !drawer.classList.contains('is-closing');
 }
 
 
@@ -20,6 +37,7 @@ export function openAiDrawer() {
   const drawer = $('#ai-drawer');
   const toggleBtn = $('#ai-drawer-toggle');
   if (!drawer) return;
+  cancelExitTransition(drawer);
   drawer.classList.remove('hidden');
   if (toggleBtn) {
     toggleBtn.setAttribute('aria-expanded', 'true');
@@ -37,12 +55,7 @@ export function openAiDrawer() {
     allowOutside: () => ['#ctx-menu', '#ctx-sub', '#toasts'],
     closeOnResize: false,
     close: ({ focusTrigger } = {}) => {
-      drawer.classList.add('hidden');
-      if (toggleBtn) {
-        toggleBtn.setAttribute('aria-expanded', 'false');
-        toggleBtn.classList.remove('active');
-        if (focusTrigger && typeof toggleBtn.focus === 'function') toggleBtn.focus();
-      }
+      hideAiDrawer(drawer, toggleBtn, focusTrigger);
     },
   });
   const searchInp = $('#ai-drawer-search');
@@ -57,14 +70,7 @@ export function openAiDrawer() {
 export function closeAiDrawer({ focusToggle = false } = {}) {
   const closed = closeOverlay('ai-drawer', { focusTrigger: focusToggle });
   if (!closed) {
-    const drawer = $('#ai-drawer');
-    const toggleBtn = $('#ai-drawer-toggle');
-    if (drawer) drawer.classList.add('hidden');
-    if (toggleBtn) {
-      toggleBtn.setAttribute('aria-expanded', 'false');
-      toggleBtn.classList.remove('active');
-      if (focusToggle && typeof toggleBtn.focus === 'function') toggleBtn.focus();
-    }
+    hideAiDrawer($('#ai-drawer'), $('#ai-drawer-toggle'), focusToggle);
   }
 }
 
@@ -315,10 +321,12 @@ export function renderAiDrawer(kw = '') {
 
   list.innerHTML = '';
   if (!result.total) {
+    drawerGlide?.hide();
     list.innerHTML = '<div class="ai-drawer-empty">暂无对话记录</div>';
     return;
   }
   if (!rows.length) {
+    drawerGlide?.hide();
     list.innerHTML = '<div class="ai-drawer-empty">未找到匹配的对话</div>';
     return;
   }
@@ -334,6 +342,14 @@ export function renderAiDrawer(kw = '') {
     list.appendChild(title);
     for (const r of groupRows) list.appendChild(aiBridge.buildThreadRow(r, activeId));
   }
+  drawerGlide = bindGlideHighlight(list, {
+    itemSelector: '.ai-drawer-row',
+    insetX: 6,
+    trackFocus: true,
+    trackHover: true,
+    hideOnLeave: true,
+  });
+  drawerGlide.sync({ instant: true });
 }
 
 

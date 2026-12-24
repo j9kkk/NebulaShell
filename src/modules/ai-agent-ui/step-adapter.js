@@ -1,6 +1,8 @@
 // 步骤行适配器：步骤生命周期 DOM、输出路由、错误重连与计时器清理。
 import { icon } from '../../shared/icons.js';
+import { summarizeEditDiff } from '../ai/diff-chips.js';
 import { $, api, copyText } from '../core.js';
+import { setFoldOpen } from '../core/motion.js';
 import { el, btn, TOOL_ICONS, PATH_TOOLS, stepTitle, splitPath, fmtSecs, grantItems, grantText, aiPanelFocused } from './dom.js';
 import { createConfirmCards } from './confirm-cards.js';
 
@@ -250,8 +252,31 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     else setPending?.(true, false);
   };
 
+  const recordEditDiffSummary = (refs, step, payload = {}) => {
+    if (!refs || step?.tool !== 'edit_file') return;
+    const path = String(payload?.path || refs.pendingDiff?.path || step?.args?.path || '').trim();
+    const lines = Array.isArray(payload?.diff)
+      ? payload.diff
+      : (Array.isArray(payload?.lines) ? payload.lines : (refs.pendingDiff?.lines || []));
+    const summary = summarizeEditDiff({ path, lines, add: payload?.add, del: payload?.del });
+    if (summary) refs.root.__diffSummary = summary;
+  };
+
   const settleCard = (refs, note, cls = '') => {
-    refs.card.replaceChildren(note ? el('div', 'ai-card-done' + (cls ? ' ' + cls : ''), note) : '');
+    if (note) {
+      const isMuted = String(cls).split(/\s+/).includes('muted')
+        || /^(已跳过|已全部跳过|已取消|已中止)/.test(String(note));
+      const doneEl = el('div', 'ai-card-done' + (cls ? ' ' + cls : ''));
+      const pill = el('span', 'nb-settled-pill' + (isMuted ? ' muted' : ''));
+      const ico = el('span', 'nb-settled-pill-ico');
+      ico.setAttribute('aria-hidden', 'true');
+      ico.innerHTML = icon(isMuted ? 'x' : 'check', { size: 10 });
+      pill.append(ico, el('span', 'nb-settled-pill-text', note));
+      doneEl.append(pill);
+      refs.card.replaceChildren(doneEl);
+    } else {
+      refs.card.replaceChildren();
+    }
     refs.card.classList.remove('ai-card-awaiting');
     const anchor = refs.card.__anchor || $('#ai-confirm-anchor');
     if (anchor) {
@@ -290,7 +315,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
 
   return {
     stepStart(step) {
-      const root = el('div', 'ai-step ai-step-item');
+      const root = el('div', 'ai-step ai-step-item ai-step-enter');
       root.dataset.tool = step.tool;
       root.dataset.status = 'running';
       // 头部是「容器 + 两个并列按钮」：展开/收起的 .ai-step-head 与运行中的 .ai-step-stop。
@@ -300,7 +325,11 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       const head = btn(null, 'ai-step-head');
       head.setAttribute('aria-expanded', 'false');
       const ic = el('span', 'ai-step-icon');
-      ic.innerHTML = icon(TOOL_ICONS[step.tool] || 'file', { size: 16 });
+      const icoTool = el('span', 'ai-step-ico-tool');
+      icoTool.innerHTML = icon(TOOL_ICONS[step.tool] || 'file', { size: 16 });
+      const icoChev = el('span', 'ai-step-ico-chev');
+      icoChev.innerHTML = icon('chevronDown', { size: 12 });
+      ic.append(icoTool, icoChev);
       const previewBox = el('span', 'ai-step-preview');
       const hostPrefix = el('span', 'ai-step-host-prefix');
       hostPrefix.hidden = true;
@@ -311,8 +340,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       head.append(ic, previewBox, state, chev);
 
       // 二级详情面板：默认收起，点这一行才原地展开（顶栏状态前置 + 复制）。
-      const panel = el('div', 'ai-step-detail-panel');
-      panel.hidden = true;
+      const panel = el('div', 'ai-step-detail-panel nb-fold');
+      setFoldOpen(panel, false);
+      const panelInner = el('div', 'nb-fold-inner');
+      const panelBody = el('div', 'ai-step-detail-body');
       const meta = el('div', 'ai-step-detail-meta');
       const metaLeft = el('span', 'ai-step-detail-meta-left');
       const copy = btn(null, 'ai-step-copy-btn');
@@ -324,7 +355,9 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       // 右侧淡出是容器伪元素，不会把右边框和圆角一起溶掉。
       const code = el('div', 'ai-step-detail-code');
       code.append(log);
-      panel.append(meta, code);
+      panelBody.append(meta, code);
+      panelInner.append(panelBody);
+      panel.append(panelInner);
 
       // 运行态的实时输出尾行（单行省略，不撑高、不抖动）。
       const tail = el('div', 'ai-live-stream-tail');
@@ -342,9 +375,10 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         started: Date.now(), timer: 0, onGrow, runId: null, stopBtn: null, copyPayload: '',
       };
       head.addEventListener('click', () => {
-        panel.hidden = !panel.hidden;
-        head.setAttribute('aria-expanded', String(!panel.hidden));
-        if (!panel.hidden) markScrollable(refs.log);
+        const nextOpen = panel.hidden;
+        setFoldOpen(panel, nextOpen);
+        head.setAttribute('aria-expanded', String(nextOpen));
+        if (nextOpen) markScrollable(refs.log);
         onGrow?.();
       });
       copy.addEventListener('click', (e) => {
@@ -425,6 +459,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         const failed = status === 'error' || status === 'warn';
         refs.root.dataset.status = failed ? 'error' : status;
         if (res.status === 'done') {
+          if (step.tool === 'edit_file') recordEditDiffSummary(refs, step, res);
           if (failed) stateText(refs, step.tool === 'exec' ? `退出码 ${res.exitCode}` : '失败', 'error');
           else if (res.durationMs != null) stateText(refs, fmtSecs(res.durationMs), 'dur');
           else stateText(refs, step.tool === 'exec' ? '' : '完成', 'muted');
@@ -461,7 +496,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         }
         // 正常结束的步骤默认收起详情：过程退居背景，点开才看输出。
         if (!failed) {
-          refs.panel.hidden = true;
+          setFoldOpen(refs.panel, false);
           refs.head.setAttribute('aria-expanded', 'false');
         }
         if (refs.card.querySelector('.ai-confirm, .ai-sudo') || (refs.card.__anchor && refs.card.__anchorKey != null)) {
@@ -473,6 +508,18 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       }
     },
     ...cards,
+    requestDiffConfirm(p) {
+      const refs = steps.get(p?.step?.id);
+      if (refs && Array.isArray(p?.diff)) {
+        refs.pendingDiff = { path: String(p.path || p.step?.args?.path || ''), lines: p.diff };
+      }
+      return cards.requestDiffConfirm(p);
+    },
+    stepWritten(step, res) {
+      const refs = steps.get(step?.id);
+      if (refs) recordEditDiffSummary(refs, step, res);
+      return cards.stepWritten(step, res);
+    },
     audit,
   };
 }

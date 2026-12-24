@@ -7,8 +7,8 @@
   padding: 9px 12px; font-size: var(--fs-md); line-height: 1.55;
 }
 /* 旧版折叠类只保留给同构断言/历史过渡（节点结构不再渲染）；待清理不留旧控件 */
-.ai-turn-fold-body > .ai-msg .ai-avatar,
-.ai-turn-fold-body > .ai-msg .ai-meta { display: none; }
+.ai-turn-fold-body .ai-msg .ai-avatar,
+.ai-turn-fold-body .ai-msg .ai-meta { display: none; }
 
 /* ============================================================================
    交互确认卡底部锚定槽（SPEC §2.3）：needs-confirm/sudo/Diff/批量卡统一挂这里，
@@ -54,6 +54,10 @@
 .ai-confirm-anchor .ai-batch-confirm > * { position: relative; }
 .ai-confirm-anchor .ai-confirm.tier-danger { --tier: var(--danger); border-width: 2px; }
 .ai-confirm-anchor .ai-confirm.tier-egress { --tier: var(--warn); }
+/* 确认卡键位提示（B3）：由 data-key 渲染字符以保持按钮 textContent 纯净，紧贴按钮文字。 */
+.nb-kbd-hint[data-key]::after { content: attr(data-key); }
+.ai-confirm-actions .nb-kbd-hint { margin-left: 0; flex: none; }
+.ai-card-done .nb-settled-pill { max-width: 100%; }
 
 /* ---- P6 主机作用域声明条 / 越界拦截条 / 步骤行 @host 胶囊 / 确认卡主机切换 / 反问候选 ---- */
 .ai-notice {
@@ -155,7 +159,14 @@
 .ai-confirm-host-btn:hover {
   background: var(--hover-bg);
 }
-.ai-confirm-host-pick {
+.ai-confirm-host-pick.nb-fold {
+  margin-top: -6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.ai-confirm-host-pick.nb-fold[data-open="true"] { margin-top: 0; }
+.ai-confirm-host-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -164,7 +175,6 @@
   border-radius: var(--radius-sm);
   background: var(--bg);
 }
-.ai-confirm-host-pick[hidden] { display: none; }
 .ai-confirm-host-opt {
   display: flex;
   align-items: center;
@@ -446,6 +456,8 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .ai-model-menu-item:hover { background: var(--surface-hover); }
+#ai-model-menu-list.nb-glide-host .ai-model-menu-item { position: relative; z-index: var(--z-base); }
+#ai-model-menu-list.nb-glide-host .ai-model-menu-item:hover { background: transparent; }
 .ai-model-menu-item.active { color: var(--accent); }
 .ai-model-menu-item .check { margin-left: auto; visibility: hidden; }
 .ai-model-menu-item.active .check { visibility: visible; }
@@ -521,6 +533,8 @@
   cursor: pointer;
 }
 .ai-mode-menu-item:hover:not(:disabled) { background: var(--surface-hover); }
+#ai-mode-menu-list.nb-glide-host .ai-mode-menu-item { position: relative; z-index: var(--z-base); }
+#ai-mode-menu-list.nb-glide-host .ai-mode-menu-item:hover:not(:disabled) { background: transparent; }
 .ai-mode-menu-item.active { color: var(--accent); }
 .ai-mode-menu-item:disabled { opacity: 0.5; cursor: not-allowed; }
 .ai-mode-menu-item .mi {

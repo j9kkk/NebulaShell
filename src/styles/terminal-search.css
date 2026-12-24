@@ -26,3 +26,88 @@
 .badge.stopped { color: var(--danger); border-color: var(--danger); }
 .badge.other { color: var(--muted); border-color: var(--muted); }
 
+/* 终端选区上下文动作胶囊条（B4：SVG 图标 + 同心胶囊 + WAAPI 宽度形变） */
+.ai-explain-bubble {
+  position: fixed;
+  z-index: var(--z-popover);
+  display: none;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.ai-explain-bubble.show {
+  display: inline-flex;
+  animation: pop-in-up var(--dur-2) var(--ease-out-expo) both;
+}
+.ai-explain-bubble[data-placement="bottom"].show {
+  animation: pop-in var(--dur-2) var(--ease-out-expo) both;
+}
+.ai-explain-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-explain-act svg {
+  flex: none;
+  color: var(--muted);
+  transition: color var(--dur-1) var(--ease-out-expo);
+}
+.ai-explain-act[data-sel-action="explain"] svg {
+  color: var(--accent);
+}
+.ai-explain-act:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.ai-explain-act:hover svg {
+  color: var(--text);
+}
+.ai-explain-act[data-sel-action="explain"]:hover svg {
+  color: var(--accent);
+}
+.ai-explain-act:active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+.ai-explain-act.copied,
+.ai-explain-act.copied:hover {
+  color: var(--ok-color);
+  background: color-mix(in srgb, var(--ok-color) 12%, transparent);
+}
+.ai-explain-act.copied svg,
+.ai-explain-act.copied:hover svg {
+  color: var(--ok-color);
+}
+.ai-explain-sep {
+  width: 1px;
+  height: 14px;
+  flex: none;
+  background: var(--border-subtle);
+}
+

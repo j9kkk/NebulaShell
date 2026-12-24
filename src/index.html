@@ -1314,6 +1314,7 @@
         <!-- 默认模型:由"模型"一栏里点选的芯片决定,不再直接编辑 -->
         <input id="ai-model" type="hidden" />
       </div>
+      <div id="ai-paste-note" class="nb-paste-note nb-fold" data-open="false" aria-live="polite" hidden inert><div class="nb-fold-inner"><p class="nb-paste-note-text"></p></div></div>
       <div class="modal-actions">
         <button id="btn-ai-cancel" class="btn">取消</button>
         <button id="btn-ai-test" class="btn">测试连接</button>
@@ -1330,39 +1331,42 @@
           </div>
           <div id="cloud-accounts" class="cloud-accounts"></div>
           <!-- 凭据一次性填写:密钥与备注同表单提交,并可在保存前"测试连接"校验 -->
-          <div id="cloud-account-form" class="cloud-account-form hidden">
-            <div class="cloud-inline-form-title">
-              <span class="mi" data-icon="pencil"></span>
-              <span id="cloud-form-title">添加云账号</span>
-            </div>
-            <div class="form-grid">
-              <label for="cloud-form-vendor">厂商</label>
-              <select id="cloud-form-vendor">
-                <option value="tencent">腾讯云（CVM + 轻量）</option>
-                <option value="aliyun">阿里云（ECS）</option>
-              </select>
-              <label for="cloud-form-label">备注名</label>
-              <input id="cloud-form-label" type="text" placeholder="例如：公司主账号（可留空）" maxlength="50" />
-              <label id="cloud-form-keyid-label" for="cloud-form-keyid">SecretId</label>
-              <input id="cloud-form-keyid" type="text" autocomplete="off" placeholder="AKID…" />
-              <label id="cloud-form-secret-label" for="cloud-form-secret">SecretKey</label>
-              <div class="secret-field">
-                <div class="secret-input-wrap">
-                  <input id="cloud-form-secret" type="password" autocomplete="new-password" placeholder="SecretKey" />
-                  <button id="btn-reveal-cloud-secret" class="btn icon btn-reveal-secret hidden" type="button" title="显示密钥" aria-label="显示密钥"><span class="mi" data-icon="eyeOff"></span></button>
+          <div id="cloud-account-form" class="cloud-account-form nb-fold hidden" data-open="false" inert>
+            <div class="nb-fold-inner">
+              <div class="cloud-inline-form-title">
+                <span class="mi" data-icon="pencil"></span>
+                <span id="cloud-form-title">添加云账号</span>
+              </div>
+              <div class="form-grid">
+                <label for="cloud-form-vendor">厂商</label>
+                <select id="cloud-form-vendor">
+                  <option value="tencent">腾讯云（CVM + 轻量）</option>
+                  <option value="aliyun">阿里云（ECS）</option>
+                </select>
+                <label for="cloud-form-label">备注名</label>
+                <input id="cloud-form-label" type="text" placeholder="例如：公司主账号（可留空）" maxlength="50" />
+                <label id="cloud-form-keyid-label" for="cloud-form-keyid">SecretId</label>
+                <input id="cloud-form-keyid" type="text" autocomplete="off" placeholder="AKID…" />
+                <label id="cloud-form-secret-label" for="cloud-form-secret">SecretKey</label>
+                <div class="secret-field">
+                  <div class="secret-input-wrap">
+                    <input id="cloud-form-secret" type="password" autocomplete="new-password" placeholder="SecretKey" />
+                    <button id="btn-reveal-cloud-secret" class="btn icon btn-reveal-secret hidden" type="button" title="显示密钥" aria-label="显示密钥"><span class="mi" data-icon="eyeOff"></span></button>
+                  </div>
+                </div>
+                <label>接口地址</label>
+                <div class="cloud-endpoint-row">
+                  <span id="cloud-form-endpoint-display" class="cloud-endpoint-badge mono">https://cvm.tencentcloudapi.com</span>
+                  <input id="cloud-form-endpoint" type="hidden" />
                 </div>
               </div>
-              <label>接口地址</label>
-              <div class="cloud-endpoint-row">
-                <span id="cloud-form-endpoint-display" class="cloud-endpoint-badge mono">https://cvm.tencentcloudapi.com</span>
-                <input id="cloud-form-endpoint" type="hidden" />
+              <div id="cloud-paste-note" class="nb-paste-note nb-fold" data-open="false" aria-live="polite" hidden inert><div class="nb-fold-inner"><p class="nb-paste-note-text"></p></div></div>
+              <div id="cloud-form-help" class="cloud-help"></div>
+              <div class="cloud-form-actions">
+                <span class="spacer"></span>
+                <button id="btn-cloud-form-cancel" class="btn" type="button">取消</button>
+                <button id="btn-cloud-form-save" class="btn primary" type="button">保存</button>
               </div>
-            </div>
-            <div id="cloud-form-help" class="cloud-help"></div>
-            <div class="cloud-form-actions">
-              <span class="spacer"></span>
-              <button id="btn-cloud-form-cancel" class="btn" type="button">取消</button>
-              <button id="btn-cloud-form-save" class="btn primary" type="button">保存</button>
             </div>
           </div>
         </section>

@@ -7,8 +7,9 @@ import { addHostTag, clearHostPrivateKey, onHostSecretInput, removeHostTag, rend
 import { bindHostLibrary } from '../host-library.js';
 import { setupTransfer } from '../transfer.js';
 import { bindRailCards } from '../rail-cards.js';
-import { closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from '../cloud.js';
+import { bindCloudCredentialPaste, closeCloudForm, cloudFetchAll, cloudImportSelected, editCloudAccount, onCloudSecretInput, saveCloudAccountFromForm, syncCloudFormLabels, toggleCloudSecretVisibility } from '../cloud.js';
 import { addManualAiModel, aiSend, aiTestConnection, closeModelConfigModal, closeModelMenu, closeModelPicker, confirmModelPicker, delayCloseContextPopover, discardModelConfigDraft, fetchAiModels, fillPreset, filterModelPicker, hideAiChipWarn, movePickerSelection, onAiApiKeyInput, onAiEndpointChange, openContextPopover, openModelMenu, pickerSelectAll, scheduleAiContextIndicator, selectAiReasoningEffort, redactComposerDraft, redactTextViaIpc, runManualCompact, takePendingSecretSend, refreshSecretGuard, refreshThreadUi, renderModelSwitch, resetModelConfigModal, savedAiModelId, saveAiSettings, saveModelConfigModal, addEditingReasoningLevel, scheduleThreadPersist, stopAiGeneration, switchModel, syncReasoningThumb, threadBusy, activeAiThread, toggleAiApiKeyVisibility, toggleContextPopover, togglePickerFocus, updateAiContextIndicator } from '../ai.js';
+import { bindAiCredentialPaste } from '../ai/settings-panel.js';
 import { closeModeMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown, revokeGrant, selectMode, showModeHelp, toggleModeMenu, toggleTargetMenu } from '../ai-agent-ui.js';
 import { applyPathPickToComposer, bindComposerEvents, handleComposerKeydown, isComposerComposing } from '../ai-composer.js';
 import { hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
@@ -30,6 +31,7 @@ export function bindDomEvents() {
   $('#btn-cloud-form-cancel').addEventListener('click', closeCloudForm);
   $('#btn-reveal-cloud-secret')?.addEventListener('click', toggleCloudSecretVisibility);
   $('#cloud-form-secret')?.addEventListener('input', onCloudSecretInput);
+  bindCloudCredentialPaste();
   // 密钥帮助里的跳转链接:仅白名单控制台域名(后端 regex_lite 二次校验)
   $('#cloud-form-help').addEventListener('click', (e) => {
     const link = e.target.closest('.help-link');
@@ -172,6 +174,7 @@ export function bindDomEvents() {
   $('#btn-ai-save').addEventListener('click', saveAiSettings);
   $('#btn-reveal-ai-apikey')?.addEventListener('click', toggleAiApiKeyVisibility);
   $('#ai-apikey')?.addEventListener('input', onAiApiKeyInput);
+  bindAiCredentialPaste();
   $('#btn-ai-test').addEventListener('click', aiTestConnection);
   $('#ai-provider').addEventListener('change', () => fillPreset($('#ai-provider').value));
   $('#btn-ai-fetch-models').addEventListener('click', fetchAiModels);

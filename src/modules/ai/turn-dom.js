@@ -1,5 +1,7 @@
 import { aiBridge } from './bridge.js';
+import { renderTurnDiffChips } from './diff-chips.js';
 import { $, copyText, state, toast } from '../core.js';
+import { setFoldOpen } from '../core/motion.js';
 import { icon } from '../../shared/icons.js';
 
 
@@ -153,8 +155,10 @@ export function markPreScrollable(pre) {
 
 /// 二级详情面板：顶栏（状态前置 + 复制）与正文（思考段落 / 命令输出）。
 function buildStepDetailPanel(step, tool, status) {
-  const panel = mkEl('div', 'ai-step-detail-panel');
-  panel.hidden = true;
+  const panel = mkEl('div', 'ai-step-detail-panel nb-fold');
+  setFoldOpen(panel, false);
+  const foldInner = mkEl('div', 'nb-fold-inner');
+  const content = mkEl('div', 'ai-step-detail-body');
   const isError = status === 'error';
   const meta = mkEl('div', 'ai-step-detail-meta');
   const left = mkEl('span', 'ai-step-detail-meta-left' + (isError ? ' is-error' : ''));
@@ -194,9 +198,9 @@ function buildStepDetailPanel(step, tool, status) {
     }, 1500);
   });
   meta.append(left, copy);
-  panel.append(meta);
+  content.append(meta);
   if (tool === 'thinking') {
-    panel.append(mkEl('div', 'ai-step-detail-prose', String(step.text || '')));
+    content.append(mkEl('div', 'ai-step-detail-prose', String(step.text || '')));
   } else {
     const pre = mkEl('pre', 'ai-step-detail-pre' + (isError ? ' is-wrap' : ''));
     const body = out || String(step.text || '').trim() || '（历史记录未保留完整输出）';
@@ -205,8 +209,10 @@ function buildStepDetailPanel(step, tool, status) {
     // 右侧淡出用容器伪元素叠一条渐变，不会再把右边框和圆角一起溶掉。
     const code = mkEl('div', 'ai-step-detail-code');
     code.append(pre);
-    panel.append(code);
+    content.append(code);
   }
+  foldInner.append(content);
+  panel.append(foldInner);
   return panel;
 }
 
@@ -238,8 +244,10 @@ export function buildTurnFoldFragment({
   chev.innerHTML = icon('chevronRight', { size: 12 });
   head.append(chev);
 
-  const body = mkEl('div', 'ai-turn-fold-body');
-  body.hidden = true;
+  const body = mkEl('div', 'ai-turn-fold-body nb-fold');
+  setFoldOpen(body, false);
+  const foldInner = mkEl('div', 'nb-fold-inner');
+  const content = mkEl('div', 'ai-turn-fold-content');
 
   // 汇总行：`[hammer] 已执行 13 条命令，1 项环境识别` + 右对齐只读时间戳。
   const row = mkEl('div', 'ai-turn-summary-row');
@@ -253,7 +261,7 @@ export function buildTurnFoldFragment({
   const sumTime = mkEl('span', 'ai-turn-summary-time', time || '');
   if (!time) sumTime.hidden = true;
   row.append(sumIcon, sumText, sumTime);
-  body.append(row);
+  content.append(row);
 
   // 单机（hostCount <= 1）回放不渲染 @主机 前缀：与流式态 hostsInTurn() > 1 同一条判定。
   const showHost = hostCount > 1;
@@ -270,24 +278,28 @@ export function buildTurnFoldFragment({
   const ensureList = () => {
     if (!listEl) {
       listEl = mkEl('div', 'ai-step-list');
-      body.append(listEl);
+      content.append(listEl);
     }
     return listEl;
   };
-  if (stepList) body.append(stepList);
+  if (stepList) content.append(stepList);
   for (const node of list) {
     if (!node) continue;
     if (node.classList?.contains('ai-step') || node.classList?.contains('ai-live-note')) {
       ensureList().append(node);
       continue;
     }
-    body.append(node);
+    content.append(node);
   }
+  renderTurnDiffChips(content, { steps, nodes: nodes || (listEl ? [...listEl.children] : null) });
+  foldInner.append(content);
+  body.append(foldInner);
 
   head.addEventListener('click', () => {
-    body.hidden = !body.hidden;
-    head.setAttribute('aria-expanded', String(!body.hidden));
-    onToggle?.(!body.hidden);
+    const nextOpen = body.hidden;
+    setFoldOpen(body, nextOpen);
+    head.setAttribute('aria-expanded', String(nextOpen));
+    onToggle?.(nextOpen);
   });
   return { head, body };
 }
@@ -360,7 +372,11 @@ export function createStepItem(step = {}, { showHost = false } = {}) {
   head.type = 'button';
   head.setAttribute('aria-expanded', 'false');
   const ic = mkEl('span', 'ai-step-icon');
-  ic.innerHTML = icon(stepIconName(tool), { size: 16 });
+  const icoTool = mkEl('span', 'ai-step-ico-tool');
+  icoTool.innerHTML = icon(stepIconName(tool), { size: 16 });
+  const icoChev = mkEl('span', 'ai-step-ico-chev');
+  icoChev.innerHTML = icon('chevronDown', { size: 12 });
+  ic.append(icoTool, icoChev);
   const preview = mkEl('span', 'ai-step-preview'
     + (tool === 'exec' ? ' is-mono' : '')
     + (STEP_PATH_TOOLS.has(tool) ? ' is-path' : ''));
@@ -387,9 +403,10 @@ export function createStepItem(step = {}, { showHost = false } = {}) {
   row.append(head);
   const panel = buildStepDetailPanel(step, tool, status);
   head.addEventListener('click', () => {
-    panel.hidden = !panel.hidden;
-    head.setAttribute('aria-expanded', String(!panel.hidden));
-    if (!panel.hidden) markPreScrollable(panel.querySelector('.ai-step-detail-pre'));
+    const nextOpen = panel.hidden;
+    setFoldOpen(panel, nextOpen);
+    head.setAttribute('aria-expanded', String(nextOpen));
+    if (nextOpen) markPreScrollable(panel.querySelector('.ai-step-detail-pre'));
   });
   item.append(row, panel);
   return item;

@@ -43,11 +43,15 @@ export async function boot() {
     terminal: referenceTerminalText,
     metrics: referenceMetricsForHost,
   };
-  // 解 terminal→ai 循环依赖:选中「解释」按钮点击时经此回调 aiSend;
-  // 回复在 AI 页签里,先把它切出来
+  // 解 terminal→ai 循环依赖:选中「解释 / 引用」按钮点击时经此回调 aiSend / referenceTerminalText;
+  // 回复/引用在 AI 页签里,先把它切出来
   bindSelectionExplain._aiSend = (text, mode, opts) => {
     setRightPanel(true, 'ai');
     return aiSend(text, mode, opts);
+  };
+  bindSelectionExplain._aiRef = (sel, opts) => {
+    setRightPanel(true, 'ai');
+    return referenceTerminalText(sel, opts);
   };
   // 快捷键提示必须在渲染前按平台重写:HTML 里不带写死的 ⌘,全靠这一步填入。
   // 先按内置默认填一遍(设置尚未到达),拿到 settings 后按自定义键位再填一遍。

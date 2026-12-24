@@ -307,6 +307,9 @@
 
 .modal:not(.hidden) { animation: fade-in var(--dur-2) var(--ease-out-expo) both; }
 .modal:not(.hidden) .modal-card { animation: card-in var(--dur-3) var(--ease-out-expo) both; }
+.modal.is-closing { animation: fade-out var(--dur-exit) var(--ease-in-out) forwards; pointer-events: none; }
+.modal.is-closing .modal-card,
+.modal.palette-modal.is-closing .palette-card { animation: card-out var(--dur-exit) var(--ease-in-out) forwards; }
 
 /* 侧边面板(#sidebar / #ai-panel)展开与收起:宽度过渡,规则写在各自定义处。
    早期版本用 transform 滑入规避宽度动画(每帧重排 + xterm fit 的开销),但
@@ -342,5 +345,50 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
   .fp-task-bar.is-running > i { animation: none; }
   .rdp-radar > span,
   .vnc-radar > span { animation: none; opacity: 0.5; }
+  .nb-fold,
+  .nb-glide-layer,
+  .nb-seg-thumb,
+  .side-panel,
+  .side-panel .side-header,
+  .side-panel .host-group-strip-wrap,
+  .side-panel .side-body,
+  .mon-mini-crosshair,
+  .mon-mini-hdot,
+  .mon-mini-tt,
+  .rp-mon-crosshair,
+  .rp-mon-hover-dot,
+  .rp-mon-tooltip {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+  .side-panel .side-header,
+  .side-panel .host-group-strip-wrap,
+  .side-panel .side-body,
+  .mon-mini-tt,
+  .rp-mon-tooltip {
+    transform: none !important;
+  }
+  .is-closing,
+  .is-closing .modal-card,
+  .is-closing .palette-card {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+  }
+  .nb-pixel-loader > span {
+    animation: none;
+    opacity: 0.55;
+  }
+  .nb-shimmer-text {
+    color: var(--muted);
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+  .ai-step-enter,
+  .nb-settled-pill-ico,
+  .fp-task-dot.is-settled {
+    animation: none;
+    transform: none;
+  }
 }
 

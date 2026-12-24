@@ -1,7 +1,30 @@
 // 确认类卡片：命令确认、Diff 审阅、写入落定/回滚条、sudo 密码、批量审批。
 // 卡片挂载/收口原语由 step-adapter 通过 ctx 注入，本模块只负责各卡的 DOM 与交互。
 import { icon } from '../../shared/icons.js';
+import { annotateDiffPairs } from '../../shared/word-diff.js';
+import { setFoldOpen } from '../core/motion.js';
 import { el, btn, shortSha, baseName, grantItems, grantText } from './dom.js';
+
+function addKbdHint(button, key, shortcut) {
+  if (shortcut) button.setAttribute('aria-keyshortcuts', shortcut);
+  const kbd = el('kbd', 'nb-kbd-hint');
+  kbd.setAttribute('aria-hidden', 'true');
+  kbd.dataset.key = key;
+  button.append(kbd);
+}
+
+function renderDiffCode(row, isDel) {
+  const prefix = isDel ? '- ' : '+ ';
+  const pieces = Array.isArray(row.pieces) ? row.pieces : [];
+  if (!pieces.some((pc) => pc.changed)) return el('span', 'diff-code', prefix + String(row.text ?? ''));
+  const code = el('span', 'diff-code');
+  const wordCls = isDel ? 'diff-word-del' : 'diff-word-add';
+  code.append(el('span', null, prefix));
+  for (const pc of pieces) {
+    if (pc.text) code.append(el('span', pc.changed ? wordCls : null, pc.text));
+  }
+  return code;
+}
 
 export function createConfirmCards(ctx) {
   const {
@@ -59,9 +82,13 @@ export function createConfirmCards(ctx) {
               hostBtn.append(hostLbl, hostCaret);
               head.append(hostBtn);
 
-              hostPickEl = el('div', 'ai-confirm-host-pick');
+              hostPickEl = el('div', 'ai-confirm-host-pick nb-fold');
               hostPickEl.setAttribute('role', 'listbox');
-              hostPickEl.hidden = true;
+              const hostPickInner = el('div', 'nb-fold-inner');
+              const hostPickBody = el('div', 'ai-confirm-host-list');
+              hostPickInner.append(hostPickBody);
+              hostPickEl.append(hostPickInner);
+              setFoldOpen(hostPickEl, false);
               const renderHostOpts = () => {
                 const opts = [];
                 for (const h of scopeHosts) {
@@ -89,19 +116,19 @@ export function createConfirmCards(ctx) {
                       p.step.hostKey = selectedHostKey;
                       applyStepHostBadge(refs.hostBadge, p.step);
                     }
-                    hostPickEl.hidden = true;
+                    setFoldOpen(hostPickEl, false);
                     hostBtn.setAttribute('aria-expanded', 'false');
                     renderHostOpts();
                   });
                   opts.push(opt);
                 }
-                hostPickEl.replaceChildren(...opts);
+                hostPickBody.replaceChildren(...opts);
               };
               renderHostOpts();
               hostBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const nextOpen = hostPickEl.hidden;
-                hostPickEl.hidden = !nextOpen;
+                setFoldOpen(hostPickEl, nextOpen);
                 hostBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
               });
             } else {
@@ -137,7 +164,9 @@ export function createConfirmCards(ctx) {
           // 命令想改就在上面的命令框里改,所以不再有「改后执行」这一步。
           const run = btn(null, tier === 'danger' ? 'btn danger' : 'btn primary');
           run.innerHTML = icon('play', { size: 12 }) + `<span>${tier === 'danger' ? '确认执行' : '执行'}</span>`;
+          if (tier === 'normal') addKbdHint(run, '↵', 'Enter');
           const skip = btn('跳过', 'btn ghost');
+          addKbdHint(skip, 'Esc', 'Escape');
           const baseActions = [run];
           let auto = null;
           if (tier === 'normal' && !p.forceConfirm && onRunAndAuto) {
@@ -274,12 +303,10 @@ export function createConfirmCards(ctx) {
           shaRow.append(shaText);
 
           const box = el('div', 'ai-diff-box');
-          for (const row of Array.isArray(p.diff) ? p.diff : []) {
-            const line = el('div', 'diff-line ' + (row.kind === 'del' ? 'del' : 'add'));
-            line.append(
-              el('span', 'diff-ln', String(row.ln ?? '')),
-              el('span', 'diff-code', (row.kind === 'del' ? '- ' : '+ ') + String(row.text ?? '')),
-            );
+          for (const row of annotateDiffPairs(Array.isArray(p.diff) ? p.diff : [])) {
+            const isDel = row.kind === 'del';
+            const line = el('div', 'diff-line ' + (isDel ? 'del' : 'add'));
+            line.append(el('span', 'diff-ln', String(row.ln ?? '')), renderDiffCode(row, isDel));
             box.append(line);
           }
           // 长行在窄面板里只能横滚：右侧渐隐 + 滚动条一起提示「还有内容」，滚到末尾渐隐消失。
@@ -295,7 +322,9 @@ export function createConfirmCards(ctx) {
           const actions = el('div', 'ai-confirm-actions');
           const run = btn(null, 'btn primary');
           run.innerHTML = icon('play', { size: 12 }) + '<span>确认写入</span>';
+          addKbdHint(run, '↵', 'Enter');
           const skip = btn('跳过', 'btn ghost');
+          addKbdHint(skip, 'Esc', 'Escape');
           actions.append(run, skip);
 
           card.append(head);
@@ -421,7 +450,9 @@ export function createConfirmCards(ctx) {
           row.append(input, rememberLabel);
           const actions = el('div', 'ai-confirm-actions');
           const ok = btn('确定', 'btn primary');
+          addKbdHint(ok, '↵', 'Enter');
           const cancel = btn('取消', 'btn');
+          addKbdHint(cancel, 'Esc', 'Escape');
           actions.append(ok);
           if (canUseSaved?.()) {
             const saved = btn('使用已保存的登录密码', 'btn');
@@ -513,9 +544,11 @@ export function createConfirmCards(ctx) {
           const runAll = btn(null, 'btn primary');
           const each = btn('逐台确认', 'btn');
           const skip = btn('全部跳过', 'btn ghost');
+          addKbdHint(skip, 'Esc', 'Escape');
           const syncLabel = () => {
             const n = picked.size;
             runAll.innerHTML = icon('play', { size: 12 }) + `<span>执行全部 (${n})</span>`;
+            addKbdHint(runAll, '↵', 'Enter');
             runAll.disabled = n === 0;
           };
           syncLabel();

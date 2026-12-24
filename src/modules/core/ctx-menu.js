@@ -1,5 +1,7 @@
 // 通用右键/下拉菜单：行渲染、键盘导航、子菜单、筛选与锚定。
 import { $, toast } from './base.js';
+import { bindGlideHighlight } from './glide.js';
+import { cancelExitTransition, runExitTransition } from './motion.js';
 import { topModal } from './modal-registry.js';
 import { closeAllOverlays, overlaysContaining } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
@@ -18,6 +20,11 @@ import {
    放在 core 而不是 entry:文件面板也要用它(下载/重命名/删除挪进右键菜单),
    而 entry 已经依赖 sftp —— 若把菜单留在 entry,文件面板就得反向依赖它,
    绕成一个环。 */
+
+const bindMenuGlide = (host) => bindGlideHighlight(host, {
+  itemSelector: '.ctx-item:not([aria-disabled="true"])',
+  trackFocus: true,
+});
 
 /// 菜单项是否不可用:菜单里用 aria-disabled(保持可聚焦),也兼容原生 disabled。
 export const isMenuItemDisabled = (item) => !!item && (item.disabled || item.getAttribute('aria-disabled') === 'true');
@@ -63,7 +70,7 @@ function menuSurfaceRows(menu) {
 export function bindMenuKeyboard(menu, close, back = null) {
   menu.setAttribute('role', 'menu');
   document.addEventListener('keydown', (event) => {
-    if (menu.classList.contains('hidden') || !menu.isConnected) return;
+    if (menu.classList.contains('hidden') || menu._closing || !menu.isConnected) return;
     const active = document.activeElement;
     if (active && active !== document.body && !menu.contains(active)) return;
     // 过滤框里的按键归输入框自己:Home/End 是移光标,↑/↓/Enter/Esc 由 buildFilterBar
@@ -150,17 +157,20 @@ export function bindMenuKeyboard(menu, close, back = null) {
 }
 
 /// restore === false:关闭但不挪焦点(按在菜单外、或开新菜单前先关旧的)。
-export function closeCtxMenu(restore = true) {
+export function closeCtxMenu(restore = true, immediate = false) {
   const m = $('#ctx-menu');
   const inSub = !!$('#ctx-sub')?.contains?.(document.activeElement);
-  closeCtxSubmenu(false);
-  if (!m || m.classList.contains('hidden')) return;
+  closeCtxSubmenu(false, immediate);
+  if (!m || m._closing || m.classList.contains('hidden')) {
+    if (immediate && m?._closing) { cancelExitTransition(m); m._closing = false; m.classList.add('hidden'); }
+    return;
+  }
   // 焦点在主菜单、二级子菜单或掉到 body(点了分隔线、组标题)都算还在菜单上,关闭后还给打开前的位置
   const focused = m.contains(document.activeElement) || inSub || document.activeElement === document.body;
-  m.classList.add('hidden');
   const trigger = m._trigger;
   m._trigger = null;
   m._anchorBottom = null;
+  m._glide?.hide();
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
   // 关闭钩子:菜单的宿主(如抽屉里那行)要靠它复位 hover/焦点留下的临时样式。
   // 不管怎么关(选中项、点外、Esc)都要走到这里。
@@ -168,6 +178,9 @@ export function closeCtxMenu(restore = true) {
   m._onClose = null;
   if (onClose) { try { onClose(); } catch { /* 复位失败不影响菜单关闭 */ } }
   if (restore && focused && m._returnFocus?.isConnected) m._returnFocus.focus();
+  if (immediate) { cancelExitTransition(m); m._closing = false; m.classList.add('hidden'); return; }
+  m._closing = true;
+  runExitTransition(m, 'is-closing', () => { m._closing = false; m.classList.add('hidden'); });
 }
 
 /* ---------------- 二级菜单(标签右键的「分屏与布局 ▸」这类) ----------------
@@ -186,18 +199,26 @@ function ctxSubEl() {
   return sub;
 }
 
-export function closeCtxSubmenu(restore = true) {
+export function closeCtxSubmenu(restore = true, immediate = false) {
   const sub = $('#ctx-sub');
-  if (!sub || sub.classList.contains('hidden')) return;
+  if (!sub || sub._closing || sub.classList.contains('hidden')) {
+    if (immediate && sub?._closing) { cancelExitTransition(sub); sub._closing = false; sub.classList.add('hidden'); }
+    return;
+  }
   const parent = sub._parent;
-  sub.classList.add('hidden');
   sub._parent = null;
+  sub._glide?.hide();
   if (parent) parent.setAttribute('aria-expanded', 'false');
   if (restore && parent?.isConnected) parent.focus();
+  if (immediate) { cancelExitTransition(sub); sub._closing = false; sub.classList.add('hidden'); return; }
+  sub._closing = true;
+  runExitTransition(sub, 'is-closing', () => { sub._closing = false; sub.classList.add('hidden'); });
 }
 
 function openCtxSubmenu(parent, items, { focus = true } = {}) {
   const sub = ctxSubEl();
+  cancelExitTransition(sub);
+  sub._closing = false;
   if (sub._parent && sub._parent !== parent) sub._parent.setAttribute('aria-expanded', 'false');
   sub._parent = parent;
   parent.setAttribute('aria-expanded', 'true');
@@ -216,11 +237,14 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
     bindMenuKeyboard(sub, () => closeCtxSubmenu(true), () => closeCtxSubmenu(true));
   }
   sub._searchable = shouldShowMenuFilter(visibleMenuCount(sub._menuItems));
+  sub._glide?.destroy();
+  sub._glide = null;
   sub.innerHTML = '';
   if (sub._searchable) sub.appendChild(buildFilterBar(sub, () => closeCtxSubmenu(true)));
   sub._rowsHost = document.createElement('div');
   sub._rowsHost.className = 'menu-items-host';
   sub.appendChild(sub._rowsHost);
+  sub._glide = bindMenuGlide(sub._rowsHost);
   renderMenuRows(sub);
   sub.classList.remove('hidden');
   // 禁用原因同样显示在二级菜单底部(与一级同一套 showMenuReason)
@@ -248,8 +272,10 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
     : preferred;
   // 与父项对齐的是「第一行的行首」,不是面板外沿:一级与二级面板各有 1px border + 6px padding,
   // 用 offsetTop 与 clientTop 计算,保证第 0 项与父菜单顶边严丝合缝对齐(永不侵入标题栏)。
+  // .menu-items-host 挂 .nb-glide-host (position: relative) 后,parent.offsetTop 相对它计起,补回宿主相对菜单顶的偏移
+  const hostOffset = parent.offsetParent === menu?._rowsHost ? (menu._rowsHost.offsetTop || 0) : 0;
   const parentTop = menu && typeof parent.offsetTop === 'number' && menu.offsetHeight
-    ? menuTop + (menu.clientTop || 0) + parent.offsetTop - (menu.scrollTop || 0)
+    ? menuTop + (menu.clientTop || 0) + hostOffset + parent.offsetTop - (menu.scrollTop || 0)
     : pr.top;
   const subPadTop = (sub.clientTop || 0) + 6;
   // 下界是 #titlebar 的底边:子菜单不得侵入顶层标题栏(鼠标/键盘都在标题栏下方的
@@ -423,7 +449,7 @@ function renderMenuRows(menu) {
   if (!host) return;
   // 过滤会重建行:已展开的二级菜单挂在一个可能被筛掉的父项上,先收起再重建,
   // 否则会留下一个没有归属的孤儿浮层(R1 实测:展开子菜单后过滤父菜单)。
-  if (menu.id === 'ctx-menu') closeCtxSubmenu(false);
+  if (menu.id === 'ctx-menu') closeCtxSubmenu(false, true);
   host.innerHTML = '';
   const entries = collapseMenuSeparators(filterMenuItems(menu._menuItems || [], menu._filterQuery || ''));
   for (const it of entries) {
@@ -438,6 +464,7 @@ function renderMenuRows(menu) {
     host.appendChild(menuRowWithAction(btn, it, menu));
   }
   if (!entries.length) appendMenuEmpty(host, menu);
+  menu._glide?.sync();
   showMenuReason(menu, host.querySelector('.ctx-item'));
 }
 
@@ -510,7 +537,9 @@ export function showCtxMenu(x, y, items, opts = {}) {
   const closeEvt = new Event('nebula:close-menus');
   closeEvt.exceptIds = hostIds;
   document.dispatchEvent(closeEvt);
-  closeCtxMenu(false);
+  closeCtxMenu(false, true);
+  cancelExitTransition(menu);
+  menu._closing = false;
   menu._returnFocus = opts.returnFocus || opts.trigger || document.activeElement;
   menu._trigger = opts.trigger || null;
   // 每次打开都重新判定翻转锚点(普通右键菜单 / placement bottom 保持 null)
@@ -523,6 +552,8 @@ export function showCtxMenu(x, y, items, opts = {}) {
   if (opts.trigger) opts.trigger.setAttribute('aria-expanded', 'true');
   menu.style.zIndex = modal ? String(Math.max(600, Number(modal.style.zIndex) + 10)) : '600';
   if (!menu._keyboardBound) { bindMenuKeyboard(menu, closeCtxMenu); menu._keyboardBound = true; }
+  menu._glide?.destroy();
+  menu._glide = null;
   menu.innerHTML = '';
   // 每次打开都重置搜索/跳转缓冲:菜单是瞬态面板,不该继承上一次的查询词
   menu._menuItems = items;
@@ -539,6 +570,7 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu._searchable = shouldShowMenuFilter(visibleMenuCount(items), opts.searchable ?? 'auto');
   if (menu._searchable) menu.appendChild(buildFilterBar(menu));
   menu.appendChild(menu._rowsHost);
+  menu._glide = bindMenuGlide(menu._rowsHost);
   renderMenuRows(menu);
   // 悬停到非父项上就收起二级(父项之间切换由各自的 mouseenter 重开)
   if (!menu._subHoverBound) {
@@ -562,10 +594,3 @@ export function showCtxMenu(x, y, items, opts = {}) {
     || menu.querySelector('button:not([aria-disabled="true"])')
     || menu.querySelector('button'))?.focus();
 }
-
-/// 按钮触发的下拉菜单:点击 / Enter / Space / ↓ 打开,挂在按钮下方(右边缘对齐
-/// 时向左回推);再点一次关闭。items 每次打开时重新求值,状态总是最新的。
-/// opts.placement:'auto'(缺省)/ 'top' / 'bottom'。'top' 或 'auto' 且下方空间不足时,
-/// 菜单底边抬到触发器上方;触发器在 #statusbar 内则锚定状态栏顶边,零遮挡整个状态栏。
-/// 焦点归还与 ⋯ 一致:用鼠标打开时还给打开前的位置(通常是终端,接着打字
-/// 不丢),用键盘打开时还给按钮。

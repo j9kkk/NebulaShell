@@ -6,3 +6,5 @@ export { setModalDismissHandler, setModalEscapeHandler, openModal, closeModal, l
 export { isMenuItemDisabled, showMenuReason, bindMenuKeyboard, closeCtxMenu, closeCtxSubmenu, showCtxMenu } from './core/ctx-menu.js';
 export { bindMenuButton, bindCtxMenuDismiss, bindExternalLinks } from './core/menu-controls.js';
 export { bindHelpTips } from './core/help-tips.js';
+export { prefersReducedMotion, setFoldOpen, runExitTransition, cancelExitTransition, syncSegmentedThumb } from './core/motion.js';
+export { bindGlideHighlight } from './core/glide.js';

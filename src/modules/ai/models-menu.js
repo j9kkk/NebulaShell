@@ -3,6 +3,7 @@ import { updateAiContextIndicator } from './context-meter.js';
 import { syncSelectedModelsFromSettings } from './settings-panel.js';
 import { activeAiThread, threadBusy } from './threads.js';
 import { $, api, state, toast } from '../core.js';
+import { bindGlideHighlight } from '../core/glide.js';
 import { closeAnchoredPopover, openAnchoredPopover } from '../popover.js';
 import { reasoningLevelLabel } from '../../shared/ai-context-reasoning.js';
 
@@ -76,6 +77,20 @@ export function updateModelEffortBadge(active) {
 }
 
 
+let modelMenuGlide = null;
+
+function syncModelMenuGlide(list, { instant = false } = {}) {
+  if (!list) return;
+  modelMenuGlide = bindGlideHighlight(list, {
+    itemSelector: '.ai-model-menu-item:not(:disabled)',
+    trackFocus: true,
+    trackHover: true,
+    hideOnLeave: true,
+  });
+  if ($('#ai-model-menu')?.classList?.contains?.('hidden')) modelMenuGlide.hide();
+  else modelMenuGlide.sync({ instant });
+}
+
 function renderModelMenu() {
   const list = $('#ai-model-menu-list');
   if (!list) return;
@@ -101,6 +116,7 @@ function renderModelMenu() {
     return btn;
   });
   list.replaceChildren(...items);
+  syncModelMenuGlide(list, { instant: true });
   renderModelReasoning();
 }
 
@@ -378,7 +394,9 @@ export function openModelMenu() {
     width: 220,
     height: 200,
     reparent: false,
+    onClose: () => modelMenuGlide?.hide(),
   });
+  syncModelMenuGlide($('#ai-model-menu-list'), { instant: true });
   // 菜单可见后 wrap 才有真实宽度:hidden 期间 renderModelReasoning 量不出
   // 行程(见 measureReasoningTravel),这里补一次落位,把 thumb 摆到正确位置;
   // 之后行程只由容器的 ResizeObserver 更新。
@@ -387,6 +405,7 @@ export function openModelMenu() {
 
 
 export function closeModelMenu({ focusTrigger = false } = {}) {
+  modelMenuGlide?.hide();
   const closed = closeAnchoredPopover('ai-model-menu', { focusTrigger });
   if (!closed) {
     $('#ai-model-menu')?.classList.add('hidden');

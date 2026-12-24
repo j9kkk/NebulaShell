@@ -1,5 +1,6 @@
 // L1 多机总览:迷你波形卡与主机卡 HTML 构造、筛选/排序/汇总同步与总览装配。
 import { $, state } from '../core.js';
+import { setFoldOpen, syncSegmentedThumb } from '../core/motion.js';
 import { escapeHtml as esc } from '../../shared/host-util.js';
 import { icon } from '../../shared/icons.js';
 import { fmtBytes, fmtDrawerPct, fmtLat, fmtSpanShort, fmtTimeHM, latClass, maxOfSeriesValues } from './format.js';
@@ -248,9 +249,31 @@ function setSummary(hosts) {
 }
 
 function syncSortButtons() {
+  let active = null;
+  let group = null;
   for (const btn of [$('#rp-mon-sort-current'), $('#rp-mon-sort-error')]) {
-    if (btn) btn.setAttribute('aria-pressed', String(btn.dataset.monSort === state.monitorSort));
+    if (!btn) continue;
+    const on = btn.dataset.monSort === state.monitorSort;
+    btn.setAttribute('aria-pressed', String(on));
+    if (on) active = btn;
+    if (!group) group = btn.closest?.('.rp-mon-sort-group') || btn.parentElement || null;
   }
+  if (group) syncSegmentedThumb(group, active);
+}
+
+function syncL1RangeThumb() {
+  const group = $('#rp-mon-l1-range');
+  if (!group || typeof group.querySelectorAll !== 'function') return;
+  const range = currentMonitorRange();
+  const btns = [...group.querySelectorAll('[data-mon-range]')];
+  if (!btns.length) return;
+  let active = null;
+  for (const btn of btns) {
+    const on = btn.dataset?.monRange === range;
+    btn.setAttribute('aria-pressed', String(on));
+    if (on) active = btn;
+  }
+  syncSegmentedThumb(group, active);
 }
 
 /// L1 范围条右侧说明:搜索框出现时(>=5 台)这行让位给搜索,不两行叠着挤。
@@ -278,6 +301,8 @@ function syncSearch(hosts) {
   if (input && input.value !== state.monitorQuery) input.value = state.monitorQuery;
 }
 
+const l1FoldCache = new WeakMap();
+
 export function renderL1(hosts) {
   closeSwitcher();
   $('#rp-mon-l1')?.classList?.remove('hidden');
@@ -289,38 +314,69 @@ export function renderL1(hosts) {
   const grid = $('#rp-mon-grid');
   if (!grid) return;
   const { online, errors, manual, live } = monitorCounts(hosts);
-  syncRangeButtons();
+  const l1RangeGroup = $('#rp-mon-l1-range');
+  syncRangeButtons(l1RangeGroup ? { skipGroup: l1RangeGroup } : undefined);
+  syncL1RangeThumb();
   syncWindowMeta(live);
   bindL1WaveHover();
-  // 卡片重绘会换掉所有悬停节点:快照跟着重建,旧的 chartId 快照不能留
-  clearL1HoverState();
   const q = String(state.monitorQuery || '').trim().toLowerCase();
   const match = (h) => !q || `${h.name} ${h.addr}`.toLowerCase().includes(q);
-
-  const cards = [...errors, ...orderLiveHosts(live)].filter(match).map(renderHostCard);
+  const orderedNonManual = [...errors, ...orderLiveHosts(live)].filter(match);
   const manualHosts = manual.filter(match);
   // 主动断开的主机不该把总览挤满:有在线主机且 >=2 台时折进底部一行
   const foldManual = !q && online.length > 0 && manualHosts.length >= 2;
+  const expanded = !!state.monitorManualExpanded;
+  const nonManualSig = `${currentMonitorRange()}|${state.monitorSort}|${q}|${orderedNonManual.map((h) => `${h.hostKey}:${h.status}:${h.isCurrent}:${h.sessionCount}`).join(',')}`;
+  const manualSig = manualHosts.map((h) => `${h.hostKey}:${h.status}:${h.diagSummary || ''}`).join(',');
+
+  // 仅切换手动断开折展态时原地 setFoldOpen,保留其余卡片并播放 0fr ↔ 1fr 折展动画
+  const prev = l1FoldCache.get(grid);
+  if (foldManual && prev && prev.foldManual && prev.expanded !== expanded
+    && prev.nonManualSig === nonManualSig && prev.manualSig === manualSig) {
+    const group = grid.querySelector?.('.mon-manual-group');
+    const fold = group?.querySelector?.('.mon-manual-fold');
+    const toggle = group?.querySelector?.('.mon-manual-toggle');
+    const subgrid = fold?.querySelector?.('.mon-manual-subgrid');
+    if (group?.dataset?.manualGroup === '1' && fold && toggle && subgrid) {
+      if (expanded) {
+        subgrid.innerHTML = manualHosts.map(renderHostCard).join('');
+        void fold.offsetHeight;
+      }
+      toggle.setAttribute('aria-expanded', String(expanded));
+      setFoldOpen(fold, expanded);
+      prev.expanded = expanded;
+      return;
+    }
+  }
+
+  // 卡片重绘会换掉所有悬停节点:快照跟着重建,旧的 chartId 快照不能留
+  clearL1HoverState();
+  const cards = orderedNonManual.map(renderHostCard);
   if (foldManual) {
-    const expanded = !!state.monitorManualExpanded;
     cards.push(`
-      <div class="mon-manual-group">
+      <div class="mon-manual-group" data-manual-group="1">
         <button type="button" class="mon-manual-toggle" data-mon="toggle-manual" aria-expanded="${expanded}">
           <span class="mon-manual-toggle-left"><span class="dot idle" aria-hidden="true"></span><span>已手动断开 (${manualHosts.length})</span></span>
           <span class="chev">${icon('chevronDown', { size: 13 })}</span>
         </button>
-        ${expanded ? `<div class="mon-manual-subgrid">${manualHosts.map(renderHostCard).join('')}</div>` : ''}
+        <div class="mon-manual-fold nb-fold" data-open="${expanded}"${expanded ? '' : ' hidden inert'}>
+          <div class="nb-fold-inner">
+            <div class="mon-manual-subgrid">${expanded ? manualHosts.map(renderHostCard).join('') : ''}</div>
+          </div>
+        </div>
       </div>`);
   } else {
     cards.push(...manualHosts.map(renderHostCard));
   }
 
   if (!cards.length) {
+    l1FoldCache.delete(grid);
     grid.innerHTML = `<div class="rp-mon-empty">
       <div class="rp-mon-empty-title">没有匹配的主机</div>
       <div class="rp-mon-empty-desc">清空搜索关键词可查看全部 ${hosts.length} 台主机。</div>
     </div>`;
     return;
   }
+  l1FoldCache.set(grid, { foldManual, expanded, nonManualSig, manualSig });
   grid.innerHTML = cards.join('');
 }

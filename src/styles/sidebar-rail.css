@@ -45,8 +45,27 @@
 }
 .side-rail [data-tip]:hover::after { opacity: 1; transform: translateY(-50%) translateX(0); }
 
-/* 未悬停时整个面板不渲染：零 rect，不参与布局与命中 */
-#sidebar.collapsed .side-panel { display: none; }
+/* 收起态：文案区先于外框左移淡出，面板本体压至 0 宽并屏蔽命中与可见性（inert 由 resizers.js 同步） */
+#sidebar.collapsed .side-panel {
+  width: 0;
+  flex: 1 1 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  transition:
+    opacity var(--dur-sidebar-copy) var(--ease-in-out),
+    visibility 0s linear var(--dur-3);
+}
+#sidebar.collapsed .side-panel > .side-header,
+#sidebar.collapsed .side-panel > .side-body {
+  opacity: 0;
+  transform: translateX(calc(var(--sidebar-copy-offset) * -1));
+  transition:
+    opacity var(--dur-sidebar-copy) var(--ease-in-out),
+    transform var(--dur-sidebar-copy) var(--ease-in-out);
+  transition-delay: 0s;
+}
 
 /* 左轨活动会话轻量浮层（常用命令与批量执行已统一为直达全功能弹窗，不再重复实现卡片） */
 #sidebar .rail-pop {

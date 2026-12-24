@@ -39,9 +39,276 @@
   from { opacity: 0; transform: translateX(16px); }
   to { opacity: 1; transform: none; }
 }
+@keyframes fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes card-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(6px) scale(0.98); }
+}
+@keyframes pop-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(-4px) scale(0.98); }
+}
+@keyframes pop-out-up {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(4px) scale(0.98); }
+}
+@keyframes pop-out-right {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(-4px) scale(0.98); }
+}
+@keyframes drawer-out-right {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(12px); }
+}
+
 #ctx-menu:not(.hidden) { animation: pop-in var(--dur-2) var(--ease-out-expo) both; }
 #ctx-sub:not(.hidden) { animation: pop-in-right var(--dur-2) var(--ease-out-expo) both; }
 :is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop):not(.hidden) {
   animation: pop-in-up var(--dur-2) var(--ease-out-expo) both;
+}
+
+/* 退场过渡（A3：优先级高于上方进入规则，结束时由 runExitTransition 挂回 .hidden） */
+#ctx-menu.is-closing { animation: pop-out var(--dur-exit) var(--ease-in-out) forwards; pointer-events: none; }
+#ctx-sub.is-closing { animation: pop-out-right var(--dur-exit) var(--ease-in-out) forwards; pointer-events: none; }
+:is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop).is-closing {
+  animation: pop-out-up var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+.ai-drawer.is-closing {
+  animation: drawer-out-right var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+
+/* CSS Grid 平滑折展原语（A1：兼容 [hidden] / .hidden 布尔语义与 inert 焦点隔离） */
+.nb-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--dur-fold) var(--ease-in-out),
+    opacity var(--dur-exit) var(--ease-in-out),
+    visibility 0s linear var(--dur-fold);
+}
+.nb-fold[hidden],
+.nb-fold.hidden {
+  display: grid !important;
+}
+.nb-fold[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows var(--dur-fold) var(--ease-out-expo),
+    opacity var(--dur-fold) var(--ease-out-expo),
+    visibility 0s linear 0s;
+}
+.nb-fold > .nb-fold-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 单滑块悬停/键盘高亮原语（A2：非 button、aria-hidden，坐标由 JS 写入 CSS 变量） */
+.nb-glide-host {
+  position: relative;
+}
+.nb-glide-layer {
+  --glide-x: 0px;
+  --glide-y: 0px;
+  --glide-h: 0px;
+  --glide-o: 0;
+  position: absolute;
+  top: 0;
+  left: var(--glide-x);
+  right: var(--glide-x);
+  height: var(--glide-h);
+  transform: translateY(var(--glide-y));
+  opacity: var(--glide-o);
+  border-radius: var(--radius-sm);
+  background: var(--glide-bg);
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform var(--dur-glide) var(--ease-glide),
+    height var(--dur-glide) var(--ease-glide),
+    opacity var(--dur-1) var(--ease-out-expo);
+}
+.nb-glide-layer[data-ready="false"] {
+  transition: opacity var(--dur-1) var(--ease-out-expo);
+}
+.nb-glide-layer[data-mode="active"] {
+  background: var(--glide-active-bg);
+}
+
+/* 统一高频触发器/胶囊/小图标按钮按压手感（A3） */
+:is(
+  .ai-scope-trigger,
+  .ai-model-trigger,
+  .ai-mode-trigger,
+  .ai-context-trigger,
+  .host-group-chip,
+  .rp-tab,
+  .rp-mon-range-btn,
+  .rp-mon-sort-btn,
+  .ai-subbar-toggle,
+  .ai-ask-pick,
+  .ai-notice-act,
+  .toast-action
+):active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+:is(
+  .btn.icon,
+  .ai-subbar-new,
+  .ai-step-copy-btn,
+  #btn-newtab,
+  #btn-tab-list
+):active:not(:disabled) {
+  transform: scale(var(--press-scale-sm));
+}
+
+/* Batch B 微动效原语（B1 像素波前 / 扫光文字 / B2 入场 / B3 键位与落定胶囊） */
+@keyframes pixel-on {
+  0%, 100% { opacity: 0.15; }
+  18%, 42% { opacity: 1; }
+  62% { opacity: 0.15; }
+}
+.nb-pixel-loader {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 3.5px);
+  grid-template-rows: repeat(3, 3.5px);
+  gap: 1.5px;
+  flex: none;
+  color: var(--accent);
+  vertical-align: middle;
+}
+.nb-pixel-loader > span {
+  display: block;
+  width: 3.5px;
+  height: 3.5px;
+  background: currentColor;
+  border-radius: calc(var(--radius-xs) - 3px);
+  opacity: 0.15;
+  animation: pixel-on var(--dur-pixel) var(--ease-in-out) var(--delay) infinite;
+}
+.nb-pixel-loader[data-variant="dots"] > span {
+  border-radius: 50%;
+}
+
+@keyframes shimmer-text {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+.nb-shimmer-text {
+  background-image: linear-gradient(90deg, var(--shimmer-fg) 35%, var(--shimmer-hi) 50%, var(--shimmer-fg) 65%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer-text var(--dur-shimmer) linear infinite;
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+.nb-kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 4px;
+  padding: 0 4px;
+  min-width: 16px;
+  height: 16px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--muted);
+  background: var(--kbd-bg);
+  border: 1px solid var(--kbd-border);
+  border-radius: var(--radius-xs);
+  pointer-events: none;
+  user-select: none;
+}
+.btn.primary .nb-kbd-hint {
+  color: var(--btn-primary-text);
+  background: color-mix(in srgb, var(--btn-primary-text) 16%, transparent);
+  border-color: color-mix(in srgb, var(--btn-primary-text) 28%, transparent);
+}
+
+.nb-settled-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px 3px 5px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--accent2);
+  background: var(--settled-ok-bg);
+  border: 1px solid color-mix(in srgb, var(--accent2) 24%, transparent);
+}
+.nb-settled-pill.muted {
+  color: var(--muted);
+  background: var(--settled-muted-bg);
+  border-color: var(--border-subtle);
+}
+.nb-settled-pill-ico {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent2);
+  background: color-mix(in srgb, var(--accent2) 18%, transparent);
+  animation: pop-in var(--dur-2) var(--ease-spring) both;
+}
+.nb-settled-pill.muted .nb-settled-pill-ico {
+  color: var(--muted);
+  background: var(--surface-inset);
+}
+
+/* 分段控件滑动胶囊滑块原语（C2：由 syncSegmentedThumb 驱动，坐标写入 CSS 变量） */
+.nb-seg-group {
+  position: relative;
+}
+.nb-seg-group > :not(.nb-seg-thumb) {
+  position: relative;
+  z-index: var(--z-base);
+}
+.nb-seg-thumb {
+  --seg-x: 0px;
+  --seg-w: 0px;
+  --seg-o: 0;
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 0;
+  width: var(--seg-w);
+  transform: translateX(var(--seg-x));
+  opacity: var(--seg-o);
+  border-radius: var(--radius-xs);
+  background: var(--seg-thumb-bg);
+  border: 1px solid var(--seg-thumb-border);
+  box-shadow: var(--seg-thumb-shadow);
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: 0;
+  transition: none;
+}
+.nb-seg-group[data-seg="ready"] > .nb-seg-thumb {
+  transition:
+    transform var(--dur-3) var(--ease-out-expo),
+    width var(--dur-3) var(--ease-out-expo),
+    opacity var(--dur-1) var(--ease-out-expo);
 }
 

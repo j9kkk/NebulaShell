@@ -251,28 +251,41 @@
    preserveAspectRatio=none 横向拉成粗条 */
 .rp-mon-crosshair {
   position: absolute; top: 2px; bottom: 2px; width: 1px;
-  background: color-mix(in srgb, var(--text) 28%, transparent);
+  background: var(--chart-crosshair);
   opacity: 0; pointer-events: none;
   transform: translateX(-0.5px);
   z-index: var(--z-raised);
   transition: opacity var(--dur-1) var(--ease-out-expo);
 }
 .rp-mon-chart-wrap[data-hover="true"] .rp-mon-crosshair { opacity: 1; }
+.rp-mon-chart-wrap[data-hover="true"][data-hover-ready="true"] .rp-mon-crosshair {
+  transition: opacity var(--dur-1) var(--ease-out-expo), left var(--dur-1) var(--ease-out-expo);
+}
 
-/* 高亮指示圆点:纯 CSS 正圆(不被非等比拉伸成椭圆),描边用卡片底色做隔离环 */
+/* 高亮指示圆点:纯 CSS 正圆(不被非等比拉伸成椭圆),描边与外光晕用 --chart-hover-ring 隔离 */
 .rp-mon-hover-dot {
   position: absolute; width: 8px; height: 8px;
-  border: 2px solid var(--bg2); border-radius: var(--radius-pill);
-  transform: translate(-50%, -50%);
+  border: 2px solid var(--chart-hover-ring); border-radius: var(--radius-pill);
+  transform: translate(-50%, -50%) scale(0.6);
   opacity: 0; pointer-events: none;
   z-index: var(--z-indicator);
-  transition: opacity var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-2) var(--ease-spring);
 }
-.rp-mon-chart-wrap[data-hover="true"] .rp-mon-hover-dot[data-visible="true"] { opacity: 1; }
-.rp-mon-hover-dot.is-cpu { background: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent); }
-.rp-mon-hover-dot.is-mem { background: var(--mem-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--mem-color) 48%, transparent); }
-.rp-mon-hover-dot.is-rx { background: var(--net-rx-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--net-rx-color) 48%, transparent); }
-.rp-mon-hover-dot.is-tx { background: var(--net-tx-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--net-tx-color) 48%, transparent); }
+.rp-mon-chart-wrap[data-hover="true"] .rp-mon-hover-dot[data-visible="true"] {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+.rp-mon-chart-wrap[data-hover="true"][data-hover-ready="true"] .rp-mon-hover-dot {
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-2) var(--ease-spring),
+    left var(--dur-1) var(--ease-out-expo),
+    top var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-hover-dot.is-cpu { background: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent), 0 0 0 3px var(--chart-hover-ring); }
+.rp-mon-hover-dot.is-mem { background: var(--mem-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--mem-color) 48%, transparent), 0 0 0 3px var(--chart-hover-ring); }
+.rp-mon-hover-dot.is-rx { background: var(--net-rx-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--net-rx-color) 48%, transparent), 0 0 0 3px var(--chart-hover-ring); }
+.rp-mon-hover-dot.is-tx { background: var(--net-tx-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--net-tx-color) 48%, transparent), 0 0 0 3px var(--chart-hover-ring); }
 
 /* 明细卡:位置由 JS 按「右侧优先 → 左翻 → 钳进绘图区」写入 left/top。
    底色用实心 --panel(常驻面板禁止 backdrop-filter),不透明才压得住曲线。 */
@@ -285,10 +298,49 @@
   box-shadow: var(--shadow-pop); color: var(--text);
   font-variant-numeric: tabular-nums;
   opacity: 0; pointer-events: none;
+  transform: translateY(3px);
   z-index: var(--z-local);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-chart-wrap[data-hover="true"] .rp-mon-tooltip {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* L1 迷你波形悬停打磨(紧随 right-panel-monitor.css 级联升级) */
+.mon-mini-crosshair {
+  background: var(--chart-crosshair);
   transition: opacity var(--dur-1) var(--ease-out-expo);
 }
-.rp-mon-chart-wrap[data-hover="true"] .rp-mon-tooltip { opacity: 1; }
+.mon-mini-chart-wrap[data-hover="true"][data-hover-ready="true"] .mon-mini-crosshair {
+  transition: opacity var(--dur-1) var(--ease-out-expo), left var(--dur-1) var(--ease-out-expo);
+}
+.mon-mini-hdot {
+  border-color: var(--chart-hover-ring);
+  transform: translate(-50%, -50%) scale(0.6);
+  box-shadow: 0 0 0 1px var(--chart-hover-ring);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-2) var(--ease-spring);
+}
+.mon-mini-chart-wrap[data-hover="true"] .mon-mini-hdot[data-visible="true"] {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+.mon-mini-chart-wrap[data-hover="true"][data-hover-ready="true"] .mon-mini-hdot {
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-2) var(--ease-spring),
+    left var(--dur-1) var(--ease-out-expo),
+    top var(--dur-1) var(--ease-out-expo);
+}
+.mon-mini-tt {
+  box-shadow: var(--shadow-pop);
+  transform: translateY(3px);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.mon-mini-chart-wrap[data-hover="true"] .mon-mini-tt {
+  opacity: 1;
+  transform: translateY(0);
+}
 .rp-mon-tt-time {
   font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
   color: var(--muted); white-space: nowrap;

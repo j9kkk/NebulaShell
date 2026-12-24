@@ -26,7 +26,7 @@ export async function aiTestConnection() {
   const btn = $('#btn-ai-test');
   const t0 = performance.now();
   btn.disabled = true;
-  btn.textContent = '测试中…';
+  btn.innerHTML = '<span class="nb-shimmer-text">测试中…</span>';
   try {
     const r = await aiRequest([{ role: 'user', content: '请只回复两个字母：OK' }], null, override, { detached: true });
     const sec = ((performance.now() - t0) / 1000).toFixed(1);

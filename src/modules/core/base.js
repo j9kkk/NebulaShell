@@ -2,6 +2,7 @@
 import { isAppModifier as matchAppModifier } from '../interaction.js';
 import { icon } from '../../shared/icons.js';
 import { state } from './state.js';
+import { runExitTransition } from './motion.js';
 
 export const $ = (s) => document.querySelector(s);
 
@@ -133,9 +134,16 @@ export function toast(msg, type = '', opts = {}) {
   const action = opts?.action;
   const total = opts?.duration ?? (action ? 10000 : 6000);
   let timer = null;
+  let autoTimer = null;
+  let closed = false;
   const close = () => {
-    if (timer) clearInterval(timer);
-    el.remove();
+    if (closed) return;
+    closed = true;
+    if (timer) { clearInterval(timer); timer = null; }
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+    runExitTransition(el, 'is-closing', () => {
+      el.remove();
+    });
   };
   if (opts?.countdown && total >= 1000) {
     const count = document.createElement('span');
@@ -161,7 +169,7 @@ export function toast(msg, type = '', opts = {}) {
     el.appendChild(button);
   }
   $('#toasts').appendChild(el);
-  setTimeout(close, total);
+  autoTimer = setTimeout(close, total);
 }
 
 /// 复制文本到剪贴板:优先 async Clipboard API,被拒时退回 execCommand('copy')。

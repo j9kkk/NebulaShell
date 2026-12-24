@@ -389,3 +389,21 @@
   border-radius: var(--radius-sm);
 }
 
+/* 智能粘贴自动路由提示条(C1):外层 nb-fold 零高度闭合,内层承载留白与底色 */
+.nb-paste-note { margin: 0; padding: 0; }
+.nb-paste-note-text {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.nb-paste-note[data-tone="warn"] .nb-paste-note-text {
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn-text);
+}
+

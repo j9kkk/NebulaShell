@@ -4,6 +4,20 @@
 import { computeAnchorPosition } from '../shared/overlay-position.js';
 import { closeOverlay, isOverlayOpen, openOverlay } from './overlay-manager.js';
 
+const MOTION_KEY = Symbol.for('nebula.motion');
+const getMotion = () => (typeof globalThis !== 'undefined' ? globalThis[MOTION_KEY] : null);
+const runExit = (el, cls, done) => {
+  const m = getMotion();
+  if (m?.runExitTransition) { m.runExitTransition(el, cls, done); return; }
+  el?.classList?.remove(cls);
+  done?.();
+};
+const cancelExit = (el, cls = 'is-closing') => {
+  const m = getMotion();
+  if (m?.cancelExitTransition) { m.cancelExitTransition(el, cls); return; }
+  el?.classList?.remove(cls);
+};
+
 /// 将浮层挂到 document.body 并按锚点做 fixed 定位。
 export function positionAnchoredElement(el, trigger, opts = {}) {
   if (!el || !trigger) return null;
@@ -63,6 +77,7 @@ export function openAnchoredPopover(opts = {}) {
   if (reparent && typeof document !== 'undefined' && document.body && el.parentElement && el.parentElement !== document.body) {
     document.body.appendChild(el);
   }
+  cancelExit(el);
   el.classList?.remove('hidden');
   trigger?.setAttribute?.('aria-expanded', 'true');
   const pos = trigger
@@ -83,12 +98,20 @@ export function openAnchoredPopover(opts = {}) {
       ? () => positionAnchoredElement(el, trigger, { placement, align, gap, margin, width, height, flip, reparent: false })
       : null),
     close: (closeOpts = {}) => {
-      el.classList?.add('hidden');
       trigger?.setAttribute?.('aria-expanded', 'false');
       onClose?.(closeOpts);
       if (closeOpts.focusTrigger && typeof trigger?.focus === 'function') {
         trigger.focus();
       }
+      const finish = () => {
+        el.classList?.add('hidden');
+      };
+      if (closeOpts.immediate || !el.isConnected || el.classList?.contains('hidden')) {
+        cancelExit(el);
+        finish();
+        return;
+      }
+      runExit(el, 'is-closing', finish);
     },
   });
   return pos;

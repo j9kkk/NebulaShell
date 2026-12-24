@@ -95,6 +95,10 @@
   transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
 }
 .pal-row.active { background: var(--active-bg); }
+#palette-list.nb-glide-host .pal-row,
+#palette-list.nb-glide-host .pal-group { position: relative; z-index: var(--z-base); }
+#palette-list.nb-glide-host .pal-row.active { background: transparent; }
+#palette-list.nb-glide-host > .nb-glide-layer { background: var(--glide-active-bg); }
 .pal-row[aria-disabled="true"] { cursor: default; }
 .pal-row[aria-disabled="true"] .pal-name { color: var(--muted); }
 .pal-check { flex: 0 0 14px; color: var(--accent); text-align: center; }
@@ -248,9 +252,11 @@
 }
 .cloud-card-test-result.success {
   background: color-mix(in srgb, var(--ok-color) 10%, transparent); border: 1px solid color-mix(in srgb, var(--ok-color) 25%, transparent); color: var(--ok-color);
+  animation: fade-in var(--dur-2) var(--ease-out-expo) both;
 }
 .cloud-card-test-result.error {
   background: color-mix(in srgb, var(--danger) 10%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 25%, transparent); color: var(--danger);
+  animation: fade-in var(--dur-2) var(--ease-out-expo) both;
 }
 
 /* 设置中心云账号分区工具栏(计数 + 说明图标 / 添加账号) */
@@ -261,19 +267,43 @@
 /* 凭据伸缩折叠编辑器:默认收起;点「编辑」嵌入对应账号卡片内部展开(融合为
    一张卡,分隔线通到两端、无独立边框)、「＋ 添加账号」在列表顶部独立展开(细边框) */
 .cloud-account-form {
-  margin: 0; padding: 10px 12px;
-  border: 1px solid var(--border); border-radius: var(--radius-sm);
-  background: var(--bg2); box-sizing: border-box; width: 100%; max-width: 100%;
-  overflow: hidden;
+  margin: 0; padding: 0;
+  border: none; border-radius: var(--radius-sm);
+  background: transparent; box-sizing: border-box; width: 100%; max-width: 100%;
+}
+.cloud-accounts > .cloud-account-form:not([data-open="true"]) {
+  margin-bottom: -8px;
+}
+.cloud-account-form > .nb-fold-inner {
+  padding: 0 12px;
+  border: 0 solid transparent; border-radius: var(--radius-sm);
+  background: var(--bg2);
+  transition: padding var(--dur-fold) var(--ease-in-out), border-color var(--dur-exit) var(--ease-in-out);
+}
+.cloud-account-form[data-open="true"] > .nb-fold-inner {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  transition: padding var(--dur-fold) var(--ease-out-expo), border-color var(--dur-fold) var(--ease-out-expo);
 }
 /* 嵌入账号卡内的编辑态:去掉自身边框与底色,负外边距抵消卡片内边距,
    让上分隔线贯通卡片整宽,与信息区融为一张卡 */
 .cloud-account-form.inline {
+  margin: -8px -11px 0;
+  width: auto; max-width: none;
+  border-radius: 0;
+}
+.cloud-account-form.inline[data-open="true"] {
   margin: 2px -11px -9px;
-  padding: 12px 12px 6px;
-  border: none; border-top: 1px solid var(--border);
+}
+.cloud-account-form.inline > .nb-fold-inner {
+  padding: 0 12px;
+  border: none; border-top: 0 solid transparent;
   border-radius: 0;
   background: none;
+}
+.cloud-account-form.inline[data-open="true"] > .nb-fold-inner {
+  padding: 12px 12px 6px;
+  border-top: 1px solid var(--border);
 }
 .cloud-account-row.editing { border-color: var(--border-hover); }
 .cloud-account-form .form-grid {

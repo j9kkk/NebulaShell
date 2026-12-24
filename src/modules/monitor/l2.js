@@ -1,6 +1,7 @@
 // L2 单机详情:诊断卡、三张折线图(renderTrendCharts / plotTimeSeries / 时间轴)、
 // 顶栏主机快切菜单(overlay-manager 注册)与 renderL2 装配。
 import { $ } from '../core.js';
+import { syncSegmentedThumb } from '../core/motion.js';
 import { closeOverlay, isOverlayOpen, openOverlay } from '../overlay-manager.js';
 import { escapeHtml as esc } from '../../shared/host-util.js';
 import { fmtBytes, fmtDiskPair, fmtDrawerPct, fmtLat, fmtMemPair, fmtSpanShort, fmtTimeHM, fmtTimeHMS, maxOfSeriesValues, trim1 } from './format.js';
@@ -54,12 +55,24 @@ function plotTimeSeries(hist, metricKey, maxVal, els, nowTs) {
   return { coords: res.pts.map((p) => [p.x, p.y]), pts: res.pts, res };
 }
 
-/// L1 / L2 两组分段器共用同一个 state.monitorRange:这里按当前范围统一刷 aria-pressed,
-/// 切换后两级视图永远显示同一档(不允许各画各的)。
-export function syncRangeButtons() {
+/// L1 / L2 两组分段器共用同一个 state.monitorRange:这里按当前范围统一刷 aria-pressed
+/// 与滑动胶囊滑块,切换后两级视图永远显示同一档(不允许各画各的)。
+export function syncRangeButtons({ skipGroup = null } = {}) {
   const range = currentMonitorRange();
-  const nodes = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('[data-mon-range]') : [];
-  for (const btn of nodes) btn.setAttribute('aria-pressed', String(btn.dataset.monRange === range));
+  const nodes = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+    ? document.querySelectorAll('[data-mon-range]')
+    : [];
+  const activeByGroup = new Map();
+  for (const btn of nodes) {
+    const on = btn.dataset.monRange === range;
+    btn.setAttribute('aria-pressed', String(on));
+    const group = btn.closest?.('.rp-mon-range-group') || btn.parentElement || null;
+    if (group && group !== skipGroup) {
+      if (!activeByGroup.has(group)) activeByGroup.set(group, null);
+      if (on) activeByGroup.set(group, btn);
+    }
+  }
+  for (const [group, active] of activeByGroup) syncSegmentedThumb(group, active);
 }
 
 export function renderDiagCard(host) {
