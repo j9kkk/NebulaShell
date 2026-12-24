@@ -7,12 +7,19 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# PR 连续 push 自动取消旧 run，避免无效占满 macOS runner 排队位；
+# main 分支不取消旧 run，但同一时间只跑 1 条，避免连续 push 叠加抢占 macOS runner。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   rust:
     name: Rust 测试 (${{ matrix.os }})
+    needs: frontend-unit
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -20,7 +27,9 @@ jobs:
         # windows 钉到固定镜像:windows-latest 会滚动更新系统 DLL,
         # 与缓存的 target/ 内原生 DLL 不匹配时测试 exe 加载即挂
         # (STATUS_ENTRYPOINT_NOT_FOUND,见 0.1.3 起 windows job 连续失败)。
-        os: [ubuntu-latest, macos-latest, windows-2025]
+        # 矩阵由 frontend-unit 动态给出：发版提交(chore(release):)跳过 macos-latest，
+        # 避免与同批触发的 release.yml 双 macOS 构建抢占有限的 macOS runner 排队位。
+        os: ${{ fromJson(needs.frontend-unit.outputs.rust_os) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -72,8 +81,34 @@ jobs:
   frontend-unit:
     name: 前端单元测试
     runs-on: ubuntu-latest
+    outputs:
+      is_release_push: ${{ steps.ci-mode.outputs.is_release_push }}
+      rust_os: ${{ steps.ci-mode.outputs.rust_os }}
     steps:
       - uses: actions/checkout@v4
+
+      # 发版 push（chore(release):）通常与 tag push 同时触发 release.yml，
+      # 后者已覆盖四平台完整 tauri build（含 macOS arm64 + x64）。
+      # 此处跳过 ci.yml 的 macOS 任务与重复 build，将发版期 macOS runner 峰值并发从 4 降为 2；
+      # 普通 push / PR / workflow_dispatch 仍跑完整矩阵。
+      - name: 判定 CI 矩阵范围
+        id: ci-mode
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            case "$HEAD_MSG" in
+              "chore(release):"*)
+                echo "is_release_push=true" >> "$GITHUB_OUTPUT"
+                echo 'rust_os=["ubuntu-latest","windows-2025"]' >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          fi
+          echo "is_release_push=false" >> "$GITHUB_OUTPUT"
+          echo 'rust_os=["ubuntu-latest","macos-latest","windows-2025"]' >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -139,6 +174,11 @@ jobs:
 
   build:
     name: 构建检查 (${{ matrix.os }})
+    # 1) 依赖 frontend-unit + rust：快失败且与 rust(macos-latest) 错峰，
+    #    普通 push/PR 的 macOS 并发峰值从 2 降为 1；
+    # 2) 发版提交（chore(release):）跳过重复构建，交给同批触发的 release.yml 统一打包。
+    needs: [frontend-unit, rust]
+    if: ${{ success() && needs.frontend-unit.outputs.is_release_push != 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
