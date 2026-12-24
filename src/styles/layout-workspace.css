@@ -71,7 +71,7 @@ body.tab-dragging #tabs::before {
   transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 .tab:active:not(.dragging) {
-  transform: scale(0.985);
+  transform: scale(var(--press-scale-card));
 }
 .tab.active {
   color: var(--text);
@@ -150,17 +150,21 @@ body.tab-dragging #tabs::before {
 .tab.drag-over-right { box-shadow: 2px 0 0 var(--accent); }
 .tab-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
-.tab-dot.connecting { background: var(--warn); animation: pulse 1s infinite; }
+.tab-dot.connecting { background: var(--warn); animation: nb-pulse 1s infinite; }
 .tab-dot.connected { background: var(--accent2); }
 .tab-dot.exited, .tab-dot.error, .tab-dot.disconnected { background: var(--danger); }
 /* 会话录制标记:标签里任一会话在录时标题后小红点,已暂停时不闪 */
-.tab.tab-rec .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); animation: pulse 1s infinite; }
+.tab.tab-rec .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); animation: nb-pulse 1s infinite; }
 .tab.tab-rec-paused .tab-title::after { content: ' ●'; color: var(--danger); font-size: var(--fs-2xs); }
-@keyframes pulse { 50% { opacity: 0.3; } }
 .tab-close {
   display: inline-flex; align-items: center; justify-content: center;
   width: 18px; height: 18px; padding: 0;
   background: none; border: none; color: var(--muted); cursor: pointer;
   font-size: var(--fs-sm); line-height: 1; border-radius: var(--radius-xs);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.tab-close:hover { color: var(--danger); background: var(--danger-hover-bg); }
+.tab-close:hover {
+  color: var(--danger); background: var(--danger-hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.tab-close:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }

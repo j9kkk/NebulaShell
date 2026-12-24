@@ -55,8 +55,13 @@
   background: transparent; color: var(--muted); cursor: pointer; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--radius-sm);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.dir-field .dir-pick:hover { color: var(--text); background: var(--hover-bg); }
+.dir-field .dir-pick:hover {
+  color: var(--text); background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.dir-field .dir-pick:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 18px; align-items: center; }
 .modal-actions > .btn { flex: none; }
 /* 文件冲突弹窗(上传与跨主机复制共用 askConflict，走标准 .modal 队列，绝不进 Top Layer 挡住 Toast) */
@@ -108,13 +113,17 @@
   background: transparent; border: 1px solid var(--border);
   border-radius: var(--radius-pill); padding: 0 5px 0 9px;
   cursor: pointer; max-width: 100%;
-  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  transition: color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .model-chip-name {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   line-height: 22px;
 }
-.model-chip:hover { color: var(--text); border-color: var(--accent); }
+.model-chip:hover {
+  color: var(--text); border-color: var(--accent);
+  transition: color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.model-chip:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .model-chip-del {
   flex: none;
   font-family: inherit; font-size: var(--fs-sm); line-height: 1;
@@ -124,10 +133,14 @@
   width: 16px; height: 16px; min-width: 16px; min-height: 16px;
   display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; opacity: 0.35;
-  transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: opacity var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .model-chip:hover .model-chip-del, .model-chip:focus-within .model-chip-del, .model-chip-del:focus-visible { opacity: 1; }
-.model-chip-del:hover { background: var(--danger-hover-bg); color: var(--danger); }
+.model-chip-del:hover {
+  background: var(--danger-hover-bg); color: var(--danger);
+  transition: opacity var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.model-chip-del:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 当前默认模型:实心高亮 + "默认"小徽标,一眼看出下次请求会用谁 */
 .model-chip.active {
   color: var(--btn-primary-text); background: var(--btn-primary-bg);
@@ -185,8 +198,13 @@
   display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border: none; padding: 0; margin-left: 2px;
   color: var(--muted); cursor: pointer; border-radius: var(--radius-xs); width: 14px; height: 14px;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.jump-chip-remove:hover { color: var(--danger); background: var(--hover-bg); }
+.jump-chip-remove:hover {
+  color: var(--danger); background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.jump-chip-remove:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .jump-arrow { color: var(--muted); font-size: var(--fs-xs); margin: 0 -2px; }
 
 /* 跳板机下拉选择浮层 */
@@ -200,8 +218,14 @@
   display: flex; align-items: center; justify-content: space-between;
   padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-md); color: var(--text);
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
 }
-.jump-menu-item:hover { background: var(--surface-hover); color: var(--accent); }
+.jump-menu-item:hover {
+  background: var(--hover-surface); color: var(--accent);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.jump-menu.nb-glide-host .jump-menu-item { position: relative; z-index: var(--z-base); }
+.jump-menu.nb-glide-host .jump-menu-item:hover { background: transparent; }
 .jump-menu-empty { padding: 8px 10px; font-size: var(--fs-sm); color: var(--muted); text-align: center; }
 
 /* 认证方式滑块选择器:高度 34px,与表单控件统一等高 */
@@ -251,12 +275,16 @@
   color: var(--muted);
   cursor: pointer;
   padding: 0;
-  transition: color var(--dur-2) var(--ease-out-expo);
+  transition: color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
   border-radius: var(--radius-sm);
   outline: none;
 }
 .segmented-item:hover:not(.active) {
   color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.segmented-item:active:not(:disabled) {
+  transform: scale(var(--press-scale));
 }
 .segmented-item.active {
   color: var(--text-on-accent);
@@ -294,8 +322,13 @@
   display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border: none; padding: 0; margin-left: 2px;
   color: var(--muted); cursor: pointer; border-radius: var(--radius-xs); width: 14px; height: 14px;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.tag-chip-remove:hover { color: var(--danger); background: var(--hover-bg); }
+.tag-chip-remove:hover {
+  color: var(--danger); background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.tag-chip-remove:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .tag-inner-input {
   flex: 1 1 80px; min-width: 60px;
   height: 24px !important; line-height: 24px !important;
@@ -318,16 +351,28 @@
   display: flex; align-items: center; justify-content: space-between;
   padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-md); color: var(--text);
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
 }
-.tag-menu-item:hover { background: var(--surface-hover); }
+.tag-menu-item:hover {
+  background: var(--hover-surface);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 .tag-menu-item.selected { color: var(--accent); background: var(--active-bg); font-weight: 600; }
 .tag-menu-item .tag-check { font-size: var(--fs-sm); font-weight: bold; margin-left: auto; }
 .tag-menu-add-new {
   padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--accent);
   background: var(--hover-bg); cursor: pointer; border-top: 1px solid var(--border);
   margin-top: 2px;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
 }
-.tag-menu-add-new:hover { background: var(--active-bg); }
+.tag-menu-add-new:hover {
+  background: var(--active-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.tag-menu.nb-glide-host .tag-menu-item,
+.tag-menu.nb-glide-host .tag-menu-add-new { position: relative; z-index: var(--z-base); }
+.tag-menu.nb-glide-host .tag-menu-item:hover,
+.tag-menu.nb-glide-host .tag-menu-add-new:hover { background: transparent; }
 .tag-menu-empty { padding: 8px 10px; font-size: var(--fs-sm); color: var(--muted); text-align: center; }
 
 /* 会话录制行(主机表单 / 设置页共用) */

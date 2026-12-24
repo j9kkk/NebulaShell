@@ -206,12 +206,14 @@
   border-radius: var(--radius);
   text-align: center;
   cursor: pointer;
-  transition: border-color var(--dur-2) var(--ease-out-expo), background-color var(--dur-2) var(--ease-out-expo);
+  transition: border-color var(--dur-2) var(--ease-in-out), background-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-drop:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
   background: color-mix(in srgb, var(--accent) 4%, transparent);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
+.io-drop:active { transform: scale(var(--press-scale-card)); }
 .io-drop.io-drop-slim { margin: 12px 0 10px; padding: 14px 16px; gap: 0; }
 .io-drop-t { font-size: var(--fs-sm); color: var(--text); }
 .io-drop.io-drop-slim .io-drop-t { font-size: var(--fs-xs); color: var(--muted); }
@@ -278,8 +280,13 @@
   color: var(--accent);
   text-align: center;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.io-list-more:hover { background: var(--hover-bg); }
+.io-list-more:hover {
+  background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.io-list-more:active:not(:disabled) { transform: scale(var(--press-scale)); }
 
 /* 统计条 */
 .io-summary {

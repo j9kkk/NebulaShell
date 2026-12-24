@@ -77,9 +77,12 @@ input[type="checkbox"] {
      勾选框等于消失（终审硬约束 #3）。 */
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-xs);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out);
 }
-input[type="checkbox"]:hover:not(:disabled) { border-color: var(--border-hover); }
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo);
+}
 input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
 input[type="checkbox"]:checked::after {
   content: '';
@@ -132,10 +135,14 @@ select:not([multiple]) {
   background-repeat: no-repeat;
   background-position: right 9px center;
   background-size: 12px;
+  transition: border-color var(--dur-2) var(--ease-in-out), background-color var(--dur-2) var(--ease-in-out);
 }
 /* 悬停只做轻微提示,聚焦时由「焦点规范」接管描边与光晕(:not(:focus) 防止
    hover 的描边色盖掉聚焦色)。 */
-select:not([multiple]):hover:not(:focus) { border-color: var(--border-hover); }
+select:not([multiple]):hover:not(:focus) {
+  border-color: var(--border-hover);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background-color var(--dur-1) var(--ease-out-expo);
+}
 /* 展开后的选项列表(能自定义的浏览器生效) */
 select option { background: var(--panel); color: var(--text); }
 select:disabled { opacity: 0.5; cursor: not-allowed; }

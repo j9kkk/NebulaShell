@@ -24,8 +24,12 @@
   padding: 2px 9px; border-radius: var(--radius-sm); border: 1px solid var(--border);
   background: transparent; color: var(--accent); font: inherit; font-size: var(--fs-sm);
   white-space: nowrap; cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.toast-action:hover { border-color: var(--accent); background: var(--hover-bg); }
+.toast-action:hover {
+  border-color: var(--accent); background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 /* 撤销窗口倒计时（10s）：与动作钮同行，每秒刷新剩余秒数 */
 .toast-count {
   flex: none; align-self: center; margin-left: 2px;

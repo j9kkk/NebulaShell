@@ -1,6 +1,7 @@
 // 主机侧栏:分组条、主机列表过滤/排序/渲染、活动指示条与欢迎页发射台。
 import { $, api, askConfirm, bindMenuButton, copyText, hasOpenModal, showCtxMenu, state, toast } from '../core.js';
 import { bindGlideHighlight } from '../core/glide.js';
+import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { DEFAULT_GROUP, escapeHtml, groupOf, hostAddressLabel } from '../../shared/host-util.js';
 import { icon } from '../../shared/icons.js';
 import { ctxSections } from '../../shared/menu-spec.js';
@@ -78,7 +79,14 @@ export function bindHostGroupStrip(strip = $('#host-group-strip')) {
     next?.addEventListener('click', () => step(1));
   }
   if (!stripObserver && typeof ResizeObserver !== 'undefined') {
-    stripObserver = new ResizeObserver(() => { $('#host-group-strip')?._nbStripUpdate?.(); });
+    const syncStripAfterResize = () => { $('#host-group-strip')?._nbStripUpdate?.(); };
+    stripObserver = new ResizeObserver(() => {
+      if (isLayoutResizing()) {
+        scheduleAfterResize(syncStripAfterResize);
+        return;
+      }
+      $('#host-group-strip')?._nbStripUpdate?.();
+    });
     stripObserver.observe(strip);
   }
   update();

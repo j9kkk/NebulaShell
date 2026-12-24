@@ -63,17 +63,60 @@
   from { opacity: 1; transform: none; }
   to { opacity: 0; transform: translateX(12px); }
 }
+@keyframes nb-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes nb-pulse {
+  50% { opacity: 0.35; }
+}
 
-#ctx-menu:not(.hidden) { animation: pop-in var(--dur-2) var(--ease-out-expo) both; }
-#ctx-sub:not(.hidden) { animation: pop-in-right var(--dur-2) var(--ease-out-expo) both; }
-:is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop):not(.hidden) {
+/* 声明式浮层入/退场原语（[data-motion]：popover.js 自动写入，无需手写选择器清单） */
+[data-motion="pop-down"]:not(.hidden):not(.is-closing) {
+  animation: pop-in var(--dur-2) var(--ease-out-expo) both;
+}
+[data-motion="pop-down"].is-closing {
+  animation: pop-out var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+[data-motion="pop-up"]:not(.hidden):not(.is-closing) {
+  animation: pop-in-up var(--dur-2) var(--ease-out-expo) both;
+}
+[data-motion="pop-up"].is-closing {
+  animation: pop-out-up var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+[data-motion="pop-right"]:not(.hidden):not(.is-closing) {
+  animation: pop-in-right var(--dur-2) var(--ease-out-expo) both;
+}
+[data-motion="pop-right"].is-closing {
+  animation: pop-out-right var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+[data-motion="drawer-right"]:not(.hidden):not(.is-closing) {
+  animation: drawer-in-right var(--dur-3) var(--ease-out-expo) both;
+}
+[data-motion="drawer-right"].is-closing {
+  animation: drawer-out-right var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+[data-motion="fade"]:not(.hidden):not(.is-closing) {
+  animation: fade-in var(--dur-2) var(--ease-out-expo) both;
+}
+[data-motion="fade"].is-closing {
+  animation: fade-out var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
+}
+
+#ctx-menu:not(.hidden):not(.is-closing) { animation: pop-in var(--dur-2) var(--ease-out-expo) both; }
+#ctx-sub:not(.hidden):not(.is-closing) { animation: pop-in-right var(--dur-2) var(--ease-out-expo) both; }
+:is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop, #ai-scope-menu):not(.hidden):not(.is-closing) {
   animation: pop-in-up var(--dur-2) var(--ease-out-expo) both;
 }
 
 /* 退场过渡（A3：优先级高于上方进入规则，结束时由 runExitTransition 挂回 .hidden） */
 #ctx-menu.is-closing { animation: pop-out var(--dur-exit) var(--ease-in-out) forwards; pointer-events: none; }
 #ctx-sub.is-closing { animation: pop-out-right var(--dur-exit) var(--ease-in-out) forwards; pointer-events: none; }
-:is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop).is-closing {
+:is(.ai-model-menu, .ai-context-popover, .ai-mode-help-pop, .task-popover, .ai-mention-pop, #ai-scope-menu).is-closing {
   animation: pop-out-up var(--dur-exit) var(--ease-in-out) forwards;
   pointer-events: none;
 }
@@ -310,5 +353,80 @@
     transform var(--dur-3) var(--ease-out-expo),
     width var(--dur-3) var(--ease-out-expo),
     opacity var(--dur-1) var(--ease-out-expo);
+}
+
+/* 共享交互原语（Phase 2 Wave 2A：小图标操作钮、Tier 2 交互行、键位徽章、增强 <details> 折展、#nb-tooltip 轻位移） */
+.nb-icon-act {
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    opacity var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.nb-icon-act:hover {
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    opacity var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.nb-icon-act:active:not(:disabled) {
+  transform: scale(var(--press-scale-sm));
+}
+
+.nb-row-interactive {
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out);
+}
+.nb-row-interactive:hover {
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo);
+}
+
+.nb-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  min-width: 16px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--muted);
+  background: var(--kbd-bg);
+  border: 1px solid var(--kbd-border);
+  border-radius: var(--radius-xs);
+  user-select: none;
+}
+
+.nb-fold-details > .nb-fold {
+  display: grid;
+}
+.nb-fold-details:not([open]) > .nb-fold {
+  display: none;
+}
+.nb-fold-details > .nb-fold > .nb-fold-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+#nb-tooltip {
+  transform: translateY(-2px);
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+#nb-tooltip[data-side="top"] {
+  transform: translateY(2px);
+}
+#nb-tooltip.show {
+  transform: translateY(0);
 }
 

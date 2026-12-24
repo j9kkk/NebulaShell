@@ -1,9 +1,17 @@
 // 常用命令(独立弹窗 #modal-snippets):收藏、原地编辑、参数模板与填参弹窗。
 // 从 monitor.js 剥离,打破 terminal↔monitor 循环依赖。
-import { $, api, askPrompt, closeModal, openModal, setModalDismissHandler, state, toast } from './core.js';
+import * as core from './core.js';
+const { $, api, askPrompt, closeModal, openModal, setModalDismissHandler, state, toast } = core;
 import { feedTrusted } from './terminal.js';
 import { icon } from '../shared/icons.js';
 import { parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared/snippet-vars.js';
+
+const MOTION_KEY = Symbol.for('nebula.motion');
+const isSurfaceOpen = (el) => {
+  const fn = typeof globalThis !== 'undefined' ? globalThis[MOTION_KEY]?.isSurfaceOpen : null;
+  if (typeof fn === 'function') return fn(el);
+  return !!el && el.isConnected !== false && !el.hidden && !el.classList?.contains('hidden') && !el.classList?.contains('is-closing') && !el._closing;
+};
 
 
 /// 常用命令(独立弹窗 #modal-snippets)。行内三按钮:
@@ -16,6 +24,17 @@ import { parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared
 /// 输入框(单行,与展示行同构),同一时间只允许一行处于编辑态:
 /// inputs 只存在于 DOM,开始另一行的编辑即丢弃未保存的修改。
 let editingSnippet = null;
+let snippetGlide = null;
+
+function ensureSnippetGlide(list = $('#snippet-list')) {
+  if (!list || typeof core.bindGlideHighlight !== 'function') return null;
+  snippetGlide = core.bindGlideHighlight(list, {
+    itemSelector: '.snippet-row',
+    excludeSelector: '.editing',
+    insetX: 6,
+  });
+  return snippetGlide;
+}
 
 /// 搜索框输入防抖:连续快速输入合并为一次过滤渲染;清空/回车立即刷新。
 const SEARCH_DEBOUNCE_MS = 120;
@@ -40,6 +59,7 @@ function scheduleSnippetSearch() {
 
 /// 绑定 #snippet-search / #snippet-clear:输入防抖合并过滤,清空或回车立即刷新。
 export function bindSnippetSearch() {
+  ensureSnippetGlide();
   const input = $('#snippet-search');
   if (!input) return;
   input.addEventListener('input', (e) => {
@@ -151,7 +171,9 @@ function bindSnippetHelpTip() {
     const th = tip.offsetHeight;
     const left = Math.max(8, Math.min(r.left + r.width / 2 - tw / 2, vw - 8 - tw));
     let top = r.bottom + 6;
-    if (top + th > vh - 8) top = Math.max(8, r.top - 6 - th);
+    const flipTop = top + th > vh - 8;
+    if (flipTop) top = Math.max(8, r.top - 6 - th);
+    if (tip.dataset) tip.dataset.side = flipTop ? 'top' : 'bottom';
     tip.style.left = `${Math.round(left)}px`;
     tip.style.top = `${Math.round(top)}px`;
   };
@@ -184,6 +206,7 @@ export function openSnippetsModal() {
 export function renderSnippets() {
   const list = $('#snippet-list');
   if (!list) return;
+  snippetGlide?.hide();
   list.innerHTML = '';
   const all = (state.settings && state.settings.snippets) || [];
   // 过滤词留在输入框里(弹窗或页签切换不丢);名称、命令都做不区分大小写的子串匹配。
@@ -191,10 +214,12 @@ export function renderSnippets() {
   const items = kw ? all.filter((s) => `${s.name || ''}\n${s.cmd || ''}`.toLowerCase().includes(kw)) : all;
   if (!all.length) {
     list.innerHTML = '<div class="file-empty">还没有常用命令，在下方添加或从命令历史收藏</div>';
+    ensureSnippetGlide(list)?.hide();
     return;
   }
   if (!items.length) {
     list.innerHTML = '<div class="file-empty">没有匹配的常用命令，换个关键词试试。</div>';
+    ensureSnippetGlide(list)?.hide();
     return;
   }
   for (const s of items) {
@@ -219,7 +244,7 @@ export function renderSnippets() {
       row.title = s.cmd;
       row.querySelector('.s-exec').addEventListener('click', async () => {
         // 模态打开期间终端拒写(见 commandBlockTargetAvailability),先收起本弹窗再投递
-        if ($('#modal-snippets') && !$('#modal-snippets').classList.contains('hidden')) {
+        if (isSurfaceOpen($('#modal-snippets'))) {
           closeModal('#modal-snippets');
         }
         await runSnippetCommand(s, { execute: true });
@@ -237,6 +262,7 @@ export function renderSnippets() {
     }
     list.appendChild(row);
   }
+  ensureSnippetGlide(list)?.sync();
 }
 
 /// 行内编辑态:输入框原地替换名称/命令文本(单行,与展示行同构),输入框为空时

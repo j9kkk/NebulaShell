@@ -25,12 +25,16 @@
   border: 0; background: transparent; color: var(--muted); position: relative;
   display: inline-flex; align-items: center; justify-content: center; gap: 3px;
   font: var(--fs-2xs)/1 var(--font-ui); font-variant-numeric: tabular-nums; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.rail-status:hover { background: var(--surface-hover); color: var(--text); transition-duration: var(--dur-1); }
+.rail-status:hover {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.rail-status:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .rail-status.rail-on { background: var(--hover-bg); color: var(--accent); }
 .rail-status .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent2); flex: none; }
-.rail-status .dot.connecting { background: var(--warn); animation: pulse 1.1s infinite; }
+.rail-status .dot.connecting { background: var(--warn); animation: nb-pulse 1.1s infinite; }
 #rail-session-status[hidden] { display: none; }
 /* 自定义 tooltip：不使用原生 title（延迟 1s 且会被浮层压住） */
 .side-rail [data-tip] { position: relative; }
@@ -74,10 +78,9 @@
   max-width: calc(100vw - 68px);
   max-height: calc(100% - var(--tabbar-h) - 16px);
   background: var(--panel); border: 1px solid var(--border-hover); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-panel);
-  overflow: hidden; animation: rail-pop-in var(--dur-2) var(--ease-out-expo) both;
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
 }
-@keyframes rail-pop-in { from { opacity: 0; transform: translateX(-6px); } }
 #sidebar .rail-pop[hidden] { display: none; }
 
 .rp-head { height: 44px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; border-bottom: 1px solid var(--border-subtle); }
@@ -92,13 +95,18 @@
 .rp-nm { font-size: var(--fs-xs); color: var(--text); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* 会话卡片 */
-.rp-body-session { padding: 4px; }
+.rp-body-session { padding: 4px; position: relative; }
 .rp-sess {
   height: 40px; flex: none; width: 100%; display: flex; align-items: center; gap: 8px; padding: 0 8px;
   border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text);
-  font: var(--fs-sm)/1 var(--font-ui); text-align: left; cursor: pointer; position: relative;
+  font: var(--fs-sm)/1 var(--font-ui); text-align: left; cursor: pointer; position: relative; z-index: var(--z-base);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.rp-sess:hover { background: var(--row-hover); }
+.rp-sess:hover {
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.rp-body-session:not(.nb-glide-host) .rp-sess:hover { background: var(--row-hover); }
+.rp-sess:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .rp-sess.on { background: var(--row-active); }
 .rp-sess.on::before {
   content: ''; position: absolute; left: 2px; top: 7px; bottom: 7px; width: 2px; border-radius: var(--radius-xs);

@@ -57,8 +57,16 @@
 .batch-hosts { grid-area: hosts; min-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
 .batch-hosts-empty { color: var(--muted); font-size: var(--fs-sm); padding: 10px 6px; line-height: 1.6; }
 /* 主机条目两层信息:名称 + 连接串,各自单行省略;复选框对齐首行而非整块垂直居中。 */
-.batch-hosts label { display: flex; gap: 8px; align-items: flex-start; padding: 4px 6px; font-size: var(--fs-md); cursor: pointer; border-radius: var(--radius-xs); }
-.batch-hosts label:hover { background: var(--hover-bg); }
+.batch-hosts label {
+  display: flex; gap: 8px; align-items: flex-start; padding: 4px 6px; font-size: var(--fs-md); cursor: pointer; border-radius: var(--radius-xs);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+}
+.batch-hosts label:hover {
+  background: var(--hover-surface);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
+.batch-hosts.nb-glide-host label { position: relative; z-index: var(--z-base); }
+.batch-hosts.nb-glide-host label:hover { background: transparent; }
 .batch-hosts label input { flex: none; margin-top: 2px; }
 .batch-hosts .bh-main { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .batch-hosts .bh-sub { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-xs); }

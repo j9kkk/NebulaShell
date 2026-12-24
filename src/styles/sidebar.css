@@ -31,18 +31,26 @@
 .side-title .btn { flex: none; }
 .side-title .btn.small { --ctl-h: 26px; padding: 0 9px; font-size: var(--fs-sm); font-weight: 600; border-radius: var(--radius-sm); }
 .side-title .btn.icon { --ctl-h: 26px; width: 26px; border-radius: var(--radius-sm); }
-.side-title .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
-.side-title .btn.ghost:hover { background: var(--surface-hover); border-color: transparent; color: var(--text); }
+.side-title .btn.ghost {
+  background: transparent; border-color: transparent; color: var(--muted);
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.side-title .btn.ghost:hover {
+  background: var(--surface-hover); border-color: transparent; color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 /* 侧栏「+ 新建」用次级强调态（描边 + 品牌字色），避免在欢迎空态与主区「新建主机」主按钮抢焦 */
 #btn-add-host {
   background: var(--bg2);
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
   box-shadow: none;
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 #btn-add-host:hover {
   background: color-mix(in srgb, var(--accent) 6%, var(--bg2));
   border-color: var(--accent);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 /* 侧栏本体包住头部与列表：展开态占满侧栏，收起后悬停时整体变成停靠卡片（同一份 DOM）。
    容器查询挂在这里而不是 #sidebar：两种形态共用这份 DOM，查询必须按面板实际宽度
@@ -103,9 +111,9 @@ body.resizing #sidebar .side-panel > .side-body {
 .side-rail .btn:hover,
 .side-rail .btn.icon:hover {
   background: var(--surface-hover); color: var(--text); border-color: transparent;
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
-.side-rail .btn:active { transform: scale(0.94); }
+.side-rail .btn:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .side-rail .btn svg { width: 16px; height: 16px; transition: transform var(--dur-1) var(--ease-out-expo); }
 .side-rail .btn:hover svg { transform: scale(1.08); }
 .side-rail .btn.rail-on,
@@ -204,22 +212,29 @@ body.resizing #sidebar .side-panel > .side-body {
   display: inline-flex; align-items: center; justify-content: center;
   border: 0; border-radius: var(--radius-sm); background: var(--panel);
   color: var(--muted); cursor: pointer; z-index: var(--z-indicator);
-  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .host-group-arrow.prev { left: 2px; }
 .host-group-arrow.next { right: 2px; }
 .host-group-arrow svg { display: block; width: 12px; height: 12px; }
 .host-group-arrow.prev svg { transform: rotate(180deg); }
-.host-group-arrow:hover { color: var(--text); background: var(--hover-bg); }
+.host-group-arrow:hover {
+  color: var(--text); background: var(--hover-bg);
+  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.host-group-arrow:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .host-group-arrow:disabled { opacity: .5; cursor: default; }
 .host-group-chip {
   display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
   border-radius: var(--radius-pill); font-size: var(--fs-xs); font-weight: 500; color: var(--muted);
   background: transparent; border: 0; cursor: pointer; flex: none;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
   user-select: none; -webkit-user-select: none;
 }
-.host-group-chip:hover { background: var(--surface-hover); color: var(--text); }
+.host-group-chip:hover {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .host-group-chip.active { background: var(--row-active); color: var(--accent); font-weight: 600; }
 .host-group-chip .chip-cnt { font-size: var(--fs-2xs); opacity: .7; font-variant-numeric: tabular-nums; }
 .host-group-chip.active .chip-cnt { opacity: .9; }
@@ -271,7 +286,7 @@ body.resizing #sidebar .side-panel > .side-body {
   background: var(--row-hover);
 }
 .host-item:active {
-  transform: scale(0.985);
+  transform: scale(var(--press-scale-card));
   transition-duration: var(--dur-1);
 }
 .host-item.active {
@@ -287,7 +302,7 @@ body.resizing #sidebar .side-panel > .side-body {
 .host-st { width: 12px; flex: none; display: flex; justify-content: center; }
 .host-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); opacity: .38; }
 .host-dot.connected { background: var(--accent2); opacity: 1; box-shadow: var(--ring-ok); }
-.host-dot.connecting { background: var(--warn); opacity: 1; animation: pulse 1.1s infinite; }
+.host-dot.connecting { background: var(--warn); opacity: 1; animation: nb-pulse 1.1s infinite; }
 .host-dot.error { background: var(--danger); opacity: 1; box-shadow: var(--ring-danger); }
 .host-main { flex: 1; min-width: 0; }
 /* 已收藏行给行尾留 36px（星标 24 + 右内距 4 + 8px 间隙） */
@@ -328,8 +343,13 @@ body.resizing #sidebar .side-panel > .side-body {
   background: none; border: 0; color: var(--muted); cursor: pointer;
   width: 24px; height: 24px; padding: 0; border-radius: var(--radius-sm);
   display: grid; place-items: center;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.host-actions button:hover { color: var(--text); background: var(--surface-hover); }
+.host-actions button:hover {
+  color: var(--text); background: var(--surface-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.host-actions button:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 已收藏行只常显星标；「⋯」仍只在悬停时出现，避免每行两个图标抢注意力 */
 .host-actions .hi-menu { opacity: 0; pointer-events: none; }
 .host-item:hover .host-actions .hi-menu { opacity: 1; pointer-events: auto; }
@@ -365,7 +385,12 @@ body.resizing #sidebar .side-panel > .side-body {
   margin-top: 12px; height: 24px; padding: 0 8px; border: 0; border-radius: var(--radius-sm);
   background: none; color: var(--accent); font: inherit; font-size: var(--fs-xs); font-weight: 600;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.host-empty .he-link:hover { background: var(--row-active); }
+.host-empty .he-link:hover {
+  background: var(--row-active);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.host-empty .he-link:active:not(:disabled) { transform: scale(var(--press-scale)); }
 
 

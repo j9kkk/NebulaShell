@@ -19,16 +19,51 @@
 // 保证子模块依赖单向、无循环依赖。
 
 import { $, bindMenuButton, closeModal, openModal, setModalEscapeHandler, toast } from './core.js';
+import { bindGlideHighlight } from './core/glide.js';
 import { openHostModal, renderHosts } from './hosts.js';
 import { openExportDialog, openImportDialog } from './transfer.js';
 import { connectHost } from './terminal.js';
 import { filterRows, groupModel, hosts, lib } from './host-library/state.js';
 import { cancelEdit, configureHostLibraryEditing, startCreate } from './host-library/editing.js';
 import { bulkDelete, bulkTag, configureHostLibraryActions, moveToGroup } from './host-library/actions.js';
-import { cancelSearchDebounce, flushSearchRender, renderGroups, renderLibrary, scheduleSearchRender } from './host-library/view.js';
+import { cancelSearchDebounce, flushSearchRender, renderGroups as renderGroupsView, renderLibrary as renderLibraryView, scheduleSearchRender } from './host-library/view.js';
 
-// 原 host-library.js 的三个导出签名保持不变(renderLibrary 供外部按需整库重绘)
-export { renderLibrary };
+let hlGroupsGlide = null;
+function ensureHlGroupsGlide() {
+  const box = $('#hl-groups');
+  if (!box) return null;
+  hlGroupsGlide = bindGlideHighlight(box, {
+    itemSelector: '.hl-group',
+    activeSelector: '.hl-group.on',
+    excludeSelector: '.hl-group-edit, [data-droppable="false"]',
+    insetX: 8,
+  });
+  return hlGroupsGlide;
+}
+
+function syncHlGroupsGlide(opts) {
+  const box = $('#hl-groups');
+  if (!box) return;
+  const ctrl = ensureHlGroupsGlide();
+  const active = [...(box.children || [])].find(
+    (c) => c?.classList?.contains?.('hl-group')
+      && c.classList.contains('on')
+      && !c.classList.contains('hl-group-edit')
+      && c.dataset?.droppable !== 'false',
+  );
+  if (active) ctrl?.sync(opts);
+  else ctrl?.hide();
+}
+
+function renderGroups() {
+  renderGroupsView();
+  syncHlGroupsGlide();
+}
+
+export function renderLibrary() {
+  renderLibraryView();
+  syncHlGroupsGlide();
+}
 
 // 注入回调:editing / actions 需要重绘与开始编辑,但不能反向 import view / editing(会成环)
 configureHostLibraryEditing({ renderLibrary, renderGroups, moveToGroup });
@@ -44,8 +79,10 @@ export function openHostLibrary() {
   if (!card) return;
   const inp = $('#hl-search');
   if (inp) inp.value = '';
+  ensureHlGroupsGlide();
   renderLibrary();
   openModal('#modal-host-library');
+  syncHlGroupsGlide({ instant: true });
   inp?.focus();
 }
 
@@ -55,6 +92,8 @@ export function bindHostLibrary() {
   const card = $('#modal-host-library');
   if (!card) return;
   boundToCard = true;
+  ensureHlGroupsGlide();
+  $('#hl-groups')?.addEventListener('click', () => syncHlGroupsGlide());
 
   $('#hl-search')?.addEventListener('input', (e) => {
     lib.keyword = e.target.value;

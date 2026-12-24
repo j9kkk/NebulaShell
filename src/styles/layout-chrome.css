@@ -53,5 +53,11 @@ body { display: flex; flex-direction: column; }
   box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 60%, transparent);
 }
 body.resizing { cursor: col-resize; user-select: none; }
-body.resizing iframe, body.resizing xterm { pointer-events: none; }
+body.resizing iframe, body.resizing .xterm { pointer-events: none; }
+body.resizing #sidebar,
+body.resizing #main,
+body.resizing #ai-panel {
+  contain: layout style;
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
 

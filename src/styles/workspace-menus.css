@@ -11,7 +11,11 @@
 .workspace-split-node.v > .workspace-divider { width: 100%; }
 .workspace-tile { display: flex; flex: 1 1 0; flex-direction: column; position: relative; min-width: 0; min-height: 0; border: 1px solid var(--border); box-sizing: border-box; overflow: hidden; background: var(--bg); }
 .workspace-tile.active { outline: 1px solid var(--accent); outline-offset: -1px; }
-.workspace-tile-header { display: flex; align-items: center; gap: 6px; height: 28px; min-height: 28px; flex: none; padding: 0 6px; box-sizing: border-box; background: var(--bg2); color: var(--muted); overflow: hidden; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.workspace-tile-header {
+  display: flex; align-items: center; gap: 6px; height: 28px; min-height: 28px; flex: none; padding: 0 6px; box-sizing: border-box;
+  background: var(--bg2); color: var(--muted); overflow: hidden; cursor: pointer; user-select: none; -webkit-user-select: none;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+}
 .workspace-tile.active > .workspace-tile-header { color: var(--text); background: var(--tab-active-bg); font-weight: 500; }
 .workspace-tile.dragging {
   border-color: var(--accent) !important;
@@ -32,8 +36,16 @@ body.tab-dragging { user-select: none !important; cursor: grabbing !important; }
    鼠标期间挂上的悬停态松手后清不掉(关闭钮残留红底);拖拽逻辑只按坐标计算 */
 body.tab-dragging #tabs .tab { pointer-events: none; }
 .workspace-tile-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); }
-.workspace-tile-header button { flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted); cursor: pointer; }
-.workspace-tile-header button:is(:hover, :focus-visible) { color: var(--text); background: var(--hover-bg); }
+.workspace-tile-header button {
+  flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius-xs);
+  background: transparent; color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.workspace-tile-header button:is(:hover, :focus-visible) {
+  color: var(--text); background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.workspace-tile-header button:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .workspace-tile-content { flex: 1 1 0; min-width: 0; min-height: 0; position: relative; display: flex; overflow: auto; }
 /* Global overflow notice is a sibling of layout-root, never part of tile geometry.
    The renderer reserves this strip above the root when the notice is visible. */
@@ -73,18 +85,26 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   width: auto; min-width: 0; padding: 0 4px 0 5px; gap: 3px;
   border: 1px solid transparent; background: transparent;
   border-radius: var(--radius-sm); color: var(--muted);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 #btn-tab-list:hover,
-#btn-tab-list[aria-expanded="true"] { background: var(--surface-hover); color: var(--text); }
+#btn-tab-list[aria-expanded="true"] {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 #btn-tab-list .tab-count {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 16px; height: 16px; padding: 0 4px;
   border-radius: var(--radius-pill); background: var(--surface-inset);
   color: var(--muted); font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
   font-variant-numeric: tabular-nums;
+  transition: color var(--dur-2) var(--ease-in-out);
 }
 #btn-tab-list:hover .tab-count,
-#btn-tab-list[aria-expanded="true"] .tab-count { color: var(--text); }
+#btn-tab-list[aria-expanded="true"] .tab-count {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo);
+}
 #btn-tab-list svg { width: 12px; height: 12px; }
 .tab { flex: 0 0 auto; max-width: 190px; }
 /* ＋ 紧跟最后一个标签:与标签同高、同节奏(标签 gap 4),且不画描边/底色 ——
@@ -94,8 +114,12 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   width: 26px; height: 26px; margin-left: -4px;
   border: 1px solid transparent; background: none; color: var(--muted);
   border-radius: var(--radius-tab);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-#btn-newtab:hover { background: var(--surface-hover); color: var(--text); }
+#btn-newtab:hover {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .tab-title { display: inline-block; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .icon-tb { --ctl-h: 28px; width: var(--ctl-h); padding: 0; font-size: var(--fs-lg); flex: 0 0 auto; }
 .icon-tb.active { border-color: var(--accent); color: var(--accent); }
@@ -132,6 +156,10 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   flex: none; min-height: 28px; padding: 4px 10px; border: 0; border-radius: var(--radius-sm);
   background: none; color: var(--text); font-size: var(--fs-sm); text-align: left;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+}
+:is(#ctx-menu, #ctx-sub) .ctx-item:not([aria-disabled="true"]):hover {
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
 }
 /* 绑定 .nb-glide-host 后由 .nb-glide-layer 承接悬停/聚焦底色;保留未绑定兜底、[aria-expanded="true"]、.accent 与 .ctx-icon 提亮 */
 :is(#ctx-menu, #ctx-sub) .menu-items-host:not(.nb-glide-host) .ctx-item:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover-bg); }
@@ -144,8 +172,13 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   display: inline-flex; align-items: center; justify-content: center;
   border: 0; border-radius: var(--radius-sm); background: none;
   color: var(--muted); cursor: pointer; font-size: var(--fs-md); line-height: 1;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-:is(#ctx-menu, #ctx-sub) .ctx-row-action:hover { background: var(--hover-bg); color: var(--text); }
+:is(#ctx-menu, #ctx-sub) .ctx-row-action:hover {
+  background: var(--hover-bg); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+:is(#ctx-menu, #ctx-sub) .ctx-row-action:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 :is(#ctx-menu, #ctx-sub) .ctx-row-action svg { display: block; width: 12px; height: 12px; }
 /* 三列:①图标/状态槽 ②标签 ③快捷键或 ›。
    槽宽恒定 18px(flex 不参与收缩):有没有图标、是不是开关项,标签左缘都在同一条竖线上
@@ -154,12 +187,16 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   flex: 0 0 18px; width: 18px; min-width: 18px;
   display: flex; align-items: center; justify-content: center;
   color: var(--muted);
+  transition: color var(--dur-2) var(--ease-in-out);
 }
 :is(#ctx-menu, #ctx-sub) .ctx-icon svg { display: block; width: 14px; height: 14px; }
 /* 常规态提亮必须排除 .danger 与已激活的 .on:这条规则的选择器带 :is(:hover,:focus-visible),
    权重(1,4,0)压过 .ctx-item.danger .ctx-icon(1,3,0)与 .ctx-icon.on(1,2,0)——
    不排除的话,危险项悬停时图标从红掉成白、勾选态悬停时从 accent2 掉成白,与文字割裂(R1 实测)。 */
-:is(#ctx-menu, #ctx-sub) .ctx-item:not(.danger):not([aria-disabled="true"]):is(:hover, :focus-visible) .ctx-icon:not(.on) { color: var(--text); }
+:is(#ctx-menu, #ctx-sub) .ctx-item:not(.danger):not([aria-disabled="true"]):is(:hover, :focus-visible) .ctx-icon:not(.on) {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo);
+}
 /* 开关激活:勾选 SVG 或图标本身用 accent2 上色,不再额外挤一个状态点。
    只认 .on —— 若按「槽里有没有内容」判断,所有带图标的行都会被染成 accent2。 */
 :is(#ctx-menu, #ctx-sub) .ctx-icon.on { color: var(--accent2); }
@@ -240,6 +277,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   min-width: 28px; height: 28px; padding: 0; font-size: var(--fs-sm); line-height: 1;
   background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm);
   color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn):disabled { cursor: default; }
 .pane-toolbar svg { display: block; flex: none; width: 14px; height: 14px; }
@@ -249,8 +287,15 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .pane-toolbar[data-kind="empty"] :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
 /* 不可用的按钮在工具条浮现时半透明(原因在 title 里),隐藏时照样隐藏 */
 .term-pane:is(:hover, .focused, :focus-within) .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn):disabled { opacity: 0.45; }
-.pane-zoom-btn:not(:disabled):hover { color: var(--accent); border-color: var(--accent); }
-.pane-close-btn:not(:disabled):hover { color: var(--danger); border-color: var(--danger); }
+.pane-zoom-btn:not(:disabled):hover {
+  color: var(--accent); border-color: var(--accent);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.pane-close-btn:not(:disabled):hover {
+  color: var(--danger); border-color: var(--danger);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.pane-toolbar :is(.pane-close-btn, .pane-zoom-btn):active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 触摸设备没有 hover:操作入口始终可见 */
 @media (hover: none), (any-pointer: coarse) {
   .term-pane .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }
@@ -259,7 +304,13 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   order: -1; display: inline-flex; align-items: center; height: 28px; cursor: pointer; pointer-events: auto;
   font-size: var(--fs-xs); color: var(--accent); border: 1px solid var(--accent);
   border-radius: var(--radius-xs); padding: 0 8px; background: var(--bg2);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
+.zoom-chip:hover {
+  background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.zoom-chip:active:not(:disabled) { transform: scale(var(--press-scale)); }
 /* 会话录制中的窗格(2026-11):内描边呼吸 + 右下角图标同频闪。
    描边画在伪元素上 —— 不占 outline(焦点环是 outline:1px accent),也不会把
    终端文字一起闪:动画只作用于伪元素与角标两个盒子。
@@ -297,15 +348,21 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .pane-status-banner .psb-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .pane-status-banner .psb-hint { flex: none; color: var(--accent); white-space: nowrap; }
 .pane-status-banner.connecting { border-color: var(--border); color: var(--muted); }
-.pane-status-banner.connecting .psb-dot { background: var(--warn); animation: pulse 1s infinite; }
+.pane-status-banner.connecting .psb-dot { background: var(--warn); animation: nb-pulse 1s infinite; }
 /* 应用内确认对话框 */
 .confirm-card { max-width: 400px; }
 /* pre-wrap:确认文案可含换行(如指纹变更时的新旧指纹对照) */
 .confirm-message { color: var(--text); font-size: var(--fs-md); line-height: 1.7; margin: 4px 0 8px; word-break: break-word; white-space: pre-wrap; max-height: 52vh; overflow-y: auto; }
 #modal-prompt .inp { width: 100%; margin: 2px 0 6px; }
 #modal-prompt .small-note { display: block; margin-bottom: 4px; }
-.btn.danger { background: var(--danger); border-color: var(--danger); color: var(--btn-danger-text); }
-.btn.danger:hover { filter: brightness(1.1); }
+.btn.danger {
+  background: var(--danger); border-color: var(--danger); color: var(--btn-danger-text);
+  transition: filter var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.btn.danger:hover {
+  filter: brightness(1.1);
+  transition: filter var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 
 /* 窄窗口断点:@media (max-width:700px) / (max-width:480px) / (max-height:500px)
    三块已删除(2026-11)—— 产品最小窗口 980×640(tauri.conf 的 minWidth/minHeight),

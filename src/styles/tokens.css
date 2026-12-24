@@ -206,7 +206,9 @@
   --ease-glide: cubic-bezier(0.2, 0, 0, 1);          /* 滑块顺滑跟随曲线 */
   --press-scale: 0.97;                               /* 按钮/胶囊/触发器统一按压缩放比 */
   --press-scale-sm: 0.94;                            /* 22-30px 小型图标按钮按压缩放比 */
-  --glide-bg: var(--surface-hover);                  /* 菜单/列表悬停滑块底色 */
+  --press-scale-card: 0.985;                         /* 大卡片/主机项按压缩放比 */
+  --hover-surface: var(--surface-hover);             /* 统一悬停表面层（Tier 1 滑块与 Tier 2 列表行共色） */
+  --glide-bg: var(--hover-surface);                  /* 菜单/列表悬停滑块底色 */
   --glide-host-bg: var(--row-hover);                 /* #host-list 悬停滑块底色 */
   --glide-active-bg: var(--active-bg);               /* 键盘激活态滑块底色 */
   --shimmer-fg: var(--muted);                        /* 扫光文字基底色 */
@@ -329,7 +331,8 @@
   --tab-active-indicator: #0969da;
   --tab-active-shadow: 0 1px 3px rgba(31, 35, 40, 0.12), 0 1px 1px rgba(31, 35, 40, 0.06);
   --tab-inactive-bg: rgba(235, 238, 242, 0.7);
-  --glide-bg: var(--surface-hover);
+  --hover-surface: var(--surface-hover);
+  --glide-bg: var(--hover-surface);
   --glide-host-bg: var(--row-hover);
   --glide-active-bg: var(--active-bg);
   --shimmer-fg: var(--muted);

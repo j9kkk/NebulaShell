@@ -471,8 +471,15 @@ export function applyTermTheme(colors, stateRef = state) {
   return colors;
 }
 
+let themePreviewActive = false;
+
+export function isThemePreviewActive() {
+  return themePreviewActive;
+}
+
 /// 一键切换主题(设置页保存/启动时用):外观 + 终端配色一次到位。
 export function applyTheme(themeKey, stateRef = state) {
+  themePreviewActive = false;
   const term = (stateRef && stateRef.settings && stateRef.settings.terminal) || {};
   const resolved = applyAppearance(themeKey || term.theme || 'nebula');
   applyTermTheme(termTheme(resolved, stateRef), stateRef);
@@ -482,6 +489,7 @@ export function applyTheme(themeKey, stateRef = state) {
 /// 设置页草稿的即时预览:外观与配色都按草稿解析,不动 state —— 点取消时
 /// revertUnsavedTheme() 再用已保存的设置重放一遍即可完整回滚。
 export function previewTheme(draft, stateRef = state) {
+  themePreviewActive = true;
   const d = draft || {};
   const appearance = applyAppearance(d.theme || ((stateRef && stateRef.settings && stateRef.settings.terminal) || {}).theme || 'nebula');
   applyTermTheme(resolveTermTheme(d.paletteId || FOLLOW_PALETTE_ID, appearance, d.customThemes || []));

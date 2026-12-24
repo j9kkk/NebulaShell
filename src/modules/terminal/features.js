@@ -1,5 +1,6 @@
 // 终端域子模块:features
 import { $, api, closeModal, hasOpenModal, openModal, state, toast } from '../core.js';
+import { cancelExitTransition, runExitTransition } from '../core/motion.js';
 import { focusState } from './shared-state.js';
 import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
@@ -133,19 +134,39 @@ export function activeSearch() {
 
 export function openTermSearch() {
   if (!state.sessions.size) return toast('请先连接主机', 'error');
-  $('#term-search').classList.remove('hidden');
-  $('#term-search-input').focus();
-  $('#term-search-input').select();
+  const el = $('#term-search');
+  if (el) {
+    cancelExitTransition(el);
+    el._closing = false;
+    el.setAttribute('data-motion', 'pop-down');
+    el.classList.remove('hidden');
+  }
+  $('#term-search-input')?.focus();
+  $('#term-search-input')?.select();
 }
 
 export function closeTermSearch() {
-  $('#term-search').classList.add('hidden');
+  const el = $('#term-search');
   const s = state.sessions.get(state.activeId);
   if (s) {
     try { s.search?.clearDecorations?.(); } catch { /* ignore */ }
     if (!s.headless) { try { s.term?.focus(); } catch { /* ignore */ } }
   }
-  $('#term-search-count').textContent = '';
+  const countEl = $('#term-search-count');
+  if (countEl) countEl.textContent = '';
+  if (!el) return;
+  if (el.classList?.contains('hidden')) {
+    cancelExitTransition(el);
+    el._closing = false;
+    return;
+  }
+  if (el._closing) return;
+  if (!el.getAttribute?.('data-motion')) el.setAttribute?.('data-motion', 'pop-down');
+  el._closing = true;
+  runExitTransition(el, 'is-closing', () => {
+    el._closing = false;
+    el.classList?.add('hidden');
+  }, { targets: [el] });
 }
 
 export function doTermSearch(backwards) {

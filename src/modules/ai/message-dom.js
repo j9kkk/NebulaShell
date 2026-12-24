@@ -1,5 +1,6 @@
 import { activeAiThread } from './threads.js';
 import { $, askConfirm, copyText, state, toast } from '../core.js';
+import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { escapeHtml } from '../../shared/host-util.js';
 import { commandBlockTargetStatus, getCommandBlockTarget, submitCommandBlock } from '../terminal.js';
 import { addSnippetFromCmd } from '../snippets.js';
@@ -477,7 +478,13 @@ export function bindAiScroll() {
   if (typeof ResizeObserver !== 'undefined') {
     // 复用单个 observer:重复绑定时先断开旧实例,避免 observer 持有已移除节点无法回收。
     box.__aiScrollRo?.disconnect?.();
-    box.__aiScrollRo = new ResizeObserver(() => aiStickScroll());
+    box.__aiScrollRo = new ResizeObserver(() => {
+      if (isLayoutResizing()) {
+        scheduleAfterResize(aiStickScroll);
+        return;
+      }
+      aiStickScroll();
+    });
     box.__aiScrollRo.observe(box);
   }
 }

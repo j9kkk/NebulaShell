@@ -3,7 +3,7 @@
 // 结构是 combobox(输入框)+ listbox(结果),aria-activedescendant 指向当前项,
 // 焦点始终留在输入框。执行时先关面板(焦点回到打开前的位置),再执行 ——
 // 命令若打开弹窗,弹窗记下的归还目标就是原位置。
-import { $, closeCtxMenu, closeModal, IS_MAC, openModal, state, toast, topModal } from './core.js';
+import { $, closeCtxMenu, closeModal, IS_MAC, isSurfaceOpen, openModal, state, toast, topModal } from './core.js';
 import { bindGlideHighlight } from './core/glide.js';
 import { CATEGORY_LABEL, executeCommand, listCommands, PALETTE_MODAL_ID } from './commands.js';
 import { accelOf } from './keymap.js';
@@ -31,8 +31,7 @@ function ensurePaletteGlide(list = $('#palette-list')) {
 const modal = () => document.getElementById(PALETTE_MODAL_ID);
 
 export function isPaletteOpen() {
-  const el = modal();
-  return !!el && !el.classList.contains('hidden');
+  return isSurfaceOpen(modal());
 }
 
 const newTabModifier = (event) => (IS_MAC ? event.metaKey : event.ctrlKey);

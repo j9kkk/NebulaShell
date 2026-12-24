@@ -4,8 +4,10 @@ import { hostMatchesQuery } from '../../shared/ai-host-search.js';
 import { $ } from '../core.js';
 import { el, btn, menuKeydown } from './dom.js';
 import { closeAnchoredPopover, openAnchoredPopover } from '../popover.js';
+import { bindGlideHighlight } from '../core/glide.js';
 // ------------------------------------------------------------- 输入框左下角主机范围按钮（#ai-scope-trigger）与范围选择器浮层（#ai-scope-menu） -------------------------------------------------------------
 let targetHandlers = {};
+let scopeListGlide = null;
 /// 输入框左下角主机范围钮：文案 = hostSummary（未选主机 / 主机名 / N 台可操作）。
 export function updateTargetBar(view) {
   const trigger = $('#ai-scope-trigger');
@@ -370,6 +372,8 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   if (!list) return;
   if (handlers && Object.keys(handlers).length) targetHandlers = { ...targetHandlers, ...handlers };
   const data = menuData || {};
+  scopeListGlide?.destroy?.();
+  scopeListGlide = null;
   list.replaceChildren();
   const rawHosts = data.hosts || [];
   const query = String(data.query || '');
@@ -495,10 +499,15 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
     }
   }
   list.append(listEl);
+  scopeListGlide = bindGlideHighlight(listEl, {
+    itemSelector: '.ai-pick-dir, .ai-pick-host-v2:not(.deny)',
+    insetX: 4,
+  });
   positionScopeMenu();
   if (focusHostId) {
     const row = list.querySelector(`.ai-pick-host-v2[data-host-id="${CSS.escape(focusHostId)}"]`);
     row?.focus?.();
+    if (row) scopeListGlide.moveTo(row, { instant: true });
   }
 }
 /// #ai-scope-menu 的锚点:输入区一体外框 `.ai-composer`。
@@ -557,6 +566,7 @@ export function openTargetMenu(menuData, handlers) {
   if (searchInp) searchInp.focus?.();
 }
 export function closeTargetMenu({ focusTrigger = false } = {}) {
+  scopeListGlide?.hide?.();
   const closed = closeAnchoredPopover('ai-scope-menu', { focusTrigger });
   if (!closed) {
     const menu = $('#ai-scope-menu');

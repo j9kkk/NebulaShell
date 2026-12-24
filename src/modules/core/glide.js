@@ -2,7 +2,41 @@
 import { prefersReducedMotion } from './motion.js';
 
 const controllers = new WeakMap();
+const dirtyGlideControllers = new Set();
+let glideResizeListenerBound = false;
+let glideFlushRaf = null;
 const NOOP = Object.freeze({ moveTo() {}, hide() {}, sync() {}, destroy() {} });
+
+function isResizing() {
+  return typeof document !== 'undefined' && !!document.body?.classList?.contains?.('resizing');
+}
+
+function flushDirtyGlides() {
+  glideFlushRaf = null;
+  const batch = [...dirtyGlideControllers];
+  dirtyGlideControllers.clear();
+  for (const flush of batch) flush();
+}
+
+function onGlideResizeEnd() {
+  glideResizeListenerBound = false;
+  if (typeof document !== 'undefined') document.removeEventListener?.('nebula:resize-end', onGlideResizeEnd);
+  if (!dirtyGlideControllers.size) return;
+  if (typeof requestAnimationFrame === 'function') {
+    if (glideFlushRaf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(glideFlushRaf);
+    glideFlushRaf = requestAnimationFrame(flushDirtyGlides);
+  } else {
+    flushDirtyGlides();
+  }
+}
+
+function deferGlideFlush(flushFn) {
+  dirtyGlideControllers.add(flushFn);
+  if (!glideResizeListenerBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    glideResizeListenerBound = true;
+    document.addEventListener('nebula:resize-end', onGlideResizeEnd, { once: true });
+  }
+}
 
 function setVar(el, name, value) {
   if (!el?.style) return;
@@ -28,9 +62,9 @@ function measureItem(container, item) {
 }
 
 /// 在列表/菜单容器上绑定单个非 `<button>` `aria-hidden="true"` 滑块高亮层。
-/// WeakMap 防重绑、首入瞬移不飞入、子项重建自动恢复。
+/// WeakMap 防重绑、首入瞬移不飞入、子项重建自动恢复、排除编辑行、resizing 期间延迟量测、ResizeObserver 自动复算。
 export function bindGlideHighlight(container, {
-  itemSelector, activeSelector = null, layerClass = 'nb-glide-layer',
+  itemSelector, activeSelector = null, excludeSelector = null, layerClass = 'nb-glide-layer',
   insetX = 0, trackFocus = true, trackHover = true, hideOnLeave = true,
 } = {}) {
   if (!container) return NOOP;
@@ -39,12 +73,23 @@ export function bindGlideHighlight(container, {
 
   let layer = null, visible = false, rafId = null, destroyed = false;
   let lastItem = null, lastY = null, lastH = null, lastMode = null;
+  let dirty = false, pendingItem = null, pendingOpts = null, pendingSyncOpts = null;
+  let ro = null;
 
   const cancelRaf = () => {
     if (rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
     rafId = null;
   };
   const attached = (el) => !!el && (el.parentElement === container || el.parentNode === container);
+
+  const isExcluded = (target) => {
+    if (!excludeSelector || !target) return false;
+    const hit = typeof target.closest === 'function'
+      ? target.closest(excludeSelector)
+      : (target.matches?.(excludeSelector) ? target : null);
+    if (!hit) return false;
+    return typeof container.contains !== 'function' || container.contains(hit);
+  };
 
   const ensureLayer = () => {
     if (attached(layer)) return layer;
@@ -77,12 +122,51 @@ export function bindGlideHighlight(container, {
     cancelRaf();
     visible = false;
     lastItem = lastY = lastH = lastMode = null;
+    pendingItem = pendingOpts = null;
     if (attached(layer)) { setVar(layer, '--glide-o', '0'); setData(layer, 'ready', 'false'); }
+  };
+
+  const flushResize = () => {
+    if (destroyed || !dirty) return;
+    dirty = false;
+    if (container.isConnected === false) {
+      pendingItem = pendingOpts = pendingSyncOpts = null;
+      return;
+    }
+    if (pendingItem) {
+      const item = pendingItem;
+      const opts = pendingOpts;
+      pendingItem = pendingOpts = null;
+      moveTo(item, { ...opts, instant: true });
+      return;
+    }
+    if (pendingSyncOpts) {
+      const opts = pendingSyncOpts;
+      pendingSyncOpts = null;
+      sync({ ...opts, instant: true });
+      return;
+    }
+    if (visible && lastItem && (typeof container.contains !== 'function' || container.contains(lastItem)) && !isExcluded(lastItem)) {
+      moveTo(lastItem, { instant: true, mode: lastMode });
+    } else if (activeSelector) {
+      sync({ instant: true });
+    }
   };
 
   const moveTo = (itemEl, opts = {}) => {
     if (destroyed) return;
-    if (!itemEl || (typeof container.contains === 'function' && !container.contains(itemEl))) { hide(); return; }
+    if (!itemEl || isExcluded(itemEl) || (typeof container.contains === 'function' && !container.contains(itemEl))) { hide(); return; }
+    if (isResizing()) {
+      pendingItem = itemEl;
+      pendingOpts = opts;
+      pendingSyncOpts = null;
+      dirty = true;
+      deferGlideFlush(flushResize);
+      return;
+    }
+    dirty = false;
+    pendingItem = pendingOpts = pendingSyncOpts = null;
+    dirtyGlideControllers.delete(flushResize);
     const el = ensureLayer();
     if (!el) return;
     const { y, h } = measureItem(container, itemEl);
@@ -114,21 +198,34 @@ export function bindGlideHighlight(container, {
 
   const sync = (opts = {}) => {
     if (destroyed) return;
+    if (isResizing()) {
+      pendingSyncOpts = opts;
+      pendingItem = pendingOpts = null;
+      dirty = true;
+      deferGlideFlush(flushResize);
+      return;
+    }
     ensureLayer();
     let target = activeSelector ? container.querySelector?.(activeSelector) : null;
     if (!target && trackFocus && typeof document !== 'undefined' && document.activeElement) target = matchItem(document.activeElement);
-    if (target) moveTo(target, opts);
+    if (target && !isExcluded(target)) moveTo(target, opts);
     else hide();
   };
 
   const fallbackOrHide = () => {
     if (!hideOnLeave) return;
     const active = activeSelector ? container.querySelector?.(activeSelector) : null;
-    if (active) moveTo(active, { mode: 'active' });
+    if (active && !isExcluded(active)) moveTo(active, { mode: 'active' });
     else hide();
   };
 
-  const onEnter = (e) => { const item = matchItem(e.target); if (item) moveTo(item); };
+  const onEnter = (e) => {
+    if (isExcluded(e.target)) { hide(); return; }
+    const item = matchItem(e.target);
+    if (!item) return;
+    if (isExcluded(item)) { hide(); return; }
+    moveTo(item);
+  };
   const onFocusOut = (e) => {
     if (!hideOnLeave) return;
     if (e.relatedTarget && typeof container.contains === 'function' && container.contains(e.relatedTarget)) return;
@@ -142,10 +239,35 @@ export function bindGlideHighlight(container, {
   for (const [type, fn] of listeners) container.addEventListener?.(type, fn);
   ensureLayer();
 
+  if (typeof ResizeObserver === 'function') {
+    ro = new ResizeObserver(() => {
+      if (destroyed) return;
+      if (!visible && !activeSelector) return;
+      if (isResizing()) {
+        dirty = true;
+        deferGlideFlush(flushResize);
+        return;
+      }
+      if (visible && lastItem && (typeof container.contains !== 'function' || container.contains(lastItem)) && !isExcluded(lastItem)) {
+        moveTo(lastItem, { instant: true, mode: lastMode });
+      } else if (activeSelector) {
+        sync({ instant: true });
+      }
+    });
+    try { ro.observe(container); } catch { ro = null; }
+  }
+
   const destroy = () => {
     if (destroyed) return;
     destroyed = true;
     cancelRaf();
+    dirty = false;
+    pendingItem = pendingOpts = pendingSyncOpts = null;
+    dirtyGlideControllers.delete(flushResize);
+    if (ro) {
+      try { ro.disconnect(); } catch { /* ignore */ }
+      ro = null;
+    }
     for (const [type, fn] of listeners) container.removeEventListener?.(type, fn);
     layer?.remove?.();
     layer = null; visible = false; lastItem = null;

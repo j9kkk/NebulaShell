@@ -2,21 +2,46 @@
 // 统一回滚出口 dismissSettings;快捷键见 settings/keymap-ui.js,终端主题/字体见
 // settings/term-theme.js / term-font.js / term-draft.js。
 import { $, api, closeModal, state, toast } from './core.js';
+import { bindGlideHighlight } from './core/glide.js';
+import { isSurfaceOpen } from './core/motion.js';
 import { closeAiSettings, openAiSettings } from './ai.js';
 import { closeCloudForm, refreshCloudAccounts } from './cloud.js';
 import { invalidateKeymapCache } from './keymap.js';
 import { fitAllVisible, scheduleResizeSync, visibleSessions } from './terminal.js';
-import { DEFAULT_TERM_FONT_SIZE, applyTheme, clampTermFontSize } from './theme.js';
+import { DEFAULT_TERM_FONT_SIZE, applyTheme as applyThemeNow, clampTermFontSize, isThemePreviewActive } from './theme.js';
 import { openCastPlayer } from './cast-player.js';
 import { bindKeymapUI, configureKeymapUI, renderKeymapTable, resetKeyDraft, saveKeybindings } from './settings/keymap-ui.js';
 import { cloneTheme, draftFontFamily, markGeneralDirty, markTermDirty, resetTermDraft, savedTerminal, termDraft } from './settings/term-draft.js';
-import { applySavedTermFont, applyTermFont, bindTermFontUI, renderFontControls } from './settings/term-font.js';
+import { applySavedTermFont, applyTermFont, bindTermFontUI, renderFontControls, resetFontPreviewDirty } from './settings/term-font.js';
 import { bindTermThemeUI, closeTermSubdrawers, renderAppearance, renderCustomThemes, renderPresetGrid, renderPreview } from './settings/term-theme.js';
 
 export const SETTINGS_SECTIONS = ['general', 'terminal', 'ai', 'cloud', 'log', 'keys'];
 
-export const settingsOpen = () => !$('#modal-settings').classList.contains('hidden');
+let settingsNavGlide = null;
+function ensureSettingsNavGlide() {
+  const nav = document.querySelector?.('#modal-settings .settings-nav') || $('.settings-nav');
+  if (!nav) return null;
+  settingsNavGlide = bindGlideHighlight(nav, {
+    itemSelector: '.settings-tab',
+    activeSelector: '.settings-tab[aria-selected="true"]',
+  });
+  return settingsNavGlide;
+}
+
+export const settingsOpen = () => isSurfaceOpen($('#modal-settings'));
 export const settingsSection = () => document.querySelector('#modal-settings .settings-tab[aria-selected="true"]')?.dataset.section || '';
+
+function hasThemePreviewDrift(expectedTheme) {
+  if (isThemePreviewActive()) return true;
+  const current = typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : '';
+  return !!current && current !== expectedTheme;
+}
+
+function applyTheme(themeKey, { force = false } = {}) {
+  const target = themeKey || 'nebula';
+  if (!force && !hasThemePreviewDrift(target)) return target;
+  return applyThemeNow(target);
+}
 
 /// 设置页关闭/取消的统一回滚:把主题草稿丢弃,按已保存设置重放外观与终端配色。
 /// 未保存的预设、自定义主题、导入结果、字体改动全部随之消失(不写 state)。
@@ -59,6 +84,7 @@ function fillTermSettings() {
   if (suggest) suggest.checked = t.inlineSuggest !== false; // 缺省开
   // 主题部分:草稿从已保存设置重建,再一次性渲染(外观/字体/预设/自定义/预览)
   resetTermDraft();
+  resetFontPreviewDirty();
   closeTermSubdrawers();
   renderAppearance();
   renderFontControls();
@@ -103,6 +129,7 @@ function showSection(section, { focus = false } = {}) {
     if (on && focus) tab.focus();
   }
   for (const sec of document.querySelectorAll('#modal-settings .settings-sec')) sec.classList.toggle('hidden', sec.dataset.section !== target);
+  ensureSettingsNavGlide()?.sync();
   if (target === 'cloud') {
     closeCloudForm();
     refreshCloudAccounts();
@@ -130,10 +157,12 @@ export function openSettings(section = 'terminal') {
   if (!wasOpen) {
     const sec = $('#settings-sec-' + target);
     if (sec) sec.scrollTop = 0;
+    ensureSettingsNavGlide()?.sync({ instant: true });
   }
 }
 
 export function bindSettings() {
+  ensureSettingsNavGlide();
   const tabs = [...document.querySelectorAll('#modal-settings .settings-tab')];
   for (const tab of tabs) {
     tab.addEventListener('click', () => showSection(tab.dataset.section));
@@ -207,7 +236,7 @@ export async function saveTermSettings() {
   // 全部即时应用:applyTheme 同步顶层 HTML data-theme 与所有终端实例配色;
   // 回滚行数改 options 后 xterm 内部会触发一次 resize 并按新上限裁剪缓冲区(旧行随之释放),无需重建终端。
   const ts = (state.settings && state.settings.terminal) || {};
-  applyTheme(ts.theme || 'nebula');
+  applyTheme(ts.theme || 'nebula', { force: true });
   const savedFontSize = clampTermFontSize(ts.fontSize, DEFAULT_TERM_FONT_SIZE);
   const scrollback = Number(ts.scrollback) || 2000;
   for (const s of state.sessions.values()) {
@@ -216,8 +245,9 @@ export async function saveTermSettings() {
       s.term.options.scrollback = scrollback;
     } catch { /* ignore */ }
   }
-  // 字体族改动会改变字符宽度,必须重算几何并同步远端 PTY
+  // 字体族改动会改变字符宽度,必须重算几何并同步远端 PTY;保存成功后清空预览脏标
   applyTermFont();
+  resetFontPreviewDirty();
   // 字号变化会改变字符网格,需重算几何并同步远端 PTY(只对本标签已挂载的会话)
   for (const s of visibleSessions()) {
     try { s.fit.fit(); } catch { /* ignore */ }
@@ -241,7 +271,7 @@ export async function saveGeneralSettings() {
   try {
     state.settings = await api('settings:save', patch);
     dismissSettings(); // 关窗口,同时回滚未保存的终端草稿并丢弃其它分区草稿
-    applyTheme((state.settings.terminal && state.settings.terminal.theme) || 'nebula');
+    applyTheme((state.settings.terminal && state.settings.terminal.theme) || 'nebula', { force: true });
     toast('常规设置已保存', 'success');
   } catch (e) {
     toast(e?.message || '保存失败', 'error');

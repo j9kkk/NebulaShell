@@ -3,6 +3,7 @@ import { openModelConfigModal } from './models-config.js';
 import { aiRequest } from './request.js';
 import { aiBridge } from './bridge.js';
 import { $, api, closeModal, openModal, state, toast } from '../core.js';
+import { bindGlideHighlight } from '../core/glide.js';
 import { icon } from '../../shared/icons.js';
 import { formatTokenCount, normModel } from '../../shared/ai-context-reasoning.js';
 
@@ -209,6 +210,17 @@ let pickerFocus = '';
 
 let pickerFilter = '';
 
+let pickerGlide = null;
+function ensurePickerGlide(box = $('#model-picker-list')) {
+  if (!box) return null;
+  pickerGlide = bindGlideHighlight(box, {
+    itemSelector: '.picker-item',
+    activeSelector: '.picker-item.active',
+    insetX: 4,
+  });
+  return pickerGlide;
+}
+
 
 function pickerMatches() {
   const kw = pickerFilter.trim().toLowerCase();
@@ -230,6 +242,7 @@ function pickerMatches() {
 function renderModelPickerList() {
   const box = $('#model-picker-list');
   const list = pickerMatches();
+  pickerGlide?.hide();
   box.innerHTML = '';
   if (!list.length) {
     const em = document.createElement('div');
@@ -278,6 +291,9 @@ function renderModelPickerList() {
     act.classList.add('focus');
     act.scrollIntoView({ block: 'nearest' });
   }
+  const glide = ensurePickerGlide(box);
+  if (!list.length) glide?.hide();
+  else glide?.sync();
   updateModelPickerCount();
 }
 
@@ -328,6 +344,7 @@ export function openModelPicker() {
   $('#model-picker-search').value = '';
   renderModelPickerList();
   openModal('#modal-model-picker');
+  ensurePickerGlide($('#model-picker-list'))?.sync({ instant: true });
   $('#model-picker-search').focus();
 }
 

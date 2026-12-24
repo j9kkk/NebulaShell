@@ -1,7 +1,7 @@
 // 通用右键/下拉菜单：行渲染、键盘导航、子菜单、筛选与锚定。
 import { $, toast } from './base.js';
 import { bindGlideHighlight } from './glide.js';
-import { cancelExitTransition, runExitTransition } from './motion.js';
+import { cancelExitTransition, isSurfaceOpen, runExitTransition } from './motion.js';
 import { topModal } from './modal-registry.js';
 import { closeAllOverlays, overlaysContaining } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
@@ -33,7 +33,7 @@ export const isMenuItemDisabled = (item) => !!item && (item.disabled || item.get
 /// 加出 .menu-reason、过滤重建行导致高度变化时向上生长,不允许向下撑开盖住
 /// 锚点下方的状态栏或溢出视口下缘。
 function reflowAnchoredMenu(menu) {
-  if (!menu || menu.classList.contains('hidden')) return;
+  if (!isSurfaceOpen(menu)) return;
   if (typeof menu._anchorBottom !== 'number') return;
   menu.style.top = `${Math.max(8, Math.round(menu._anchorBottom - menu.offsetHeight))}px`;
 }
@@ -70,7 +70,7 @@ function menuSurfaceRows(menu) {
 export function bindMenuKeyboard(menu, close, back = null) {
   menu.setAttribute('role', 'menu');
   document.addEventListener('keydown', (event) => {
-    if (menu.classList.contains('hidden') || menu._closing || !menu.isConnected) return;
+    if (!isSurfaceOpen(menu)) return;
     const active = document.activeElement;
     if (active && active !== document.body && !menu.contains(active)) return;
     // 过滤框里的按键归输入框自己:Home/End 是移光标,↑/↓/Enter/Esc 由 buildFilterBar
@@ -161,7 +161,7 @@ export function closeCtxMenu(restore = true, immediate = false) {
   const m = $('#ctx-menu');
   const inSub = !!$('#ctx-sub')?.contains?.(document.activeElement);
   closeCtxSubmenu(false, immediate);
-  if (!m || m._closing || m.classList.contains('hidden')) {
+  if (!isSurfaceOpen(m)) {
     if (immediate && m?._closing) { cancelExitTransition(m); m._closing = false; m.classList.add('hidden'); }
     return;
   }
@@ -201,7 +201,7 @@ function ctxSubEl() {
 
 export function closeCtxSubmenu(restore = true, immediate = false) {
   const sub = $('#ctx-sub');
-  if (!sub || sub._closing || sub.classList.contains('hidden')) {
+  if (!isSurfaceOpen(sub)) {
     if (immediate && sub?._closing) { cancelExitTransition(sub); sub._closing = false; sub.classList.add('hidden'); }
     return;
   }
@@ -420,7 +420,7 @@ function menuRowWithAction(btn, it, menu) {
     Promise.resolve()
       .then(() => it.action.run?.())
       .then((nextItems) => {
-        if (menu.classList.contains('hidden')) return;
+        if (!isSurfaceOpen(menu)) return;
         if (Array.isArray(nextItems) && nextItems.length) {
           menu._menuItems = nextItems;
           menu._menuHasChecks = nextItems.some((x) => x && !isMenuSeparator(x) && x.checked !== undefined);

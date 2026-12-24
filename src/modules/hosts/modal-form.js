@@ -1,5 +1,7 @@
 // 主机编辑弹窗表单字段:协议卡/认证方式、标签、密钥显隐与跳板链。
 import { $, api, state, toast } from '../core.js';
+import { bindGlideHighlight } from '../core/glide.js';
+import { bindSmoothDetails, cancelExitTransition, runExitTransition } from '../core/motion.js';
 import { closeOverlay, openOverlay } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
@@ -13,6 +15,48 @@ import { clearHostFormErrors } from './modal-errors.js';
 export const MASKED_SECRET = '••••••••';
 export function secretMask(len = 8) {
   return '•'.repeat(Math.max(1, len || 8));
+}
+
+let tagMenuGlide = null;
+let jumpMenuGlide = null;
+
+function ensureTagMenuGlide(menu = $('#host-tags-menu')) {
+  if (!menu) return null;
+  tagMenuGlide = bindGlideHighlight(menu, {
+    itemSelector: '.tag-menu-item, .tag-menu-add-new',
+    insetX: 4,
+  });
+  return tagMenuGlide;
+}
+
+function ensureJumpMenuGlide(menu = $('#host-jump-menu')) {
+  if (!menu) return null;
+  jumpMenuGlide = bindGlideHighlight(menu, {
+    itemSelector: '.jump-menu-item',
+    insetX: 4,
+  });
+  return jumpMenuGlide;
+}
+
+function setMenuPopDown(menu) {
+  if (!menu) return;
+  if (menu.dataset) menu.dataset.motion = 'pop-down';
+  else menu.setAttribute?.('data-motion', 'pop-down');
+}
+
+function hideMenuWithMotion(menu, glide) {
+  glide?.hide();
+  if (!menu || menu.classList?.contains('hidden')) return;
+  runExitTransition(menu, 'is-closing', () => {
+    menu.classList?.add('hidden');
+  }, { targets: [menu] });
+}
+
+export function bindHostAccordions() {
+  for (const id of ['acc-meta', 'acc-advanced']) {
+    const details = $('#' + id);
+    if (details) bindSmoothDetails(details)?.sync();
+  }
 }
 
 export function syncProtocolCards(val) {
@@ -32,6 +76,7 @@ export function syncProtocolCards(val) {
 }
 
 export function toggleProtocolRows() {
+  bindHostAccordions();
   const protocol = normalizeProtocol($('#host-protocol')?.value);
   const isSsh = protocol === 'ssh';
   const isRdp = protocol === 'rdp';
@@ -221,6 +266,7 @@ export function renderTagMenu(query = '') {
     empty.className = 'tag-menu-empty';
     empty.textContent = '暂无历史标签，可输入新标签按回车创建';
     menu.appendChild(empty);
+    ensureTagMenuGlide(menu)?.hide();
   } else {
     for (const t of filtered) {
       const isSelected = hostForm.tags.includes(t);
@@ -260,19 +306,22 @@ export function renderTagMenu(query = '') {
       });
       menu.appendChild(addRow);
     }
+    ensureTagMenuGlide(menu)?.sync();
   }
 }
 
 export function toggleTagMenu(open) {
   const menu = $('#host-tags-menu');
   if (!menu) return;
-  const shouldOpen = open !== undefined ? open : menu.classList.contains('hidden');
+  setMenuPopDown(menu);
+  const shouldOpen = open !== undefined ? open : (menu.classList.contains('hidden') || menu.classList.contains('is-closing'));
   if (!shouldOpen) {
-    menu.classList.add('hidden');
+    hideMenuWithMotion(menu, tagMenuGlide);
     closeOverlay('host-tags-menu');
     return;
   }
   const currentQuery = $('#host-tag-input')?.value || '';
+  cancelExitTransition(menu, 'is-closing');
   renderTagMenu(currentQuery);
   menu.classList.remove('hidden');
   openOverlay({
@@ -283,7 +332,7 @@ export function toggleTagMenu(open) {
     triggers: () => [$('#host-tags-box')].filter(Boolean),
     closeOnResize: false,
     close: ({ focusTrigger } = {}) => {
-      menu.classList.add('hidden');
+      hideMenuWithMotion(menu, tagMenuGlide);
       if (focusTrigger) $('#host-tag-input')?.focus?.();
     },
   });
@@ -430,20 +479,23 @@ export function renderJumpChips() {
 export function toggleJumpMenu(open) {
   const menu = $('#host-jump-menu');
   if (!menu) return;
-  const shouldOpen = open !== undefined ? open : menu.classList.contains('hidden');
+  setMenuPopDown(menu);
+  const shouldOpen = open !== undefined ? open : (menu.classList.contains('hidden') || menu.classList.contains('is-closing'));
   if (!shouldOpen) {
-    menu.classList.add('hidden');
+    hideMenuWithMotion(menu, jumpMenuGlide);
     closeOverlay('host-jump-menu');
     return;
   }
   const hostId = $('#host-id').value;
   const candidates = state.hosts.filter((h) => (!hostId || h.id !== hostId) && !hostForm.jumpIds.includes(h.id));
+  cancelExitTransition(menu, 'is-closing');
   menu.innerHTML = '';
   if (!candidates.length) {
     const empty = document.createElement('div');
     empty.className = 'jump-menu-empty';
     empty.textContent = state.hosts.length <= 1 ? '暂无可用的其他主机作为跳板' : '所有其他主机已在跳板链中';
     menu.appendChild(empty);
+    ensureJumpMenuGlide(menu)?.hide();
   } else {
     for (const h of candidates) {
       const item = document.createElement('div');
@@ -456,6 +508,7 @@ export function toggleJumpMenu(open) {
       });
       menu.appendChild(item);
     }
+    ensureJumpMenuGlide(menu)?.sync();
   }
   menu.classList.remove('hidden');
   openOverlay({
@@ -466,7 +519,7 @@ export function toggleJumpMenu(open) {
     triggers: () => [$('#host-jump-box')].filter(Boolean),
     closeOnResize: false,
     close: ({ focusTrigger } = {}) => {
-      menu.classList.add('hidden');
+      hideMenuWithMotion(menu, jumpMenuGlide);
       if (focusTrigger) $('#btn-host-add-jump')?.focus?.();
     },
   });

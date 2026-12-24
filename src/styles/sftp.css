@@ -58,8 +58,15 @@
 .file-head .f-perm { flex: none; width: 96px; text-align: left; }
 .file-head .f-size { flex: none; width: 64px; text-align: right; }
 .file-head .f-ctime, .file-head .f-mtime { flex: none; width: 84px; text-align: right; font-variant-numeric: tabular-nums; }
-.file-row { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: var(--fs-md); cursor: pointer; color: var(--text); }
-.file-row:hover { background: var(--hover-bg); }
+.file-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: var(--fs-md);
+  cursor: pointer; color: var(--text);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+}
+.file-row:hover {
+  background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 .file-row.selected { background: var(--active-bg); }
 .file-row .f-ic { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; color: var(--accent2); }
 .file-row .f-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -110,7 +117,13 @@
 .bm-row .bm-name { flex: 0 0 150px; width: 150px; height: var(--ctl-h); padding: 0 8px; font-size: var(--fs-sm); }
 .bm-row .bm-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-sm); font-family: var(--font-mono); }
 .bm-row .btn.icon { flex: none; }
-.bm-row .bm-del:not(:disabled):hover { color: var(--danger); border-color: var(--danger); }
+.bm-row .bm-del {
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.bm-row .bm-del:not(:disabled):hover {
+  color: var(--danger); border-color: var(--danger);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 /* 窄窗格:低频按钮收进 ⋯,按钮与间距收紧;文件分屏最小宽度 300px(paneMinSize)
    时控件仍不出界、不重叠 */
 .term-pane.file-pane { container-type: inline-size; }

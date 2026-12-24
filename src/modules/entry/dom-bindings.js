@@ -1,5 +1,6 @@
 // 入口:DOM 事件绑定(云表单/设置/AI 面板/上下文弹层/终端搜索/尺寸观察器)。
 import { $, api, askPrompt, closeModal, setModalDismissHandler, state, toast } from '../core.js';
+import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { closeAllOverlays } from '../overlay-manager.js';
 import { refreshCommandStates } from '../commands.js';
 import { bindWorkspaceResizeObserver, closeTermSearch, doTermSearch } from '../terminal.js';
@@ -492,6 +493,12 @@ export function bindDomEvents() {
   // AI 面板宽度变化时重算"模型名是否被截断",它决定档位标签能否显示
   // (面板可被拖拽调宽,固定断点猜不准)
   const aiPanelRo = new ResizeObserver(() => {
+    if (isLayoutResizing()) {
+      clearTimeout(effortBadgeTimer);
+      effortBadgeTimer = null;
+      scheduleAfterResize(renderModelSwitch);
+      return;
+    }
     // 拖拽时每帧都触发,节流到停顿后判定,避免每帧强制同步布局
     clearTimeout(effortBadgeTimer);
     effortBadgeTimer = setTimeout(renderModelSwitch, 120);

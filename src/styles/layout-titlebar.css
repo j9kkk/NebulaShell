@@ -43,19 +43,26 @@ body.is-fullscreen .tb-traffic { display: none; }
   height: 28px; padding: 0 12px 0 6px;
   border: none; border-radius: var(--radius-sm); background: none;
   color: var(--text); font-family: inherit; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-out-expo);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .tb-brand-btn:hover,
-.tb-brand-btn[aria-expanded="true"] { background: var(--surface-hover); }
+.tb-brand-btn[aria-expanded="true"] {
+  background: var(--surface-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.tb-brand-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .tb-brand-btn:disabled { opacity: 0.45; cursor: default; }
 .tb-brand-btn .tb-menu-caret {
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--muted);
-  transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
+  transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-in-out);
 }
 .tb-brand-btn .tb-menu-caret svg { width: 13px; height: 13px; }
 .tb-brand-btn:hover .tb-menu-caret,
-.tb-brand-btn[aria-expanded="true"] .tb-menu-caret { color: var(--text); }
+.tb-brand-btn[aria-expanded="true"] .tb-menu-caret {
+  color: var(--text);
+  transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 .tb-brand-btn[aria-expanded="true"] .tb-menu-caret { transform: rotate(180deg); }
 /* 有未忽略的新版本:仅在既有 Logo 菜单钮右上角叠 6px 提示点(不新增按钮/占位槽)。
    几何:top 6px / right 5px → 完全收在 8px 圆角内,与 logo、下拉箭头零重叠。 */
@@ -74,9 +81,17 @@ body.is-fullscreen #win-controls { display: none; }
   width: 46px; border: none; background: none; cursor: pointer;
   color: var(--muted); display: flex; align-items: center; justify-content: center;
   padding: 0; border-radius: 0;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.win-ctl:hover { background: var(--border); color: var(--text); }
-.win-ctl-close:hover { background: var(--danger); color: var(--text-on-accent); }
+.win-ctl:hover {
+  background: var(--border); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.win-ctl:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
+.win-ctl-close:hover {
+  background: var(--danger); color: var(--text-on-accent);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 
 #term-stack { flex: 1; position: relative; background: var(--bg); min-height: 0; }
 .term-pane { position: absolute; inset: 0; padding: 6px 2px 2px 8px; display: none; }

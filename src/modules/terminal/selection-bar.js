@@ -1,7 +1,17 @@
 // 终端选区上下文动作胶囊条（B4）：SVG 同心胶囊动作条 + 复制态 WAAPI 宽度形变 + 视口钳制/翻转。
 import * as core from '../core.js';
+import { cancelExitTransition, runExitTransition } from '../core/motion.js';
 import { icon } from '../../shared/icons.js';
 import { hub } from './hub.js';
+
+const runExit = (el, done) => {
+  const fn = typeof core.runExitTransition === 'function' ? core.runExitTransition : runExitTransition;
+  fn(el, 'is-closing', done, { targets: [el] });
+};
+const cancelExit = (el) => {
+  const fn = typeof core.cancelExitTransition === 'function' ? core.cancelExitTransition : cancelExitTransition;
+  fn(el, 'is-closing');
+};
 
 const COPY_FEEDBACK_MS = 900, PAD = 8;
 const MORPH_OPTS = { duration: 240, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' };
@@ -77,6 +87,7 @@ export function explainBubbleEl() {
   if (explainBubble) return explainBubble;
   const el = document.createElement('div');
   el.id = 'ai-explain-bubble'; el.className = 'ai-explain-bubble';
+  el.setAttribute('data-motion', 'pop-up');
   el.setAttribute('role', 'toolbar'); el.setAttribute('aria-label', '终端选区操作');
   const specs = [
     ['explain', icon('sparkles', { size: 13 }), '解释', '解释选中内容'],
@@ -125,8 +136,21 @@ export function explainBubbleEl() {
 
 export function hideExplainBubble() {
   clearCopyState();
-  if (explainBubble) explainBubble.classList.remove('show');
   explainBubbleFor = null;
+  if (!explainBubble) return;
+  const el = explainBubble;
+  if (!el.classList?.contains('show')) {
+    cancelExit(el);
+    el._closing = false;
+    return;
+  }
+  if (el._closing) return;
+  el._closing = true;
+  runExit(el, () => {
+    if (explainBubbleFor) return;
+    el._closing = false;
+    el.classList?.remove('show');
+  });
 }
 
 export function bindSelectionExplain(session) {
@@ -149,6 +173,8 @@ export function bindSelectionExplain(session) {
     } catch { /* 内部 API 不可用：不弹工具条 */ }
     if (!ok) { if (explainBubbleFor === session) hideExplainBubble(); return; }
     const bubble = explainBubbleEl();
+    cancelExit(bubble);
+    bubble._closing = false;
     if (!fromScroll || explainBubbleFor !== session) clearCopyState();
     explainBubbleFor = session; bubble.classList.add('show');
     positionBubble(bubble, x, y, cellH);

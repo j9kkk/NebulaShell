@@ -18,8 +18,20 @@
   flex: none; height: 20px; padding: 0 6px; display: inline-flex; align-items: center; gap: 4px;
   border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent;
   color: var(--muted); font: inherit; font-size: var(--fs-xs); cursor: pointer; white-space: nowrap;
+  transition:
+    border-color var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    background var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-step-copy-btn:hover { border-color: var(--accent); color: var(--text); }
+.ai-step-copy-btn:hover {
+  border-color: var(--accent); color: var(--text);
+  transition:
+    border-color var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
 .ai-step-copy-btn.copied { border-color: var(--ok-color); color: var(--ok-color); }
 .ai-step-detail-prose {
   font-size: var(--fs-sm); line-height: 1.55; color: var(--text);
@@ -78,8 +90,12 @@
 textarea.ai-confirm-cmd {
   display: block; box-sizing: border-box; width: 100%; min-height: 34px;
   border: 1px solid transparent; resize: none;
+  transition: border-color var(--dur-2) var(--ease-in-out);
 }
-textarea.ai-confirm-cmd:hover { border-color: var(--border); }
+textarea.ai-confirm-cmd:hover {
+  border-color: var(--border);
+  transition: border-color var(--dur-1) var(--ease-out-expo);
+}
 /* 批量确认卡的命令框只读（同一命令多机执行）：不给悬停描边，光标也说明不可编辑。 */
 textarea.ai-confirm-cmd[readonly] { cursor: default; }
 textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
@@ -89,8 +105,22 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .ai-confirm-actions .btn { --ctl-h: 26px; padding: 0 10px; font-size: var(--fs-sm); }
 /* 图标靠左:图标不参与收缩,与文字之间的间距用 .btn 自带的 6px gap */
 .ai-confirm-actions .btn > svg { flex: none; }
-.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
-.btn.ghost:hover { color: var(--text); border-color: var(--border); }
+.btn.ghost {
+  background: transparent; border-color: transparent; color: var(--muted);
+  transition:
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    background var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.btn.ghost:hover {
+  color: var(--text); border-color: var(--border);
+  transition:
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
 .ai-confirm-input {
   box-sizing: border-box; width: 100%; padding: 5px 8px;
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--text);
@@ -253,9 +283,12 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   background: transparent; border: 0; border-radius: var(--radius-xs);
   color: var(--muted); font: inherit; font-size: var(--fs-sm); font-weight: 400; line-height: 1.4;
   cursor: pointer; user-select: none; white-space: nowrap;
-  transition: color var(--dur-fast) var(--ease);
+  transition: color var(--dur-2) var(--ease-in-out);
 }
-.ai-turn-fold-head:hover { color: var(--text); }
+.ai-turn-fold-head:hover {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo);
+}
 .ai-turn-fold-label { flex: none; white-space: nowrap; }
 .ai-turn-fold-fail { flex: none; color: var(--danger); font-weight: 500; white-space: nowrap; }
 .ai-turn-fold-chev {

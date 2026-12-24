@@ -2,6 +2,7 @@
 import { $ } from './base.js';
 import { closeCtxMenu, showCtxMenu } from './ctx-menu.js';
 import { openExternalLink } from './modal-dialogs.js';
+import { isSurfaceOpen } from './motion.js';
 
 export function bindMenuButton(button, items, opts = {}) {
   button.setAttribute('aria-haspopup', 'menu');
@@ -16,7 +17,7 @@ export function bindMenuButton(button, items, opts = {}) {
   button.addEventListener('mousedown', (event) => {
     if (opts.stopPropagation) event.stopPropagation();
     const menu = $('#ctx-menu');
-    const isOpen = !!menu && !menu.classList.contains('hidden') && menu._trigger === button;
+    const isOpen = isSurfaceOpen(menu) && menu._trigger === button;
     const justClosed = !!menu && menu._closedTrigger === button && performance.now() - (menu._closedAt || 0) < 300;
     if (!isOpen && !justClosed) opener = captureOpener() ?? null;
   });
@@ -40,14 +41,14 @@ export function bindMenuButton(button, items, opts = {}) {
       if (opts.preferTerminalFocus) opener?.focus?.();
       return;
     }
-    if (menu && !menu.classList.contains('hidden') && menu._trigger === button) { closeCtxMenu(); return; }
+    if (isSurfaceOpen(menu) && menu._trigger === button) { closeCtxMenu(); return; }
     if (opts.preferTerminalFocus && (!opener || !opener.isConnected)) opener = captureOpener();
     const back = returnTarget();
     const r = button.getBoundingClientRect();
     showCtxMenu(opts.alignRight ? r.right : r.left, r.bottom + 4, items(), {
       trigger: button, label: opts.label, returnFocus: back, emptyText: opts.emptyText,
     });
-    if (!menu || menu.classList.contains('hidden') || menu._trigger !== button) return;
+    if (!isSurfaceOpen(menu) || menu._trigger !== button) return;
     // 用 offsetHeight/offsetWidth(布局尺寸)而非 getBoundingClientRect:菜单弹出时挂着
     // pop-in 动画(scale 0.98 + translateY(-6px)),首帧 rect 会被 transform 缩小/上移,
     // 拿它算翻转与右对齐会偏几个 px(实测底边只抬高 1.6px、右缘越出按钮 5px)。
@@ -77,7 +78,7 @@ export function bindMenuButton(button, items, opts = {}) {
     event.preventDefault();
     if (opts.preferTerminalFocus) {
       const menu = $('#ctx-menu');
-      if (!menu || menu.classList.contains('hidden') || menu._trigger !== button) opener = captureOpener();
+      if (!isSurfaceOpen(menu) || menu._trigger !== button) opener = captureOpener();
     }
     open();
   });
@@ -90,7 +91,7 @@ export function bindCtxMenuDismiss() {
   bindCtxMenuDismiss._bound = true;
   window.addEventListener('mousedown', (e) => {
     const menu = $('#ctx-menu');
-    if (!menu || menu.classList.contains('hidden') || e.target.closest('#ctx-menu, #ctx-sub')) return;
+    if (!isSurfaceOpen(menu) || e.target.closest('#ctx-menu, #ctx-sub')) return;
     const trigger = menu._trigger;
     closeCtxMenu(false);
     // 只有按下引起的关闭才记下:紧随其后落在同一按钮上的 click 是"收起",不再打开。

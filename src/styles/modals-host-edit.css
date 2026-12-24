@@ -40,13 +40,18 @@
   color: var(--muted);
   cursor: pointer;
   text-align: center;
-  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo),
-    color var(--dur-2) var(--ease-out-expo);
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 #modal-host .proto-card:hover {
   border-color: var(--border-hover);
   color: var(--text);
   background: var(--surface-hover-weak);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+#modal-host .proto-card:active:not(:disabled) {
+  transform: scale(var(--press-scale-card));
 }
 #modal-host .proto-card.active {
   background: var(--active-bg);
@@ -259,8 +264,9 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg);
+  transition: border-color var(--dur-2) var(--ease-in-out);
 }
-#modal-host .host-accordion[open] { border-color: var(--border-hover); }
+#modal-host .host-accordion[open]:not([data-closing="true"]) { border-color: var(--border-hover); }
 #modal-host .host-accordion-sum {
   list-style: none;
   display: flex;
@@ -274,11 +280,14 @@
   font-size: var(--fs-md);
   font-weight: 500;
   border-radius: var(--radius-sm);
-  transition: background var(--dur-2) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out);
 }
 #modal-host .host-accordion-sum::-webkit-details-marker { display: none; }
-#modal-host .host-accordion-sum:hover { background: var(--surface-hover-weak); }
-#modal-host .host-accordion[open] > .host-accordion-sum {
+#modal-host .host-accordion-sum:hover {
+  background: var(--surface-hover-weak);
+  transition: background var(--dur-1) var(--ease-out-expo);
+}
+#modal-host .host-accordion[open]:not([data-closing="true"]) > .host-accordion-sum {
   border-bottom: 1px solid var(--border-subtle);
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
@@ -322,9 +331,9 @@
   display: inline-flex;
   color: var(--muted);
   flex: none;
-  transition: transform var(--dur-2) var(--ease-out-expo);
+  transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
 }
-#modal-host .host-accordion[open] .host-acc-chev {
+#modal-host .host-accordion[open]:not([data-closing="true"]) .host-acc-chev {
   transform: rotate(90deg);
   color: var(--text);
 }
@@ -353,7 +362,10 @@
   font-size: var(--fs-xs);
   color: var(--muted);
 }
-.secret-input-wrap .btn-reveal-secret:hover { color: var(--text); background: var(--hover-bg); }
+.secret-input-wrap .btn-reveal-secret:hover {
+  color: var(--text); background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 /* 已保存密钥提示与显隐/清除按钮共用可收缩的控件行。 */
 .secret-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .secret-control { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }

@@ -37,8 +37,8 @@ class EventTargetStub {
     this.listeners.set(type, list.filter((x) => x !== fn));
   }
   dispatch(type, ev = {}) {
-    ev.type ||= type;
-    ev.target ||= this;
+    if (!ev.type) ev.type = type;
+    try { if (!ev.target) ev.target = this; } catch { /* native Event target getter */ }
     for (const fn of [...(this.listeners.get(type) || [])]) fn(ev);
   }
 }
@@ -261,8 +261,11 @@ async function createEnv({ reducedMotion = false, withRaf = true, withResizeObse
     document,
     window,
     core: cache.get('../src/modules/core.js').namespace,
+    motion: cache.get('../src/modules/core/motion.js').namespace,
     popover: cache.get('../src/modules/popover.js').namespace,
     overlay: cache.get('../src/modules/overlay-manager.js').namespace,
+    timers,
+    rafQueue,
     setReducedMotion: (v) => { isReduced = !!v; },
     flushRaf: () => {
       const pending = rafQueue.splice(0);
@@ -481,7 +484,7 @@ test('runExitTransition: VM 同步回落、减弱动态同步回落、真实动�
   await flushMicrotasks();
   assert.equal(done4, 0, '已取消的退场回调绝不得执行');
 
-  // 5) 兜底超时：动画永不 resolve 时由 260ms 安全超时收口
+  // 5) 兜底超时：动画永不 resolve 时由 160ms 安全超时收口
   const el5 = document.createElement('div');
   el5.getAnimations = () => [{ playState: 'running', finished: new Promise(() => {}) }];
   let done5 = 0;
@@ -623,4 +626,266 @@ test('集成：modal 与 popover 在有运行中退场动画时延迟隐藏，�
   assert.equal(toasts.children.length, 0, 'VM 环境下点击 toast action 必须同步移除');
   await flushMicrotasks();
   assert.equal(actionRan, 1);
+});
+
+test('bindGlideHighlight: excludeSelector 屏蔽编辑行、body.resizing 延迟刷新与 ResizeObserver 联动', async () => {
+  const { document, core, rafQueue, flushRaf, resizeObservers } = await createEnv({ withRaf: true, withResizeObserver: true });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+
+  const row1 = document.createElement('div');
+  row1.className = 'row';
+  row1.offsetTop = 8; row1.offsetHeight = 32; row1.offsetParent = host;
+  const rowEdit = document.createElement('div');
+  rowEdit.className = 'row editing';
+  rowEdit.offsetTop = 44; rowEdit.offsetHeight = 32; rowEdit.offsetParent = host;
+  const editInput = document.createElement('input');
+  rowEdit.appendChild(editInput);
+  host.appendChild(row1);
+  host.appendChild(rowEdit);
+
+  const ctrl = core.bindGlideHighlight(host, {
+    itemSelector: '.row',
+    excludeSelector: '.editing',
+  });
+  const layer = host.querySelector('.nb-glide-layer');
+  assert.equal(resizeObservers.length, 1, 'bindGlideHighlight 应注册 ResizeObserver');
+
+  // 悬停正常行显示滑块
+  host.dispatch('pointerover', { target: row1 });
+  flushRaf();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '8px');
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '1');
+
+  // 悬停/聚焦 .editing 行或其内部输入框立即隐藏滑块
+  host.dispatch('pointerover', { target: editInput });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0');
+  host.dispatch('focusin', { target: rowEdit });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0');
+  ctrl.moveTo(rowEdit);
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0');
+
+  // 回到正常行恢复，ResizeObserver 尺寸变化自动复算
+  host.dispatch('pointerover', { target: row1 });
+  flushRaf();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '8px');
+  row1.offsetTop = 14;
+  row1.offsetHeight = 36;
+  resizeObservers[0].cb();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '14px');
+  assert.equal(layer.style.getPropertyValue('--glide-h'), '36px');
+
+  // body.resizing 期间跳过量测与样式写入，nebula:resize-end 后单次 rAF 刷回
+  document.body.classList.add('resizing');
+  row1.offsetTop = 24;
+  row1.offsetHeight = 40;
+  resizeObservers[0].cb();
+  resizeObservers[0].cb();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '14px', 'resizing 期间不得更新 --glide-y');
+  assert.equal(rafQueue.length, 0, 'resizing 期间不得排队 rAF');
+
+  document.body.classList.remove('resizing');
+  document.dispatchEvent(new Event('nebula:resize-end'));
+  assert.equal(rafQueue.length, 1, 'nebula:resize-end 合并为单次 rAF');
+  flushRaf();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '24px');
+  assert.equal(layer.style.getPropertyValue('--glide-h'), '40px');
+
+  // destroy 断开 ResizeObserver
+  ctrl.destroy();
+  assert.equal(resizeObservers[0].targets.length, 0, 'destroy 必须断开 ResizeObserver');
+});
+
+test('bindSmoothDetails: 幂等包裹 .nb-fold、平滑展开/收起、中途取消重开、VM/减弱动态同步与 toggle 同步', async () => {
+  const { document, motion, timers, flushRaf, flushTimers, setReducedMotion } = await createEnv({ withRaf: true });
+  const details = document.createElement('details');
+  details.open = false;
+  const summary = document.createElement('summary');
+  const body = document.createElement('div');
+  body.className = 'acc-body';
+  details.appendChild(summary);
+  details.appendChild(body);
+  document.body.appendChild(details);
+
+  const c1 = motion.bindSmoothDetails(details);
+  const c2 = motion.bindSmoothDetails(details);
+  assert.equal(c1, c2, 'WeakMap 幂等防重绑');
+  assert.equal(details.classList.contains('nb-fold-details'), true);
+  assert.equal(details.children.length, 2, 'summary + 单一 .nb-fold');
+  assert.equal(c1.fold.classList.contains('nb-fold'), true);
+  assert.equal(c1.fold.children[0].classList.contains('nb-fold-inner'), true);
+  assert.equal(c1.fold.children[0].children[0], body);
+  assert.equal(c1.fold.dataset.open, 'false');
+
+  // 点击 summary 展开：同步置 open=true，首帧 0fr，rAF 后 data-open="true"
+  let prevented = false;
+  summary.dispatch('click', { preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(details.open, true);
+  assert.equal(c1.fold.dataset.open, 'false');
+  flushRaf();
+  assert.equal(c1.fold.dataset.open, 'true');
+  assert.equal(c1.fold.inert, false);
+
+  // VM（无 getAnimations）下收起：同步置 data-open="false" & open=false
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(c1.fold.dataset.open, 'false');
+  assert.equal(details.open, false);
+
+  // 模拟真实浏览器（fold.getAnimations 存在）：收起等 grid-template-rows transitionend，可中途重开取消
+  c1.fold.getAnimations = () => [];
+  summary.dispatch('click', { preventDefault() {} });
+  flushRaf();
+  assert.equal(details.open, true);
+  assert.equal(c1.fold.dataset.open, 'true');
+
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(c1.fold.dataset.open, 'false');
+  assert.equal(details.open, true, '过渡结束前保持 details.open=true');
+  assert.equal(details.dataset.closing, 'true');
+  assert.equal([...timers.values()].at(-1)?.ms, 280, '兜底超时为 280ms');
+
+  // 中途再次点击 summary 重开：取消待关闭定时器与 transitionend
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(details.open, true);
+  assert.equal(c1.fold.dataset.open, 'true');
+  assert.equal(details.dataset.closing, undefined);
+  c1.fold.dispatch('transitionend', { target: c1.fold, propertyName: 'grid-template-rows' });
+  flushTimers();
+  assert.equal(details.open, true, '取消后的旧关闭回调不得关闭 details');
+
+  // 正常关闭：忽略非 grid-template-rows 的 transitionend，收到 grid-template-rows 后关闭
+  summary.dispatch('click', { preventDefault() {} });
+  c1.fold.dispatch('transitionend', { target: c1.fold, propertyName: 'opacity' });
+  assert.equal(details.open, true, 'opacity transitionend 不得提前关闭');
+  c1.fold.dispatch('transitionend', { target: c1.fold, propertyName: 'grid-template-rows' });
+  assert.equal(details.open, false);
+
+  // 兜底超时关闭
+  summary.dispatch('click', { preventDefault() {} });
+  flushRaf();
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(details.open, true);
+  flushTimers();
+  assert.equal(details.open, false, '280ms 兜底超时必须收口');
+
+  // prefers-reduced-motion 下展开和收起均同步完成
+  setReducedMotion(true);
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(details.open, true);
+  assert.equal(c1.fold.dataset.open, 'true');
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(details.open, false);
+  assert.equal(c1.fold.dataset.open, 'false');
+
+  // 程序直接修改 details.open + native toggle 事件保持同步
+  setReducedMotion(false);
+  details.open = true;
+  details.dispatch('toggle', {});
+  assert.equal(c1.fold.dataset.open, 'true');
+  assert.equal(c1.fold.inert, false);
+  details.open = false;
+  details.dispatch('toggle', {});
+  assert.equal(c1.fold.dataset.open, 'false');
+  assert.equal(c1.fold.inert, true);
+});
+
+test('popover auto-sets data-motion and runExit targets, and closing nested modal clamps zIndex to 399', async () => {
+  const { document, core, popover, overlay } = await createEnv();
+  overlay.bindOverlayManager();
+
+  const trigger = document.createElement('button');
+  const popTop = document.createElement('div');
+  popTop.id = 'pop-top'; popTop.className = 'hidden';
+  const popRight = document.createElement('div');
+  popRight.id = 'pop-right'; popRight.className = 'hidden';
+  const popCustom = document.createElement('div');
+  popCustom.id = 'pop-custom'; popCustom.className = 'hidden';
+  popCustom.dataset.motion = 'fade';
+  document.body.appendChild(trigger);
+  document.body.appendChild(popTop);
+  document.body.appendChild(popRight);
+  document.body.appendChild(popCustom);
+
+  popover.openAnchoredPopover({ id: 'pop-top', el: popTop, trigger, placement: 'top' });
+  assert.equal(popTop.dataset.motion, 'pop-up');
+  let queriedSubtree = null;
+  const d = makeDeferred();
+  popTop.getAnimations = (opts) => { queriedSubtree = opts?.subtree; return [{ playState: 'running', finished: d.promise }]; };
+  popover.closeAnchoredPopover('pop-top');
+  assert.equal(queriedSubtree, false, 'popover runExit 必须传 { targets: [el] } 且仅查 subtree: false');
+  d.resolve();
+  await flushMicrotasks();
+
+  popover.openAnchoredPopover({ id: 'pop-right', el: popRight, trigger, placement: 'right' });
+  assert.equal(popRight.dataset.motion, 'pop-right');
+  popover.closeAnchoredPopover('pop-right', { immediate: true });
+
+  popover.openAnchoredPopover({ id: 'pop-custom', el: popCustom, trigger, placement: 'bottom' });
+  assert.equal(popCustom.dataset.motion, 'fade', '已有 data-motion 时不得覆盖');
+  popover.closeAnchoredPopover('pop-custom', { immediate: true });
+
+  // Gate 1 细化：嵌套二级弹窗（order=2）退场时 zIndex 压至 399，不压住随后打开的一级弹窗（order=1, zIndex=402）
+  const m1 = document.createElement('div'); m1.id = 'm1'; m1.className = 'modal hidden';
+  const m2 = document.createElement('div'); m2.id = 'm2'; m2.className = 'modal hidden';
+  const m3 = document.createElement('div'); m3.id = 'm3'; m3.className = 'modal hidden';
+  document.body.appendChild(m1);
+  document.body.appendChild(m2);
+  document.body.appendChild(m3);
+
+  const m2Exit = makeDeferred();
+  m2.getAnimations = () => [{ playState: 'running', finished: m2Exit.promise }];
+
+  core.openModal(m1);
+  core.openModal(m2);
+  assert.equal(m2.dataset.modalOrder, '2');
+  core.closeModal(m2);
+  assert.equal(m2.style.zIndex, '399');
+  core.closeModal(m1);
+  core.openModal(m3);
+  assert.equal(m3.dataset.modalOrder, '1');
+  assert.equal(m3.style.zIndex, '402');
+  assert.equal(m2.style.zIndex, '399', '退场中的嵌套弹窗在 syncModalScope 后仍保持 399');
+  assert.ok(Number(m3.style.zIndex) > Number(m2.style.zIndex));
+  m2Exit.resolve();
+  await flushMicrotasks();
+  assert.equal(m2.style.zIndex, '');
+});
+
+test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
+  const [tokensCss, animCss, baseCtlCss, rmCss] = await Promise.all([
+    readFile(new URL('../src/styles/tokens.css', import.meta.url), 'utf8'),
+    readFile(new URL('../src/styles/animations.css', import.meta.url), 'utf8'),
+    readFile(new URL('../src/styles/base-controls.css', import.meta.url), 'utf8'),
+    readFile(new URL('../src/styles/modals-model-config.css', import.meta.url), 'utf8'),
+  ]);
+
+  assert.match(tokensCss, /--press-scale-card:\s*0\.985;/);
+  assert.equal((tokensCss.match(/--hover-surface:\s*var\(--surface-hover\);/g) || []).length, 2);
+  assert.equal((tokensCss.match(/--glide-bg:\s*var\(--hover-surface\);/g) || []).length, 2);
+
+  for (const needle of [
+    '@keyframes nb-spin',
+    '@keyframes nb-pulse',
+    '[data-motion="pop-down"]:not(.hidden):not(.is-closing)',
+    '[data-motion="pop-up"].is-closing',
+    '[data-motion="pop-right"].is-closing',
+    '[data-motion="drawer-right"].is-closing',
+    '[data-motion="fade"].is-closing',
+    '#ai-scope-menu',
+    '.nb-icon-act',
+    '.nb-row-interactive',
+    '.nb-kbd',
+    '.nb-fold-details',
+    '#nb-tooltip[data-side="top"]',
+  ]) {
+    assert.ok(animCss.includes(needle), `animations.css 缺少 ${needle}`);
+  }
+  assert.match(baseCtlCss, /\.btn\.icon:active:not\(:disabled\)\s*\{\s*transform:\s*scale\(var\(--press-scale-sm\)\);\s*\}/);
+
+  const rmBlock = rmCss.slice(rmCss.indexOf('@media (prefers-reduced-motion: reduce)'));
+  assert.ok(!rmBlock.includes('.ai-thread-trigger.has-busy .ai-thread-dot'));
+  assert.ok(!rmBlock.includes('.side-panel .host-group-strip-wrap'));
+  assert.ok(rmBlock.includes('.nb-anim-infinite'));
+  assert.ok(rmBlock.includes('[data-motion]'));
 });

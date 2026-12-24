@@ -1,25 +1,11 @@
-// 自动升级前端:#modal-about 的 9 态渲染、IPC 链路(检查/下载/重启/忽略)、
-// 启动静默检查与「错过提示」徽标。
-//
-// 契约与后端 src-tauri 的 updater.rs 1:1 锁定(改动两边必须同时改):
-//   updater:status   → 状态快照
-//   updater:check    { silent, proxy } → 状态快照
-//   updater:download { force } → { blocked, sessions, transfers } | { blocked:false, state:'ready', version }
-//   updater:restart  { force } → { blocked, sessions, transfers } | 重启
-//   updater:skip     { version } → { skippedVersion }
-//   事件 updater:progress → { phase, downloaded, total, percent, bytesPerSec, version }
-//
-// 唯一事实源是后端返回的 status:这里不做版本比较,也不自己判断能否热更,
-// 只把 (state × hotUpdateSupported × installer) 路由成 9 个界面帧。
-// 拦截判定同理:活跃会话/传输只认后端 should_block_close 的返回值,
-// 前端只在 sessions < 0(后端读锁失败)时回退到本地已连接会话数。
+// 自动升级前端:#modal-about 9 态渲染、IPC 链路(检查/下载/重启/忽略)、启动静默检查与徽标。
 import { $, api, askConfirm, closeModal, openExternalLink, state, toast } from './core.js';
+import { bindSmoothDetails } from './core/motion.js';
 import { refreshCommandStates } from './commands.js';
 import { icon } from '../shared/icons.js';
 
 export const RELEASE_PAGE = 'https://github.com/j9kkk/NebulaShell/releases/latest';
 
-/// 安装包形态 → 界面上的包类型标签(未知一律中性文案,不猜)。
 const INSTALLER_LABEL = {
   'windows-nsis': 'Windows NSIS',
   'linux-appimage': 'AppImage',
@@ -28,9 +14,6 @@ const INSTALLER_LABEL = {
   unknown: '安装包',
 };
 
-/// 关于弹窗底部操作栏的完整按钮集合(顺序即 DOM 顺序):
-/// 左侧次要动作 → .spacer → 关闭 → 右侧主动作。
-/// #btn-about-close 永远排在所有主动作之前,且永不带 .primary(见 overlay-system 门禁)。
 const ALL_BUTTONS = [
   'btn-about-check', 'btn-about-skip', 'btn-about-download-page-sec',
   'btn-about-later', 'btn-about-close', 'btn-about-update',
@@ -38,29 +21,19 @@ const ALL_BUTTONS = [
 ];
 
 const EMPTY_STATUS = {
-  enabled: false,
-  platform: null,
-  installer: 'unknown',
-  hotUpdateSupported: false,
-  currentVersion: null,
-  releaseDate: null,
-  releaseUrl: RELEASE_PAGE,
-  state: 'idle',
-  update: null,
-  skippedVersion: null,
-  lastCheckedAt: null,
-  error: null,
+  enabled: false, platform: null, installer: 'unknown', hotUpdateSupported: false,
+  currentVersion: null, releaseDate: null, releaseUrl: RELEASE_PAGE,
+  state: 'idle', update: null, skippedVersion: null, lastCheckedAt: null, error: null,
 };
 
 let status = { ...EMPTY_STATUS };
 let progress = null;
-let loaded = false;       // updater:status 是否已取到(避免每次开窗都打 IPC)
-let checking = null;      // 进行中的检查(防重入)
-let busy = false;         // 下载/重启链路进行中(防重复点击)
-let pendingBadge = false; // 错过 toast 的「有新版本」徽标
-let aboutOpener = null;   // entry.js 注入:toast 的「查看更新」走完整 openAbout(带版本号)
+let loaded = false;
+let checking = null;
+let busy = false;
+let pendingBadge = false;
+let aboutOpener = null;
 
-/// 由 entry.js 在 boot 时注入,避免 updater ↔ entry 的模块环。
 export function setAboutOpener(fn) { aboutOpener = typeof fn === 'function' ? fn : null; }
 
 export function normalizeStatus(data) {
@@ -329,8 +302,10 @@ function renderNotes(text) {
 }
 
 function renderDetails(details) {
+  const detailsEl = $('#about-update-details');
+  const foldCtrl = detailsEl ? bindSmoothDetails(detailsEl) : null;
   show('#about-update-details', details.visible);
-  if (!details.visible) return;
+  if (!details.visible) { foldCtrl?.sync(); return; }
   setText('#about-details-label', details.label);
   show('#about-notes-body', details.notes);
   if (details.notes) renderNotes(details.text);
@@ -339,6 +314,7 @@ function renderDetails(details) {
     raw.textContent = details.raw;
     raw.classList.toggle('hidden', !details.raw);
   }
+  foldCtrl?.sync();
 }
 
 function renderButtons(buttons) {
@@ -596,6 +572,7 @@ export async function openUpdaterSection({ checkUpdate = false } = {}) {
 }
 
 export function bindUpdaterUi() {
+  bindSmoothDetails($('#about-update-details'));
   $('#btn-about-check')?.addEventListener('click', () => checkForUpdates({ silent: false }));
   $('#btn-about-retry')?.addEventListener('click', () => checkForUpdates({ silent: false }));
   $('#btn-about-update')?.addEventListener('click', () => runDownload());
@@ -606,31 +583,18 @@ export function bindUpdaterUi() {
   $('#btn-about-download-page-sec')?.addEventListener('click', () => openDownloadPage());
 }
 
-/// 启动静默检查:不阻塞启动;没有 Tauri/测试桥时优雅跳过(浏览器直开、单元测试桩)。
 export async function startUpdater() {
   if (!window.nebula?.invoke) return;
   window.nebula.on?.('updater:progress', onProgress);
   const snapshot = await ensureStatus();
-  if (!snapshot.enabled) return; // 无 pubkey 的本地/开发构建:静默,不打扰
+  if (!snapshot.enabled) return;
   await checkForUpdates({ silent: true });
 }
 
-/// 测试与 e2e 观测口(只读):当前状态机 + 徽标 + 最近一帧进度。
 export function updaterSnapshot() {
-  return {
-    status: { ...status },
-    progress: progress ? { ...progress } : null,
-    pendingBadge,
-    busy,
-  };
+  return { status: { ...status }, progress: progress ? { ...progress } : null, pendingBadge, busy };
 }
 
-/// 仅供测试/重放:清掉模块内缓存的状态,便于同进程内多次装配。
 export function resetUpdaterState() {
-  status = { ...EMPTY_STATUS };
-  progress = null;
-  loaded = false;
-  checking = null;
-  busy = false;
-  pendingBadge = false;
+  status = { ...EMPTY_STATUS }; progress = null; loaded = false; checking = null; busy = false; pendingBadge = false;
 }

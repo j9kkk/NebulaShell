@@ -18,7 +18,7 @@
   background: var(--surface-inset-dim);
   color: var(--muted); font: inherit; font-size: var(--fs-xs); line-height: 1;
   white-space: nowrap; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-out-expo), border-color var(--dur-2) var(--ease-out-expo);
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 #monitor-bar::before {
   content: ''; position: absolute; left: -10px; top: 50%; width: 1px; height: 12px;
@@ -26,7 +26,11 @@
   background: var(--border-subtle); pointer-events: none;
 }
 #monitor-bar.hidden { display: none; }
-#monitor-bar:hover { background: var(--surface-hover); border-color: var(--border-hover); }
+#monitor-bar:hover {
+  background: var(--surface-hover); border-color: var(--border-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+#monitor-bar:active:not(:disabled) { transform: scale(var(--press-scale)); }
 body.rp-monitor-open #monitor-bar {
   background: var(--active-bg);
   border-color: color-mix(in srgb, var(--accent) 48%, transparent);
@@ -49,10 +53,13 @@ body.rp-monitor-open #monitor-bar {
 .mon-pill-chev {
   margin-left: 2px; color: var(--muted); flex: none;
   transform: rotate(-90deg);
-  transition: transform var(--dur-3) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
+  transition: transform var(--dur-3) var(--ease-out-expo), color var(--dur-2) var(--ease-in-out);
 }
 .mon-pill-chev svg { width: 12px; height: 12px; }
-#monitor-bar:hover .mon-pill-chev { color: var(--text); }
+#monitor-bar:hover .mon-pill-chev {
+  color: var(--text);
+  transition: transform var(--dur-3) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--accent); }
 .mon-note { color: var(--muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .mon-note:empty { display: none; }

@@ -116,8 +116,14 @@
 }
 .rdp-fp-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .rdp-fp-row .rdp-fp { flex: 1 1 auto; min-width: 0; }
-.rdp-fp-row .rdp-fp-copy { --ctl-h: 28px; color: var(--muted); }
-.rdp-fp-row .rdp-fp-copy:hover { color: var(--text); }
+.rdp-fp-row .rdp-fp-copy {
+  --ctl-h: 28px; color: var(--muted);
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.rdp-fp-row .rdp-fp-copy:hover {
+  color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .rdp-fp {
   font-size: var(--fs-xs);
   color: var(--text);
@@ -202,7 +208,13 @@
 /* VNC 专属:关闭「自适应窗口缩放」时画布 1:1 撑开(尺寸由 JS 按桌面写内联样式),超出滚动 */
 .vnc-surface.is-native { overflow: auto; }
 .vnc-surface.is-native .vnc-canvas { margin: 0 auto; }
-.vnc-shortcut-btn { flex: none; }
+.vnc-shortcut-btn {
+  flex: none;
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.vnc-shortcut-btn:hover {
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 
 /* 协议分段控件的滑块位移:与认证方式(第二档 = key)同一套机制 */
 .segmented-slider[data-value="rdp"] .segmented-thumb { transform: translateX(100%); }
@@ -244,6 +256,12 @@
   /* 原写 color: var(--fg)(该变量不存在,声明一直失效 → 靠继承)。这里删掉整条,
      保持"继承父级色"的既有行为,不钉死具体 token —— 字体/字色统一留到 B3。 */
   cursor: pointer;
+  border-radius: var(--radius-xs);
+  transition: color var(--dur-2) var(--ease-in-out);
+}
+.rdp-chk:hover {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo);
 }
 .rdp-chk input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
 .rdp-chk span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

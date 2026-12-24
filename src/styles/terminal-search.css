@@ -3,7 +3,7 @@
   position: absolute; right: 18px; bottom: 40px; z-index: var(--z-popover);
   display: flex; align-items: center; gap: 6px; padding: 6px 8px;
   background: var(--panel, var(--bg2)); border: 1px solid var(--border); border-radius: var(--radius-sm);
-  box-shadow: var(--menu-shadow);
+  box-shadow: var(--shadow-pop);
 }
 #term-search.hidden { display: none; }
 #term-search input { width: 180px; font-size: var(--fs-sm); }
@@ -12,7 +12,13 @@
   height: 28px; padding: 0 14px;
   background: var(--bg2); border: 1px solid var(--border); color: var(--muted);
   border-radius: var(--radius-pill); cursor: pointer; font-size: var(--fs-md); line-height: 1;
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
+.cloud-tab:hover:not(.active) {
+  background: var(--surface-hover); border-color: var(--border-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.cloud-tab:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .cloud-tab.active { color: var(--text); border-color: var(--accent); }
 .cloud-fetch-row { display: flex; align-items: center; gap: 12px; margin: 14px 0 10px; }
 #cloud-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); margin-top: 4px; }
@@ -47,10 +53,13 @@
 }
 .ai-explain-bubble.show {
   display: inline-flex;
-  animation: pop-in-up var(--dur-2) var(--ease-out-expo) both;
 }
-.ai-explain-bubble[data-placement="bottom"].show {
+.ai-explain-bubble.show[data-placement="bottom"]:not(.is-closing) {
   animation: pop-in var(--dur-2) var(--ease-out-expo) both;
+}
+.ai-explain-bubble.show[data-placement="bottom"].is-closing {
+  animation: pop-out var(--dur-exit) var(--ease-in-out) forwards;
+  pointer-events: none;
 }
 .ai-explain-act {
   display: inline-flex;
@@ -70,14 +79,14 @@
   cursor: pointer;
   white-space: nowrap;
   transition:
-    background var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-explain-act svg {
   flex: none;
   color: var(--muted);
-  transition: color var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-2) var(--ease-in-out);
 }
 .ai-explain-act[data-sel-action="explain"] svg {
   color: var(--accent);
@@ -85,12 +94,18 @@
 .ai-explain-act:hover {
   background: var(--surface-hover);
   color: var(--text);
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-explain-act:hover svg {
   color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo);
 }
 .ai-explain-act[data-sel-action="explain"]:hover svg {
   color: var(--accent);
+  transition: color var(--dur-1) var(--ease-out-expo);
 }
 .ai-explain-act:active:not(:disabled) {
   transform: scale(var(--press-scale));

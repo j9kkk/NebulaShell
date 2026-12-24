@@ -56,12 +56,14 @@
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  transition: background var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .search-clear-btn:hover {
   background: var(--accent);
   color: var(--text-on-accent);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
+.search-clear-btn:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .search-clear-btn .mi {
   display: inline-flex;
   align-items: center;
@@ -173,9 +175,11 @@
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
-  transition: opacity var(--dur-1) var(--ease-out-expo);
+  transform: translateY(-2px);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
-.modal-snippets-tip.show { opacity: 1; visibility: visible; }
+.modal-snippets-tip[data-side="top"] { transform: translateY(2px); }
+.modal-snippets-tip.show { opacity: 1; visibility: visible; transform: translateY(0); }
 /* {{}} 参数模板开关:新增栏与行内编辑共用同一枚轻量复选盒 + 等宽字形,
    关闭时原样直出,开启后才在含合法变量时弹填参框。 */
 .modal-snippet-add .snippet-param-toggle,
@@ -193,9 +197,12 @@
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
+  transition: color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .modal-snippet-add .snippet-param-toggle:hover,
-.snippet-row.editing .s-param-toggle:hover { color: var(--text); }
+.snippet-row.editing .s-param-toggle:hover { color: var(--text); transition: color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo); }
+.modal-snippet-add .snippet-param-toggle:active,
+.snippet-row.editing .s-param-toggle:active { transform: scale(var(--press-scale)); }
 .modal-snippet-add .snippet-param-toggle:has(input:checked),
 .snippet-row.editing .s-param-toggle:has(input:checked) { color: var(--accent); }
 .modal-foot {
@@ -272,11 +279,19 @@
 .settings-tab {
   display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
   border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font-size: var(--fs-md); text-align: left; cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .settings-tab .mi { display: inline-flex; width: 15px; }
 .settings-tab svg { width: 15px; height: 15px; }
-.settings-tab:hover { color: var(--text); background: var(--hover-bg); }
+.settings-tab:hover {
+  color: var(--text); background: var(--hover-surface);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.settings-tab:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .settings-tab[aria-selected="true"] { color: var(--text); background: var(--active-bg); font-weight: 600; }
+.settings-nav.nb-glide-host .settings-tab { position: relative; z-index: var(--z-base); }
+.settings-nav.nb-glide-host .settings-tab:hover,
+.settings-nav.nb-glide-host .settings-tab[aria-selected="true"] { background: transparent; }
 /* 打开设置时程序化聚焦第一个页签:选中态已有 --active-bg 底色作为位置指示,
    不需要额外的外圈。全局焦点规则只认 :focus-visible(键盘),程序化/鼠标
    聚焦本就不匹配,这里不必再覆盖 outline。 */
@@ -346,8 +361,14 @@
 .keys-conflict:empty { display: none; }
 .keys-col-reset { width: 34px; }
 .keys-table tr.keys-hidden { display: none; }
-.keys-table td.keys-accel { cursor: pointer; border-radius: var(--radius-xs); }
-.keys-table td.keys-accel:hover { background: var(--hover-bg); }
+.keys-table td.keys-accel {
+  cursor: pointer; border-radius: var(--radius-xs);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+}
+.keys-table td.keys-accel:hover {
+  background: var(--hover-surface);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 .keys-table td.keys-accel.keys-recording { color: var(--accent); font-style: italic; }
 .keys-table td.keys-accel.keys-conflict-cell { color: var(--danger); }
 .keys-table td.keys-accel.keys-accel-empty { color: var(--muted); }
@@ -355,12 +376,21 @@
 .keys-table tr.keys-custom td.keys-accel.keys-conflict-cell { color: var(--danger); }
 .keys-default { color: var(--muted); font-size: var(--fs-xs); letter-spacing: 0.3px; margin-left: 8px; }
 .keys-default::before { content: '· '; }
-.keys-row-reset { width: 26px; height: 26px; padding: 0; font-size: var(--fs-sm); line-height: 1;
-  background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); cursor: pointer; }
-.keys-row-reset:hover:not(:disabled) { color: var(--text); border-color: var(--border); }
+.keys-row-reset {
+  width: 26px; height: 26px; padding: 0; font-size: var(--fs-sm); line-height: 1;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.keys-row-reset:hover:not(:disabled) {
+  color: var(--text); border-color: var(--border); background: var(--hover-surface);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.keys-row-reset:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .keys-row-reset:disabled { opacity: 0.3; cursor: default; }
-.keys-table kbd, .settings-sec kbd { padding: 1px 5px; font-family: var(--font-mono); font-size: var(--fs-xs);
-  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-xs); }
+.keys-table kbd, .settings-sec kbd {
+  padding: 1px 5px; font-family: var(--font-mono); font-size: var(--fs-xs);
+  background: var(--kbd-bg); border: 1px solid var(--kbd-border); border-radius: var(--radius-xs);
+}
 /* 标签列是「至少 110px、按内容长胖」而不是写死 110px:文案改长时(「用口令加密（推荐）」
    自然宽 117px)标签必须保持单行,不能折成两行把该行撑高。列宽仍由同一个网格决定,
    所以一张卡里各行标签依然对齐;其余网格现有标签最宽 107px,列宽保持 110px 不变。 */
@@ -387,7 +417,9 @@
   display: inline-flex; align-items: center; justify-content: center;
   /* 密码框内的显隐按钮也是控件:跟全局控件同一档圆角(8),不做 6px 变体 */
   border-radius: var(--radius-sm);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
+.secret-input-wrap .btn-reveal-secret:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 
 /* 智能粘贴自动路由提示条(C1):外层 nb-fold 零高度闭合,内层承载留白与底色 */
 .nb-paste-note { margin: 0; padding: 0; }

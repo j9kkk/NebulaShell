@@ -11,6 +11,13 @@
 const stack = []; // 按打开先后递增，末尾为栈顶
 const closingIds = new Set();
 let bound = false;
+const MOTION_KEY = Symbol.for('nebula.motion');
+
+function isSurfaceOpen(el) {
+  const fn = typeof globalThis !== 'undefined' ? globalThis[MOTION_KEY]?.isSurfaceOpen : null;
+  if (typeof fn === 'function') return fn(el);
+  return !!el && el.isConnected !== false && !el.hidden && !el.classList?.contains('hidden') && !el.classList?.contains('is-closing') && !el._closing;
+}
 
 function resolveElements(listOrFn) {
   const raw = typeof listOrFn === 'function' ? listOrFn() : listOrFn;
@@ -202,7 +209,7 @@ export function bindOverlayManager() {
     // #ctx-menu 是常顶层(按需弹出、自身带键盘处理):它开着时 Esc 归它,
     // 否则这里的"栈顶"会是承载菜单的浮层(如会话抽屉),一按就把宿主一起关掉。
     const ctxMenu = document.querySelector('#ctx-menu');
-    if (ctxMenu && !ctxMenu.classList.contains('hidden')) return;
+    if (isSurfaceOpen(ctxMenu)) return;
     const modalOpen = !!document.body?.classList?.contains('modal-open');
     if (modalOpen) return; // 模态态由 core.js 捕获层按「先 modal-sub、再 modalEscape、后关闭弹窗」顺序调用
     handleOverlayEscape(event, { modalOpen: false });

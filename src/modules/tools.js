@@ -1,22 +1,34 @@
 // 批量执行、命令历史、端口转发
-import { $, api, askConfirm, closeModal, copyText, openModal, state, stripFpMark, toast } from './core.js';
+import * as core from './core.js';
+const { $, api, askConfirm, closeModal, copyText, openModal, state, stripFpMark, toast } = core;
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { escapeHtml } from '../shared/host-util.js';
 import { feedTrusted } from './terminal.js';
 import { addSnippetFromCmd, isSnippetCmd } from './snippets.js';
 import { icon } from '../shared/icons.js';
 
+const isSurfaceOpen = (el) => {
+  const fn = typeof globalThis !== 'undefined' ? globalThis[Symbol.for('nebula.motion')]?.isSurfaceOpen : null;
+  return typeof fn === 'function' ? fn(el) : !!el && el.isConnected !== false && !el.hidden && !el.classList?.contains('hidden') && !el.classList?.contains('is-closing') && !el._closing;
+};
+
 export let batchChecked = new Set();
 export let batchResults = new Map();
 let activeBatch = null;
-// 本批目标的冻结身份(名称 + 用户名@地址[:端口]):后端结果只回 username@host,
-// 同地址同用户名不同端口的目标会无法区分,展示一律优先用这份快照。
+// 本批目标的冻结身份(名称 + 用户名@地址[:端口]):展示一律优先用这份快照。
 let batchIdentity = new Map();
 let batchDetailHostId = null;
 let batchExporting = false;
-// 当前渲染出的复选框引用:执行中要锁定勾选,又不允许 querySelectorAll 式全局检索。
 let batchHostInputs = [];
 let batchShownIds = new Set();
+let batchHostsGlide = null;
+let histListGlide = null;
+const ensureBatchGlide = (box = $('#batch-hosts')) => (box && typeof core.bindGlideHighlight === 'function'
+  ? (batchHostsGlide = core.bindGlideHighlight(box, { itemSelector: 'label', excludeSelector: '.locked label', insetX: 6 }))
+  : null);
+const ensureHistGlide = (box = $('#hist-list')) => (box && typeof core.bindGlideHighlight === 'function'
+  ? (histListGlide = core.bindGlideHighlight(box, { itemSelector: '.hist-row', insetX: 6 }))
+  : null);
 
 function batchHostConn(h) {
   const addr = String(h.host || '').includes(':') ? `[${h.host}]` : `${h.host}`;
@@ -39,6 +51,7 @@ export function renderBatchHosts() {
   const matched = batchMatches();
   batchHostInputs = [];
   batchShownIds = new Set(matched.map((h) => h.id));
+  batchHostsGlide?.hide();
   box.innerHTML = '';
   for (const h of matched) {
     const el = document.createElement('label');
@@ -57,8 +70,9 @@ export function renderBatchHosts() {
     });
     box.appendChild(el);
   }
-  if (!state.hosts.length) box.innerHTML = '<div class="batch-hosts-empty">暂无主机,请先新建或从云端导入。</div>';
-  else if (!matched.length) box.innerHTML = '<div class="batch-hosts-empty">没有匹配的主机,换个关键词试试。</div>';
+  if (!state.hosts.length) { box.innerHTML = '<div class="batch-hosts-empty">暂无主机,请先新建或从云端导入。</div>'; ensureBatchGlide(box)?.hide(); }
+  else if (!matched.length) { box.innerHTML = '<div class="batch-hosts-empty">没有匹配的主机,换个关键词试试。</div>'; ensureBatchGlide(box)?.hide(); }
+  else ensureBatchGlide(box)?.sync();
   updateBatchSelSummary();
 }
 
@@ -108,6 +122,7 @@ function updateBatchUi() {
   $('#btn-batch-select-matched').disabled = running || batchShownIds.size === 0;
   $('#btn-batch-clear-sel').disabled = running || batchChecked.size === 0;
   $('#batch-hosts').classList.toggle('locked', running);
+  if (running) batchHostsGlide?.hide();
 }
 
 function batchRow(hostId) {
@@ -119,8 +134,7 @@ function batchStatusText(result) {
 }
 
 function buildPendingRows(batch, order) {
-  // 目标行按冻结顺序一次性建好:未返回的主机显示"等待结果",进度只更新对应行,
-  // 行序稳定、不因渐进结果跳动;按钮节点常驻,避免更新行时丢失焦点。
+  // 目标行按冻结顺序一次性建好,进度只更新对应行,按钮节点常驻避免丢失焦点。
   const tbody = $('#batch-tbody');
   tbody.innerHTML = '';
   for (const hostId of order) {
@@ -193,10 +207,8 @@ function renderBatchDetail(force = false) {
     ? '后端输出达到上限,以下是保留部分(复制/导出同样包含截断标记)。'
     : '完整后端保留结果;表格仅显示前 120 字符。';
   ta.value = text;
-  // 先显形再量高:display:none 期间 scrollHeight 恒为 0,会得到 0 高的输出框。
+  // 先显形再量高(display:none 下 scrollHeight 恒 0),短输出按内容收缩,长输出封顶 40vh。
   detail.classList.remove('hidden');
-  // 短输出按内容收缩,长输出封顶在 40vh 内部滚动。height:auto 会回落到 rows
-  // 属性的高度(WKWebView/Chromium 皆然),必须先压到 0 再读 scrollHeight。
   if ('style' in ta) {
     ta.style.height = '0px';
     ta.style.height = `${Math.min(ta.scrollHeight, Math.round((window.innerHeight || 800) * 0.4))}px`;
@@ -209,16 +221,9 @@ function showBatchDetail(hostId) {
   renderBatchDetail(true);
   const detail = $('#batch-result-detail');
   openOverlay({
-    id: 'batch-result-detail',
-    kind: 'modal-sub',
-    group: 'modal-sub',
-    el: detail,
-    closeOnOutside: false,
-    closeOnResize: false,
-    closeOnEsc: true,
-    close: () => {
-      if (batchDetailHostId !== null) closeBatchDetail();
-    },
+    id: 'batch-result-detail', kind: 'modal-sub', group: 'modal-sub', el: detail,
+    closeOnOutside: false, closeOnResize: false, closeOnEsc: true,
+    close: () => { if (batchDetailHostId !== null) closeBatchDetail(); },
   });
   detail.scrollIntoView?.({ block: 'nearest' });
   $('#btn-batch-detail-close').focus();
@@ -242,8 +247,7 @@ function pruneChecked() {
 }
 
 export function openBatchModal() {
-  // 会话内保留草稿、搜索、选择与最近一批结果:关闭只隐藏,重开可继续查看;
-  // 只有真正发起新批次时才替换上一批结果。仅清掉已删除主机的残留选择。
+  // 会话内保留草稿与最近一批结果,仅清掉已删除主机的残留选择。
   pruneChecked();
   renderBatchHosts();
   updateBatchUi();
@@ -251,6 +255,7 @@ export function openBatchModal() {
 }
 
 export function bindBatchUi() {
+  ensureBatchGlide();
   $('#batch-search').addEventListener('input', () => renderBatchHosts());
   $('#batch-cmd').addEventListener('input', updateBatchUi);
   $('#batch-parallel').addEventListener('input', () => { applyParamErrors(parseBatchParams().errors); updateBatchUi(); });
@@ -470,13 +475,9 @@ export async function saveForwardRule() {
 }
 
 /* ---------------- 命令历史 ---------------- */
-
-// 历史范围:'host' = 只看当前活动终端的那台主机,'all' = 全部主机混排。
-// 后端按 hostId 隔离存储与去重,这里只决定「问后端要哪些」和文案。
+// 历史范围:'host' = 当前活动终端主机,'all' = 全部主机混排。
 let historyScope = 'host';
 
-/// 当前活动终端的连接身份。没有活动会话、或还没连上(connecting/disconnected)时
-/// 返回 null —— 那种时候「当前主机」没有意义,范围自动落回「全部」。
 function activeHistoryHost() {
   const s = state.sessions && state.sessions.get ? state.sessions.get(state.activeId) : null;
   if (!s || s.status !== 'connected' || !s.host) return null;
@@ -486,7 +487,6 @@ function activeHistoryHost() {
   return { id: String(id), label: s.host.name || where };
 }
 
-/// 把范围状态同步到分段控件与「清空」按钮的文案上,返回真正生效的范围。
 function applyHistoryScope() {
   const host = activeHistoryHost();
   if (historyScope === 'host' && !host) historyScope = 'all';
@@ -526,51 +526,41 @@ export function openHistoryModal() {
 
 /// 命令历史管理弹窗(亦可在历史页内使用);绑定控件与关闭逻辑。
 export function bindHistoryPage() {
+  ensureHistGlide();
   $('#hist-search')?.addEventListener('input', (e) => renderHistory(e.target.value));
   $('#hist-search-clear')?.addEventListener('click', () => {
     const q = $('#hist-search');
-    if (q) {
-      q.value = '';
-      renderHistory('');
-      q.focus();
-    }
+    if (q) { q.value = ''; renderHistory(''); q.focus(); }
   });
   $('#hist-scope-host')?.addEventListener('click', () => {
-    if (!activeHistoryHost()) {
-      toast('当前没有活动终端会话,无法只看单机历史', 'info');
-      return;
-    }
+    if (!activeHistoryHost()) return toast('当前没有活动终端会话,无法只看单机历史', 'info');
     historyScope = 'host';
     renderHistory($('#hist-search')?.value || '');
   });
-  $('#hist-scope-all')?.addEventListener('click', () => {
-    historyScope = 'all';
-    renderHistory($('#hist-search')?.value || '');
-  });
+  $('#hist-scope-all')?.addEventListener('click', () => { historyScope = 'all'; renderHistory($('#hist-search')?.value || ''); });
   $('#hist-clear')?.addEventListener('click', async () => {
     const { host } = applyHistoryScope();
     const message = host ? `清空 ${host.label} 的命令历史?` : '清空全部命令历史?';
     if (!(await askConfirm(message, { title: '清空历史', okText: '清空' }))) return;
     await api('history:clear', host ? { hostId: host.id } : {});
-    // 终端行内补全的候选缓存里还留着刚删掉的主机历史
     window.dispatchEvent(new CustomEvent('nb:history-changed'));
     renderHistory($('#hist-search')?.value || '');
   });
   $('#btn-hist-close')?.addEventListener('click', () => closeModal('#modal-history'));
 }
 
-/// 重新拉取并渲染。keepScroll:切回页签或重搜时刷新数据但保持阅读位置。
-/// 行尾 ★ 一键收藏为常用命令(逻辑见 monitor.js addSnippetFromCmd);
-/// 已收藏的命令 ★ 点亮,点击只提示、不重复添加 —— 删除入口只在常用命令页签。
+/// 重新拉取并渲染。keepScroll:保留滚动位置;行尾 ★ 一键收藏为常用命令。
 export async function renderHistory(kw, { keepScroll = false } = {}) {
   const { scope, host } = applyHistoryScope();
   const list = await api('history:list', host ? { kw, hostId: host.id } : { kw });
   const box = $('#hist-list');
   if (!box) return;
   const top = box.scrollTop;
+  histListGlide?.hide();
   box.innerHTML = '';
   if (!list.length) {
     box.innerHTML = `<div class="file-empty">${scope === 'host' ? '该主机暂无历史' : '暂无历史'}</div>`;
+    ensureHistGlide(box)?.hide();
     return;
   }
   for (const h of list) {
@@ -580,25 +570,19 @@ export async function renderHistory(kw, { keepScroll = false } = {}) {
     row.innerHTML = `<span class="h-cmd"></span><span class="h-meta">${escapeHtml(h.host || '')}</span>`
       + `<button class="h-fav" type="button">${icon('star', { size: 14 })}</button>`;
     row.querySelector('.h-cmd').textContent = h.cmd;
-    // 点亮态与提示命令式设置:已收藏的命令 ★ 着色,点击只提示不重复添加
     const favBtn = row.querySelector('.h-fav');
     if (favorited) favBtn.classList.add('active');
     favBtn.title = favorited ? '已在常用命令中' : '收藏为常用命令';
     favBtn.setAttribute('aria-label', favBtn.title);
     row.title = `${h.cmd}\n点击填入当前终端,不回车`;
     row.addEventListener('click', async () => {
-      // 先收起弹窗:终端写入在模态打开期间被拒(见 commandBlockTargetAvailability),
-      // 留在弹窗里点行只会得到"请先关闭模态窗口"。
-      if ($('#modal-history') && !$('#modal-history').classList.contains('hidden')) {
-        closeModal('#modal-history');
-      }
+      if (isSurfaceOpen($('#modal-history'))) closeModal('#modal-history');
       const r = await feedTrusted(h.cmd);
       if (!r.ok) toast(r.reason, 'error');
     });
     favBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (await addSnippetFromCmd(h.cmd)) {
-        // 原地点亮,不整列表重渲染(保持滚动位置);切回页签时 onShown 会重拉校准
         favBtn.classList.add('active');
         favBtn.title = '已在常用命令中';
         favBtn.setAttribute('aria-label', '已在常用命令中');
@@ -606,8 +590,7 @@ export async function renderHistory(kw, { keepScroll = false } = {}) {
     });
     box.appendChild(row);
   }
+  ensureHistGlide(box)?.sync();
   if (keepScroll) box.scrollTop = top;
 }
-
-/* ---------------- 只读(D9) / 清屏(D4) / 日志(J1) ---------------- */
 

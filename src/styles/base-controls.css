@@ -47,6 +47,7 @@
 /* flex: none —— 图标钮放在 flex 行里(如侧栏标题行的「⠇」)会被压缩成非正方形,
    导致 layout-audit 的 deformed-icon 报警。宽度固定就不该参与收缩。 */
 .btn.icon { --ctl-h: 26px; width: var(--ctl-h); flex: none; padding: 0; font-size: var(--fs-md); }
+.btn.icon:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--text); border-color: var(--border); }
 /* .btn.danger(文件后部,实心红底)优先级虽低但在文件后部,会盖掉 ghost 的透明背景,

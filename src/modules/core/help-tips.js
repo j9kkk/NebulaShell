@@ -71,11 +71,19 @@ export function bindHelpTips() {
     const tw = tip.offsetWidth;
     const th = tip.offsetHeight;
     // 默认贴在触发元素下方;下方放不下优先翻到上方,上下都放不下则夹在视口内
+    let side = 'bottom';
     let top = rect.bottom + GAP;
     if (top + th > vh - MARGIN) {
       const above = rect.top - GAP - th;
-      top = above >= MARGIN ? above : Math.max(MARGIN, Math.min(top, vh - MARGIN - th));
+      if (above >= MARGIN) {
+        top = above;
+        side = 'top';
+      } else {
+        top = Math.max(MARGIN, Math.min(top, vh - MARGIN - th));
+      }
     }
+    if (tip.dataset) tip.dataset.side = side;
+    else tip.setAttribute?.('data-side', side);
     // 水平居中;左右越界分别夹到视口内边距
     let left = rect.left + rect.width / 2 - tw / 2;
     left = Math.max(MARGIN, Math.min(left, vw - MARGIN - tw));
@@ -121,6 +129,7 @@ export function bindHelpTips() {
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && active) hide(active);
   }, true);
+  document.addEventListener('nebula:modal-scope', () => { if (active) hide(); });
   document.addEventListener('scroll', () => { if (active) place(active); }, true);
   window.addEventListener('resize', () => { if (active) place(active); });
   window.addEventListener('blur', () => hide());

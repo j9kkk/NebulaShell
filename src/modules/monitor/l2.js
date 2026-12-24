@@ -1,7 +1,8 @@
 // L2 单机详情:诊断卡、三张折线图(renderTrendCharts / plotTimeSeries / 时间轴)、
 // 顶栏主机快切菜单(overlay-manager 注册)与 renderL2 装配。
 import { $ } from '../core.js';
-import { syncSegmentedThumb } from '../core/motion.js';
+import { bindGlideHighlight } from '../core/glide.js';
+import { bindSmoothDetails, cancelExitTransition, runExitTransition, syncSegmentedThumb } from '../core/motion.js';
 import { closeOverlay, isOverlayOpen, openOverlay } from '../overlay-manager.js';
 import { escapeHtml as esc } from '../../shared/host-util.js';
 import { fmtBytes, fmtDiskPair, fmtDrawerPct, fmtLat, fmtMemPair, fmtSpanShort, fmtTimeHM, fmtTimeHMS, maxOfSeriesValues, trim1 } from './format.js';
@@ -79,6 +80,7 @@ export function renderDiagCard(host) {
   const card = $('#rp-diag-card');
   if (!card) return;
   card.classList.remove('hidden');
+  bindSmoothDetails($('#rp-diag-details'));
   const summary = host.diagSummary || (host.manualDisconnect ? '已手动断开连接' : '连接已断开');
   const raw = host.manualDisconnect ? '' : String(host.diagRaw || '');
   const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
@@ -267,17 +269,47 @@ export function renderTrendCharts(host) {
 // 窄屏 body.rp-overlay 下按 Esc 先收快切菜单、再收监控抽屉。
 let switcherOpen = false;
 let switcherUnregistering = false;
+let switcherGlide = null;
+let lastSwitcherHtml = '';
 // monitor.js 门面/drawer 在模块初始化时注入总重绘函数(避免 l2 反向 import drawer 形成环)。
 let monitorRedraw = () => {};
 export function bindMonitorRedraw(fn) { monitorRedraw = fn; }
+
+function setSwitcherMotion(menu) {
+  if (!menu) return;
+  if (menu.dataset) menu.dataset.motion = 'pop-down';
+  else menu.setAttribute?.('data-motion', 'pop-down');
+}
+
+function ensureSwitcherGlide(menu) {
+  if (!menu) return null;
+  switcherGlide = bindGlideHighlight(menu, {
+    itemSelector: '.rp-mon-menu-item',
+    activeSelector: '.rp-mon-menu-item[aria-selected="true"]',
+    insetX: 4,
+  });
+  return switcherGlide;
+}
 
 function hideSwitcherDom() {
   const btn = $('#rp-mon-switcher');
   if (btn) btn.setAttribute('aria-expanded', 'false');
   const menu = $('#rp-mon-menu');
   if (!menu) return;
-  menu.classList.add('hidden');
-  if (menu.innerHTML) menu.innerHTML = '';
+  switcherGlide?.hide?.();
+  const finish = () => {
+    if (switcherOpen) return;
+    menu.classList.add('hidden');
+    if (menu.innerHTML) menu.innerHTML = '';
+    lastSwitcherHtml = '';
+  };
+  if (menu.classList.contains('hidden')) {
+    cancelExitTransition(menu);
+    finish();
+    return;
+  }
+  setSwitcherMotion(menu);
+  runExitTransition(menu, 'is-closing', finish, { targets: [menu] });
 }
 
 /// overlay-manager 侧关闭(点外 / Esc / 互斥 / close-menus / resize)时收敛 UI 态。
@@ -341,8 +373,17 @@ function renderSwitcher(hosts, host) {
   if (name) { name.textContent = host.name; name.title = host.addr; }
   const menu = $('#rp-mon-menu');
   if (!menu) return;
-  menu.classList.toggle('hidden', !switcherOpen);
-  if (!switcherOpen) { if (menu.innerHTML) menu.innerHTML = ''; return; }
+  if (!switcherOpen) {
+    if (!menu.classList.contains('hidden') && !menu.classList.contains('is-closing')) hideSwitcherDom();
+    else if (menu.classList.contains('hidden')) {
+      if (menu.innerHTML) menu.innerHTML = '';
+      lastSwitcherHtml = '';
+    }
+    return;
+  }
+  cancelExitTransition(menu);
+  setSwitcherMotion(menu);
+  menu.classList.remove('hidden');
   // ssh:metrics 周期刷新会反复走到这里:内容没变就不重写 DOM,
   // 变了也要把焦点还给重绘前聚焦的那个主机选项(否则键盘用户被踢回 body)。
   const active = typeof document !== 'undefined' ? document.activeElement : null;
@@ -358,8 +399,13 @@ function renderSwitcher(hosts, host) {
       + `${h.isCurrent ? '<span class="mon-badge-cur">当前</span>' : ''}`
       + `<span class="rp-mon-menu-meta">${esc(meta)}</span></button>`;
   }).join('');
-  if (menu.innerHTML === html) return;
+  if (lastSwitcherHtml === html && menu.innerHTML) {
+    ensureSwitcherGlide(menu)?.sync?.({ instant: true });
+    return;
+  }
+  lastSwitcherHtml = html;
   menu.innerHTML = html;
+  ensureSwitcherGlide(menu)?.sync?.({ instant: true });
   if (focusHost) {
     const items = typeof menu.querySelectorAll === 'function' ? [...menu.querySelectorAll('[data-host]')] : [];
     items.find((el) => el.dataset?.host === focusHost)?.focus?.();

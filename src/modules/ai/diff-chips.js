@@ -1,6 +1,7 @@
 // 多文件 edit_file Diff Chips 聚合与全局单例 Portal 预览浮层（Batch B2）。
 import { computeAnchorPosition } from '../../shared/overlay-position.js';
 import { icon } from '../../shared/icons.js';
+import { cancelExitTransition, runExitTransition } from '../core/motion.js';
 
 const PREVIEW_MAX_LINES = 12;
 const HOVER_CLOSE_DELAY_MS = 140;
@@ -90,13 +91,24 @@ const findPreviewPop = () => (typeof document === 'undefined'
   ? null
   : (document.getElementById?.(POP_ID) || document.body?.querySelector?.(`#${POP_ID}`) || null));
 
+const setPopMotion = (pop, placement) => {
+  if (!pop) return;
+  const motion = placement === 'top' ? 'pop-up' : 'pop-down';
+  if (pop.dataset) pop.dataset.motion = motion;
+  else pop.setAttribute?.('data-motion', motion);
+};
+
 export function closeDiffPreview() {
   cancelClose();
   if (activeChip) {
     activeChip.setAttribute?.('aria-expanded', 'false');
     activeChip = null;
   }
-  findPreviewPop()?.classList?.add('hidden');
+  const pop = findPreviewPop();
+  if (!pop || pop.classList?.contains('hidden')) return;
+  runExitTransition(pop, 'is-closing', () => {
+    if (!activeChip) pop.classList?.add('hidden');
+  }, { targets: [pop] });
 }
 
 function scheduleClosePreview(chip, immediate = false) {
@@ -117,6 +129,7 @@ function ensurePreviewPop() {
   if (!pop) {
     pop = mk('div', 'ai-diff-preview-pop hidden');
     pop.id = POP_ID;
+    setPopMotion(pop, 'bottom');
     pop.setAttribute('role', 'tooltip');
     pop.setAttribute('aria-label', '文件修改预览');
     pop.addEventListener?.('mouseenter', cancelClose);
@@ -141,6 +154,7 @@ function positionPreviewPop(pop, chip) {
   const pos = computeAnchorPosition(anchor, size, viewport, { placement: 'bottom', align: 'start', gap: 6, margin: 8, flip: true });
   if (pop.style) { pop.style.left = `${pos.left}px`; pop.style.top = `${pos.top}px`; }
   if (pop.dataset) pop.dataset.placement = pos.placement;
+  setPopMotion(pop, pos.placement);
   return pos;
 }
 
@@ -148,6 +162,7 @@ export function openDiffPreview(chip, item) {
   cancelClose();
   const pop = ensurePreviewPop();
   if (!pop || !item) return null;
+  cancelExitTransition(pop);
   if (activeChip && activeChip !== chip) activeChip.setAttribute?.('aria-expanded', 'false');
   activeChip = chip;
   chip?.setAttribute?.('aria-expanded', 'true');

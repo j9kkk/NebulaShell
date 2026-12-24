@@ -5,7 +5,7 @@
 //   常用命令/历史/批量/转发 → index.html data-command 直达对应全功能 Modal（消除双套实现）
 //   活动会话       → 本模块仅保留轻量 Popover（#rail-pop，点击切换已连接会话）
 // 同时维护左轨激活态滑块指示器（.side-rail::before）。
-import { state, toast } from './core.js';
+import { bindGlideHighlight, cancelExitTransition, runExitTransition, state, toast } from './core.js';
 import { closeOverlay, closeOverlayGroup, openOverlay } from './overlay-manager.js';
 import { escapeHtml } from '../shared/host-util.js';
 import { icon } from '../shared/icons.js';
@@ -13,6 +13,7 @@ import { activateSession } from './terminal.js';
 
 let sessionOpen = false;
 let bound = false;
+let sessionGlide = null;
 
 const sidebar = () => document.getElementById('sidebar');
 const pop = () => document.getElementById('rail-pop');
@@ -70,7 +71,7 @@ function setRailActive(onSession) {
   syncRailPill();
 }
 
-function closeSessionPop({ focusBack = false } = {}) {
+function closeSessionPop({ focusBack = false, immediate = false } = {}) {
   if (!sessionOpen) {
     closeOverlay('rail-pop');
     return;
@@ -78,19 +79,32 @@ function closeSessionPop({ focusBack = false } = {}) {
   const el = pop();
   const hadFocus = !!(el && el.contains(document.activeElement));
   sessionOpen = false;
-  sidebar()?.classList.remove('rail-pop-open');
-  if (el) {
-    el.hidden = true;
-    el.innerHTML = '';
-    el.removeAttribute('data-kind');
-    el.style.top = '';
-    el.removeAttribute('aria-label');
-  }
+  sessionGlide?.destroy?.();
+  sessionGlide = null;
   closeOverlay('rail-pop');
   setRailActive(false);
   if (focusBack && hadFocus) {
     document.getElementById('rail-session-status')?.focus();
   }
+  const finish = () => {
+    if (sessionOpen) return;
+    sidebar()?.classList.remove('rail-pop-open');
+    if (el) {
+      el._closing = false;
+      el.hidden = true;
+      el.innerHTML = '';
+      el.removeAttribute('data-kind');
+      el.style.top = '';
+      el.removeAttribute('aria-label');
+    }
+  };
+  if (!el || immediate || el.hidden) {
+    if (el) cancelExitTransition(el);
+    finish();
+    return;
+  }
+  el._closing = true;
+  runExitTransition(el, 'is-closing', finish, { targets: [el] });
 }
 
 function positionSessionCard() {
@@ -136,12 +150,23 @@ function sessionHTML() {
 
 function bindSession() {
   const el = pop();
+  sessionGlide?.destroy?.();
+  sessionGlide = null;
   el.querySelector('[data-rp-close]')?.addEventListener('click', () => closeSessionPop({ focusBack: true }));
   el.querySelectorAll('[data-rp-session]').forEach((b) => b.addEventListener('click', () => {
     const sid = b.dataset.rpSession;
     closeSessionPop();
     activateSession(sid);
   }));
+  const body = el.querySelector('.rp-body-session');
+  if (body) {
+    sessionGlide = bindGlideHighlight(body, {
+      itemSelector: '.rp-sess',
+      activeSelector: '.rp-sess.on',
+      insetX: 4,
+    });
+    sessionGlide.sync({ instant: true });
+  }
 }
 
 function toggleSessionPop() {
@@ -151,8 +176,11 @@ function toggleSessionPop() {
   closeOverlayGroup('drawer-overlay', { reason: 'rail-card' });
   document.dispatchEvent(new CustomEvent('nebula:rail-card-open'));
   if (!connectedHostIds().size) { toast('当前没有已连接的主机', 'warn'); return; }
+  cancelExitTransition(el);
+  el._closing = false;
   sessionOpen = true;
   sidebar()?.classList.add('rail-pop-open');
+  el.setAttribute('data-motion', 'pop-right');
   el.hidden = false;
   el.dataset.kind = 'session';
   el.style.top = '';
@@ -167,7 +195,7 @@ function toggleSessionPop() {
     triggers: () => [document.getElementById('rail-session-status')].filter(Boolean),
     closeOnResize: false,
     onResize: () => { if (sessionOpen) positionSessionCard(); },
-    close: ({ focusTrigger } = {}) => closeSessionPop({ focusBack: !!focusTrigger }),
+    close: ({ focusTrigger, immediate } = {}) => closeSessionPop({ focusBack: !!focusTrigger, immediate: !!immediate }),
   });
   bindSession();
   positionSessionCard();
@@ -187,6 +215,8 @@ export function bindRailCards() {
   document.addEventListener('nebula:state-change', () => {
     if (sessionOpen) {
       if (!connectedHostIds().size) { closeSessionPop(); return; }
+      sessionGlide?.destroy?.();
+      sessionGlide = null;
       pop().innerHTML = sessionHTML();
       bindSession();
       positionSessionCard();

@@ -1,5 +1,6 @@
 // 入口:侧栏收起/展开与面板边界拖拽调宽。
 import { $, hasOpenModal } from '../core.js';
+import { beginLayoutResize, endLayoutResize } from '../core/resize-gate.js';
 import { closeAllOverlays } from '../overlay-manager.js';
 import { refreshCommandStates } from '../commands.js';
 import { fitAllVisible, scheduleResizeSync, scheduleWorkspaceLayout } from '../terminal.js';
@@ -58,35 +59,64 @@ export function setupResizers() {
       if (!panel || panel.classList.contains('hidden') || panel.classList.contains('collapsed') || hasOpenModal()) return;
       closeAllOverlays({ kinds: ['popover'], reason: 'resize-drag' });
       ev.preventDefault();
-      grip.setPointerCapture(ev.pointerId);
+      grip.setPointerCapture?.(ev.pointerId);
       grip.classList.add('dragging');
-      document.body.classList.add('resizing');
+      beginLayoutResize();
       const startX = ev.clientX;
       const startW = panel.getBoundingClientRect().width;
-      const move = (e) => {
-        const dx = e.clientX - startX;
-        const style = getComputedStyle(panel);
-        const minimum = parseFloat(style.minWidth) || 180;
-        const otherWidth = [...document.querySelectorAll('#sidebar, #ai-panel')]
-          .filter((element) => element !== panel && !element.classList.contains('hidden'))
-          .reduce((sum, element) => sum + element.getBoundingClientRect().width, 0);
-        const maximum = Math.max(minimum, Math.min(parseFloat(style.maxWidth) || Infinity, window.innerWidth - otherWidth - 340));
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(panel) : {};
+      const minimum = parseFloat(style.minWidth) || 180;
+      const maxCss = parseFloat(style.maxWidth) || Infinity;
+      const otherWidth = [...document.querySelectorAll('#sidebar, #ai-panel')]
+        .filter((element) => element !== panel && !element.classList.contains('hidden'))
+        .reduce((sum, element) => sum + element.getBoundingClientRect().width, 0);
+      const viewportLimit = typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
+        ? window.innerWidth - otherWidth - 340
+        : Infinity;
+      const maximum = Math.max(minimum, Math.min(maxCss, viewportLimit));
+      let lastWidth = startW;
+      let pendingX = startX;
+      let rafId = null;
+      const applyWidth = () => {
+        const dx = pendingX - startX;
         const requested = side === 'left' ? startW + dx : startW - dx;
-        panel.style.width = Math.round(Math.max(minimum, Math.min(maximum, requested))) + 'px';
-        if (id === 'sidebar-resizer') expandedSidebarWidth = panel.getBoundingClientRect().width;
-        // 拖动过程中只登记下一帧合帧(布局 + fit);同帧多次 pointermove 只 fit 一次,
-        // 尺寸同步由 scheduleResizeSync 的 150ms 防抖收敛为一次 IPC。
-        scheduleWorkspaceLayout();
+        const nextW = Math.round(Math.max(minimum, Math.min(maximum, requested)));
+        if (nextW !== lastWidth) {
+          lastWidth = nextW;
+          panel.style.width = nextW + 'px';
+        }
+        if (id === 'sidebar-resizer') expandedSidebarWidth = nextW;
       };
+      const move = (e) => {
+        pendingX = e.clientX;
+        if (rafId == null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            applyWidth();
+          });
+        }
+      };
+      let finished = false;
       const up = (e) => {
+        if (finished) return;
+        finished = true;
         grip.removeEventListener('pointermove', move);
         grip.removeEventListener('pointerup', up);
         grip.removeEventListener('pointercancel', up);
         grip.removeEventListener('lostpointercapture', up);
+        if (rafId != null) {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (e.type === 'pointerup') {
+          if (typeof e.clientX === 'number') pendingX = e.clientX;
+          applyWidth();
+        }
         grip.classList.remove('dragging');
-        document.body.classList.remove('resizing');
-        if (e.type === 'pointerup') move(e);
-        if (grip.hasPointerCapture(ev.pointerId)) grip.releasePointerCapture(ev.pointerId);
+        if (grip.hasPointerCapture?.(ev.pointerId)) grip.releasePointerCapture?.(ev.pointerId);
+        endLayoutResize();
+        fitAllVisible();
+        scheduleResizeSync();
         scheduleWorkspaceLayout();
         refreshCommandStates();
       };

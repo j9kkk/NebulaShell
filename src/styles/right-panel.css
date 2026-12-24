@@ -63,8 +63,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-header .spacer { flex: 1 1 0; min-width: 0; }
 /* 方案 2：顶栏不再有 AI 业务钮（全量收进 28px 会话条 + 抽屉），
    .rp-head-acts / .rp-head-sep 已随旧 4 钮顶栏一起删除，不再保留占位样式。 */
-.rp-close-btn { color: var(--muted); }
-.rp-close-btn:hover { color: var(--text); }
+.rp-close-btn {
+  color: var(--muted);
+  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.rp-close-btn:hover {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 /* 28px 轻次级会话标题条(AI 页内,顶栏不再挂业务钮):
    左=当前会话标题(点开历史抽屉) + 轻计数 + 后台生成/未读点;右=新建。
    抽屉展开时由 #ai-drawer 的 inset:0 整面覆盖,不会出现双头。 */
@@ -80,9 +86,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--text); cursor: pointer;
   font-family: inherit; font-size: var(--fs-xs); font-weight: 600;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-subbar-toggle:hover { background: var(--hover-bg); }
+.ai-subbar-toggle:hover {
+  background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .ai-subbar-toggle.active { background: var(--active-bg); color: var(--accent); }
 .ai-subbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-subbar-caret { flex: none; display: inline-flex; color: var(--muted); }
@@ -91,15 +100,19 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 22px; height: 22px; padding: 0; border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-subbar-new:hover { background: var(--hover-bg); color: var(--accent); }
+.ai-subbar-new:hover {
+  background: var(--hover-bg); color: var(--accent);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .ai-subbar-new svg { width: 14px; height: 14px; }
 /* 标题条里的计数与圆点走行内排布(不是按钮角标):优先级高于 .ai-drawer-toggle 的绝对定位规则 */
 .ai-thread-subbar .ai-drawer-toggle .ai-thread-dot {
   position: static; display: none; flex: none;
   width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
 }
-.ai-thread-subbar .ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: pulse 1s infinite; }
+.ai-thread-subbar .ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: nb-pulse 1s infinite; }
 .ai-thread-subbar .ai-drawer-toggle.has-unread .ai-thread-dot { display: block; }
 .ai-thread-subbar .ai-drawer-toggle .ai-thread-count-badge {
   position: static; display: none; flex: none;
@@ -121,7 +134,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: none; position: absolute; top: 2px; left: 2px; width: 6px; height: 6px; border-radius: 50%;
   background: var(--accent); pointer-events: none;
 }
-.ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: pulse 1s infinite; }
+.ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: nb-pulse 1s infinite; }
 .ai-drawer-toggle.has-unread .ai-thread-dot { display: block; }
 .ai-thread-count-badge {
   display: none; position: absolute; top: 0; right: 0;
@@ -136,7 +149,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-drawer {
   position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: var(--z-panel-drawer);
   background: var(--panel); display: flex; flex-direction: column; overflow: hidden;
-  box-shadow: var(--floating-shadow);
+  box-shadow: var(--shadow-panel);
 }
 .ai-drawer:not(.hidden):not(.is-closing) {
   animation: drawer-in-right var(--dur-3) var(--ease-out-expo) both;
@@ -173,9 +186,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   position: relative; display: flex; align-items: flex-start; gap: 7px;
   padding: 7px 8px; border-radius: var(--radius-sm); cursor: pointer;
   border-left: 2px solid transparent;
-  transition: background var(--dur-fast) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out);
 }
-.ai-drawer-row:hover { background: var(--hover-bg); }
+.ai-drawer-row:hover {
+  background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo);
+}
 .ai-drawer-list.nb-glide-host .ai-drawer-group-title,
 .ai-drawer-list.nb-glide-host .ai-drawer-row { position: relative; z-index: var(--z-base); }
 .ai-drawer-list.nb-glide-host .ai-drawer-row:hover:not(.active) { background: transparent; }
@@ -209,6 +225,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   width: 22px; height: 20px; padding: 0; border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
+  transition:
+    opacity var(--dur-2) var(--ease-in-out),
+    visibility var(--dur-2) var(--ease-in-out),
+    background var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-row:hover .ai-drawer-row-more,
 .ai-drawer-row:focus-within .ai-drawer-row-more,
@@ -217,15 +239,28 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-drawer-row-more:hover, .ai-drawer-row.menu-open .ai-drawer-row-more {
   background: var(--hover-bg); color: var(--text);
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    visibility var(--dur-1) var(--ease-out-expo),
+    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
 }
+.ai-drawer-row-more:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 抽屉头:← 返回 + 标题 + 轻计数 + ⋯ 更多(2 钮) */
 .ai-drawer-count {
   font-size: var(--fs-2xs); font-weight: 600; color: var(--muted);
   padding: 1px 5px; border-radius: var(--radius-pill);
   background: var(--surface-hover); flex: none; user-select: none;
 }
-.ai-drawer-back { color: var(--muted); }
-.ai-drawer-back:hover { color: var(--text); }
+.ai-drawer-back {
+  color: var(--muted);
+  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-drawer-back:hover {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .ai-drawer-more.active { background: var(--active-bg); color: var(--accent); }
 /* ── P1 历史抽屉：单行搜索 + 内嵌漏斗 + 行内重命名 + 批量管理 ───────────── */
 .ai-drawer-search-row { position: relative; display: flex; align-items: center; gap: 6px; }
@@ -240,9 +275,14 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid transparent; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-filter svg { width: 13px; height: 13px; }
-.ai-drawer-filter:hover { background: var(--hover-bg); color: var(--text); }
+.ai-drawer-filter:hover {
+  background: var(--hover-bg); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-drawer-filter:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 漏斗激活（非「全部」）：图标转 --accent，与过滤标签同色呼应 */
 .ai-drawer-filter.active { color: var(--accent); background: var(--active-bg); border-color: var(--border-subtle); }
 .ai-drawer-filter-chip { display: flex; flex: none; padding: 6px 12px 0; }
@@ -254,8 +294,13 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: var(--surface-hover); color: var(--accent);
   font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
   cursor: pointer;
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-drawer-filter-tag:hover { border-color: var(--accent); background: var(--hover-bg); }
+.ai-drawer-filter-tag:hover {
+  border-color: var(--accent); background: var(--hover-bg);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-drawer-filter-tag:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-drawer-filter-tag svg { width: 11px; height: 11px; }
 .ai-drawer-filter-tag-lbl {
   max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -279,7 +324,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   flex: none; display: flex; align-items: center; gap: 6px;
   height: 40px; padding: 0 10px;
   border-top: 1px solid var(--border-subtle); background: var(--bg2);
-  animation: ai-batch-in var(--dur-2) var(--ease-out-expo) both;
+  animation: fade-up var(--dur-2) var(--ease-out-expo) both;
 }
 .ai-batch-bar.hidden { display: none; }
 .ai-batch-count { font-size: var(--fs-xs); color: var(--muted); }
@@ -289,12 +334,16 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: transparent; color: var(--text);
   font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-batch-act:hover:not(:disabled) { background: var(--hover-bg); border-color: var(--border-hover); }
+.ai-batch-act:hover:not(:disabled) {
+  background: var(--hover-bg); border-color: var(--border-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-batch-act:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-batch-act.danger { color: var(--danger); }
 .ai-batch-act.danger:hover:not(:disabled) { border-color: var(--danger); }
 .ai-batch-act:disabled { opacity: 0.5; cursor: not-allowed; }
-@keyframes ai-batch-in { from { opacity: 0; transform: translateY(6px); } }
 /* 右侧上下文抽屉页签(E3:AI 助手 / 监控):极窄面板(<280px)退回纯图标 */
 .ai-header { container-type: inline-size; }
 .rp-tabs { position: relative; display: flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
@@ -307,11 +356,22 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: inline-flex; align-items: center; gap: 5px; flex: none;
   height: 26px; padding: 0 9px; border: 1px solid transparent; border-radius: var(--radius-sm);
   background: none; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo), border-color var(--dur-2) var(--ease-out-expo);
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .rp-tab .mi { display: inline-flex; width: 13px; }
 .rp-tab svg { width: 13px; height: 13px; }
-.rp-tab:hover { color: var(--text); background: var(--hover-bg); }
+.rp-tab:hover {
+  color: var(--text); background: var(--hover-bg);
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
 .rp-tab[aria-selected="true"] {
   color: var(--text); background: var(--active-bg);
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);

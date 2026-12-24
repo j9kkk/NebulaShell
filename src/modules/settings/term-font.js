@@ -1,6 +1,6 @@
 // 终端字体与字号:字体下拉/自定义输入/字号控件的实时预览与保存后套用。
 import { $, state } from '../core.js';
-import { fitAllVisible, scheduleResizeSync, visibleSessions } from '../terminal.js';
+import { fitAllVisible, scheduleResizeSync } from '../terminal.js';
 import { DEFAULT_TERM_FONT_FAMILY, DEFAULT_TERM_FONT_SIZE, clampTermFontSize, termFontStack } from '../theme.js';
 import { FONT_PRESETS, draftFontFamily, markTermDirty, savedTerminal, termDraft } from './term-draft.js';
 import { renderPreview } from './term-theme.js';
@@ -22,28 +22,37 @@ export function renderFontControls() {
 function applyTermFontToSessions(family, size) {
   const stack = termFontStack(family);
   const fontSize = clampTermFontSize(size, DEFAULT_TERM_FONT_SIZE);
+  let changed = false;
   for (const s of state.sessions.values()) {
     try {
       if (s.term && s.term.options) {
-        s.term.options.fontFamily = stack;
-        s.term.options.fontSize = fontSize;
+        if (s.term.options.fontFamily !== stack) { s.term.options.fontFamily = stack; changed = true; }
+        if (s.term.options.fontSize !== fontSize) { s.term.options.fontSize = fontSize; changed = true; }
       }
     } catch { /* 单个会话异常不阻塞其余标签 */ }
   }
-  for (const s of visibleSessions()) {
-    try { s.fit.fit(); } catch { /* 未挂载的标签无 fit */ }
-  }
-  scheduleResizeSync();
+  if (!changed) return false;
   fitAllVisible();
+  scheduleResizeSync();
+  return true;
+}
+
+let fontPreviewDirty = false;
+
+export function resetFontPreviewDirty() {
+  fontPreviewDirty = false;
 }
 
 /// 把草稿里的字体栈与字号套到所有终端实例(保存后/字体控件实时预览)。
 export function applyTermFont() {
+  fontPreviewDirty = true;
   applyTermFontToSessions(draftFontFamily(), $('#term-fontsize')?.value);
 }
 
 /// 取消/关闭设置时恢复已保存的字体与字号,不能残留草稿预览。
 export function applySavedTermFont() {
+  if (!fontPreviewDirty) return;
+  fontPreviewDirty = false;
   const t = savedTerminal();
   applyTermFontToSessions(t.fontFamily || '', t.fontSize);
 }

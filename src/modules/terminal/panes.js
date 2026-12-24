@@ -1,5 +1,6 @@
 // 终端域子模块:panes
 import { $, activeTab, api, hasOpenModal, state, toast } from '../core.js';
+import { beginLayoutResize, endLayoutResize, isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { lastResize } from './shared-state.js';
 import { icon } from '../../shared/icons.js';
 import { accelOf } from '../keymap.js';
@@ -209,10 +210,18 @@ export function scheduleWorkspaceLayout() {
   // 永远挂起(表现:改了面板尺寸但 fits/溢出提示永不更新)。兜底帧让
   // 布局收敛不依赖前台状态;前台时 rAF 仍先到,行为不变。
   let fired = false;
+  let fallbackTimer = null;
   const run = () => {
     if (fired) return;
     fired = true;
-    workspaceLayoutFrame = null;
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (workspaceLayoutFrame !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(workspaceLayoutFrame);
+      workspaceLayoutFrame = null;
+    }
     if (state.workspace?.mode === 'tiled') {
       const { width, height } = workspaceDimensions();
       const signature = workspaceSignature(state.tabs, width, height);
@@ -222,18 +231,24 @@ export function scheduleWorkspaceLayout() {
     scheduleResizeSync();
   };
   workspaceLayoutFrame = requestAnimationFrame(run);
-  setTimeout(run, 120);
+  fallbackTimer = setTimeout(run, 120);
 }
 
 /// #term-stack 与 #layout-root 共用一个 ResizeObserver:回调只触发上面的合帧
 /// 调度(布局 + fit + 防抖 ssh:resize),不再在回调里同步再 fit 一次。
-/// entry.js 的侧栏/AI 面板拖拽也走 scheduleWorkspaceLayout(),同一帧内多次
-/// 指针事件与观察器回调合并成一次 fit、一次防抖 resize 同步。
+/// 面板/分屏拖拽期间挂起合帧调度,松手后经 resize-gate 统一收口一次。
 export function bindWorkspaceResizeObserver(onResize = null) {
   if (typeof ResizeObserver !== 'function') return null;
-  const observer = new ResizeObserver(() => {
+  const flush = () => {
     scheduleWorkspaceLayout();
     onResize?.();
+  };
+  const observer = new ResizeObserver(() => {
+    if (isLayoutResizing()) {
+      scheduleAfterResize(flush);
+      return;
+    }
+    flush();
   });
   const stack = $('#term-stack');
   const root = $('#layout-root');
@@ -358,25 +373,60 @@ export function visibleSessions() {
 export function attachDivider(div, node, aEl, bEl, wrap) {
   div.addEventListener('mousedown', (e) => {
     e.preventDefault();
-    let raf = 0;
-    const move = (ev) => {
-      const rect = wrap.getBoundingClientRect();
-      const vertical = node.type === 'v';
-      const span = Math.max(1, (vertical ? rect.height : rect.width) - DIVIDER_SIZE);
-      const amin = layoutMinSize(node.a), bmin = layoutMinSize(node.b);
-      const low = (vertical ? amin.height : amin.width) / span;
-      const high = 1 - (vertical ? bmin.height : bmin.width) / span;
-      if (low > high) return; // Window shrank below capacity: do not worsen overflow.
-      const position = vertical ? ev.clientY - rect.top : ev.clientX - rect.left;
-      const ratio = Math.min(high, Math.max(low, (position - DIVIDER_SIZE / 2) / span));
-      node.ratio = ratio;
-      aEl.style.flex = `0 0 calc(${ratio * 100}% - ${ratio * DIVIDER_SIZE}px)`;
-      bEl.style.flex = `0 0 calc(${(1 - ratio) * 100}% - ${(1 - ratio) * DIVIDER_SIZE}px)`;
-      if (!raf) raf = requestAnimationFrame(() => { raf = 0; fitAllVisible(); }); // rAF 节流
+    const vertical = node.type === 'v';
+    const rect = wrap.getBoundingClientRect();
+    const rawAxis = vertical ? rect.height : rect.width;
+    if (!(rawAxis > 0)) return;
+    const span = Math.max(1, rawAxis - DIVIDER_SIZE);
+    const amin = layoutMinSize(node.a), bmin = layoutMinSize(node.b);
+    const low = (vertical ? amin.height : amin.width) / span;
+    const high = 1 - (vertical ? bmin.height : bmin.width) / span;
+    if (low > high) return; // Window shrank below capacity: do not worsen overflow.
+    beginLayoutResize();
+    let rafId = null;
+    let pendingPos = vertical ? e.clientY - rect.top : e.clientX - rect.left;
+    let hasPending = false;
+    let moved = false;
+    let lastRatio = node.ratio;
+    const applyRatio = () => {
+      if (!hasPending) return;
+      hasPending = false;
+      const ratio = Math.min(high, Math.max(low, (pendingPos - DIVIDER_SIZE / 2) / span));
+      if (ratio !== lastRatio) {
+        lastRatio = ratio;
+        node.ratio = ratio;
+        aEl.style.flex = `0 0 calc(${ratio * 100}% - ${ratio * DIVIDER_SIZE}px)`;
+        bEl.style.flex = `0 0 calc(${(1 - ratio) * 100}% - ${(1 - ratio) * DIVIDER_SIZE}px)`;
+      }
     };
-    const up = () => {
+    const move = (ev) => {
+      pendingPos = vertical ? ev.clientY - rect.top : ev.clientX - rect.left;
+      hasPending = true;
+      moved = true;
+      if (rafId == null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          applyRatio();
+        });
+      }
+    };
+    let finished = false;
+    const up = (ev) => {
+      if (finished) return;
+      finished = true;
       document.removeEventListener('mousemove', move);
       document.removeEventListener('mouseup', up);
+      if (rafId != null) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (moved && ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        pendingPos = vertical ? ev.clientY - rect.top : ev.clientX - rect.left;
+        hasPending = true;
+      }
+      applyRatio();
+      endLayoutResize();
+      fitAllVisible();
       scheduleResizeSync(); // 拖拽结束后统一同步 PTY
     };
     document.addEventListener('mousemove', move);

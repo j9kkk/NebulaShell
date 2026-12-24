@@ -4,7 +4,7 @@ import { state } from './state.js';
 import { topModal } from './modal-registry.js';
 import { closeCtxMenu } from './ctx-menu.js';
 import { closeAllOverlays, handleOverlayEscape } from '../overlay-manager.js';
-import { cancelExitTransition, runExitTransition } from './motion.js';
+import { cancelExitTransition, isSurfaceOpen, runExitTransition } from './motion.js';
 import { icon } from '../../shared/icons.js';
 
 const dialogQueues = new Map();
@@ -33,7 +33,8 @@ function syncModalScope() {
     modal.inert = modal !== top;
     if (!modal.classList.contains('hidden')) {
       const order = Number(modal.dataset.modalOrder || 0);
-      modal.style.zIndex = String(Math.min(480, 400 + order * 2));
+      const base = Math.min(480, 400 + order * 2);
+      modal.style.zIndex = isSurfaceOpen(modal) ? String(base) : '399';
     }
   }
   if (document.body.classList.contains('modal-open') !== !!top) document.body.classList.toggle('modal-open', !!top);
@@ -59,6 +60,7 @@ const modalWatchers = new WeakMap();
 function watchModalOpenState(modal) {
   if (typeof MutationObserver !== 'function' || modalWatchers.has(modal)) return;
   const watcher = new MutationObserver(() => {
+    if (modal._closing || modal.classList.contains('is-closing')) return;
     if (modal.classList.contains('hidden') || (modal.tagName === 'DIALOG' && !modal.open)) closeModal(modal);
   });
   watcher.observe(modal, { attributes: true, attributeFilter: ['class', 'open'] });
@@ -109,6 +111,17 @@ export function openModal(id) {
   (control || modal).focus();
 }
 
+function restoreModalFocus(modal) {
+  const target = modalReturns.get(modal);
+  const top = topModal();
+  const owner = modalOwners.get(modal);
+  const sameOwner = !owner || owner.every((value, index) => value === [state.activeTabId, state.activeId, state.activePaneId][index]);
+  // An awaited picker/operation may finish after the user selected a different
+  // tile. Restoring its old terminal would activate that tile and steal focus.
+  if (target?.isConnected && (!top || top.contains(target)) && (top || sameOwner)) target.focus();
+  else if (top && !top.contains(document.activeElement)) top.focus();
+}
+
 export function closeModal(id) {
   const modal = typeof id === 'string' ? $(id) : id;
   if (!modal || modal._closing || (modal.classList.contains('hidden') && !activeModals.has(modal))) return;
@@ -128,30 +141,28 @@ export function closeModal(id) {
   }
   activeModals.delete(modal);
   unwatchModalOpenState(modal);
-  const finalizeClose = () => {
+  const finalizeVisualClose = () => {
     modal._closing = false;
     modal.classList.add('hidden');
     if (modal.tagName === 'DIALOG' && modal.open) modal.close();
     modal.style.zIndex = '';
-    syncModalScope();
-    const target = modalReturns.get(modal);
-    const top = topModal();
-    const owner = modalOwners.get(modal);
-    const sameOwner = !owner || owner.every((value, index) => value === [state.activeTabId, state.activeId, state.activePaneId][index]);
-    // An awaited picker/operation may finish after the user selected a different
-    // tile. Restoring its old terminal would activate that tile and steal focus.
-    if (target?.isConnected && (!top || top.contains(target)) && (top || sameOwner)) target.focus();
-    else if (top && !top.contains(document.activeElement)) top.focus();
     if (modal.dataset.removeOnClose === '1' && modal.isConnected) modal.remove();
   };
   if (!modal.isConnected || modal.classList.contains('hidden') || (modal.tagName === 'DIALOG' && !modal.open)) {
     cancelExitTransition(modal);
-    finalizeClose();
+    finalizeVisualClose();
+    syncModalScope();
+    restoreModalFocus(modal);
     return;
   }
   modal._closing = true;
   modal.inert = true;
-  runExitTransition(modal, 'is-closing', finalizeClose);
+  modal.classList.add('is-closing');
+  modal.style.zIndex = '399';
+  syncModalScope();
+  restoreModalFocus(modal);
+  const targets = [modal, modal.querySelector?.('.modal-card, .palette-card')].filter(Boolean);
+  runExitTransition(modal, 'is-closing', finalizeVisualClose, { targets });
 }
 
 /// 给表单里的「裸标签」补 for:标签自己不带控件、也没有 for 时,指向同一行的控件。
@@ -187,7 +198,7 @@ export function bindModalInteractions() {
     const top = topModal();
     if (!top) return;
     const context = $('#ctx-menu');
-    if (context && !context.classList.contains('hidden') && context.contains(event.target)) return;
+    if (isSurfaceOpen(context) && context.contains(event.target)) return;
     if (event.key === 'Escape') {
       // 1) 弹窗内子浮层（标签/跳板下拉、云账号内联表单、批量结果详情）最先接管 Esc
       if (handleOverlayEscape(event, { modalOpen: true })) return;
@@ -234,7 +245,7 @@ export function bindModalInteractions() {
       if (!modal.isConnected || modal.classList.contains('hidden') || (modal.tagName === 'DIALOG' && !modal.open)) closeModal(modal);
     }
     for (const modal of document.querySelectorAll('.modal:not(.hidden), dialog[open]')) {
-      if (!activeModals.has(modal)) openModal(modal);
+      if (!activeModals.has(modal) && isSurfaceOpen(modal)) openModal(modal);
     }
     syncModalScope();
   }).observe(document.body, { childList: true });

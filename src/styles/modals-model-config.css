@@ -11,8 +11,8 @@
   width: 32px; height: 32px; flex: none; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
 }
-/* 执行态:圆环原地转(复用已有的 ai-spin keyframes,reduced-motion 由全局块兜底) */
-.model-config-toolbar #btn-ai-fetch-models.is-loading svg { animation: ai-spin 0.9s linear infinite; }
+/* 执行态:圆环原地转(复用 animations.css 的规范 nb-spin,reduced-motion 由全局块兜底) */
+.model-config-toolbar #btn-ai-fetch-models.is-loading svg { animation: nb-spin 0.9s linear infinite; }
 .model-chips-quick {
   flex: 1; min-width: 0;
   display: flex; align-items: center;
@@ -34,11 +34,14 @@
 .model-table-row {
   display: flex; align-items: center; gap: 8px;
   padding: 6px 10px; border-bottom: 1px solid var(--border);
-  transition: background var(--dur-fast) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
   font-size: var(--fs-md);
 }
 .model-table-row:last-child { border-bottom: none; }
-.model-table-row:hover { background: var(--hover-bg); }
+.model-table-row:hover {
+  background: var(--hover-surface);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 .model-table-row.is-default { background: var(--surface-hover); }
 .model-row-radio {
   cursor: pointer; margin: 0; flex: none;
@@ -79,9 +82,14 @@
 .model-row-btn {
   background: transparent; border: none; padding: 4px; border-radius: var(--radius-xs);
   color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.model-row-btn:hover { background: var(--surface-hover); color: var(--text); }
+.model-row-btn:hover {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .model-row-btn.del:hover { background: var(--danger-hover-bg); color: var(--danger); }
+.model-row-btn:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 
 /* 编辑模型能力配置弹窗 */
 .model-config-card {
@@ -120,8 +128,13 @@
   border: 0; border-radius: var(--radius-xs); background: none;
   color: var(--muted); cursor: pointer; padding: 4px;
   display: inline-flex; align-items: center; justify-content: center;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.reasoning-level-del:hover { color: var(--danger); background: var(--surface-hover); }
+.reasoning-level-del:hover {
+  color: var(--danger); background: var(--surface-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.reasoning-level-del:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .reasoning-levels-empty { font-size: var(--fs-sm); color: var(--muted); }
 .reasoning-add-row {
   display: flex; gap: 6px; align-items: center;
@@ -316,9 +329,11 @@
    transform 撑不开布局,收起方向也无从动画;实际每帧 fit 与手动拖拽调宽走的是
    同一条 ResizeObserver 路径,开销可接受,故改为双向宽度过渡。
    拖拽调宽逐帧写 width,过渡必须关掉,否则拖动不跟手。 */
-body.resizing #sidebar,
-body.resizing #ai-panel,
-body.resizing #ai-panel > * { transition: none; }
+body.resizing #app *:not(.resizer):not(.resizer-grip),
+body.resizing #app *:not(.resizer)::before,
+body.resizing #app *:not(.resizer)::after {
+  transition: none !important;
+}
 
 /* 窗格:聚焦描边淡入,减少分屏时焦点跳变的突兀感 */
 .term-pane { transition: outline-color var(--dur-2) var(--ease-out-expo), box-shadow var(--dur-3) var(--ease-out-expo); }
@@ -336,7 +351,7 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
     scroll-behavior: auto !important;
   }
   /* 呼吸/雷达/按压形变类状态元素的静态可见兜底 */
-  .ai-thread-trigger.has-busy .ai-thread-dot { animation: none; }
+  .nb-anim-infinite { animation: none; }
   .ai-scroll-dot { animation: none; }
   .switch:active .switch-slider::after,
   .switch input[type="checkbox"]:checked:active + .switch-slider::after { width: 16px; }
@@ -348,9 +363,9 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
   .nb-fold,
   .nb-glide-layer,
   .nb-seg-thumb,
+  #nb-tooltip,
   .side-panel,
   .side-panel .side-header,
-  .side-panel .host-group-strip-wrap,
   .side-panel .side-body,
   .mon-mini-crosshair,
   .mon-mini-hdot,
@@ -361,13 +376,15 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
     transition-duration: 0.01ms !important;
     transition-delay: 0s !important;
   }
+  #nb-tooltip,
   .side-panel .side-header,
-  .side-panel .host-group-strip-wrap,
   .side-panel .side-body,
   .mon-mini-tt,
   .rp-mon-tooltip {
     transform: none !important;
   }
+  [data-motion],
+  [data-motion].is-closing,
   .is-closing,
   .is-closing .modal-card,
   .is-closing .palette-card {

@@ -8,7 +8,7 @@ const MOTION_KEY = Symbol.for('nebula.motion');
 const getMotion = () => (typeof globalThis !== 'undefined' ? globalThis[MOTION_KEY] : null);
 const runExit = (el, cls, done) => {
   const m = getMotion();
-  if (m?.runExitTransition) { m.runExitTransition(el, cls, done); return; }
+  if (m?.runExitTransition) { m.runExitTransition(el, cls, done, { targets: [el] }); return; }
   el?.classList?.remove(cls);
   done?.();
 };
@@ -78,6 +78,13 @@ export function openAnchoredPopover(opts = {}) {
     document.body.appendChild(el);
   }
   cancelExit(el);
+  el._closing = false;
+  const defaultMotion = placement === 'top' ? 'pop-up' : placement === 'right' ? 'pop-right' : 'pop-down';
+  if (el.dataset) {
+    if (!el.dataset.motion) el.dataset.motion = defaultMotion;
+  } else if (!el.getAttribute?.('data-motion')) {
+    el.setAttribute?.('data-motion', defaultMotion);
+  }
   el.classList?.remove('hidden');
   trigger?.setAttribute?.('aria-expanded', 'true');
   const pos = trigger
@@ -104,6 +111,7 @@ export function openAnchoredPopover(opts = {}) {
         trigger.focus();
       }
       const finish = () => {
+        el._closing = false;
         el.classList?.add('hidden');
       };
       if (closeOpts.immediate || !el.isConnected || el.classList?.contains('hidden')) {
@@ -111,6 +119,7 @@ export function openAnchoredPopover(opts = {}) {
         finish();
         return;
       }
+      el._closing = true;
       runExit(el, 'is-closing', finish);
     },
   });

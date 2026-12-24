@@ -21,10 +21,9 @@
   border-top: 1px solid var(--border-subtle);
   max-height: 58%;
   overflow-y: auto;
-  animation: ai-anchor-in var(--dur-3) var(--ease-out-expo);
+  animation: fade-up var(--dur-3) var(--ease-out-expo);
 }
 .ai-confirm-anchor.hidden { display: none; }
-@keyframes ai-anchor-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .ai-confirm-context {
   display: flex; align-items: center; gap: 6px;
   font-size: var(--fs-xs); color: var(--muted);
@@ -115,10 +114,20 @@
   font-size: var(--fs-xs);
   line-height: 18px;
   cursor: pointer;
+  transition:
+    border-color var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    background var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-notice-act:hover {
   border-color: var(--accent);
   color: var(--accent);
+  transition:
+    border-color var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 
 /* 确认卡卡头的主机胶囊（步骤行不再画 @主机 胶囊，只有多机回合的轻量前缀） */
@@ -155,10 +164,21 @@
   font-size: var(--fs-xs);
   font-weight: 600;
   cursor: pointer;
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-confirm-host-btn:hover {
   background: var(--hover-bg);
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
 }
+.ai-confirm-host-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-confirm-host-pick.nb-fold {
   margin-top: -6px;
   padding: 0;
@@ -189,10 +209,13 @@
   font-size: var(--fs-xs);
   text-align: left;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-confirm-host-opt:hover {
   background: var(--hover-bg);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
+.ai-confirm-host-opt:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-confirm-host-opt.active {
   color: var(--accent);
   font-weight: 600;
@@ -231,10 +254,20 @@
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   cursor: pointer;
+  transition:
+    border-color var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    background var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-ask-pick:hover {
   border-color: var(--accent);
   color: var(--accent);
+  transition:
+    border-color var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-ask-dot {
   width: 6px;
@@ -257,10 +290,11 @@
   width: 22px; height: 22px; padding: 0; flex: 0 0 22px;
   background: none; border: none; border-radius: var(--radius-sm);
   color: var(--muted); cursor: pointer; user-select: none;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-context-trigger:hover {
   background: var(--surface-hover-weak); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-context-trigger:disabled { opacity: 0.5; cursor: not-allowed; }
 /* 上下文环与右侧模型钮同属一组读数列:环只是「一眼占用率」,不该按 26px 的
@@ -402,8 +436,12 @@
   background: none; border: none; border-radius: var(--radius-sm);
   color: var(--muted); font-size: var(--fs-sm); font-family: inherit;
   cursor: pointer; white-space: nowrap;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), filter var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-model-trigger:hover { background: var(--surface-hover); color: var(--text); }
+.ai-model-trigger:hover {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), filter var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
 .ai-model-trigger:disabled { opacity: 0.6; cursor: not-allowed; }
 /* 未配置模型态:文案是"点击配置"引导,用 accent 色暗示可点 */
 .ai-model-trigger.ai-model-unset { color: var(--accent); }
@@ -448,6 +486,7 @@
   padding: 7px 10px; background: none; border: none; border-radius: var(--radius-sm);
   color: var(--text); font-size: var(--fs-sm); font-family: inherit; text-align: left;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
 }
 /* 模型名容器:允许收缩并省略。菜单定宽后长模型名只能走省略号,
    不能把菜单(以及里面的滑轨)顶宽。 */
@@ -455,7 +494,10 @@
   flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.ai-model-menu-item:hover { background: var(--surface-hover); }
+.ai-model-menu-item:hover {
+  background: var(--surface-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 #ai-model-menu-list.nb-glide-host .ai-model-menu-item { position: relative; z-index: var(--z-base); }
 #ai-model-menu-list.nb-glide-host .ai-model-menu-item:hover { background: transparent; }
 .ai-model-menu-item.active { color: var(--accent); }
@@ -482,8 +524,13 @@
   display: inline-flex; align-items: center; justify-content: center;
   border: none; border-radius: 50%; background: transparent;
   color: var(--muted); font-size: var(--fs-xs); cursor: help;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-mode-help:hover, .ai-mode-help:focus-visible { background: var(--surface-hover); color: var(--text); }
+.ai-mode-help:hover, .ai-mode-help:focus-visible {
+  background: var(--surface-hover); color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-mode-help:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 帮助浮层:与菜单同底座,z 高于菜单(70);图标 + 标题/说明两级字号表达层级 */
 .ai-mode-help-pop {
   position: fixed; z-index: var(--z-popover-sub); width: 300px; max-width: calc(100vw - 16px);
@@ -531,8 +578,12 @@
   padding: 7px 10px; background: none; border: none; border-radius: var(--radius-sm);
   color: var(--text); font-size: var(--fs-sm); font-family: inherit; text-align: left;
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
 }
-.ai-mode-menu-item:hover:not(:disabled) { background: var(--surface-hover); }
+.ai-mode-menu-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 #ai-mode-menu-list.nb-glide-host .ai-mode-menu-item { position: relative; z-index: var(--z-base); }
 #ai-mode-menu-list.nb-glide-host .ai-mode-menu-item:hover:not(:disabled) { background: transparent; }
 .ai-mode-menu-item.active { color: var(--accent); }
@@ -553,14 +604,25 @@
 .ai-mode-grants { margin-top: 2px; padding: 4px 4px 2px; border-top: 1px solid var(--border); }
 .ai-mode-grants[hidden] { display: none; }
 .ai-mode-grants-title { padding: 2px 6px 4px; font-size: var(--fs-xs); color: var(--muted); }
-.ai-mode-grant { display: flex; align-items: center; gap: 6px; padding: 2px 4px 2px 6px; border-radius: var(--radius-sm); font-size: var(--fs-sm); }
-.ai-mode-grant:hover { background: var(--surface-hover); }
+.ai-mode-grant {
+  display: flex; align-items: center; gap: 6px; padding: 2px 4px 2px 6px; border-radius: var(--radius-sm); font-size: var(--fs-sm);
+  transition: background var(--dur-2) var(--ease-in-out);
+}
+.ai-mode-grant:hover {
+  background: var(--surface-hover);
+  transition: background var(--dur-1) var(--ease-out-expo);
+}
 .ai-mode-grant-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-mode-grant-revoke {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 20px; height: 20px; padding: 0; border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-mode-grant-revoke:hover { background: var(--danger-hover-bg); color: var(--danger); }
+.ai-mode-grant-revoke:hover {
+  background: var(--danger-hover-bg); color: var(--danger);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-mode-grant-revoke:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 发送/停止同钮的四态视觉见文件上方 .ai-input-row .ai-send 段（圆形多态） */
 

@@ -138,8 +138,13 @@ input[type="color"].color-picker::-webkit-color-swatch { border: 0; border-radiu
   color: var(--muted);
   font-size: var(--fs-xs);
   cursor: pointer;
+  transition: color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.term-sample-btn:hover { color: var(--text); border-color: var(--border-hover); }
+.term-sample-btn:hover {
+  color: var(--text); border-color: var(--border-hover); background: var(--hover-surface);
+  transition: color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.term-sample-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .term-import-textarea {
   width: 100%;
   min-height: 84px;

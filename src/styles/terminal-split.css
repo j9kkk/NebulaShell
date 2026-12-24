@@ -88,10 +88,13 @@
   background: var(--bg2); color: var(--text);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   cursor: pointer; font-size: var(--fs-md); line-height: 1.35;
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-2) var(--ease-in-out);
 }
-.pp-item:hover { border-color: var(--accent); background: var(--hover-bg); transform: translateY(-1px); }
-.pp-item:active { transform: none; }
+.pp-item:hover {
+  border-color: var(--accent); background: var(--hover-bg); transform: translateY(-1px);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.pp-item:active:not(:disabled) { transform: scale(var(--press-scale-card)); transition-duration: var(--dur-1); }
 /* ↑↓ 选中态:与悬停同款外观,但位移归零(避免移动中的高亮) */
 .pp-item.active { border-color: var(--accent); background: var(--hover-bg); }
 .pp-item.active .pp-go { opacity: 1; transform: none; color: var(--accent); }
@@ -117,9 +120,13 @@
   background: transparent; color: var(--muted);
   border: 1px dashed var(--border-hover); border-radius: var(--radius-sm);
   cursor: pointer; font-size: var(--fs-sm);
-  transition: border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.pp-add:hover { border-color: var(--accent); color: var(--accent); background: var(--hover-bg); }
+.pp-add:hover {
+  border-color: var(--accent); color: var(--accent); background: var(--hover-bg);
+  transition: border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.pp-add:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .pp-add svg { display: block; flex: none; }
 
 /* 广播条 */

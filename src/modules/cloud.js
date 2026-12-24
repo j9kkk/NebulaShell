@@ -1,6 +1,6 @@
 // 云主机导入:多账号凭据 + 全区域一键拉取
 import { $, PROVIDER_LABEL, api, askConfirm, closeModal, state, toast } from './core.js';
-import { prefersReducedMotion, setFoldOpen } from './core/motion.js';
+import { prefersReducedMotion, setFoldOpen, syncSegmentedThumb } from './core/motion.js';
 import { closeOverlay, openOverlay } from './overlay-manager.js';
 import { connectHost } from './terminal.js';
 import { refreshHosts, secretMask } from './hosts.js';
@@ -159,8 +159,16 @@ function attachCloudForm(form) {
   return true;
 }
 
+export function syncCloudTabsThumb() {
+  const tabs = typeof document !== 'undefined' ? document.querySelector?.('.cloud-tabs') : null;
+  if (!tabs) return;
+  const active = tabs.querySelector?.('.active, .on, [aria-selected="true"]') || null;
+  syncSegmentedThumb(tabs, active);
+}
+
 /// 云导入向导瘦身横条与零账号引导状态
 export function renderCloudImportStrip() {
+  syncCloudTabsThumb();
   const strip = $('#cloud-import-account-strip');
   if (!strip) return;
   const summaryEl = $('#cloud-strip-summary');

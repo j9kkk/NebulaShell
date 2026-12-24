@@ -89,7 +89,7 @@
   transition: transform var(--dur-3) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo);
 }
 .launch-card:hover::after { background-position: -50% 0; }
-.launch-card:active { transform: translateY(0) scale(0.99); transition-duration: var(--dur-1); }
+.launch-card:active { transform: translateY(0) scale(var(--press-scale-card)); transition-duration: var(--dur-1); }
 .lc-icon {
   width: 34px; height: 34px; flex: none;
   border-radius: var(--radius-sm);
@@ -109,7 +109,10 @@
   transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-in-out);
 }
 .lc-arrow svg { display: block; }
-.launch-card:hover .lc-arrow { transform: translateX(3px); color: var(--accent); }
+.launch-card:hover .lc-arrow {
+  transform: translateX(3px); color: var(--accent);
+  transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+}
 
 .launch-empty {
   display: flex; align-items: flex-start; gap: 12px;
@@ -154,13 +157,13 @@
 .cmd-chip:hover {
   background: var(--bg2);
   border-color: var(--border);
-  transition-duration: var(--dur-1);
+  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 .cmd-chip:hover .cmd-chip-ico {
   transform: rotate(8deg) scale(1.06);
   transition: transform var(--dur-1) var(--ease-out-expo);
 }
-.cmd-chip:active { transform: scale(0.97); }
+.cmd-chip:active:not(:disabled) { transform: scale(var(--press-scale)); }
 
 .cloud-banner {
   padding: 14px;

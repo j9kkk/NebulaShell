@@ -187,9 +187,13 @@
   color: var(--text);
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.term-follow-card:hover { border-color: var(--border-hover); background: var(--surface-hover-weak); }
+.term-follow-card:hover {
+  border-color: var(--border-hover); background: var(--surface-hover-weak);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.term-follow-card:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .term-follow-card.active { background: var(--active-bg); border-color: var(--accent); }
 .term-follow-left {
   display: inline-flex;
@@ -249,10 +253,13 @@
   color: var(--text);
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.term-preset-card:hover { border-color: var(--border-hover); background: var(--surface-hover-weak); }
-.term-preset-card:active { transform: scale(0.985); }
+.term-preset-card:hover {
+  border-color: var(--border-hover); background: var(--surface-hover-weak);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.term-preset-card:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .term-preset-card.active {
   background: var(--active-bg);
   border-color: var(--accent);
@@ -343,7 +350,12 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   min-width: 0;
-  transition: border-color var(--dur-2) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out);
+}
+.term-custom-card:hover {
+  border-color: var(--border-hover);
+  background: var(--surface-hover-weak);
+  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo);
 }
 .term-custom-card .term-preset-name {
   white-space: normal;
@@ -365,7 +377,9 @@
   cursor: pointer;
   text-align: left;
   padding: 0;
+  transition: opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
+.term-custom-select:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .term-custom-card-actions {
   display: inline-flex;
   align-items: center;
@@ -383,16 +397,18 @@
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  transition: color var(--dur-1) var(--ease), background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-mini-btn:hover {
   color: var(--text);
   background: var(--surface-hover);
   border-color: var(--border);
+  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-mini-btn.danger:hover {
   color: var(--danger);
   background: var(--danger-hover-bg);
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
+.term-mini-btn:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 

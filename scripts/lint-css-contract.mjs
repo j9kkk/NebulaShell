@@ -55,11 +55,12 @@ function scan(css) {
   const stack = []; // { selector | atrule }
   let buf = '';
   let bufStart = 0;
+  let nextBlockId = 1;
   for (let i = 0; i < clean.length; i++) {
     const c = clean[i];
     if (c === '{') {
       const head = buf.trim();
-      stack.push({ head, start: bufStart, isAt: head.startsWith('@') });
+      stack.push({ head, start: bufStart, isAt: head.startsWith('@'), blockId: nextBlockId++ });
       buf = ''; bufStart = i + 1;
     } else if (c === '}') {
       flushDecls(buf, bufStart, stack, decls, lineOf);
@@ -82,20 +83,23 @@ function flushDecls(chunk, start, stack, out, lineOf) {
   if (!selectorFrames.length) return; // 顶层垃圾
   const selector = selectorFrames.map((f) => f.head.trim()).join(' ');
   const atrules = stack.filter((f) => f.isAt).map((f) => f.head.trim());
+  const blockId = selectorFrames[selectorFrames.length - 1].blockId;
   // 一个块里可能有多条声明,按位置逐条定位
   let cursor = start;
   for (const part of text.split(';')) {
     const raw = part.trim();
-    cursor = start + (chunk.indexOf(part, Math.max(0, cursor - start)) | 0);
     if (!raw || !raw.includes(':')) continue;
+    const pos = chunk.indexOf(raw, Math.max(0, cursor - start));
+    const declPos = pos >= 0 ? start + pos : start;
+    cursor = declPos + raw.length;
     const idx = raw.indexOf(':');
     const prop = raw.slice(0, idx).trim();
     const value = raw.slice(idx + 1).trim();
     if (!prop) continue;
     // scopeStart = 这条声明所在作用域的最上行(最外层 @media / 规则块)，allow 注释从这里往下找
     const starts = stack.map((f) => lineOf(f.start));
-    out.push({ prop, value, selector, atrules, line: lineOf(start), frame: stack.length,
-      scopeStartLine: Math.min(...starts) });
+    out.push({ prop, value, selector, atrules, line: lineOf(declPos), frame: stack.length,
+      scopeStartLine: Math.min(...starts), blockId });
   }
 }
 
@@ -120,6 +124,139 @@ const VAR_OK = /^var\(--/;
 const JS_INLINE_VARS = new Set(['--x', '--y', '--s', '--delay', '--i', '--n']);
 // 本文件里定义过的自定义属性(scan 后填充),供 token-undefined 判定
 let definedVars = new Set();
+
+// Layer D: hover-transition / overlay-elevation / keyframes-single-source 共享辅助
+const HOVER_COLOR_PROPS = new Set(['background', 'background-color', 'border-color', 'color']);
+const OVERLAY_Z_RE = /^var\(\s*(--z-(?:popover|popover-sub|menu|menu-sub|tooltip))\s*\)$/;
+const LOW_ELEVATION_SHADOW_RE = /\bvar\(\s*(--(?:shadow-xs|shadow-sm|floating-shadow))\b/;
+const ACTIVE_PSEUDO_RE = /:active(?![a-zA-Z0-9_-])/;
+const PRESS_SCALE_LITERAL_RE = /\bscale\(\s*(?:0?\.\d+)(?:\s*,\s*(?:0?\.\d+))?\s*\)/i;
+const CANONICAL_KEYFRAME_NAMES = new Set([
+  'pop-in', 'fade-in', 'card-in', 'palette-in', 'tab-in',
+  'pop-in-up', 'pop-in-right', 'drawer-in-right',
+  'fade-out', 'card-out', 'pop-out', 'pop-out-up', 'pop-out-right', 'drawer-out-right',
+  'nb-spin', 'nb-pulse', 'pixel-on', 'shimmer-text', 'fade-up',
+  'spin', 'pulse',
+]);
+const CANONICAL_KEYFRAME_ALIAS_RE = /(?:^|-)(?:spin|pulse|fade-up|pop-(?:in|out)(?:-(?:up|right))?)$/i;
+const RETIRED_KEYFRAME_ALIASES = new Set(['ai-anchor-in', 'ai-batch-in']);
+const VARIANT_MODIFIER_RE = /^(\.[a-zA-Z0-9_-]+-[a-zA-Z0-9_-]+)-(?:new|close|open|primary|secondary|danger|warn|ok|ghost|sm|lg|xs|alt|mini|icon|solid|outline|muted|active|selected|accent|edit|del|add)$/;
+const STANDARD_INTERACTIVE_BASES = ['.btn', 'input', 'select', 'textarea', '.nb-icon-act', '.nb-row-interactive'];
+
+function splitTopLevel(str, sep = ',') {
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i];
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth = Math.max(0, depth - 1);
+    if (c === sep && depth === 0) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += c;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function stripBalancedPseudo(sel, pseudo) {
+  let out = '';
+  let i = 0;
+  while (i < sel.length) {
+    if (sel.startsWith(`${pseudo}(`, i)) {
+      let j = i + pseudo.length + 1;
+      let depth = 1;
+      while (j < sel.length && depth > 0) {
+        if (sel[j] === '(') depth++;
+        else if (sel[j] === ')') depth--;
+        j++;
+      }
+      i = j;
+    } else {
+      out += sel[i++];
+    }
+  }
+  return out;
+}
+
+function expandFunctionalPseudos(sel) {
+  const m = /:(?:is|where)\(/.exec(sel);
+  if (!m) return [sel];
+  const openIdx = m.index + m[0].length - 1;
+  let depth = 1;
+  let closeIdx = openIdx + 1;
+  while (closeIdx < sel.length && depth > 0) {
+    if (sel[closeIdx] === '(') depth++;
+    else if (sel[closeIdx] === ')') depth--;
+    closeIdx++;
+  }
+  const inner = sel.slice(openIdx + 1, closeIdx - 1);
+  const prefix = sel.slice(0, m.index);
+  const suffix = sel.slice(closeIdx);
+  const res = [];
+  for (const part of splitTopLevel(inner, ',')) {
+    res.push(...expandFunctionalPseudos(`${prefix}${part}${suffix}`));
+  }
+  return res;
+}
+
+function normalizeHoverSelector(sel) {
+  return stripBalancedPseudo(sel, ':not')
+    .replace(/:(?:hover|focus|focus-visible|focus-within|active|checked|disabled|enabled|visited|first-child|last-child|only-child|nth-child\([^)]*\)|nth-of-type\([^)]*\)|empty|placeholder-shown|indeterminate|open|target)/g, '')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\s*([>+~])\s*/g, ' $1 ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function lastCompoundSelector(normalized) {
+  const parts = normalized.split(/[\s>+~]+/).filter(Boolean);
+  return parts[parts.length - 1] || '';
+}
+
+function selectorHasGlideHost(sel) {
+  return /\.nb-glide-host\b/.test(stripBalancedPseudo(sel, ':not'));
+}
+
+function selectorHasNotGlideHost(sel) {
+  return /:not\(\s*\.nb-glide-host\s*\)/.test(sel);
+}
+
+let hoverIndex = {
+  baseFull: new Set(),
+  baseLast: new Set(),
+  baseSingle: new Set(STANDARD_INTERACTIVE_BASES),
+  baseAncestorTag: new Set(),
+  glideFull: new Set(),
+  glideLast: new Set(),
+  glideSingle: new Set(),
+};
+
+function matchesHoverTarget(normalized, last, useGlide) {
+  if (!normalized || !last) return true;
+  const hasPseudo = /::(?:before|after)\b/.test(last);
+  if (hoverIndex.baseFull.has(normalized) || hoverIndex.baseLast.has(last)) return true;
+  if (useGlide && (hoverIndex.glideFull.has(normalized) || hoverIndex.glideLast.has(last))) return true;
+  if (!hasPseudo) {
+    const toks = last.match(/(?:\.[a-zA-Z0-9_-]+|#[a-zA-Z0-9_-]+|^[a-zA-Z][a-zA-Z0-9_-]*)/g) || [];
+    for (const t of toks) {
+      if (hoverIndex.baseSingle.has(t)) return true;
+      if (useGlide && hoverIndex.glideSingle.has(t)) return true;
+      const vm = VARIANT_MODIFIER_RE.exec(t);
+      if (vm && hoverIndex.baseSingle.has(vm[1])) return true;
+    }
+    const parts = normalized.split(/\s+/);
+    if (parts.length >= 2) {
+      for (let k = 1; k < parts.length; k++) {
+        if (hoverIndex.baseAncestorTag.has(parts.slice(0, k).join(' '))) return true;
+      }
+    }
+  }
+  return false;
+}
 
 const rules = [
   {
@@ -273,6 +410,61 @@ const rules = [
     },
   },
   {
+    // Layer D: :active 按压缩放必须走 --press-scale* token（禁止裸写 scale(0.xx)）
+    id: 'press-scale-token',
+    level: 'warn',
+    check: ({ prop, value, selector, atrules }) => {
+      if (prop !== 'transform') return null;
+      if (atrules.some((a) => /^@keyframes\b/.test(a))) return null;
+      if (!ACTIVE_PSEUDO_RE.test(selector)) return null;
+      const v = value.replace(/\s*!important\s*$/i, '').trim();
+      if (/^(?:none|inherit|initial|unset)$/i.test(v)) return null;
+      const m = PRESS_SCALE_LITERAL_RE.exec(v);
+      if (!m) return null;
+      return `:active 按压缩放使用裸数字 ${m[0]} —— 改用 var(--press-scale / --press-scale-sm / --press-scale-card)`;
+    },
+  },
+  {
+    // Layer D: 浮层/菜单/Tooltip 海拔阴影守门（禁止与低海拔微控件阴影混用）
+    id: 'overlay-elevation',
+    level: 'warn',
+    check: ({ prop, value, overlayZ }) => {
+      if (prop !== 'box-shadow' || !overlayZ) return null;
+      const m = LOW_ELEVATION_SHADOW_RE.exec(value);
+      if (!m) return null;
+      return `浮层 (${overlayZ}) 禁止使用低海拔阴影 ${m[1]} —— 改用 var(--shadow-pop / --shadow-panel / --menu-shadow / --shadow-popover / --shadow-overlay)`;
+    },
+  },
+  {
+    // Layer D: 悬停变色/变底/变框必须具备基础态 transition 或纳入 .nb-glide-host 滑块体系（禁止硬切）
+    id: 'hover-transition',
+    level: 'warn',
+    check: ({ prop, value, selector, atrules }) => {
+      if (!HOVER_COLOR_PROPS.has(prop)) return null;
+      if (atrules.some((a) => /prefers-reduced-motion/.test(a))) return null;
+      if (!selector.includes(':hover')) return null;
+      const v = value.replace(/\s*!important\s*$/i, '').trim();
+      if (/^(?:transparent|none|inherit|initial|unset)$/i.test(v)) return null;
+      const badBranches = [];
+      for (const branch of splitTopLevel(selector, ',')) {
+        if (!branch.includes(':hover')) continue;
+        if (/::-webkit-scrollbar/.test(branch)) continue;
+        if (/(?::disabled\b|\[disabled\]|\[aria-disabled="true"\]|\.locked\b|\.readonly\b)/.test(branch)) continue;
+        for (const exp of expandFunctionalPseudos(branch)) {
+          if (!exp.includes(':hover')) continue;
+          const isNotGlideFallback = selectorHasNotGlideHost(exp);
+          const normalized = normalizeHoverSelector(exp);
+          const last = lastCompoundSelector(normalized);
+          if (!matchesHoverTarget(normalized, last, !isNotGlideFallback)) {
+            badBranches.push(exp.trim());
+          }
+        }
+      }
+      if (!badBranches.length) return null;
+      return `${badBranches.join(', ')} 缺少基础态 transition（或未纳入 .nb-glide-host） —— hover 变色/变底禁止硬切`;
+    },
+  },
+  {
     // R1:td/th/li 上画线需确认「数据槽位只放数据行」;颜色必须走 token(支持 1px solid var(--…))或 none/0
     id: 'row-decoration',
     level: 'info',
@@ -344,6 +536,108 @@ for (const entry of entries) {
   }
 }
 
+// Layer D: 跨文件收集基础态 transition 选择器与 .nb-glide-host 纳管选择器，供 hover-transition 判定
+hoverIndex = {
+  baseFull: new Set(),
+  baseLast: new Set(),
+  baseSingle: new Set(STANDARD_INTERACTIVE_BASES),
+  baseAncestorTag: new Set(),
+  glideFull: new Set(),
+  glideLast: new Set(),
+  glideSingle: new Set(),
+};
+for (const unit of prepared) {
+  for (const d of unit.decls) {
+    if (d.atrules.some((a) => /prefers-reduced-motion/.test(a))) continue;
+    const isTransition = (d.prop === 'transition' || d.prop === 'transition-property')
+      && !/^(?:none|inherit|initial|unset)$/i.test(d.value.replace(/\s*!important\s*$/i, '').trim());
+    if (isTransition) {
+      for (const branch of splitTopLevel(d.selector, ',')) {
+        for (const exp of expandFunctionalPseudos(branch)) {
+          if (exp.includes(':hover')) continue;
+          const n = normalizeHoverSelector(exp);
+          if (!n) continue;
+          hoverIndex.baseFull.add(n);
+          const l = lastCompoundSelector(n);
+          if (l) {
+            hoverIndex.baseLast.add(l);
+            if (!/::/.test(l)) {
+              const classes = l.match(/(?:\.[a-zA-Z0-9_-]+|#[a-zA-Z0-9_-]+)/g) || [];
+              if (classes.length === 1) hoverIndex.baseSingle.add(classes[0]);
+              const parts = n.split(/\s+/);
+              if (parts.length >= 2 && /^(?:button|a|li|tr|label|summary)$/.test(l)) {
+                hoverIndex.baseAncestorTag.add(parts.slice(0, -1).join(' '));
+              }
+            }
+          }
+        }
+      }
+    }
+    if (d.selector.includes('.nb-glide-host')) {
+      for (const branch of splitTopLevel(d.selector, ',')) {
+        for (const exp of expandFunctionalPseudos(branch)) {
+          if (!selectorHasGlideHost(exp)) continue;
+          const n = normalizeHoverSelector(exp);
+          const l = lastCompoundSelector(n);
+          if (!l || l.includes('.nb-glide-host') || l.includes('.nb-glide-layer')) continue;
+          hoverIndex.glideFull.add(n);
+          hoverIndex.glideLast.add(l);
+          if (!/::/.test(l)) {
+            const classes = l.match(/(?:\.[a-zA-Z0-9_-]+|#[a-zA-Z0-9_-]+)/g) || [];
+            if (classes.length === 1) hoverIndex.glideSingle.add(classes[0]);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Layer D: @keyframes 单一数据源守门（禁止跨包重复定义，禁止在 animations.css 之外复刻通用原语/别名）
+const seenKeyframes = new Map();
+for (const unit of prepared) {
+  const cleanCss = blank(unit.css);
+  const inAnimationsFile = path.basename(unit.path) === 'animations.css';
+  for (const m of cleanCss.matchAll(/@keyframes\s+([a-zA-Z_-][a-zA-Z0-9_-]*)\s*\{/g)) {
+    const name = m[1];
+    const line = cleanCss.slice(0, m.index).split('\n').length;
+    const fakeDecl = { line, scopeStartLine: line };
+    const prev = seenKeyframes.get(name);
+    if (prev) {
+      if (allowComment(unit.srcLines, fakeDecl, 'keyframes-single-source')) {
+        allowedByRule.set('keyframes-single-source', (allowedByRule.get('keyframes-single-source') || 0) + 1);
+        allowedTotal++;
+      } else {
+        findings.push({
+          rule: 'keyframes-single-source', level: 'warn', file: unit.display, line,
+          selector: `@keyframes ${name}`, prop: '@keyframes', value: name,
+          msg: `重复定义 @keyframes ${name}（首次定义在 ${prev.unit.display}:${prev.line}） —— 同名关键帧全站只允许一处定义`,
+        });
+        byRule.set('keyframes-single-source', (byRule.get('keyframes-single-source') || 0) + 1);
+        total++;
+      }
+      continue;
+    }
+    seenKeyframes.set(name, { unit, line });
+    const isCanonicalOrAlias = CANONICAL_KEYFRAME_NAMES.has(name)
+      || CANONICAL_KEYFRAME_ALIAS_RE.test(name)
+      || RETIRED_KEYFRAME_ALIASES.has(name);
+    if (!inAnimationsFile && isCanonicalOrAlias) {
+      if (allowComment(unit.srcLines, fakeDecl, 'keyframes-single-source')) {
+        allowedByRule.set('keyframes-single-source', (allowedByRule.get('keyframes-single-source') || 0) + 1);
+        allowedTotal++;
+      } else {
+        findings.push({
+          rule: 'keyframes-single-source', level: 'warn', file: unit.display, line,
+          selector: `@keyframes ${name}`, prop: '@keyframes', value: name,
+          msg: `在 animations.css 之外定义通用动效关键帧/别名 ${name} —— 请直接复用 animations.css 中的 nb-spin / nb-pulse / fade-up / pop-in 原语`,
+        });
+        byRule.set('keyframes-single-source', (byRule.get('keyframes-single-source') || 0) + 1);
+        total++;
+      }
+    }
+  }
+}
+
 // D0:全局只允许一个 :root 块(补 token 回主块写,避免靠后的 :root 静默盖掉亮色值)
 const rootStarts = prepared.flatMap((u) => [...new Set(u.decls.filter((d) => /^:root\b/.test(d.selector)).map((d) => d.scopeStartLine))]
   .sort((a, b) => a - b)
@@ -399,7 +693,18 @@ for (const unit of prepared) {
     const markIdx = unit.css.indexOf(PLATFORM_ANCHOR);
     sectionLine = markIdx < 0 ? Infinity : unit.css.slice(0, markIdx).split('\n').length;
   }
-  for (const d of decls) { d.sectionLine = sectionLine; d.platformFile = platformFile; }
+  const blockOverlayZ = new Map();
+  for (const d of decls) {
+    if (d.prop === 'z-index') {
+      const m = OVERLAY_Z_RE.exec(d.value.trim());
+      if (m) blockOverlayZ.set(d.blockId, m[1]);
+    }
+  }
+  for (const d of decls) {
+    d.sectionLine = sectionLine;
+    d.platformFile = platformFile;
+    d.overlayZ = blockOverlayZ.get(d.blockId) || null;
+  }
   for (const d of decls) {
     // token 定义处(:root 里的 --x)是唯一允许出现裸值的地方
     if (d.prop.startsWith('--') || /^:root\b|^html\b/.test(d.selector)) continue;
@@ -437,7 +742,7 @@ if (!quiet) {
 }
 
 console.log(`\n[css-contract] ${targets.join(', ')} — error ${counts.error} / warn ${counts.warn} / info ${counts.info}`);
-for (const [id, n] of byRule) console.log(`  ${id.padEnd(16)} ${n}`);
+for (const [id, n] of byRule) console.log(`  ${id.padEnd(24)} ${n}`);
 if (allowedTotal) {
   console.log(`  (另有 ${allowedTotal} 条按 css-contract:allow 注释豁免:` +
     [...allowedByRule].map(([id, n]) => `${id} ${n}`).join(', ') + ')');

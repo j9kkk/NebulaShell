@@ -245,7 +245,14 @@
   font: inherit;
   font-size: var(--fs-xs);
   cursor: pointer;
+  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
+.io-seg:hover:not(.on) {
+  background: var(--hover-surface);
+  color: var(--text);
+  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.io-seg:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .io-seg.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); font-weight: 600; }
 /* 第三方配置提示区:警告色但不拦截,和「无法导入」块在视觉上区分开 */
 .io-warnbox {

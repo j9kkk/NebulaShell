@@ -20,11 +20,26 @@
   box-shadow: var(--floating-shadow);
   cursor: pointer;
   opacity: 0; visibility: hidden; pointer-events: none;
-  transition: opacity var(--dur-fast) var(--ease), visibility var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), padding var(--dur-fast) var(--ease);
+  transition:
+    opacity var(--dur-2) var(--ease-in-out),
+    visibility var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    padding var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-scroll-bottom.show { opacity: 1; visibility: visible; pointer-events: auto; }
-.ai-scroll-bottom:hover { color: var(--accent); border-color: var(--accent); }
+.ai-scroll-bottom:hover {
+  color: var(--accent); border-color: var(--accent);
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    visibility var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    padding var(--dur-2) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-scroll-bottom:active:not(:disabled) { transform: scale(var(--press-scale)); }
 /* 「有新内容」态:未贴底且下方还在生成时展开成胶囊,呼吸点来自 --accent */
 .ai-scroll-bottom[data-has-new="true"] { padding: 0 10px; border-color: var(--accent); color: var(--accent); }
 .ai-scroll-dot { display: none; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: ai-breathe 1.6s ease-in-out infinite; }
@@ -95,9 +110,8 @@
   border: 2px solid var(--border);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: ai-spin 0.7s linear infinite;
+  animation: nb-spin 0.7s linear infinite;
 }
-@keyframes ai-spin { to { transform: rotate(360deg); } }
 /* 流式输出中:气泡末尾跟一个闪烁光标,表示"还在继续写"(光标随气泡本体 .ai-col 走) */
 .ai-msg.streaming .ai-col { border-color: var(--accent); }
 .ai-msg.streaming .ai-col::after {
@@ -127,8 +141,12 @@
   font-family: inherit; font-size: var(--fs-sm); line-height: 1.4;
   color: var(--accent); background: none; border: none;
   padding: 5px 8px; cursor: pointer; user-select: none;
+  transition: color var(--dur-2) var(--ease-in-out);
 }
-.ai-thinking-head:hover { color: var(--text); }
+.ai-thinking-head:hover {
+  color: var(--text);
+  transition: color var(--dur-1) var(--ease-out-expo);
+}
 .ai-thinking-label { flex: none; }
 /* 流中摘要:最新一句思考,单行省略 —— 头部高度恒定,不随 token 抖动 */
 .ai-thinking-summary {
@@ -177,9 +195,19 @@
   padding: 8px 10px; text-align: left;
   background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
   color: var(--text); cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
-.ai-empty-card:hover { background: var(--hover-bg); border-color: var(--accent); }
+.ai-empty-card:hover {
+  background: var(--hover-bg); border-color: var(--accent);
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-empty-card:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .ai-empty-card-ico { color: var(--accent); margin-top: 2px; flex: none; display: inline-flex; }
 .ai-empty-card-body { flex: 1; min-width: 0; }
 .ai-empty-card-t { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
@@ -225,11 +253,24 @@
   color: var(--muted); background: var(--panel);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 3px 6px; cursor: pointer;
-  opacity: 0; transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  opacity: 0;
+  transition:
+    opacity var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-copy svg { width: 12px; height: 12px; }
 .ai-msg:hover .ai-copy, .ai-copy:focus-visible { opacity: 1; }
-.ai-copy:hover { color: var(--text); border-color: var(--accent); }
+.ai-copy:hover {
+  color: var(--text); border-color: var(--accent);
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-copy:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .ai-copy.copied { color: var(--ok-color); border-color: var(--ok-color); }
 /* 用户的元信息行是 row-reverse:同样把复制钮推到行尾(左端),不与头像叠 */
 .ai-msg.user .ai-copy { margin-left: 0; margin-right: auto; }
@@ -244,12 +285,24 @@
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 2px 5px; cursor: pointer;
   opacity: 0; pointer-events: none;
-  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition:
+    opacity var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-retry svg { width: 12px; height: 12px; }
 .ai-msg[data-response-state="failed"]:hover .ai-retry,
 .ai-msg[data-response-state="failed"] .ai-retry:focus-visible { opacity: 1; pointer-events: auto; }
-.ai-retry:hover { color: var(--text); border-color: var(--accent); }
+.ai-retry:hover {
+  color: var(--text); border-color: var(--accent);
+  transition:
+    opacity var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-retry:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 失败态下复制钮让位给重发钮(同在右上角会叠) */
 .ai-msg[data-response-state="failed"] .ai-copy { display: none; }
 
