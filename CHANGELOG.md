@@ -7,6 +7,17 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [0.21.3] - 2026-12-25
+
+一条主线：彻底消除 Windows WebView2 下 AI 执行步骤展开/折叠、侧栏与右侧面板开关及监控曲线悬停时的掉帧卡顿——将折叠原语重构为纯 GPU 合成层揭示、稳态化全站滚动槽防横向重排、分离点击读写时序，并把面板宽度过渡纳入帧预算闸门与固化静态防回潮门禁。
+
+### 性能优化与修复
+- **纯合成层折叠与零常驻重排**：重构 `.nb-fold` 折叠原语，移除逐帧触发主线程重排的 `grid-template-rows: 0fr ↔ 1fr` 过渡与负外边距硬跳，改用纯合成层 `@keyframes nb-fold-in` 揭示并在收起态真正脱离布局树；同步统一 `<details>` 折展与 `prefers-reduced-motion` 兜底，消除长步骤卡片与嵌套大日志输出造成的展开卡顿。
+- **稳态滚动槽与容器布局隔离**：为 `#ai-messages`、`.ai-drawer-list`、`.rp-mon-body`、`#host-list`、`.file-task-list` 增加 `scrollbar-gutter: stable`，根治 Windows 9px 占位滚动条显隐引发的全列横向重排风暴；移除 `.ai-msg` 的 `content-visibility: auto`（消除边界高度抖动与代码块浮层裁切），改为 `#ai-messages` 与 `.rp-page` 常态 `contain` 布局隔离。
+- **交互点击读写分离与 SFTP 定位修复**：AI 执行回合/步骤展开后的宽度与增长量测合帧至单次 `rAF`（带快速收起取消与卸载保护），移除监控卡片强制同步回流（`offsetHeight`）；调整 SFTP 传输详情气泡为先填内容再展开定位，修复向上弹出越界。
+- **面板开关帧预算闸门与监控准星合成层化**：解耦 `beginLayoutTransition` / `body.panel-transitioning`，在左侧边栏与右侧面板停靠态宽度过渡期间挂起 `ResizeObserver` 与终端 `fit()`，过渡结束后单次收口；监控 L1/L2 曲线悬停准星与圆点升级为 `transform: translate3d` 纯合成层位移。
+- **静态防回潮门禁**：`lint-css-contract.mjs` 新增 `no-layout-transition` 严格规则，拦截 `grid-template-rows`、`max-height`、`margin*`、`padding*`、`left/top`、`all` 等高危几何属性过渡，防止同类主线程重排回潮。
+
 ## [0.21.2] - 2026-12-25
 
 一条主线：彻底消除 Windows WebView2 下拖动 AI 助手与主终端分割线时的掉帧卡顿——将面板与分屏分割线升级为 GPU 合成层导轨零重排拖拽，并同步治理非活动页签、长对话重排、全树通配符样式失效与残留监听门控。
