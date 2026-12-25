@@ -318,6 +318,88 @@ test('setFoldOpen: 同步维护 data-open、inert 与 hidden / .hidden 两种模
   assert.equal(formFold.classList.contains('hidden'), true);
 });
 
+test('setFoldOpen: 瞬态 .nb-fold-entering 仅在真实浏览器已连接 false→true 触发，支持 animationend/180ms 清理与零定时器泄漏', async () => {
+  const { document, core, timers, flushTimers, setReducedMotion } = await createEnv();
+
+  // 1) 纯 Node VM（无 getAnimations）：false→true 不挂 .nb-fold-entering，零挂起定时器
+  const vmFold = document.createElement('div');
+  vmFold.className = 'nb-fold';
+  document.body.appendChild(vmFold);
+  core.setFoldOpen(vmFold, false);
+  core.setFoldOpen(vmFold, true);
+  assert.equal(vmFold.classList.contains('nb-fold-entering'), false);
+  assert.equal(timers.size, 0, '纯 Node VM 测试零挂起定时器泄漏');
+
+  // 2) 初次挂载（prevOpen === undefined）与未连接节点不触发
+  const detached = document.createElement('div');
+  detached.className = 'nb-fold';
+  detached.getAnimations = () => [];
+  core.setFoldOpen(detached, false);
+  core.setFoldOpen(detached, true);
+  assert.equal(detached.classList.contains('nb-fold-entering'), false, '未连接节点不得触发揭示动画');
+  assert.equal(timers.size, 0);
+
+  const initialOpen = document.createElement('div');
+  initialOpen.className = 'nb-fold';
+  initialOpen.getAnimations = () => [];
+  document.body.appendChild(initialOpen);
+  core.setFoldOpen(initialOpen, true);
+  assert.equal(initialOpen.classList.contains('nb-fold-entering'), false, '初次挂载 prevOpen===undefined 不误播动画');
+  assert.equal(timers.size, 0);
+
+  // 3) 真实浏览器（connected + getAnimations）：false→true 触发 .nb-fold-entering + 180ms 兜底
+  const live = document.createElement('div');
+  live.className = 'nb-fold';
+  live.getAnimations = () => [];
+  document.body.appendChild(live);
+  core.setFoldOpen(live, false);
+  assert.equal(live.classList.contains('nb-fold-entering'), false);
+
+  core.setFoldOpen(live, true);
+  assert.equal(live.classList.contains('nb-fold-entering'), true);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 180);
+
+  // 忽略其他动画名的 animationend
+  live.dispatch('animationend', { target: live, animationName: 'fade-in' });
+  assert.equal(live.classList.contains('nb-fold-entering'), true);
+  assert.equal(timers.size, 1);
+
+  // nb-fold-in animationend 正常清理并取消 180ms 定时器
+  live.dispatch('animationend', { target: live, animationName: 'nb-fold-in' });
+  assert.equal(live.classList.contains('nb-fold-entering'), false);
+  assert.equal(timers.size, 0);
+
+  // 4) 重复调用 setFoldOpen(el, true)（true→true，如监控 L1 每 2s 重绘）不重播动画
+  core.setFoldOpen(live, true);
+  assert.equal(live.classList.contains('nb-fold-entering'), false, 'true→true 不重播揭示动画');
+  assert.equal(timers.size, 0);
+
+  // 5) 180ms 兜底超时清理
+  core.setFoldOpen(live, false);
+  core.setFoldOpen(live, true);
+  assert.equal(live.classList.contains('nb-fold-entering'), true);
+  assert.equal(timers.size, 1);
+  flushTimers();
+  assert.equal(live.classList.contains('nb-fold-entering'), false);
+  assert.equal(timers.size, 0);
+
+  // 6) 揭示中途关闭立即清理类与定时器
+  core.setFoldOpen(live, false);
+  core.setFoldOpen(live, true);
+  assert.equal(live.classList.contains('nb-fold-entering'), true);
+  assert.equal(timers.size, 1);
+  core.setFoldOpen(live, false);
+  assert.equal(live.classList.contains('nb-fold-entering'), false);
+  assert.equal(timers.size, 0);
+
+  // 7) prefers-reduced-motion 下不挂 .nb-fold-entering
+  setReducedMotion(true);
+  core.setFoldOpen(live, true);
+  assert.equal(live.classList.contains('nb-fold-entering'), false);
+  assert.equal(timers.size, 0);
+});
+
 test('bindGlideHighlight: 单滑块非 button、首入瞬移不飞入、WeakMap 防重绑、重建自恢复、destroy 无泄漏', async () => {
   const { document, core, flushRaf } = await createEnv({ withRaf: true });
   const host = document.createElement('div');
@@ -696,8 +778,8 @@ test('bindGlideHighlight: excludeSelector 屏蔽编辑行、body.resizing 延迟
   assert.equal(resizeObservers[0].targets.length, 0, 'destroy 必须断开 ResizeObserver');
 });
 
-test('bindSmoothDetails: 幂等包裹 .nb-fold、平滑展开/收起、中途取消重开、VM/减弱动态同步与 toggle 同步', async () => {
-  const { document, motion, timers, flushRaf, flushTimers, setReducedMotion } = await createEnv({ withRaf: true });
+test('bindSmoothDetails: 幂等包裹 .nb-fold、同步切态无 data-closing/grid-template-rows、toggle 同步与 destroy 清理', async () => {
+  const { document, motion, timers, flushTimers, setReducedMotion } = await createEnv({ withRaf: true });
   const details = document.createElement('details');
   details.open = false;
   const summary = document.createElement('summary');
@@ -716,78 +798,81 @@ test('bindSmoothDetails: 幂等包裹 .nb-fold、平滑展开/收起、中途取
   assert.equal(c1.fold.children[0].classList.contains('nb-fold-inner'), true);
   assert.equal(c1.fold.children[0].children[0], body);
   assert.equal(c1.fold.dataset.open, 'false');
+  assert.equal(c1.fold.hidden, true);
+  assert.equal(c1.fold.inert, true);
+  assert.equal(c1.fold.classList.contains('nb-fold-entering'), false, '初次挂载不误播动画');
 
-  // 点击 summary 展开：同步置 open=true，首帧 0fr，rAF 后 data-open="true"
+  // 点击 summary 展开：同步置 open=true 与 data-open="true"，无 rAF 延迟、无 data-closing
   let prevented = false;
   summary.dispatch('click', { preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
   assert.equal(details.open, true);
-  assert.equal(c1.fold.dataset.open, 'false');
-  flushRaf();
   assert.equal(c1.fold.dataset.open, 'true');
   assert.equal(c1.fold.inert, false);
+  assert.equal(c1.fold.hidden, false);
+  assert.equal(details.dataset.closing, undefined);
+  assert.equal(timers.size, 0, 'VM 无 getAnimations 时零定时器');
 
-  // VM（无 getAnimations）下收起：同步置 data-open="false" & open=false
+  // 再次点击 summary 收起：同步置 open=false 与 data-open="false"，无 data-closing
   summary.dispatch('click', { preventDefault() {} });
-  assert.equal(c1.fold.dataset.open, 'false');
   assert.equal(details.open, false);
+  assert.equal(c1.fold.dataset.open, 'false');
+  assert.equal(c1.fold.inert, true);
+  assert.equal(c1.fold.hidden, true);
+  assert.equal(details.dataset.closing, undefined);
 
-  // 模拟真实浏览器（fold.getAnimations 存在）：收起等 grid-template-rows transitionend，可中途重开取消
+  // 模拟真实浏览器（fold.getAnimations 存在）：展开挂 .nb-fold-entering，随后原生 toggle 不打断，收起同步关闭并清定时器
   c1.fold.getAnimations = () => [];
   summary.dispatch('click', { preventDefault() {} });
-  flushRaf();
   assert.equal(details.open, true);
   assert.equal(c1.fold.dataset.open, 'true');
+  assert.equal(c1.fold.classList.contains('nb-fold-entering'), true);
+  assert.equal(timers.size, 1);
 
-  summary.dispatch('click', { preventDefault() {} });
-  assert.equal(c1.fold.dataset.open, 'false');
-  assert.equal(details.open, true, '过渡结束前保持 details.open=true');
-  assert.equal(details.dataset.closing, 'true');
-  assert.equal([...timers.values()].at(-1)?.ms, 280, '兜底超时为 280ms');
+  details.dispatch('toggle', {});
+  assert.equal(c1.fold.classList.contains('nb-fold-entering'), true, '点击后触发的原生 toggle 不应提前打断正在播放的进入揭示');
+  assert.equal(timers.size, 1);
 
-  // 中途再次点击 summary 重开：取消待关闭定时器与 transitionend
+  // 收起立即同步关闭，不等待 grid-template-rows transitionend，也不写 data-closing
   summary.dispatch('click', { preventDefault() {} });
-  assert.equal(details.open, true);
-  assert.equal(c1.fold.dataset.open, 'true');
-  assert.equal(details.dataset.closing, undefined);
-  c1.fold.dispatch('transitionend', { target: c1.fold, propertyName: 'grid-template-rows' });
-  flushTimers();
-  assert.equal(details.open, true, '取消后的旧关闭回调不得关闭 details');
-
-  // 正常关闭：忽略非 grid-template-rows 的 transitionend，收到 grid-template-rows 后关闭
-  summary.dispatch('click', { preventDefault() {} });
-  c1.fold.dispatch('transitionend', { target: c1.fold, propertyName: 'opacity' });
-  assert.equal(details.open, true, 'opacity transitionend 不得提前关闭');
-  c1.fold.dispatch('transitionend', { target: c1.fold, propertyName: 'grid-template-rows' });
   assert.equal(details.open, false);
+  assert.equal(c1.fold.dataset.open, 'false');
+  assert.equal(details.dataset.closing, undefined);
+  assert.equal(c1.fold.classList.contains('nb-fold-entering'), false);
+  assert.equal(timers.size, 0);
 
-  // 兜底超时关闭
-  summary.dispatch('click', { preventDefault() {} });
-  flushRaf();
-  summary.dispatch('click', { preventDefault() {} });
-  assert.equal(details.open, true);
-  flushTimers();
-  assert.equal(details.open, false, '280ms 兜底超时必须收口');
-
-  // prefers-reduced-motion 下展开和收起均同步完成
+  // prefers-reduced-motion 下同步切态且不挂 .nb-fold-entering
   setReducedMotion(true);
   summary.dispatch('click', { preventDefault() {} });
   assert.equal(details.open, true);
   assert.equal(c1.fold.dataset.open, 'true');
+  assert.equal(c1.fold.classList.contains('nb-fold-entering'), false);
   summary.dispatch('click', { preventDefault() {} });
   assert.equal(details.open, false);
   assert.equal(c1.fold.dataset.open, 'false');
 
-  // 程序直接修改 details.open + native toggle 事件保持同步
+  // 程序直接修改 details.open + native toggle / sync() 保持同步
   setReducedMotion(false);
   details.open = true;
   details.dispatch('toggle', {});
   assert.equal(c1.fold.dataset.open, 'true');
   assert.equal(c1.fold.inert, false);
+  assert.equal(c1.fold.hidden, false);
+  flushTimers();
+  assert.equal(c1.fold.classList.contains('nb-fold-entering'), false);
+
   details.open = false;
-  details.dispatch('toggle', {});
+  c1.sync();
   assert.equal(c1.fold.dataset.open, 'false');
   assert.equal(c1.fold.inert, true);
+  assert.equal(c1.fold.hidden, true);
+
+  // destroy 卸载监听与 WeakMap 登记，可重新绑定
+  c1.destroy();
+  summary.dispatch('click', { preventDefault() {} });
+  assert.equal(details.open, false, 'destroy 后点击 summary 不再由旧控制器接管');
+  const c3 = motion.bindSmoothDetails(details);
+  assert.notEqual(c3, c1);
 });
 
 test('popover auto-sets data-motion and runExit targets, and closing nested modal clamps zIndex to 399', async () => {
@@ -867,6 +952,7 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
   for (const needle of [
     '@keyframes nb-spin',
     '@keyframes nb-pulse',
+    '@keyframes nb-fold-in',
     '[data-motion="pop-down"]:not(.hidden):not(.is-closing)',
     '[data-motion="pop-up"].is-closing',
     '[data-motion="pop-right"].is-closing',
@@ -877,6 +963,7 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
     '.nb-row-interactive',
     '.nb-kbd',
     '.nb-fold-details',
+    '.nb-fold.nb-fold-entering > .nb-fold-inner',
     '#nb-tooltip[data-side="top"]',
   ]) {
     assert.ok(animCss.includes(needle), `animations.css 缺少 ${needle}`);
@@ -888,4 +975,5 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
   assert.ok(!rmBlock.includes('.side-panel .host-group-strip-wrap'));
   assert.ok(rmBlock.includes('.nb-anim-infinite'));
   assert.ok(rmBlock.includes('[data-motion]'));
+  assert.ok(rmBlock.includes('.nb-fold.nb-fold-entering > .nb-fold-inner'));
 });

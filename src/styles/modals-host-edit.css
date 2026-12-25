@@ -266,7 +266,7 @@
   background: var(--bg);
   transition: border-color var(--dur-2) var(--ease-in-out);
 }
-#modal-host .host-accordion[open]:not([data-closing="true"]) { border-color: var(--border-hover); }
+#modal-host .host-accordion[open] { border-color: var(--border-hover); }
 #modal-host .host-accordion-sum {
   list-style: none;
   display: flex;
@@ -287,7 +287,7 @@
   background: var(--surface-hover-weak);
   transition: background var(--dur-1) var(--ease-out-expo);
 }
-#modal-host .host-accordion[open]:not([data-closing="true"]) > .host-accordion-sum {
+#modal-host .host-accordion[open] > .host-accordion-sum {
   border-bottom: 1px solid var(--border-subtle);
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
@@ -333,7 +333,7 @@
   flex: none;
   transition: transform var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo);
 }
-#modal-host .host-accordion[open]:not([data-closing="true"]) .host-acc-chev {
+#modal-host .host-accordion[open] .host-acc-chev {
   transform: rotate(90deg);
   color: var(--text);
 }

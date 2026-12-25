@@ -1,13 +1,15 @@
-// 共享动效原语（Wave A0）：减弱动态检测、CSS Grid 折展、安全退场过渡、分段滑块同步。
+// 共享动效原语（Wave A0）：减弱动态检测、合成层折展揭示、安全退场过渡、分段滑块同步。
+import { isLayoutResizing } from './resize-gate.js';
 
 const pendingExits = new WeakMap();
+const foldEnterCleanups = new WeakMap();
 const smoothDetailsStates = new WeakMap();
 const segStates = new WeakMap();
 const dirtySegGroups = new Set();
 let segResizeListenerBound = false;
 let segFlushRaf = null;
 const EXIT_FALLBACK_MS = 160;
-const DETAILS_CLOSE_FALLBACK_MS = 280;
+const FOLD_ENTER_FALLBACK_MS = 180;
 
 /// 统一判断弹窗/菜单/浮层是否处于逻辑打开态（排除已卸载、隐藏、退场中）。
 export function isSurfaceOpen(el) {
@@ -36,15 +38,53 @@ export function prefersReducedMotion() {
   }
 }
 
-/// 切换 `.nb-fold` 折展态：同步维护 data-open、inert 与 hidden / .hidden，兼容既有单测布尔断言。
+function clearFoldEntering(el) {
+  const prev = foldEnterCleanups.get(el);
+  if (prev) {
+    foldEnterCleanups.delete(el);
+    prev();
+  }
+  el.classList?.remove('nb-fold-entering');
+}
+
+/// 切换 `.nb-fold` 折展态：同步维护 data-open、inert 与 hidden / .hidden，兼容既有单测布尔断言；
+/// 仅在已连接且支持 Web Animations 的真实浏览器由关闭切向展开（false → true）时挂瞬态 `.nb-fold-entering` 做纯合成层揭示。
 export function setFoldOpen(el, open, { useHiddenClass = false } = {}) {
   if (!el) return;
+  const prevOpen = el.dataset ? el.dataset.open : el.getAttribute?.('data-open');
   const isOpen = !!open;
   if (el.dataset) el.dataset.open = isOpen ? 'true' : 'false';
   else el.setAttribute?.('data-open', isOpen ? 'true' : 'false');
   el.inert = !isOpen;
   if (useHiddenClass) el.classList?.toggle('hidden', !isOpen);
   else el.hidden = !isOpen;
+
+  clearFoldEntering(el);
+
+  if (
+    prevOpen === 'false'
+    && isOpen
+    && el.isConnected !== false
+    && !prefersReducedMotion()
+    && typeof el.getAnimations === 'function'
+  ) {
+    el.classList?.add('nb-fold-entering');
+    let timer = null;
+    const onAnimEnd = (ev) => {
+      if (ev?.animationName !== 'nb-fold-in') return;
+      if (ev.target && ev.target !== el && ev.target.parentElement !== el && ev.target.parentNode !== el) return;
+      cleanup();
+    };
+    const cleanup = () => {
+      if (timer != null) { clearTimeout(timer); timer = null; }
+      el.removeEventListener?.('animationend', onAnimEnd);
+      if (foldEnterCleanups.get(el) === cleanup) foldEnterCleanups.delete(el);
+      el.classList?.remove('nb-fold-entering');
+    };
+    foldEnterCleanups.set(el, cleanup);
+    el.addEventListener?.('animationend', onAnimEnd);
+    timer = setTimeout(cleanup, FOLD_ENTER_FALLBACK_MS);
+  }
 }
 
 /// 取消元素上尚未完成的退出过渡（例如退场期间重新打开同一弹窗/浮层）。
@@ -198,7 +238,7 @@ export function syncSegmentedThumb(groupEl, activeEl) {
   if (!state.ro && typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => {
       if (!state.activeEl) return;
-      if (typeof document !== 'undefined' && document.body?.classList?.contains?.('resizing')) {
+      if (isLayoutResizing()) {
         deferSegSync(groupEl, state);
         return;
       }
@@ -232,10 +272,9 @@ export function syncSegmentedThumb(groupEl, activeEl) {
   return thumb;
 }
 
-/// 增强原生 `<details>` 的平滑折展（Phase 2 Wave 2A）：
+/// 增强原生 `<details>` 的折展同步（纯合成层揭示）：
 /// - WeakMap 幂等防重绑，将非 `<summary>` 子节点包入 `.nb-fold > .nb-fold-inner`；
-/// - 展开时同步置 `details.open = true`，下一帧切换 `data-open="true"`（减弱动态/无 rAF 时同步完成）；
-/// - 收起时在减弱动态/无 `getAnimations` 的 VM 下同步关闭；真实浏览器先置 `data-open="false"` 等 `transitionend`（`grid-template-rows`，280ms 兜底，可中途取消重开）后再置 `details.open = false`；
+/// - 点击 `<summary>` 同步切换 `details.open` 并经 `setFoldOpen` 同步状态与进入揭示；
 /// - 监听原生 `toggle` 事件，保持代码直接改 `details.open` 时的状态同步。
 export function bindSmoothDetails(detailsEl) {
   if (!detailsEl) return null;
@@ -262,115 +301,37 @@ export function bindSmoothDetails(detailsEl) {
     detailsEl.appendChild(fold);
   }
 
-  const setFoldData = (isOpen) => {
-    const val = isOpen ? 'true' : 'false';
-    if (fold.dataset) fold.dataset.open = val;
-    else fold.setAttribute?.('data-open', val);
-    fold.inert = !isOpen;
-  };
-  const setClosingAttr = (on) => {
-    if (on) {
-      if (detailsEl.dataset) detailsEl.dataset.closing = 'true';
-      else detailsEl.setAttribute?.('data-closing', 'true');
-    } else if (detailsEl.dataset) {
-      delete detailsEl.dataset.closing;
-      detailsEl.removeAttribute?.('data-closing');
-    } else {
-      detailsEl.removeAttribute?.('data-closing');
-    }
-  };
-
-  let openRaf = null;
-  let closeTimer = null;
-  let closeToken = 0;
-  let closing = false;
-  let onFoldTransitionEnd = null;
   let destroyed = false;
-
-  const cancelPending = () => {
-    if (openRaf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(openRaf);
-    openRaf = null;
-    if (closeTimer != null) { clearTimeout(closeTimer); closeTimer = null; }
-    if (onFoldTransitionEnd) {
-      fold.removeEventListener?.('transitionend', onFoldTransitionEnd);
-      onFoldTransitionEnd = null;
-    }
-    closeToken++;
-    closing = false;
-    setClosingAttr(false);
-  };
-
-  const openSmooth = () => {
-    const alreadyOpen = !!detailsEl.open;
-    cancelPending();
-    if (alreadyOpen || prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
-      detailsEl.open = true;
-      setFoldData(true);
-      return;
-    }
-    setFoldData(false);
-    detailsEl.open = true;
-    fold.inert = false;
-    void fold.offsetHeight;
-    openRaf = requestAnimationFrame(() => {
-      openRaf = null;
-      if (!destroyed && detailsEl.open && !closing) setFoldData(true);
-    });
-  };
-
-  const closeSmooth = () => {
-    cancelPending();
-    const canAnimate = !prefersReducedMotion() && typeof fold.getAnimations === 'function';
-    if (!canAnimate) {
-      setFoldData(false);
-      detailsEl.open = false;
-      return;
-    }
-    closing = true;
-    setClosingAttr(true);
-    const token = ++closeToken;
-    const finishClose = () => {
-      if (destroyed || token !== closeToken) return;
-      cancelPending();
-      detailsEl.open = false;
-    };
-    onFoldTransitionEnd = (ev) => {
-      if (ev && ev.target && ev.target !== fold) return;
-      if (ev?.propertyName && ev.propertyName !== 'grid-template-rows') return;
-      finishClose();
-    };
-    fold.addEventListener?.('transitionend', onFoldTransitionEnd);
-    closeTimer = setTimeout(finishClose, DETAILS_CLOSE_FALLBACK_MS);
-    setFoldData(false);
-  };
 
   const sync = () => {
     if (destroyed) return;
-    cancelPending();
-    setFoldData(!!detailsEl.open);
+    setFoldOpen(fold, !!detailsEl.open);
   };
 
   const onSummaryClick = (ev) => {
     if (destroyed) return;
     ev?.preventDefault?.();
-    if (!detailsEl.open || closing) openSmooth();
-    else closeSmooth();
+    const nextOpen = !detailsEl.open;
+    detailsEl.open = nextOpen;
+    setFoldOpen(fold, nextOpen);
   };
 
   const onToggle = () => {
     if (destroyed) return;
-    if (openRaf != null && detailsEl.open) return;
-    sync();
+    const nextOpen = !!detailsEl.open;
+    const curOpen = fold.dataset ? fold.dataset.open : fold.getAttribute?.('data-open');
+    if (curOpen === (nextOpen ? 'true' : 'false') && fold.hidden === !nextOpen && fold.inert === !nextOpen) return;
+    setFoldOpen(fold, nextOpen);
   };
 
-  setFoldData(!!detailsEl.open);
+  setFoldOpen(fold, !!detailsEl.open);
   summary.addEventListener?.('click', onSummaryClick);
   detailsEl.addEventListener?.('toggle', onToggle);
 
   const destroy = () => {
     if (destroyed) return;
     destroyed = true;
-    cancelPending();
+    clearFoldEntering(fold);
     summary.removeEventListener?.('click', onSummaryClick);
     detailsEl.removeEventListener?.('toggle', onToggle);
     smoothDetailsStates.delete(detailsEl);

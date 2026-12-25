@@ -10,7 +10,7 @@
   box-shadow: var(--menu-shadow); z-index: var(--z-popover);
 }
 .task-popover.hidden { display: none; }
-.file-task-list { max-height: 320px; overflow: auto; padding: 4px 6px; }
+.file-task-list { max-height: 320px; overflow: auto; padding: 4px 6px; scrollbar-gutter: stable; }
 .file-task-list.hidden { display: none; }
 .fp-task-empty { padding: 10px; font-size: var(--fs-xs); }
 /* 任务行 = 两行:状态图标 → 标签 → 行尾按钮;下一行是进度条(总量已知时)
@@ -82,8 +82,7 @@
 .fp-task-expand svg { transition: transform var(--dur-2) var(--ease-out-expo); }
 .fp-task-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
 /* 可展开任务详情(nb-fold):完整路径、文件计数、速率与错误信息 */
-.fp-task-detail { margin-left: 22px; min-width: 0; }
-.fp-task-detail[data-open="true"] { margin-top: 3px; }
+.fp-task-detail { margin: 3px 0 0 22px; min-width: 0; }
 .fp-task-detail-body {
   display: flex; flex-direction: column; gap: 3px;
   padding: 6px 8px;

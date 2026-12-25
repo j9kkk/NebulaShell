@@ -169,6 +169,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-drawer-search-row .inp { width: 100%; box-sizing: border-box; font-size: var(--fs-sm); }
 .ai-drawer-list {
   flex: 1; min-height: 0; overflow-y: auto; padding: 6px 6px 10px;
+  scrollbar-gutter: stable;
   display: flex; flex-direction: column; gap: 1px;
 }
 .ai-drawer-empty {
@@ -396,7 +397,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
    (保留滚动位置、过滤词、输入草稿,切回时由 right-panel.js onShown 补一次贴底),
    同时压住 visibility 与 pointer-events 防止子节点渗出或抢焦点。 */
 .rp-pages { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
-.rp-page { grid-area: 1 / 1; position: relative; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.rp-page { grid-area: 1 / 1; position: relative; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; contain: layout style paint; }
 .rp-page:not(.active) { content-visibility: hidden; }
 .rp-page:not(.active), .rp-page:not(.active) * { visibility: hidden !important; pointer-events: none !important; }
 .rp-toolbar { --ctl-h: 26px; flex: none; display: flex; gap: 6px; padding: 10px 12px 6px; }

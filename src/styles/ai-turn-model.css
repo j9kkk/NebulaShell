@@ -180,12 +180,11 @@
 }
 .ai-confirm-host-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-confirm-host-pick.nb-fold {
-  margin-top: -6px;
+  margin-top: 0;
   padding: 0;
   border: 0;
   background: transparent;
 }
-.ai-confirm-host-pick.nb-fold[data-open="true"] { margin-top: 0; }
 .ai-confirm-host-list {
   display: flex;
   flex-direction: column;

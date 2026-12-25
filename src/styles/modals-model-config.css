@@ -416,5 +416,9 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease), 
     animation: none;
     transform: none;
   }
+  .nb-fold.nb-fold-entering > .nb-fold-inner {
+    animation: none;
+    transform: none;
+  }
 }
 

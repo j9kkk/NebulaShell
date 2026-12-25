@@ -248,6 +248,7 @@ body.resizing #sidebar .side-panel > .side-body {
 
 #host-list {
   flex: 1; min-height: 0; overflow-y: auto; padding: 8px;
+  scrollbar-gutter: stable;
   position: relative;
 }
 #host-list .host-glide-layer {

@@ -272,13 +272,15 @@ test('.rp-mon-menu glide + data-motion="pop-down" 退场过渡与重开取消 + 
 
   summary.dispatchEvent(new FakeMouseEvent('click'));
   assert.equal(details.open, true);
-  assert.equal(folds[0].dataset.open, 'false', '首帧前尚未置 data-open="true" 以便 Grid 从 0fr 过渡');
-  flushRaf();
-  assert.equal(folds[0].dataset.open, 'true', 'rAF 后置 data-open="true" 触发平滑展开');
+  assert.equal(folds[0].dataset.open, 'true', '点击 <summary> 同步置 data-open="true"');
+  assert.equal(folds[0].inert, false);
+  assert.equal(folds[0].hidden, false);
 
   summary.dispatchEvent(new FakeMouseEvent('click'));
   assert.equal(details.open, false);
   assert.equal(folds[0].dataset.open, 'false');
+  assert.equal(folds[0].inert, true);
+  assert.equal(folds[0].hidden, true);
 });
 
 test('#ai-diff-preview-pop: 按 placement 同步 data-motion 并使用 runExitTransition / cancelExitTransition', async () => {

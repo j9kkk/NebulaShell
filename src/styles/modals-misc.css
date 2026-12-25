@@ -201,7 +201,6 @@
 }
 .about-notes-scroll ul { padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
 .about-update-details .diag-raw { max-height: 120px; }
-.about-update-details[data-closing="true"] .diag-chev { transform: none; }
 
 /* 检查中 / 安装退出中的旋转标志(复用 animations.css 的规范 nb-spin) */
 .about-spin { display: inline-flex; animation: nb-spin 1s linear infinite; }
@@ -281,39 +280,23 @@
   border: none; border-radius: var(--radius-sm);
   background: transparent; box-sizing: border-box; width: 100%; max-width: 100%;
 }
-.cloud-accounts > .cloud-account-form:not([data-open="true"]) {
-  margin-bottom: -8px;
-}
 .cloud-account-form > .nb-fold-inner {
-  padding: 0 12px;
-  border: 0 solid transparent; border-radius: var(--radius-sm);
-  background: var(--bg2);
-  transition: padding var(--dur-fold) var(--ease-in-out), border-color var(--dur-exit) var(--ease-in-out);
-}
-.cloud-account-form[data-open="true"] > .nb-fold-inner {
   padding: 10px 12px;
-  border: 1px solid var(--border);
-  transition: padding var(--dur-fold) var(--ease-out-expo), border-color var(--dur-fold) var(--ease-out-expo);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg2);
 }
 /* 嵌入账号卡内的编辑态:去掉自身边框与底色,负外边距抵消卡片内边距,
    让上分隔线贯通卡片整宽,与信息区融为一张卡 */
 .cloud-account-form.inline {
-  margin: -8px -11px 0;
+  margin: 2px -11px -9px;
   width: auto; max-width: none;
   border-radius: 0;
 }
-.cloud-account-form.inline[data-open="true"] {
-  margin: 2px -11px -9px;
-}
 .cloud-account-form.inline > .nb-fold-inner {
-  padding: 0 12px;
-  border: none; border-top: 0 solid transparent;
+  padding: 12px 12px 6px;
+  border: none; border-top: 1px solid var(--border);
   border-radius: 0;
   background: none;
-}
-.cloud-account-form.inline[data-open="true"] > .nb-fold-inner {
-  padding: 12px 12px 6px;
-  border-top: 1px solid var(--border);
 }
 .cloud-account-row.editing { border-color: var(--border-hover); }
 .cloud-account-form .form-grid {

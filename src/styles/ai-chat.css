@@ -5,7 +5,7 @@
 /* overflow-anchor:none:滚动位置由 ai.js 滚动控制器全权管理。关掉浏览器滚动
    锚定,否则流式收尾的全量 DOM 重写会触发锚定补偿把视图拽离底部(实测上跳
    上千 px);旧引擎不认识该属性时自动忽略,无副作用。 */
-#ai-messages { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow-anchor: none; }
+#ai-messages { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow-anchor: none; scrollbar-gutter: stable; contain: layout style; }
 
 /* "回到底部"按钮:仅当阅读位置离开底部时浮现(显隐由 ai.js 同步)。
    局部浮层,z-index 与 .ai-code-menu-items 同档,远低于弹窗(50+)。
@@ -25,7 +25,6 @@
     visibility var(--dur-2) var(--ease-in-out),
     color var(--dur-2) var(--ease-in-out),
     border-color var(--dur-2) var(--ease-in-out),
-    padding var(--dur-2) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-scroll-bottom.show { opacity: 1; visibility: visible; pointer-events: auto; }
@@ -36,7 +35,6 @@
     visibility var(--dur-1) var(--ease-out-expo),
     color var(--dur-1) var(--ease-out-expo),
     border-color var(--dur-1) var(--ease-out-expo),
-    padding var(--dur-2) var(--ease-out-expo),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-scroll-bottom:active:not(:disabled) { transform: scale(var(--press-scale)); }
@@ -53,7 +51,7 @@
   .ai-scroll-bottom[data-has-new="true"] .ai-scroll-dot { position: absolute; top: 3px; right: 3px; }
   .ai-scroll-bottom[data-has-new="true"] .ai-scroll-lbl { display: none; }
 }
-.ai-msg { flex-shrink: 0; display: flex; flex-direction: column; content-visibility: auto; contain-intrinsic-size: auto 96px; }
+.ai-msg { flex-shrink: 0; display: flex; flex-direction: column; }
 .ai-msg { position: relative; max-width: 92%; font-size: var(--fs-md); line-height: 1.55; word-break: break-word; }
 /* 气泡行:.ai-row 现在只包气泡本体(头像已上移到元信息行,pending 态的
    spinner 仍插在这一行、气泡左侧)。行内 32px 缩进(24px 头像列 + 8px 间距)

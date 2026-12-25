@@ -546,12 +546,42 @@ test('CSS 拖拽冻结与合成导轨契约：修复 .xterm 拼写、GPU 合成�
   );
   assert.match(
     css,
+    /\.rp-page\s*\{[^}]*contain:\s*layout\s+style\s+paint;/,
+    '右侧页签容器 .rp-page 必须声明 contain: layout style paint',
+  );
+  assert.match(
+    css,
     /\.rp-page:not\(\.active\)\s*\{\s*content-visibility:\s*hidden;\s*\}/,
     '非活动右侧页签必须使用 content-visibility: hidden 跳过布局与绘制',
   );
   assert.match(
     css,
-    /\.ai-msg\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+96px;/,
-    'AI 消息气泡应启用 content-visibility: auto 避免长对话全量重排',
+    /#ai-messages\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*contain:\s*layout\s+style;/,
+    '#ai-messages 必须启用 scrollbar-gutter: stable 与 contain: layout style',
+  );
+  assert.doesNotMatch(
+    css,
+    /\.ai-msg\s*\{[^}]*content-visibility:\s*auto;/,
+    '.ai-msg 不得再使用 content-visibility: auto',
+  );
+  assert.doesNotMatch(
+    css,
+    /\.nb-fold[^{}]*\{[^}]*grid-template-rows/,
+    '.nb-fold 不得使用 grid-template-rows 布局过渡',
+  );
+  assert.doesNotMatch(
+    css,
+    /\.nb-fold[^{}]*\{[^}]*display:\s*grid\s*!important/,
+    '.nb-fold 不得使用 display: grid !important 覆盖隐藏态',
+  );
+  assert.match(
+    css,
+    /\.nb-fold\s*\{\s*display:\s*block;\s*\}/,
+    '.nb-fold 应使用纯合成层块级容器 display: block',
+  );
+  assert.match(
+    css,
+    /@keyframes\s+nb-fold-in\s*\{/,
+    'animations.css 必须提供 @keyframes nb-fold-in 合成层揭示动画',
   );
 });

@@ -1,7 +1,6 @@
 /* ── 二级详情面板：轻面板承载完整思考 / 命令输出（一级展开区本身不画卡片） ──────── */
-.ai-step-detail-panel { margin: 0 0 0 24px; }
+.ai-step-detail-panel { margin: 2px 0 6px 24px; }
 .ai-step-detail-panel.nb-fold { padding: 0; border: 0; background: transparent; }
-.ai-step-detail-panel[data-open="true"] { margin-top: 2px; margin-bottom: 6px; }
 .ai-step-detail-body {
   padding: 8px 10px;
   border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg2);
@@ -348,10 +347,9 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 
 /* 完成态折叠区（与执行中视窗共用同一 .ai-step-list 节点） */
 .ai-turn-fold-body {
-  margin: -4px 0 0 32px;
+  margin: 2px 0 0 32px;
   min-width: 0;
 }
-.ai-turn-fold-body[data-open="true"] { margin-top: 2px; }
 .ai-turn-fold-content {
   display: flex; flex-direction: column; gap: 4px;
   padding: 6px 0;
