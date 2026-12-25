@@ -195,6 +195,9 @@ class Element extends EventTargetAdapter {
     this.ownerDocument.activeElement = this;
     this.dispatchEvent(new DomEvent('focusin', { bubbles: true }));
   }
+  blur() {
+    if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+  }
   click() { if (!this.disabled) this.dispatchEvent(new DomEvent('click', { bubbles: true })); }
   scrollIntoView(options) { this.lastScroll = options; }
 }
@@ -1672,4 +1675,305 @@ test('二级菜单:> 8 项自动出过滤框,方向键/首字母跳转/Esc 两�
   assert.equal(sub.classList.contains('hidden'), true, '第二下 Esc 收起二级');
   assert.equal(ctx.classList.contains('hidden'), false, '一级菜单不受影响');
   core.closeCtxMenu();
+});
+
+// ---- T1: 菜单搜索框点击聚焦 / IME 守卫 / 子菜单键盘与悬停 / 弹窗内子菜单焦点陷阱 / 右键与重复监听清理 ----
+
+test('AC-1 菜单 mousedown: 放行搜索框原生聚焦，点击 .menu-filter 容器转焦输入框，分隔线与空白处仍阻止失焦', async () => {
+  const { core, ctx, document } = await setup();
+  const children = [
+    ...Array.from({ length: 4 }, (_, i) => ({ label: `子项 ${i}`, run() {} })),
+    '-',
+    ...Array.from({ length: 5 }, (_, i) => ({ label: `子项 ${i + 4}`, run() {} })),
+  ];
+  const items = [
+    { label: '分屏与布局', submenu: children },
+    '-',
+    ...Array.from({ length: 8 }, (_, i) => ({ label: `主项 ${i}`, run() {} })),
+  ];
+  const mousedown = (el) => {
+    const ev = new DomEvent('mousedown', { bubbles: true, cancelable: true });
+    el.dispatchEvent(ev);
+    return ev;
+  };
+  core.showCtxMenu(10, 10, items);
+
+  // 一级菜单（≥9 项）
+  const rootFilter = ctx.querySelector('.menu-filter');
+  const rootIcon = ctx.querySelector('.menu-filter-ico');
+  const rootInput = ctx.querySelector('.menu-filter-input');
+  const rootSep = ctx.querySelector('.ctx-sep');
+  assert.ok(rootFilter && rootIcon && rootInput && rootSep);
+
+  assert.equal(mousedown(rootInput).defaultPrevented, false, '一级搜索框 input 的 mousedown 不应被 preventDefault');
+  const rootIconEv = mousedown(rootIcon);
+  assert.equal(rootIconEv.defaultPrevented, true, '点击一级放大镜图标应阻止失焦');
+  assert.ok(document.activeElement === rootInput, '点击一级放大镜图标后焦点落入搜索框');
+  ctx.querySelector('.ctx-item').focus();
+  const rootBoxEv = mousedown(rootFilter);
+  assert.equal(rootBoxEv.defaultPrevented, true, '点击一级 .menu-filter 内边距区应阻止失焦');
+  assert.ok(document.activeElement === rootInput, '点击一级 .menu-filter 容器区后焦点落入搜索框');
+  assert.equal(mousedown(rootSep).defaultPrevented, true, '点击一级分隔线仍应 preventDefault');
+  assert.equal(mousedown(ctx).defaultPrevented, true, '点击一级菜单空白处仍应 preventDefault');
+
+  // 二级菜单（≥9 项）
+  ctx.querySelector('.ctx-parent').dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  const subFilter = sub.querySelector('.menu-filter');
+  const subIcon = sub.querySelector('.menu-filter-ico');
+  const subInput = sub.querySelector('.menu-filter-input');
+  const subSep = sub.querySelector('.ctx-sep');
+  assert.ok(subFilter && subIcon && subInput && subSep);
+
+  assert.equal(mousedown(subInput).defaultPrevented, false, '二级搜索框 input 的 mousedown 不应被 preventDefault');
+  sub.querySelector('.ctx-item').focus();
+  const subIconEv = mousedown(subIcon);
+  assert.equal(subIconEv.defaultPrevented, true, '点击二级放大镜图标应阻止失焦');
+  assert.ok(document.activeElement === subInput, '点击二级放大镜图标后焦点落入二级搜索框');
+  sub.querySelector('.ctx-item').focus();
+  const subBoxEv = mousedown(subFilter);
+  assert.equal(subBoxEv.defaultPrevented, true, '点击二级 .menu-filter 容器区应阻止失焦');
+  assert.ok(document.activeElement === subInput, '点击二级 .menu-filter 容器区后焦点落入二级搜索框');
+  assert.equal(mousedown(subSep).defaultPrevented, true, '点击二级分隔线仍应 preventDefault');
+  assert.equal(mousedown(sub).defaultPrevented, true, '点击二级菜单空白处仍应 preventDefault');
+
+  core.closeCtxMenu();
+});
+
+test('AC-2 IME 组合态守卫: isComposing 与 keyCode=229 均不触发菜单搜索框与弹窗按键动作', async () => {
+  const { core, ctx, document, add, prompt, input: promptInput } = await setup();
+  let runs = 0;
+  const items = Array.from({ length: 9 }, (_, i) => ({ label: `项 ${i}`, run() { runs++; } }));
+  const imeCases = [
+    { label: 'isComposing: true', init: { isComposing: true } },
+    { label: 'isComposing: false, keyCode: 229', init: { isComposing: false, keyCode: 229 } },
+  ];
+
+  // 1) 菜单搜索框内的组合态按键
+  core.showCtxMenu(10, 10, items);
+  const filterInput = ctx.querySelector('.menu-filter-input');
+  filterInput.focus();
+  filterInput.value = '项 1';
+  filterInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(ctx.querySelectorAll('.menu-items-host .ctx-item').length, 1);
+
+  for (const { label, init } of imeCases) {
+    for (const k of ['Enter', 'Escape', 'ArrowDown', 'ArrowUp', 'Tab']) {
+      const ev = key(filterInput, k, init);
+      assert.equal(ev.defaultPrevented, false, `${label} 下菜单搜索框 ${k} 不应被拦截`);
+      assert.equal(runs, 0, `${label} 下菜单搜索框 ${k} 不得执行菜单项`);
+      assert.equal(filterInput.value, '项 1', `${label} 下菜单搜索框 ${k} 不得清空查询词`);
+      assert.ok(document.activeElement === filterInput, `${label} 下菜单搜索框 ${k} 不得移走焦点`);
+      assert.equal(ctx.classList.contains('hidden'), false, `${label} 下菜单搜索框 ${k} 不得关闭菜单`);
+    }
+  }
+  core.closeCtxMenu();
+
+  // 2) 普通弹窗内输入框的组合态 Esc / Tab
+  const modal = add(document.body, 'div', 'modal-ime-test', 'modal hidden');
+  const modalInput = add(modal, 'input', 'modal-ime-input');
+  add(modal, 'button', 'modal-ime-ok');
+  core.openModal(modal);
+  modalInput.focus();
+  for (const { label, init } of imeCases) {
+    for (const k of ['Escape', 'Tab']) {
+      const ev = key(modalInput, k, init);
+      assert.equal(ev.defaultPrevented, false, `${label} 下弹窗输入框 ${k} 不应被拦截`);
+      assert.equal(modal.classList.contains('hidden'), false, `${label} 下弹窗输入框 ${k} 不得关闭弹窗`);
+      assert.ok(document.activeElement === modalInput, `${label} 下弹窗输入框 ${k} 不得移走焦点`);
+    }
+  }
+  key(modalInput, 'Escape');
+  assert.equal(modal.classList.contains('hidden'), true, '非组合态 Escape 正常关闭弹窗');
+
+  // 3) askPrompt 输入框的组合态 Enter / Escape / Tab
+  const promptPromise = core.askPrompt('输入名称');
+  await flush();
+  promptInput.value = '测试';
+  for (const { label, init } of imeCases) {
+    for (const k of ['Enter', 'Escape', 'Tab']) {
+      const ev = key(promptInput, k, init);
+      assert.equal(ev.defaultPrevented, false, `${label} 下 prompt 输入框 ${k} 不应被拦截`);
+      assert.equal(prompt.classList.contains('hidden'), false, `${label} 下 prompt 输入框 ${k} 不得关闭或提交`);
+      assert.ok(document.activeElement === promptInput, `${label} 下 prompt 输入框 ${k} 不得移走焦点`);
+    }
+  }
+  key(promptInput, 'Escape');
+  assert.equal(await promptPromise, null, '非组合态 Escape 正常取消 prompt');
+});
+
+test('AC-3 子菜单焦点掉回 body 时 Esc 仅关二级；二级搜索框聚焦或有词时一级 mouseover 不误关二级', async () => {
+  const { core, ctx, document } = await setup();
+  const children = Array.from({ length: 10 }, (_, i) => ({ label: `子项 ${i}`, run() {} }));
+  core.showCtxMenu(10, 10, [
+    { label: '普通项', run() {} },
+    { label: '分屏与布局', submenu: children },
+  ]);
+  const [plainItem, parentItem] = ctx.querySelectorAll('.menu-items-host .ctx-item');
+  assert.ok(document.activeElement === plainItem, '初始焦点在第一行普通项');
+
+  // 悬停父项：mouseenter 会 blur 前一项使焦点掉回 document.body，并展开 #ctx-sub（focus: false）
+  parentItem.dispatchEvent(new DomEvent('mouseenter'));
+  const sub = document.querySelector('#ctx-sub');
+  assert.ok(sub && !sub.classList.contains('hidden'), '悬停父项后二级已展开');
+  assert.ok(document.activeElement === document.body, '焦点掉回 document.body');
+
+  // 焦点在 document.body 且 #ctx-sub 展开时按 Esc：仅关闭 #ctx-sub，#ctx-menu 保持打开并还原焦点到父项
+  key(document.body, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), true, 'Esc 仅关闭 #ctx-sub');
+  assert.equal(ctx.classList.contains('hidden'), false, '一级 #ctx-menu 保持打开');
+  assert.ok(document.activeElement === parentItem, '关闭二级后焦点回到父项');
+
+  // 重新展开二级，测试一级 mouseover 防误关保护
+  parentItem.dispatchEvent(new DomEvent('mouseenter'));
+  assert.equal(sub.classList.contains('hidden'), false);
+  const subInput = sub.querySelector('.menu-filter-input');
+
+  // 1) 二级搜索框聚焦（尚无搜索词）时，悬停一级非父项不关闭 #ctx-sub
+  subInput.focus();
+  plainItem.dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 20, clientY: 20 }));
+  assert.equal(sub.classList.contains('hidden'), false, '二级搜索框聚焦时，一级 mouseover 非父项不得关闭二级');
+
+  // 2) 二级有过滤词（即使焦点移回 body）时，悬停一级非父项仍不关闭 #ctx-sub
+  subInput.value = '子项 3';
+  subInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  subInput.blur();
+  plainItem.dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 25, clientY: 25 }));
+  assert.equal(sub.classList.contains('hidden'), false, '二级有搜索词时，一级 mouseover 非父项不得关闭二级');
+
+  // 3) 清空搜索词且无焦点时，一级 mouseover 非父项照常关闭 #ctx-sub
+  subInput.value = '';
+  subInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  plainItem.dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 30, clientY: 30 }));
+  assert.equal(sub.classList.contains('hidden'), true, '二级未使用时，一级 mouseover 非父项正常关闭二级');
+
+  core.closeCtxMenu();
+});
+
+test('AC-4 弹窗内打开 #ctx-sub: 焦点不被抢回弹窗、Esc 分层关闭、搜索框 Tab 关闭整棵菜单且焦点不逃出弹窗', async () => {
+  const { core, ctx, document, add } = await setup();
+  const modal = add(document.body, 'div', 'modal-sub-test', 'modal hidden');
+  const modalBtn = add(modal, 'button', 'modal-menu-trigger');
+  add(modal, 'button', 'modal-other-btn');
+  const children = Array.from({ length: 10 }, (_, i) => ({ label: `操作 ${i}`, run() {} }));
+  const openInModal = () => {
+    modalBtn.focus();
+    core.showCtxMenu(40, 40, [
+      { label: '一级普通项', run() {} },
+      { label: '更多操作', submenu: children },
+    ], { trigger: modalBtn, returnFocus: modalBtn });
+    const parent = ctx.querySelector('.ctx-parent');
+    parent.dispatchEvent(new DomEvent('mouseenter'));
+    return { parent, sub: document.querySelector('#ctx-sub') };
+  };
+
+  core.openModal(modal);
+  let { parent, sub } = openInModal();
+  const subInput = sub.querySelector('.menu-filter-input');
+  const subFirstRow = sub.querySelector('.menu-items-host .ctx-item');
+
+  // 聚焦 #ctx-sub 搜索框和菜单项，不被 focusin 焦点陷阱抢回 modal
+  subInput.focus();
+  assert.ok(document.activeElement === subInput, '弹窗内聚焦 #ctx-sub 搜索框不被 top.focus() 抢回');
+  subFirstRow.focus();
+  assert.ok(document.activeElement === subFirstRow, '弹窗内聚焦 #ctx-sub 菜单项不被 top.focus() 抢回');
+
+  // 按 Escape：先关 #ctx-sub，再关 #ctx-menu，弹窗始终保持打开
+  key(subFirstRow, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), true, '第一次 Esc 关闭 #ctx-sub');
+  assert.equal(ctx.classList.contains('hidden'), false, '#ctx-menu 保持打开');
+  assert.equal(modal.classList.contains('hidden'), false, '弹窗保持打开');
+  assert.ok(document.activeElement === parent, '焦点回到父项');
+
+  key(parent, 'Escape');
+  assert.equal(ctx.classList.contains('hidden'), true, '第二次 Esc 关闭 #ctx-menu');
+  assert.equal(modal.classList.contains('hidden'), false, '弹窗仍然保持打开');
+  assert.ok(document.activeElement === modalBtn, '焦点还原到弹窗内触发钮');
+
+  // 焦点掉回 body 且 #ctx-sub 展开时按 Escape，同样只关 #ctx-sub 不关弹窗
+  ({ sub } = openInModal());
+  assert.ok(document.activeElement === document.body);
+  key(document.body, 'Escape');
+  assert.equal(sub.classList.contains('hidden'), true, 'body 焦点下 Esc 仅关 #ctx-sub');
+  assert.equal(ctx.classList.contains('hidden'), false, '#ctx-menu 仍开');
+  assert.equal(modal.classList.contains('hidden'), false, '弹窗仍开');
+  core.closeCtxMenu();
+
+  // 在 #ctx-sub 搜索框按 Tab：关闭整棵菜单，弹窗保持打开，且焦点回到弹窗内不逃逸
+  ({ sub } = openInModal());
+  const tabInput = sub.querySelector('.menu-filter-input');
+  tabInput.focus();
+  const tabEv = key(tabInput, 'Tab');
+  assert.equal(tabEv.defaultPrevented, true, '搜索框 Tab 必须阻止浏览器默认移焦');
+  assert.equal(sub.classList.contains('hidden'), true, 'Tab 关闭 #ctx-sub');
+  assert.equal(ctx.classList.contains('hidden'), true, 'Tab 同时关闭 #ctx-menu');
+  assert.equal(modal.classList.contains('hidden'), false, 'Tab 不关闭弹窗');
+  assert.equal(modal.contains(document.activeElement), true, 'Tab 关闭菜单后焦点留在弹窗内');
+  assert.ok(document.activeElement === modalBtn, '焦点精准还原到弹窗内触发钮');
+
+  // 在 #ctx-sub 菜单项按 Tab：同样关闭整棵菜单且焦点回到弹窗内
+  ({ sub } = openInModal());
+  const tabRow = sub.querySelector('.menu-items-host .ctx-item');
+  tabRow.focus();
+  const rowTabEv = key(tabRow, 'Tab');
+  assert.equal(rowTabEv.defaultPrevented, true);
+  assert.equal(sub.classList.contains('hidden'), true);
+  assert.equal(ctx.classList.contains('hidden'), true);
+  assert.equal(modal.classList.contains('hidden'), false);
+  assert.equal(modal.contains(document.activeElement), true, '子菜单项按 Tab 后焦点不逃逸出弹窗');
+
+  core.closeModal(modal);
+});
+
+test('AC-5 菜单上右键不关闭菜单、openCtxSubmenu 无重复 _reasonBound、.menu-filter 具备 cursor: text', async () => {
+  const h = await setup();
+  const menus = await loadContextMenus(h.context, {
+    $: (sel) => h.document.querySelector(sel),
+    bindCtxMenuDismiss: h.core.bindCtxMenuDismiss,
+    closeCtxMenu: h.core.closeCtxMenu,
+    hasOpenModal: h.core.hasOpenModal,
+    PLATFORM: h.core.PLATFORM,
+    showCtxMenu: h.core.showCtxMenu,
+    state: h.core.state,
+    ctxSections,
+  });
+  menus.bindContextMenu();
+
+  const children = Array.from({ length: 9 }, (_, i) => ({ label: `子项 ${i}`, run() {} }));
+  h.core.showCtxMenu(10, 10, [
+    { label: '父项', submenu: children },
+    ...Array.from({ length: 8 }, (_, i) => ({ label: `主项 ${i}`, run() {} })),
+  ]);
+  h.ctx.querySelector('.ctx-parent').dispatchEvent(new DomEvent('mouseenter'));
+  const sub = h.document.querySelector('#ctx-sub');
+  assert.equal(h.ctx.classList.contains('hidden'), false);
+  assert.equal(sub.classList.contains('hidden'), false);
+
+  const rightClick = (target) => {
+    const ev = new DomEvent('contextmenu', { bubbles: true, cancelable: true, target });
+    h.window.dispatchEvent(ev);
+    return ev;
+  };
+  // 在 #ctx-menu 与 #ctx-sub（含搜索框与菜单项）上派发 contextmenu 不关闭菜单
+  for (const el of [h.ctx, h.ctx.querySelector('.menu-filter-input'), sub, sub.querySelector('.menu-filter-input')]) {
+    const ev = rightClick(el);
+    assert.equal(ev.defaultPrevented, true, '菜单上右键仍阻止原生菜单');
+    assert.equal(h.ctx.classList.contains('hidden'), false, '菜单上右键不得关闭 #ctx-menu');
+    assert.equal(sub.classList.contains('hidden'), false, '菜单上右键不得关闭 #ctx-sub');
+  }
+  // 菜单外空白处右键仍正常关闭
+  rightClick(h.app);
+  assert.equal(h.ctx.classList.contains('hidden'), true, '菜单外空白处右键仍关闭菜单');
+
+  // openCtxSubmenu 不再存在重复的 sub._reasonBound 监听
+  assert.equal(sub._reasonBound, undefined, 'sub 不应存在重复的 _reasonBound 标记');
+  assert.equal((sub.listeners.get('focusin') || []).length, 1, 'sub 只应绑定一份 focusin 监听');
+  assert.equal((sub.listeners.get('mouseover') || []).length, 1, 'sub 只应绑定一份 mouseover 监听');
+  const ctxMenuSrc = await readFile(new URL('../src/modules/core/ctx-menu.js', import.meta.url), 'utf8');
+  assert.equal(ctxMenuSrc.includes('_reasonBound'), false, 'ctx-menu.js 不应残留 _reasonBound');
+
+  // .menu-filter 具备 cursor: text
+  const cssSrc = await readFile(new URL('../src/styles/workspace-menus.css', import.meta.url), 'utf8');
+  const filterRule = cssSrc.match(/\.menu-filter\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(filterRule, /\bcursor:\s*text\s*;/, '.menu-filter 必须声明 cursor: text');
 });

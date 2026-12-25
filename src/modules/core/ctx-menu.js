@@ -5,6 +5,7 @@ import { cancelExitTransition, isSurfaceOpen, runExitTransition } from './motion
 import { topModal } from './modal-registry.js';
 import { closeAllOverlays, overlaysContaining } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
+import { isImeKeydown } from '../../shared/ime.js';
 import {
   JUMP_BUFFER_RESET_MS,
   collapseMenuSeparators,
@@ -70,8 +71,12 @@ function menuSurfaceRows(menu) {
 export function bindMenuKeyboard(menu, close, back = null) {
   menu.setAttribute('role', 'menu');
   document.addEventListener('keydown', (event) => {
+    if (isImeKeydown(event)) return;
     if (!isSurfaceOpen(menu)) return;
     const active = document.activeElement;
+    // 当一级菜单展开二级子菜单且焦点因悬停父项落回 body 时，将键盘事件让权给 #ctx-sub
+    // （依赖 #ctx-menu 早于 #ctx-sub 注册 document 捕获监听的顺序）。
+    if (menu.id === 'ctx-menu' && active === document.body && isSurfaceOpen($('#ctx-sub'))) return;
     if (active && active !== document.body && !menu.contains(active)) return;
     // 过滤框里的按键归输入框自己:Home/End 是移光标,↑/↓/Enter/Esc 由 buildFilterBar
     // 的 input 监听处理。捕获阶段抢先改焦点,输入框上那段监听就永远是死代码。
@@ -104,7 +109,7 @@ export function bindMenuKeyboard(menu, close, back = null) {
       if (!clearMenuFilter(menu)) close();
       return;
     }
-    if (event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); close(); return; }
+    if (event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); closeCtxMenu(); return; }
     if (event.key === 'ArrowLeft' && back) { event.preventDefault(); event.stopPropagation(); back(); }
     // → 展开二级(标签右键的「分屏与布局」与非 macOS Logo 主菜单):只在焦点停在父项上时生效
     if (event.key === 'ArrowRight') {
@@ -134,8 +139,16 @@ export function bindMenuKeyboard(menu, close, back = null) {
     hit.scrollIntoView({ block: 'nearest' });
     showMenuReason(menu, hit);
   }, true);
-  // 点组标题、分隔线、空白处不挪焦点(否则焦点掉到 body)
-  menu.addEventListener('mousedown', (event) => { if (!event.target.closest?.('button')) event.preventDefault(); });
+  // 放行按钮与可编辑控件本身（避免阻断原生聚焦/光标定位）；
+  // 点击 .menu-filter 容器空白或放大镜图标时阻止失焦并主动聚焦搜索框；
+  // 其余点组标题、分隔线、空白处仍 preventDefault，防焦点掉到 body。
+  menu.addEventListener('mousedown', (event) => {
+    if (event.target?.closest?.('button, input, textarea, select, [contenteditable="true"]')) return;
+    event.preventDefault();
+    if (event.target?.closest?.('.menu-filter')) {
+      menu.querySelector('.menu-filter-input')?.focus();
+    }
+  });
   menu.addEventListener('focusin', (event) => showMenuReason(menu, event.target.closest?.('button')));
   // 上翻锚定的菜单(状态栏「更多操作」)悬停禁用项加出原因栏时会向上生长,行整体上移;
   // 浏览器随后会在鼠标没动的情况下对新落点补发 mouseover。照单全收会让菜单在
@@ -247,15 +260,6 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
   sub._glide = bindMenuGlide(sub._rowsHost);
   renderMenuRows(sub);
   sub.classList.remove('hidden');
-  // 禁用原因同样显示在二级菜单底部(与一级同一套 showMenuReason)
-  if (!sub._reasonBound) {
-    sub._reasonBound = true;
-    sub.addEventListener('focusin', (event) => showMenuReason(sub, event.target.closest?.('button')));
-    sub.addEventListener('mouseover', (event) => {
-      const item = event.target.closest?.('button');
-      if (item) showMenuReason(sub, item);
-    });
-  }
   // 贴着父项右侧;右边放不下就翻到左侧。
   // 用布局坐标(style.left/top + offsetWidth/offsetTop)而非 getBoundingClientRect(),
   // 避免一级菜单 pop-in 动画(scale/translateY)尚未结束时算偏导致子菜单顶边错位。
@@ -501,6 +505,13 @@ function buildFilterBar(menu, close = closeCtxMenu) {
     renderMenuRows(menu);
   });
   input.addEventListener('keydown', (event) => {
+    if (isImeKeydown(event)) return;
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCtxMenu();
+      return;
+    }
     if (event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
@@ -572,12 +583,16 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu.appendChild(menu._rowsHost);
   menu._glide = bindMenuGlide(menu._rowsHost);
   renderMenuRows(menu);
-  // 悬停到非父项上就收起二级(父项之间切换由各自的 mouseenter 重开)
+  // 悬停到非父项上就收起二级(父项之间切换由各自的 mouseenter 重开)；
+  // 若二级菜单正在使用中（焦点在二级内或已有搜索词），不因指针轻扫而关闭，避免打字搜索时丢词与失焦。
   if (!menu._subHoverBound) {
     menu._subHoverBound = true;
     menu.addEventListener('mouseover', (event) => {
       const item = event.target.closest?.('.ctx-item');
-      if (item && !item.classList.contains('ctx-parent')) closeCtxSubmenu(false);
+      if (!item || item.classList.contains('ctx-parent')) return;
+      const sub = $('#ctx-sub');
+      if (isSurfaceOpen(sub) && (sub.contains(document.activeElement) || sub._filterQuery)) return;
+      closeCtxSubmenu(false);
     });
   }
   // 先显示以便量取尺寸,再按视口边缘回推,避免菜单溢出屏幕

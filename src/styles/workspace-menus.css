@@ -244,6 +244,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   display: flex; align-items: center; gap: 6px;
   height: 30px; padding: 0 8px;
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg2);
+  cursor: text;
 }
 /* 与 .tag-input-container / .model-chips 同一套容器焦点环:边框变 accent + 3px --focus-halo */
 .menu-filter:focus-within { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--focus-halo); }

@@ -64,6 +64,7 @@ export function bindContextMenu() {
   // 后不会再走到这支;这里只负责终端区与"点空白处收起"。
   window.addEventListener('contextmenu', (e) => {
     e.preventDefault();
+    if (e.target?.closest?.('#ctx-menu, #ctx-sub')) return false;
     // AI 气泡右键:复制 / 引用 / 重新生成 / 编辑重发(复用 #ctx-menu)
     const bubble = e.target.closest?.('.ai-msg');
     if (bubble && $('#ai-messages')?.contains(bubble)) {

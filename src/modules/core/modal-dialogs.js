@@ -6,6 +6,7 @@ import { closeCtxMenu } from './ctx-menu.js';
 import { closeAllOverlays, handleOverlayEscape } from '../overlay-manager.js';
 import { cancelExitTransition, isSurfaceOpen, runExitTransition } from './motion.js';
 import { icon } from '../../shared/icons.js';
+import { isImeKeydown } from '../../shared/ime.js';
 
 const dialogQueues = new Map();
 const modalReturns = new WeakMap();
@@ -195,10 +196,13 @@ export function bindModalInteractions() {
     if (top && event.target === top) closeModal(top);
   });
   document.addEventListener('keydown', (event) => {
+    if (isImeKeydown(event)) return;
     const top = topModal();
     if (!top) return;
     const context = $('#ctx-menu');
-    if (isSurfaceOpen(context) && context.contains(event.target)) return;
+    const sub = $('#ctx-sub');
+    if ((isSurfaceOpen(context) || isSurfaceOpen(sub))
+      && (context?.contains(event.target) || sub?.contains(event.target) || event.target === document.body)) return;
     if (event.key === 'Escape') {
       // 1) 弹窗内子浮层（标签/跳板下拉、云账号内联表单、批量结果详情）最先接管 Esc
       if (handleOverlayEscape(event, { modalOpen: true })) return;
@@ -225,7 +229,7 @@ export function bindModalInteractions() {
   }, true);
   document.addEventListener('focusin', (event) => {
     const top = topModal();
-    if (top && !top.contains(event.target) && !event.target.closest?.('#ctx-menu')) top.focus();
+    if (top && !top.contains(event.target) && !event.target.closest?.('#ctx-menu, #ctx-sub')) top.focus();
   });
   // 只观察 body 直接子节点增删:全部静态弹窗都是 body 的直接子元素,动态弹窗
   // (广播 / 冲突确认 / prompt 队列等)也都挂在 body。此前对 body 用 subtree +
@@ -310,7 +314,8 @@ function runPrompt(message, opts) {
     };
     const onCancel = () => done(null);
     const onKey = (e) => {
-      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.stopPropagation(); onOk(); }
+      if (isImeKeydown(e)) return;
+      if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); onOk(); }
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); }
     };
     okBtn.addEventListener('click', onOk);
@@ -358,7 +363,7 @@ function runConfirm(message, { title = '确认操作', okText = '确定', cancel
     const onOk = () => done(true);
     const onCancel = () => done(false);
     const onKey = (e) => {
-      if (e.key !== 'Enter' || e.isComposing) return;
+      if (e.key !== 'Enter' || isImeKeydown(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (document.activeElement === okBtn) onOk();
