@@ -86,16 +86,53 @@ class MockElement {
   remove() {
     if (this.parentNode) this.parentNode.removeChild(this);
   }
-  addEventListener(type, fn) { this.listeners.set(type, fn); }
+  addEventListener(type, fn) {
+    const arr = this.listeners.get(type) || [];
+    arr.push(fn);
+    this.listeners.set(type, arr);
+  }
+  dispatchEvent(ev) {
+    const event = {
+      bubbles: true,
+      defaultPrevented: false,
+      propagationStopped: false,
+      ...ev,
+      target: ev.target || this,
+    };
+    const origPrevent = event.preventDefault;
+    event.preventDefault = () => {
+      event.defaultPrevented = true;
+      origPrevent?.();
+    };
+    const origStop = event.stopPropagation;
+    event.stopPropagation = () => {
+      event.propagationStopped = true;
+      origStop?.();
+    };
+    let cur = this;
+    while (cur) {
+      const fns = (cur.listeners.get(event.type) || []).slice();
+      for (const fn of fns) fn.call(cur, event);
+      if (event.propagationStopped || event.bubbles === false) break;
+      cur = cur.parentNode;
+    }
+    return event;
+  }
   focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   click() {
-    this.listeners.get('click')?.({
-      stopPropagation: () => {},
-      preventDefault: () => {},
-      target: this,
-    });
+    this.dispatchEvent({ type: 'click', bubbles: false, target: this });
   }
-  dblclick() { this.listeners.get('dblclick')?.({ stopPropagation: () => {}, preventDefault: () => {} }); }
+  dblclick() {
+    this.dispatchEvent({ type: 'dblclick', bubbles: false, target: this });
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches?.(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
   setAttribute(k, v) {
     if (!this._attrs) this._attrs = new Map();
     this._attrs.set(k, String(v));
@@ -132,6 +169,16 @@ class MockElement {
     return false;
   }
   querySelector(selector) {
+    const parts = String(selector || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length > 1) {
+      let cur = this;
+      for (const part of parts) {
+        if (cur.matches?.(part)) continue;
+        cur = cur.querySelector(part);
+        if (!cur) return null;
+      }
+      return cur;
+    }
     for (const ch of this.children) {
       if (ch.matches && ch.matches(selector)) return ch;
       const found = ch.querySelector?.(selector);
@@ -152,7 +199,7 @@ class MockElement {
   }
 }
 
-async function mountUi() {
+async function mountUi({ timers } = {}) {
   const root = new MockElement('div');
   root.id = 'ai-scope-menu';
   const list = new MockElement('div');
@@ -201,6 +248,9 @@ async function mountUi() {
                     : root.querySelector(sel)
     ),
   };
+  root.ownerDocument = doc;
+  list.ownerDocument = doc;
+  trigger.ownerDocument = doc;
 
   const win = { document: doc, addEventListener: () => {}, removeEventListener: () => {} };
   const context = vm.createContext({
@@ -209,6 +259,8 @@ async function mountUi() {
     HTMLElement: MockElement,
     Element: MockElement,
     CSS: { escape: (s) => s },
+    setTimeout: timers?.setTimeout || setTimeout,
+    clearTimeout: timers?.clearTimeout || clearTimeout,
   });
 
   const load = async (rel) => new vm.SourceTextModule(await readFile(new URL(rel, import.meta.url), 'utf8'), { context });
@@ -233,7 +285,7 @@ async function mountUi() {
   await hostSearch.link(() => {});
   await hostSearch.evaluate();
 
-  const { namespace: ui } = await loadVmGraph('src/modules/ai-agent-ui.js', {
+  const { namespace: ui, module: uiMod } = await loadVmGraph('src/modules/ai-agent-ui.js', {
     context,
     stubs: {
       '../shared/icons.js': icons,
@@ -242,7 +294,7 @@ async function mountUi() {
       './popover.js': popover,
     },
   });
-  return { ui, root, list, doc, trigger, triggerName, triggerShort, triggerLat, triggerStatus };
+  return { ui, uiMod, context, root, list, doc, trigger, triggerName, triggerShort, triggerLat, triggerStatus, hostSearch };
 }
 
 function row(hostId, name, extra = {}) {
@@ -680,4 +732,317 @@ test('全局已连接但不在本轮范围：行显示「连接」并点击走 o
   assert.equal(connectedHost, 'h9', '单击整行也走 onConnectHost 加入本轮范围');
   assert.equal(disconnectedHost, null);
   assert.equal(reconnected, null);
+});
+
+function createFakeTimers() {
+  let seq = 0;
+  const tasks = new Map();
+  return {
+    setTimeout(fn, ms) {
+      const id = ++seq;
+      tasks.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      tasks.delete(id);
+    },
+    flushAll() {
+      const entries = [...tasks.entries()];
+      tasks.clear();
+      for (const [, t] of entries) t.fn();
+    },
+    get pending() {
+      return tasks.size;
+    },
+  };
+}
+
+test('AC-1：多次 renderTargetMenu 原地复用搜索框，异步重绘不丢焦点、不覆盖用户输入、不重复绑定监听', async () => {
+  const timers = createFakeTimers();
+  const { ui, root, list, doc } = await mountUi({ timers });
+  const searchCalls = [];
+  const handlers = {
+    onSearch: (q) => { searchCalls.push(q); },
+    onClearSearch: () => {},
+  };
+  const hosts = [
+    row('h1', 'web-prod-01', { checked: true, linkState: 'connected', latencyMs: 28 }),
+    row('h2', 'db-prod-02', { linkState: 'idle' }),
+  ];
+
+  // 首次渲染创建搜索行
+  ui.renderTargetMenu({ scope: ['h1'], scopeCount: 1, totalCount: 2, query: '', hosts }, handlers);
+  const searchRow = list.children[0];
+  const search = root.querySelector('.ai-pick-search-inp');
+  assert.ok(searchRow.classList.contains('ai-target-hosts-search'));
+  assert.ok(search);
+
+  // 监控 list 绝不能在后续重绘中卸载或替换 searchRow
+  let detachedSearchRow = false;
+  let replaceChildrenCalls = 0;
+  const origRemoveChild = list.removeChild.bind(list);
+  list.removeChild = (child) => {
+    if (child === searchRow) detachedSearchRow = true;
+    return origRemoveChild(child);
+  };
+  const origReplaceChildren = list.replaceChildren.bind(list);
+  list.replaceChildren = (...nodes) => {
+    replaceChildrenCalls += 1;
+    return origReplaceChildren(...nodes);
+  };
+
+  // 用户聚焦搜索框并输入内容，60ms 防抖尚未触发
+  search.focus();
+  assert.equal(doc.activeElement, search);
+  search.value = 'web';
+  search.dispatchEvent({ type: 'input', isComposing: true });
+  assert.equal(timers.pending, 1, '组合态 input 照常进入防抖队列');
+  assert.ok(searchRow.classList.contains('on'), '输入后立刻同步 .on 样式');
+  assert.equal(searchRow.querySelectorAll('.ai-pick-qx').length, 1, '输入后同步显示清空按钮');
+
+  // 60ms 防抖触发前，外部延迟探测/连接态刷新触发异步重绘（仍携带旧 query: ""）
+  ui.renderTargetMenu({
+    scope: ['h1'], scopeCount: 1, totalCount: 2, query: '',
+    hosts: [
+      row('h1', 'web-prod-01', { checked: true, linkState: 'connected', latencyMs: 19 }),
+      row('h2', 'db-prod-02', { linkState: 'connecting' }),
+    ],
+  }, handlers);
+
+  assert.equal(list.children[0], searchRow, '搜索行原地保留，不重建');
+  assert.equal(root.querySelector('.ai-pick-search-inp'), search, '搜索框为同一个 DOM 实例 (===)');
+  assert.equal(detachedSearchRow, false, '绝不摘除再插回搜索行');
+  assert.equal(replaceChildrenCalls, 0, '复用期间绝不调用 list.replaceChildren()');
+  assert.equal(doc.activeElement, search, '异步重绘后焦点不丢失');
+  assert.equal(search.value, 'web', '异步重绘传入旧 query 不得覆盖用户新输入');
+  assert.equal(searchRow.querySelectorAll('.ai-pick-qx').length, 1, '不重复生成清空按钮');
+
+  // 再次连续重绘，确认监听数恒为 1、触发一次 input 只回调一次 onSearch
+  ui.renderTargetMenu({ scope: ['h1'], scopeCount: 1, totalCount: 2, query: 'web', hosts }, handlers);
+  ui.renderTargetMenu({ scope: ['h1'], scopeCount: 1, totalCount: 2, query: 'web', hosts }, handlers);
+  assert.equal(search.listeners.get('input').length, 1, 'input 监听不重复叠加');
+  assert.equal(search.listeners.get('keydown').length, 1, 'keydown 监听不重复叠加');
+  assert.equal(searchRow.listeners.get('mousedown').length, 1, 'mousedown 监听不重复叠加');
+
+  timers.flushAll();
+  assert.deepEqual(searchCalls, ['web'], '防抖触发后只执行一次 onSearch');
+});
+
+test('AC-2 & AC-3：复用后 Escape 实时读 search.value，IME 组合态 Escape 不清空且阻断冒泡不关浮层', async () => {
+  const timers = createFakeTimers();
+  const { ui, root, list, doc } = await mountUi({ timers });
+  let clearCount = 0;
+  const hosts = [row('h1', 'web-prod-01'), row('h2', 'db-prod-02')];
+  const handlers = {
+    onSearch: () => {},
+    onClearSearch: () => {
+      clearCount += 1;
+      const inp = root.querySelector('.ai-pick-search-inp');
+      if (inp) inp.value = '';
+      ui.renderTargetMenu({ scope: [], scopeCount: 0, totalCount: 2, query: '', hosts }, handlers, { forceClear: true });
+    },
+  };
+
+  // 模拟 dom-bindings.js 在 #ai-scope-menu-list 上绑定 onTargetMenuKeydown
+  list.addEventListener('keydown', (e) => ui.onTargetMenuKeydown(e));
+
+  // 首次渲染：空搜索词（验证复用后 keydown 不捕获初始 hasQuery=false 闭包）
+  ui.renderTargetMenu({ scope: [], scopeCount: 0, totalCount: 2, query: '', hosts }, handlers);
+  const search = root.querySelector('.ai-pick-search-inp');
+  search.focus();
+
+  // AC-3a：空词 + IME 组合态（isComposing: true）按 Escape → 阻断冒泡，不关浮层
+  const imeEmptyEv = search.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: true });
+  assert.equal(imeEmptyEv.propagationStopped, true, 'IME Escape 必须 stopPropagation');
+  assert.equal(root.classList.contains('hidden'), false, 'IME 组合态 Escape 不得关闭浮层');
+  assert.equal(clearCount, 0);
+
+  // 输入搜索词后进入有词态
+  search.value = 'prod';
+  search.dispatchEvent({ type: 'input' });
+
+  // AC-3b：有词 + IME 组合态（isComposing: true）按 Escape → 不清空、阻断冒泡、不关浮层
+  const imeComposingEv = search.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: true });
+  assert.equal(imeComposingEv.propagationStopped, true);
+  assert.equal(clearCount, 0, 'isComposing=true 时 Escape 不调用 onClearSearch');
+  assert.equal(root.classList.contains('hidden'), false, '不关闭浮层');
+
+  // AC-3c：WebKitGTK 上屏瞬间（isComposing: false, keyCode: 229）按 Escape → 同样不清空、阻断冒泡、不关浮层
+  const ime229Ev = search.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, keyCode: 229 });
+  assert.equal(ime229Ev.propagationStopped, true);
+  assert.equal(clearCount, 0, 'keyCode=229 时 Escape 不调用 onClearSearch');
+  assert.equal(root.classList.contains('hidden'), false, '不关闭浮层');
+
+  // AC-2a：非组合态有词按 Escape → 实时判定有词，调用 onClearSearch 并阻止冒泡，同时取消待执行防抖
+  const clearEv = search.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, keyCode: 27 });
+  assert.equal(clearCount, 1, '复用节点从空变有词后，Escape 走清空分支');
+  assert.equal(clearEv.defaultPrevented, true);
+  assert.equal(clearEv.propagationStopped, true);
+  assert.equal(timers.pending, 0, 'Escape 清空时取消待触发防抖');
+  assert.equal(search.value, '', '清空后输入框置空');
+  assert.equal(root.classList.contains('hidden'), false, '有词按 Escape 只清空不关浮层');
+  assert.equal(root.querySelectorAll('.ai-pick-qx').length, 0, '清空后移除 .ai-pick-qx');
+
+  // AC-2b：已清空后再按非组合态 Escape → 不拦截冒泡，交给 menuKeydown 关闭浮层
+  const closeEv = search.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, keyCode: 27 });
+  assert.equal(clearCount, 1, '空词按 Escape 不再调用 onClearSearch');
+  assert.equal(root.classList.contains('hidden'), true, '空词按 Escape 冒泡至 menuKeydown 关闭浮层');
+  assert.equal(closeEv.defaultPrevented, true, 'menuKeydown 接管 Escape');
+  assert.equal(doc.activeElement, root.ownerDocument.getElementById('ai-scope-trigger'), '关闭后焦点回到触发钮');
+});
+
+test('AC-4：点击搜索行图标/空白区聚焦输入框；scope-controller 的 onSearch 不抢焦点不重置光标，onClearSearch 聚焦时也能清空', async () => {
+  const timers = createFakeTimers();
+  const { ui, uiMod, context, root, doc, hostSearch } = await mountUi({ timers });
+
+  const state = {
+    hosts: [
+      { id: 'h1', name: 'web-prod-01', host: '10.0.1.11', username: 'root', group: '生产环境', tags: ['prod'] },
+      { id: 'h2', name: 'db-prod-02', host: '10.0.1.12', username: 'root', group: '生产环境', tags: ['prod'] },
+    ],
+    sessions: new Map(),
+    settings: { ai: { provider: 'custom', protocol: 'openai', baseUrl: 'https://x', model: 'm1', models: ['m1'], apiKeySet: true } },
+    aiLinks: new Map(),
+    aiThreads: new Map(),
+  };
+  const thread = { id: 'th-1', scope: ['h1'], history: [], execMode: 'manual' };
+
+  const load = async (rel) => new vm.SourceTextModule(await readFile(new URL(rel, import.meta.url), 'utf8'), { context });
+  const scopeMod = await load('../src/shared/ai-scope.js');
+  await scopeMod.link(() => {});
+  await scopeMod.evaluate();
+  const targetState = await load('../src/shared/ai-target-state.js');
+  await targetState.link((s) => (s === './ai-scope.js' ? scopeMod : null));
+  await targetState.evaluate();
+
+  const coreRun = new vm.SyntheticModule(['$', 'api', 'askConfirm', 'state', 'toast'], function () {
+    this.setExport('$', (sel) => doc.querySelector(sel));
+    this.setExport('api', async () => ({}));
+    this.setExport('askConfirm', async () => true);
+    this.setExport('state', state);
+    this.setExport('toast', () => {});
+  }, { context });
+  const composerStub = new vm.SyntheticModule(
+    ['getComposerChips', 'getComposerText', 'refreshComposerChipsScope', 'removeOutChips'],
+    function () {
+      this.setExport('getComposerChips', () => []);
+      this.setExport('getComposerText', () => '');
+      this.setExport('refreshComposerChipsScope', () => ({ outCount: 0, outLabels: [] }));
+      this.setExport('removeOutChips', () => {});
+    },
+    { context },
+  );
+  const linksStub = new vm.SyntheticModule(
+    ['aiLinkSession', 'beginThreadScopeChange', 'clearThreadLinks', 'connectedAiHostKeys', 'getLinkState',
+      'isThreadScopeTokenCurrent', 'linkHost', 'linkHosts', 'linkedSessionIds', 'linksForThread',
+      'probeConnectedLinks', 'reviveLink', 'threadAlive', 'unlinkHost'],
+    function () {
+      this.setExport('aiLinkSession', () => null);
+      this.setExport('beginThreadScopeChange', () => 1);
+      this.setExport('clearThreadLinks', async () => {});
+      this.setExport('connectedAiHostKeys', () => []);
+      this.setExport('getLinkState', (k) => ({ hostKey: k, status: 'idle', error: null, sessionId: null, refs: 0 }));
+      this.setExport('isThreadScopeTokenCurrent', () => true);
+      this.setExport('linkHost', async () => ({ ok: true }));
+      this.setExport('linkHosts', async () => []);
+      this.setExport('linkedSessionIds', () => []);
+      this.setExport('linksForThread', () => []);
+      this.setExport('probeConnectedLinks', () => {});
+      this.setExport('reviveLink', async () => ({ ok: true }));
+      this.setExport('threadAlive', () => true);
+      this.setExport('unlinkHost', async () => {});
+    },
+    { context },
+  );
+
+  const { namespace: bridgeNs, module: bridgeMod } = await loadVmGraph('src/modules/ai-agent-run/bridge.js', { context });
+  bridgeNs.setAgentRunBridge({
+    activeAiThread: () => thread,
+    threadBusy: () => false,
+    scheduleThreadPersist: () => {},
+    refreshThreadUi: () => {},
+    refreshThreadScopeChips: () => {},
+    focusAiInput: () => {},
+    appendToThreadView: () => {},
+  });
+
+  const { namespace: ctrl } = await loadVmGraph('src/modules/ai-agent-run/scope-controller.js', {
+    context,
+    stubs: {
+      './bridge.js': bridgeMod,
+      '../core.js': coreRun,
+      '../../shared/ai-host-search.js': hostSearch,
+      '../../shared/ai-target-state.js': targetState,
+      '../ai-agent-ui.js': uiMod,
+      '../ai-composer.js': composerStub,
+      '../ai-links.js': linksStub,
+    },
+  });
+
+  // 初次渲染
+  ui.renderTargetMenu(ctrl.getTargetMenuData(), ctrl.targetMenuHandlers());
+  const searchRow = root.querySelector('.ai-target-hosts-search');
+  const searchIcon = searchRow.querySelector('.ai-pick-search-ic');
+  const search = searchRow.querySelector('.ai-pick-search-inp');
+
+  // 1) 点击放大镜图标与容器空白区 → preventDefault 并聚焦输入框
+  doc.activeElement = null;
+  const iconDown = searchRow.dispatchEvent({ type: 'mousedown', target: searchIcon });
+  assert.equal(iconDown.defaultPrevented, true, '点放大镜图标 preventDefault');
+  assert.equal(doc.activeElement, search, '点放大镜图标聚焦搜索框');
+
+  doc.activeElement = null;
+  const blankDown = searchRow.dispatchEvent({ type: 'mousedown', target: searchRow });
+  assert.equal(blankDown.defaultPrevented, true, '点容器空白区 preventDefault');
+  assert.equal(doc.activeElement, search, '点容器空白区聚焦搜索框');
+
+  // 点输入框本身不 preventDefault
+  const inpDown = searchRow.dispatchEvent({ type: 'mousedown', target: search });
+  assert.equal(inpDown.defaultPrevented, false, '点输入框本身不干扰默认光标定位');
+
+  // 2) onSearch 执行后不得调用 focus() 或 setSelectionRange()（不重置光标、不抢焦点）
+  let focusCalls = 0;
+  let selectionRangeCalls = 0;
+  const origFocus = search.focus.bind(search);
+  search.focus = () => { focusCalls += 1; origFocus(); };
+  search.setSelectionRange = () => { selectionRangeCalls += 1; };
+
+  // 场景 A：用户把焦点切到主机行（打完字 60ms 内点了主机行），此时 onSearch 触发
+  const hostRow = root.querySelector('.ai-pick-host-v2[data-host-id="h1"]');
+  hostRow.focus();
+  assert.equal(doc.activeElement, hostRow);
+  ctrl.targetMenuHandlers().onSearch('web');
+  assert.equal(focusCalls, 0, 'onSearch 不得调用 input.focus() 抢回焦点');
+  assert.equal(selectionRangeCalls, 0, 'onSearch 不得调用 input.setSelectionRange() 重置光标');
+  assert.equal(doc.activeElement, hostRow, '焦点仍留在主机行');
+  assert.equal(root.querySelectorAll('.ai-pick-host-v2').length, 1, '列表按搜索词过滤生效');
+
+  // 场景 B：搜索框聚焦中编辑词中间，onSearch 同样不重置光标/焦点
+  origFocus();
+  search.value = 'w-eb';
+  focusCalls = 0;
+  selectionRangeCalls = 0;
+  ctrl.targetMenuHandlers().onSearch('w-eb');
+  assert.equal(focusCalls, 0, '聚焦编辑时 onSearch 不重复 focus()');
+  assert.equal(selectionRangeCalls, 0, '聚焦编辑时 onSearch 不调用 setSelectionRange() 把光标跳到末尾');
+  assert.equal(root.querySelector('.ai-pick-search-inp'), search, '仍为同一 input 实例');
+
+  // 点清空按钮 .ai-pick-qx 的 mousedown 不应被 searchRow preventDefault 吞掉
+  const clearBtn = searchRow.querySelector('.ai-pick-qx');
+  assert.ok(clearBtn);
+  const qxDown = searchRow.dispatchEvent({ type: 'mousedown', target: clearBtn });
+  assert.equal(qxDown.defaultPrevented, false, '点击清空按钮不走 searchRow 的 preventDefault');
+
+  // 3) onClearSearch：即使焦点在搜索框内且有挂起防抖，也能清空 search.value、取消防抖并保留焦点
+  search.value = 'prod';
+  search.dispatchEvent({ type: 'input' });
+  assert.equal(timers.pending, 1);
+  focusCalls = 0;
+  ctrl.targetMenuHandlers().onClearSearch();
+  assert.equal(ctrl.getTargetMenuQuery(), '', 'query 已清空');
+  assert.equal(search.value, '', '即使聚焦在搜索框内，onClearSearch 也能清空 search.value');
+  assert.equal(timers.pending, 0, 'onClearSearch 取消待触发防抖');
+  assert.equal(doc.activeElement, search, '清空后焦点保留在搜索框');
+  assert.equal(focusCalls, 1, 'onClearSearch 显式保留 input.focus()');
+  assert.equal(root.querySelectorAll('.ai-pick-qx').length, 0, '清空后移除清空按钮');
 });

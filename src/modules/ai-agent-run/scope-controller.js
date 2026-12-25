@@ -407,7 +407,6 @@ export function resetScopeGuards(thread) {
 }
 export function targetMenuHandlers() {
   const thread = () => bridge.activeAiThread();
-  let searchTimer = null;
   const syncAfterScopeChange = (t, focusOpts) => {
     t.hostId = t.scope[0] || null;
     const firstHost = (state.hosts || []).find((h) => hostKeyOf(h) === t.hostId);
@@ -576,22 +575,20 @@ export function targetMenuHandlers() {
     },
     onProbeLatency: () => probeConnectedLinks(),
     onClearSearch: () => {
-      clearTimeout(searchTimer);
       setTargetMenuQuery('');
-      renderTargetMenu(getTargetMenuData(), targetMenuHandlers());
       const input = $('#ai-scope-menu-list .ai-target-hosts-search .inp');
-      if (input) input.focus();
+      if (input) input.value = '';
+      renderTargetMenu(getTargetMenuData(), targetMenuHandlers(), { forceClear: true });
+      const nextInput = $('#ai-scope-menu-list .ai-target-hosts-search .inp');
+      if (nextInput) nextInput.focus();
     },
     onDone: () => {
       closeTargetMenu({ focusTrigger: true });
     },
     onSearch: (q) => {
-      clearTimeout(searchTimer);
       setTargetMenuQuery(q);
       const data = getTargetMenuData();
       renderTargetMenu(data, targetMenuHandlers());
-      const input = $('#ai-scope-menu-list .ai-target-hosts-search .inp');
-      if (input) { input.focus(); input.setSelectionRange?.(input.value.length, input.value.length); }
     },
   };
 }

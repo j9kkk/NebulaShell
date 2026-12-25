@@ -1,6 +1,7 @@
 // 主机范围底栏与选择器浮层：搜索、目录树、已选胶囊、7 态主机行与定位。
 import { icon } from '../../shared/icons.js';
 import { hostMatchesQuery } from '../../shared/ai-host-search.js';
+import { isImeKeydown } from '../../shared/ime.js';
 import { $ } from '../core.js';
 import { el, btn, menuKeydown } from './dom.js';
 import { closeAnchoredPopover, openAnchoredPopover } from '../popover.js';
@@ -8,6 +9,90 @@ import { bindGlideHighlight } from '../core/glide.js';
 // ------------------------------------------------------------- 输入框左下角主机范围按钮（#ai-scope-trigger）与范围选择器浮层（#ai-scope-menu） -------------------------------------------------------------
 let targetHandlers = {};
 let scopeListGlide = null;
+let searchDebounceTimer = null;
+
+function cancelSearchDebounce() {
+  if (searchDebounceTimer != null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+}
+
+function syncSearchRowUi(searchRow, search) {
+  const hasText = String(search.value || '').trim().length > 0;
+  searchRow.classList.toggle('on', hasText);
+  let clearQ = searchRow.querySelector?.('.ai-pick-qx');
+  if (hasText && !clearQ) {
+    clearQ = btn('', 'ai-pick-qx');
+    clearQ.title = '清空搜索';
+    clearQ.setAttribute('aria-label', '清空搜索');
+    clearQ.innerHTML = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+    clearQ.addEventListener('click', (e) => {
+      e.stopPropagation();
+      cancelSearchDebounce();
+      if (targetHandlers.onClearSearch) targetHandlers.onClearSearch();
+      else {
+        search.value = '';
+        syncSearchRowUi(searchRow, search);
+        targetHandlers.onSearch?.('');
+      }
+    });
+    searchRow.append(clearQ);
+  } else if (!hasText && clearQ) {
+    clearQ.remove();
+  }
+}
+
+function bindSearchRowEvents(searchRow, search) {
+  if (search.__nbScopeSearchBound) return;
+  search.__nbScopeSearchBound = true;
+  searchRow.addEventListener('mousedown', (e) => {
+    const t = e.target;
+    if (t === search || t?.closest?.('.ai-pick-qx') || t?.classList?.contains?.('ai-pick-qx')) return;
+    e.preventDefault?.();
+    search.focus?.();
+  });
+  search.addEventListener('input', () => {
+    syncSearchRowUi(searchRow, search);
+    cancelSearchDebounce();
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      targetHandlers.onSearch?.(search.value);
+    }, 60);
+  });
+  search.addEventListener('keydown', (e) => {
+    if (isImeKeydown(e)) {
+      e.stopPropagation();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (search.value.trim().length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelSearchDebounce();
+        if (targetHandlers.onClearSearch) targetHandlers.onClearSearch();
+        else targetHandlers.onSearch?.('');
+      }
+      return;
+    }
+    e.stopPropagation();
+  });
+}
+
+function createSearchRow() {
+  const searchRow = el('div', 'ai-pick-search ai-target-hosts-search');
+  const searchIcon = el('span', 'ai-pick-search-ic');
+  searchIcon.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+  const search = document.createElement('input');
+  search.className = 'inp ai-pick-search-inp';
+  search.type = 'text';
+  search.placeholder = '搜索主机 / IP / 目录 / 标签…';
+  search.setAttribute('aria-label', '搜索主机、IP、目录或标签');
+  search.autocomplete = 'off';
+  searchRow.append(searchIcon, search);
+  bindSearchRowEvents(searchRow, search);
+  return { searchRow, search };
+}
 /// 输入框左下角主机范围钮：文案 = hostSummary（未选主机 / 主机名 / N 台可操作）。
 export function updateTargetBar(view) {
   const trigger = $('#ai-scope-trigger');
@@ -367,14 +452,13 @@ function createChipsBar(selected, { reconnectingAll = false } = {}) {
   return bar;
 }
 /// 主机范围选择器浮层：搜索行 → 已选胶囊 → 目录树（主机库原序，连接/失败都不跳行）。
-export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) {
+export function renderTargetMenu(menuData, handlers = {}, { focusHostId, forceClear = false } = {}) {
   const list = $('#ai-scope-menu-list');
   if (!list) return;
   if (handlers && Object.keys(handlers).length) targetHandlers = { ...targetHandlers, ...handlers };
   const data = menuData || {};
   scopeListGlide?.destroy?.();
   scopeListGlide = null;
-  list.replaceChildren();
   const rawHosts = data.hosts || [];
   const query = String(data.query || '');
   const hasQuery = query.trim().length > 0;
@@ -386,45 +470,32 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
   const selected = rawHosts.filter((h) => h.checked && !h.denied);
   const matches = (h) => hostMatchesQuery(h, q);
   const filtered = hasQuery ? rawHosts.filter(matches) : rawHosts;
-  // 1. 32px 搜索行
-  const searchRow = el('div', 'ai-pick-search ai-target-hosts-search' + (hasQuery ? ' on' : ''));
-  const searchIcon = el('span', 'ai-pick-search-ic');
-  searchIcon.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
-  const search = document.createElement('input');
-  search.className = 'inp ai-pick-search-inp';
-  search.type = 'text';
-  search.placeholder = '搜索主机 / IP / 目录 / 标签…';
-  search.setAttribute('aria-label', '搜索主机、IP、目录或标签');
-  search.autocomplete = 'off';
-  search.value = query;
-  let searchTimer = null;
-  search.addEventListener('input', () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => targetHandlers.onSearch?.(search.value), 60);
-  });
-  search.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && hasQuery) {
-      e.preventDefault();
-      e.stopPropagation();
-      targetHandlers.onClearSearch?.();
-      return;
+  // 1. 32px 搜索行：原地复用已挂载的搜索行，只清除其后的兄弟节点，避免卸载再挂回导致失焦或中断 IME。
+  const firstChild = list.children[0] || null;
+  const reusedSearch = firstChild?.classList?.contains?.('ai-target-hosts-search')
+    ? firstChild.querySelector?.('.ai-pick-search-inp')
+    : null;
+  let searchRow;
+  let search;
+  if (reusedSearch) {
+    searchRow = firstChild;
+    search = reusedSearch;
+    bindSearchRowEvents(searchRow, search);
+    while (list.children.length > 1) {
+      list.removeChild(list.children[list.children.length - 1]);
     }
-    if (e.key !== 'Escape') e.stopPropagation();
-  });
-  searchRow.append(searchIcon, search);
-  if (hasQuery) {
-    const clearQ = btn('', 'ai-pick-qx');
-    clearQ.title = '清空搜索';
-    clearQ.setAttribute('aria-label', '清空搜索');
-    clearQ.innerHTML = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
-    clearQ.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (targetHandlers.onClearSearch) targetHandlers.onClearSearch();
-      else targetHandlers.onSearch?.('');
-    });
-    searchRow.append(clearQ);
+  } else {
+    list.replaceChildren();
+    ({ searchRow, search } = createSearchRow());
+    list.append(searchRow);
   }
-  list.append(searchRow);
+  if (forceClear) {
+    cancelSearchDebounce();
+    search.value = query;
+  } else if (document.activeElement !== search && search.value !== query) {
+    search.value = query;
+  }
+  syncSearchRowUi(searchRow, search);
   // 2. 已选胶囊条（仅范围 ≥ 1 台且未搜索时出现；0 台整条隐藏）
   if (!hasQuery && scopeCount >= 1 && selected.length) {
     list.append(createChipsBar(selected, { reconnectingAll: !!data.reconnectingAll }));
@@ -454,6 +525,7 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId } = {}) 
       const resetBtn = btn('清空搜索', 's ai-pick-empty-reset');
       resetBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        cancelSearchDebounce();
         if (targetHandlers.onClearSearch) targetHandlers.onClearSearch();
         else targetHandlers.onSearch?.('');
       });
@@ -566,6 +638,7 @@ export function openTargetMenu(menuData, handlers) {
   if (searchInp) searchInp.focus?.();
 }
 export function closeTargetMenu({ focusTrigger = false } = {}) {
+  cancelSearchDebounce();
   scopeListGlide?.hide?.();
   const closed = closeAnchoredPopover('ai-scope-menu', { focusTrigger });
   if (!closed) {
