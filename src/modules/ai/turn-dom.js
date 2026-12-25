@@ -402,11 +402,30 @@ export function createStepItem(step = {}, { showHost = false } = {}) {
   head.append(ic, preview, statusEl, chev);
   row.append(head);
   const panel = buildStepDetailPanel(step, tool, status);
+  let measureRaf = null;
+  const cancelMeasureRaf = () => {
+    if (measureRaf != null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(measureRaf);
+      measureRaf = null;
+    }
+  };
   head.addEventListener('click', () => {
     const nextOpen = panel.hidden;
     setFoldOpen(panel, nextOpen);
     head.setAttribute('aria-expanded', String(nextOpen));
-    if (nextOpen) markPreScrollable(panel.querySelector('.ai-step-detail-pre'));
+    cancelMeasureRaf();
+    if (!nextOpen) return;
+    const pre = panel.querySelector('.ai-step-detail-pre');
+    if (!pre) return;
+    const measure = () => {
+      measureRaf = null;
+      if (!panel.hidden) markPreScrollable(pre);
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      measureRaf = requestAnimationFrame(measure);
+    } else {
+      measure();
+    }
   });
   item.append(row, panel);
   return item;

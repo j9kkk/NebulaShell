@@ -36,6 +36,14 @@ function syncTicker() {
 }
 
 let taskAnchorEl = null;
+let positionRaf = null;
+
+function cancelPositionRaf() {
+  if (positionRaf != null) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(positionRaf);
+    positionRaf = null;
+  }
+}
 
 /// 浮层挂 body + fixed 定位:以触发它的入口钮(#rail-transfers,左轨底部唯一入口)
 /// 为锚,空间不足时 popupPosition 自动翻到上方。
@@ -49,8 +57,19 @@ function positionTaskPopover() {
   const anchor = anchorEl.getBoundingClientRect();
   const size = { width: pop.offsetWidth, height: pop.offsetHeight };
   const position = popupPosition(anchor, size, { width: window.innerWidth, height: window.innerHeight });
-  pop.style.left = `${position.left}px`;
-  pop.style.top = `${position.top}px`;
+  const nextLeft = `${position.left}px`;
+  const nextTop = `${position.top}px`;
+  if (pop.style.left !== nextLeft) pop.style.left = nextLeft;
+  if (pop.style.top !== nextTop) pop.style.top = nextTop;
+}
+
+function schedulePositionTaskPopover() {
+  cancelPositionRaf();
+  if (typeof requestAnimationFrame !== 'function') return;
+  positionRaf = requestAnimationFrame(() => {
+    positionRaf = null;
+    positionTaskPopover();
+  });
 }
 
 const baseName = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p || '');
@@ -300,14 +319,17 @@ function createTaskRow(taskId) {
   expandBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     rec.expanded = !rec.expanded;
+    if (rec.expanded) {
+      const cur = findTask(taskId);
+      if (cur) updateTaskDetail(rec, cur);
+    }
+    setFoldOpen(detail, rec.expanded);
     expandBtn.setAttribute('aria-expanded', rec.expanded ? 'true' : 'false');
     const tip = rec.expanded ? '收起传输详情' : '展开传输详情';
     expandBtn.setAttribute('aria-label', tip);
     expandBtn.title = tip;
-    setFoldOpen(detail, rec.expanded);
-    const cur = findTask(taskId);
-    if (cur) updateTaskDetail(rec, cur);
     positionTaskPopover();
+    schedulePositionTaskPopover();
   });
   // 整行点击只用于打开待处理的冲突;取消只走 ⏹
   row.addEventListener('click', () => {
@@ -354,7 +376,7 @@ function updateTaskRow(r, t) {
   const text = isTerminal(t) ? summaryText(t) : progressText(t);
   setText(r.info, text);
   r.info.title = infoTitle(t, text);
-  updateTaskDetail(r, t);
+  if (r.expanded) updateTaskDetail(r, t);
   const actions = taskActions(t);
   const key = actions.map((a) => `${a.action}:${a.title}`).join('|');
   if (key === r.actionKey) return;
@@ -405,6 +427,7 @@ export function renderTaskCenter() {
   }
   const pop = $('#file-task-popover');
   if (pop) pop.classList.toggle('hidden', !taskPopoverOpen || !tasks.length);
+  if (!taskPopoverOpen || !tasks.length) cancelPositionRaf();
   // 右下角「清除所有任务」:有任务才出现(清除 = 移除全部任务记录,不影响在途传输本身)
   const clearAll = $('#btn-file-tasks-clear-all');
   if (clearAll) clearAll.classList.toggle('hidden', !tasks.length);

@@ -256,6 +256,210 @@ test('SFTP 展开按钮切换 aria-expanded 与 nb-fold、动态更新路径/速
   assert.equal(conflictCalls.length, 1, '点击任务行本身仍正常触发冲突处理');
 });
 
+test('SFTP 展开详情严格遵循「先写详情 DOM → 再开折展与 aria-expanded → 最后按最终高度定位浮层」顺序契约', async () => {
+  const { document, window, globals } = createFakeDom({ innerWidth: 1280, innerHeight: 800 });
+  const pop = document.createElement('div');
+  pop.id = 'file-task-popover';
+  pop.className = 'task-popover hidden';
+  pop.offsetWidth = 420;
+  const list = document.createElement('div');
+  list.id = 'file-task-list';
+  list.className = 'file-task-list hidden';
+  const clearAll = document.createElement('button');
+  clearAll.id = 'btn-file-tasks-clear-all';
+  clearAll.className = 'task-clear-all hidden';
+  pop.append(list, clearAll);
+
+  const railBtn = document.createElement('button');
+  railBtn.id = 'rail-transfers';
+  railBtn.className = 'rail-btn hidden';
+  railBtn.offsetParent = document.body;
+  railBtn.getBoundingClientRect = () => ({ left: 10, top: 740, right: 42, bottom: 772, width: 32, height: 32 });
+  const railTip = document.createElement('span');
+  railTip.id = 'rail-transfers-tip';
+  const railBadge = document.createElement('span');
+  railBadge.id = 'rail-transfer-badge';
+  railBadge.className = 'hidden';
+  document.body.append(pop, railBtn, railTip, railBadge);
+
+  const tasks = [];
+  const rafQueue = [];
+  const cancelledRafs = new Set();
+  let nextRafId = 1;
+  const events = [];
+  const measuredHeights = [];
+
+  const TERMINAL = ['done', 'done-partial', 'partial', 'failed', 'cancelled', 'interrupted'];
+  const storeStub = {
+    STAGE_ICON: { transferring: { glyph: 'transfer', cls: 'run' }, done: { glyph: 'checkCircle', cls: 'ok' } },
+    STAGE_TEXT: { transferring: '传输中', done: '已完成' },
+    VERB: { download: '下载', upload: '上传', copy: '复制' },
+    tasks,
+    pendingConflicts: [],
+    conflictOpen: false,
+    findTask: (id) => tasks.find((t) => t.taskId === id) || null,
+    isTerminal: (t) => TERMINAL.includes(t.stage),
+    activeCount: () => tasks.filter((t) => !TERMINAL.includes(t.stage)).length,
+    openConflictDialog: () => {},
+    openLocalPath: async () => true,
+    revealLocalPath: async () => true,
+    revealLastDownload: async () => true,
+  };
+
+  let trackedDetail = null;
+  let trackedDetailBody = null;
+  Object.defineProperty(pop, 'offsetHeight', {
+    configurable: true,
+    get() {
+      const openRows = trackedDetail && !trackedDetail.hidden ? (trackedDetailBody?.children?.length || 0) : 0;
+      return 180 + openRows * 28;
+    },
+  });
+
+  const popMod = await loadModule('src/modules/file-transfer/popover.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: (sel) => document.querySelector(sel),
+        api: async () => ({}),
+        askConfirm: async () => true,
+        toast: () => {},
+      },
+      'src/modules/overlay-manager.js': {
+        openOverlay: () => {},
+        closeOverlay: () => {},
+      },
+      'src/modules/interaction.js': {
+        popupPosition: (anchor, size, vp) => {
+          events.push({
+            step: 'position',
+            detailHidden: trackedDetail?.hidden,
+            detailOpen: trackedDetail?.dataset?.open,
+            kvCount: trackedDetailBody?.children?.length || 0,
+            height: size.height,
+          });
+          measuredHeights.push(size.height);
+          // 模拟向上翻出：anchor 在底边附近，top 必须随完整高度上移避免底边越界
+          const top = Math.max(8, Math.min(anchor.top - size.height - 8, vp.height - size.height - 8));
+          return { left: 48, top };
+        },
+      },
+      'src/shared/icons.js': icons,
+      'src/modules/file-transfer/store.js': storeStub,
+    },
+    globals: {
+      ...globals,
+      requestAnimationFrame: (fn) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, fn });
+        return id;
+      },
+      cancelAnimationFrame: (id) => { cancelledRafs.add(id); },
+      setInterval: () => 1,
+      clearInterval: () => {},
+    },
+  });
+
+  const flushRaf = () => {
+    const batch = rafQueue.splice(0);
+    for (const item of batch) {
+      if (!cancelledRafs.has(item.id)) item.fn();
+    }
+  };
+
+  const t = makeTask({ taskId: 't-order', stage: 'transferring' });
+  tasks.push(t);
+  popMod.toggleTaskPopover(true);
+
+  const row = list.querySelector('.fp-task[data-task-id="t-order"]');
+  const expandBtn = row.querySelector('.fp-task-expand');
+  const detail = row.querySelector('.fp-task-detail');
+  const detailBody = row.querySelector('.fp-task-detail-body');
+  trackedDetail = detail;
+  trackedDetailBody = detailBody;
+
+  // 收起态不提前填充详情 DOM；在展开瞬间记录写入顺序
+  assert.equal(detailBody.children.length, 0, '未展开前不提前写入详情行');
+  events.length = 0;
+  measuredHeights.length = 0;
+
+  const origAppendChild = detailBody.appendChild.bind(detailBody);
+  detailBody.appendChild = (child) => {
+    events.push({
+      step: 'detail-write',
+      detailHidden: detail.hidden,
+      detailOpen: detail.dataset.open,
+    });
+    return origAppendChild(child);
+  };
+
+  let hiddenVal = detail.hidden;
+  Object.defineProperty(detail, 'hidden', {
+    configurable: true,
+    get() { return hiddenVal; },
+    set(v) {
+      hiddenVal = !!v;
+      events.push({
+        step: 'fold-hidden',
+        value: hiddenVal,
+        kvCount: detailBody.children.length,
+      });
+    },
+  });
+
+  const origSetAttr = expandBtn.setAttribute.bind(expandBtn);
+  expandBtn.setAttribute = (name, val) => {
+    if (name === 'aria-expanded') {
+      events.push({
+        step: 'aria-expanded',
+        value: val,
+        detailHidden: detail.hidden,
+        kvCount: detailBody.children.length,
+      });
+    }
+    return origSetAttr(name, val);
+  };
+
+  // 点击展开
+  expandBtn.dispatchEvent(new FakeMouseEvent('click', { bubbles: true }));
+
+  const firstWriteIdx = events.findIndex((e) => e.step === 'detail-write');
+  const lastWriteIdx = events.findLastIndex((e) => e.step === 'detail-write');
+  const foldOpenIdx = events.findIndex((e) => e.step === 'fold-hidden' && e.value === false);
+  const ariaIdx = events.findIndex((e) => e.step === 'aria-expanded' && e.value === 'true');
+  const posIdx = events.findIndex((e) => e.step === 'position');
+
+  assert.ok(firstWriteIdx >= 0, '展开时写入详情行');
+  assert.ok(lastWriteIdx < foldOpenIdx, '所有详情行必须在 setFoldOpen(detail, true) 之前写完');
+  assert.ok(foldOpenIdx < ariaIdx, 'setFoldOpen 完成后再同步 aria-expanded');
+  assert.ok(ariaIdx < posIdx, '最后再调用 positionTaskPopover 定位');
+  assert.equal(events[firstWriteIdx].detailHidden, true, '写详情 DOM 时折叠容器仍为隐藏态');
+  assert.ok(events[foldOpenIdx].kvCount >= 4, '切开折叠时详情行已全部就位');
+  assert.equal(events[posIdx].detailHidden, false, '定位浮层时详情已展开');
+  assert.equal(events[posIdx].detailOpen, 'true');
+  assert.ok(measuredHeights[0] > 180, '定位量测拿到包含详情行的最终完整高度');
+
+  const topPx = Number.parseFloat(pop.style.top);
+  assert.ok(topPx + measuredHeights[0] <= window.innerHeight, '向上弹出时底边不得向下越界');
+
+  // 连续点击收起：取消挂起的定位 rAF，且收起时不重复写入详情 DOM
+  const pendingBeforeCollapse = rafQueue[rafQueue.length - 1]?.id;
+  events.length = 0;
+  expandBtn.dispatchEvent(new FakeMouseEvent('click', { bubbles: true }));
+  assert.ok(cancelledRafs.has(pendingBeforeCollapse), '再次点击取消旧的挂起定位 rAF');
+  assert.equal(events.some((e) => e.step === 'detail-write'), false, '收起时不重复写详情 DOM');
+  const collapseFoldIdx = events.findIndex((e) => e.step === 'fold-hidden' && e.value === true);
+  const collapsePosIdx = events.findIndex((e) => e.step === 'position');
+  assert.ok(collapseFoldIdx >= 0 && collapseFoldIdx < collapsePosIdx, '收起时先关折展再重新定位');
+  assert.equal(events[collapsePosIdx].height, 180, '收起后按折叠高度重新定位');
+
+  // 刷新 rAF 校验安全对齐不越界；关闭浮层时取消残留 rAF
+  flushRaf();
+  expandBtn.dispatchEvent(new FakeMouseEvent('click', { bubbles: true }));
+  const pendingBeforeClose = rafQueue[rafQueue.length - 1]?.id;
+  popMod.toggleTaskPopover(false);
+  assert.ok(cancelledRafs.has(pendingBeforeClose), '关闭浮层时取消残留的定位 rAF');
+});
+
 async function createMonitorChartsEnv() {
   const { document, window, globals } = createFakeDom();
   const frameQueue = [];

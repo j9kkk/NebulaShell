@@ -183,6 +183,13 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
     if (refs) refs.timer = 0;
   };
 
+  const cancelToggleRaf = (refs) => {
+    if (!refs || refs.toggleRaf == null) return false;
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(refs.toggleRaf);
+    refs.toggleRaf = null;
+    return true;
+  };
+
   /// 停表 + 摘掉本步的停止按钮：异常/中止/确认卡收口都走这一个出口，杜绝 1s setInterval 残留。
   const releaseStep = (refs) => {
     if (!refs) return;
@@ -373,13 +380,28 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         root, row, head, hostPrefix, hostBadge: hostPrefix, previewBox, state, chev, errEl, card, panel,
         metaLeft, log, copy, tail, step, ordinal: stepOrdinal,
         started: Date.now(), timer: 0, onGrow, runId: null, stopBtn: null, copyPayload: '',
+        toggleRaf: null, togglePendingOpen: false,
       };
       head.addEventListener('click', () => {
         const nextOpen = panel.hidden;
         setFoldOpen(panel, nextOpen);
         head.setAttribute('aria-expanded', String(nextOpen));
-        if (nextOpen) markScrollable(refs.log);
-        onGrow?.();
+        const cancelledPendingOpen = refs.togglePendingOpen && cancelToggleRaf(refs);
+        if (!cancelledPendingOpen) cancelToggleRaf(refs);
+        refs.togglePendingOpen = false;
+        if (!nextOpen && cancelledPendingOpen) return;
+        const flushToggle = () => {
+          refs.toggleRaf = null;
+          refs.togglePendingOpen = false;
+          if (!panel.hidden) markScrollable(refs.log);
+          onGrow?.();
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          refs.togglePendingOpen = nextOpen;
+          refs.toggleRaf = requestAnimationFrame(flushToggle);
+        } else {
+          flushToggle();
+        }
       });
       copy.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -496,6 +518,8 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         }
         // 正常结束的步骤默认收起详情：过程退居背景，点开才看输出。
         if (!failed) {
+          cancelToggleRaf(refs);
+          refs.togglePendingOpen = false;
           setFoldOpen(refs.panel, false);
           refs.head.setAttribute('aria-expanded', 'false');
         }

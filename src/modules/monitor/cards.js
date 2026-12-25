@@ -329,7 +329,7 @@ export function renderL1(hosts) {
   const nonManualSig = `${currentMonitorRange()}|${state.monitorSort}|${q}|${orderedNonManual.map((h) => `${h.hostKey}:${h.status}:${h.isCurrent}:${h.sessionCount}`).join(',')}`;
   const manualSig = manualHosts.map((h) => `${h.hostKey}:${h.status}:${h.diagSummary || ''}`).join(',');
 
-  // 仅切换手动断开折展态时原地 setFoldOpen,保留其余卡片并播放 0fr ↔ 1fr 折展动画
+  // 仅切换手动断开折展态时原地 setFoldOpen,保留其余卡片并播放折展动画
   const prev = l1FoldCache.get(grid);
   if (foldManual && prev && prev.foldManual && prev.expanded !== expanded
     && prev.nonManualSig === nonManualSig && prev.manualSig === manualSig) {
@@ -340,7 +340,6 @@ export function renderL1(hosts) {
     if (group?.dataset?.manualGroup === '1' && fold && toggle && subgrid) {
       if (expanded) {
         subgrid.innerHTML = manualHosts.map(renderHostCard).join('');
-        void fold.offsetHeight;
       }
       toggle.setAttribute('aria-expanded', String(expanded));
       setFoldOpen(fold, expanded);
