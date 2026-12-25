@@ -461,6 +461,7 @@ export function renderTaskCenter() {
     prev = r.row;
   }
   // 任务事件会随时重渲染,浮层每次都重新贴住锚点(高度随内容变化)
+  cancelPositionRaf();
   positionTaskPopover();
 }
 

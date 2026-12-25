@@ -419,7 +419,8 @@ export function createStepItem(step = {}, { showHost = false } = {}) {
     if (!pre) return;
     const measure = () => {
       measureRaf = null;
-      if (!panel.hidden) markPreScrollable(pre);
+      if (panel.isConnected === false || panel.hidden) return;
+      markPreScrollable(pre);
     };
     if (typeof requestAnimationFrame === 'function') {
       measureRaf = requestAnimationFrame(measure);

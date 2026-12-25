@@ -393,6 +393,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
         const flushToggle = () => {
           refs.toggleRaf = null;
           refs.togglePendingOpen = false;
+          if (panel.isConnected === false) return;
           if (!panel.hidden) markScrollable(refs.log);
           onGrow?.();
         };

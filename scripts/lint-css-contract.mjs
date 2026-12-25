@@ -127,6 +127,57 @@ let definedVars = new Set();
 
 // Layer D: hover-transition / overlay-elevation / keyframes-single-source 共享辅助
 const HOVER_COLOR_PROPS = new Set(['background', 'background-color', 'border-color', 'color']);
+const FORBIDDEN_LAYOUT_TRANSITION_PROPS = new Set([
+  'all',
+  'grid-template-rows', 'grid-template-columns',
+  'max-height',
+  'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+  'margin-inline', 'margin-inline-start', 'margin-inline-end',
+  'margin-block', 'margin-block-start', 'margin-block-end',
+  'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+  'padding-inline', 'padding-inline-start', 'padding-inline-end',
+  'padding-block', 'padding-block-start', 'padding-block-end',
+  'top', 'right', 'bottom', 'left',
+  'inset', 'inset-inline', 'inset-inline-start', 'inset-inline-end',
+  'inset-block', 'inset-block-start', 'inset-block-end',
+  'flex', 'flex-basis',
+  'gap', 'row-gap', 'column-gap',
+  'border-width', 'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+  'font-size',
+]);
+const TRANSITION_NON_PROP_KEYWORDS = new Set([
+  'none', 'inherit', 'initial', 'unset', 'revert', 'revert-layer',
+  'linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end',
+  'normal', 'allow-discrete',
+]);
+const TRANSITION_TIME_RE = /^[+-]?(?:\d+|\d*\.\d+)m?s$/i;
+
+function extractTransitionProperties(prop, rawValue) {
+  const cleaned = rawValue.replace(/\s*!important\s*$/i, '').trim();
+  if (!cleaned || /^(?:none|inherit|initial|unset|revert|revert-layer)$/i.test(cleaned)) return [];
+  const props = [];
+  for (const item of splitTopLevel(cleaned, ',')) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (prop === 'transition-property') {
+      props.push(trimmed.toLowerCase());
+      continue;
+    }
+    const stripped = trimmed.replace(/[a-z-]+\([^()]*\)/gi, ' ');
+    let foundProp = null;
+    for (const tok of stripped.split(/\s+/)) {
+      if (!tok) continue;
+      const lower = tok.toLowerCase();
+      if (TRANSITION_TIME_RE.test(lower) || TRANSITION_NON_PROP_KEYWORDS.has(lower)) continue;
+      if (/^[a-z-][a-z0-9-]*$/i.test(lower)) {
+        foundProp = lower;
+        break;
+      }
+    }
+    props.push(foundProp || 'all');
+  }
+  return props;
+}
 const OVERLAY_Z_RE = /^var\(\s*(--z-(?:popover|popover-sub|menu|menu-sub|tooltip))\s*\)$/;
 const LOW_ELEVATION_SHADOW_RE = /\bvar\(\s*(--(?:shadow-xs|shadow-sm|floating-shadow))\b/;
 const ACTIVE_PSEUDO_RE = /:active(?![a-zA-Z0-9_-])/;
@@ -462,6 +513,19 @@ const rules = [
       }
       if (!badBranches.length) return null;
       return `${badBranches.join(', ')} 缺少基础态 transition（或未纳入 .nb-glide-host） —— hover 变色/变底禁止硬切`;
+    },
+  },
+  {
+    // Layer D: 禁止对高危几何/重排布局属性声明 CSS transition（防 Windows WebView2 逐帧主线程重排掉帧）
+    id: 'no-layout-transition',
+    level: 'warn',
+    check: ({ prop, value, atrules }) => {
+      if (prop !== 'transition' && prop !== 'transition-property') return null;
+      if (atrules.some((a) => /prefers-reduced-motion/.test(a))) return null;
+      const props = extractTransitionProperties(prop, value);
+      const bad = [...new Set(props.filter((p) => FORBIDDEN_LAYOUT_TRANSITION_PROPS.has(p)))];
+      if (!bad.length) return null;
+      return `禁止对高危布局属性声明过渡 (${bad.join(', ')}) —— 改用 transform / opacity 合成层动画`;
     },
   },
   {

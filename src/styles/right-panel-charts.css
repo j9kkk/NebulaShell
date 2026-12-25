@@ -298,7 +298,6 @@
 }
 .rp-mon-chart-wrap[data-hover="true"] .rp-mon-crosshair { opacity: 1; }
 .rp-mon-chart-wrap[data-hover="true"][data-hover-ready="true"] .rp-mon-crosshair {
-  /* 合成层升级：替代旧 left var(--dur-1)，改由 transform 过渡消除每帧重排 */
   transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 
@@ -360,7 +359,6 @@
   transition: opacity var(--dur-1) var(--ease-out-expo);
 }
 .mon-mini-chart-wrap[data-hover="true"][data-hover-ready="true"] .mon-mini-crosshair {
-  /* 合成层升级：替代旧 left var(--dur-1)，改由 transform 过渡消除每帧重排 */
   transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-mini-hdot {

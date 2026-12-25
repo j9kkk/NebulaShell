@@ -305,7 +305,10 @@ export function bindSmoothDetails(detailsEl) {
 
   const sync = () => {
     if (destroyed) return;
-    setFoldOpen(fold, !!detailsEl.open);
+    const nextOpen = !!detailsEl.open;
+    const curOpen = fold.dataset ? fold.dataset.open : fold.getAttribute?.('data-open');
+    if (curOpen === (nextOpen ? 'true' : 'false') && fold.hidden === !nextOpen && fold.inert === !nextOpen) return;
+    setFoldOpen(fold, nextOpen);
   };
 
   const onSummaryClick = (ev) => {
@@ -317,11 +320,7 @@ export function bindSmoothDetails(detailsEl) {
   };
 
   const onToggle = () => {
-    if (destroyed) return;
-    const nextOpen = !!detailsEl.open;
-    const curOpen = fold.dataset ? fold.dataset.open : fold.getAttribute?.('data-open');
-    if (curOpen === (nextOpen ? 'true' : 'false') && fold.hidden === !nextOpen && fold.inert === !nextOpen) return;
-    setFoldOpen(fold, nextOpen);
+    sync();
   };
 
   setFoldOpen(fold, !!detailsEl.open);

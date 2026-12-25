@@ -135,7 +135,6 @@
 .nb-fold.nb-fold-entering > .nb-fold-inner {
   animation: nb-fold-in var(--dur-2) var(--ease-out-expo) both;
 }
-.nb-fold-details > .nb-fold { display: block; }
 .nb-fold-details:not([open]) > .nb-fold { display: none; }
 
 /* 单滑块悬停/键盘高亮原语（A2：非 button、aria-hidden，坐标由 JS 写入 CSS 变量） */

@@ -87,9 +87,13 @@ function syncOverlayMode() {
   const changed = document.body.classList.contains('rp-overlay') !== overlay;
   document.body.classList.toggle('rp-overlay', overlay);
   syncOverlayRegistration();
-  if (changed) cancelPanelLayoutTransition(panel());
+  const cancelled = changed && cancelPanelLayoutTransition(panel());
   // 浮层与停靠切换时刷新终端尺寸(从停靠切到浮层会释放右侧 360px 给主终端)
-  if (changed && rightPanelOpen()) { syncTabsThumb(panel()); fitAllVisible(); scheduleResizeSync(); }
+  if (changed && (rightPanelOpen() || cancelled)) {
+    if (rightPanelOpen()) syncTabsThumb(panel());
+    fitAllVisible();
+    scheduleResizeSync();
+  }
 }
 
 /// 打开或收起面板;tab 给出时切到该页签(ai / monitor)。收起时焦点若在面板里,还给终端。

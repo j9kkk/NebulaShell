@@ -44,8 +44,8 @@ export function toggleSidebar() {
   const collapsed = !sb.classList.contains('collapsed');
   if (collapsed) {
     const inlineW = parseFloat(sb.style.width);
-    if (hasPendingPanelTransition(sb) && ((Number.isFinite(inlineW) && inlineW > 0) || expandedSidebarWidth)) {
-      expandedSidebarWidth = Number.isFinite(inlineW) && inlineW > 0 ? inlineW : expandedSidebarWidth;
+    if (hasPendingPanelTransition(sb)) {
+      if (Number.isFinite(inlineW) && inlineW > 0) expandedSidebarWidth = inlineW;
     } else {
       expandedSidebarWidth = sb.getBoundingClientRect().width;
     }

@@ -250,7 +250,49 @@ test('overlay-elevation: 拦截浮层/菜单/Tooltip 使用低海拔阴影，放
   assert.match(rOk.output, /error 0 \/ warn 0 \/ info 0/);
 });
 
-/* ---------------- 5. 真实全站 src/style.css 门禁 ---------------- */
+/* ---------------- 5. no-layout-transition ---------------- */
+
+test('no-layout-transition: 拦截高危布局属性过渡，放行合成层属性、width/height 与显式豁免', (t) => {
+  const bad = tempDir(t, {
+    'tokens.css': BASE_TOKENS,
+    'bad.css': `
+.fold-grid { transition: grid-template-rows var(--dur-2) var(--ease-out-expo), opacity var(--dur-1) var(--ease-out-expo); }
+.fold-maxh { transition: max-height var(--dur-2) var(--ease-out-expo); }
+.pad-anim { transition: padding var(--dur-2) var(--ease-out-expo); }
+.margin-anim { transition: margin-top var(--dur-2) var(--ease-out-expo); }
+.pos-anim { transition: left var(--dur-1) var(--ease-out-expo), top var(--dur-1) var(--ease-out-expo); }
+.all-anim { transition: all var(--dur-2) var(--ease-out-expo); }
+.implicit-all { transition: var(--dur-2) var(--ease-out-expo); }
+.prop-list { transition-property: opacity, flex-basis, gap, font-size, border-width; }
+`,
+    'entry.css': '@import "./tokens.css";\n@import "./bad.css";\n',
+  });
+  const rBad = runLint(['--strict', '--all', path.join(bad, 'entry.css')]);
+  assert.notEqual(rBad.status, 0, '高危布局属性过渡必须被拦截');
+  assert.match(rBad.output, /\[no-layout-transition\]/);
+  assert.match(rBad.output, /no-layout-transition\s+8/);
+
+  const ok = tempDir(t, {
+    'tokens.css': BASE_TOKENS,
+    'ok.css': `
+.gpu-ok { transition: transform var(--dur-2) var(--ease-out-expo), opacity var(--dur-1) var(--ease-out-expo); }
+.color-ok { transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out); }
+.panel-w { transition: width var(--dur-2) var(--ease-out-expo), height var(--dur-2) var(--ease-out-expo); }
+.none-ok { transition: none; }
+/* css-contract:allow no-layout-transition — 特例豁免测试 */
+.exempt-pad { transition: padding var(--dur-2) var(--ease-out-expo); }
+@media (prefers-reduced-motion: reduce) {
+  .reduced-ok { transition-property: all; }
+}
+`,
+    'entry.css': '@import "./tokens.css";\n@import "./ok.css";\n',
+  });
+  const rOk = runLint(['--strict', path.join(ok, 'entry.css')]);
+  assert.equal(rOk.status, 0, `合规 no-layout-transition 夹具应 0/0/0:\n${rOk.output}`);
+  assert.match(rOk.output, /error 0 \/ warn 0 \/ info 0/);
+});
+
+/* ---------------- 6. 真实全站 src/style.css 门禁 ---------------- */
 
 test('real src/style.css: lint-css-contract --strict 保持 0 error / 0 warn / 0 info', () => {
   const r = runLint(['--strict', 'src/style.css']);

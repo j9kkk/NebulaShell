@@ -635,9 +635,9 @@ test('CSS 动效契约：sftp-transfers 与 right-panel-charts 包含 C3 落定/
 
   const chartsCss = await readFile(new URL('../src/styles/right-panel-charts.css', import.meta.url), 'utf8');
   assert.match(chartsCss, /\.rp-mon-crosshair\s*\{[^}]*background:\s*var\(--chart-crosshair\)/);
-  assert.match(chartsCss, /\.rp-mon-chart-wrap\[data-hover="true"\]\[data-hover-ready="true"\]\s+\.rp-mon-crosshair\s*\{[^}]*left\s+var\(--dur-1\)/);
+  assert.match(chartsCss, /\.rp-mon-chart-wrap\[data-hover="true"\]\[data-hover-ready="true"\]\s+\.rp-mon-crosshair\s*\{[^}]*transform\s+var\(--dur-1\)/);
   assert.match(chartsCss, /\.mon-mini-crosshair\s*\{[^}]*background:\s*var\(--chart-crosshair\)/);
-  assert.match(chartsCss, /\.mon-mini-chart-wrap\[data-hover="true"\]\[data-hover-ready="true"\]\s+\.mon-mini-crosshair\s*\{[^}]*left\s+var\(--dur-1\)/);
+  assert.match(chartsCss, /\.mon-mini-chart-wrap\[data-hover="true"\]\[data-hover-ready="true"\]\s+\.mon-mini-crosshair\s*\{[^}]*transform\s+var\(--dur-1\)/);
   assert.match(chartsCss, /\.rp-mon-hover-dot\s*\{[^}]*scale\(0\.6\)[^}]*var\(--ease-spring\)/);
   assert.match(chartsCss, /\.mon-mini-hdot\s*\{[^}]*scale\(0\.6\)[^}]*var\(--ease-spring\)/);
   assert.match(chartsCss, /\.rp-mon-tooltip\s*\{[^}]*box-shadow:\s*var\(--shadow-pop\)[^}]*translateY\(3px\)/);
