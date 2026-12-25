@@ -5,10 +5,168 @@ use tokio::sync::RwLock as AsyncRwLock;
 use super::SshService;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type RemoteTargets = Arc<std::sync::Mutex<HashMap<String, (String, u32, String)>>>;
+
+/// 传输层断连原因快照(机器码对齐前端 `DROP_REASON_TEXT` + 不含凭据的诊断详情)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisconnectInfo {
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+/// 传输层断连信号:由 `SshHandler::disconnected` 或本端超时重置写入(先写者胜出),
+/// 同时立刻唤醒 `watch_internal_transport`,消除 500ms 轮询盲窗。
+#[derive(Default)]
+pub struct DisconnectSignal {
+    fired: AtomicBool,
+    info: std::sync::Mutex<Option<DisconnectInfo>>,
+    notify: tokio::sync::Notify,
+}
+
+impl DisconnectSignal {
+    pub fn record(&self, info: DisconnectInfo) {
+        let mut slot = self.info.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(info);
+        }
+        drop(slot);
+        self.fired.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
+    }
+
+    pub fn info(&self) -> Option<DisconnectInfo> {
+        self.info.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub async fn wait_or_timeout(&self, timeout: std::time::Duration) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_fired() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
+}
+
+pub(crate) fn disconnect_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "keepalive" => "心跳超时",
+        "timeout" => "连接超时",
+        "eof" => "连接被对端关闭",
+        "reset" => "连接被重置",
+        "by_peer" => "对端主动断开",
+        "protocol" => "协议错误",
+        "closed" => "连接被关闭",
+        _ => "网络中断",
+    }
+}
+
+pub(super) fn disconnect_status_payload(
+    session_id: &str,
+    info: Option<DisconnectInfo>,
+) -> serde_json::Value {
+    match info {
+        Some(info) if !info.detail.is_empty() => json!({
+            "sessionId": session_id,
+            "state": "disconnected",
+            "reason": info.reason,
+            "error": info.detail,
+        }),
+        Some(info) => json!({
+            "sessionId": session_id,
+            "state": "disconnected",
+            "reason": info.reason,
+        }),
+        None => json!({
+            "sessionId": session_id,
+            "state": "disconnected",
+            "reason": "network",
+        }),
+    }
+}
+
+pub(crate) fn post_connect_drop_message(info: Option<DisconnectInfo>) -> String {
+    match info {
+        Some(info) if !info.detail.is_empty() => format!("连接建立后立即断开：{}", info.detail),
+        Some(info) => format!(
+            "连接建立后立即断开：{}",
+            disconnect_reason_label(info.reason)
+        ),
+        None => "连接建立后立即断开".into(),
+    }
+}
+
+pub(crate) fn classify_disconnect_reason(
+    reason: &russh::client::DisconnectReason<HandlerError>,
+) -> DisconnectInfo {
+    match reason {
+        russh::client::DisconnectReason::ReceivedDisconnect(info) => {
+            let code = match info.reason_code {
+                russh::Disconnect::ConnectionLost => "network",
+                russh::Disconnect::ProtocolError
+                | russh::Disconnect::KeyExchangeFailed
+                | russh::Disconnect::MACError
+                | russh::Disconnect::CompressionError => "protocol",
+                _ => "by_peer",
+            };
+            let msg = info.message.trim();
+            let detail = if msg.is_empty() {
+                format!("对端断开({:?})", info.reason_code)
+            } else {
+                format!("对端断开({:?}): {}", info.reason_code, msg)
+            };
+            DisconnectInfo {
+                reason: code,
+                detail,
+            }
+        }
+        russh::client::DisconnectReason::Error(err) => match err {
+            HandlerError::russh(
+                russh::Error::KeepaliveTimeout | russh::Error::InactivityTimeout,
+            ) => DisconnectInfo {
+                reason: "keepalive",
+                detail: "心跳保活超时（远端无响应）".into(),
+            },
+            HandlerError::russh(russh::Error::Disconnect) => DisconnectInfo {
+                reason: "closed",
+                detail: "连接已关闭".into(),
+            },
+            HandlerError::russh(russh::Error::IO(io_err)) => match io_err.kind() {
+                std::io::ErrorKind::UnexpectedEof => DisconnectInfo {
+                    reason: "eof",
+                    detail: format!("对端关闭了连接（{}）", io_err),
+                },
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => DisconnectInfo {
+                    reason: "reset",
+                    detail: format!("连接被重置（{}）", io_err),
+                },
+                std::io::ErrorKind::TimedOut => DisconnectInfo {
+                    reason: "timeout",
+                    detail: format!("网络超时（{}）", io_err),
+                },
+                _ => DisconnectInfo {
+                    reason: "network",
+                    detail: format!("网络异常（{}）", io_err),
+                },
+            },
+            other => DisconnectInfo {
+                reason: "network",
+                detail: other.to_string(),
+            },
+        },
+    }
+}
 
 /// 指纹校验失败时由 `check_server_key` 填入 (主机 host:port, 记录中的指纹, 服务器出示的指纹)。
 /// Handler 会被 russh 的 connect 消费掉,失败后无法再访问,故与 remote_targets 同法:
@@ -30,6 +188,7 @@ pub struct SshHandler {
     pub remote_targets: RemoteTargets,
     pub remote_pump: Option<(String, u32)>, // 回连目的地缓存
     pub fp_mismatch: FpMismatch,            // 指纹不匹配时回填,供上层给出可操作的恢复提示
+    pub disconnect_signal: Arc<DisconnectSignal>, // 传输断开原因与即时唤醒信号
 }
 
 #[derive(Debug)]
@@ -231,6 +390,22 @@ impl client::Handler for SshHandler {
             None => Err(HandlerError::Msg(format!("未注册的远程转发目标: {}", key))),
         }
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let info = classify_disconnect_reason(&reason);
+        eprintln!(
+            "[ssh] disconnected host={} reason={} detail={}",
+            self.key, info.reason, info.detail
+        );
+        self.disconnect_signal.record(info);
+        match reason {
+            russh::client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            russh::client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
 }
 
 fn void_rule(_: &str) {}
@@ -244,6 +419,10 @@ fn void_rule(_: &str) {}
 /// 所以任何失败/超时路径都必须显式 `close()`;而僵死连接上的 `close()` 会一直
 /// 等发送队列,故统一套 1s 上限,超时即放弃(连接本身已经不可用了)。
 pub(super) const CHANNEL_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// `PendingChannel::drop` 后台收尾发 `CHANNEL_CLOSE` 的上限:跑在独立任务不阻塞调用方,
+/// 避免瞬时发送队列背压(>1s)误杀整条 SSH 传输。
+pub(super) const PENDING_CHANNEL_CLOSE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 /// 关闭通道前先发 `CHANNEL_EOF` 的上限。
 ///

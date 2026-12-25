@@ -138,13 +138,9 @@ fn batch_exec<R: tauri::Runtime + 'static>(
                     let _permit = semaphore.acquire_owned().await.map_err(|e| e.to_string())?;
                     if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("已取消".to_string()); }
                     let host = full?;
-                    // `timeout_ms` 是这台主机的**总**预算(连接 + 执行):两段共用
-                    // 同一个 deadline,连接耗时已吃满时不再继续执行命令。
-                    // 连接阶段用外层超时(此时还没有任何通道);执行阶段走
-                    // exec_limited_timeout —— 外层 timeout 取消 exec 会把已开通道
-                    // 裸 drop,服务端的 MaxSessions 名额就永久少一个。
-                    let deadline = tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(timeout_ms);
+            // `timeout_ms` 是这台主机的总预算(连接 + 执行),执行阶段走 exec_limited_timeout 避免裸 drop 泄漏 MaxSessions。
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                     tokio::time::timeout_at(
                         deadline,
                         ssh.connect(app.clone(), host, session_id.clone()),
@@ -213,16 +209,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 .as_str()
                 .map(String::from)
                 .unwrap_or_else(uid);
-            // 会话类型由 sessionId 前缀定,payload 可选传 "kind" 做断言(声明与
-            // 前缀不一致就拒绝连接,避免"按终端建连、按内部通道登记"的分裂)。
             let kind = match crate::ssh::SessionKind::resolve(&session_id, payload["kind"].as_str())
             {
                 Ok(kind) => kind,
                 Err(e) => return err_msg(e),
             };
-            // AI 链接必须携带当前主文档租约(入口已验一次,这里在首个 await 前复验,
-            // 过时/缺失立即有界失败,不登记 lifecycle、不写日志、不动会话表);
-            // 终端与 batch 不查租约、零等待。
+            // AI 链接首个 await 前复验主文档租约;终端与 batch 不查租约。
             let page = if kind == crate::ssh::SessionKind::AiLink {
                 let Some(auth) = page else {
                     return err_msg(crate::ssh::PAGE_AUTH_REQUIRED_MSG);
@@ -234,21 +226,13 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             } else {
                 None
             };
-            // lifecycle 登记在首个 await 前完成:自动录制/建连期间到达的断开或
-            // 页面换代不能从登记窗口插队。
             let lifecycle = state.connection_lifecycle(&session_id);
             let token = lifecycle.begin();
-            // 会话日志"连接即录"(J1 自动记录):建在连接之前,登录欢迎信息也能录到。
-            // 目录/文件建不了只把错误带给前端(logError),不影响连接本身。
-            // 主机元信息在连接成功后缓存(手动开始日志时文件头/文件名要用)
             let host_meta = host_meta_of(&host);
             let auto_log_error = if should_auto_log(&state.store, &host, &session_id)
                 && !state.logs.lock().unwrap().contains_key(&session_id)
             {
-                match start_auto_log(&state, &app, &session_id, &host).await {
-                    Ok(_) => None,
-                    Err(e) => Some(e),
-                }
+                start_auto_log(&state, &app, &session_id, &host).await.err()
             } else {
                 None
             };
@@ -278,15 +262,32 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             // make the frontend overwrite the status of a newer connection generation.
             if token.load(Ordering::Acquire) {
                 stop_auto_log_on_failure(&state, &app, &session_id).await;
-                return ok(json!({ "sessionId": session_id, "cancelled": true }));
+                let stale = matches!(&result, Err(e) if e == crate::ssh::PAGE_STALE_MSG)
+                    || page.as_ref().is_some_and(|p| p.check_current().is_err());
+                let body = if stale {
+                    json!({ "sessionId": session_id, "cancelled": true, "reason": "page_stale" })
+                } else {
+                    json!({ "sessionId": session_id, "cancelled": true })
+                };
+                return ok(body);
             }
             match result {
                 Ok(_) => {
-                    let session = state.ssh.sessions.lock().await.get(&session_id).cloned();
-                    let Some(session) = session.filter(|session| {
-                        !token.load(Ordering::Acquire) && session.alive.load(Ordering::Acquire)
-                    }) else {
+                    let found = state.ssh.sessions.lock().await.get(&session_id).cloned();
+                    if token.load(Ordering::Acquire) {
+                        stop_auto_log_on_failure(&state, &app, &session_id).await;
                         return ok(json!({ "sessionId": session_id, "cancelled": true }));
+                    }
+                    let session = match found {
+                        Some(s) if s.is_transport_alive() => s,
+                        dead => {
+                            let msg = dead
+                                .as_ref()
+                                .map(|s| s.post_connect_drop_message())
+                                .unwrap_or_else(|| crate::ssh::post_connect_drop_message(None));
+                            stop_auto_log_on_failure(&state, &app, &session_id).await;
+                            return err_msg(msg);
+                        }
                     };
                     // 监控任务随连接启动(内部会话除外:它们没有终端,不采指标)
                     if !kind.is_internal() {
@@ -296,17 +297,11 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                             .transfers
                             .clone()
                             .on_session_connected(session_id.clone());
-                        // 后台预热 SFTP 通道:把 channel_open + 子系统协商 + INIT
-                        // 的往返挪出文件面板首次列目录的关键路径。失败静默
-                        //(服务器禁 sftp 子系统不影响终端连接);与首个
-                        // sftp:list 的并发由 open_sftp 的按会话协商锁去重。
-                        {
-                            let ssh = state.ssh.clone();
-                            let sid = session_id.clone();
-                            tokio::spawn(async move {
-                                let _ = ssh.open_sftp(&sid).await;
-                            });
-                        }
+                        // 后台预热 SFTP 通道(失败静默,与首个 sftp:list 由 open_sftp 协商锁去重)。
+                        let (ssh, sid) = (state.ssh.clone(), session_id.clone());
+                        tokio::spawn(async move {
+                            let _ = ssh.open_sftp(&sid).await;
+                        });
                         let rules: Vec<Value> = {
                             let data = state.store.data.lock().unwrap();
                             data["forwards"].as_array().cloned().unwrap_or_default()
@@ -330,13 +325,16 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                         }
                         // Disconnect may have arrived while an async forward was
                         // binding. It takes the same activation lock before cleanup.
-                        if token.load(Ordering::Acquire) || !session.alive.load(Ordering::Acquire) {
+                        if token.load(Ordering::Acquire) || !session.is_transport_alive() {
                             state.stop_monitor(&session_id);
                             state
                                 .forwards
                                 .stop_by_session(&app, state.ssh.clone(), &session_id);
                             stop_auto_log_on_failure(&state, &app, &session_id).await;
-                            return ok(json!({ "sessionId": session_id, "cancelled": true }));
+                            if token.load(Ordering::Acquire) {
+                                return ok(json!({ "sessionId": session_id, "cancelled": true }));
+                            }
+                            return err_msg(session.post_connect_drop_message());
                         }
                     }
                     // AI 链接是临时会话:不拥有终端录制元数据(AiLink 成功不得写

@@ -210,11 +210,12 @@ async fn server_side_kick_reclaims_internal_session_and_reports_disconnect() {
     );
     // 跑一条 exec:内部通道没有 shell 通道,通道句柄在 exec 时才落到 mock
     assert_eq!(ssh.exec(sid, "echo hi").await.unwrap().0, 7);
+    let kicked_at = std::time::Instant::now();
     mock.kick().await;
-    // 没有 channel.wait() 收尾的会话,靠 transport 关闭监控回收(500ms 轮询)
+    // DisconnectSignal 即时唤醒 watch_internal_transport(无需等满 500ms 轮询)
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
         while ssh.sessions.lock().await.contains_key(sid) {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
@@ -230,12 +231,24 @@ async fn server_side_kick_reclaims_internal_session_and_reports_disconnect() {
             {
                 break ev;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("断连必须推送 ssh:status disconnected");
-    assert_eq!(disconnected["reason"], "network");
+    assert!(
+        kicked_at.elapsed() < std::time::Duration::from_millis(450),
+        "DisconnectSignal 应即时唤醒回收,实际耗时 {:?}",
+        kicked_at.elapsed()
+    );
+    assert_eq!(disconnected["reason"], "by_peer");
+    assert!(
+        disconnected["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("kicked"),
+        "断连详情应透出服务端断开信息,实际: {disconnected}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

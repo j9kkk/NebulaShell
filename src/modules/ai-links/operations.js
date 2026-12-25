@@ -5,124 +5,46 @@ import {
   HEADLESS_PREFIX,
   MAX_PARALLEL,
   acquireConnectSlot,
+  awaitWithTimeout,
   beginThreadScopeChange,
+  cancelledResult,
+  claimLive,
   cleanupHostKeys,
   cleanupSize,
   clearJustConnected,
+  commitClaim,
   disconnectSid,
   emit,
   epochOf,
+  finalizeClaim,
+  getOrCreateEntry,
   hostOf,
   isThreadScopeTokenCurrent,
+  liveScopeHas,
   markJustConnected,
-  newEntry,
+  newClaim,
   ownerIdOf,
   pool,
   releaseConnectSlot,
   retryCleanupFor,
-  revokeClaim,
   revokeThreadClaims,
+  scopeOf,
   serialize,
+  settleClaim,
   threadAlive,
 } from './pool.js';
 
-let claimSeq = 0;
 let opSeq = 0;
-
-function scopeOf(thread) {
-  if (!thread || typeof thread !== 'object') return null;
-  if (!Array.isArray(thread.scope)) thread.scope = [];
-  return thread.scope;
-}
-
-function liveScopeHas(thread, key) {
-  return Array.isArray(thread?.scope) && thread.scope.includes(key);
-}
-
-function getOrCreateEntry(key, host) {
-  const entries = pool();
-  let entry = entries.get(key);
-  if (!entry) {
-    entry = newEntry(key, host);
-    entries.set(key, entry);
-  } else {
-    entry.hostId = host?.id || key;
-    entry.hostName = host?.name || host?.host || host?.ip || entry.hostName || key;
-  }
-  return entry;
-}
-
-function newClaim({ thread, hostKey, ownerId, kind, wantAdd = false, force = false }) {
-  return {
-    id: ++claimSeq,
-    threadRef: thread,
-    hostKey,
-    ownerId,
-    kind,
-    wantAdd,
-    force,
-    epoch: epochOf(thread),
-    revoked: false,
-    revokedReason: '',
-    settled: false,
-    result: null,
-  };
-}
-
-function claimLive(claim) {
-  if (!claim || claim.settled || claim.revoked) return false;
-  if (!threadAlive(claim.threadRef)) return false;
-  if (claim.kind === 'link') return epochOf(claim.threadRef) === claim.epoch;
-  return liveScopeHas(claim.threadRef, claim.hostKey);
-}
-
-function cancelledResult(claim) {
-  return {
-    ok: false,
-    hostId: claim.hostKey,
-    cancelled: true,
-    code: claim.revokedReason === '连接超时' ? 'timeout' : 'cancelled',
-    error: claim.revokedReason || '已取消',
-  };
-}
-
-// 提交仍然有效的意图。返回给调用方的语义：
-//   added:true —— 本次调用真的把主机加进了 thread.scope（真实范围变化，调用方必须复位授权）；
-//   reused:true —— 范围没有变化（主机原本就在范围内），仅复用了已有连接，调用方无需复位。
-// 关键：SID 复用（entry 已连接）绝不能被误标成「范围复用」——否则新增一台已被别的对话连着的
-// 共享主机会被当成没改范围，从而跳过授权/污点/full 档复位。
-function commitClaim(entry, claim, sessionId, { sidReused = false } = {}) {
-  const thread = claim.threadRef;
-  let scopeAdded = false;
-  if (claim.kind === 'link') {
-    const scope = scopeOf(thread);
-    if (claim.wantAdd && scope && !scope.includes(claim.hostKey)) {
-      scope.push(claim.hostKey);
-      scopeAdded = true;
-    }
-  }
-  const reused = claim.kind === 'link' ? !scopeAdded : !!sidReused;
-  entry.owners.add(claim.ownerId);
-  claim.result = {
-    ok: true,
-    hostId: claim.hostKey,
-    sessionId,
-    ...(scopeAdded ? { added: true } : {}),
-    ...(reused ? { reused: true } : {}),
-  };
-  claim.settled = true;
-  entry.claims.delete(claim.id);
-}
-
-function settleClaim(entry, claim, result) {
-  claim.result = result;
-  claim.settled = true;
-  entry.claims.delete(claim.id);
-}
 
 function ensureForClaim(entry, claim, { force = false } = {}) {
   entry.claims.set(claim.id, claim);
   const currentOp = entry.connectOp;
+  if (force && currentOp && !currentOp.settled && currentOp.inFlight) {
+    const nextPromise = startConnectOp(entry, { force: true, supersedeSid: currentOp.sid });
+    currentOp.supersededBy = nextPromise;
+    currentOp.abort();
+    return nextPromise;
+  }
   if (currentOp && !currentOp.settled && currentOp.accepting) {
     return currentOp.promise;
   }
@@ -138,17 +60,33 @@ function ensureForClaim(entry, claim, { force = false } = {}) {
   return startConnectOp(entry, { force });
 }
 
-function startConnectOp(entry, { force }) {
+function startConnectOp(entry, { force, supersedeSid = null }) {
+  let resolveAbort = null;
+  const abortPromise = new Promise((resolve) => { resolveAbort = resolve; });
   const op = {
     id: ++opSeq,
     key: entry.hostKey,
     force: !!force,
+    supersedeSid: supersedeSid || null,
     accepting: true,
     settled: false,
+    inFlight: false,
+    aborted: false,
+    supersededBy: null,
+    dropped: false,
+    droppedReason: '',
+    wasConnected: false,
     gen: ++entry.gen,
     sid: null,
     promise: null,
     resolve: null,
+    abortPromise,
+    abort() {
+      if (op.aborted) return;
+      op.aborted = true;
+      op.accepting = false;
+      resolveAbort?.({ __aborted: true });
+    },
   };
   entry.connectOp = op;
   op.promise = new Promise((resolve) => { op.resolve = resolve; });
@@ -161,6 +99,12 @@ function startConnectOp(entry, { force }) {
 }
 
 function settleConnectOp(entry, op, outcome = {}) {
+  if (op.supersededBy) {
+    op.accepting = false;
+    op.settled = true;
+    op.resolve(op.supersededBy);
+    return;
+  }
   if (outcome?.error) {
     const message = String(outcome.error?.message || outcome.error || '连接失败');
     for (const claim of [...entry.claims.values()]) {
@@ -245,9 +189,9 @@ async function runConnectOp(entry, op) {
     return;
   }
 
-  // 3. 强制重连 / 失败残留场景：先等待旧连接真正断开（按旧 SID 幂等断开）。
-  if (entry.sessionId) {
-    const oldSid = entry.sessionId;
+  // 3. 强制重连 / 失败残留 / 接管卡死建链场景：先等待旧连接真正断开（按旧 SID 幂等断开）。
+  const oldSid = entry.sessionId || op.supersedeSid;
+  if (oldSid) {
     clearJustConnected(entry);
     if (current()) {
       entry.status = 'disconnecting';
@@ -280,40 +224,51 @@ async function runConnectOp(entry, op) {
     return;
   }
 
-  // 4. 统一限流后建链；拿到槽位后再确认一次是否还需要连接。
-  const sid = HEADLESS_PREFIX + crypto.randomUUID();
-  op.sid = sid;
+  // 4. 统一限流后建链；拿到槽位后再确认一次是否还需要连接，并登记新 SID。
   if (current()) {
     entry.status = 'connecting';
     entry.error = null;
     entry.errorDetail = '';
     entry.latencyMs = null;
-    entry.sessionId = sid;
+    entry.sessionId = null;
     emit();
   }
   await acquireConnectSlot();
+  let sid = null;
   let res = null;
   let err = null;
   try {
+    if (!current()) return;
     if (!hasLiveClaim() && entry.owners.size === 0) {
       cancelStale();
-      if (current()) {
-        entry.status = 'idle';
-        entry.sessionId = null;
-        entry.error = null;
-        entry.errorDetail = '';
-      }
+      entry.status = 'idle';
+      entry.sessionId = null;
+      entry.error = null;
+      entry.errorDetail = '';
       return;
     }
-    res = await api('ssh:connect', { hostId: entry.hostId, sessionId: sid });
+    sid = HEADLESS_PREFIX + crypto.randomUUID();
+    op.sid = sid;
+    entry.sessionId = sid;
+    op.inFlight = true;
+    const connectPromise = api('ssh:connect', { hostId: entry.hostId, sessionId: sid });
+    connectPromise.then((r) => {
+      if (op.aborted && r && !r.cancelled) disconnectSid(key, sid);
+    }, () => {});
+    const raced = await Promise.race([connectPromise, op.abortPromise]);
+    if (op.aborted || raced?.__aborted) return;
+    res = raced;
   } catch (e) {
+    if (op.aborted) return;
     err = e;
   } finally {
+    op.inFlight = false;
     releaseConnectSlot();
   }
 
+  if (op.aborted) return;
   if (!current()) {
-    if (!err && res && !res.cancelled) await disconnectSid(key, sid);
+    if (!err && res && !res.cancelled && sid) await disconnectSid(key, sid);
     return;
   }
 
@@ -335,6 +290,33 @@ async function runConnectOp(entry, op) {
       entry.error = null;
       entry.errorDetail = '';
     }
+    return;
+  }
+
+  // F3：ssh:connect 刚返回时，ssh:status(disconnected) 可能已先行到达把本条 SID 标死；
+  // 绝不能复活已死 SID 或把状态改回 connected。
+  if (op.dropped || entry.sessionId !== sid) {
+    const msg = op.droppedReason || entry.error || '连接已断开';
+    const active = activeClaims();
+    const hasActive = active.some((claim) => !claim.revoked);
+    failActive(msg);
+    clearJustConnected(entry);
+    entry.sessionId = null;
+    entry.latencyMs = null;
+    if (op.wasConnected && entry.owners.size > 0) {
+      entry.status = 'disconnected';
+      entry.error = msg;
+      entry.errorDetail = entry.errorDetail || msg;
+    } else if (entry.owners.size > 0 || hasActive) {
+      entry.status = 'error';
+      entry.error = msg;
+      entry.errorDetail = entry.errorDetail || msg;
+    } else {
+      entry.status = 'idle';
+      entry.error = null;
+      entry.errorDetail = '';
+    }
+    emit();
     return;
   }
 
@@ -375,39 +357,6 @@ async function runConnectOp(entry, op) {
   entry.latencyMs = null;
   emit();
   await disconnectSid(key, sid);
-}
-
-function finalizeClaim(claim, entry) {
-  if (claim.result) return claim.result;
-  if (claim.revoked) return cancelledResult(claim);
-  return {
-    ok: false,
-    hostId: claim.hostKey,
-    error: entry?.error || '连接失败',
-  };
-}
-
-function awaitWithTimeout(wait, claim, timeoutMs, entry) {
-  return new Promise((resolve) => {
-    let done = false;
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      revokeClaim(claim, '连接超时');
-      resolve({ ok: false, hostId: claim.hostKey, timeout: true, code: 'timeout', error: '连接超时' });
-    }, timeoutMs);
-    Promise.resolve(wait).then(() => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(finalizeClaim(claim, entry));
-    }, () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve({ ok: false, hostId: claim.hostKey, error: entry?.error || '连接失败' });
-    });
-  });
 }
 
 export { beginThreadScopeChange, isThreadScopeTokenCurrent };
@@ -467,7 +416,7 @@ export async function linkHosts(thread, hostKeys = []) {
   return results;
 }
 
-export async function reviveLink(thread, hostKey, { force = false, timeoutMs = 0 } = {}) {
+export async function reviveLink(thread, hostKey, { force = false, timeoutMs = 0, retainOnTimeout = false } = {}) {
   const key = String(hostKey || '').trim();
   if (!key) return { ok: false, error: '缺少主机' };
   if (!threadAlive(thread)) return { ok: false, hostId: key, cancelled: true, error: '对话已关闭' };
@@ -491,15 +440,15 @@ export async function reviveLink(thread, hostKey, { force = false, timeoutMs = 0
     await wait;
     return finalizeClaim(claim, entry);
   }
-  return awaitWithTimeout(wait, claim, timeoutMs, entry);
+  return awaitWithTimeout(wait, claim, timeoutMs, entry, { retainOnTimeout });
 }
 
 /// 回合预检：确保 runScope 内每台主机在「消费其连接」之前都已登记本对话 owner（真实调用路径）。
 /// - 已连的健康 SID（可能由其它对话/历史恢复持有）：登记 owner，绝不重建连接；
-/// - disconnected/error/idle：就地 revive 一次（共享统一限流 + 超时撤销自身意图）。
+/// - disconnected/error/idle：就地 revive 一次（共享统一限流 + 超时不撤销意图，慢主机晚到后平滑转 connected）。
 /// 历史共享范围恢复时，健康 SID 若不登记 owner，唯一持有者离开 refs 归零就会误断仍在用的连接；
 /// 这里让实际发起回合的对话成为 owner，2→1→0 才成立。
-export async function ensureScopeOwners(thread, hostKeys = [], { reviveTimeoutMs = 6000 } = {}) {
+export async function ensureScopeOwners(thread, hostKeys = [], { reviveTimeoutMs = 15000 } = {}) {
   const keys = [...new Set((Array.isArray(hostKeys) ? hostKeys : []).map((k) => String(k || '').trim()).filter(Boolean))];
   if (!keys.length) return [];
   const settled = await Promise.allSettled(keys.map(async (key) => {
@@ -510,7 +459,7 @@ export async function ensureScopeOwners(thread, hostKeys = [], { reviveTimeoutMs
       await linkHost(thread, key).catch(() => {});
       return { key, status: 'connected', reused: true };
     }
-    await reviveLink(thread, key, { timeoutMs: reviveTimeoutMs }).catch(() => null);
+    await reviveLink(thread, key, { timeoutMs: reviveTimeoutMs, retainOnTimeout: true }).catch(() => null);
     return { key, status: pool().get(key)?.status || 'idle' };
   }));
   return settled.map((r) => (r.status === 'fulfilled' ? r.value : { error: r.reason }));

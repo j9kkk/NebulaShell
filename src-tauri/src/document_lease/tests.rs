@@ -571,6 +571,35 @@ fn wk_failure_sequence_external_navigation_denied_without_revocation() {
 }
 
 #[test]
+fn same_document_fragment_navigation_does_not_revoke_current_lease() {
+    let mut r = Replay::new();
+    let v = r.view("main");
+    r.navigate(&v, ENTRY);
+    let page = r.document_response(&v, &gtk_document_headers(), "/index.html", r.nav_seq);
+    let lease = r.verify_page(&v, &page).unwrap();
+    r.take_invalidations();
+
+    for frag in [
+        "tauri://localhost/#top",
+        "tauri://localhost/index.html#sec-1",
+        "http://tauri.localhost/#",
+    ] {
+        assert!(
+            !r.navigate(&v, frag),
+            "同文档 #fragment 导航不得作为换代入口放行: {frag}"
+        );
+    }
+    assert_eq!(
+        r.take_invalidations(),
+        vec![],
+        "fragment 导航不得撤销当前主文档或 AI 连接"
+    );
+    assert_eq!(r.verify_page(&v, &page), Ok(lease.clone()));
+    assert_eq!(r.lease.current(&v), Some(lease));
+    assert_eq!(r.nav_seq, 1);
+}
+
+#[test]
 fn denied_navigation_before_first_load_leaves_no_credential_and_no_generation() {
     let mut r = Replay::new();
     let v = r.view("main");
@@ -636,6 +665,7 @@ fn trusted_entry_url_covers_the_three_platform_entry_forms() {
         "tauri://localhost",
         "tauri://localhost/",
         "tauri://localhost/index.html",
+        "tauri://localhost/?ui-contract",
         "http://tauri.localhost/",
         "http://tauri.localhost",
         "https://tauri.localhost/index.html",
@@ -643,6 +673,9 @@ fn trusted_entry_url_covers_the_three_platform_entry_forms() {
         assert!(is_trusted_entry_url(&url(ok)), "应视为可信入口: {}", ok);
     }
     for bad in [
+        "tauri://localhost/#section",
+        "tauri://localhost/index.html#",
+        "http://tauri.localhost/#top",
         "tauri://localhost/app.js",
         "tauri://localhost/nebula-shim.js",
         "tauri://localhost/../etc/passwd",

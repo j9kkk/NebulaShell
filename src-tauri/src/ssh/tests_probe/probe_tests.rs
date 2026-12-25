@@ -353,3 +353,78 @@ async fn remote_close_reclaims_the_latency_probe_handle() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// B1.2 回归:AiLink 没有交互 PTY shell,`probe_cwd` 必须跳过 `CWD_PROBE`(`ps`/`lsof`),
+/// 直接走轻量 `pwd 2>/dev/null || cd`；终端会话仍保留 `CWD_PROBE`。
+#[tokio::test]
+async fn probe_cwd_skips_pty_probe_on_ailink() {
+    let (port, mock) = start_mock_sshd().await;
+    let (ssh, dir) = service();
+    let app = mock_app();
+    let ai_sid = "ailink-cwd";
+    ssh.connect(app.clone(), host_json(port, "h1"), ai_sid.into())
+        .await
+        .expect("AiLink 建连失败");
+    ssh.stop_latency_probe(ai_sid);
+    let _ = ssh.probe_cwd(ai_sid).await.unwrap();
+    let ai_execs: Vec<String> = mock
+        .execs()
+        .into_iter()
+        .filter(|c| c != PING_ECHO_CMD)
+        .collect();
+    assert!(
+        !ai_execs.iter().any(|c| c == SshService::CWD_PROBE),
+        "AiLink 不应执行 PTY CWD_PROBE: {ai_execs:?}"
+    );
+    assert!(
+        ai_execs.iter().any(|c| c == "pwd 2>/dev/null || cd"),
+        "AiLink 应直接走轻量 pwd||cd: {ai_execs:?}"
+    );
+    ssh.disconnect(ai_sid).await;
+
+    let term_sid = "term-cwd";
+    ssh.connect(app.clone(), host_json(port, "h1"), term_sid.into())
+        .await
+        .expect("Terminal 建连失败");
+    let _ = ssh.probe_cwd(term_sid).await.unwrap();
+    assert!(
+        mock.execs().iter().any(|c| c == SshService::CWD_PROBE),
+        "终端会话仍应执行 CWD_PROBE"
+    );
+    ssh.disconnect(term_sid).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// B1.2 回归:探活开通道遭遇调用方短超时,不得杀掉 SSH 连接,也不得永久置 `ping_disabled`。
+#[tokio::test]
+async fn short_probe_open_timeout_does_not_kill_session_or_disable_ping() {
+    let (port, mock) = start_mock_sshd_opts(MockOpts {
+        echo: true,
+        stall_channel_after: 0,
+        stall_channel_ms: 450,
+        ..Default::default()
+    })
+    .await;
+    let (ssh, dir) = service();
+    let app = mock_app();
+    let sid = "batch-probe-slow";
+    ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+        .await
+        .expect("建连失败");
+    let session = ssh.sessions.lock().await.get(sid).cloned().unwrap();
+    let err = SshService::probe_session_latency(&session, std::time::Duration::from_millis(150))
+        .await
+        .expect_err("短预算探测应超时");
+    assert_eq!(err, "延迟探测超时");
+    assert!(
+        !session.ping_disabled.load(Ordering::SeqCst),
+        "调用方短超时不应永久禁用探活"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert_eq!(mock.clients(), 1, "探测短超时不得杀掉 SSH 连接");
+    wait_active(&mock, 0).await;
+    let (code, _) = ssh.exec(sid, "id -u").await.expect("后续业务命令应正常");
+    assert_eq!(code, 7);
+    ssh.disconnect(sid).await;
+    let _ = std::fs::remove_dir_all(dir);
+}

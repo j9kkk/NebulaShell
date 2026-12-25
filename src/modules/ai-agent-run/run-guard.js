@@ -39,25 +39,68 @@ export function createRunGuard({ thread, agentRun, ctrl, runScope, state }) {
 }
 
 const GONE_CODES = new Set(['session_gone', 'host_not_linked']);
+const activeRevives = new WeakMap();
+
+/// 同一回合内多路并发只读工具同时命中同一个失效 SID 时，合并为一次 force revive，
+/// 避免连环断开刚建好的新连接（5 并发工具共享同一次重连并全部在 newSid 上重试成功）。
+function coalescedRevive(thread, hostKey, deadSid, reviveLink) {
+  const scopeObj = thread?.agentRun || thread;
+  if (!scopeObj || typeof scopeObj !== 'object') {
+    return reviveLink(thread, hostKey, { force: true }).catch(() => null);
+  }
+  let map = activeRevives.get(scopeObj);
+  if (!map) {
+    map = new Map();
+    activeRevives.set(scopeObj, map);
+  }
+  const key = `${String(hostKey || '').toLowerCase()}::${deadSid || ''}`;
+  const existing = map.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve()
+    .then(() => reviveLink(thread, hostKey, { force: true }))
+    .catch(() => null)
+    .finally(() => {
+      if (map.get(key) === promise) map.delete(key);
+    });
+  map.set(key, promise);
+  return promise;
+}
 
 /// 工具执行遇到会话/链路已消失：在确认当前 run/线程/取消/实时范围仍允许后，
-/// 才原位 revive 并重试一次；已移除的主机绝不因自动恢复被写回范围。
+/// 先采纳池里已恢复的新 SID；若仍无新 SID（或新 SID 也失效），才原位 revive 并重试一次；
+/// 已移除的主机绝不因自动恢复被写回范围。
 export async function recoverGoneTarget({
-  target, thread, send, reviveLink, hostStillAllowed, allowedIds, syncHostIndex, demoteHost, staleResult,
+  target, thread, send, reviveLink, getLiveSessionId, hostStillAllowed, allowedIds, syncHostIndex, demoteHost, staleResult,
 }) {
   // 预检期间可能已停止/换轮/移除主机：首次 IPC 前先复核当前 run/线程/实时范围，越界则一个 IPC 都不发。
   if (!hostStillAllowed(target.hostKey)) return staleResult();
-  let res = await send(target.sessionId);
+  let currentDeadSid = target.sessionId;
+  let res = await send(currentDeadSid);
   if (!res || !GONE_CODES.has(res.code)) return res;
   if (!hostStillAllowed(target.hostKey)) return staleResult();
-  const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
+
+  const adopt = (sid) => {
+    target.sessionId = sid;
+    if (!allowedIds.includes(sid)) allowedIds.push(sid);
+    syncHostIndex(target.hostKey, sid);
+  };
+
+  // 同主机若已被并发工具或外部恢复成新 SID，直接采纳重试，不再发起第二次 force revive。
+  const liveSid = getLiveSessionId?.(target.hostKey) || null;
+  if (liveSid && liveSid !== currentDeadSid) {
+    adopt(liveSid);
+    currentDeadSid = liveSid;
+    res = await send(liveSid);
+    if (!hostStillAllowed(target.hostKey)) return staleResult();
+    if (!res || !GONE_CODES.has(res.code)) return res;
+  }
+
+  const revived = await coalescedRevive(thread, target.hostKey, currentDeadSid, reviveLink);
   // revive 等待期间可能被停止/换轮/移除：写 SID/索引与重试 IPC 之前必须再复核一次，
   // 过期则不重试、不写索引、不误断共享 owner，直接按取消/越界收束。
   if (!hostStillAllowed(target.hostKey)) return staleResult();
-  if (revived?.ok && revived.sessionId && revived.sessionId !== target.sessionId) {
-    target.sessionId = revived.sessionId;
-    if (!allowedIds.includes(revived.sessionId)) allowedIds.push(revived.sessionId);
-    syncHostIndex(target.hostKey, revived.sessionId);
+  if (revived?.ok && revived.sessionId && revived.sessionId !== currentDeadSid) {
+    adopt(revived.sessionId);
     res = await send(revived.sessionId);
     // 停止/换轮/线程被删/范围移除后，迟到的重试结果一律丢弃。
     if (!hostStillAllowed(target.hostKey)) return staleResult();

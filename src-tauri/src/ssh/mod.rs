@@ -26,11 +26,14 @@ pub(crate) mod tests_probe;
 #[cfg(test)]
 pub(crate) use exec::take_utf8;
 pub use exec::{ExecChannel, ExecEvent};
+pub(crate) use handler::post_connect_drop_message;
 #[cfg(test)]
-pub(crate) use handler::{connect_err, fp_digest, fp_matches, fp_mismatch_error};
+pub(crate) use handler::{
+    classify_disconnect_reason, connect_err, fp_digest, fp_matches, fp_mismatch_error,
+};
 pub use handler::{
-    AsyncReadWrite, BoxStream, FpMismatch, HandlerError, RemoteForward, RemoteTargets, SshHandler,
-    EXEC_TIMEOUT_MSG, OPEN_CHANNEL_TIMEOUT_MSG,
+    AsyncReadWrite, BoxStream, DisconnectInfo, DisconnectSignal, FpMismatch, HandlerError,
+    RemoteForward, RemoteTargets, SshHandler, EXEC_TIMEOUT_MSG, OPEN_CHANNEL_TIMEOUT_MSG,
 };
 pub use page::{PageAuth, PageBinding};
 pub(crate) use page::{RevokedPageConn, PAGE_AUTH_REQUIRED_MSG, PAGE_STALE_MSG};
@@ -132,11 +135,21 @@ pub struct SetupHandles(pub Vec<SetupHop>);
 pub struct SetupHop {
     handle: Handle<SshHandler>,
     killer: Option<TransportKiller>,
+    disconnect_signal: Arc<DisconnectSignal>,
 }
 
 impl SetupHandles {
-    pub fn push(&mut self, handle: Handle<SshHandler>, killer: Option<TransportKiller>) {
-        self.0.push(SetupHop { handle, killer });
+    pub fn push(
+        &mut self,
+        handle: Handle<SshHandler>,
+        killer: Option<TransportKiller>,
+        disconnect_signal: Arc<DisconnectSignal>,
+    ) {
+        self.0.push(SetupHop {
+            handle,
+            killer,
+            disconnect_signal,
+        });
     }
 
     /// 最近一跳的句柄(在它上面开 direct-tcpip 通道)。
@@ -144,7 +157,7 @@ impl SetupHandles {
         &mut self.0.last_mut().expect("setup 里至少已有一跳").handle
     }
 
-    /// 拆成「主连接句柄、跳板句柄、整条链路的强关器」。
+    /// 拆成「主连接句柄、跳板句柄、整条链路的强关器、主连接断连信号」。
     ///
     /// 链路上只有第一跳自建了 TCP socket,其余跳都是它之上的 direct-tcpip 通道,
     /// 因此整条链只有一个强关器;把它交给 Session,断开时才不受句柄锁影响。
@@ -154,18 +167,22 @@ impl SetupHandles {
         Handle<SshHandler>,
         Vec<Handle<SshHandler>>,
         Option<TransportKiller>,
+        Arc<DisconnectSignal>,
     ) {
         let hops = std::mem::take(&mut self.0);
         let mut killer = None;
+        let mut last_signal = None;
         let mut handles = Vec::with_capacity(hops.len());
         for hop in hops {
             if killer.is_none() && hop.killer.is_some() {
                 killer = hop.killer;
             }
+            last_signal = Some(hop.disconnect_signal);
             handles.push(hop.handle);
         }
         let main = handles.pop().expect("建连成功后必有主句柄");
-        (main, handles, killer)
+        let signal = last_signal.expect("建连成功后必有主连接断连信号");
+        (main, handles, killer, signal)
     }
 }
 
@@ -235,6 +252,8 @@ pub struct SshService {
     pub(in crate::ssh) page_bindings: std::sync::Mutex<page::PageRegistry>,
     /// 建连总预算(毫秒)。生产固定 [`CONNECT_BUDGET`];单测可调小以便观察超时收口。
     connect_budget_ms: AtomicU64,
+    /// 开通道确认总超时(毫秒)。生产固定 [`OPEN_CHANNEL_TIMEOUT`];单测可调小观察强关。
+    open_channel_timeout_ms: AtomicU64,
     pub store: Arc<crate::config::Store>,
     pub remote_targets: RemoteTargets,
 }
@@ -249,6 +268,7 @@ impl SshService {
             latency_probes: std::sync::Mutex::new(HashMap::new()),
             page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
             connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
+            open_channel_timeout_ms: AtomicU64::new(OPEN_CHANNEL_TIMEOUT.as_millis() as u64),
             store,
             remote_targets,
         }
@@ -263,6 +283,7 @@ impl SshService {
             latency_probes: std::sync::Mutex::new(HashMap::new()),
             page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
             connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
+            open_channel_timeout_ms: AtomicU64::new(OPEN_CHANNEL_TIMEOUT.as_millis() as u64),
             store: self.store.clone(),
             remote_targets: self.remote_targets.clone(),
         })
@@ -326,18 +347,28 @@ impl SshService {
         // VNC 端口，构造一份只替换端口的副本。
         let mut ssh_host = host_full.clone();
         ssh_host["port"] = json!(ssh_port);
-        let (handle, killer) = self
+        let (handle, killer, signal) = self
             .connect_one(self.store.clone(), &ssh_host, None)
             .await
             .map_err(|e| format!("同主机 SSH 隧道 {}:{} 失败: {}", host_addr, ssh_port, e))?;
         let mut setup = SetupHandles::default();
-        setup.push(handle, killer);
+        setup.push(handle, killer, signal);
         let ch = setup
             .last_mut()
             .channel_open_direct_tcpip("127.0.0.1", u32::from(dest_port), "127.0.0.1", 0)
             .await
             .map_err(|e| format!("同主机 SSH 隧道建立直连失败: {}", e))?;
         Ok((Box::new(ch.into_stream()), setup))
+    }
+
+    pub(super) fn open_channel_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.open_channel_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open_channel_timeout_for_test(&self, timeout: std::time::Duration) {
+        self.open_channel_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
     pub async fn session_host_id(&self, session_id: &str) -> Option<String> {

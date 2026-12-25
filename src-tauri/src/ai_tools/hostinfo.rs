@@ -173,9 +173,11 @@ pub(super) async fn get(state: &AppState, sid: &str, epoch: u64, refresh: bool) 
             }
         }
     }
-    let mut c = cache().lock().unwrap();
-    c.retain(|(s, e), _| s != sid || *e == epoch);
-    c.insert(key, info.clone());
+    if info.os_known || state.ssh.is_session_epoch_alive(sid, epoch).await {
+        let mut c = cache().lock().unwrap();
+        c.retain(|(s, e), _| s != sid || *e == epoch);
+        c.insert(key, info.clone());
+    }
     info
 }
 
@@ -225,9 +227,11 @@ pub(super) async fn cwd(state: &AppState, sid: &str) -> String {
         .ok()
         .flatten()
         .unwrap_or_default();
-    c.lock()
-        .unwrap()
-        .insert(sid.to_string(), (Instant::now(), dir.clone()));
+    if !dir.is_empty() {
+        c.lock()
+            .unwrap()
+            .insert(sid.to_string(), (Instant::now(), dir.clone()));
+    }
     dir
 }
 

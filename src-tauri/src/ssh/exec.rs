@@ -1,12 +1,11 @@
 // SSH exec 通道:BoundedOutput、UTF-8 流式安全截断、exec / ExecChannel 与通道超时收口。
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::handler::{
-    channel_open_error, is_admin_prohibited, CHANNEL_CLOSE_TIMEOUT, EXEC_TIMEOUT_MSG,
-    OPEN_CHANNEL_TIMEOUT_MSG,
+    channel_open_error, is_admin_prohibited, DisconnectInfo, CHANNEL_CLOSE_TIMEOUT,
+    CHANNEL_EOF_TIMEOUT, EXEC_TIMEOUT_MSG, OPEN_CHANNEL_TIMEOUT_MSG, PENDING_CHANNEL_CLOSE_TIMEOUT,
 };
-use super::session::Session;
+use super::session::{is_alive, Session};
 use super::SshService;
 
 /// 从跨消息缓冲中取出可完整解码的 UTF-8 前缀,把结尾不完整的多字节序列留在缓冲里。
@@ -101,13 +100,16 @@ pub(super) async fn bounded<F: std::future::Future>(
     }
 }
 
-/// 打开 session 通道的失败原因:等锁超时 / 等待服务端确认超时 / 服务端拒绝。
+/// 打开 session 通道的失败原因:等锁超时 / 调用方短预算超时 / 传输级确认超时 / 服务端拒绝。
 pub(super) enum OpenChannelError {
     /// 等 `handle` 读锁超时(有人在发 `tcpip_forward` 写请求):没开通道,无副作用。
     LockTimeout,
-    /// 通道打开请求已发出、服务端迟迟不确认。迟到确认会在服务端留下无主通道,
-    /// 因此这条路径已经终止了本代 transport。
-    Timeout,
+    /// 调用方传入的短 deadline 先于 `open_channel_timeout` 到期:不杀 transport,
+    /// 后台任务继续等到 `open_channel_timeout` 接管迟到确认并显式关闭通道。
+    CallerTimeout,
+    /// 通道打开请求在途超过整段 `open_channel_timeout`:迟到确认可能留下无主通道,
+    /// 后台任务已终止本代 transport。
+    TransportTimeout,
     Failed(russh::Error),
 }
 
@@ -115,46 +117,64 @@ impl OpenChannelError {
     /// 转成用户可见文案:超时给统一文案,行政拒绝给中文诊断,其余原样透出。
     fn message(self) -> String {
         match self {
-            OpenChannelError::LockTimeout | OpenChannelError::Timeout => {
-                OPEN_CHANNEL_TIMEOUT_MSG.to_string()
-            }
+            OpenChannelError::LockTimeout
+            | OpenChannelError::CallerTimeout
+            | OpenChannelError::TransportTimeout => OPEN_CHANNEL_TIMEOUT_MSG.to_string(),
             OpenChannelError::Failed(e) => channel_open_error(&e),
         }
     }
 }
 
-/// 等锁时取消不会发请求；发出后由独立任务持有到确认或截止。
-/// 回执携带关闭守卫，覆盖「已发送成功但接收方尚未取走」的取消窗口。
+/// 等锁时取消不会发请求；发出后由独立任务按 `session.open_channel_timeout` 持有到确认或截止。
+/// 调用方的短 deadline 只中止本地等待(返回 `CallerTimeout`),绝不提前杀掉整条 SSH 传输；
+/// 迟到确认由独立任务落到 `PendingChannel::drop` 显式关闭,不泄漏 `MaxSessions`。
 async fn open_channel_detached(
     session: &Arc<Session>,
-    deadline: Option<tokio::time::Instant>,
+    caller_deadline: Option<tokio::time::Instant>,
 ) -> Result<PendingChannel, OpenChannelError> {
     let (mut tx, rx) = tokio::sync::oneshot::channel();
     let session = session.clone();
-    let deadline =
-        deadline.unwrap_or_else(|| tokio::time::Instant::now() + super::OPEN_CHANNEL_TIMEOUT);
+    let transport_deadline = {
+        let base = tokio::time::Instant::now() + session.open_channel_timeout;
+        match caller_deadline {
+            Some(c) if c > base => c,
+            _ => base,
+        }
+    };
+    let lock_deadline = caller_deadline.unwrap_or(transport_deadline);
     tokio::spawn(async move {
         let handle = tokio::select! {
             biased;
             _ = tx.closed() => return,
-            result = bounded(Some(deadline), session.handle.read()) => match result {
-                Ok(handle) if tokio::time::Instant::now() < deadline => handle,
+            result = bounded(Some(lock_deadline), session.handle.read()) => match result {
+                Ok(handle) if tokio::time::Instant::now() < lock_deadline => handle,
                 _ => { let _ = tx.send(Err(OpenChannelError::LockTimeout)); return; }
             }
         };
-        let opened = bounded(Some(deadline), handle.channel_open_session()).await;
+        let opened = bounded(Some(transport_deadline), handle.channel_open_session()).await;
         drop(handle);
         let result = match opened {
             Ok(Ok(channel)) => Ok(PendingChannel::new(channel, session.clone())),
             Ok(Err(error)) => Err(OpenChannelError::Failed(error)),
             Err(()) => {
+                if is_alive(&session) {
+                    eprintln!("[ssh] channel_open_session timed out past open_channel_timeout, killing transport");
+                    session.disconnect_signal.record(DisconnectInfo {
+                        reason: "timeout",
+                        detail: "远端打开会话通道超时，已重置连接".into(),
+                    });
+                }
                 session.kill_transport();
-                Err(OpenChannelError::Timeout)
+                Err(OpenChannelError::TransportTimeout)
             }
         };
         let _ = tx.send(result);
     });
-    rx.await.unwrap_or(Err(OpenChannelError::Timeout))
+    match bounded(caller_deadline, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(OpenChannelError::TransportTimeout),
+        Err(()) => Err(OpenChannelError::CallerTimeout),
+    }
 }
 
 impl SshService {
@@ -297,9 +317,11 @@ impl SshService {
     ) -> Result<PendingChannel, String> {
         match Self::open_session_channel(session, deadline).await {
             Ok(channel) => Ok(channel),
-            Err(e @ (OpenChannelError::Timeout | OpenChannelError::LockTimeout)) => {
-                Err(e.message())
-            }
+            Err(
+                e @ (OpenChannelError::CallerTimeout
+                | OpenChannelError::TransportTimeout
+                | OpenChannelError::LockTimeout),
+            ) => Err(e.message()),
             Err(OpenChannelError::Failed(e)) if is_admin_prohibited(&e) => {
                 if !session.yield_ping_quota().await {
                     return Err(channel_open_error(&e));
@@ -339,7 +361,7 @@ impl SshService {
         deadline: tokio::time::Instant,
     ) -> Result<ExecChannel, String> {
         let session = self.session_arc(session_id).await?;
-        if !session.alive.load(Ordering::Relaxed) {
+        if !session.is_transport_alive() {
             return Err("会话不存在或已断开".to_string());
         }
         let mut guard = Self::open_exec_channel(&session, Some(deadline)).await?;
@@ -439,15 +461,30 @@ impl Drop for PendingChannel {
             let session = self.session.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
-                    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.eof()).await;
-                    if !matches!(
-                        tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await,
-                        Ok(Ok(()))
-                    ) {
-                        session.kill_transport();
+                    let _ = tokio::time::timeout(CHANNEL_EOF_TIMEOUT, channel.eof()).await;
+                    match tokio::time::timeout(PENDING_CHANNEL_CLOSE_TIMEOUT, channel.close()).await
+                    {
+                        Ok(Ok(())) => {}
+                        // `Channel::close` 只往 russh 会话任务发送队列投递；SendError 表示
+                        // 会话任务已退出,不误杀传输(由监控按真实断连原因回收)。
+                        Ok(Err(e)) => {
+                            eprintln!("[ssh] pending channel close skipped (session ended): {e}");
+                        }
+                        Err(_) => {
+                            if is_alive(&session) {
+                                eprintln!(
+                                    "[ssh] pending channel close timed out, killing transport"
+                                );
+                                session.disconnect_signal.record(DisconnectInfo {
+                                    reason: "timeout",
+                                    detail: "通道关闭超时，已重置连接".into(),
+                                });
+                                session.kill_transport();
+                            }
+                        }
                     }
                 });
-            } else {
+            } else if is_alive(&session) {
                 session.kill_transport();
             }
         }

@@ -162,3 +162,69 @@ test('recoverGoneTarget：预检期间主机被移出实时范围，首个工具
   assert.equal(sent.length, 0, '已移出范围的主机在预检后不得再发任何工具 IPC');
   assert.equal(res.code, 'host_out_of_scope');
 });
+
+test('F1：5 路并发只读工具同时命中 session_gone 时共享一次 reviveLink，且错峰晚到工具直接采纳新 SID 零降级', async () => {
+  const thread = { id: 't-par', scope: ['h1'] };
+  const state = makeState();
+  state.aiThreads.set('t-par', thread);
+  const agentRun = { tag: 99 };
+  thread.agentRun = agentRun;
+  const ctrl = { signal: { aborted: false } };
+  const guard = createRunGuard({ thread, agentRun, ctrl, runScope: ['h1'], state });
+
+  // 场景 A：5 路并发同时在 sid1 上遇到 session_gone
+  let liveSid = null;
+  let reviveCount = 0;
+  let demoteCount = 0;
+  let releaseRevive;
+  const reviveGate = new Promise((r) => { releaseRevive = r; });
+  const allowedIds = ['sid1'];
+  const synced = [];
+  const reviveLink = async () => {
+    reviveCount += 1;
+    await reviveGate;
+    liveSid = 'sid2';
+    return { ok: true, sessionId: 'sid2' };
+  };
+  const makeCall = (idx, delayFirst = false) => {
+    const target = { hostKey: 'h1', sessionId: 'sid1' };
+    return recoverGoneTarget({
+      target,
+      thread,
+      send: async (sid) => {
+        if (delayFirst && sid === 'sid1') await reviveGate;
+        if (sid === 'sid1') return { code: 'session_gone', message: 'gone' };
+        return { status: 'ok', output: `tool-${idx}@${sid}` };
+      },
+      reviveLink,
+      getLiveSessionId: (key) => (key === 'h1' ? liveSid : null),
+      allowedIds,
+      hostStillAllowed: guard.hostStillAllowed,
+      syncHostIndex: (key, sid) => synced.push([key, sid]),
+      demoteHost: () => { demoteCount += 1; },
+      staleResult: guard.staleResult,
+    });
+  };
+
+  // 同时启动 3 个并发立即失败 + 2 个在 sid2 已活后才收到 sid1 session_gone 的错峰工具
+  const promises = [
+    makeCall(1, false),
+    makeCall(2, false),
+    makeCall(3, false),
+    makeCall(4, true),
+    makeCall(5, true),
+  ];
+  await waitUntil(() => reviveCount === 1);
+  releaseRevive();
+  const results = await Promise.all(promises);
+
+  assert.equal(reviveCount, 1, '5 路并发（含错峰）只触发一次 reviveLink');
+  assert.equal(demoteCount, 0, '零 demoteHost');
+  assert.deepEqual(
+    results.map((r) => r.output),
+    ['tool-1@sid2', 'tool-2@sid2', 'tool-3@sid2', 'tool-4@sid2', 'tool-5@sid2'],
+    '5 路工具全部在 sid2 上重试成功',
+  );
+  assert.ok(allowedIds.includes('sid2'));
+  assert.ok(synced.some(([k, s]) => k === 'h1' && s === 'sid2'));
+});

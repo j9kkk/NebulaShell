@@ -330,6 +330,7 @@ async fn channel_open_timeout_terminates_the_generation_transport() {
     })
     .await;
     let (ssh, dir) = service();
+    ssh.set_open_channel_timeout_for_test(Duration::from_millis(250));
     let app = mock_app();
     let events = status_sink(&app);
     let sid = "batch-open-timeout";
@@ -358,6 +359,73 @@ async fn channel_open_timeout_terminates_the_generation_transport() {
         .unwrap()
         .iter()
         .any(|e| e["sessionId"] == sid && e["state"] == "disconnected"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// B1.1 回归:调用方短超时(如 150ms)早于 `OPEN_CHANNEL_TIMEOUT`(15s) 到期时,
+/// 只中止调用方等待、绝不杀掉 SSH TCP 连接;迟到确认由后台任务显式关闭(零 MaxSessions 泄漏)。
+#[tokio::test]
+async fn short_caller_timeout_does_not_kill_transport_and_reclaims_late_channel() {
+    let (port, mock) = start_mock_sshd_opts(MockOpts {
+        echo: true,
+        stall_channel_after: 0,
+        stall_channel_ms: 450,
+        ..Default::default()
+    })
+    .await;
+    let (ssh, dir) = service();
+    let app = mock_app();
+    let sid = "batch-short-caller";
+    ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+        .await
+        .unwrap();
+    mock.wait_clients(1, 3000).await;
+    let err = ssh
+        .exec_limited_timeout(sid, "echo hi", 1024, Duration::from_millis(150))
+        .await
+        .unwrap_err();
+    assert_eq!(err, OPEN_CHANNEL_TIMEOUT_MSG);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(mock.clients(), 1, "短调用超时绝不能杀掉 SSH 连接");
+    assert_local_tcp(port, 1, "短调用超时后 TCP 必须保持存活");
+    assert_eq!(mock.active(), 0, "迟到确认的通道必须已被显式关闭");
+    let (code, out) = ssh.exec(sid, "id -u").await.expect("连接应保持可用");
+    assert_eq!((code, out.as_str()), (7, "ok:id -u\n"));
+    ssh.disconnect(sid).await;
+    mock.wait_clients(0, 3000).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// B1.3 回归:服务端禁 SFTP / `sftp-server` 握手失败(`Ok(Err)`)不得杀掉整条 SSH 连接,
+/// 且不泄漏服务端 session 通道。
+#[tokio::test]
+async fn sftp_handshake_error_does_not_kill_ssh_transport() {
+    let (port, mock) = start_mock_sshd_opts(MockOpts {
+        echo: true,
+        fail_sftp_init: true,
+        ..Default::default()
+    })
+    .await;
+    let (ssh, dir) = service();
+    let app = mock_app();
+    let sid = "batch-sftp-fail";
+    ssh.connect(app.clone(), host_json(port, "h1"), sid.into())
+        .await
+        .unwrap();
+    mock.wait_clients(1, 3000).await;
+    let err = ssh
+        .open_sftp(sid)
+        .await
+        .err()
+        .expect("SFTP 握手失败必须返回 Err");
+    assert!(err.contains("SFTP"), "实际错误: {err}");
+    assert_eq!(mock.clients(), 1, "SFTP 握手失败不得杀掉 SSH TCP 传输");
+    assert_local_tcp(port, 1, "SFTP 握手失败后 TCP 仍应存活");
+    wait_active(&mock, 0).await;
+    let (code, out) = ssh.exec(sid, "whoami").await.expect("SSH exec 仍应可用");
+    assert_eq!((code, out.as_str()), (7, "ok:whoami\n"));
+    ssh.disconnect(sid).await;
+    mock.wait_clients(0, 3000).await;
     let _ = std::fs::remove_dir_all(dir);
 }
 

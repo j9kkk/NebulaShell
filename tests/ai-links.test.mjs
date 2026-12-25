@@ -22,7 +22,7 @@ async function waitFor(check, timeoutMs = 800) {
 /// 起一个真实 ai-links 模块（含 ai-links/pool.js、operations.js、ai-target-state/ai-scope 真代码）。
 /// 只把 core.js（IPC + state）替换成可观测桩；后端用独立 liveSids 集合模拟存活会话，
 /// 并能按需挂起 ssh:connect / ssh:disconnect 以覆盖并发、超时与清空的真实时序。
-async function bootAiLinks({ failConnect = () => false } = {}) {
+async function bootAiLinks({ failConnect = () => false, probeLatency } = {}) {
   const calls = [];
   const state = { hosts: HOSTS.map((h) => ({ ...h })), aiLinks: new Map(), sessions: new Map() };
   let seq = 0;
@@ -74,7 +74,10 @@ async function bootAiLinks({ failConnect = () => false } = {}) {
       backend.liveSids.delete(args.sessionId);
       return Promise.resolve({ ok: true });
     }
-    if (channel === 'ssh:probeLatency') return Promise.resolve({ latencyMs: 42 + (seq % 2) });
+    if (channel === 'ssh:probeLatency') {
+      if (typeof probeLatency === 'function') return probeLatency(args);
+      return Promise.resolve({ latencyMs: 42 + (seq % 2) });
+    }
     return Promise.resolve({});
   };
 
@@ -690,4 +693,183 @@ test('刚连上的 1.5s 回执自动收回，且不会泄漏定时器', async ()
   await new Promise((r) => setTimeout(r, 1600));
   assert.equal(links.getLinkState('h1').justConnected, false);
   assert.ok(changes.length >= 2, '回执收回后重绘一次，让绿字退回延迟读数');
+});
+
+test('F2：handleLinkSessionStatus 读取 reason 与 error，完整映射并覆盖旧 error，同时暴露 errorDetail', async () => {
+  const { links } = await bootAiLinks();
+  const thread = { id: 'f2', scope: [] };
+  await links.linkHost(thread, 'h1');
+  const sid1 = links.connectedAiSessionForKey('h1');
+
+  assert.equal(links.handleLinkSessionStatus({ sessionId: sid1, state: 'disconnected', reason: 'network' }), true);
+  assert.equal(links.getLinkState('h1').status, 'disconnected');
+  assert.equal(links.getLinkState('h1').error, '网络中断');
+  assert.equal(links.getLinkState('h1').errorDetail, '网络中断');
+
+  // 重连后再收到不同 reason（reset）与带详细诊断文本的 by_peer：必须覆盖旧 error 并合成 errorDetail
+  await links.reviveLink(thread, 'h1', { force: true });
+  const sid2 = links.connectedAiSessionForKey('h1');
+  assert.equal(links.getLinkState('h1').error, null);
+  assert.equal(links.getLinkState('h1').errorDetail, '');
+
+  links.handleLinkSessionStatus({ sessionId: sid2, state: 'disconnected', reason: 'reset' });
+  assert.equal(links.getLinkState('h1').error, '连接被重置');
+
+  await links.reviveLink(thread, 'h1', { force: true });
+  const sid3 = links.connectedAiSessionForKey('h1');
+  links.handleLinkSessionStatus({
+    sessionId: sid3,
+    state: 'disconnected',
+    reason: 'by_peer',
+    error: '对端断开(ByApplication): kicked',
+  });
+  assert.equal(links.getLinkState('h1').error, '对端主动断开');
+  assert.equal(links.getLinkState('h1').errorDetail, '对端主动断开：对端断开(ByApplication): kicked');
+
+  // keepalive / protocol / timeout / eof / closed 全部 1:1 覆盖
+  for (const [code, text] of [
+    ['keepalive', '心跳超时'],
+    ['timeout', '连接超时'],
+    ['eof', '连接被对端关闭'],
+    ['protocol', '协议错误'],
+    ['closed', '连接被关闭'],
+  ]) {
+    await links.reviveLink(thread, 'h1', { force: true });
+    const sid = links.connectedAiSessionForKey('h1');
+    links.handleLinkSessionStatus({ sessionId: sid, state: 'disconnected', reason: code });
+    assert.equal(links.getLinkState('h1').error, text, `reason=${code} 映射为 ${text}`);
+  }
+});
+
+test('F3：ssh:connect 在途期间收到 ssh:status(disconnected) 不得复活死 SID 或改回 connected', async () => {
+  const { links, control } = await bootAiLinks();
+  control.holdConnects();
+  const thread = { id: 'f3', scope: [] };
+  const p = links.linkHost(thread, 'h1');
+  await waitFor(() => control.pendingConnects().length === 1);
+  const { sessionId: sid } = control.pendingConnects()[0].args;
+
+  // 在 ssh:connect 返回前，后端事件已上报掉线
+  assert.equal(links.handleLinkSessionStatus({ sessionId: sid, state: 'disconnected', reason: 'eof' }), true);
+  assert.equal(links.getLinkState('h1').status, 'error');
+  assert.equal(links.getLinkState('h1').error, '连接被对端关闭');
+
+  // 随后迟到的 ssh:connect Promise resolve，绝不能复活死 SID
+  control.resolveNextConnect();
+  const res = await p;
+  assert.equal(res.ok, false);
+  assert.equal(res.error, '连接被对端关闭');
+  assert.equal(links.getLinkState('h1').status, 'error');
+  assert.equal(links.getLinkState('h1').sessionId, null);
+  assert.equal(links.connectedAiSessionForKey('h1'), null);
+  assert.deepEqual(sc(thread), [], '建链未真正成功，不写入范围');
+
+  // 已有 owner 的主机在重连过程中先 connected 后 disconnected，再 resolve ssh:connect → 保持 disconnected
+  control.releaseConnects();
+  await links.linkHost(thread, 'h1');
+  control.holdConnects();
+  const p2 = links.reviveLink(thread, 'h1', { force: true });
+  await waitFor(() => control.pendingConnects().length === 1);
+  const { sessionId: sid2 } = control.pendingConnects()[0].args;
+  links.handleLinkSessionStatus({ sessionId: sid2, state: 'connected' });
+  links.handleLinkSessionStatus({ sessionId: sid2, state: 'disconnected', reason: 'network' });
+  control.resolveNextConnect();
+  const res2 = await p2;
+  assert.equal(res2.ok, false);
+  assert.equal(links.getLinkState('h1').status, 'disconnected');
+  assert.equal(links.getLinkState('h1').error, '网络中断');
+  assert.equal(links.getLinkState('h1').sessionId, null);
+});
+
+test('F4：ensureScopeOwners 超时不撤销意图，慢主机晚到后平滑转 connected；若中途移出仍补断零泄漏', async () => {
+  const { links, state, calls, control } = await bootAiLinks();
+  control.holdConnects();
+  const t1 = { id: 'f4-keep', scope: ['h1'] };
+  const preflight = await links.ensureScopeOwners(t1, ['h1'], { reviveTimeoutMs: 25 });
+  assert.equal(preflight.length, 1);
+  await waitFor(() => control.pendingConnects().length === 1);
+  const { sessionId: sid1 } = control.pendingConnects()[0].args;
+
+  // 慢主机晚到完成，h1 仍在 scope 内 → 平滑转 connected 且 refs === 1，零 ssh:disconnect
+  control.resolveNextConnect();
+  await waitFor(() => links.getLinkState('h1').status === 'connected');
+  assert.equal(links.getLinkState('h1').sessionId, sid1);
+  assert.equal(links.getLinkState('h1').refs, 1);
+  assert.equal(disconnects(calls).filter((c) => c.args.sessionId === sid1).length, 0);
+
+  // 分支 B：超时后用户在晚到前 unlinkHost → 晚到成功仍必须补断，零泄漏
+  const t2 = { id: 'f4-drop', scope: ['h2'] };
+  await links.ensureScopeOwners(t2, ['h2'], { reviveTimeoutMs: 25 });
+  await waitFor(() => control.pendingConnects().length === 1);
+  const { sessionId: sid2 } = control.pendingConnects()[0].args;
+  const u = links.unlinkHost(t2, 'h2');
+  assert.deepEqual(sc(t2), []);
+  control.resolveNextConnect();
+  await u;
+  await waitFor(() => disconnects(calls).filter((c) => c.args.sessionId === sid2).length === 1);
+  assert.equal(links.getLinkState('h2').status, 'idle');
+  assert.ok(!control.liveSids().includes(sid2));
+  assert.ok(!state.aiLinks.has('h2'));
+});
+
+test('F5：reviveLink({ force: true }) 接管卡死在途 ssh:connect，立刻断开 hungSid、释放槽位并建立 newSid', async () => {
+  const { links, calls, control } = await bootAiLinks();
+  control.holdConnects();
+  const thread = { id: 'f5', scope: ['h1'] };
+
+  // 先发起一次卡死的 in-flight connect
+  const pHung = links.reviveLink(thread, 'h1');
+  await waitFor(() => control.pendingConnects().length === 1);
+  const hungItem = control.pendingConnects().shift();
+  const hungSid = hungItem.args.sessionId;
+
+  // 强制重连必须打破卡死的 connectOp：立刻断开 hungSid、释放建链槽位并建立 newSid
+  control.releaseConnects();
+  const pForce = links.reviveLink(thread, 'h1', { force: true });
+  const [resForce, resHung] = await Promise.all([pForce, pHung]);
+
+  assert.equal(resForce.ok, true);
+  assert.equal(resHung.ok, true, '原等待者随接管后的新 op 一并收到成功结果');
+  assert.equal(resHung.sessionId, resForce.sessionId);
+  assert.notEqual(resForce.sessionId, hungSid);
+  assert.ok(
+    disconnects(calls).some((c) => c.args.sessionId === hungSid),
+    '必须调用 ssh:disconnect 取消卡死的 hungSid',
+  );
+  assert.equal(links.connectedAiSessionForKey('h1'), resForce.sessionId);
+  assert.equal(control.liveSids().length, 1);
+
+  // 即使原卡死 Promise 事后迟到 reject，也不得触发未处理拒绝或破坏新连接
+  hungItem.fail('late hung failure');
+  await tickFast();
+  assert.equal(links.connectedAiSessionForKey('h1'), resForce.sessionId);
+  assert.equal(links.getLinkState('h1').status, 'connected');
+});
+
+test('F7：probeConnectedLinks 飞行中发生重连，旧 sid1 的迟到延迟不污染新 sid2', async () => {
+  const pendingProbes = [];
+  const { links } = await bootAiLinks({
+    probeLatency: (args) => new Promise((resolve) => {
+      pendingProbes.push({ sid: args.sessionId, resolve });
+    }),
+  });
+  const thread = { id: 'f7', scope: [] };
+  await links.linkHost(thread, 'h1');
+  const sid1 = links.connectedAiSessionForKey('h1');
+
+  assert.equal(links.probeConnectedLinks({ minInterval: 0 }), 1);
+  assert.equal(pendingProbes.length, 1);
+  assert.equal(pendingProbes[0].sid, sid1);
+
+  // 探活未返回前重连为 sid2 并写入 sid2 延迟
+  await links.reviveLink(thread, 'h1', { force: true });
+  const sid2 = links.connectedAiSessionForKey('h1');
+  assert.notEqual(sid2, sid1);
+  links.setLinkLatency({ sessionId: sid2, latencyMs: 18 });
+  assert.equal(links.getLinkState('h1').latencyMs, 18);
+
+  // sid1 探活迟到返回 999ms → 按捕获的 sid1 丢弃，绝不覆写 sid2 的 18ms
+  pendingProbes[0].resolve({ latencyMs: 999 });
+  await tickFast();
+  assert.equal(links.getLinkState('h1').latencyMs, 18);
 });

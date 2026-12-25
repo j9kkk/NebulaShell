@@ -2,7 +2,8 @@
 // 与 cloud_test.rs / store_test.rs 等保持一致 —— 单测一律独立成文件,
 // 不在业务文件里夹带 #[cfg(test)] 模块。
 use crate::ssh::{
-    connect_err, fp_digest, fp_matches, fp_mismatch_error, take_utf8, RemoteTargets, SshHandler,
+    classify_disconnect_reason, connect_err, fp_digest, fp_matches, fp_mismatch_error, take_utf8,
+    HandlerError, RemoteTargets, SshHandler,
 };
 use russh::client::Handler as _;
 use serde_json::json;
@@ -116,6 +117,7 @@ async fn check_server_key_accepts_legacy_hex_and_upgrades_it() {
         remote_targets: RemoteTargets::default(),
         remote_pump: None,
         fp_mismatch: Default::default(),
+        disconnect_signal: Default::default(),
     };
     // 预置 hex 遗留记录
     {
@@ -214,4 +216,79 @@ fn pump_exit_reason_maps_status_payloads() {
         crate::ssh::pump_exit_reason(&json!({ "state": "disconnected", "reason": "network" })),
         "网络中断"
     );
+    assert_eq!(
+        crate::ssh::pump_exit_reason(&json!({ "state": "disconnected", "reason": "keepalive" })),
+        "心跳超时"
+    );
+    assert_eq!(
+        crate::ssh::pump_exit_reason(&json!({ "state": "disconnected", "reason": "by_peer" })),
+        "对端主动断开"
+    );
+}
+
+#[test]
+fn disconnect_reason_classification_maps_all_transport_causes() {
+    use russh::client::{DisconnectReason, RemoteDisconnectInfo};
+
+    let ka = classify_disconnect_reason(&DisconnectReason::Error(HandlerError::russh(
+        russh::Error::KeepaliveTimeout,
+    )));
+    assert_eq!(ka.reason, "keepalive");
+
+    let eof = classify_disconnect_reason(&DisconnectReason::Error(HandlerError::russh(
+        russh::Error::IO(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof",
+        )),
+    )));
+    assert_eq!(eof.reason, "eof");
+
+    let reset = classify_disconnect_reason(&DisconnectReason::Error(HandlerError::russh(
+        russh::Error::IO(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        )),
+    )));
+    assert_eq!(reset.reason, "reset");
+
+    let timed_out = classify_disconnect_reason(&DisconnectReason::Error(HandlerError::russh(
+        russh::Error::IO(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        )),
+    )));
+    assert_eq!(timed_out.reason, "timeout");
+
+    let peer = classify_disconnect_reason(&DisconnectReason::ReceivedDisconnect(
+        RemoteDisconnectInfo {
+            reason_code: russh::Disconnect::ByApplication,
+            message: "kicked by admin".into(),
+            lang_tag: "en".into(),
+        },
+    ));
+    assert_eq!(peer.reason, "by_peer");
+    assert!(peer.detail.contains("kicked by admin"));
+
+    let lost = classify_disconnect_reason(&DisconnectReason::ReceivedDisconnect(
+        RemoteDisconnectInfo {
+            reason_code: russh::Disconnect::ConnectionLost,
+            message: String::new(),
+            lang_tag: "en".into(),
+        },
+    ));
+    assert_eq!(lost.reason, "network");
+
+    let proto = classify_disconnect_reason(&DisconnectReason::ReceivedDisconnect(
+        RemoteDisconnectInfo {
+            reason_code: russh::Disconnect::ProtocolError,
+            message: "bad packet".into(),
+            lang_tag: "en".into(),
+        },
+    ));
+    assert_eq!(proto.reason, "protocol");
+
+    let closed = classify_disconnect_reason(&DisconnectReason::Error(HandlerError::russh(
+        russh::Error::Disconnect,
+    )));
+    assert_eq!(closed.reason, "closed");
 }

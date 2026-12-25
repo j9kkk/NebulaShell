@@ -362,3 +362,108 @@ fn path_denied_message_matches_the_tool_action() {
     );
     assert!(!edit["message"].as_str().unwrap().contains("不允许读取"));
 }
+
+#[tokio::test]
+async fn dead_transport_returns_session_gone_before_alive_flips() {
+    let (port, mock) = crate::ssh::tests_probe::fixtures::start_mock_sshd().await;
+    let dir = std::env::temp_dir().join(format!("nb-ai-gone-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+        .handle()
+        .clone();
+    let sid = "ailink-ai-gone";
+    state
+        .ssh
+        .connect(
+            app,
+            crate::ssh::tests_probe::fixtures::host_json(port, "h1"),
+            sid.into(),
+        )
+        .await
+        .expect("建连失败");
+    let session = state.ssh.sessions.lock().await.get(sid).cloned().unwrap();
+    let epoch = session.epoch;
+    assert!(session.is_transport_alive());
+    assert!(state.ssh.is_session_epoch_alive(sid, epoch).await);
+
+    // 断连前:非 systemd 存活主机上 read_journal 仍报 unsupported,预检放行。
+    let non_systemd = hostinfo::HostInfo {
+        os_known: true,
+        journald: false,
+        ..hostinfo::HostInfo::default()
+    };
+    let alive_journal = cmd_builders::ensure_journal_ready(&state, sid, epoch, &non_systemd)
+        .await
+        .unwrap_err();
+    assert_eq!(alive_journal["code"], "unsupported");
+    assert!(exec_handler::ensure_preflight_alive(&state, sid, epoch)
+        .await
+        .is_ok());
+
+    // 模拟轮询窗口内 transport 刚死但 alive 尚未被后台回收改写:
+    // kill_transport 同步关掉底层 TCP,再触发 err_or_gone / path_error_or_gone。
+    mock.wait_opens(1, 3000).await;
+    mock.kick().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while session.is_transport_alive() {
+        assert!(std::time::Instant::now() < deadline, "传输应被感知为断开");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let r1 = err_or_gone(&state, sid, epoch, "原始错误").await;
+    assert_eq!(
+        r1["code"], "session_gone",
+        "断连后必须归类为 session_gone: {r1}"
+    );
+
+    let r2 = path_error_or_gone(
+        &state,
+        sid,
+        epoch,
+        PathError::Failed("io err".into()),
+        "读取",
+    )
+    .await;
+    assert_eq!(
+        r2["code"], "session_gone",
+        "PathError::Failed 断连后应归类为 session_gone: {r2}"
+    );
+
+    // 断连后 hostinfo::get 返回默认未知系统:read_journal 与 exec 预检均必须返回 session_gone,
+    // 不能误报 unsupported("没有 journalctl") 或弹出伪造的 needs-confirm。
+    let dead_info = hostinfo::get(&state, sid, epoch, true).await;
+    assert!(!dead_info.os_known);
+    let dead_journal = cmd_builders::ensure_journal_ready(&state, sid, epoch, &dead_info)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dead_journal["code"], "session_gone",
+        "断连后 read_journal 不得误报 unsupported: {dead_journal}"
+    );
+    let dead_exec = exec_handler::ensure_preflight_alive(&state, sid, epoch)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dead_exec["code"], "session_gone",
+        "断连后 exec 预检不得弹出 needs-confirm: {dead_exec}"
+    );
+
+    // 敏感路径/文件不存在的语义在断连判断之外仍保持原有分类。
+    let denied = path_error_or_gone(
+        &state,
+        sid,
+        epoch,
+        PathError::Denied("/root/.ssh/id_rsa".into()),
+        "读取",
+    )
+    .await;
+    assert_eq!(denied["code"], "path_denied");
+
+    // 断连后 hostinfo::cwd 不得缓存空路径。
+    let _ = hostinfo::cwd(&state, sid).await;
+    hostinfo::clear_session_cache(sid);
+    let _ = std::fs::remove_dir_all(&dir);
+}

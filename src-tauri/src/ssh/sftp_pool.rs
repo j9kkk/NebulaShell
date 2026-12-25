@@ -1,17 +1,77 @@
 // SFTP 通道缓存:按会话代次复用连接、协商互斥去重与失效清理。
 // 锁序严格为 `sessions` → `sftp_sessions`,且显式关闭通道在释放全部锁之后。
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::handler::BoxStream;
+use super::handler::{BoxStream, DisconnectInfo};
+use super::session::is_alive;
 use super::{Session, SshService};
 
-// into_stream 消费通道句柄；握手到缓存接管之间如被取消，强关这一代。
+/// 包一层 AsyncRead/AsyncWrite:观测对端是否已发 EOF 关闭 SFTP 子系统通道。
+/// `russh-sftp` 读端遇到 EOF 退出后不会立即唤醒 `init()` 的 oneshot(会干等 10s 报
+/// `Error::Timeout`),靠这个标记既能秒级失败,也能区分「对端已关通道」与「对端真卡死」。
+struct EofTrackStream<S> {
+    inner: S,
+    eof: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for EofTrackStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let had_cap = buf.remaining() > 0;
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(ref out) = res {
+            if out.is_err() || (had_cap && buf.filled().len() == before) {
+                self.eof.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+            }
+        }
+        res
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for EofTrackStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// into_stream 消费通道句柄；握手超时或被取消(无法确认对端关闭)时强关这一代,防 MaxSessions 泄漏。
 struct UnpublishedSftp(Option<Arc<Session>>);
 impl Drop for UnpublishedSftp {
     fn drop(&mut self) {
         if let Some(session) = self.0.take() {
+            if is_alive(&session) {
+                eprintln!("[ssh] sftp handshake timed out or aborted, killing transport");
+                session.disconnect_signal.record(DisconnectInfo {
+                    reason: "timeout",
+                    detail: "SFTP 握手超时，已重置连接".into(),
+                });
+            }
             session.kill_transport();
         }
     }
@@ -115,7 +175,7 @@ impl SshService {
         let sessions = self.sessions.lock().await;
         let current = sessions
             .get(session_id)
-            .filter(|s| s.alive.load(Ordering::Relaxed))
+            .filter(|s| s.is_transport_alive())
             .map(|s| s.epoch)?;
         let cache = self.sftp_sessions.lock().await;
         let (epoch, s) = cache.get(session_id)?;
@@ -148,7 +208,7 @@ impl SshService {
             let sessions = self.sessions.lock().await;
             let s = sessions
                 .get(session_id)
-                .filter(|s| s.alive.load(Ordering::Relaxed))
+                .filter(|s| s.is_transport_alive())
                 .ok_or("会话不存在或已断开")?;
             (s.clone(), s.epoch, self.open_lock_for(session_id, s.epoch))
         };
@@ -176,15 +236,48 @@ impl SshService {
             Err(_) => return Err("打开 SFTP 通道超时".into()),
         }
         let mut unpublished = UnpublishedSftp(Some(session.clone()));
-        let stream: BoxStream = Box::new(channel.take().into_stream());
-        let sftp =
-            match tokio::time::timeout_at(deadline, russh_sftp::client::SftpSession::new(stream))
-                .await
-            {
+        let peer_eof = Arc::new(AtomicBool::new(false));
+        let eof_notify = Arc::new(tokio::sync::Notify::new());
+        let stream: BoxStream = Box::new(EofTrackStream {
+            inner: channel.take().into_stream(),
+            eof: peer_eof.clone(),
+            notify: eof_notify.clone(),
+        });
+        let eof_wait = async {
+            let notified = eof_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !peer_eof.load(Ordering::Acquire) {
+                notified.await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let sftp = tokio::select! {
+            biased;
+            res = tokio::time::timeout_at(deadline, russh_sftp::client::SftpSession::new(stream)) => match res {
                 Ok(Ok(sftp)) => Arc::new(sftp),
-                Ok(Err(e)) => return Err(format!("打开 SFTP 通道失败: {}", e)),
-                Err(_) => return Err("打开 SFTP 通道超时".into()),
-            };
+                Ok(Err(e)) => {
+                    // 非超时(或对端已发 EOF 关通道)的握手失败:不得连带杀掉整条 SSH 连接；
+                    // 仅保留对端既不回应也不发 EOF 的超时继续强关,防 MaxSessions 泄漏。
+                    if peer_eof.load(Ordering::Acquire)
+                        || !matches!(e, russh_sftp::client::error::Error::Timeout)
+                    {
+                        unpublished.0 = None;
+                    }
+                    return Err(format!("打开 SFTP 通道失败: {}", e));
+                }
+                Err(_) => {
+                    if peer_eof.load(Ordering::Acquire) {
+                        unpublished.0 = None;
+                    }
+                    return Err("打开 SFTP 通道超时".into());
+                }
+            },
+            _ = eof_wait => {
+                unpublished.0 = None;
+                return Err("打开 SFTP 通道失败: 对端关闭了 SFTP 通道".into());
+            }
+        };
         // 库默认单请求 10s 超时,对高 RTT 链路(新加坡等)偏紧:一次网络抖动
         // 即报 "Timeout"。放宽到 30s,大文件并发分段下载(见 sftp::download)
         // 已保证单点慢不拖垮整体。
@@ -197,7 +290,7 @@ impl SshService {
             let sessions = self.sessions.lock().await;
             let current = sessions
                 .get(session_id)
-                .filter(|s| s.alive.load(Ordering::Relaxed))
+                .filter(|s| s.is_transport_alive())
                 .map(|s| s.epoch);
             if current != Some(epoch) {
                 drop(sessions);

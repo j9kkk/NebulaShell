@@ -2,13 +2,29 @@
 
 use super::cmd_builders::clamp;
 use super::run::{self, RunEnd, RunSpec};
-use super::{audit::audit, err, hostinfo, mentions_sudo, now_ms, Ctx};
+use super::{
+    audit::audit, err, err_or_gone, hostinfo, mentions_sudo, now_ms, Ctx, SESSION_GONE_MSG,
+};
 use crate::ai_exec_guard::grant::{self, GrantTarget};
 use crate::ai_exec_guard::{
     classify, preview_command, resolve_path, GuardCtx, Tier, Verdict, R_OVERWRITE_EXISTING,
 };
+use crate::state::AppState;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+/// 预检(hostinfo / overwrite_check / grant_facts / preview)期间若传输断开,
+/// 直接返回 `session_gone`,避免对已断会话弹出误报的未知系统/覆盖确认卡。
+pub(super) async fn ensure_preflight_alive(
+    state: &AppState,
+    sid: &str,
+    epoch: u64,
+) -> Result<(), Value> {
+    if !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        return Err(err("session_gone", SESSION_GONE_MSG));
+    }
+    Ok(())
+}
 
 /// 远端补判「覆盖已有文件」（脚本见 `grant::overwrite_script`）：命中的已有文件
 /// 随授权目标一并登记；合并目录、来源看不清只升档不登记，会话授权随之失效。
@@ -207,6 +223,11 @@ pub(super) async fn exec_tool(
         return err("invalid", "缺少要执行的命令");
     }
     let info = hostinfo::get(ctx.state, &ctx.sid, ctx.epoch, false).await;
+    if !info.os_known {
+        if let Err(e) = ensure_preflight_alive(ctx.state, &ctx.sid, ctx.epoch).await {
+            return e;
+        }
+    }
     let cwd = match args["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
         Some(c) => c.trim().to_string(),
         None => hostinfo::cwd(ctx.state, &ctx.sid).await,
@@ -255,11 +276,17 @@ pub(super) async fn exec_tool(
     let needs = policy.mode.needs_confirm(&verdict);
     let accepted = policy.confirmed_tier.is_some_and(|t| t >= verdict.tier);
     if needs && !accepted && allowed.is_none() {
+        if let Err(e) = ensure_preflight_alive(ctx.state, &ctx.sid, ctx.epoch).await {
+            return e;
+        }
         let preview = if verdict.tier == Tier::Danger {
             preview(ctx, &cmd, &cwd).await
         } else {
             Value::Null
         };
+        if let Err(e) = ensure_preflight_alive(ctx.state, &ctx.sid, ctx.epoch).await {
+            return e;
+        }
         let procs: Vec<Value> = grant::kill_preview(&verdict, &facts)
             .into_iter()
             .map(|(pid, name)| json!({ "pid": pid, "name": name }))
@@ -297,7 +324,17 @@ pub(super) async fn exec_tool(
                 let (ok, detail) = match check {
                     Ok((Some(0), _)) => (true, String::new()),
                     Ok((_, out)) => (false, sudo_auth_error(&out, pw)),
-                    Err(e) => (false, e),
+                    Err(e) => {
+                        if !ctx
+                            .state
+                            .ssh
+                            .is_session_epoch_alive(&ctx.sid, ctx.epoch)
+                            .await
+                        {
+                            return err("session_gone", SESSION_GONE_MSG);
+                        }
+                        (false, e)
+                    }
                 };
                 if !ok {
                     return json!({ "status": "needs-sudo-password", "host": ctx.label, "error": detail });
@@ -373,7 +410,7 @@ pub(super) async fn exec_tool(
     };
     let r = match res {
         Ok(r) => r,
-        Err(e) => return err("failed", e),
+        Err(e) => return err_or_gone(ctx.state, &ctx.sid, ctx.epoch, e).await,
     };
     let end = match r.end {
         RunEnd::Exited => "exited",

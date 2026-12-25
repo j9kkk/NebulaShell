@@ -25,7 +25,7 @@ async function evaluate(module, context, linkMap = {}) {
 /// thread.scope 就是连接池的引用清单(与 ai-links 的真实语义一致):link 进去占一个 key,
 /// unlink 摘掉,clear 清空;池条目同时写进 state.aiLinks,因为 getTargetMenuData 的 7 态
 /// 严格由连接池驱动,不能用测试自己的猜测代替。
-function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
+function installLinkStubs(context, { state, linkCalls, connectFails = false, onRevive = null }) {
   const reviveStats = { active: 0, maxActive: 0 };
   const pool = () => (state.aiLinks ||= new Map());
   const entryFor = (key) => {
@@ -88,14 +88,18 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
         if (t) t.scope = [];
         return 0;
       });
-      const reviveImpl = async (t, key) => {
-        linkCalls.push({ op: 'revive', key });
+      const reviveImpl = async (t, key, opts) => {
+        linkCalls.push({ op: 'revive', key, opts });
         reviveStats.active += 1;
         reviveStats.maxActive = Math.max(reviveStats.maxActive, reviveStats.active);
         try {
           // 让出一次微任务：并行重连时两台主机的 revive 会同时处于飞行中。
           await Promise.resolve();
           if (connectFails) return { ok: false, error: 'connect failed' };
+          if (typeof onRevive === 'function') {
+            const custom = await onRevive(t, key, opts, pool());
+            if (custom) return custom;
+          }
           // 与真实 ai-links 一致：不在范围里的主机「重连」顺带进入范围并回 added，
           // 范围内的断链主机原位重连只把池条目标回 connected（scope 不动）。
           if (!scopeOf(t).includes(key)) {
@@ -149,7 +153,7 @@ function installLinkStubs(context, { state, linkCalls, connectFails = false }) {
   return { linkMod, reviveStats };
 }
 
-async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false, defaultExecMode, busy = false } = {}) {
+async function setup({ hosts = [], sessions = [], activeId = null, links = [], thread = null, connectFails = false, defaultExecMode, busy = false, onApi = null, onTurn = null, onRevive = null } = {}) {
   const state = {
     hosts,
     sessions: new Map(sessions.map((s) => [s.id, s])),
@@ -170,13 +174,17 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   const barViews = [];
   const noticeCalls = [];
   const turnCalls = [];
+  const adapterConfigs = [];
   const context = vm.createContext({
     console, Date, performance, setTimeout, clearTimeout, AbortController,
   });
 
   const core = new vm.SyntheticModule(['$', 'api', 'state', 'toast', 'askConfirm', 'copyText'], function () {
     this.setExport('$', () => null);
-    this.setExport('api', async (_channel, payload) => ({ requestId: payload?.requestId }));
+    this.setExport('api', async (channel, payload) => {
+      if (typeof onApi === 'function') return onApi(channel, payload);
+      return { requestId: payload?.requestId };
+    });
     this.setExport('copyText', async () => true);
     this.setExport('state', state);
     this.setExport('toast', (message, type) => toasts.push({ message, type }));
@@ -185,14 +193,20 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
 
   const agent = new vm.SyntheticModule(['buildHostSystemPrompt', 'runAgentTurn'], function () {
     this.setExport('buildHostSystemPrompt', () => '');
-    this.setExport('runAgentTurn', async (args) => { turnCalls.push(args); });
+    this.setExport('runAgentTurn', async (args) => {
+      turnCalls.push(args);
+      if (typeof onTurn === 'function') return onTurn(args);
+    });
   }, { context });
 
   const agentUi = new vm.SyntheticModule(
     ['closeTargetMenu', 'createAgentAdapter', 'createAiNoticeElement', 'renderTargetMenu', 'updateModePicker', 'updateTargetBar'],
     function () {
       this.setExport('closeTargetMenu', () => {});
-      this.setExport('createAgentAdapter', () => ({}));
+      this.setExport('createAgentAdapter', (cfg) => {
+        adapterConfigs.push(cfg);
+        return { ...cfg, stepStart: () => {}, stepEnd: () => {} };
+      });
       this.setExport('createAiNoticeElement', (opts) => {
         noticeCalls.push(opts);
         return { __notice: opts };
@@ -255,7 +269,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
     this.setExport('trimAiHistory', (h) => h);
   }, { context });
 
-  const { linkMod, reviveStats } = installLinkStubs(context, { state, linkCalls, connectFails });
+  const { linkMod, reviveStats } = installLinkStubs(context, { state, linkCalls, connectFails, onRevive });
   const scope = await loadModule('../src/shared/ai-scope.js', context);
   const scopeNs = await evaluate(scope, context);
   const targetState = await loadModule('../src/shared/ai-target-state.js', context);
@@ -284,7 +298,7 @@ async function setup({ hosts = [], sessions = [], activeId = null, links = [], t
   runNs.setAgentRunBridge(ai.namespace);
   return {
     run: runNs, state, thread, toasts, linkCalls, refreshCalls, persistCalls,
-    barViews, noticeCalls, turnCalls, reviveStats, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs,
+    barViews, noticeCalls, turnCalls, adapterConfigs, reviveStats, scopeNs, targetStateNs, toolsSchemaNs, hostSearchNs,
   };
 }
 
@@ -645,4 +659,60 @@ test('不可达提示「移出范围」调用 resetScopeGuards：清授权/污�
   assert.equal(thread.sendBlocked, null, '阻塞标记清零');
   assert.ok(persistCalls.length > 0, '范围变化必须落盘');
   assert.equal(row.__label.textContent, '已将 web-a 从本会话允许范围移除');
+});
+
+test('F1：单机多步回合中工具 1 断链恢复 sid1→sid2 后，工具 2（省略 host）与 sessionIdForHost("") 及回滚立即复用 sid2，不触发二次重连', async () => {
+  const hosts = [host('h1', 'web-a', '10.0.0.1')];
+  const links = [{ hostKey: 'h1', hostId: 'h1', status: 'connected', sessionId: 'sid1', refs: 1 }];
+  const thread = { ...threadWith(['h1']), history: [], execMode: 'auto' };
+  const execSids = [];
+  const rollbackSids = [];
+  let reviveSeq = 1;
+  let capturedSessionIdForHost = null;
+  let capturedRollbackRes = null;
+
+  const { run, linkCalls, adapterConfigs } = await setup({
+    hosts,
+    links,
+    thread,
+    onRevive: async (_t, key, _opts, pool) => {
+      reviveSeq += 1;
+      const nextSid = `sid${reviveSeq}`;
+      pool.set(key, { hostKey: key, hostId: key, status: 'connected', error: null, sessionId: nextSid, refs: 1 });
+      return { ok: true, hostId: key, sessionId: nextSid };
+    },
+    onApi: async (channel, payload) => {
+      if (channel === 'ai:tool-exec') {
+        execSids.push(payload.sessionId);
+        if (payload.sessionId === 'sid1') return { status: 'error', code: 'session_gone', message: 'gone' };
+        return { status: 'done', output: `ok@${payload.sessionId}` };
+      }
+      if (channel === 'ai:rollback-edit') {
+        rollbackSids.push(payload.sessionId);
+        return { status: 'done', restoredSha: 'abcdef1234567890' };
+      }
+      return {};
+    },
+    onTurn: async ({ execTool, sessionIdForHost }) => {
+      // 工具 1（单机省略 args.host）：sid1 报 session_gone → 触发一次 revive 得到 sid2 并重试成功
+      const r1 = await execTool({ tool: 'read_file', args: { path: '/etc/hosts' }, sessionId: 'sid1' });
+      assert.equal(r1.output, 'ok@sid2');
+      // 工具 2（省略 args.host，仍带回合初旧 req.sessionId='sid1'）：必须直接解析到实时 sid2，不打 sid1 也不二次 revive
+      const r2 = await execTool({ tool: 'read_file', args: { path: '/etc/hostname' }, sessionId: 'sid1' });
+      assert.equal(r2.output, 'ok@sid2');
+      capturedSessionIdForHost = sessionIdForHost('');
+      capturedRollbackRes = await adapterConfigs[0].onRollbackEdit({
+        step: { args: {} },
+        written: { path: '/etc/hosts', writtenSha: '1234' },
+      });
+    },
+  });
+
+  await run.runAgentSend(thread, { session: null }, { content: '检查并修改配置', display: '检查并修改配置', md: false });
+
+  assert.deepEqual(execSids, ['sid1', 'sid2', 'sid2'], '工具 1 先 sid1→revive→sid2，工具 2 直接发 sid2');
+  assert.equal(linkCalls.filter((c) => c.op === 'revive').length, 1, '全回合仅触发一次 reviveLink');
+  assert.equal(capturedSessionIdForHost, 'sid2', 'sessionIdForHost("") 同步返回最新 sid2');
+  assert.deepEqual(rollbackSids, ['sid2'], 'onRollbackEdit 直接复用最新 sid2');
+  assert.equal(capturedRollbackRes?.status, 'done');
 });

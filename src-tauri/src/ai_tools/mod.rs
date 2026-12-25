@@ -95,8 +95,31 @@ pub(crate) fn mentions_sudo(cmd: &str) -> bool {
         .any(|w| w == "sudo" || w.ends_with("/sudo"))
 }
 
+const SESSION_GONE_MSG: &str = "主机未连接（会话已断开），请先重新连接";
+
 fn err(code: &str, message: impl Into<String>) -> Value {
     json!({ "status": "error", "code": code, "message": message.into() })
+}
+
+/// 底层传输在轮询窗口内已断开或代次已变化时统一返回 `session_gone`,触发前端自动重连。
+async fn err_or_gone(state: &AppState, sid: &str, epoch: u64, message: impl Into<String>) -> Value {
+    if !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        return err("session_gone", SESSION_GONE_MSG);
+    }
+    err("failed", message)
+}
+
+async fn path_error_or_gone(
+    state: &AppState,
+    sid: &str,
+    epoch: u64,
+    e: PathError,
+    verb: &str,
+) -> Value {
+    match e {
+        PathError::Failed(m) => err_or_gone(state, sid, epoch, m).await,
+        other => path_error(other, verb),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -206,8 +229,8 @@ pub async fn tool_exec(app: &tauri::AppHandle, state: &AppState, p: &Value) -> V
         return err("host_not_linked", "该主机不在本对话已链接的主机内");
     }
     let session = state.ssh.sessions.lock().await.get(&sid).cloned();
-    let Some(session) = session.filter(|s| s.alive.load(Ordering::Relaxed)) else {
-        return err("session_gone", "主机未连接（会话已断开），请先重新连接");
+    let Some(session) = session.filter(|s| s.is_transport_alive()) else {
+        return err("session_gone", SESSION_GONE_MSG);
     };
     if !session_host_in_run_scope(p, &session.host) {
         return err(
@@ -240,6 +263,9 @@ pub async fn tool_exec(app: &tauri::AppHandle, state: &AppState, p: &Value) -> V
     match p["tool"].as_str().unwrap_or("") {
         "host_info" => {
             let info = hostinfo::get(state, &ctx.sid, ctx.epoch, args["refresh"] == true).await;
+            if !state.ssh.is_session_epoch_alive(&ctx.sid, ctx.epoch).await {
+                return err("session_gone", SESSION_GONE_MSG);
+            }
             json!({ "status": "done", "output": hostinfo::summary(&info), "meta": info })
         }
         "read_file" | "list_dir" | "file_size" => {
@@ -292,11 +318,19 @@ fn path_error(e: PathError, verb: &str) -> Value {
 async fn sftp_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
     let sftp = match ctx.state.ssh.open_sftp(&ctx.sid).await {
         Ok(s) => s,
-        Err(e) => return err("failed", format!("无法打开 SFTP 通道：{e}")),
+        Err(e) => {
+            return err_or_gone(
+                ctx.state,
+                &ctx.sid,
+                ctx.epoch,
+                format!("无法打开 SFTP 通道：{e}"),
+            )
+            .await
+        }
     };
     let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
         Ok(r) => r,
-        Err(e) => return path_error(e, "读取"),
+        Err(e) => return path_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e, "读取").await,
     };
     let res = match tool {
         "read_file" => {
@@ -316,6 +350,6 @@ async fn sftp_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
             "failed",
             format!("没有权限读取 {real}；如确需读取，可用 exec 配合 sudo（需用户确认）"),
         ),
-        Err(e) => err("failed", e),
+        Err(e) => err_or_gone(ctx.state, &ctx.sid, ctx.epoch, e).await,
     }
 }

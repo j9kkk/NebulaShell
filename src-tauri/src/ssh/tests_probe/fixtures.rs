@@ -56,6 +56,8 @@ pub(crate) struct MockOpts {
     /// 通道正常授予,之后的每条都先停 `stall_channel_ms` 再确认(0 = 不启用)。
     pub(crate) stall_channel_after: usize,
     pub(crate) stall_channel_ms: u64,
+    /// `subsystem_request("sftp")` 确认后立刻发 EOF + CLOSE(模拟服务端禁 SFTP / 无 sftp-server)。
+    pub(crate) fail_sftp_init: bool,
 }
 
 struct MockSshd {
@@ -235,6 +237,26 @@ impl russh::server::Handler for MockSshd {
     ) -> Result<(), Self::Error> {
         self.observed.lock().unwrap().shell += 1;
         session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if self.opts.fail_sftp_init && name == "sftp" {
+            session.channel_success(channel);
+            session.eof(channel);
+            session.close(channel);
+            if self.granted.remove(&channel) {
+                let mut observed = self.observed.lock().unwrap();
+                observed.active = observed.active.saturating_sub(1);
+            }
+            return Ok(());
+        }
+        session.channel_failure(channel);
         Ok(())
     }
 

@@ -1046,3 +1046,92 @@ test('AC-4：点击搜索行图标/空白区聚焦输入框；scope-controller �
   assert.equal(focusCalls, 1, 'onClearSearch 显式保留 input.focus()');
   assert.equal(root.querySelectorAll('.ai-pick-qx').length, 0, '清空后移除清空按钮');
 });
+
+test('F2：断链主机行、胶囊与底栏保留短文案「已断开」，并在 title 提示完整断链原因', async () => {
+  const { ui, root, triggerLat } = await mountUi();
+  const hosts = [
+    row('h1', 'web-prod-01', {
+      checked: true,
+      linkState: 'disconnected',
+      errorText: '对端主动断开',
+      errorDetail: '对端主动断开：对端断开(ByApplication): kicked',
+    }),
+  ];
+  const groups = [{
+    name: '生产环境', keys: ['h1'], hosts, totalCount: 1, selectedCount: 1,
+    connectedCount: 0, pickableCount: 1, allConnected: false, action: 'connect', expanded: true,
+  }];
+  ui.renderTargetMenu({
+    scope: ['h1'], scopeCount: 1, totalCount: 1, query: '', hosts, groups, disconnectedCount: 1,
+  }, {});
+
+  const r = root.querySelector('.ai-pick-host-v2[data-host-id="h1"]');
+  assert.equal(r.querySelector('.ai-pick-host-meta').textContent, '已断开', '行内短文案保持「已断开」');
+  assert.match(r.title, /对端主动断开：对端断开\(ByApplication\): kicked/, '行 title 含完整断链详情');
+  assert.equal(r.querySelector('.ai-pick-host-meta').title, '对端主动断开：对端断开(ByApplication): kicked');
+
+  const chip = root.querySelector('.ai-pick-chip');
+  assert.match(chip.title, /已断开（对端主动断开：对端断开\(ByApplication\): kicked）/, '胶囊 title 含断链详情');
+
+  ui.updateTargetBar({
+    kind: 'single',
+    count: 1,
+    tone: 'warn',
+    disconnectedCount: 1,
+    hostSummary: 'web-prod-01',
+    hostLabel: 'web-prod-01',
+    singleHost: { name: 'web-prod-01' },
+    singleLink: {
+      status: 'disconnected',
+      error: '对端主动断开',
+      errorDetail: '对端主动断开：对端断开(ByApplication): kicked',
+      latencyMs: null,
+    },
+    ariaLabel: '会话主机范围: web-prod-01',
+  });
+  assert.equal(triggerLat.textContent, '已断开', '底栏短文案保持「已断开」');
+  assert.match(triggerLat.title, /对端主动断开：对端断开\(ByApplication\): kicked/, '底栏 title 含断链详情');
+});
+
+test('F6：已连接主机行鼠标双击（detail 1 → 2 → dblclick）只触发 onSelectOnlyHost，绝不先断开再重连', async () => {
+  const timers = createFakeTimers();
+  const { ui, root } = await mountUi({ timers });
+  let disconnectCalls = 0;
+  let onlyCalls = [];
+  const handlers = {
+    onConnectHost: () => {},
+    onDisconnectHost: () => { disconnectCalls += 1; },
+    onSelectOnlyHost: (id) => { onlyCalls.push(id); },
+  };
+  const hosts = [
+    row('h1', 'web-prod-01', { checked: true, linkState: 'connected', latencyMs: 22 }),
+  ];
+  const groups = [{
+    name: '生产环境', keys: ['h1'], hosts, totalCount: 1, selectedCount: 1,
+    connectedCount: 1, pickableCount: 1, allConnected: true, action: 'disconnect', expanded: true,
+  }];
+  ui.renderTargetMenu({ scope: ['h1'], scopeCount: 1, totalCount: 1, query: '', hosts, groups }, handlers);
+
+  const r = root.querySelector('.ai-pick-host-v2[data-host-id="h1"]');
+
+  // 真实鼠标双击序列：click(detail:1) → click(detail:2) → dblclick
+  r.dispatchEvent({ type: 'click', detail: 1, bubbles: false, target: r });
+  assert.equal(disconnectCalls, 0, '首次点击延迟 180ms，不立即断开');
+  assert.equal(timers.pending, 1);
+  r.dispatchEvent({ type: 'click', detail: 2, bubbles: false, target: r });
+  assert.equal(timers.pending, 0, 'detail>=2 取消挂起的单击定时器');
+  r.dispatchEvent({ type: 'dblclick', detail: 2, bubbles: false, target: r });
+  timers.flushAll();
+  assert.deepEqual(onlyCalls, ['h1'], '双击触发一次 onSelectOnlyHost');
+  assert.equal(disconnectCalls, 0, '整个双击过程绝不调用 onDisconnectHost');
+
+  // 真实鼠标单击（detail:1）超时后仍正常触发断开
+  r.dispatchEvent({ type: 'click', detail: 1, bubbles: false, target: r });
+  assert.equal(disconnectCalls, 0);
+  timers.flushAll();
+  assert.equal(disconnectCalls, 1, '单击满 180ms 后正常触发断开');
+
+  // 键盘/程序化点击（无 detail）保持同步触发
+  r.click();
+  assert.equal(disconnectCalls, 2, '无 detail 的键盘/合成点击保持同步');
+});

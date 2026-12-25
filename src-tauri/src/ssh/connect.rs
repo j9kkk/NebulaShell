@@ -9,7 +9,9 @@ use crate::events::emit_evt;
 use crate::state::{record_session_connected, record_session_event, record_session_log};
 
 use super::exec::{shut_down_channel, take_utf8};
-use super::handler::{channel_open_error, connect_err, BoxStream, FpMismatch, SshHandler};
+use super::handler::{
+    channel_open_error, connect_err, BoxStream, DisconnectSignal, FpMismatch, SshHandler,
+};
 use super::page::{PageAuth, PAGE_STALE_MSG};
 use super::session::{
     is_alive, next_epoch, pump_exit_reason, reclaim_session, watch_internal_transport,
@@ -43,7 +45,14 @@ impl SshService {
         store: Arc<crate::config::Store>,
         host: &Value,
         sock: Option<BoxStream>,
-    ) -> Result<(Handle<SshHandler>, Option<TransportKiller>), String> {
+    ) -> Result<
+        (
+            Handle<SshHandler>,
+            Option<TransportKiller>,
+            Arc<DisconnectSignal>,
+        ),
+        String,
+    > {
         let host_addr = host["host"].as_str().unwrap_or("");
         let port = host["port"].as_i64().unwrap_or(22);
         let user = host["username"].as_str().unwrap_or("root");
@@ -51,6 +60,7 @@ impl SshService {
         // 每一跳各持一个槽:check_server_key 填入后由 connect_err 读出,
         // 这样跳板链上"哪一跳换钥"能定位到具体主机,而不是笼统报最终目标失败。
         let fp_mismatch: FpMismatch = Arc::new(std::sync::Mutex::new(None));
+        let disconnect_signal = Arc::new(DisconnectSignal::default());
         let handler = SshHandler {
             host_id: host["id"].as_str().unwrap_or("").to_string(),
             key,
@@ -59,6 +69,7 @@ impl SshService {
             remote_targets: self.remote_targets.clone(),
             remote_pump: None,
             fp_mismatch: fp_mismatch.clone(),
+            disconnect_signal: disconnect_signal.clone(),
         };
         let (stream, killer) = match sock {
             Some(stream) => (stream, None),
@@ -84,10 +95,10 @@ impl SshService {
             .await
             .map_err(|e| connect_err(host_addr, e, &fp_mismatch))?;
         let mut guard = SetupHandles::default();
-        guard.push(handle, killer);
+        guard.push(handle, killer, disconnect_signal);
         Self::auth(guard.last_mut(), user, host).await?;
-        let (handle, _, killer) = guard.into_session_parts();
-        Ok((handle, killer))
+        let (handle, _, killer, signal) = guard.into_session_parts();
+        Ok((handle, killer, signal))
     }
 
     /// 打开到 `host_full` 的底层字节流（支持无跳板 TCP 直连，或多跳 SSH `direct_tcpip` 隧道）。
@@ -151,7 +162,7 @@ impl SshService {
                 .connect_one(self.store.clone(), &jump, prev_sock.take())
                 .await
                 .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.push(jh.0, jh.1);
+            setup.push(jh.0, jh.1, jh.2);
             let ch = setup
                 .last_mut()
                 .channel_open_direct_tcpip(&target_host, target_port, "127.0.0.1", 0)
@@ -204,7 +215,7 @@ impl SshService {
                 .connect_one(self.store.clone(), &jump, prev_sock.take())
                 .await
                 .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.push(jh.0, jh.1);
+            setup.push(jh.0, jh.1, jh.2);
             let ch = setup
                 .last_mut()
                 .channel_open_direct_tcpip(
@@ -219,7 +230,7 @@ impl SshService {
             prev_sock = Some(stream);
         }
 
-        let (handle, killer) = self
+        let (handle, killer, signal) = self
             .connect_one(self.store.clone(), &host_full, prev_sock)
             .await
             .map_err(|e| {
@@ -230,7 +241,7 @@ impl SshService {
                 }
             })?;
 
-        setup.push(handle, killer);
+        setup.push(handle, killer, signal);
         // 终端会话:开 PTY + shell,之后由数据泵接管读写。
         // 内部通道(AiLink/Batch)只在远端跑 exec:申请 PTY 会白开一个登录 shell
         // 进程 + 100x30 的 pty,再挂一条永远没人读的 ssh:data 泵。
@@ -290,8 +301,9 @@ impl SshService {
         //   或尚未发布(令牌已被取消,在闭包外直接拒绝)。
         let mut sessions = self.sessions.lock().await;
         let (pub_app, pub_sid) = (app.clone(), session_id.clone());
+        let open_channel_timeout = self.open_channel_timeout();
         let publish = move |sessions: &mut std::collections::HashMap<String, Arc<Session>>| {
-            let (handle, jump_handles, transport) = setup.into_session_parts();
+            let (handle, jump_handles, transport, disconnect_signal) = setup.into_session_parts();
             let session = Arc::new(Session {
                 handle: Arc::new(tokio::sync::RwLock::new(handle)),
                 writer: writer_tx,
@@ -300,6 +312,8 @@ impl SshService {
                 kind,
                 jump_handles,
                 transport,
+                disconnect_signal,
+                open_channel_timeout,
                 alive: AtomicBool::new(true),
                 read_only: AtomicBool::new(false),
                 epoch: next_epoch(),
@@ -423,9 +437,7 @@ impl SshService {
                             break;
                         }
                         Some(Some(russh::ChannelMsg::Close)) | Some(None) => {
-                            exit = Some(
-                                json!({ "sessionId": pump_sid, "state": "disconnected", "reason": "network" }),
-                            );
+                            exit = Some(pump_session.disconnect_status_payload(&pump_sid));
                             break;
                         }
                         Some(Some(_)) => {}
@@ -484,9 +496,7 @@ impl SshService {
                             );
                         }
                         Some(russh::ChannelMsg::Close) | None => {
-                            exit = Some(
-                                json!({ "sessionId": pump_sid, "state": "disconnected", "reason": "network" }),
-                            );
+                            exit = Some(pump_session.disconnect_status_payload(&pump_sid));
                         }
                         Some(_) => continue,
                     }

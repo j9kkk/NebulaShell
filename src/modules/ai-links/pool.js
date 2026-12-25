@@ -40,6 +40,7 @@ export function idleState(hostKey) {
     hostName: '',
     status: 'idle',
     error: null,
+    errorDetail: '',
     sessionId: null,
     refs: 0,
     latencyMs: null,
@@ -55,6 +56,7 @@ export function publicEntry(entry) {
     hostName: entry.hostName,
     status: entry.status,
     error: entry.error || null,
+    errorDetail: entry.errorDetail || '',
     sessionId: connected ? entry.sessionId : null,
     refs: entry.owners ? entry.owners.size : 0,
     latencyMs: connected ? (entry.latencyMs ?? null) : null,
@@ -215,6 +217,132 @@ export function revokeThreadClaims(thread, key = null) {
       revokeClaim(claim, '范围已变更');
     }
   }
+}
+
+let claimSeq = 0;
+
+export function scopeOf(thread) {
+  if (!thread || typeof thread !== 'object') return null;
+  if (!Array.isArray(thread.scope)) thread.scope = [];
+  return thread.scope;
+}
+
+export function liveScopeHas(thread, key) {
+  return Array.isArray(thread?.scope) && thread.scope.includes(key);
+}
+
+export function getOrCreateEntry(key, host) {
+  const entries = pool();
+  let entry = entries.get(key);
+  if (!entry) {
+    entry = newEntry(key, host);
+    entries.set(key, entry);
+  } else {
+    entry.hostId = host?.id || key;
+    entry.hostName = host?.name || host?.host || host?.ip || entry.hostName || key;
+  }
+  return entry;
+}
+
+export function newClaim({ thread, hostKey, ownerId, kind, wantAdd = false, force = false }) {
+  return {
+    id: ++claimSeq,
+    threadRef: thread,
+    hostKey,
+    ownerId,
+    kind,
+    wantAdd,
+    force,
+    epoch: epochOf(thread),
+    revoked: false,
+    revokedReason: '',
+    settled: false,
+    result: null,
+  };
+}
+
+export function claimLive(claim) {
+  if (!claim || claim.settled || claim.revoked) return false;
+  if (!threadAlive(claim.threadRef)) return false;
+  if (claim.kind === 'link') return epochOf(claim.threadRef) === claim.epoch;
+  return liveScopeHas(claim.threadRef, claim.hostKey);
+}
+
+export function cancelledResult(claim) {
+  return {
+    ok: false,
+    hostId: claim.hostKey,
+    cancelled: true,
+    code: claim.revokedReason === '连接超时' ? 'timeout' : 'cancelled',
+    error: claim.revokedReason || '已取消',
+  };
+}
+
+// 提交仍然有效的意图。返回给调用方的语义：
+//   added:true —— 本次调用真的把主机加进了 thread.scope（真实范围变化，调用方必须复位授权）；
+//   reused:true —— 范围没有变化（主机原本就在范围内），仅复用了已有连接，调用方无需复位。
+// 关键：SID 复用（entry 已连接）绝不能被误标成「范围复用」——否则新增一台已被别的对话连着的
+// 共享主机会被当成没改范围，从而跳过授权/污点/full 档复位。
+export function commitClaim(entry, claim, sessionId, { sidReused = false } = {}) {
+  const thread = claim.threadRef;
+  let scopeAdded = false;
+  if (claim.kind === 'link') {
+    const scope = scopeOf(thread);
+    if (claim.wantAdd && scope && !scope.includes(claim.hostKey)) {
+      scope.push(claim.hostKey);
+      scopeAdded = true;
+    }
+  }
+  const reused = claim.kind === 'link' ? !scopeAdded : !!sidReused;
+  entry.owners.add(claim.ownerId);
+  claim.result = {
+    ok: true,
+    hostId: claim.hostKey,
+    sessionId,
+    ...(scopeAdded ? { added: true } : {}),
+    ...(reused ? { reused: true } : {}),
+  };
+  claim.settled = true;
+  entry.claims.delete(claim.id);
+}
+
+export function settleClaim(entry, claim, result) {
+  claim.result = result;
+  claim.settled = true;
+  entry.claims.delete(claim.id);
+}
+
+export function finalizeClaim(claim, entry) {
+  if (claim.result) return claim.result;
+  if (claim.revoked) return cancelledResult(claim);
+  return {
+    ok: false,
+    hostId: claim.hostKey,
+    error: entry?.error || '连接失败',
+  };
+}
+
+export function awaitWithTimeout(wait, claim, timeoutMs, entry, { retainOnTimeout = false } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      if (!retainOnTimeout) revokeClaim(claim, '连接超时');
+      resolve({ ok: false, hostId: claim.hostKey, timeout: true, code: 'timeout', error: '连接超时' });
+    }, timeoutMs);
+    Promise.resolve(wait).then(() => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(finalizeClaim(claim, entry));
+    }, () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ ok: false, hostId: claim.hostKey, error: entry?.error || '连接失败' });
+    });
+  });
 }
 
 // 每主机串行队列：普通/强制/自动恢复/批量/预检的建链、断开、清理都排进同一条链。

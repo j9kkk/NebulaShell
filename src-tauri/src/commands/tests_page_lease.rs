@@ -572,3 +572,75 @@ async fn ssh_disconnect_through_entry_requires_current_page_and_releases() {
     ctx.mock.wait_clients(0, 3000).await;
     let _ = std::fs::remove_dir_all(&ctx.dir);
 }
+
+/// B2 回归:建连发布后立刻被对端踢断(非用户取消、非页面换代,lifecycle token == false),
+/// `ssh:connectQuick` 必须返回错误信封(`ok: false`),绝不能误报 `cancelled: true`。
+#[tokio::test]
+async fn post_connect_immediate_drop_returns_error_not_cancelled() {
+    let ctx = page_ctx("drop-immediate").await;
+    let state = ctx.state();
+    let (_view, nonce, _) = ctx.open_page("main");
+    let sid = "ailink-drop-immediate";
+    let payload = connect_payload(ctx.port, sid);
+    let auth = crate::commands::authorize_page(
+        &ctx.lease,
+        "main",
+        Some(&nonce),
+        "ssh:connectQuick",
+        &payload,
+    )
+    .unwrap()
+    .expect("当前页建连凭据");
+
+    // 占住 activation 锁:让 connect_verified 完成发布并停在命令层激活检查之前。
+    let lifecycle = state.connection_lifecycle(sid);
+    let hold = lifecycle.activation.lock().await;
+    let app = ctx.app.clone();
+    let req = tokio::spawn(async move {
+        let state = app.state::<AppState>();
+        nebula_invoke_with_page(
+            app.clone(),
+            state.inner(),
+            "ssh:connectQuick".into(),
+            payload,
+            Some(auth),
+        )
+        .await
+        .unwrap()
+    });
+    // 等待会话发布且首个探活通道落地(以便 mock 拿到 server handle 可踢断)
+    ctx.mock.wait_opens(1, 3000).await;
+    ctx.mock.kick().await;
+    // 等底层传输断开被感知
+    wait_until(
+        || {
+            state
+                .ssh
+                .sessions
+                .try_lock()
+                .map(|s| s.get(sid).is_none_or(|sess| !sess.is_transport_alive()))
+                .unwrap_or(false)
+        },
+        "传输断开",
+    )
+    .await;
+    drop(hold);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+        .await
+        .expect("connectQuick 应及时返回")
+        .unwrap();
+    assert_eq!(res["ok"], json!(false), "建连后立即掉线不得返回 ok: {res}");
+    assert!(
+        res["data"]["cancelled"].is_null(),
+        "建连后立即掉线绝不能误报 cancelled: true: {res}"
+    );
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("连接建立后立即断开"),
+        "错误文案应说明建连后立即断开: {res}"
+    );
+    ctx.mock.wait_clients(0, 3000).await;
+    let _ = std::fs::remove_dir_all(&ctx.dir);
+}

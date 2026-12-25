@@ -4,15 +4,14 @@ use super::audit::audit;
 use super::edit::{self, EditError, EditSpec};
 use super::files;
 use super::{
-    ai_access, err, host_key_in_run_scope, now_ms, path_error, session_allowed,
-    session_host_in_run_scope, Ctx,
+    ai_access, err, err_or_gone, host_key_in_run_scope, now_ms, path_error_or_gone,
+    session_allowed, session_host_in_run_scope, Ctx, SESSION_GONE_MSG,
 };
 use crate::state::AppState;
 use async_trait::async_trait;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 use tokio::io::AsyncWriteExt;
 
 /// SFTP 版的 [`edit::EditIo`]：把读/写/stat 包成 edit 引擎需要的形状。
@@ -89,10 +88,23 @@ fn redacted(text: &str) -> String {
     crate::ai_exec_guard::redact(text).0
 }
 
+async fn edit_error_or_gone(state: &AppState, sid: &str, epoch: u64, e: EditError) -> Value {
+    if !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        return err("session_gone", SESSION_GONE_MSG);
+    }
+    edit_error_value(e)
+}
+
 async fn open_sftp_io(ctx: &Ctx<'_>) -> Result<std::sync::Arc<SftpSession>, Value> {
     match ctx.state.ssh.open_sftp(&ctx.sid).await {
         Ok(s) => Ok(s),
-        Err(e) => Err(err("failed", format!("无法打开 SFTP 通道：{e}"))),
+        Err(e) => Err(err_or_gone(
+            ctx.state,
+            &ctx.sid,
+            ctx.epoch,
+            format!("无法打开 SFTP 通道：{e}"),
+        )
+        .await),
     }
 }
 /// `edit_file` 的 stage 只认请求顶层字段。`args` 里出现 stage 说明前后端协议错位
@@ -125,7 +137,7 @@ pub(super) async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Va
     };
     let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
         Ok(r) => r,
-        Err(e) => return path_error(e, "修改"),
+        Err(e) => return path_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e, "修改").await,
     };
     let spec = match EditSpec::from_args(args) {
         Ok(s) => s,
@@ -162,7 +174,7 @@ pub(super) async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Va
                         "backup": done.backup, "output": output,
                     })
                 }
-                Err(e) => edit_error_value(e),
+                Err(e) => edit_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e).await,
             }
         }
         _ => match edit::preview(&io, &real, &spec).await {
@@ -216,7 +228,7 @@ pub(super) async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Va
                     )),
                 })
             }
-            Err(e) => edit_error_value(e),
+            Err(e) => edit_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e).await,
         },
     }
 }
@@ -234,9 +246,10 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
         return err("host_not_linked", "该主机不在本对话已链接的主机内");
     }
     let session = state.ssh.sessions.lock().await.get(&sid).cloned();
-    let Some(session) = session.filter(|s| s.alive.load(Ordering::Relaxed)) else {
-        return err("session_gone", "主机未连接（会话已断开），请先重新连接");
+    let Some(session) = session.filter(|s| s.is_transport_alive()) else {
+        return err("session_gone", SESSION_GONE_MSG);
     };
+    let epoch = session.epoch;
     if !session_host_in_run_scope(p, &session.host) {
         return err("out_of_scope", "目标会话所属主机不在本轮允许的主机范围内");
     }
@@ -245,11 +258,11 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
     }
     let sftp = match state.ssh.open_sftp(&sid).await {
         Ok(s) => s,
-        Err(e) => return err("failed", format!("无法打开 SFTP 通道：{e}")),
+        Err(e) => return err_or_gone(state, &sid, epoch, format!("无法打开 SFTP 通道：{e}")).await,
     };
     let real = match files::resolve(&sftp, p["path"].as_str().unwrap_or("")).await {
         Ok(r) => r,
-        Err(e) => return path_error(e, "修改"),
+        Err(e) => return path_error_or_gone(state, &sid, epoch, e, "修改").await,
     };
     let written_sha = p["writtenSha"].as_str().unwrap_or("");
     let io = SftpIo(sftp.as_ref());
@@ -282,6 +295,6 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
                 )),
             })
         }
-        Err(e) => edit_error_value(e),
+        Err(e) => edit_error_or_gone(state, &sid, epoch, e).await,
     }
 }

@@ -7,7 +7,11 @@ use tauri::Url;
 /// 本地可信顶层入口：三端入口形态（`tauri://localhost[/index.html]`、
 /// `http(s)://tauri.localhost[/index.html]`），仅入口路径。
 pub fn is_trusted_entry_url(url: &Url) -> bool {
-    if url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+    if url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
         return false;
     }
     let Some(host) = url.host_str() else {

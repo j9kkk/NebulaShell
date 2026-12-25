@@ -1,13 +1,16 @@
 // SSH 会话模型与生命周期:Session / SessionKind / PendingGuard、代次(epoch)、断开回收。
 use russh::client::Handle;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::events::emit_evt;
 use crate::state::record_session_event;
 
-use super::handler::SshHandler;
+use super::handler::{
+    disconnect_reason_label, disconnect_status_payload, post_connect_drop_message,
+    DisconnectSignal, SshHandler,
+};
 use super::page::PageBinding;
 use super::probe::PingChannel;
 use super::SshService;
@@ -27,20 +30,11 @@ pub(crate) fn pump_exit_reason(st: &serde_json::Value) -> String {
             Some(code) => format!("远端会话已退出（退出码 {}）", code),
             None => "远端会话被信号终止".into(),
         },
-        _ => "网络中断".into(),
+        _ => disconnect_reason_label(st["reason"].as_str().unwrap_or("network")).into(),
     }
 }
 
-/// 彻底关闭一个会话:断开跳板链与主连接。
-///
-/// 必须显式调用:russh 的 `Handle::drop` 只打一条 debug 日志,**不会**关闭连接。
-/// 被替换或被遗弃的会话若只靠 drop,会一直占着 TCP 连接与通道接收窗口。
-///
-/// 分两步,顺序不能反:
-/// 1. **有界优雅**:整段(含跳板)只给 [`super::GRACEFUL_CLOSE_BUDGET`]。拿不到
-///    Handle 的读锁(有 `tcpip_forward` 正持写锁)或对端不回应就立刻放弃;
-/// 2. **无条件强关**:fd 副本 `shutdown(Both)`。评审 #4 的复现正是「第 1 步超时后
-///    什么都没发生」—— 会话表已摘除、断开了 ~15s,服务端 TCP 还活着。
+/// 彻底关闭一个会话(跳板链 + 主连接):先有界发 DISCONNECT,再同步强关 fd 兜底。
 pub(super) async fn shut_down_session(session: Arc<Session>) {
     struct CloseOnDrop(Arc<Session>);
     impl Drop for CloseOnDrop {
@@ -112,16 +106,7 @@ pub(super) async fn reclaim_session(
     true
 }
 
-/// 无 PTY 会话的断连监控(内部通道专用)。
-///
-/// 终端会话的收尾挂在数据泵的 `channel.wait()` 上:通道关闭/连接断开时由它清表
-/// 并推送 `ssh:status`。内部通道没有 shell 通道,也就没有这条收尾路径 —— 远端
-/// 踢断、网络中断、keepalive 超时(8s × 6)都只表现为 russh 会话任务结束;没人
-/// 盯着的话,会话会一直留在表里被 `exec`/`find_by_host` 命中,AiLink 也永远显示
-/// 已连接。
-///
-/// 这里轮询 `Handle::is_closed()`(russh 会话任务结束时接收端关闭),500ms 一轮。
-/// 用 try_lock:exec/转发经常正持着 Handle 开通道,监控不该和它们抢锁。
+/// 无 PTY 会话的断连监控(内部通道专用):由 `DisconnectSignal` 即时唤醒,500ms 兜底轮询。
 pub(super) fn watch_internal_transport<R: tauri::Runtime>(
     service: &Arc<SshService>,
     app: tauri::AppHandle<R>,
@@ -131,32 +116,33 @@ pub(super) fn watch_internal_transport<R: tauri::Runtime>(
     let service = Arc::clone(service);
     tokio::spawn(async move {
         loop {
-            // 主动断开/被重连替换时 alive 已置 false,那条路径自己会清表并推送
-            // 状态;这里退出,避免重复误报"网络中断"。
             if !is_alive(&session) {
                 return;
             }
-            let closed = session
-                .handle
-                .try_read()
-                .map(|handle| handle.is_closed())
-                .unwrap_or(false);
+            let closed = session.disconnect_signal.is_fired()
+                || session
+                    .handle
+                    .try_read()
+                    .map(|handle| handle.is_closed())
+                    .unwrap_or(false);
             if closed {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            session
+                .disconnect_signal
+                .wait_or_timeout(std::time::Duration::from_millis(500))
+                .await;
         }
         if !reclaim_session(&service, &session_id, &session).await {
             return;
         }
-        // 探活任务的回收已经在 reclaim_session 里按代次做掉了(不能再在这里
-        // 无条件停一次:那会杀掉重连后新代际的循环)。
-        record_session_event(&app, &session_id, "连接已断开：网络中断");
-        emit_evt(
+        let payload = session.disconnect_status_payload(&session_id);
+        record_session_event(
             &app,
-            "ssh:status",
-            json!({ "sessionId": session_id, "state": "disconnected", "reason": "network" }),
+            &session_id,
+            &format!("连接已断开：{}", pump_exit_reason(&payload)),
         );
+        emit_evt(&app, "ssh:status", payload);
     });
 }
 
@@ -253,67 +239,30 @@ impl SessionKind {
 }
 
 pub struct Session {
-    /// Handle 不可 Clone(内含 receiver);`tcpip_forward` 需要 `&mut`,其余方法
-    /// 只要 `&self`(多个 AI exec 并发开通道是常态),故用 **读写锁** 共享:
-    /// 开通道/exec/子系统/PING 全部走读锁,只有 `tcpip_forward` 走写锁。
-    /// 以前用互斥锁,一条在途的 `channel_open_session`(服务端卡住不确认)会把
-    /// 关闭路径、其他页面的 exec 以及探活一起堵死 —— 这就是「断开被在途开通道
-    /// 阻塞近 1s」的根因。数据读写不经由此锁,终端热路径不受影响。
+    /// 读写锁共享 Handle:开通道/exec/子系统/PING 走读锁,仅 `tcpip_forward` 走写锁。
     pub handle: Arc<tokio::sync::RwLock<Handle<SshHandler>>>,
     pub writer: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
     pub host: Value,
-    /// 会话类型(终端 / 内部通道)。建连时定下,存活期不变:
-    /// `find_by_host`、`write`/`resize` 都按它分流。
     pub kind: SessionKind,
     pub jump_handles: Vec<Handle<SshHandler>>,
-    /// 本代传输的强关器(链路根 TCP 的 fd 副本)。
-    ///
-    /// `russh` 不暴露底层 socket,而关闭路径随时可能撞上被占死的 `handle` 写锁
-    /// (`tcpip_forward`)或一个不回应 DISCONNECT 的对端。持有这条 fd 副本,
-    /// 才能在任何时序下保证「断开后服务端 TCP 归零」。见 [`super::TransportKiller`]。
+    /// 本代传输的强关器(链路根 TCP fd 副本,零锁同步 `shutdown(Both)` 兜底)。
     pub transport: Option<super::TransportKiller>,
-    /// 存活标记(代际身份)。数据泵靠它判断"自己是否仍是该会话的主人",
-    /// 置 false 的时机:被新会话替换(connect)、主动断开(disconnect)、
-    /// 远端关闭后的自回收(数据泵收尾)。热路径上只做原子读。
+    pub(super) disconnect_signal: Arc<DisconnectSignal>,
+    pub(super) open_channel_timeout: std::time::Duration,
+    /// 存活标记(代际身份):被替换/主动断开/远端回收时置 false。
     pub alive: AtomicBool,
     pub read_only: AtomicBool,
-    /// 单调连接代次:同 sessionId 重连/换端点后必然 +1。文件面板与传输任务
-    /// 以 (sessionId, epoch) 二元组锁定真实连接,旧代次的响应/进度/清理
-    /// 不得作用于新连接。
+    /// 单调连接代次:同 sessionId 重连/换端点后必然 +1。
     pub epoch: u64,
-    /// 延迟探测专用的常驻通道（`exec("cat")`，把 stdin 原样回显）。
-    ///
-    /// 为什么不复用 exec:每次 `exec` 都要 `channel_open_session` + `exec(want_reply)`
-    /// 两次往返,拿它计时会把真实 RTT 算成两倍(实测 proxy 注入 80ms RTT 时
-    /// 报 174ms)。`cat` 通道建好之后,一次探测只剩"写一行 → 收回显"一个往返。
-    /// 为什么不复用用户的交互 shell:探测字节会混进用户终端。
-    /// 放在 Session 内部而不是 SshService 表里 —— 会话被替换/回收时随 Arc 一起
-    /// 销毁,russh 的连接断开即关闭其下全部通道,无需额外清理路径。
+    /// 延迟探测常驻回显通道(`exec("cat")`),会话销毁时随 Arc 释放。
     pub(super) ping: tokio::sync::Mutex<Option<PingChannel>>,
-    /// 会话级「探活让路」降级开关(建连时 false)。
-    ///
-    /// 远端 sshd 的 `MaxSessions` 是**按连接**算的:常驻探活通道和业务 exec 通道
-    /// 抢同一份额度。一旦服务端回 `AdministrativelyProhibited`(原因码 1),说明
-    /// 配额已经打满,此时最该让路的就是这条纯粹为了显示延迟而存在的通道 ——
-    /// 置 true 后:探活循环立即退出、按需探测直接拒绝,业务通道再重试一次。
-    /// 粘性(不自动恢复):配额是否真的宽松下来无法从客户端可靠判断,而每 15s
-    /// 重试一次探活就是每 15s 抢占一次业务配额,得不偿失;重连会带新会话复位。
+    /// 会话级「探活让路」粘性降级开关(建连时 false,撞 MaxSessions 后置 true)。
     pub(super) ping_disabled: AtomicBool,
-    /// 「正在关闭探活通道」的串行闸门。
-    ///
-    /// `russh` 的 `Channel::close()` 只把 `CHANNEL_CLOSE` 塞进本地发送队列就返回:
-    /// 服务端真正归还 `MaxSessions` 名额要等它关掉 session 进程、`SIGCHLD` 收割
-    /// 之后才回发 `CHANNEL_CLOSE`。让路路径必须等到那一步(或短超时)再发起唯一
-    /// 一次业务重试,否则重试会抢在名额归还之前撞上 `AdministrativelyProhibited`。
-    /// 而关闭动作本身不能在 `ping` 锁内做网络收尾(会阻塞探活/让路),所以用这个
-    /// 独立闸门串行化「摘槽位之后的关闭」:让路方在闸门上等在途关闭完成,
-    /// 看到槽位为空不再等于「已经释放」。
-    /// 锁序固定 `ping` → `ping_release`,两者都不与 `handle` 锁交叉持有。
+    /// 「正在关闭探活通道」串行闸门,锁序固定 `ping` → `ping_release`,不与 `handle` 交叉。
     pub(super) ping_release: tokio::sync::Mutex<()>,
     pub(super) generation: Arc<PendingConnection>,
-    /// 建连时所属的主文档绑定(`PageBinding`)。只有经文档租约验签的 AI 建连
-    /// 有值;终端会话与 Batch 为 None,不受页面换代影响(由显式断开/重连接管)。
+    /// 建连时所属主文档绑定(仅经租约验签的 AiLink 有值;终端/Batch 为 None)。
     pub page: Option<PageBinding>,
 }
 
@@ -387,6 +336,25 @@ impl Session {
             transport.kill();
         }
     }
+
+    /// 会话与底层 SSH 传输是否同时存活(热路径无锁检查 `alive`/`disconnect_signal`)。
+    pub fn is_transport_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) || self.disconnect_signal.is_fired() {
+            return false;
+        }
+        self.handle
+            .try_read()
+            .map(|h| !h.is_closed())
+            .unwrap_or(true)
+    }
+
+    pub(super) fn disconnect_status_payload(&self, session_id: &str) -> Value {
+        disconnect_status_payload(session_id, self.disconnect_signal.info())
+    }
+
+    pub fn post_connect_drop_message(&self) -> String {
+        post_connect_drop_message(self.disconnect_signal.info())
+    }
 }
 
 static EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -452,8 +420,24 @@ impl SshService {
         let sessions = self.sessions.lock().await;
         sessions
             .get(session_id)
-            .filter(|s| s.alive.load(Ordering::Relaxed))
+            .filter(|s| s.is_transport_alive())
             .map(|s| s.epoch)
+    }
+
+    /// 会话(且底层传输)是否仍存活。
+    pub async fn is_session_alive(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .is_some_and(|s| s.is_transport_alive())
+    }
+
+    /// 指定代次的会话与底层传输是否仍存活。
+    pub async fn is_session_epoch_alive(&self, session_id: &str, epoch: u64) -> bool {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .is_some_and(|s| s.epoch == epoch && s.is_transport_alive())
     }
 
     /// 单测钩子：模拟「同 sessionId 被新一代连接接管」——只替换会话表里的代次，
@@ -477,6 +461,8 @@ impl SshService {
             jump_handles: Vec::new(),
             // 强关器不可复制:测试钩子只模拟"代次被接管",真连接仍归旧 Arc 所有
             transport: None,
+            disconnect_signal: old.disconnect_signal.clone(),
+            open_channel_timeout: old.open_channel_timeout,
             alive: AtomicBool::new(old.alive.load(Ordering::Relaxed)),
             read_only: AtomicBool::new(old.read_only.load(Ordering::Relaxed)),
             epoch,

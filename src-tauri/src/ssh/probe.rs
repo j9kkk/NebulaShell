@@ -167,9 +167,9 @@ impl SshService {
 
     /// AiLink 轻量探活的采样节奏:建连即测一次,之后每轮隔 15s。
     pub const AI_LINK_LATENCY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-    /// 单轮探测上限:远端 `cat` 卡死或链路黑洞时不能让它占着会话的探测锁
-    /// 拖到下一轮(前端弹框触发的按需探测同样用这个上限)。
-    pub const AI_LINK_LATENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+    /// 单轮探测上限:覆盖高 RTT / 跳板链 / Windows PowerShell 冷启 + 首次两轮往返,
+    /// 同时低于 15s 探测周期(前端按需探测同样用这个上限)。
+    pub const AI_LINK_LATENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     /// 会话已因通道配额让路而降级时的统一错误文本(探活不再开通道)。
     pub const PING_DISABLED_MSG: &'static str =
         "该会话已停止延迟探活:远端 sshd 曾拒绝打开新通道(通道数达 MaxSessions 上限),\
@@ -357,8 +357,10 @@ impl SshService {
         }
         let mut guard = match Self::open_session_channel(session, Some(deadline)).await {
             Ok(channel) => channel,
-            // 等读锁超时:还没开出通道,没有配额副作用,不必降级。
-            Err(OpenChannelError::LockTimeout) => return Err("延迟探测超时".into()),
+            // 等读锁或调用方短预算超时:不杀 transport,也没有配额副作用,不必降级。
+            Err(OpenChannelError::LockTimeout | OpenChannelError::CallerTimeout) => {
+                return Err("延迟探测超时".into())
+            }
             Err(OpenChannelError::Failed(e)) => {
                 if is_admin_prohibited(&e) {
                     // 服务端连探活通道都不给:配额已经打满,探活不重试,永久让路。
@@ -367,9 +369,8 @@ impl SshService {
                 }
                 return Err(e.to_string());
             }
-            Err(OpenChannelError::Timeout) => {
-                // 打开请求在途超时:transport 已经被终止(迟到的通道确认在服务端
-                // 会变成无主通道),继续探活只会继续抢占配额,直接降级。
+            Err(OpenChannelError::TransportTimeout) => {
+                // 打开请求超过整段 open_channel_timeout:transport 已被终止,直接降级。
                 session.ping_disabled.store(true, Ordering::SeqCst);
                 return Err("延迟探测超时".into());
             }
@@ -405,7 +406,7 @@ impl SshService {
         seq: u64,
         deadline: tokio::time::Instant,
     ) -> Result<(), String> {
-        const ROUND_TRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+        const ROUND_TRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
         let now = tokio::time::Instant::now();
         let at = deadline.min(now + ROUND_TRIP_TIMEOUT);
         match tokio::time::timeout_at(at, Self::round_trip_inner(p, seq)).await {
@@ -462,20 +463,24 @@ impl SshService {
     /// 返回 None 表示探测不可用(非类 Unix/受限环境),由前端回落到
     /// OSC7 记录或家目录;这里不把"探测不出"当错误。
     pub async fn probe_cwd(&self, session_id: &str) -> Result<Option<String>, String> {
-        // 探针在服务器上跑 ps/lsof,负载高的机器上 lsof 可达秒级甚至卡死,
-        // 而 exec_limited 等 Close 无限期 —— 不加超时,文件面板首开会跟着挂起。
-        // 超时按探测失败处理,兜底链路(pwd → cd → None)不变。
-        //
-        // 超时必须走 exec_limited_timeout(超时在通道读循环内部收口并显式关通道):
-        // 外层 tokio::time::timeout 包 exec 会在超时时取消 future,把已开通道裸 drop,
-        // 服务端就永久少一个 MaxSessions 名额 —— 反复探测最终会把配额耗尽。
-        const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-        if let Ok((_, out, _, _)) = self
-            .exec_limited_timeout(session_id, Self::CWD_PROBE, usize::MAX, PROBE_TIMEOUT)
-            .await
-        {
-            if let Some(p) = Self::extract_probed_cwd(&out, true) {
-                return Ok(Some(p));
+        // 内部会话(AiLink/Batch)没有交互 PTY shell,跑 `ps`/`lsof` 永远找不到 tty 子进程,
+        // 反而白耗一条通道与超时预算 —— 直接走轻量 `pwd || cd`。
+        const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+        let kind = {
+            let sessions = self.sessions.lock().await;
+            match sessions.get(session_id).filter(|s| s.is_transport_alive()) {
+                Some(s) => s.kind,
+                None => return Ok(None),
+            }
+        };
+        if kind == SessionKind::Terminal {
+            if let Ok((_, out, _, _)) = self
+                .exec_limited_timeout(session_id, Self::CWD_PROBE, usize::MAX, PROBE_TIMEOUT)
+                .await
+            {
+                if let Some(p) = Self::extract_probed_cwd(&out, true) {
+                    return Ok(Some(p));
+                }
             }
         }
         // 兜底:exec 通道里 pwd (POSIX/PowerShell) 或 cd (Windows cmd.exe) = 登录家目录

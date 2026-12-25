@@ -303,6 +303,7 @@ export function getTargetMenuData() {
       latencyMs: link.latencyMs,
       justConnected: link.justConnected,
       errorText: denied ? '' : (link.error || ''),
+      errorDetail: denied ? '' : (link.errorDetail || link.error || ''),
       // 徽标与生产约束需要标签；aiAccess 决定「禁止 AI / 仅手动」。
       tags: Array.isArray(h.tags) ? h.tags.map((t) => String(t)).filter(Boolean) : [],
       aiAccess,

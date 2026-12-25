@@ -71,6 +71,7 @@ mod lifecycle_tests {
             remote_targets: ssh.remote_targets.clone(),
             remote_pump: None,
             fp_mismatch: Default::default(),
+            disconnect_signal: Default::default(),
         };
         let mut handle = client::connect_stream(SshService::make_config(), client_stream, handler)
             .await
@@ -85,6 +86,8 @@ mod lifecycle_tests {
             kind: SessionKind::Terminal,
             jump_handles: Vec::new(),
             transport: None,
+            disconnect_signal: Default::default(),
+            open_channel_timeout: OPEN_CHANNEL_TIMEOUT,
             alive: AtomicBool::new(true),
             read_only: AtomicBool::new(false),
             epoch: next_epoch(),

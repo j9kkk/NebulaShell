@@ -1,7 +1,8 @@
 //! tail/search/journal 命令构造与只读命令工具执行。
 
 use super::run::{self, RunEnd, RunSpec};
-use super::{err, files, hostinfo, path_error, Ctx};
+use super::{err, err_or_gone, files, hostinfo, path_error_or_gone, Ctx, SESSION_GONE_MSG};
+use crate::state::AppState;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -89,25 +90,57 @@ pub(super) fn journal_cmd(args: &Value) -> String {
     }
 }
 
+pub(super) async fn ensure_journal_ready(
+    state: &AppState,
+    sid: &str,
+    epoch: u64,
+    info: &hostinfo::HostInfo,
+) -> Result<(), Value> {
+    if !info.os_known && !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        return Err(err("session_gone", SESSION_GONE_MSG));
+    }
+    if !info.journald {
+        return Err(err(
+            "unsupported",
+            "该主机没有 journalctl（非 systemd 系统），请改用 tail_file 读取日志文件",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
     let info = hostinfo::get(ctx.state, &ctx.sid, ctx.epoch, false).await;
+    if !info.os_known
+        && !ctx
+            .state
+            .ssh
+            .is_session_epoch_alive(&ctx.sid, ctx.epoch)
+            .await
+    {
+        return err("session_gone", SESSION_GONE_MSG);
+    }
     let is_win = info.os_family == "windows";
     let cmd = if tool == "read_journal" {
-        if !info.journald {
-            return err(
-                "unsupported",
-                "该主机没有 journalctl（非 systemd 系统），请改用 tail_file 读取日志文件",
-            );
+        if let Err(e) = ensure_journal_ready(ctx.state, &ctx.sid, ctx.epoch, &info).await {
+            return e;
         }
         journal_cmd(args)
     } else {
         let sftp = match ctx.state.ssh.open_sftp(&ctx.sid).await {
             Ok(s) => s,
-            Err(e) => return err("failed", format!("无法打开 SFTP 通道：{e}")),
+            Err(e) => {
+                return err_or_gone(
+                    ctx.state,
+                    &ctx.sid,
+                    ctx.epoch,
+                    format!("无法打开 SFTP 通道：{e}"),
+                )
+                .await
+            }
         };
         let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
             Ok(r) => r,
-            Err(e) => return path_error(e, "读取"),
+            Err(e) => return path_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e, "读取").await,
         };
         let gz = args["gz"] == true || real.ends_with(".gz");
         if tool == "tail_file" {
@@ -146,6 +179,16 @@ pub(super) async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Val
     .await;
     match res {
         Ok(r) if r.end == RunEnd::Exited => {
+            if r.exit_code.is_none()
+                && r.signal.is_none()
+                && !ctx
+                    .state
+                    .ssh
+                    .is_session_epoch_alive(&ctx.sid, ctx.epoch)
+                    .await
+            {
+                return err("session_gone", SESSION_GONE_MSG);
+            }
             let output =
                 if tool == "search_file" && r.exit_code == Some(1) && r.output.trim().is_empty() {
                     "（无匹配）".to_string()
@@ -158,6 +201,6 @@ pub(super) async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Val
         Ok(r) => {
             json!({ "status": "error", "code": "timeout", "message": "读取超时", "output": r.output })
         }
-        Err(e) => err("failed", e),
+        Err(e) => err_or_gone(ctx.state, &ctx.sid, ctx.epoch, e).await,
     }
 }

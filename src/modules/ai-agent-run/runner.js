@@ -24,11 +24,12 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   const unreachableEntries = [];
   const hostIndex = new Map();
   const connectedScopeNames = [];
+  const allowedIds = [];
   // 预检补连 + 共享 owner 登记：范围内主机若在连接池里是 disconnected/error/idle，先就地重连一次 ——
-  // 用户放进范围的主机就应该能用，而不是回一句「会话已断开」。整轮最多等 6s，超时按不可达处理。
+  // 用户放进范围的主机就应该能用，而不是回一句「会话已断开」。整轮最多等 15s，超时保留意图让慢主机晚到后平滑转已连。
   // 若主机已是健康连接（可能由其它对话或历史恢复握着），也必须先登记本对话 owner（ensureScopeOwners），
   // 否则唯一持有者离开时 refs 归零会把本轮仍在消费的共享 SID 误断（历史共享范围恢复 2→1→0）。
-  await ensureScopeOwners(thread, runScope, { reviveTimeoutMs: 6000 });
+  await ensureScopeOwners(thread, runScope, { reviveTimeoutMs: 15000 });
   for (const key of runScope) {
     const h = hostForKey(key) || { id: key, name: key };
     const name = hostLabelOf(h) || h.name || key;
@@ -55,6 +56,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     if (!entry.unreachable && s) {
       reachableEntries.push(entry);
       connectedScopeNames.push(name);
+      if (s.sessionId && !allowedIds.includes(s.sessionId)) allowedIds.push(s.sessionId);
       const record = {
         hostKey: key,
         sessionId: s.sessionId,
@@ -69,16 +71,33 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       unreachableEntries.push(entry);
     }
   }
-  // 会话在回合中途被静默重连后，hostIndex 里的记录还是旧 sessionId： 后面的回滚 / 撤销按钮拿着旧 id 只会拿到 session_gone。这里同步刷新快照。
+  // 会话在回合中途被静默重连后，同步刷新 hostIndex、scopeEntries（含 primaryEntry / reachableEntries）与 allowedIds。
   const syncHostIndex = (hostKey, sessionId) => {
     const key = String(hostKey || '').trim().toLowerCase();
     if (!key || !sessionId) return;
+    if (!allowedIds.includes(sessionId)) allowedIds.push(sessionId);
     for (const rec of hostIndex.values()) {
       if (rec && String(rec.hostKey || '').toLowerCase() === key) {
         rec.sessionId = sessionId;
         rec.status = 'connected';
       }
     }
+    for (const e of scopeEntries) {
+      if (e && String(e.hostKey || '').toLowerCase() === key) {
+        e.session = e.session ? { ...e.session, sessionId } : { sessionId, host: e.host };
+      }
+    }
+  };
+  const resolveLiveSid = (hostKey, fallbackSid) => {
+    const live = hostKey ? connectedSessionForKey(hostKey) : null;
+    if (live?.sessionId && live.sessionId !== fallbackSid) syncHostIndex(hostKey, live.sessionId);
+    return live?.sessionId || fallbackSid || null;
+  };
+  const syncScopeUi = (withChips = false) => {
+    if (withChips) bridge.refreshThreadScopeChips(thread);
+    bridge.refreshThreadUi();
+    refreshAgentHostBar();
+    redrawTargetMenu();
   };
   // 作用域不再另占一行声明条：多机/单机都并入回合头第 2 行（去框）， 首个工具调用时再由 recordTouchedHost 把已触达主机补进 tip。
   bridge.renderAiMessage('user', display, { md, thread, mentions });
@@ -131,9 +150,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
                 row.className = 'ai-notice';
                 row.querySelector('.ai-notice-actions')?.remove();
               }
-              bridge.refreshThreadUi();
-              refreshAgentHostBar();
-              redrawTargetMenu();
+              syncScopeUi();
             },
           },
           {
@@ -153,10 +170,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
               resetScopeGuards(thread);
               if (row.__label) row.__label.textContent = `已将 ${names.join('、')} 从本会话允许范围移除`;
               row.querySelector('.ai-notice-actions')?.remove();
-              bridge.refreshThreadScopeChips(thread);
-              bridge.refreshThreadUi();
-              refreshAgentHostBar();
-              redrawTargetMenu();
+              syncScopeUi(true);
             },
           },
         ],
@@ -183,7 +197,6 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   })();
   const session = primaryEntry?.session || binding?.session;
   const isMultiTurn = runScope.length > 1;
-  const allowedIds = [...new Set(reachableEntries.map((e) => e.session?.sessionId).filter(Boolean))];
   const ctrl = new AbortController();
   const agentRun = {
     ctrl,
@@ -201,21 +214,23 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   const { isActive, hostStillAllowed, staleResult } = guard;
   const host = session?.host || primaryEntry?.host || {};
   const getTurnMode = () => (host.aiAccess === 'manual' ? 'manual' : (thread.agentRun?.runExecMode || threadExecMode(thread)));
-  const recordTouchedHost = (hostName) => {
-    if (!hostName || !thread.agentRun) return;
-    thread.agentRun.touchedHosts.add(hostName);
-    const names = [...thread.agentRun.touchedHosts];
-    const modeLabel = EXEC_MODE_LABELS[getTurnMode()] || '手动确认';
+  const buildScopeInfo = (names, mode, fallbackSingle = '') => {
     const totalHosts = Math.max(1, runScope.length);
+    const modeLabel = EXEC_MODE_LABELS[mode] || '手动确认';
     const multi = totalHosts > 1;
-    const scopeInfo = {
+    return {
       hosts: names,
       totalHosts,
       modeLabel,
       multi,
-      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0]} · ${modeLabel}`,
+      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0] || fallbackSingle} · ${modeLabel}`,
       tip: names.join('、'),
     };
+  };
+  const recordTouchedHost = (hostName) => {
+    if (!hostName || !thread.agentRun) return;
+    thread.agentRun.touchedHosts.add(hostName);
+    const scopeInfo = buildScopeInfo([...thread.agentRun.touchedHosts], getTurnMode());
     thread.agentRun.scopeInfo = scopeInfo;
     bridge.setTurnScope(thread, scopeInfo);
   };
@@ -270,10 +285,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
             } else if (row.__label) {
               row.__label.textContent = `${name} 重连失败：${res?.error || '连接失败'}`;
             }
-            bridge.refreshThreadScopeChips(thread);
-            bridge.refreshThreadUi();
-            refreshAgentHostBar();
-            redrawTargetMenu();
+            syncScopeUi(true);
           },
         },
         {
@@ -286,19 +298,13 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
             resetScopeGuards(thread);
             if (row.__label) row.__label.textContent = `${name} 已移出本会话主机范围`;
             row.querySelector('.ai-notice-actions')?.remove();
-            bridge.refreshThreadScopeChips(thread);
-            bridge.refreshThreadUi();
-            refreshAgentHostBar();
-            redrawTargetMenu();
+            syncScopeUi(true);
           },
         },
       ],
     }));
     if (isActive()) bridge.aiStickScroll();
-    bridge.refreshThreadScopeChips(thread);
-    bridge.refreshThreadUi();
-    refreshAgentHostBar();
-    redrawTargetMenu();
+    syncScopeUi(true);
   };
   const baseAdapter = createAgentAdapter({
     hostCount: () => (isMultiTurn ? Math.max(1, scopeEntries.length) : 1),
@@ -334,7 +340,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     onAllowAlways: (allowable) => { addGrant(thread, allowable); refreshAgentHostBar(); },
     audit: (e) => api('ai:tool-audit', {
       ...e,
-      sessionId: e.sessionId || session?.sessionId,
+      sessionId: e.sessionId || primaryEntry?.session?.sessionId || session?.sessionId,
       host: e.host || primaryEntry?.name || hostLabelOf(session?.host),
     }).catch(() => {}),
     canUseSaved: () => !!(session?.host?.hasPassword || session?.host?.password),
@@ -347,9 +353,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
         if (revived?.added) resetScopeGuards(thread);
         syncHostIndex(key, revived.sessionId);
       }
-      bridge.refreshThreadUi();
-      refreshAgentHostBar();
-      redrawTargetMenu();
+      syncScopeUi();
       return ok;
     },
     onRollbackEdit: async ({ step, written }) => {
@@ -370,13 +374,20 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       let res = null;
       try {
         res = await rollback(target.sessionId);
-        if (res && (res.code === 'session_gone' || res.code === 'host_not_linked')) {
-          const revived = hostStillAllowed(target.hostKey)
-            ? await reviveLink(thread, target.hostKey, { force: true }).catch(() => null)
-            : null;
-          if (revived?.ok && revived.sessionId && hostStillAllowed(target.hostKey)) {
-            syncHostIndex(target.hostKey, revived.sessionId);
-            res = await rollback(revived.sessionId);
+        if (res && (res.code === 'session_gone' || res.code === 'host_not_linked') && hostStillAllowed(target.hostKey)) {
+          let deadSid = target.sessionId;
+          const liveSid = connectedSessionForKey(target.hostKey)?.sessionId || null;
+          if (liveSid && liveSid !== deadSid) {
+            syncHostIndex(target.hostKey, liveSid);
+            deadSid = liveSid;
+            res = await rollback(liveSid);
+          }
+          if (res && (res.code === 'session_gone' || res.code === 'host_not_linked') && hostStillAllowed(target.hostKey)) {
+            const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
+            if (revived?.ok && revived.sessionId && revived.sessionId !== deadSid && hostStillAllowed(target.hostKey)) {
+              syncHostIndex(target.hostKey, revived.sessionId);
+              res = await rollback(revived.sessionId);
+            }
           }
         }
       } catch (e) {
@@ -426,35 +437,23 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           error: `越界拒绝：主机「${cleanWanted}」不在本会话允许范围（${connectedScopeNames.join('、') || '无'}）内，已拒绝连接与执行。`,
         };
       }
-      const live = connectedSessionForKey(link.hostKey);
-      const sessionId = live?.sessionId || link.sessionId;
-      if (live?.sessionId) syncHostIndex(link.hostKey, live.sessionId);
       return {
-        sessionId,
+        sessionId: resolveLiveSid(link.hostKey, link.sessionId),
         hostKey: link.hostKey,
         hostName: link.hostName,
       };
     }
+    const hostKey = primaryEntry?.hostKey || '';
     return {
-      sessionId: primaryEntry?.session?.sessionId || req.sessionId,
-      hostKey: primaryEntry?.hostKey || '',
+      sessionId: resolveLiveSid(hostKey, primaryEntry?.session?.sessionId) || req.sessionId,
+      hostKey,
       hostName: primaryEntry?.name || hostLabelOf(host) || '',
     };
   };
   const turnToken = bridge.beginAiTurn(thread);
   {
     const names = runScope.map((k) => hostLabelOf(hostForKey(k)) || k);
-    const totalHosts = Math.max(1, runScope.length);
-    const modeLabel = EXEC_MODE_LABELS[runExecMode] || '手动确认';
-    const multi = totalHosts > 1;
-    const initialScope = {
-      hosts: names,
-      totalHosts,
-      modeLabel,
-      multi,
-      text: multi ? `${totalHosts} 台主机 · ${modeLabel}` : `${names[0] || hostLabelOf(host) || '本机'} · ${modeLabel}`,
-      tip: names.join('、'),
-    };
+    const initialScope = buildScopeInfo(names, runExecMode, hostLabelOf(host) || '本机');
     thread.agentRun.scopeInfo = initialScope;
     bridge.setTurnScope(thread, initialScope);
   }
@@ -509,6 +508,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
           thread,
           send,
           reviveLink,
+          getLiveSessionId: (key) => connectedSessionForKey(key)?.sessionId || null,
           hostStillAllowed,
           allowedIds,
           syncHostIndex,
@@ -576,8 +576,11 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       sudoCache,
       sessionIdForHost: (hostName) => {
         const wanted = String(hostName || '').replace(/^@/, '').trim().toLowerCase();
-        if (!wanted) return primaryEntry?.session?.sessionId || session?.sessionId || null;
-        return hostIndex.get(wanted)?.sessionId || null;
+        if (!wanted) {
+          return resolveLiveSid(primaryEntry?.hostKey || '', primaryEntry?.session?.sessionId || session?.sessionId);
+        }
+        const rec = hostIndex.get(wanted);
+        return rec ? resolveLiveSid(rec.hostKey, rec.sessionId) : null;
       },
       uuid: () => crypto.randomUUID(),
     });
