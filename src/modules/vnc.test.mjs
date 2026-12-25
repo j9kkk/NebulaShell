@@ -106,6 +106,7 @@ async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
     );
   const modules = new Map([
     ['./core.js', synthetic(core)],
+    ['./core/resize-gate.js', synthetic({ isLayoutResizing: () => false, scheduleAfterResize: (fn) => fn?.() })],
     ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
     ['./vnc.js', new vm.SourceTextModule(await readFile(new URL('./vnc.js', import.meta.url), 'utf8'), { context })],

@@ -1,10 +1,31 @@
 // 入口:侧栏收起/展开与面板边界拖拽调宽。
 import { $, hasOpenModal } from '../core.js';
-import { beginLayoutResize, endLayoutResize } from '../core/resize-gate.js';
+import { beginLayoutResize, endLayoutResize, isLayoutResizing } from '../core/resize-gate.js';
 import { closeAllOverlays } from '../overlay-manager.js';
 import { refreshCommandStates } from '../commands.js';
 import { fitAllVisible, scheduleResizeSync, scheduleWorkspaceLayout } from '../terminal.js';
 import { closeRailCard, refreshRailState } from '../rail-cards.js';
+
+function createResizerGhost(gripRect, side, initialWidth) {
+  if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') return null;
+  const ghost = document.createElement('div');
+  ghost.className = 'resizer-ghost';
+  ghost.dataset.side = side;
+  ghost.setAttribute('aria-hidden', 'true');
+  const gripEl = document.createElement('span');
+  gripEl.className = 'resizer-ghost-grip';
+  const badgeEl = document.createElement('span');
+  badgeEl.className = 'resizer-ghost-badge';
+  badgeEl.textContent = `${Math.round(initialWidth)}px`;
+  ghost.appendChild(gripEl);
+  ghost.appendChild(badgeEl);
+  ghost.style.top = `${Math.round(gripRect.top)}px`;
+  ghost.style.height = `${Math.round(gripRect.height)}px`;
+  ghost.style.width = `${Math.max(6, Math.round(gripRect.width || 6))}px`;
+  ghost.style.transform = `translate3d(${Math.round(gripRect.left)}px, 0, 0)`;
+  document.body.appendChild(ghost);
+  return { ghost, badgeEl };
+}
 
 /// 侧边栏收缩:面板 + 拖拽把手同步显隐。收起时侧栏塌缩为图标窄条;展开/收起
 /// 开关在顶层标题栏(位置固定,收起后仍可点),命令 panel.sidebar、快捷键与
@@ -42,8 +63,8 @@ export function syncSidebarToggle(collapsed) {
 }
 
 /// 面板边界拖拽调宽:sidebar(左边界)、ai-panel(右边界)。
-/// 拖动时直接写面板的 width,上下限交给面板自己的 min/max-width 兜底;
-/// 结束后 fitAllVisible() 让 xterm 按新宽度重新排字。
+/// 拖拽全程走 GPU 合成层导轨(.resizer-ghost + translate3d),零 width 改写、零重排、
+/// 零整屏光栅化;松手后一次性提交 panel.style.width 并 fitAllVisible() 收口,按 Esc 可取消。
 export function setupResizers() {
   const sb = $('#sidebar');
   if (sb) syncSidebarToggle(sb.classList.contains('collapsed'));
@@ -59,11 +80,12 @@ export function setupResizers() {
       if (!panel || panel.classList.contains('hidden') || panel.classList.contains('collapsed') || hasOpenModal()) return;
       closeAllOverlays({ kinds: ['popover'], reason: 'resize-drag' });
       ev.preventDefault();
-      grip.setPointerCapture?.(ev.pointerId);
-      grip.classList.add('dragging');
-      beginLayoutResize();
+      // 先完成一次性几何快照再写 class/DOM,避免 pointerdown 触发强制同步重排。
       const startX = ev.clientX;
       const startW = panel.getBoundingClientRect().width;
+      const gripRect = typeof grip.getBoundingClientRect === 'function'
+        ? grip.getBoundingClientRect()
+        : { left: startX, top: 0, width: 6, height: 600 };
       const style = typeof getComputedStyle === 'function' ? getComputedStyle(panel) : {};
       const minimum = parseFloat(style.minWidth) || 180;
       const maxCss = parseFloat(style.maxWidth) || Infinity;
@@ -74,56 +96,101 @@ export function setupResizers() {
         ? window.innerWidth - otherWidth - 340
         : Infinity;
       const maximum = Math.max(minimum, Math.min(maxCss, viewportLimit));
-      let lastWidth = startW;
+      const gripLeft = Number.isFinite(gripRect.left) ? gripRect.left : startX;
+      const ghostRef = createResizerGhost(gripRect, side, startW);
+
+      grip.setPointerCapture?.(ev.pointerId);
+      grip.classList.add('dragging');
+      beginLayoutResize();
+
+      let targetW = Math.round(startW);
       let pendingX = startX;
+      let moved = false;
       let rafId = null;
-      const applyWidth = () => {
-        const dx = pendingX - startX;
+      const computeTarget = (clientX) => {
+        const dx = clientX - startX;
         const requested = side === 'left' ? startW + dx : startW - dx;
-        const nextW = Math.round(Math.max(minimum, Math.min(maximum, requested)));
-        if (nextW !== lastWidth) {
-          lastWidth = nextW;
-          panel.style.width = nextW + 'px';
+        const clamped = Math.round(Math.max(minimum, Math.min(maximum, requested)));
+        const isClamped = requested < minimum || requested > maximum;
+        return { width: clamped, clamped: isClamped };
+      };
+      const renderGhost = () => {
+        const { width: nextW, clamped } = computeTarget(pendingX);
+        const clampedDx = side === 'left' ? nextW - startW : startW - nextW;
+        if (ghostRef) {
+          ghostRef.ghost.style.transform = `translate3d(${Math.round(gripLeft + clampedDx)}px, 0, 0)`;
+          if (nextW !== targetW) {
+            ghostRef.badgeEl.textContent = `${nextW}px`;
+          }
+          ghostRef.ghost.dataset.clamped = String(clamped);
         }
-        if (id === 'sidebar-resizer') expandedSidebarWidth = nextW;
+        targetW = nextW;
       };
       const move = (e) => {
         pendingX = e.clientX;
+        moved = true;
         if (rafId == null) {
           rafId = requestAnimationFrame(() => {
             rafId = null;
-            applyWidth();
+            renderGhost();
           });
         }
       };
       let finished = false;
-      const up = (e) => {
+      const finish = (commit, e) => {
         if (finished) return;
         finished = true;
         grip.removeEventListener('pointermove', move);
         grip.removeEventListener('pointerup', up);
-        grip.removeEventListener('pointercancel', up);
-        grip.removeEventListener('lostpointercapture', up);
+        grip.removeEventListener('pointercancel', cancel);
+        grip.removeEventListener('lostpointercapture', cancel);
+        if (typeof document !== 'undefined') document.removeEventListener('keydown', onKeyDown);
         if (rafId != null) {
           if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
           rafId = null;
         }
-        if (e.type === 'pointerup') {
-          if (typeof e.clientX === 'number') pendingX = e.clientX;
-          applyWidth();
+        ghostRef?.ghost?.remove?.();
+        let committed = false;
+        if (commit) {
+          if (e && typeof e.clientX === 'number') pendingX = e.clientX;
+          const { width: nextW } = computeTarget(pendingX);
+          if (moved || nextW !== Math.round(startW)) {
+            panel.style.transition = 'none';
+            panel.style.width = nextW + 'px';
+            if (id === 'sidebar-resizer') expandedSidebarWidth = nextW;
+            committed = true;
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => {
+                if (!isLayoutResizing() && panel.style.transition === 'none') panel.style.transition = '';
+              });
+            } else {
+              panel.style.transition = '';
+            }
+          }
         }
         grip.classList.remove('dragging');
         if (grip.hasPointerCapture?.(ev.pointerId)) grip.releasePointerCapture?.(ev.pointerId);
         endLayoutResize();
-        fitAllVisible();
-        scheduleResizeSync();
-        scheduleWorkspaceLayout();
-        refreshCommandStates();
+        if (committed) {
+          fitAllVisible();
+          scheduleResizeSync();
+          scheduleWorkspaceLayout();
+          refreshCommandStates();
+        }
+      };
+      const up = (e) => finish(true, e);
+      const cancel = () => finish(false, null);
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault?.();
+          finish(false, null);
+        }
       };
       grip.addEventListener('pointermove', move);
       grip.addEventListener('pointerup', up);
-      grip.addEventListener('pointercancel', up);
-      grip.addEventListener('lostpointercapture', up);
+      grip.addEventListener('pointercancel', cancel);
+      grip.addEventListener('lostpointercapture', cancel);
+      if (typeof document !== 'undefined') document.addEventListener('keydown', onKeyDown);
     });
     // 双击把手:sidebar 收起(拖到最窄的直觉延伸);其余面板恢复默认宽度。
     // 收起走 toggleSidebar,让工具栏按钮的 active 态同步。

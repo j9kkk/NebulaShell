@@ -1,6 +1,7 @@
 // RDP 窗格模型/渲染/状态栏/尺寸与重采样调度。
 
 import { $, api, parseFpError, showCtxMenu, state, stripFpMark, toast } from '../core.js';
+import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
 import {
@@ -309,12 +310,16 @@ export function fingerprintRows(fpText) {
 export function bindRdpResize(pane) {
   if (typeof ResizeObserver !== 'function') return;
   let timer = null;
-  const observer = new ResizeObserver(() => {
+  const flush = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
       sizeVisibleCanvas(pane);
       scheduleRemoteResize(pane);
     }, 180);
+  };
+  const observer = new ResizeObserver(() => {
+    if (isLayoutResizing()) { scheduleAfterResize(flush); return; }
+    flush();
   });
   observer.observe(pane.surface);
   pane.resizeObserver = observer;

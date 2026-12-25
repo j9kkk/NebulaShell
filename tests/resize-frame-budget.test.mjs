@@ -75,7 +75,7 @@ function attachPointerCapture(el) {
   return captured;
 }
 
-test('resizers.js 拖拽 #ai-resizer 与 #sidebar-resizer：同帧 20 次 pointermove 零布局读取、每帧至多写 1 次宽度、松手收口一次', async () => {
+test('resizers.js 拖拽 #ai-resizer 与 #sidebar-resizer：GPU 合成导轨零 width 重排、每帧仅更新 1 次 transform、松手提交一次、Esc 可取消', async () => {
   const dom = createFakeDom({ width: 1440, height: 900 });
   const { document, window } = dom;
   const sched = makeFrameScheduler();
@@ -173,22 +173,41 @@ test('resizers.js 拖拽 #ai-resizer 与 #sidebar-resizer：同帧 20 次 pointe
   sched.flushFrame();
   assert.equal(rectReads, 0, 'rAF 回调内零 getBoundingClientRect');
   assert.equal(computedReads, 0, 'rAF 回调内零 getComputedStyle');
-  assert.equal(aiWrites.length, 1, '每帧最多写 1 次 panel.style.width');
-  assert.equal(aiWrites[0], '440px', '360 + 20*4 = 440px');
+  assert.equal(aiWrites.length, 0, '拖拽中走 GPU 合成导轨，0 次写 panel.style.width');
+  const aiGhost = document.querySelector('.resizer-ghost');
+  assert.ok(aiGhost, '拖拽中挂载 .resizer-ghost 合成导轨');
+  assert.match(aiGhost.style.transform, /^translate3d\(/, '导轨通过 translate3d 位移');
+  assert.equal(aiGhost.querySelector('.resizer-ghost-badge')?.textContent, '440px', '实时宽度徽章同步为 440px');
   assert.equal(fitCalls, 0, 'rAF 回调内仍不触发 fitAllVisible');
 
-  // pointerup：flush 最终宽度、移除 resizing、触发 1 次 fitAllVisible + nebula:resize-end
+  // pointerup：移除导轨、一次性提交最终宽度、移除 resizing、触发 1 次 fitAllVisible + nebula:resize-end
   aiGrip.dispatchEvent(new FakeEvent('pointerup', { clientX: 980, pointerId: 1 }));
+  assert.equal(document.querySelector('.resizer-ghost'), null, 'pointerup 移除导轨');
   assert.equal(document.body.classList.contains('resizing'), false, 'pointerup 移除 body.resizing');
   assert.equal(aiGrip.classList.contains('dragging'), false);
-  assert.equal(aiPanel.style.width, '460px', 'pointerup 补齐最终坐标宽度');
+  assert.equal(aiWrites.length, 1, '整个拖拽过程仅在松手时写 1 次 panel.style.width');
+  assert.equal(aiPanel.style.width, '460px', 'pointerup 一次性提交最终坐标宽度');
+  assert.equal(aiPanel.style.transition, 'none', '提交帧临时关闭面板宽度过渡防止回弹');
+  sched.flushFrame();
+  assert.equal(aiPanel.style.transition, '', '下一帧自动恢复面板开关过渡');
   assert.equal(fitCalls, 1, 'pointerup 精确触发 1 次 fitAllVisible');
   assert.equal(resizeSyncCalls, 1, 'pointerup 触发 1 次 scheduleResizeSync');
   assert.equal(workspaceLayoutCalls, 1, 'pointerup 触发 1 次 scheduleWorkspaceLayout');
   assert.equal(commandRefreshCalls, 1, 'pointerup 触发 1 次 refreshCommandStates');
   assert.deepEqual(resizeEndEvents, ['nebula:resize-end'], 'pointerup 派发 1 次 nebula:resize-end');
 
-  // --- 场景 B：拖拽 #sidebar-resizer（左面板，右移变宽，且不读 getBoundingClientRect 更新 expandedSidebarWidth） ---
+  // --- 场景 A2：拖拽中按 Esc 取消，不修改宽度、不触发 fitAllVisible ---
+  fitCalls = 0;
+  aiGrip.dispatchEvent(new FakeEvent('pointerdown', { clientX: 980, pointerId: 3 }));
+  aiGrip.dispatchEvent(new FakeEvent('pointermove', { clientX: 880, pointerId: 3 }));
+  sched.flushFrame();
+  document.dispatchEvent(new FakeEvent('keydown', { key: 'Escape' }));
+  assert.equal(document.querySelector('.resizer-ghost'), null, 'Esc 取消移除导轨');
+  assert.equal(document.body.classList.contains('resizing'), false, 'Esc 取消退出 resizing');
+  assert.equal(aiPanel.style.width, '460px', 'Esc 取消保持原宽度不变');
+  assert.equal(fitCalls, 0, 'Esc 取消不触发 fitAllVisible');
+
+  // --- 场景 B：拖拽 #sidebar-resizer（左面板，右移变宽，零拖拽期 width 写入） ---
   const sbWrites = trackWidthWrites(sidebar);
   fitCalls = 0;
   resizeEndEvents.length = 0;
@@ -202,12 +221,15 @@ test('resizers.js 拖拽 #ai-resizer 与 #sidebar-resizer：同帧 20 次 pointe
   sched.flushFrame();
   assert.equal(rectReads, 0, 'sidebar-resizer rAF 内零 getBoundingClientRect');
   assert.equal(computedReads, 0, 'sidebar-resizer rAF 内零 getComputedStyle');
-  assert.equal(sbWrites.length, 1, 'sidebar 每帧最多写 1 次 width');
-  assert.equal(sbWrites[0], '320px', '260 + 20*3 = 320px');
+  assert.equal(sbWrites.length, 0, 'sidebar 拖拽中 0 次写 width');
+  assert.equal(document.querySelector('.resizer-ghost-badge')?.textContent, '320px', 'sidebar 导轨实时宽度 320px');
   assert.equal(fitCalls, 0);
 
   sidebarGrip.dispatchEvent(new FakeEvent('pointerup', { clientX: 340, pointerId: 2 }));
+  assert.equal(sbWrites.length, 1, 'sidebar 仅在松手时提交 1 次 width');
   assert.equal(sidebar.style.width, '340px');
+  sched.flushFrame();
+  assert.equal(sidebar.style.transition, '');
   assert.equal(fitCalls, 1);
   assert.deepEqual(resizeEndEvents, ['nebula:resize-end']);
 });
@@ -319,11 +341,16 @@ test('panes.js: scheduleWorkspaceLayout() 在 rAF 触发后取消 120ms 兜底�
   assert.equal(sched.frames.size, 1, '15 次 mousemove 合并为 1 个 rAF');
 
   sched.flushFrame();
-  assert.ok(node.ratio > 0.5, 'rAF 后按最终位置更新分屏比例');
-  assert.match(aEl.style.flex, /^0 0 calc\(/);
+  assert.equal(node.ratio, 0.5, '拖拽中仅移动 GPU 合成导轨，不提前改写分屏比例');
+  assert.equal(aEl.style.flex || '', '', '拖拽中不写 aEl.style.flex');
+  const paneGhost = document.querySelector('.pane-divider-ghost');
+  assert.ok(paneGhost, '分屏拖拽挂载 .pane-divider-ghost 导轨');
+  assert.match(paneGhost.style.transform, /^translate3d\(/, '分屏导轨走 translate3d');
 
   document.dispatchEvent(new FakeEvent('mouseup', { clientX: 600, clientY: 100 }));
+  assert.equal(document.querySelector('.pane-divider-ghost'), null, 'mouseup 移除分屏导轨');
   assert.equal(resizeGateNs.isLayoutResizing(), false, 'mouseup 退出 resizing 门控');
+  assert.match(aEl.style.flex, /^0 0 calc\(/, 'mouseup 一次性提交 flex 比例');
   assert.ok(Math.abs(node.ratio - (600 - 2.5) / 1000) < 1e-6);
 });
 
@@ -485,7 +512,7 @@ test('sidebar 与 message-dom ResizeObserver 在拖拽期经 resize-gate 延迟�
   assert.equal(box.scrollTop, 900, '贴底态松手后自动滚至底部');
 });
 
-test('CSS 拖拽冻结契约：修复 body.resizing .xterm 拼写、面板拖拽轻阴影/containment、抑制 .nb-seg-thumb 等过渡', () => {
+test('CSS 拖拽冻结与合成导轨契约：修复 .xterm 拼写、GPU 合成导轨、定向过渡抑制（禁止 #app * 通配符）、content-visibility 优化', () => {
   const css = readAllCss(new URL('../src/style.css', import.meta.url));
   assert.match(
     css,
@@ -499,14 +526,32 @@ test('CSS 拖拽冻结契约：修复 body.resizing .xterm 拼写、面板拖拽
   );
   assert.match(
     css,
-    /body\.resizing\s+#sidebar,\s*body\.resizing\s+#main,\s*body\.resizing\s+#ai-panel\s*\{[^}]*contain:\s*layout\s+style;[^}]*box-shadow:\s*0\s+0\s+0\s+1px\s+var\(--border-subtle\);/s,
-    '拖拽态应对三栏浮岛启用 layout style containment 并降级为 1px 发丝阴影',
+    /\.resizer-ghost\s*\{[^}]*z-index:\s*var\(--z-drag\);[^}]*will-change:\s*transform;/s,
+    '面板拖拽导轨必须启用独立合成层与 --z-drag 层级',
   );
-  // 校验 body.resizing 全量冻结 #app 内非 .resizer 过渡（覆盖 .nb-seg-thumb）
   assert.match(
     css,
-    /body\.resizing\s+#app\s+\*:not\(\.resizer\):not\(\.resizer-grip\),\s*body\.resizing\s+#app\s+\*:not\(\.resizer\)::before,\s*body\.resizing\s+#app\s+\*:not\(\.resizer\)::after\s*\{\s*transition:\s*none\s*!important;\s*\}/,
-    '拖拽态必须全局抑制 #app 内非把手的全部 CSS 过渡（包含 .nb-seg-thumb）',
+    /\.pane-divider-ghost\s*\{[^}]*z-index:\s*var\(--z-drag\);[^}]*will-change:\s*transform;/s,
+    '分屏拖拽导轨必须启用独立合成层与 --z-drag 层级',
   );
-  assert.match(css, /\.nb-seg-thumb\b/, '确认 .nb-seg-thumb 样式存在于展开 CSS 中且受 #app * 规则约束');
+  assert.doesNotMatch(
+    css,
+    /body\.resizing\s+#app\s+\*/,
+    '禁止使用 body.resizing #app * 全树通配符（会导致数千节点 UpdateLayoutTree 尖峰）',
+  );
+  assert.match(
+    css,
+    /body\.resizing\s+#ai-panel[\s\S]*?body\.resizing\s+\.nb-seg-thumb[\s\S]*?transition:\s*none\s*!important;/,
+    '拖拽态应对面板与指示器定向抑制过渡',
+  );
+  assert.match(
+    css,
+    /\.rp-page:not\(\.active\)\s*\{\s*content-visibility:\s*hidden;\s*\}/,
+    '非活动右侧页签必须使用 content-visibility: hidden 跳过布局与绘制',
+  );
+  assert.match(
+    css,
+    /\.ai-msg\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+96px;/,
+    'AI 消息气泡应启用 content-visibility: auto 避免长对话全量重排',
+  );
 });

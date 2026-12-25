@@ -329,9 +329,18 @@
    transform 撑不开布局,收起方向也无从动画;实际每帧 fit 与手动拖拽调宽走的是
    同一条 ResizeObserver 路径,开销可接受,故改为双向宽度过渡。
    拖拽调宽逐帧写 width,过渡必须关掉,否则拖动不跟手。 */
-body.resizing #app *:not(.resizer):not(.resizer-grip),
-body.resizing #app *:not(.resizer)::before,
-body.resizing #app *:not(.resizer)::after {
+/* 拖拽/收口期间精确冻结参与布局宽度与指示器位移的容器过渡，
+   避免通配符 `#app *` 在数千节点上触发全树样式失效与 UpdateLayoutTree 尖峰。 */
+body.resizing #sidebar,
+body.resizing #ai-panel,
+body.resizing #ai-panel > .ai-header,
+body.resizing #ai-panel > .rp-pages,
+body.resizing .side-panel,
+body.resizing .side-panel > .side-header,
+body.resizing .side-panel > .side-body,
+body.resizing #tabs::before,
+body.resizing .nb-seg-thumb,
+body.resizing .nb-glide-layer {
   transition: none !important;
 }
 

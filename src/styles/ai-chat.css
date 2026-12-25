@@ -53,7 +53,7 @@
   .ai-scroll-bottom[data-has-new="true"] .ai-scroll-dot { position: absolute; top: 3px; right: 3px; }
   .ai-scroll-bottom[data-has-new="true"] .ai-scroll-lbl { display: none; }
 }
-.ai-msg { flex-shrink: 0; display: flex; flex-direction: column; }
+.ai-msg { flex-shrink: 0; display: flex; flex-direction: column; content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .ai-msg { position: relative; max-width: 92%; font-size: var(--fs-md); line-height: 1.55; word-break: break-word; }
 /* 气泡行:.ai-row 现在只包气泡本体(头像已上移到元信息行,pending 态的
    spinner 仍插在这一行、气泡左侧)。行内 32px 缩进(24px 头像列 + 8px 间距)

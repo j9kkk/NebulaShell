@@ -3,6 +3,7 @@
 import { icon } from '../../shared/icons.js';
 import { annotateDiffPairs } from '../../shared/word-diff.js';
 import { setFoldOpen } from '../core/motion.js';
+import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { el, btn, shortSha, baseName, grantItems, grantText } from './dom.js';
 
 function addKbdHint(button, key, shortcut) {
@@ -355,7 +356,10 @@ export function createConfirmCards(ctx) {
           // 卡片挂上后才量得到 overflow；面板拉宽/收窄同样要重算横滚提示。
           syncScrollHint();
           if (typeof ResizeObserver === 'function') {
-            ro = new ResizeObserver(syncScrollHint);
+            ro = new ResizeObserver(() => {
+              if (isLayoutResizing()) { scheduleAfterResize(syncScrollHint); return; }
+              syncScrollHint();
+            });
             ro.observe(wrap);
           }
         } catch (err) {

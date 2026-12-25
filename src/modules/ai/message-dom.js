@@ -462,6 +462,7 @@ export function bindAiScroll() {
   if (!box || !btn) return;
   box.addEventListener('scroll', () => {
     if (performance.now() < aiSmoothUntil) return;
+    if (isLayoutResizing()) { scheduleAfterResize(aiStickScroll); return; }
     aiPinned = aiAtBottom(box);
     if (aiPinned) aiClearNewContent();
     const th = activeAiThread();

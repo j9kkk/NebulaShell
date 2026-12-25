@@ -392,11 +392,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 /* 方案 2：顶栏只剩页签 + 关闭钮，页签文案在 260px 极窄面板里也不能藏起来
    （SPEC §二 L44）。只有真的窄到放不下图标+两字以下时才退回纯图标。 */
 @container (max-width: 210px) { .rp-tab .rp-tab-lbl { display: none; } .rp-tab { padding: 0 7px; } }
-/* 页签页叠在同一格:非活动页只是不可见(visibility 而非 display:none),
-   滚动位置、过滤词、输入草稿原样保留,也不打断隐藏期间 AI 回复的贴底跟随。
-   子元素可能自设 visibility:visible(如"回到底部"按钮),一并压住。 */
+/* 页签页叠在同一格:非活动页用 content-visibility:hidden 彻底跳过子树布局与绘制
+   (保留滚动位置、过滤词、输入草稿,切回时由 right-panel.js onShown 补一次贴底),
+   同时压住 visibility 与 pointer-events 防止子节点渗出或抢焦点。 */
 .rp-pages { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .rp-page { grid-area: 1 / 1; position: relative; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.rp-page:not(.active) { content-visibility: hidden; }
 .rp-page:not(.active), .rp-page:not(.active) * { visibility: hidden !important; pointer-events: none !important; }
 .rp-toolbar { --ctl-h: 26px; flex: none; display: flex; gap: 6px; padding: 10px 12px 6px; }
 .rp-toolbar .inp { flex: 1; min-width: 0; font-size: var(--fs-sm); }

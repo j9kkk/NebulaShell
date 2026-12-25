@@ -1,5 +1,6 @@
 // 终端域子模块:tabs
 import { $, askPrompt, bindMenuButton, copyText, showCtxMenu, state, toast } from '../core.js';
+import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { focusState } from './shared-state.js';
 import { icon } from '../../shared/icons.js';
 import { ctxSections } from '../../shared/menu-spec.js';
@@ -505,7 +506,10 @@ export function bindTabStrip() {
   // 句柄显式保存:重复 bind 先解绑旧观察器,避免热重载/重入后回调叠加。
   disposeTabStripObservers();
   if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(syncTabOverflow);
+    const ro = new ResizeObserver(() => {
+      if (isLayoutResizing()) { scheduleAfterResize(syncTabOverflow); return; }
+      syncTabOverflow();
+    });
     ro.observe(strip);
     tabStripObservers.push(ro);
   }

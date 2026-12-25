@@ -382,55 +382,93 @@ export function attachDivider(div, node, aEl, bEl, wrap) {
     const low = (vertical ? amin.height : amin.width) / span;
     const high = 1 - (vertical ? bmin.height : bmin.width) / span;
     if (low > high) return; // Window shrank below capacity: do not worsen overflow.
+    const divRect = div.getBoundingClientRect?.();
+    const startRatio = node.ratio;
+    let ghost = null;
+    if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+      ghost = document.createElement('div');
+      ghost.className = 'pane-divider-ghost';
+      ghost.setAttribute('aria-hidden', 'true');
+      const initOffset = startRatio * span;
+      if (vertical) {
+        ghost.style.width = `${Math.round(rect.width)}px`;
+        ghost.style.height = '2px';
+        const y0 = divRect ? divRect.top + (divRect.height - 2) / 2 : rect.top + initOffset;
+        ghost.style.transform = `translate3d(${Math.round(rect.left)}px, ${Math.round(y0)}px, 0)`;
+      } else {
+        ghost.style.width = '2px';
+        ghost.style.height = `${Math.round(rect.height)}px`;
+        const x0 = divRect ? divRect.left + (divRect.width - 2) / 2 : rect.left + initOffset;
+        ghost.style.transform = `translate3d(${Math.round(x0)}px, ${Math.round(rect.top)}px, 0)`;
+      }
+      document.body.appendChild(ghost);
+    }
+    if (vertical) document.body?.classList?.add?.('resizing-v');
     beginLayoutResize();
     let rafId = null;
     let pendingPos = vertical ? e.clientY - rect.top : e.clientX - rect.left;
-    let hasPending = false;
     let moved = false;
-    let lastRatio = node.ratio;
-    const applyRatio = () => {
-      if (!hasPending) return;
-      hasPending = false;
-      const ratio = Math.min(high, Math.max(low, (pendingPos - DIVIDER_SIZE / 2) / span));
-      if (ratio !== lastRatio) {
-        lastRatio = ratio;
-        node.ratio = ratio;
-        aEl.style.flex = `0 0 calc(${ratio * 100}% - ${ratio * DIVIDER_SIZE}px)`;
-        bEl.style.flex = `0 0 calc(${(1 - ratio) * 100}% - ${(1 - ratio) * DIVIDER_SIZE}px)`;
-      }
+    let targetRatio = startRatio;
+    const computeRatio = (pos) => Math.min(high, Math.max(low, (pos - DIVIDER_SIZE / 2) / span));
+    const renderGhost = () => {
+      targetRatio = computeRatio(pendingPos);
+      if (!ghost) return;
+      const offset = targetRatio * span + (DIVIDER_SIZE - 2) / 2;
+      ghost.style.transform = vertical
+        ? `translate3d(${Math.round(rect.left)}px, ${Math.round(rect.top + offset)}px, 0)`
+        : `translate3d(${Math.round(rect.left + offset)}px, ${Math.round(rect.top)}px, 0)`;
     };
     const move = (ev) => {
       pendingPos = vertical ? ev.clientY - rect.top : ev.clientX - rect.left;
-      hasPending = true;
       moved = true;
       if (rafId == null) {
         rafId = requestAnimationFrame(() => {
           rafId = null;
-          applyRatio();
+          renderGhost();
         });
       }
     };
     let finished = false;
-    const up = (ev) => {
+    const finish = (commit, ev) => {
       if (finished) return;
       finished = true;
       document.removeEventListener('mousemove', move);
       document.removeEventListener('mouseup', up);
+      document.removeEventListener('keydown', onKeyDown);
       if (rafId != null) {
         if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
         rafId = null;
       }
-      if (moved && ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
-        pendingPos = vertical ? ev.clientY - rect.top : ev.clientX - rect.left;
-        hasPending = true;
+      ghost?.remove?.();
+      ghost = null;
+      if (commit && moved) {
+        if (ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+          pendingPos = vertical ? ev.clientY - rect.top : ev.clientX - rect.left;
+        }
+        const ratio = computeRatio(pendingPos);
+        if (ratio !== startRatio) {
+          node.ratio = ratio;
+          aEl.style.flex = `0 0 calc(${ratio * 100}% - ${ratio * DIVIDER_SIZE}px)`;
+          bEl.style.flex = `0 0 calc(${(1 - ratio) * 100}% - ${(1 - ratio) * DIVIDER_SIZE}px)`;
+        }
       }
-      applyRatio();
+      document.body?.classList?.remove?.('resizing-v');
       endLayoutResize();
-      fitAllVisible();
-      scheduleResizeSync(); // 拖拽结束后统一同步 PTY
+      if (commit && moved) {
+        fitAllVisible();
+        scheduleResizeSync(); // 拖拽结束后统一同步 PTY
+      }
+    };
+    const up = (ev) => finish(true, ev);
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault?.();
+        finish(false, null);
+      }
     };
     document.addEventListener('mousemove', move);
     document.addEventListener('mouseup', up);
+    document.addEventListener('keydown', onKeyDown);
   });
 }
 

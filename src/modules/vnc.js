@@ -8,6 +8,7 @@
 // - 只读(vncViewOnly 或状态栏切换)在输入出口拦截,不向后端发任何键鼠事件
 
 import { $, api, copyText, showCtxMenu, state, toast } from './core.js';
+import { isLayoutResizing, scheduleAfterResize } from './core/resize-gate.js';
 import { icon } from '../shared/icons.js';
 import { escapeHtml } from '../shared/host-util.js';
 import {
@@ -383,9 +384,13 @@ export function dispatchVncKeyUp(pane, event) {
 function bindVncResize(pane) {
   if (typeof ResizeObserver !== 'function') return;
   let timer = null;
-  const observer = new ResizeObserver(() => {
+  const flush = () => {
     clearTimeout(timer);
     timer = setTimeout(() => sizeVisibleCanvas(pane), 180);
+  };
+  const observer = new ResizeObserver(() => {
+    if (isLayoutResizing()) { scheduleAfterResize(flush); return; }
+    flush();
   });
   observer.observe(pane.surface);
   pane.resizeObserver = observer;
