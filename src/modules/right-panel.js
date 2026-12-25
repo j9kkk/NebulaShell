@@ -1,7 +1,8 @@
 // 右侧上下文抽屉(E3):统一承接 AI 助手与主机监控/故障诊断两页签(容器沿用 #ai-panel)。
 // 980px 窄宽档(<= 1100px)自动切换为浮动覆盖抽屉(body.rp-overlay),避免挤压终端可视宽度。
 import { $, state } from './core.js';
-import { syncSegmentedThumb } from './core/motion.js';
+import { prefersReducedMotion, syncSegmentedThumb } from './core/motion.js';
+import { cancelPanelLayoutTransition, runPanelLayoutTransition } from './core/resize-gate.js';
 import { closeAllOverlays, closeOverlay, openOverlay } from './overlay-manager.js';
 import { refreshCommandStates } from './commands.js';
 import { aiStickScroll, focusAiInput } from './ai.js';
@@ -86,30 +87,41 @@ function syncOverlayMode() {
   const changed = document.body.classList.contains('rp-overlay') !== overlay;
   document.body.classList.toggle('rp-overlay', overlay);
   syncOverlayRegistration();
+  if (changed) cancelPanelLayoutTransition(panel());
   // 浮层与停靠切换时刷新终端尺寸(从停靠切到浮层会释放右侧 360px 给主终端)
   if (changed && rightPanelOpen()) { syncTabsThumb(panel()); fitAllVisible(); scheduleResizeSync(); }
 }
 
 /// 打开或收起面板;tab 给出时切到该页签(ai / monitor)。收起时焦点若在面板里,还给终端。
 export function setRightPanel(open, tab = null) {
+  const root = panel();
   const wasOpen = rightPanelOpen();
   const before = rightPanelTab();
   // 记下这次打开动作的触发器(鼠标点击已把焦点交给它),给 focusAiInput 做豁免。
   const triggerEl = typeof document !== 'undefined' ? document.activeElement : null;
   const target = RIGHT_TABS.includes(tab) ? tab : before;
-  if (!open && wasOpen && panel().contains(document.activeElement)) focusTerminal();
+  if (!open && wasOpen && root.contains(document.activeElement)) focusTerminal();
   if (!open || target !== 'ai') {
     closeAllOverlays({ kinds: ['popover'], reason: 'right-panel' });
   }
-  panel().classList.toggle('hidden', !open);
+  root.classList.toggle('hidden', !open);
   $('#ai-resizer')?.classList.toggle('hidden', !open);
   if (open) selectTab(target);
-  else if (wasOpen) syncTabsThumb(panel(), null);
+  else if (wasOpen) syncTabsThumb(root, null);
   document.body?.classList?.toggle('rp-monitor-open', open && target === 'monitor');
   syncOverlayRegistration();
   if (open && (!wasOpen || target !== before)) onShown(target, triggerEl);
-  // 窄宽覆盖模式下不占用文档流,打开/关闭不触发终端重排
-  if (open !== wasOpen && !isRightPanelOverlay()) { fitAllVisible(); scheduleResizeSync(); }
+  // 窄宽覆盖模式下不占用文档流,打开/关闭不触发终端重排;停靠模式走面板过渡帧预算闸门单次收口
+  if (open !== wasOpen) {
+    if (isRightPanelOverlay()) {
+      cancelPanelLayoutTransition(root);
+    } else {
+      runPanelLayoutTransition(root, () => {
+        fitAllVisible();
+        scheduleResizeSync();
+      }, { reducedMotion: prefersReducedMotion() });
+    }
+  }
   refreshCommandStates();
 }
 

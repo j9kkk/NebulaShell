@@ -1,5 +1,6 @@
 // 单滑块悬停/键盘高亮原语（Wave A0 / A2）：为菜单与列表提供平滑跟随底色滑块。
 import { prefersReducedMotion } from './motion.js';
+import { isLayoutResizing } from './resize-gate.js';
 
 const controllers = new WeakMap();
 const dirtyGlideControllers = new Set();
@@ -8,7 +9,7 @@ let glideFlushRaf = null;
 const NOOP = Object.freeze({ moveTo() {}, hide() {}, sync() {}, destroy() {} });
 
 function isResizing() {
-  return typeof document !== 'undefined' && !!document.body?.classList?.contains?.('resizing');
+  return isLayoutResizing();
 }
 
 function flushDirtyGlides() {

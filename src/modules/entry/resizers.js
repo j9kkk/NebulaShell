@@ -1,6 +1,14 @@
 // 入口:侧栏收起/展开与面板边界拖拽调宽。
 import { $, hasOpenModal } from '../core.js';
-import { beginLayoutResize, endLayoutResize, isLayoutResizing } from '../core/resize-gate.js';
+import { prefersReducedMotion } from '../core/motion.js';
+import {
+  beginLayoutResize,
+  cancelPanelLayoutTransition,
+  endLayoutResize,
+  hasPendingPanelTransition,
+  isLayoutResizing,
+  runPanelLayoutTransition,
+} from '../core/resize-gate.js';
 import { closeAllOverlays } from '../overlay-manager.js';
 import { refreshCommandStates } from '../commands.js';
 import { fitAllVisible, scheduleResizeSync, scheduleWorkspaceLayout } from '../terminal.js';
@@ -35,7 +43,12 @@ export function toggleSidebar() {
   const sb = $('#sidebar');
   const collapsed = !sb.classList.contains('collapsed');
   if (collapsed) {
-    expandedSidebarWidth = sb.getBoundingClientRect().width;
+    const inlineW = parseFloat(sb.style.width);
+    if (hasPendingPanelTransition(sb) && ((Number.isFinite(inlineW) && inlineW > 0) || expandedSidebarWidth)) {
+      expandedSidebarWidth = Number.isFinite(inlineW) && inlineW > 0 ? inlineW : expandedSidebarWidth;
+    } else {
+      expandedSidebarWidth = sb.getBoundingClientRect().width;
+    }
     sb.style.width = '';
   } else if (expandedSidebarWidth) {
     sb.style.width = Math.min(Math.max(224, expandedSidebarWidth), window.innerWidth * 0.5) + 'px';
@@ -47,8 +60,10 @@ export function toggleSidebar() {
   refreshRailState();
   $('#sidebar-resizer').classList.toggle('hidden', collapsed);
   syncSidebarToggle(collapsed);
-  fitAllVisible();
-  scheduleResizeSync();
+  runPanelLayoutTransition(sb, () => {
+    fitAllVisible();
+    scheduleResizeSync();
+  }, { reducedMotion: prefersReducedMotion() });
   refreshCommandStates();
 }
 
@@ -102,6 +117,7 @@ export function setupResizers() {
       grip.setPointerCapture?.(ev.pointerId);
       grip.classList.add('dragging');
       beginLayoutResize();
+      cancelPanelLayoutTransition(panel);
 
       let targetW = Math.round(startW);
       let pendingX = startX;
@@ -197,7 +213,9 @@ export function setupResizers() {
     grip.addEventListener('dblclick', () => {
       closeAllOverlays({ kinds: ['popover'], reason: 'resize-dblclick' });
       if (id === 'sidebar-resizer') { toggleSidebar(); return; }
-      el().style.width = '';
+      const panel = el();
+      cancelPanelLayoutTransition(panel);
+      panel.style.width = '';
       fitAllVisible();
       scheduleResizeSync();
     });

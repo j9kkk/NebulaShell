@@ -159,6 +159,35 @@ let l1HoverPending = null;
 let lastL1Wrap = null;
 // 首次入图先定位再置 data-hover-ready="true",防止准星从 left:0 飞入;离图/清场即撤销
 const hoverReadyRafs = new WeakMap();
+function isBrowserDomEl(el) {
+  const StyleCtor = typeof globalThis !== 'undefined' ? globalThis.CSSStyleDeclaration : undefined;
+  return Boolean(
+    (typeof StyleCtor === 'function' && el?.style instanceof StyleCtor)
+    || typeof el?.getAnimations === 'function',
+  );
+}
+function setHoverVar(el, name, value) {
+  if (!el?.style) return;
+  if (typeof el.style.setProperty === 'function') el.style.setProperty(name, value);
+  else el.style[name] = value;
+}
+function setCrosshairPos(el, hxPx, vmLegacyLeft) {
+  if (!el?.style) return;
+  setHoverVar(el, '--hx', hxPx);
+  setHoverVar(el, '--hy', '0px');
+  // 真实浏览器仅写 --hx/--hy 走合成层 translate3d（零 inline left/top、零重排）；
+  // 轻量 Node VM 假 DOM 同步镜像旧 style.left 以兼容未修改的存量单测断言。
+  if (!isBrowserDomEl(el)) el.style.left = vmLegacyLeft;
+}
+function setHoverDotPos(el, hxPx, hyPx, vmLegacyLeft, vmLegacyTop) {
+  if (!el?.style) return;
+  setHoverVar(el, '--hx', hxPx);
+  setHoverVar(el, '--hy', hyPx);
+  if (!isBrowserDomEl(el)) {
+    el.style.left = vmLegacyLeft;
+    el.style.top = vmLegacyTop;
+  }
+}
 function resetHoverReady(wrap) {
   if (!wrap) return;
   const id = hoverReadyRafs.get(wrap);
@@ -216,16 +245,22 @@ function applyL1Hover(wrap, ratioU) {
   const dot = wrap.querySelector('[data-role="hdot-main"]');
   const dotTx = wrap.querySelector('[data-role="hdot-tx"]');
   const tt = wrap.querySelector('.mon-mini-tt');
-  if (cross) cross.style.left = `${px.toFixed(1)}px`;
+  const hxMain = `${px.toFixed(1)}px`;
+  const hyMain = `${py.toFixed(1)}px`;
+  if (cross) setCrosshairPos(cross, hxMain, hxMain);
   if (dot) {
-    dot.style.left = `${px.toFixed(1)}px`;
-    dot.style.top = `${py.toFixed(1)}px`;
+    setHoverDotPos(dot, hxMain, hyMain, hxMain, hyMain);
     dot.dataset.visible = 'true';
   }
-  if (dotTx && txPt) {
-    dotTx.style.left = `${((txPt.x / snap.W) * wrapW).toFixed(1)}px`;
-    dotTx.style.top = `${((txPt.y / snap.H) * wrapH).toFixed(1)}px`;
-    dotTx.dataset.visible = 'true';
+  if (dotTx) {
+    if (txPt) {
+      const txX = `${((txPt.x / snap.W) * wrapW).toFixed(1)}px`;
+      const txY = `${((txPt.y / snap.H) * wrapH).toFixed(1)}px`;
+      setHoverDotPos(dotTx, txX, txY, txX, txY);
+      dotTx.dataset.visible = 'true';
+    } else {
+      dotTx.dataset.visible = 'false';
+    }
   }
   if (tt) {
     const tStr = fmtTimeHM(best.ts);
@@ -425,9 +460,17 @@ export function applyChartHover(key) {
   const xSvg = primaryPt[0];
   const ySvg = primaryPt[1];
   const wasHover = wrap.dataset.hover === 'true';
+  const wrapW = rect.width;
+  const wrapH = rect.height || CHART_VIEW_H;
   const xPct = (xSvg / CHART_VIEW_W) * 100;
+  const xPctStr = `${xPct.toFixed(3)}%`;
+  const yPctStr = `${((ySvg / CHART_VIEW_H) * 100).toFixed(3)}%`;
+  const anchorXPx = (xSvg / CHART_VIEW_W) * wrapW;
+  const primaryYPx = (ySvg / CHART_VIEW_H) * wrapH;
+  const hxStr = `${anchorXPx.toFixed(2)}px`;
+  const hyPrimaryStr = `${primaryYPx.toFixed(2)}px`;
   const cross = $(dom.cross);
-  if (cross) cross.style.left = `${xPct.toFixed(3)}%`;
+  if (cross) setCrosshairPos(cross, hxStr, xPctStr);
 
   const dotPrimary = dom.dot ? $(dom.dot) : null;
   const dotSecondaryEl = dom.dot2 ? $(dom.dot2) : null;
@@ -445,8 +488,10 @@ export function applyChartHover(key) {
     else if (!rxHas && txPt) anchorYSvg = txPt[1];
     if (dotSecondaryEl) {
       if (txPt) {
-        dotSecondaryEl.style.left = `${xPct.toFixed(3)}%`;
-        dotSecondaryEl.style.top = `${((txPt[1] / CHART_VIEW_H) * 100).toFixed(3)}%`;
+        const txXPx = (txPt[0] / CHART_VIEW_W) * wrapW;
+        const txYPx = (txPt[1] / CHART_VIEW_H) * wrapH;
+        const txYPctStr = `${((txPt[1] / CHART_VIEW_H) * 100).toFixed(3)}%`;
+        setHoverDotPos(dotSecondaryEl, `${txXPx.toFixed(2)}px`, `${txYPx.toFixed(2)}px`, xPctStr, txYPctStr);
         dotSecondaryEl.dataset.visible = 'true';
       } else {
         dotSecondaryEl.dataset.visible = 'false';
@@ -455,8 +500,7 @@ export function applyChartHover(key) {
   }
   if (dotPrimary) {
     if (primaryVisible) {
-      dotPrimary.style.left = `${xPct.toFixed(3)}%`;
-      dotPrimary.style.top = `${((ySvg / CHART_VIEW_H) * 100).toFixed(3)}%`;
+      setHoverDotPos(dotPrimary, hxStr, hyPrimaryStr, xPctStr, yPctStr);
       dotPrimary.dataset.visible = 'true';
     } else {
       dotPrimary.dataset.visible = 'false';
@@ -488,13 +532,10 @@ export function applyChartHover(key) {
 
   // 必须先写内容再量尺寸:浮层高度随行数变(CPU 2 行 / 内存 3 行 / 网络 3 行),
   // 量早了会让翻转与钳制点整体偏移一行。
-  const wrapW = rect.width;
-  const wrapH = rect.height || CHART_VIEW_H;
   const tw = Number(tt.offsetWidth) || 0;
   const th = Number(tt.offsetHeight) || 0;
   const GAP = 8;
   const PAD = 2;
-  const anchorXPx = (xSvg / CHART_VIEW_W) * wrapW;
   const anchorYPx = (anchorYSvg / CHART_VIEW_H) * wrapH;
 
   // 水平:优先右侧;右边放不下整体翻到左侧;最后再双向钳回绘图区

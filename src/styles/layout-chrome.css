@@ -101,4 +101,14 @@ body.resizing #main,
 body.resizing #ai-panel {
   contain: layout style;
 }
+body.panel-transitioning #sidebar,
+body.panel-transitioning #main,
+body.panel-transitioning #ai-panel {
+  contain: layout style;
+}
+body.panel-transitioning #tabs::before,
+body.panel-transitioning .nb-seg-thumb,
+body.panel-transitioning .nb-glide-layer {
+  transition: none !important;
+}
 
