@@ -14,6 +14,7 @@ import { bindAiCredentialPaste } from '../ai/settings-panel.js';
 import { closeModeMenu, hideModeHelp, onModeMenuKeydown, onTargetMenuKeydown, revokeGrant, selectMode, showModeHelp, toggleModeMenu, toggleTargetMenu } from '../ai-agent-ui.js';
 import { applyPathPickToComposer, bindComposerEvents, handleComposerKeydown, isComposerComposing } from '../ai-composer.js';
 import { hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
+import { isImeKeydown } from '../../shared/ime.js';
 import { applyScopeSelection, getScopeMentionHosts, getTargetMenuData, redrawTargetMenu, refreshAgentHostBar, removeOutChipsFromComposer, resetExpandedFoldersForMenu, restoreOutChipsToScope, syncComposerScopeCheck, targetMenuHandlers } from '../ai-agent-run.js';
 import { aiLinkSession } from '../ai-links.js';
 import { addSnippet, bindSnippetSearch } from '../snippets.js';
@@ -185,6 +186,7 @@ export function bindDomEvents() {
   $('#btn-model-picker-none').addEventListener('click', () => pickerSelectAll(false));
   $('#model-picker-search').addEventListener('input', (e) => filterModelPicker(e.target.value));
   $('#model-picker-search').addEventListener('keydown', (e) => {
+    if (isImeKeydown(e)) return;
     if (e.key === 'ArrowDown') { e.preventDefault(); movePickerSelection(1); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); movePickerSelection(-1); }
     // 空格切换勾选:多选列表的常规操作,不能像单选那样回车即关闭
@@ -474,6 +476,7 @@ export function bindDomEvents() {
   $('#term-search-prev').addEventListener('click', () => doTermSearch(true));
   $('#term-search-close').addEventListener('click', closeTermSearch);
   $('#term-search-input').addEventListener('keydown', (e) => {
+    if (isImeKeydown(e)) return;
     if (e.key === 'Enter') { e.preventDefault(); doTermSearch(e.shiftKey); }
     if (e.key === 'Escape') { e.preventDefault(); closeTermSearch(); }
   });

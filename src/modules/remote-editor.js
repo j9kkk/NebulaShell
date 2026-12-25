@@ -5,6 +5,7 @@ import { LANGUAGES, detectLanguage, formatDocument, languageMeta, offsetOfLineCo
 import { $, api, askConfirm, closeModal, openModal, setModalDismissHandler, setModalEscapeHandler, toast } from './core.js';
 import { CONFLICT_ID, MAX_CHECK_CHARS, MODAL_ID, ed, isDirty } from './remote-editor/state.js';
 import { cursorAt, errorCode, errorText, findAll, fmtBytes, hitOrdinal, lineCount, normalizeForSave, stepHit } from '../shared/remote-editor-text.js';
+import { isImeKeydown } from '../shared/ime.js';
 import {
   bumpFind, canRender, docText, focusEditor, loadDocument, mountEditor, refreshView, replaceAllText,
   selectionMain, setEditable, setLanguage, setSelection, showDiagnostics,
@@ -519,6 +520,7 @@ export function bindRemoteEditor() {
     const findField = $('#remote-editor-find-input');
     findField.addEventListener('input', () => runFind(false));
     findField.addEventListener('keydown', (e) => {
+      if (isImeKeydown(e)) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         runFind(e.shiftKey);

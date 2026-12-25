@@ -5,6 +5,7 @@ import { bindCommandButton } from '../commands.js';
 import { replaceLayoutContent } from '../split-layout-renderer.js';
 import { groupOf, hostAddressLabel } from '../../shared/host-util.js';
 import { rankItems } from '../../shared/palette-match.js';
+import { isImeKeydown } from '../../shared/ime.js';
 import { hub } from './hub.js';
 
 // 空窗格渲染主机选择器(分屏新建时)
@@ -263,6 +264,7 @@ export function renderPickers(tab = activeTab()) {
 
     if (searchInput) {
       const onKey = (e) => {
+        if (isImeKeydown(e)) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           if (!rows.length) return;
           e.preventDefault();
@@ -273,7 +275,7 @@ export function renderPickers(tab = activeTab()) {
           paintHighlight();
           return;
         }
-        if (e.key === 'Enter' && !e.isComposing) {
+        if (e.key === 'Enter') {
           e.preventDefault();
           // 回车连第一项(或高亮项):筛选后不必再去找鼠标
           const row = rows[highlighted] || rows[0];
@@ -320,6 +322,7 @@ export function renderPickers(tab = activeTab()) {
     inp.spellcheck = false;
     inp.setAttribute('aria-label', '快速连接地址');
     inp.addEventListener('keydown', async (e) => {
+      if (isImeKeydown(e)) return;
       if (e.key !== 'Enter') return;
       const parsed = hub.parseQuickTarget(inp.value);
       if (!parsed) return toast('格式:user@host:port', 'error');

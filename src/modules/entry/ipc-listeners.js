@@ -13,6 +13,7 @@ import { focusedFilePane, routeProgress, selectAllEntries, syncFilePanesForSessi
 import { rightTabShown, toggleRightTab } from '../right-panel.js';
 import { appShortcutOf, digitOf, matchAction } from '../keymap.js';
 import { sessionMoreItems, confirmAppClose } from './command-registry.js';
+import { isImeKeydown } from '../../shared/ime.js';
 
 export function bindIpcListeners() {
 /// 工具准备态(D1-3):模型正在拼工具参数时先给一行「正在准备读取文件…」,
@@ -108,6 +109,7 @@ function scheduleMonitorRefresh() {
   $('#ai-batch-delete')?.addEventListener('click', () => requestBatchDelete());
   $('#ai-batch-exit')?.addEventListener('click', () => setBatchMode(false));
   $('#ai-drawer-search')?.addEventListener('keydown', (e) => {
+    if (isImeKeydown(e)) return;
     if (e.key === 'Escape') {
       // 我们已消费这次 Esc:标记 defaultPrevented,免得右侧栏/文档层再处理一遍。
       // (stopPropagation 让事件到不了那些监听器,但 prevented 语义要自己给全。)

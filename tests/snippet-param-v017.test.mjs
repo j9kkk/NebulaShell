@@ -5,6 +5,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as snippetVars from '../src/shared/snippet-vars.js';
+import * as ime from '../src/shared/ime.js';
 import { readAllCss } from './helpers/source-bundle.mjs';
 
 class Element {
@@ -101,6 +102,7 @@ async function harness(moduleName, { trusted = async () => ({ ok: true }), openM
     './terminal.js': { feedTrusted: trusted },
     '../shared/icons.js': { icon: (name) => `<svg data-icon="${name}"></svg>` },
     '../shared/snippet-vars.js': { ...snippetVars },
+    '../shared/ime.js': { ...ime },
   };
   const mod = new vm.SourceTextModule(await readFile(new URL(`../src/modules/${moduleName}.js`, import.meta.url), 'utf8'), { context });
   await mod.link(async (specifier) => {

@@ -27,6 +27,7 @@ import { filterRows, groupModel, hosts, lib } from './host-library/state.js';
 import { cancelEdit, configureHostLibraryEditing, startCreate } from './host-library/editing.js';
 import { bulkDelete, bulkTag, configureHostLibraryActions, moveToGroup } from './host-library/actions.js';
 import { cancelSearchDebounce, flushSearchRender, renderGroups as renderGroupsView, renderLibrary as renderLibraryView, scheduleSearchRender } from './host-library/view.js';
+import { isImeKeydown } from '../shared/ime.js';
 
 let hlGroupsGlide = null;
 function ensureHlGroupsGlide() {
@@ -101,6 +102,7 @@ export function bindHostLibrary() {
     else scheduleSearchRender();
   });
   $('#hl-search')?.addEventListener('keydown', (e) => {
+    if (isImeKeydown(e)) return;
     if (e.key !== 'Enter') return;
     e.preventDefault?.();
     flushSearchRender();

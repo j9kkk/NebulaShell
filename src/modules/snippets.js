@@ -5,6 +5,7 @@ const { $, api, askPrompt, closeModal, openModal, setModalDismissHandler, state,
 import { feedTrusted } from './terminal.js';
 import { icon } from '../shared/icons.js';
 import { parseSnippetVars, previewSnippetCmd, renderSnippetCmd } from '../shared/snippet-vars.js';
+import { isImeKeydown } from '../shared/ime.js';
 
 const MOTION_KEY = Symbol.for('nebula.motion');
 const isSurfaceOpen = (el) => {
@@ -68,6 +69,7 @@ export function bindSnippetSearch() {
     else scheduleSnippetSearch();
   });
   input.addEventListener('keydown', (e) => {
+    if (isImeKeydown(e)) return;
     if (e.key !== 'Enter') return;
     e.preventDefault?.();
     flushSnippetSearch();
