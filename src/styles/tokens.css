@@ -139,8 +139,11 @@
   --radius-lg: 12px;   /* 大浮层/侧面板:只有弹层用,控件不用 */
   --radius-pill: 999px;/* 胶囊:徽标、chip、开关轨道;圆形底也用它(会被钳成圆) */
   /* 字体规范:UI 界面走 --font-ui(无衬线),终端命令/代码/路径等机器文本一律 --font-mono,
-     各模块不得自行内联等宽栈(历史上有三种写法导致弹窗间字体不一致)。 */
-  --font-ui: -apple-system, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+     各模块不得自行内联等宽栈(历史上有三种写法导致弹窗间字体不一致)。
+     Windows 下 Segoe UI 必须排在 Microsoft YaHei UI / Microsoft YaHei 之前(英文/数字命中原生
+     ClearType Hinting 与真 600 Semibold,中文回退至与 Segoe UI 基线对齐的 YaHei UI),且严禁引入
+     前置 system-ui(lang="zh-CN" 下 Chromium 会直接解析为 YaHei UI 绕过 Segoe UI)。 */
+  --font-ui: -apple-system, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   /* 控件高度刻度:按钮默认 30px,小号/图标 26px(在各自类里覆盖)。
      这里给一个全局默认,让"非按钮但需与按钮等高"的元素

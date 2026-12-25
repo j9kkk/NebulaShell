@@ -27,6 +27,12 @@ function setCssVar(el, name, value) {
   else el.style[name] = value;
 }
 
+function setDataAttr(el, key, value) {
+  if (!el) return;
+  if (el.dataset) el.dataset[key] = value;
+  else el.setAttribute?.(`data-${key}`, value);
+}
+
 /// 检测系统「减弱动态效果」偏好（VM / 无 matchMedia 环境下安全返回 false）。
 export function prefersReducedMotion() {
   try {
@@ -167,7 +173,7 @@ function measureSegRect(groupEl, activeEl) {
   }
   const r = activeEl.getBoundingClientRect?.();
   const gr = groupEl.getBoundingClientRect?.();
-  if (r && gr) return { x: r.left - gr.left + (groupEl.scrollLeft || 0), w: r.width || w };
+  if (r && gr) return { x: Math.round(r.left - gr.left + (groupEl.scrollLeft || 0)), w: Math.round(r.width || w) };
   return { x: Number(activeEl.offsetLeft) || 0, w };
 }
 
@@ -181,6 +187,7 @@ function ensureSegThumb(groupEl, state) {
     thumb = doc.createElement('span');
     thumb.className = 'nb-seg-thumb';
     thumb.setAttribute?.('aria-hidden', 'true');
+    setDataAttr(thumb, 'visible', 'false');
     if (typeof groupEl.insertBefore === 'function' && groupEl.firstChild) groupEl.insertBefore(thumb, groupEl.firstChild);
     else groupEl.appendChild?.(thumb);
   }
@@ -254,6 +261,7 @@ export function syncSegmentedThumb(groupEl, activeEl) {
   const rect = activeEl ? measureSegRect(groupEl, activeEl) : { x: 0, w: 0 };
   if (rect.w <= 0) {
     setCssVar(thumb, '--seg-o', '0');
+    setDataAttr(thumb, 'visible', 'false');
     state.ready = false;
     groupEl.removeAttribute?.('data-seg');
     return thumb;
@@ -261,6 +269,7 @@ export function syncSegmentedThumb(groupEl, activeEl) {
   setCssVar(thumb, '--seg-x', `${rect.x}px`);
   setCssVar(thumb, '--seg-w', `${rect.w}px`);
   setCssVar(thumb, '--seg-o', '1');
+  setDataAttr(thumb, 'visible', 'true');
   if (!state.ready) {
     state.ready = true;
     const markReady = () => { state.raf = null; if (state.ready && state.activeEl) groupEl.setAttribute?.('data-seg', 'ready'); };

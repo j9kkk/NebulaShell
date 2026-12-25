@@ -58,7 +58,7 @@ function measureItem(container, item) {
   }
   const ir = item.getBoundingClientRect?.();
   const hr = container.getBoundingClientRect?.();
-  if (ir && hr) return { y: ir.top - hr.top + (container.scrollTop || 0), h: ir.height || item.offsetHeight || 0 };
+  if (ir && hr) return { y: Math.round(ir.top - hr.top + (container.scrollTop || 0)), h: Math.round(ir.height || item.offsetHeight || 0) };
   return { y: Number(item.offsetTop) || 0, h: Number(item.offsetHeight) || 0 };
 }
 
@@ -102,6 +102,7 @@ export function bindGlideHighlight(container, {
       layer.className = layerClass.includes('nb-glide-layer') ? layerClass : `nb-glide-layer ${layerClass}`;
       layer.setAttribute?.('aria-hidden', 'true');
       setData(layer, 'ready', 'false');
+      setData(layer, 'visible', 'false');
       if (insetX) setVar(layer, '--glide-x', `${insetX}px`);
       if (typeof container.insertBefore === 'function' && container.firstChild) container.insertBefore(layer, container.firstChild);
       else container.appendChild?.(layer);
@@ -124,7 +125,7 @@ export function bindGlideHighlight(container, {
     visible = false;
     lastItem = lastY = lastH = lastMode = null;
     pendingItem = pendingOpts = null;
-    if (attached(layer)) { setVar(layer, '--glide-o', '0'); setData(layer, 'ready', 'false'); }
+    if (attached(layer)) { setVar(layer, '--glide-o', '0'); setData(layer, 'ready', 'false'); setData(layer, 'visible', 'false'); }
   };
 
   const flushResize = () => {
@@ -183,15 +184,18 @@ export function bindGlideHighlight(container, {
       setVar(el, '--glide-y', `${y}px`); setVar(el, '--glide-h', `${h}px`);
       if (typeof requestAnimationFrame === 'function' && !opts.instant && !prefersReducedMotion()) {
         void el.offsetHeight;
+        setData(el, 'visible', 'true');
         setVar(el, '--glide-o', '1');
         visible = true;
         rafId = requestAnimationFrame(() => { rafId = null; if (!destroyed && visible && layer === el) setData(el, 'ready', 'true'); });
       } else {
+        setData(el, 'visible', 'true');
         setVar(el, '--glide-o', '1');
         visible = true;
         setData(el, 'ready', 'true');
       }
     } else {
+      setData(el, 'visible', 'true');
       setData(el, 'ready', 'true');
       setVar(el, '--glide-y', `${y}px`); setVar(el, '--glide-h', `${h}px`); setVar(el, '--glide-o', '1');
     }

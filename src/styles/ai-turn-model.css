@@ -479,7 +479,7 @@
      只锁这一个菜单;scope/mode 菜单走 .ai-model-menu 的内容宽度。 */
   width: 220px; max-width: calc(100vw - 16px);
 }
-#ai-model-menu-list { overflow-y: auto; min-height: 0; }
+#ai-model-menu-list { overflow-y: auto; min-height: 0; background: var(--panel); }
 .ai-model-menu-item {
   display: flex; align-items: center; gap: 6px; width: 100%;
   padding: 7px 10px; background: none; border: none; border-radius: var(--radius-sm);

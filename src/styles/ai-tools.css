@@ -51,6 +51,8 @@
 /* GFM 表格:AI 回复里的"报错-原因"对照常见,要能读;
    气泡只有 92% 宽,宽表横向滚动而不是撑破布局 */
 .md-table-wrap { margin: 6px 0; overflow-x: auto; }
+.ai-msg.assistant .md-table-wrap { background: var(--bg2); }
+.ai-msg.user .md-table-wrap { background: var(--ai-user-bubble); }
 /* 多机对比表：状态列（✓ 成功 / ⚠ 跳过）不折行，360px 下也不会折成「✓ 成/功」 */
 .md-table-wrap th.md-cell-status,
 .md-table-wrap td.md-cell-status { white-space: nowrap; }
@@ -92,7 +94,7 @@
   flex: none; width: 100%; box-sizing: border-box;
   min-height: 52px; max-height: 132px;
   padding: 8px 10px; overflow-y: auto;
-  background: none; border: none; border-radius: var(--radius-sm);
+  background: var(--bg2); border: none; border-radius: var(--radius-sm);
   color: var(--text); font: inherit; font-size: var(--fs-sm); line-height: 20px;
   white-space: pre-wrap; word-break: break-word;
 }
@@ -460,6 +462,7 @@
 /* 固定最大高度 180px 的单滚动视窗：折叠=锁 180px + 顶部 20px mask 渐隐（不依赖底色 token） */
 .ai-live-steps-viewport {
   margin-top: 3px; padding: 2px 2px 2px 0;
+  background: var(--panel);
   max-height: 180px; overflow-y: auto; overflow-x: hidden;
 }
 .ai-live-steps[data-overflow="true"][data-expanded="false"] .ai-live-steps-viewport {

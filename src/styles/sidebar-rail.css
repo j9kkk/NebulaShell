@@ -89,7 +89,7 @@
 .rp-sp { flex: 1; }
 .rp-head .btn { width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; border-radius: var(--radius-sm); }
 .rp-head .btn svg { width: 13px; height: 13px; }
-.rp-body { padding: 10px 10px 10px 12px; min-height: 0; flex: 1 1 auto; overflow: auto; display: flex; flex-direction: column; }
+.rp-body { padding: 10px 10px 10px 12px; min-height: 0; flex: 1 1 auto; overflow: auto; display: flex; flex-direction: column; background: var(--panel); }
 .rp-body::-webkit-scrollbar { width: 6px; }
 .rp-empty { padding: 26px 8px; text-align: center; color: var(--muted); font-size: var(--fs-xs); line-height: 1.7; }
 .rp-nm { font-size: var(--fs-xs); color: var(--text); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

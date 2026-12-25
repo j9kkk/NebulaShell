@@ -210,7 +210,10 @@ export function syncTabPill() {
     strip.style.setProperty('--pill-w', '0px');
     strip.style.setProperty('--pill-x', '0px');
     strip.style.setProperty('--pill-o', '0');
-    if (strip.dataset) delete strip.dataset.pill;
+    if (strip.dataset) {
+      delete strip.dataset.pill;
+      delete strip.dataset.pillVisible;
+    }
     return;
   }
   const x = typeof active.offsetLeft === 'number' ? active.offsetLeft : 0;
@@ -218,6 +221,7 @@ export function syncTabPill() {
   strip.style.setProperty('--pill-x', x + 'px');
   strip.style.setProperty('--pill-w', w + 'px');
   strip.style.setProperty('--pill-o', '1');
+  if (strip.dataset) strip.dataset.pillVisible = 'true';
   if (!wasReady && strip.dataset) {
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => {

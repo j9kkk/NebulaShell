@@ -298,6 +298,7 @@
 .settings-sec {
   min-width: 0; display: flex; flex-direction: column; min-height: 0;
   overflow-y: auto; overflow-x: hidden !important; scrollbar-width: thin;
+  background: var(--panel);
   /* 聚焦外圈(outline 2px + offset 2px)画在元素框外 4px 处,留内距防滚动容器边缘裁剪。
      底部不留内距:底栏自己用 padding-bottom 兜住按钮焦点环,它的不透明背景要一直
      铺到滚动口底边,否则底栏与容器之间会漏出 4px 滚进来的文字残影。 */

@@ -378,3 +378,6 @@ Windows 6px 圆角"这类参数化差异(圆角 999px 的胶囊是全平台一�
 **零视觉变化的证明**:对 33 个关键选择器 × 27 个计算属性,在 `platform-darwin` 与
 `platform-nonmacos` 两种构建下各拍一次计算样式快照,重排前后逐项对比 ——
 **差异 0 处 / 0 处**(两平台各 891 项)。
+
+**后续增量平台差异（全部归档于 `src/styles/platform-overrides.css`，仅作用于 `body.platform-nonmacos`）**：
+- Windows/Linux 字体清晰度与字重防跳档：因 Windows 微软雅黑仅含 `300/400/700` 字重（`>500` 直接跳 700 Bold 糊块），在 `body.platform-nonmacos` 下将侧栏普通主机名及侧栏/右栏 10–12px 中文控件（`.side-title .btn.small`、`.host-group-chip.active`、`.host-group-hd`、`.host-name`、`.rp-tab[aria-selected="true"]`、`.ai-subbar-toggle`、`.ai-drawer-group-title`、`.ai-drawer-row.active .ai-drawer-row-title`）收敛至 `font-weight: 500`，13px `.side-title-name` 与 `.host-item.active .host-name` 收敛至 `600`；并将分组小标题（`.host-group-hd`、`.ai-drawer-group-title`）与紧凑模式 IP（`#host-list.dense .host-sub .ip`）由 `var(--fs-2xs)`（10px）提至 `var(--fs-xs)`（11px）。`body.platform-darwin` 规则保持零改动。

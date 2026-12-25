@@ -153,6 +153,7 @@
   height: var(--glide-h);
   transform: translateY(var(--glide-y));
   opacity: var(--glide-o);
+  visibility: hidden;
   border-radius: var(--radius-sm);
   background: var(--glide-bg);
   pointer-events: none;
@@ -160,10 +161,15 @@
   transition:
     transform var(--dur-glide) var(--ease-glide),
     height var(--dur-glide) var(--ease-glide),
-    opacity var(--dur-1) var(--ease-out-expo);
+    opacity var(--dur-1) var(--ease-out-expo),
+    visibility 0s linear var(--dur-1);
 }
 .nb-glide-layer[data-ready="false"] {
-  transition: opacity var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-1) var(--ease-out-expo), visibility 0s linear var(--dur-1);
+}
+.nb-glide-layer[data-visible="true"] {
+  visibility: visible;
+  transition-delay: 0s;
 }
 .nb-glide-layer[data-mode="active"] {
   background: var(--glide-active-bg);
@@ -335,6 +341,9 @@
     width var(--dur-3) var(--ease-out-expo),
     opacity var(--dur-1) var(--ease-out-expo);
 }
+.nb-seg-thumb[data-visible="false"] {
+  visibility: hidden;
+}
 
 /* 共享交互原语（Phase 2 Wave 2A：小图标操作钮、Tier 2 交互行、键位徽章、增强 <details> 折展、#nb-tooltip 轻位移） */
 .nb-icon-act {
@@ -397,6 +406,6 @@
   transform: translateY(2px);
 }
 #nb-tooltip.show {
-  transform: translateY(0);
+  transform: none;
 }
 

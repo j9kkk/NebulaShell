@@ -68,6 +68,7 @@
 .pp-list {
   display: flex; flex-direction: column; gap: 6px; min-width: 0;
   flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  background: var(--panel);
   margin: 0 -2px; padding: 2px;
   max-height: min(46vh, 380px);
 }

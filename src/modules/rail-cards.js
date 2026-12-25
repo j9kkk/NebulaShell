@@ -37,7 +37,10 @@ export function syncRailPill() {
   const active = rail.querySelector('.rail-on');
   if (!active || active.hidden) {
     rail.style.setProperty('--rail-pill-o', '0');
-    delete rail.dataset.pill;
+    if (rail.dataset) {
+      delete rail.dataset.pill;
+      delete rail.dataset.pillVisible;
+    }
     return;
   }
   const railRect = rail.getBoundingClientRect();
@@ -49,6 +52,7 @@ export function syncRailPill() {
   rail.style.setProperty('--rail-pill-y', y + 'px');
   rail.style.setProperty('--rail-pill-h', h + 'px');
   rail.style.setProperty('--rail-pill-o', '1');
+  if (rail.dataset) rail.dataset.pillVisible = 'true';
   if (!wasReady && typeof requestAnimationFrame === 'function') {
     requestAnimationFrame(() => {
       if (rail.querySelector('.rail-on')) rail.dataset.pill = 'ready';

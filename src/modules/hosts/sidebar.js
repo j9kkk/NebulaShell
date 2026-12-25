@@ -468,7 +468,10 @@ export function syncHostIndicator() {
   const h = typeof active?.offsetHeight === 'number' ? active.offsetHeight : 0;
   if (!active || !(h > 0)) {
     list.style.setProperty('--ind-o', '0');
-    if (list.dataset) delete list.dataset.ind;
+    if (list.dataset) {
+      delete list.dataset.ind;
+      delete list.dataset.indVisible;
+    }
     return;
   }
   const y = (typeof active.offsetTop === 'number' ? active.offsetTop : 0) + 8;
@@ -477,6 +480,7 @@ export function syncHostIndicator() {
   list.style.setProperty('--ind-y', y + 'px');
   list.style.setProperty('--ind-h', barH + 'px');
   list.style.setProperty('--ind-o', '1');
+  if (list.dataset) list.dataset.indVisible = 'true';
   if (!wasReady && list.dataset) {
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => {

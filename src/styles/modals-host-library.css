@@ -30,6 +30,7 @@
 .hl-groups {
   width: 170px; flex: none; border-right: 1px solid var(--border-subtle);
   padding: 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px;
+  background: var(--panel);
 }
 /* 分组段标题 */
 .hlg-sec {
@@ -126,7 +127,7 @@
   background: var(--active-bg); color: var(--accent); font-weight: 600;
   border-color: var(--accent);
 }
-.hl-table-wrap { flex: 1; min-width: 0; overflow: auto; scrollbar-gutter: stable; display: flex; flex-direction: column; }
+.hl-table-wrap { flex: 1; min-width: 0; overflow: auto; scrollbar-gutter: stable; display: flex; flex-direction: column; background: var(--panel); }
 /* 数据槽位只放数据行(空/加载/错误态是表外的兄弟节点),因此行级装饰挂在 td 上是安全的。
    表格本身不参与拉伸(min-height:0 让长表正常溢出滚动),剩余高度归 .empty-state。 */
 .hl-table-wrap > .hl-table { flex: 0 0 auto; }

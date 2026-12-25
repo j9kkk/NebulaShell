@@ -212,7 +212,7 @@
 .ai-pick-reconnect-all:disabled { opacity: 0.6; cursor: progress; }
 
 /* 列表区：统一目录树（主机库原序，连接成功/失败都不重排） */
-.ai-pick-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 6px; display: flex; flex-direction: column; gap: 1px; }
+.ai-pick-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 6px; display: flex; flex-direction: column; gap: 1px; background: var(--panel); }
 .ai-pick-list.nb-glide-host > .nb-glide-layer { border-radius: var(--radius-sm); }
 .ai-pick-list.nb-glide-host .ai-pick-res-head,
 .ai-pick-list.nb-glide-host .ai-pick-dir,

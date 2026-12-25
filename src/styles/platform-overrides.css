@@ -3,10 +3,12 @@
    其余规则一律写"平台无关的基准值",跨平台差异在这里覆盖 —— 这样
    「这个平台到底哪里不一样」永远只有一处答案,review 和排查都不用全文件搜。
 
-   现状(均集中在标题栏,都是结构差异而非尺寸微调):
+   现状:
    - macOS:原生红绿灯(不进 DOM 布局流,靠 padding-left 让位) + 隐藏菜单栏与窗口按钮
-   - Windows/Linux:隐藏红绿灯,显示菜单栏与原生风格窗口按钮(撑满行高、直角)
-   新增平台差异请补在这里,并同步 docs/ui-layout-contract.md §二 的平台差异清单。
+   - Windows/Linux:隐藏红绿灯,显示菜单栏与原生风格窗口按钮(撑满行高、直角),
+     以及非 macOS 下侧栏/右栏小字号字重防跳档(微软雅黑仅含 300/400/700,>500 跳 Bold 糊块)
+     与紧凑模式 10px→11px(--fs-xs) 清晰度调优。
+   新增平台差异请补在这里,并同步 docs/ui-layout-contract.md §二/§十 的平台差异清单。
    守门:scripts/lint-css-contract.mjs 的 platform-section 规则会报本段之外的平台选择器。 */
 body.platform-nonmacos .tb-traffic { display: none; }
 body.platform-nonmacos .tb-mac { display: none; }
@@ -17,4 +19,20 @@ body.platform-darwin #titlebar { padding-left: 0; }
 body.platform-darwin.is-fullscreen #titlebar { padding-left: 10px; }
 /* 红绿灯排到最左;标题栏右侧只剩窗口按钮(Windows/Linux 的 #win-controls) */
 body.platform-darwin .tb-traffic { order: -2; }
+
+/* Windows/Linux 字重与紧凑字号清晰度调优(macOS 零改动):
+   - 常规主机名与 10–12px 中文控件压至 500(Windows 雅黑/Segoe UI 回落清晰 400 Regular,Linux 保留 500 Medium)
+   - 13px 侧栏标题与激活主机名收敛至 600(Windows 英文命中真 Segoe UI Semibold,避免 650 跳 700)
+   - 分组小标题与紧凑模式 IP 由 10px(--fs-2xs) 提至 11px(--fs-xs),改善 1× DPI 清晰度 */
+body.platform-nonmacos .side-title-name { font-weight: 600; }
+body.platform-nonmacos .side-title .btn.small { font-weight: 500; }
+body.platform-nonmacos .host-group-chip.active { font-weight: 500; }
+body.platform-nonmacos .host-group-hd { font-size: var(--fs-xs); font-weight: 500; }
+body.platform-nonmacos .host-name { font-weight: 500; }
+body.platform-nonmacos .host-item.active .host-name { font-weight: 600; }
+body.platform-nonmacos #host-list.dense .host-sub .ip { font-size: var(--fs-xs); }
+body.platform-nonmacos .rp-tab[aria-selected="true"] { font-weight: 500; }
+body.platform-nonmacos .ai-subbar-toggle { font-weight: 500; }
+body.platform-nonmacos .ai-drawer-group-title { font-size: var(--fs-xs); font-weight: 500; }
+body.platform-nonmacos .ai-drawer-row.active .ai-drawer-row-title { font-weight: 500; }
 
