@@ -24,8 +24,157 @@ const isSurfaceOpen = (el) => {
 /// 编辑在行内原地把名称/命令文本换成
 /// 输入框(单行,与展示行同构),同一时间只允许一行处于编辑态:
 /// inputs 只存在于 DOM,开始另一行的编辑即丢弃未保存的修改。
-let editingSnippet = null;
+/// 当前进行中的行内编辑会话(绑定稳定运行时 entryId 与实时草稿):
+/// - entryId: 仅存在于前端内存的单调递增条目 ID(绝不写入后端 payload),跨重排/增删精确定位;
+/// - draft: { name, cmd, parameterized } 实时跟踪用户输入草稿;
+/// - saving: 本次编辑提交是否正在排队/写盘;
+/// 只有用户主动取消(Esc/✕)、该 entryId 被成功删除、或本次编辑请求自身提交成功时才置 null。
+let editingSession = null;
 let snippetGlide = null;
+/// 权威已提交常用命令基线与并行运行时 ID:一旦本模块完成过一次成功提交,就以此为真源,
+/// 防御其他设置请求(终端/AI 等)的迟到完整响应把 state.settings.snippets 回退到旧快照。
+let committedSnippets = null;
+let committedIds = [];
+let committedVersion = 0;
+let nextSnippetId = 1;
+const uncommittedSnippetIds = new WeakMap();
+/// 串行保存队列:新增、行内编辑、删除统一排队执行。
+/// 每个操作轮到自己时读取最新权威已提交列表与 entryId,构造目标数组并写盘;
+/// 仅在 IPC 成功后更新权威基线、state.settings 与 UI,避免并发新增丢数据或失败回滚覆盖并发结果。
+let snippetSaveQueue = Promise.resolve();
+
+function cloneSnippets(list) {
+  return (Array.isArray(list) ? list : []).map((x) => ({ ...x }));
+}
+
+function idOfUncommittedSnippet(obj) {
+  if (!obj || typeof obj !== 'object') return nextSnippetId++;
+  let id = uncommittedSnippetIds.get(obj);
+  if (id == null) {
+    id = nextSnippetId++;
+    uncommittedSnippetIds.set(obj, id);
+  }
+  return id;
+}
+
+function currentSnippetRows() {
+  if (committedVersion > 0 && Array.isArray(committedSnippets)) {
+    return { list: committedSnippets, ids: committedIds };
+  }
+  const list = (state.settings && Array.isArray(state.settings.snippets)) ? state.settings.snippets : [];
+  return { list, ids: list.map((s) => idOfUncommittedSnippet(s)) };
+}
+
+function currentSnippetsList() {
+  return currentSnippetRows().list;
+}
+
+// 与 Rust str::trim()（Unicode White_Space，含 U+0085 NEL）及 .chars().take(N) 严格对齐
+const RUST_WS_EDGE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+function rustTrim(value) {
+  return typeof value === 'string' ? value.replace(RUST_WS_EDGE, '') : '';
+}
+
+function takeChars(str, max) {
+  return Array.from(str).slice(0, max).join('');
+}
+
+function isValidSnippet(item) {
+  return rustTrim(item?.name).length > 0;
+}
+
+/// 预测发送项经 Rust settings.rs:377 管线（先 trim 再 chars().take(N)，绝不二次 trim）后的精确键。
+function submittedAlignKey(item) {
+  const name = takeChars(rustTrim(item?.name), 50);
+  const cmd = takeChars(typeof item?.cmd === 'string' ? item.cmd : '', 2000);
+  const p = typeof item?.parameterized === 'boolean' ? String(item.parameterized) : '';
+  return `${name}\u0000${cmd}\u0000${p}`;
+}
+
+/// 后端已返回项的原始字段键（原样取值，绝不再做二次 trim 或二次截断）。
+function savedAlignKey(item) {
+  const name = typeof item?.name === 'string' ? item.name : '';
+  const cmd = typeof item?.cmd === 'string' ? item.cmd : '';
+  const p = typeof item?.parameterized === 'boolean' ? String(item.parameterized) : '';
+  return `${name}\u0000${cmd}\u0000${p}`;
+}
+
+function filterValidSnippetsWithIds(list, ids) {
+  const nextIds = [];
+  const next = list.filter((item, i) => {
+    if (!isValidSnippet(item)) return false;
+    nextIds.push(Array.isArray(ids) && ids[i] != null ? ids[i] : nextSnippetId++);
+    return true;
+  });
+  return { next, nextIds };
+}
+
+function alignCommittedIds(nextList, submittedList, submittedIds) {
+  const subList = Array.isArray(submittedList) ? submittedList : [];
+  const subIds = Array.isArray(submittedIds) ? submittedIds : [];
+  const expectedKeys = subList.map((item) => submittedAlignKey(item));
+  const rawSubKeys = subList.map((item) => savedAlignKey(item));
+  const savedKeys = nextList.map((item) => savedAlignKey(item));
+  if (
+    nextList.length === subList.length
+    && nextList.length === subIds.length
+    && savedKeys.every((key, i) => key === expectedKeys[i] || key === rawSubKeys[i])
+  ) {
+    return subIds.slice();
+  }
+  // 若后端裁剪了条目，按顺序贪心以 Rust 规范化预期键（优先）或原样键对齐 ID，绝不对响应项二次 trim。
+  const used = new Array(subList.length).fill(false);
+  return savedKeys.map((key) => {
+    for (let j = 0; j < expectedKeys.length; j += 1) {
+      if (!used[j] && expectedKeys[j] === key) {
+        used[j] = true;
+        return subIds[j] != null ? subIds[j] : nextSnippetId++;
+      }
+    }
+    for (let j = 0; j < rawSubKeys.length; j += 1) {
+      if (!used[j] && rawSubKeys[j] === key) {
+        used[j] = true;
+        return subIds[j] != null ? subIds[j] : nextSnippetId++;
+      }
+    }
+    return nextSnippetId++;
+  });
+}
+
+function commitSnippetsBaseline(savedSettings, submittedList, submittedIds) {
+  const nextList = cloneSnippets(Array.isArray(savedSettings?.snippets) ? savedSettings.snippets : submittedList);
+  committedSnippets = nextList;
+  committedIds = alignCommittedIds(nextList, submittedList, submittedIds);
+  committedVersion += 1;
+  const cur = (state.settings && typeof state.settings === 'object') ? state.settings : {};
+  state.settings = { ...cur, snippets: cloneSnippets(nextList) };
+}
+
+function enqueueSnippetMutation(buildNext, { rerenderOnError = true } = {}) {
+  const run = async () => {
+    const { list, ids } = currentSnippetRows();
+    const current = cloneSnippets(list);
+    const currentIds = ids.slice();
+    const outcome = buildNext(current, currentIds);
+    if (!outcome || outcome.cancel) return { ok: false, cancelled: true, result: outcome?.result };
+    const filtered = filterValidSnippetsWithIds(outcome.next, outcome.nextIds);
+    try {
+      const saved = await api('settings:save', { snippets: filtered.next });
+      commitSnippetsBaseline(saved, filtered.next, filtered.nextIds);
+      if (outcome.onSuccess) outcome.onSuccess();
+      renderSnippets();
+      return { ok: true, result: outcome.result };
+    } catch (e) {
+      if (rerenderOnError) renderSnippets();
+      toast('保存失败:' + (e?.message || '未知错误'), 'error');
+      return { ok: false, error: e };
+    }
+  };
+  const task = snippetSaveQueue.then(run, run);
+  snippetSaveQueue = task.catch(() => {});
+  return task;
+}
 
 function ensureSnippetGlide(list = $('#snippet-list')) {
   if (!list || typeof core.bindGlideHighlight !== 'function') return null;
@@ -100,9 +249,20 @@ export function snippetVarsFor(snippet) {
 /// 删除一条常用命令:始终从完整数组 state.settings.snippets 过滤,不能从搜索
 /// 过滤后的子集过滤(否则搜索态下删除一条会把未匹配的其他命令一并抹掉)。
 export function removeSnippet(snippet) {
-  const all = (state.settings && state.settings.snippets) || [];
-  state.settings.snippets = all.filter((x) => x !== snippet);
-  return state.settings.snippets;
+  const { list: all, ids } = currentSnippetRows();
+  const next = [];
+  const nextIds = [];
+  for (let i = 0; i < all.length; i += 1) {
+    if (all[i] === snippet) continue;
+    next.push(all[i]);
+    nextIds.push(ids[i]);
+  }
+  if (committedVersion > 0) {
+    committedSnippets = cloneSnippets(next);
+    committedIds = nextIds;
+  }
+  if (state.settings) state.settings.snippets = next;
+  return next;
 }
 
 /// 收藏自命令历史时的默认名称:全文截 16 字符(超出加 …),用户可用 ✏ 改名。
@@ -114,7 +274,7 @@ export function snippetNameFor(cmd) {
 /// 命令是否已在常用命令中(历史页签 ★ 的点亮态依据)。
 export function isSnippetCmd(cmd) {
   const t = String(cmd).trim();
-  return (state.settings?.snippets || []).some((s) => s.cmd === t);
+  return currentSnippetsList().some((s) => s.cmd === t);
 }
 
 /// 从命令历史一键收藏(见 tools.js renderHistory 的 ★):先弹名称输入框,确认后
@@ -123,7 +283,7 @@ export function isSnippetCmd(cmd) {
 export async function addSnippetFromCmd(cmd) {
   const t = String(cmd).trim();
   if (!t) return false;
-  const items = state.settings.snippets || [];
+  const items = currentSnippetsList();
   if (items.some((s) => s.cmd === t)) { toast('该命令已在常用命令中', 'info'); return false; }
   const base = snippetNameFor(t);
   // 弹窗里放命令原文(超长截断)让用户确认存的是什么;名称沿用编辑态的 50 字上限
@@ -142,12 +302,24 @@ export async function addSnippetFromCmd(cmd) {
     },
   });
   if (raw == null) return false;
-  let name = raw.trim();
-  for (let n = 2; items.some((s) => s.name === name); n++) name = `${name}(${n})`;
-  items.push({ name, cmd: t.slice(0, 2000), parameterized: false });
-  state.settings.snippets = items;
-  await saveSnippets();
-  toast(`已加入常用命令：${name}`, 'success');
+  const requestedName = raw.trim();
+  const cmdText = t.slice(0, 2000);
+  const res = await enqueueSnippetMutation((current, currentIds) => {
+    if (current.some((s) => s.cmd === t)) return { cancel: true, result: 'dup' };
+    let name = requestedName;
+    for (let n = 2; current.some((s) => s.name === name); n++) name = `${requestedName}(${n})`;
+    return {
+      next: [...current, { name, cmd: cmdText, parameterized: false }],
+      nextIds: [...currentIds, nextSnippetId++],
+      result: name,
+    };
+  });
+  if (res.cancelled && res.result === 'dup') {
+    toast('该命令已在常用命令中', 'info');
+    return false;
+  }
+  if (!res.ok) return false;
+  toast(`已加入常用命令：${res.result}`, 'success');
   return true;
 }
 
@@ -210,25 +382,31 @@ export function renderSnippets() {
   if (!list) return;
   snippetGlide?.hide();
   list.innerHTML = '';
-  const all = (state.settings && state.settings.snippets) || [];
+  const { list: all, ids } = currentSnippetRows();
   // 过滤词留在输入框里(弹窗或页签切换不丢);名称、命令都做不区分大小写的子串匹配。
   const kw = ($('#snippet-search')?.value || '').trim().toLowerCase();
-  const items = kw ? all.filter((s) => `${s.name || ''}\n${s.cmd || ''}`.toLowerCase().includes(kw)) : all;
+  const indexed = [];
+  for (let allIdx = 0; allIdx < all.length; allIdx += 1) {
+    const s = all[allIdx];
+    if (!kw || `${s.name || ''}\n${s.cmd || ''}`.toLowerCase().includes(kw)) {
+      indexed.push({ s, entryId: ids[allIdx] });
+    }
+  }
   if (!all.length) {
     list.innerHTML = '<div class="file-empty">还没有常用命令，在下方添加或从命令历史收藏</div>';
     ensureSnippetGlide(list)?.hide();
     return;
   }
-  if (!items.length) {
+  if (!indexed.length) {
     list.innerHTML = '<div class="file-empty">没有匹配的常用命令，换个关键词试试。</div>';
     ensureSnippetGlide(list)?.hide();
     return;
   }
-  for (const s of items) {
+  for (const { s, entryId } of indexed) {
     const row = document.createElement('div');
-    if (editingSnippet === s) {
+    if (editingSession && editingSession.entryId === entryId) {
       row.className = 'snippet-row editing';
-      renderSnippetEditor(row, s);
+      renderSnippetEditor(row, s, editingSession);
     } else {
       const vars = snippetVarsFor(s);
       row.className = 'snippet-row';
@@ -252,14 +430,33 @@ export function renderSnippets() {
         await runSnippetCommand(s, { execute: true });
       });
       row.querySelector('.s-edit').addEventListener('click', () => {
-        editingSnippet = s;
+        editingSession = {
+          entryId,
+          draft: { name: s.name, cmd: s.cmd, parameterized: snippetIsParameterized(s) },
+          saving: false,
+          saveBtn: null,
+        };
         renderSnippets();
       });
       row.querySelector('.s-del').addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (editingSnippet === s) editingSnippet = null;
-        removeSnippet(s);
-        await saveSnippets();
+        await enqueueSnippetMutation((current, currentIds) => {
+          const deletedIdx = currentIds.indexOf(entryId);
+          if (deletedIdx < 0) return { cancel: true };
+          const next = current.slice();
+          next.splice(deletedIdx, 1);
+          const nextIds = currentIds.slice();
+          nextIds.splice(deletedIdx, 1);
+          return {
+            next,
+            nextIds,
+            onSuccess: () => {
+              if (editingSession && editingSession.entryId === entryId) {
+                editingSession = null;
+              }
+            },
+          };
+        });
       });
     }
     list.appendChild(row);
@@ -270,7 +467,7 @@ export function renderSnippets() {
 /// 行内编辑态:输入框原地替换名称/命令文本(单行,与展示行同构),输入框为空时
 /// 显示占位提示。编辑态只保留保存/取消两个按钮(▶/✏/🗑 不在)。
 /// Enter 保存、Esc 取消(preventDefault 挡住右侧栏根节点的 Esc 处理器)。
-function renderSnippetEditor(row, s) {
+function renderSnippetEditor(row, s, session) {
   row.innerHTML = `<input class="s-edit-name" type="text" maxlength="50" placeholder="请输入名称" aria-label="命令名称" />`
     + `<input class="s-edit-cmd" type="text" maxlength="2000" placeholder="命令内容，例如：df -h" aria-label="命令内容" />`
     + `<label class="s-param-toggle" title="启用参数模板：执行前按 {{变量:默认值}} 询问参数"><input class="s-edit-param" type="checkbox" aria-label="启用参数模板" /><span>{{}}</span></label>`
@@ -279,54 +476,98 @@ function renderSnippetEditor(row, s) {
   const nameInput = row.querySelector('.s-edit-name');
   const cmdInput = row.querySelector('.s-edit-cmd');
   const paramInput = row.querySelector('.s-edit-param');
-  nameInput.value = s.name;
-  cmdInput.value = s.cmd;
-  paramInput.checked = snippetIsParameterized(s);
-  const close = () => { editingSnippet = null; renderSnippets(); };
-  const save = async () => {
-    const name = nameInput.value.trim();
-    const cmd = cmdInput.value.trim();
-    if (!name || !cmd) return toast('请填写名称和命令', 'error');
-    s.name = name;
-    s.cmd = cmd;
-    // 显式开/关都落布尔;纯命令关着时省略字段(与存量旧数据一致,推断结果同样是 false)。
-    if (paramInput.checked) s.parameterized = true;
-    else if (parseSnippetVars(cmd).length) s.parameterized = false;
-    else delete s.parameterized;
-    close();
-    await saveSnippets();
+  const saveBtn = row.querySelector('.s-save');
+  session.saveBtn = saveBtn;
+  nameInput.value = session.draft.name;
+  cmdInput.value = session.draft.cmd;
+  paramInput.checked = !!session.draft.parameterized;
+  if (saveBtn) saveBtn.disabled = !!session.saving;
+  const syncDraft = () => {
+    session.draft.name = nameInput.value;
+    session.draft.cmd = cmdInput.value;
+    session.draft.parameterized = !!paramInput.checked;
   };
-  row.querySelector('.s-save').addEventListener('click', save);
+  nameInput.addEventListener('input', syncDraft);
+  cmdInput.addEventListener('input', syncDraft);
+  paramInput.addEventListener('change', syncDraft);
+  const close = () => {
+    if (editingSession === session) editingSession = null;
+    renderSnippets();
+  };
+  const save = async () => {
+    if (session.saving) return false;
+    syncDraft();
+    const name = session.draft.name.trim();
+    const cmd = session.draft.cmd.trim();
+    if (!name || !cmd) { toast('请填写名称和命令', 'error'); return false; }
+    session.saving = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const res = await enqueueSnippetMutation((current, currentIds) => {
+        const idx = currentIds.indexOf(session.entryId);
+        if (idx < 0) return { cancel: true };
+        const updated = { ...current[idx], name, cmd };
+        // 显式开/关都落布尔;纯命令关着时省略字段(与存量旧数据一致,推断结果同样是 false)。
+        if (session.draft.parameterized) updated.parameterized = true;
+        else if (parseSnippetVars(cmd).length) updated.parameterized = false;
+        else delete updated.parameterized;
+        const next = current.slice();
+        next[idx] = updated;
+        return {
+          next,
+          nextIds: currentIds,
+          onSuccess: () => {
+            if (editingSession === session) editingSession = null;
+          },
+        };
+      }, { rerenderOnError: false });
+      return res.ok;
+    } finally {
+      session.saving = false;
+      if (saveBtn) saveBtn.disabled = false;
+      if (session.saveBtn) session.saveBtn.disabled = false;
+    }
+  };
+  saveBtn.addEventListener('click', save);
   row.querySelector('.s-cancel').addEventListener('click', close);
   for (const input of [nameInput, cmdInput]) {
     input.addEventListener('keydown', (event) => {
       if (event.isComposing || event.defaultPrevented) return;
-      if (event.key === 'Enter') { event.preventDefault(); save(); }
-      else if (event.key === 'Escape') { event.preventDefault(); close(); }
+      if (event.key === 'Enter') { event.preventDefault(); return save(); }
+      if (event.key === 'Escape') { event.preventDefault(); close(); }
     });
   }
   nameInput.focus();
   nameInput.select();
 }
 
-export async function saveSnippets() {
-  state.settings = await api('settings:save', { snippets: state.settings.snippets });
-  renderSnippets();
+export async function saveSnippets(nextSnippets) {
+  const res = await enqueueSnippetMutation((current, currentIds) => {
+    if (nextSnippets === undefined) return { next: current, nextIds: currentIds };
+    const next = cloneSnippets(nextSnippets);
+    return { next, nextIds: next.map((_, i) => currentIds[i] ?? nextSnippetId++) };
+  });
+  return res.ok;
 }
 
 export async function addSnippet() {
-  const name = $('#snippet-name').value.trim();
-  const cmd = $('#snippet-cmd').value.trim();
+  const nameInput = $('#snippet-name');
+  const cmdInput = $('#snippet-cmd');
+  const name = nameInput.value.trim();
+  const cmd = cmdInput.value.trim();
   if (!name || !cmd) return toast('请填写名称和命令', 'error');
   const paramToggle = $('#snippet-param-toggle');
   const parameterized = !!paramToggle?.checked;
-  const items = (state.settings && state.settings.snippets) || [];
-  items.push({ name, cmd, parameterized });
-  state.settings.snippets = items;
-  $('#snippet-name').value = '';
-  $('#snippet-cmd').value = '';
-  if (paramToggle) paramToggle.checked = false;
-  await saveSnippets();
+  const res = await enqueueSnippetMutation((current, currentIds) => ({
+    next: [...current, { name, cmd, parameterized }],
+    nextIds: [...currentIds, nextSnippetId++],
+  }));
+  if (!res.ok) return;
+  if (nameInput.value.trim() === name && cmdInput.value.trim() === cmd) {
+    nameInput.value = '';
+    cmdInput.value = '';
+    if (paramToggle) paramToggle.checked = false;
+  }
 }
 
 /* ---------------- 常用命令的变量填参 ---------------- */

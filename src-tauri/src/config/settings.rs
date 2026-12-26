@@ -92,71 +92,80 @@ impl Store {
             "aliyun" => "aliyun",
             _ => "tencent",
         };
-        let mut data = self.data.lock().unwrap();
-        let accounts = data["settings"]["cloudAccounts"]
-            .as_array_mut()
-            .ok_or("云账号存储损坏")?;
-        let existing = if id.is_empty() {
-            None
-        } else {
-            accounts.iter().position(|a| a["id"] == json!(id))
-        };
-        match existing {
-            Some(i) => {
-                // 换厂商时必须重输 Secret:留空会沿用上一家的密钥,但那把密钥
-                // 对新厂商必然无效(签名算法与凭据体系都不同),静默保留只会
-                // 让"保存成功"变成下一次拉取的鉴权失败。
-                if secret.is_empty() && accounts[i]["vendor"] != json!(v) {
-                    return Err("更换厂商需重新填写 Secret".into());
+        self.commit(|data| {
+            let accounts = data["settings"]["cloudAccounts"]
+                .as_array_mut()
+                .ok_or("云账号存储损坏")?;
+            let existing = if id.is_empty() {
+                None
+            } else {
+                accounts.iter().position(|a| a["id"] == json!(id))
+            };
+            let result = match existing {
+                Some(i) => {
+                    // 换厂商时必须重输 Secret:留空会沿用上一家的密钥,但那把密钥
+                    // 对新厂商必然无效(签名算法与凭据体系都不同),静默保留只会
+                    // 让"保存成功"变成下一次拉取的鉴权失败。
+                    if secret.is_empty() && accounts[i]["vendor"] != json!(v) {
+                        return Err("更换厂商需重新填写 Secret".into());
+                    }
+                    accounts[i]["label"] = json!(label.chars().take(50).collect::<String>());
+                    accounts[i]["vendor"] = json!(v);
+                    accounts[i]["keyId"] = json!(key_id.trim());
+                    accounts[i]["endpoint"] = json!(endpoint.trim());
+                    if !secret.is_empty() {
+                        accounts[i]["secretEnc"] = json!(self.enc(secret)?);
+                    }
+                    json!({ "id": accounts[i]["id"] })
                 }
-                accounts[i]["label"] = json!(label.chars().take(50).collect::<String>());
-                accounts[i]["vendor"] = json!(v);
-                accounts[i]["keyId"] = json!(key_id.trim());
-                accounts[i]["endpoint"] = json!(endpoint.trim());
-                if !secret.is_empty() {
-                    accounts[i]["secretEnc"] = json!(self.enc(secret, "cloudAccounts.secret"));
+                None => {
+                    if secret.is_empty() {
+                        return Err("请填写 Secret".into());
+                    }
+                    let new_id = uuid::Uuid::new_v4().to_string();
+                    let secret_enc = self.enc(secret)?;
+                    accounts.push(json!({
+                        "id": new_id,
+                        "label": label.chars().take(50).collect::<String>(),
+                        "vendor": v,
+                        "keyId": key_id.trim(),
+                        "secretEnc": secret_enc,
+                        "endpoint": endpoint.trim(),
+                    }));
+                    json!({ "id": new_id })
                 }
-                Ok(json!({ "id": accounts[i]["id"] }))
-            }
-            None => {
-                if secret.is_empty() {
-                    return Err("请填写 Secret".into());
-                }
-                let new_id = uuid::Uuid::new_v4().to_string();
-                accounts.push(json!({
-                    "id": new_id,
-                    "label": label.chars().take(50).collect::<String>(),
-                    "vendor": v,
-                    "keyId": key_id.trim(),
-                    "secretEnc": self.enc(secret, "cloudAccounts.secret"),
-                    "endpoint": endpoint.trim(),
-                }));
-                Ok(json!({ "id": new_id }))
-            }
-        }
+            };
+            Ok((result, true))
+        })
     }
 
     pub fn delete_cloud_account(&self, id: &str) -> Result<i64, String> {
-        let mut data = self.data.lock().unwrap();
-        let accounts = data["settings"]["cloudAccounts"]
-            .as_array_mut()
-            .ok_or("云账号存储损坏")?;
-        let before = accounts.len();
-        accounts.retain(|a| a["id"] != json!(id));
-        let removed = (before - accounts.len()) as i64;
-        if removed > 0 {
-            // P2: 清理主机对已删除账号的绑定引用，避免换号重新导入时因旧 accountId 导致实例被当成不同机器而重复创建
-            if let Some(hosts) = data["hosts"].as_array_mut() {
-                for h in hosts.iter_mut() {
-                    if let Some(cloud) = h.get_mut("cloud") {
-                        if cloud.get("accountId").and_then(|v| v.as_str()) == Some(id) {
-                            cloud["accountId"] = json!(null);
+        self.commit(|data| {
+            let accounts = data["settings"]["cloudAccounts"]
+                .as_array_mut()
+                .ok_or("云账号存储损坏")?;
+            let before = accounts.len();
+            accounts.retain(|a| a["id"] != json!(id));
+            let removed = (before - accounts.len()) as i64;
+            if removed > 0 {
+                // P2: 清理主机对已删除账号的绑定引用，避免换号重新导入时因旧 accountId 导致实例被当成不同机器而重复创建
+                if let Some(hosts) = data["hosts"].as_array_mut() {
+                    for h in hosts.iter_mut() {
+                        if let Some(cloud) = h.get_mut("cloud") {
+                            if cloud
+                                .get("accountId")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                == Some(id)
+                            {
+                                cloud["accountId"] = json!(null);
+                            }
                         }
                     }
                 }
             }
-        }
-        Ok(removed)
+            Ok((removed, removed > 0))
+        })
     }
 
     /// 取某账号的明文凭据(仅后端内部使用,不经过 IPC 返回)
@@ -171,9 +180,12 @@ impl Store {
             .iter()
             .find(|a| a["id"] == json!(id))
             .ok_or_else(|| "云账号不存在".to_string())?;
+        let secret = self
+            .dec_checked(a["secretEnc"].as_str().unwrap_or(""))?
+            .unwrap_or_default();
         Ok((
             a["keyId"].as_str().unwrap_or("").to_string(),
-            self.dec(a["secretEnc"].as_str().unwrap_or("")),
+            secret,
             a["endpoint"].as_str().unwrap_or("").to_string(),
             a["vendor"].as_str().unwrap_or("tencent").to_string(),
         ))
@@ -365,8 +377,8 @@ impl Store {
     pub fn save_settings(&self, patch: &Value) -> Result<Value, String> {
         let session_log = Self::sanitize_session_log_patch(patch)?;
         let keybindings = Self::sanitize_keybindings_patch(patch);
-        let mut data = self.data.lock().unwrap();
-        if let Some(snips) = patch["snippets"].as_array() {
+        self.commit(|data| {
+            if let Some(snips) = patch["snippets"].as_array() {
             let cleaned: Vec<Value> = snips
                 .iter()
                 .filter(|s| !s["name"].as_str().unwrap_or("").trim().is_empty())
@@ -565,12 +577,12 @@ impl Store {
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                 {
-                    out["apiKeyEnc"] = json!(self.enc(plain, "settings.ai.apiKey"));
+                    out["apiKeyEnc"] = json!(self.enc(plain)?);
                 }
             }
         }
-        drop(data);
-        self.save().ok();
+            Ok(((), true))
+        })?;
         Ok(self.get_settings())
     }
 }

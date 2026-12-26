@@ -88,6 +88,37 @@ impl SshService {
         }
     }
 
+    /// 按连接代次条件失效 SFTP 缓存的语义别名（供变更操作在通道异常时只清理原代次通道）。
+    pub async fn forget_sftp_if_epoch(&self, session_id: &str, epoch: u64) {
+        self.forget_sftp_for(session_id, epoch).await;
+    }
+
+    /// 仅当缓存条目仍属于 `epoch` 且指向同一个 `SftpSession` 实例（`Arc::ptr_eq`）时移除并关闭。
+    /// 防止同连接代次内其他请求已重建新 SFTP 通道后，旧请求的迟到超时/报错误删新通道。
+    pub async fn forget_sftp_if_match(
+        &self,
+        session_id: &str,
+        epoch: u64,
+        target: &Arc<russh_sftp::client::SftpSession>,
+    ) {
+        let removed = {
+            let mut cache = self.sftp_sessions.lock().await;
+            match cache.get(session_id) {
+                Some((cached_epoch, cached_sftp))
+                    if *cached_epoch == epoch && Arc::ptr_eq(cached_sftp, target) =>
+                {
+                    let sftp = cached_sftp.clone();
+                    cache.remove(session_id);
+                    Some(sftp)
+                }
+                _ => None,
+            }
+        };
+        if let Some(sftp) = removed {
+            let _ = tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, sftp.close()).await;
+        }
+    }
+
     /// 丢弃指定会话的 SFTP 缓存,但只当它仍属于 `epoch` 这一代时。
     ///
     /// 代次校验不能省:回收旧会话与新一代建连/预热可以并发,无条件 remove 会把
@@ -165,11 +196,11 @@ impl SshService {
             .map(|s| s.epoch)
     }
 
-    /// 命中且代次仍一致的缓存通道;不一致(被重连/替换)视为未命中。
-    pub(crate) async fn cached_sftp(
+    /// 命中且代次仍一致的缓存通道及其连接代次;不一致(被重连/替换)视为未命中。
+    pub(crate) async fn cached_sftp_with_epoch(
         &self,
         session_id: &str,
-    ) -> Option<Arc<russh_sftp::client::SftpSession>> {
+    ) -> Option<(u64, Arc<russh_sftp::client::SftpSession>)> {
         // 统一锁顺序:先 `sessions` 后 `sftp_sessions`(与 open_sftp 的入缓存路径
         // 和 disconnect 一致),绝不能用 join! 同时拿两把锁 —— 两处顺序相反会 AB-BA 死锁。
         let sessions = self.sessions.lock().await;
@@ -179,10 +210,29 @@ impl SshService {
             .map(|s| s.epoch)?;
         let cache = self.sftp_sessions.lock().await;
         let (epoch, s) = cache.get(session_id)?;
-        (current == *epoch).then(|| s.clone())
+        (current == *epoch).then(|| (current, s.clone()))
+    }
+
+    /// 命中且代次仍一致的缓存通道;不一致(被重连/替换)视为未命中（供单测断言使用）。
+    #[cfg(test)]
+    pub(crate) async fn cached_sftp(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<russh_sftp::client::SftpSession>> {
+        self.cached_sftp_with_epoch(session_id)
+            .await
+            .map(|(_, s)| s)
     }
 
     /// 取该会话的 SFTP 通道(优先复用缓存)。
+    pub async fn open_sftp(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<russh_sftp::client::SftpSession>, String> {
+        self.open_sftp_with_epoch(session_id).await.map(|(_, s)| s)
+    }
+
+    /// 取该会话的 SFTP 通道及其绑定的连接代次 `epoch`（优先复用缓存）。
     ///
     /// 旧实现每次调用都新开通道 + 子系统协商;文件面板的每次列目录/上传/下载
     /// 都走这里,按 sessionId 复用可省掉反复协商的往返与通道开销。
@@ -195,12 +245,35 @@ impl SshService {
     /// 服务端卡在任一步时不能让文件面板永远转圈;超时按「迟到确认会在服务端留下
     /// 无主通道」处理 —— 已拿到的通道显式关,握手阶段的通道由 stream 持有,
     /// 只能结束本代 transport 收口。调用方被取消时由开通道任务接管迟到确认。
-    pub async fn open_sftp(
+    pub async fn open_sftp_with_epoch(
         &self,
         session_id: &str,
+    ) -> Result<(u64, Arc<russh_sftp::client::SftpSession>), String> {
+        self.open_sftp_inner(session_id, None).await
+    }
+
+    /// 仅在会话仍处于 `expected_epoch` 代次时取/重开 SFTP 通道（供只读操作断线自愈重试使用）。
+    /// 若会话已重连换代或已断开，直接返回错误，绝不把旧请求误重试到新连接上。
+    pub async fn open_sftp_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
     ) -> Result<Arc<russh_sftp::client::SftpSession>, String> {
-        if let Some(s) = self.cached_sftp(session_id).await {
-            return Ok(s);
+        self.open_sftp_inner(session_id, Some(expected_epoch))
+            .await
+            .map(|(_, s)| s)
+    }
+
+    async fn open_sftp_inner(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+    ) -> Result<(u64, Arc<russh_sftp::client::SftpSession>), String> {
+        if let Some((cached_epoch, s)) = self.cached_sftp_with_epoch(session_id).await {
+            if expected_epoch.is_some_and(|want| cached_epoch != want) {
+                return Err("会话连接已换代，取消重试".into());
+            }
+            return Ok((cached_epoch, s));
         }
         let deadline = tokio::time::Instant::now() + super::SFTP_NEGOTIATE_TIMEOUT;
         // 会话指针与代次必须在同一临界区取:后面的每一条校验都以这个 epoch 为准。
@@ -210,13 +283,19 @@ impl SshService {
                 .get(session_id)
                 .filter(|s| s.is_transport_alive())
                 .ok_or("会话不存在或已断开")?;
+            if expected_epoch.is_some_and(|want| s.epoch != want) {
+                return Err("会话连接已换代，取消重试".into());
+            }
             (s.clone(), s.epoch, self.open_lock_for(session_id, s.epoch))
         };
         let _negotiating = tokio::time::timeout_at(deadline, lock.lock())
             .await
             .map_err(|_| "打开 SFTP 通道超时".to_string())?;
-        if let Some(s) = self.cached_sftp(session_id).await {
-            return Ok(s);
+        if let Some((cached_epoch, s)) = self.cached_sftp_with_epoch(session_id).await {
+            if expected_epoch.is_some_and(|want| cached_epoch != want) {
+                return Err("会话连接已换代，取消重试".into());
+            }
+            return Ok((cached_epoch, s));
         }
         // 等闸门期间连接可能被替换/断开:旧句柄上协商出来的通道只会挂在废弃连接上。
         if self.live_epoch(session_id).await != Some(epoch) {
@@ -320,6 +399,6 @@ impl SshService {
         if let Some(old) = stale {
             let _ = tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, old.close()).await;
         }
-        Ok(sftp)
+        Ok((epoch, sftp))
     }
 }

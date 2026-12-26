@@ -268,6 +268,10 @@ pub async fn write_text(
         &uuid::Uuid::new_v4().to_string()[..8]
     );
     if let Err(temp_err) = temp_replace(sftp, &tmp_path, remote_path, bytes, mode).await {
+        // 若临时替换因通道死亡/超时失败，远端结果不确定，不得再重放原位覆写。
+        if super::is_channel_dead_error(&temp_err) {
+            return Err(format!("保存失败: {temp_err}"));
+        }
         let _ = sftp.remove_file(&tmp_path).await;
         overwrite_in_place(sftp, remote_path, bytes)
             .await

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { readAllCss } from '../../tests/helpers/source-bundle.mjs';
 import {
   compressTimeline, eventsUpTo, advanceTime, formatTime, parseResize, shouldToggleOnSpace,
@@ -8,6 +8,14 @@ import {
 } from './cast-player.js';
 
 const readSrc = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+const readCastPlayerBundle = () => {
+  const dir = new URL('./cast-player/', import.meta.url);
+  const subs = readdirSync(dir).filter((n) => n.endsWith('.js')).sort();
+  return [
+    readSrc('./cast-player.js'),
+    ...subs.map((n) => readSrc(`./cast-player/${n}`)),
+  ].join('\n');
+};
 
 test('compressTimeline: idleTimeLimit 把大间隔夹到上限', () => {
   const events = [
@@ -165,7 +173,7 @@ test('#5 回放弹窗已回归放本职:录制按钮与其死代码全部下线'
   const html = readSrc('../index.html');
   assert.ok(!html.includes('btn-cast-record'), 'index.html 不得再有「录制当前会话」按钮');
   assert.ok(!html.includes('录制当前会话'), '按钮文案也要一并消失');
-  const player = readSrc('./cast-player.js');
+  const player = readCastPlayerBundle();
   for (const dead of ['btn-cast-record', 'recordBridge', 'setCastRecordBridge', 'updateRecordBtn', 'onRecordClick']) {
     assert.ok(!player.includes(dead), `cast-player.js 不得残留 ${dead}`);
   }
@@ -179,7 +187,7 @@ test('#5 录像列表:右键走统一 #ctx-menu,静默态不摆操作按钮', ()
   const entry = readSrc('./entry/context-menus.js');
   assert.ok(entry.includes("closest?.('#cast-list .cast-item')"), 'entry.js 全局 contextmenu 必须注册 .cast-item 分支');
   assert.ok(entry.includes('openCastItemMenu'), '分支要复用 cast-player 导出的菜单构造');
-  const player = readSrc('./cast-player.js');
+  const player = readCastPlayerBundle();
   for (const label of ['重命名', '在文件夹中显示', '删除']) {
     assert.ok(player.includes(`'${label}'`), `菜单必须提供「${label}」`);
   }

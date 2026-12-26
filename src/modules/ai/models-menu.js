@@ -3,6 +3,7 @@ import { updateAiContextIndicator } from './context-meter.js';
 import { syncSelectedModelsFromSettings } from './settings-panel.js';
 import { activeAiThread, threadBusy } from './threads.js';
 import { $, api, state, toast } from '../core.js';
+import { mergeSettingsPreservingSnippets } from '../../shared/settings-merge.js';
 import { bindGlideHighlight } from '../core/glide.js';
 import { closeAnchoredPopover, openAnchoredPopover } from '../popover.js';
 import { reasoningLevelLabel } from '../../shared/ai-context-reasoning.js';
@@ -424,7 +425,7 @@ export async function switchModel(model) {
   renderModelSwitch();
   try {
     const settings = await api('settings:save', { ai: { model } });
-    state.settings = settings;
+    state.settings = mergeSettingsPreservingSnippets(state.settings, settings);
     syncSelectedModelsFromSettings();
     toast('模型已切换:' + model, 'success');
   } catch (e) {

@@ -17,8 +17,8 @@ fn clear_session_cache_drops_only_that_sessions_entries() {
     }
     {
         let mut c = cwd_cache().lock().unwrap();
-        c.insert("sid-a".into(), (Instant::now(), "/tmp/a".into()));
-        c.insert("sid-b".into(), (Instant::now(), "/tmp/b".into()));
+        c.insert(("sid-a".into(), 7), (Instant::now(), "/tmp/a".into()));
+        c.insert(("sid-b".into(), 7), (Instant::now(), "/tmp/b".into()));
     }
 
     clear_session_cache("sid-a");
@@ -34,8 +34,11 @@ fn clear_session_cache_drops_only_that_sessions_entries() {
     );
     drop(c);
     let cwd = cwd_cache().lock().unwrap();
-    assert!(!cwd.contains_key("sid-a"), "cwd 缓存应随会话清除");
-    assert!(cwd.contains_key("sid-b"));
+    assert!(
+        !cwd.keys().any(|(s, _)| s == "sid-a"),
+        "cwd 缓存应随会话清除"
+    );
+    assert!(cwd.contains_key(&("sid-b".into(), 7)));
     drop(cwd);
 
     clear_session_cache("sid-b");
@@ -49,7 +52,7 @@ fn clear_session_cache_drops_only_that_sessions_entries() {
         "本测试会话的 hostinfo 缓存应全部清除"
     );
     let cwd = cwd_cache().lock().unwrap();
-    assert!(!cwd.contains_key("sid-a") && !cwd.contains_key("sid-b"));
+    assert!(!cwd.keys().any(|(s, _)| s == "sid-a" || s == "sid-b"));
 }
 
 #[tokio::test]
@@ -72,7 +75,7 @@ async fn ssh_disconnect_ipc_clears_hostinfo_caches() {
     cwd_cache()
         .lock()
         .unwrap()
-        .insert(sid.into(), (Instant::now(), "/srv/app".into()));
+        .insert((sid.into(), 11), (Instant::now(), "/srv/app".into()));
 
     let app = tauri::test::mock_builder()
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -93,7 +96,7 @@ async fn ssh_disconnect_ipc_clears_hostinfo_caches() {
         "ssh:disconnect 路径必须清理 hostinfo 缓存"
     );
     assert!(
-        !cwd_cache().lock().unwrap().contains_key(sid),
+        !cwd_cache().lock().unwrap().keys().any(|(s, _)| s == sid),
         "ssh:disconnect 路径必须清理 cwd 缓存"
     );
     clear_session_cache(sid);

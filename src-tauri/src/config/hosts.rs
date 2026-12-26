@@ -54,8 +54,8 @@ pub(super) fn cloud_same_instance(old: &Value, cloud: &Value) -> bool {
     old["provider"] == cloud["provider"]
         && old["instanceId"] == cloud["instanceId"]
         && ["accountId", "region"].iter().all(|key| {
-            let a = old[*key].as_str().unwrap_or("");
-            let b = cloud[*key].as_str().unwrap_or("");
+            let a = old[*key].as_str().unwrap_or("").trim();
+            let b = cloud[*key].as_str().unwrap_or("").trim();
             a.is_empty() || b.is_empty() || a == b
         })
 }
@@ -91,14 +91,13 @@ impl Store {
             .cloned()
             .ok_or_else(|| {
                 format!(
-                    "主机不存在: 查询 {} 在 {:?} (store={:p}, use_keyring={})",
+                    "主机不存在: 查询 {} 在 {:?} (store={:p})",
                     id,
                     hosts
                         .iter()
                         .map(|x| x["id"].as_str().unwrap_or(""))
                         .collect::<Vec<_>>(),
-                    self,
-                    self.use_keyring
+                    self
                 )
             })?;
         let mut out = h.clone();
@@ -115,36 +114,68 @@ impl Store {
         Ok(out)
     }
 
+    /// 显式按需揭示单台主机的敏感凭据（`hosts:revealSecret`）：
+    /// 区分「未设置密码（返回空串）」与「密文损坏/不可解密（返回明确错误）」。
+    pub fn reveal_host_secret(&self, id: &str, field: &str) -> Result<String, String> {
+        let cipher = {
+            let data = self.data.lock().unwrap();
+            let hosts = data["hosts"].as_array().ok_or("主机列表损坏")?;
+            let h = hosts
+                .iter()
+                .find(|h| h["id"] == *id)
+                .ok_or_else(|| format!("主机不存在: {id}"))?;
+            h[format!("{field}Enc")].as_str().unwrap_or("").to_string()
+        };
+        Ok(self.dec_checked(&cipher)?.unwrap_or_default())
+    }
+
     /// 保存主机:敏感字段仅在显式提供非空值时更新(编辑留空保持不变,与 Electron 版一致)
     pub fn save_host(&self, input: &Value) -> Result<Value, String> {
-        let mut data = self.data.lock().unwrap();
         let host_field = input["host"].as_str().unwrap_or("");
         if host_field.is_empty() {
             return Err("主机地址不能为空".into());
         }
-        let hosts = data["hosts"].as_array_mut().unwrap();
-        let by_id = input["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .and_then(|id| hosts.iter().position(|h| h["id"] == *id));
-        let idx = if by_id.is_some() {
-            by_id
-        } else {
-            cloud_match(hosts, &input["cloud"])?
-        };
-        // A cloud refresh owns IP/cloud metadata, not the user's login/preferences.
-        let preserve = idx.is_some() && by_id.is_none() && !input["cloud"].is_null();
-        let host = self.merge_host(input, idx.map(|i| &hosts[i]), preserve)?;
-        let mut candidate = hosts.clone();
-        match idx {
-            Some(i) => candidate[i] = host.clone(),
-            None => candidate.push(host.clone()),
-        }
-        validate_jump_graph(&candidate)?;
-        *hosts = candidate;
-        drop(data);
-        self.save()?;
-        self.public_host(host["id"].as_str().unwrap_or(""))
+        let host_id = self.commit(|data| {
+            // 若本次保存显式携带非空云账号引用，必须在事务内复核该账号仍存在于 cloudAccounts，
+            // 防止云账号刚被删除后旧发现列表把悬空 accountId 重新写回主机库。
+            if let Some(account_id) = input
+                .get("cloud")
+                .and_then(|c| c.get("accountId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let exists = data["settings"]["cloudAccounts"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|a| a["id"].as_str() == Some(account_id)));
+                if !exists {
+                    return Err("关联的云账号已删除，请刷新云主机列表".into());
+                }
+            }
+            let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
+            let by_id = input["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .and_then(|id| hosts.iter().position(|h| h["id"] == *id));
+            let idx = if by_id.is_some() {
+                by_id
+            } else {
+                cloud_match(hosts, &input["cloud"])?
+            };
+            // A cloud refresh owns IP/cloud metadata, not the user's login/preferences.
+            let preserve = idx.is_some() && by_id.is_none() && !input["cloud"].is_null();
+            let host = self.merge_host(input, idx.map(|i| &hosts[i]), preserve)?;
+            let mut candidate = hosts.clone();
+            match idx {
+                Some(i) => candidate[i] = host.clone(),
+                None => candidate.push(host.clone()),
+            }
+            validate_jump_graph(&candidate)?;
+            let id = host["id"].as_str().unwrap_or("").to_string();
+            *hosts = candidate;
+            Ok((id, true))
+        })?;
+        self.public_host(&host_id)
             .ok_or_else(|| "保存后读取失败".into())
     }
 
@@ -277,7 +308,21 @@ impl Store {
             }
         }
         if !input["cloud"].is_null() {
-            host["cloud"] = input["cloud"].clone();
+            let mut cloud = input["cloud"].clone();
+            if let Some(obj) = cloud.as_object_mut() {
+                if let Some(raw_id) = obj.get("accountId").and_then(Value::as_str) {
+                    let trimmed = raw_id.trim();
+                    obj.insert(
+                        "accountId".into(),
+                        if trimmed.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(trimmed)
+                        },
+                    );
+                }
+            }
+            host["cloud"] = cloud;
         }
         let clear = input["clearSecrets"].as_array();
         if !input["clearSecrets"].is_null() && clear.is_none() {
@@ -306,12 +351,12 @@ impl Store {
                 }
             } else if !plain.is_empty()
                 && (!preserve
-                    || self
-                        .dec(host[&cipher_field].as_str().unwrap_or(""))
-                        .is_empty())
+                    || matches!(
+                        self.dec_checked(host[&cipher_field].as_str().unwrap_or("")),
+                        Ok(None)
+                    ))
             {
-                let path = format!("hosts.{}.{}", host["id"].as_str().unwrap_or(""), field);
-                host[&cipher_field] = json!(self.enc(plain, &path));
+                host[&cipher_field] = json!(self.enc(plain)?);
             } else if is_new {
                 host[format!("{}Enc", field)] = json!("");
             }
@@ -376,19 +421,18 @@ impl Store {
     }
 
     pub fn delete_host(&self, id: &str) -> Result<i64, String> {
-        let mut data = self.data.lock().unwrap();
-        let hosts = data["hosts"].as_array_mut().unwrap();
-        let before = hosts.len() as i64;
-        hosts.retain(|h| h["id"] != *id);
-        let removed = before - hosts.len() as i64;
-        for host in hosts {
-            if let Some(jumps) = host["jumpIds"].as_array_mut() {
-                jumps.retain(|jump| jump != id);
+        self.commit(|data| {
+            let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
+            let before = hosts.len() as i64;
+            hosts.retain(|h| h["id"] != *id);
+            let removed = before - hosts.len() as i64;
+            for host in hosts {
+                if let Some(jumps) = host["jumpIds"].as_array_mut() {
+                    jumps.retain(|jump| jump != id);
+                }
             }
-        }
-        drop(data);
-        self.save()?;
-        Ok(removed)
+            Ok((removed, true))
+        })
     }
 
     /// 批量删除:一次加锁、一次落盘,并清理跳板机对这种主机的悬空引用。
@@ -398,39 +442,39 @@ impl Store {
             return Ok(json!({ "deleted": 0, "skipped": [] }));
         }
         let wanted: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        let mut data = self.data.lock().unwrap();
-        let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
-        let before = hosts.len();
-        let found: std::collections::HashSet<String> = hosts
-            .iter()
-            .filter_map(|h| h["id"].as_str())
-            .filter(|id| wanted.contains(id))
-            .map(String::from)
-            .collect();
-        hosts.retain(|h| {
-            h["id"]
-                .as_str()
-                .map(|id| !wanted.contains(id))
-                .unwrap_or(true)
-        });
-        let deleted = before - hosts.len();
-        // 被删的主机可能还挂在别人的跳板链上:一并摘掉,且保持跳板图无环。
-        if !found.is_empty() {
-            for host in hosts.iter_mut() {
-                if let Some(jumps) = host["jumpIds"].as_array_mut() {
-                    jumps
-                        .retain(|jump| jump.as_str().map(|id| !found.contains(id)).unwrap_or(true));
+        self.commit(|data| {
+            let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
+            let before = hosts.len();
+            let found: std::collections::HashSet<String> = hosts
+                .iter()
+                .filter_map(|h| h["id"].as_str())
+                .filter(|id| wanted.contains(id))
+                .map(String::from)
+                .collect();
+            hosts.retain(|h| {
+                h["id"]
+                    .as_str()
+                    .map(|id| !wanted.contains(id))
+                    .unwrap_or(true)
+            });
+            let deleted = before - hosts.len();
+            // 被删的主机可能还挂在别人的跳板链上:一并摘掉,且保持跳板图无环。
+            if !found.is_empty() {
+                for host in hosts.iter_mut() {
+                    if let Some(jumps) = host["jumpIds"].as_array_mut() {
+                        jumps.retain(|jump| {
+                            jump.as_str().map(|id| !found.contains(id)).unwrap_or(true)
+                        });
+                    }
                 }
             }
-        }
-        let skipped: Vec<Value> = ids
-            .iter()
-            .filter(|id| !found.contains(*id))
-            .map(|id| json!({ "id": id, "reason": "主机不存在" }))
-            .collect();
-        drop(data);
-        self.save()?;
-        Ok(json!({ "deleted": deleted, "skipped": skipped }))
+            let skipped: Vec<Value> = ids
+                .iter()
+                .filter(|id| !found.contains(*id))
+                .map(|id| json!({ "id": id, "reason": "主机不存在" }))
+                .collect();
+            Ok((json!({ "deleted": deleted, "skipped": skipped }), true))
+        })
     }
 
     /// 重排主机顺序。顺序没有独立字段 —— 它就是 hosts 数组本身的次序
@@ -438,43 +482,44 @@ impl Store {
     /// 云端实例匹配用 provider+instanceId,跳板机引用用 id 字符串)。
     /// `ordered_ids` 里未出现的主机保持相对次序追加到末尾,保证不丢主机。
     pub fn reorder_hosts(&self, ordered_ids: &[String]) -> Result<usize, String> {
-        let mut data = self.data.lock().unwrap();
-        let hosts = data["hosts"].as_array().ok_or("主机列表损坏")?.clone();
-        let mut by_id: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
-        for h in &hosts {
-            if let Some(id) = h["id"].as_str() {
-                by_id.insert(id, h);
-            }
-        }
-        let mut out: Vec<Value> = Vec::with_capacity(hosts.len());
-        let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for id in ordered_ids {
-            if let Some(host) = by_id.get(id.as_str()) {
-                if used.insert(id.as_str()) {
-                    out.push((*host).clone());
+        self.commit(|data| {
+            let hosts = data["hosts"].as_array().ok_or("主机列表损坏")?.clone();
+            let mut by_id: std::collections::HashMap<&str, &Value> =
+                std::collections::HashMap::new();
+            for h in &hosts {
+                if let Some(id) = h["id"].as_str() {
+                    by_id.insert(id, h);
                 }
             }
-        }
-        for h in &hosts {
-            let keep = match h["id"].as_str() {
-                Some(id) => !used.contains(id),
-                None => true,
-            };
-            if keep {
-                out.push(h.clone());
+            let mut out: Vec<Value> = Vec::with_capacity(hosts.len());
+            let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in ordered_ids {
+                if let Some(host) = by_id.get(id.as_str()) {
+                    if used.insert(id.as_str()) {
+                        out.push((*host).clone());
+                    }
+                }
             }
-        }
-        let changed = out.len() == hosts.len()
-            && out
-                .iter()
-                .zip(hosts.iter())
-                .any(|(a, b)| a["id"] != b["id"]);
-        data["hosts"] = json!(out);
-        drop(data);
-        if changed {
-            self.save()?;
-        }
-        Ok(if changed { out.len() } else { 0 })
+            for h in &hosts {
+                let keep = match h["id"].as_str() {
+                    Some(id) => !used.contains(id),
+                    None => true,
+                };
+                if keep {
+                    out.push(h.clone());
+                }
+            }
+            let changed = out.len() == hosts.len()
+                && out
+                    .iter()
+                    .zip(hosts.iter())
+                    .any(|(a, b)| a["id"] != b["id"]);
+            let count = if changed { out.len() } else { 0 };
+            if changed {
+                data["hosts"] = json!(out);
+            }
+            Ok((count, changed))
+        })
     }
 
     /// 批量更新分组 / 标签。一次加锁一次落盘 —— 循环调 save_host 会为每台主机
@@ -509,53 +554,54 @@ impl Store {
             return Err("没有要更新的字段".into());
         }
         let wanted: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        let mut data = self.data.lock().unwrap();
-        let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
-        let mut updated = 0;
-        let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for host in hosts.iter_mut() {
-            let id = match host["id"].as_str() {
-                Some(id) if wanted.contains(id) => id.to_owned(),
-                _ => continue,
-            };
-            found.insert(id);
-            if let Some(g) = group {
-                host["group"] = json!(g.trim());
-            }
-            if !add_tags.is_empty() || !remove_tags.is_empty() {
-                let mut tags: Vec<String> = host["tags"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|t| t.as_str())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for t in &add_tags {
-                    if !tags.iter().any(|x| x == t) {
-                        tags.push(t.clone());
-                    }
+        self.commit(|data| {
+            let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
+            let mut updated = 0;
+            let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for host in hosts.iter_mut() {
+                let id = match host["id"].as_str() {
+                    Some(id) if wanted.contains(id) => id.to_owned(),
+                    _ => continue,
+                };
+                found.insert(id);
+                if let Some(g) = group {
+                    host["group"] = json!(g.trim());
                 }
-                tags.retain(|t| !remove_tags.iter().any(|r| r == t));
-                host["tags"] = json!(tags);
+                if !add_tags.is_empty() || !remove_tags.is_empty() {
+                    let mut tags: Vec<String> = host["tags"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|t| t.as_str())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for t in &add_tags {
+                        if !tags.iter().any(|x| x == t) {
+                            tags.push(t.clone());
+                        }
+                    }
+                    tags.retain(|t| !remove_tags.iter().any(|r| r == t));
+                    host["tags"] = json!(tags);
+                }
+                updated += 1;
             }
-            updated += 1;
-        }
-        let skipped: Vec<Value> = ids
-            .iter()
-            .filter(|id| !found.contains(*id))
-            .map(|id| json!({ "id": id, "reason": "主机不存在" }))
-            .collect();
-        drop(data);
-        if updated > 0 {
-            self.save()?;
-        }
-        Ok(json!({ "updated": updated, "skipped": skipped }))
+            let skipped: Vec<Value> = ids
+                .iter()
+                .filter(|id| !found.contains(*id))
+                .map(|id| json!({ "id": id, "reason": "主机不存在" }))
+                .collect();
+            Ok((
+                json!({ "updated": updated, "skipped": skipped }),
+                updated > 0,
+            ))
+        })
     }
 
     /// 克隆主机:副本**紧跟在原主机之后**,而不是追加到列表末尾 ——
     /// 侧栏与主机库里点「复制」后,新行应该就出现在眼皮底下。
+    /// 单次事务原子落盘：写盘失败时不污染内存、不留半截副本。
     pub fn clone_host(&self, id: &str) -> Result<Value, String> {
         let full = self.host_full(id)?;
         let mut payload = full.clone();
@@ -567,25 +613,21 @@ impl Store {
                 .unwrap_or_else(|| full["host"].as_str().unwrap_or(""))
         ));
         payload["cloud"] = json!(null);
-        let created = self.save_host(&payload)?;
-        // save_host 已 append 到末尾;这里把它挪到原主机身后。
-        let new_id = created["id"].as_str().unwrap_or("").to_owned();
-        if !new_id.is_empty() {
-            let mut data = self.data.lock().unwrap();
-            if let Some(hosts) = data["hosts"].as_array_mut() {
-                if let Some(from) = hosts.iter().position(|h| h["id"] == json!(new_id)) {
-                    let host = hosts.remove(from);
-                    let at = hosts
-                        .iter()
-                        .position(|h| h["id"] == json!(id))
-                        .map(|i| i + 1)
-                        .unwrap_or(hosts.len());
-                    hosts.insert(at, host);
-                }
-            }
-            drop(data);
-            self.save()?;
-        }
+        let new_id = self.commit(|data| {
+            let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
+            let host = self.merge_host(&payload, None, false)?;
+            let new_id = host["id"].as_str().unwrap_or("").to_owned();
+            let mut candidate = hosts.clone();
+            let at = candidate
+                .iter()
+                .position(|h| h["id"] == json!(id))
+                .map(|i| i + 1)
+                .unwrap_or(candidate.len());
+            candidate.insert(at, host);
+            validate_jump_graph(&candidate)?;
+            *hosts = candidate;
+            Ok((new_id, true))
+        })?;
         self.public_host(&new_id)
             .ok_or_else(|| "克隆后读取失败".to_string())
     }

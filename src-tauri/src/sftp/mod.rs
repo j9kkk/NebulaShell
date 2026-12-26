@@ -20,7 +20,7 @@ mod transfer;
 pub(crate) use crate::session_meta::normalize_abs;
 pub use crate::session_meta::{is_windows_drive_path, normalize_sftp_path};
 
-pub use download_tree::download_tree;
+pub use download_tree::{download_tree, download_tree_with_state, DownloadTreeState};
 pub use editor::{
     detect_eol, editor_err, editor_error_code, looks_binary, normalize_newlines, read_text,
     restore_newlines, sha256_of, write_text, EDIT_MAX_BYTES, EDIT_MAX_LIMIT_BYTES, E_BINARY,
@@ -155,33 +155,88 @@ pub async fn mkdir(sftp: &russh_sftp::client::SftpSession, path: &str) -> Result
     sftp.create_dir(path).await.map_err(|e| e.to_string())
 }
 
+/// SFTP 通道死亡特征:缓存通道挂在已死/半死的子通道上时,russh-sftp 的
+/// 每请求超时报 "Timeout",事件循环 EOF 后发送端仍开放则报 "session closed",
+/// 底层写通道/发送通道关闭或发送端丢弃时报 "channel closed" / "write channel closed" / "sender dropped"。
+pub fn is_channel_dead_error(e: &str) -> bool {
+    let lower = e.to_ascii_lowercase();
+    e.contains("Timeout")
+        || e.contains("session closed")
+        || e.contains("UnexpectedEof")
+        || lower.contains("channel closed")
+        || lower.contains("sender dropped")
+}
+
+/// 删除操作的结构化错误：保留对外展示文案，同时记录整个遍历/删除过程中
+/// 是否曾命中通道死亡/超时特征，防止首个业务错误（如权限拒绝）掩盖后续超时。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveError {
+    pub message: String,
+    pub channel_dead: bool,
+}
+
+impl std::fmt::Display for RemoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub async fn remove(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
     is_dir: bool,
     recursive: bool,
 ) -> Result<(), String> {
+    remove_checked(sftp, path, is_dir, recursive)
+        .await
+        .map_err(|e| e.message)
+}
+
+pub async fn remove_checked(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    is_dir: bool,
+    recursive: bool,
+) -> Result<(), RemoveError> {
+    let single_err = |e: russh_sftp::client::error::Error| {
+        let message = e.to_string();
+        RemoveError {
+            channel_dead: is_channel_dead_error(&message),
+            message,
+        }
+    };
     if !is_dir {
-        return sftp.remove_file(path).await.map_err(|e| e.to_string());
+        return sftp.remove_file(path).await.map_err(single_err);
     }
     if !recursive {
-        return sftp.remove_dir(path).await.map_err(|e| e.to_string());
+        return sftp.remove_dir(path).await.map_err(single_err);
     }
     // 递归删除:栈式遍历(download_tree 同款,避免 async 递归装箱)。
     // 条目一律 lstat 分型 —— 符号链接按文件删、绝不跟随,防止误删链接目标。
-    // 失败不中断:记首个错误、跳过该子项继续删兄弟,最后统一报错(目录留残壳)。
+    // 失败不中断:记首个错误、跳过该子项继续删兄弟,最后统一报错(目录留残壳);
+    // 同时跟踪全过程是否出现通道死亡/超时错误,确保不被先前的业务错误掩盖。
     let root = path.trim_end_matches('/').to_string();
     let mut pending: Vec<String> = vec![root.clone()];
     // 各目录按"处理完成"顺序收集;反转后子目录必在父目录之前,逐层 rmdir
     let mut to_rmdir: Vec<String> = Vec::new();
     let mut first_error: Option<(String, String)> = None; // (路径, 错误)
+    let mut error_count: usize = 0;
+    let mut channel_dead = false;
+    let mut record_err = |p: String, e: russh_sftp::client::error::Error| {
+        let msg = e.to_string();
+        if is_channel_dead_error(&msg) {
+            channel_dead = true;
+        }
+        error_count += 1;
+        if first_error.is_none() {
+            first_error = Some((p, msg));
+        }
+    };
     while let Some(dir) = pending.pop() {
         let rd = match sftp.read_dir(&dir).await {
             Ok(rd) => rd,
             Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some((dir.clone(), e.to_string()));
-                }
+                record_err(dir.clone(), e);
                 to_rmdir.push(dir);
                 continue;
             }
@@ -196,28 +251,34 @@ pub async fn remove(
             let meta = match sftp.symlink_metadata(&p).await {
                 Ok(m) => m,
                 Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some((p.clone(), e.to_string()));
-                    }
+                    record_err(p, e);
                     continue;
                 }
             };
             if meta.is_dir() {
                 pending.push(p);
             } else if let Err(e) = sftp.remove_file(&p).await {
-                if first_error.is_none() {
-                    first_error = Some((p.clone(), e.to_string()));
-                }
+                record_err(p, e);
             }
         }
         to_rmdir.push(dir);
     }
     for dir in to_rmdir.into_iter().rev() {
-        // 失败留给 first_error 汇报(如子项删失败导致的非空残壳)
-        let _ = sftp.remove_dir(&dir).await;
+        // 尽力清理后续目录,同时记录目录自身删除失败(不得静默吞掉导致虚假 Ok)
+        if let Err(e) = sftp.remove_dir(&dir).await {
+            record_err(dir, e);
+        }
     }
     if let Some((p, e)) = first_error {
-        return Err(format!("{p}: {e}"));
+        let message = if error_count > 1 {
+            format!("{p}: {e}（共 {error_count} 次操作失败）")
+        } else {
+            format!("{p}: {e}")
+        };
+        return Err(RemoveError {
+            message,
+            channel_dead,
+        });
     }
     Ok(())
 }

@@ -4,12 +4,118 @@ use super::import_match::MatchIndex;
 use super::{validate_jump_graph, Store};
 use serde_json::{json, Value};
 
+static KEY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 先将新私钥写入同目录唯一临时文件并收紧 0600 权限，失败立即清理临时文件。
+fn stage_key_file_tmp(dir: &std::path::Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let seq = KEY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".key-{}-{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(tmp)
+}
+
+/// 在同目录下分配一个不存在的唯一备份路径，用于覆盖旧私钥前的零拷贝 `rename` 备份。
+fn allocate_key_backup_path(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    for _ in 0..1024 {
+        let seq = KEY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = dir.join(format!(".key-{}-{seq}.bak", std::process::id()));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法为旧私钥分配唯一备份路径",
+    ))
+}
+
+/// 原子安装私钥：先将新私钥写入同目录唯一临时文件 `staged_tmp`（0600），
+/// 若目标 `dest` 已存在则先同目录 `rename(dest, backup)`（零额外磁盘空间）再 `rename(staged_tmp, dest)`；
+/// 后续配置写盘失败时只需 `rename(backup, dest)` 即可零空间无损恢复原私钥。
+pub(super) fn install_key_file_with_backup(
+    dir: &std::path::Path,
+    dest: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<KeyRollback> {
+    let staged_tmp = stage_key_file_tmp(dir, bytes)?;
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                let _ = std::fs::remove_file(&staged_tmp);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("私钥目标路径不是普通文件，拒绝覆盖：{}", dest.display()),
+                ));
+            }
+            let backup = match allocate_key_backup_path(dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staged_tmp);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = std::fs::rename(dest, &backup) {
+                let _ = std::fs::remove_file(&staged_tmp);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&staged_tmp, dest) {
+                let restore_res = std::fs::rename(&backup, dest);
+                let _ = std::fs::remove_file(&staged_tmp);
+                if let Err(re) = restore_res {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("{e}（且恢复原私钥失败：{re}）"),
+                    ));
+                }
+                return Err(e);
+            }
+            Ok(KeyRollback::Restore {
+                dest: dest.to_path_buf(),
+                backup,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(e) = std::fs::rename(&staged_tmp, dest) {
+                let _ = std::fs::remove_file(&staged_tmp);
+                return Err(e);
+            }
+            Ok(KeyRollback::Remove(dest.to_path_buf()))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged_tmp);
+            Err(e)
+        }
+    }
+}
+
+pub(super) enum KeyRollback {
+    Remove(std::path::PathBuf),
+    Restore {
+        dest: std::path::PathBuf,
+        backup: std::path::PathBuf,
+    },
+}
+
 impl Store {
-    /// 本地这台主机是否完全没有凭据(三个字段都为空)。
+    /// 本地这台主机是否完全没有凭据(三个字段均严格判定为缺失 `Ok(None)`；
+    /// 坏密文 `Err(_)` 不视为空凭据，避免保留式合并/导入静默覆盖损坏凭据)。
     fn local_creds_empty(&self, host: &Value) -> bool {
         ["password", "privateKey", "passphrase"].iter().all(|f| {
-            self.dec(host[format!("{}Enc", f)].as_str().unwrap_or(""))
-                .is_empty()
+            matches!(
+                self.dec_checked(host[format!("{}Enc", f)].as_str().unwrap_or("")),
+                Ok(None)
+            )
         })
     }
 
@@ -46,6 +152,12 @@ impl Store {
             })
             .collect();
 
+        // 落盘模式先取 write_lock 再取 data，遵循全库统一锁序 write_lock → data，
+        // 与 commit / save / save_async 串行协调，防止并发导入或后台刷盘交错覆盖。
+        let _write = (!dry_run).then(|| self.write_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        if !dry_run {
+            self.ensure_writable()?;
+        }
         let mut data = self.data.lock().unwrap();
         let mut staged = data["hosts"].as_array().ok_or("主机列表损坏")?.clone();
         let mut remap: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
@@ -257,6 +369,9 @@ impl Store {
         let mut credentials_filled = 0;
         let mut overwritten = 0usize;
         let mut imported_graph = Vec::new();
+        // 延迟安装的私钥文件列表：(result_rows 下标, staged 下标, 文件名, 私钥正文)。
+        // 必须在整批条目校验与全部凭据 enc()? 全部成功后才落盘私钥，避免后项失败留下前项孤儿私钥文件。
+        let mut pending_key_installs: Vec<(usize, usize, String, String)> = Vec::new();
         // allowPartial 时,坏行里的 id 不在 remap 里;被别的行当跳板引用时要给出
         // 「那一行本身校验失败」,而不是含糊的「悬空跳板机」。
         let invalid_ids: std::collections::HashSet<&str> = invalid
@@ -268,8 +383,8 @@ impl Store {
             let item = &items[item_idx];
             let decision = decision_of(&key);
             let skip = decision == "skip";
-            // 本行在落盘阶段的告警(目前只有私钥写失败),随行进结果(F-15)。
-            let mut warnings: Vec<String> = Vec::new();
+            // 本行在落盘阶段的告警(私钥安装阶段回填),随行进结果(F-15)。
+            let warnings: Vec<String> = Vec::new();
 
             // 预览里被取消勾选的新主机:规划阶段就没有建,这里只记一条「跳过」
             if is_new && idx == usize::MAX {
@@ -329,18 +444,12 @@ impl Store {
                     continue;
                 }
                 let cipher = format!("{}Enc", field);
-                let local_empty = self
-                    .dec(staged[idx][&cipher].as_str().unwrap_or(""))
-                    .is_empty();
-                if is_new || overwrite || local_empty {
-                    staged[idx][&cipher] = json!(self.enc(
-                        plain,
-                        &format!(
-                            "hosts.{}.{}",
-                            staged[idx]["id"].as_str().unwrap_or(""),
-                            field
-                        )
-                    ));
+                let local_missing = matches!(
+                    self.dec_checked(staged[idx][&cipher].as_str().unwrap_or("")),
+                    Ok(None)
+                );
+                if is_new || overwrite || local_missing {
+                    staged[idx][&cipher] = json!(self.enc(plain)?);
                     wrote_cred = true;
                     credential_hosts.insert(idx);
                     if !is_new {
@@ -349,8 +458,8 @@ impl Store {
                     }
                 }
             }
-            // 私钥文件:写入应用数据目录(0600),keyPath 指过去。
-            // 只在新增/覆盖/本地没配 keyPath 时安装,避免把用户自己的路径顶掉。
+            // 私钥文件：先记录待安装项，等整批加密与跳板图校验全部通过后再统一落盘。
+            let row_idx = result_rows.len();
             if !skip {
                 if let Some(kf) = block.and_then(|c| c.get("keyFile")) {
                     let local_key_empty = staged[idx]["keyPath"]
@@ -360,33 +469,9 @@ impl Store {
                         .is_empty();
                     if is_new || overwrite || local_key_empty {
                         if let Some(content) = kf["content"].as_str() {
-                            let dir = self.dir.join("keys");
                             let raw = kf["name"].as_str().unwrap_or("id_key");
                             let name: String = raw.replace(['/', '\\'], "_");
-                            let file = dir.join(format!(
-                                "{}-{}",
-                                staged[idx]["id"].as_str().unwrap_or("key"),
-                                name
-                            ));
-                            // F-15:写私钥失败以前是静默的(`if write(...).is_ok()` 无 else),
-                            // 结果行照样说「已导入」,用户以为私钥也带上了。现在按行记一条
-                            // 告警(设计 §9.4 E_KEY_INSTALL),结果态与报告都能看见。
-                            match std::fs::create_dir_all(&dir)
-                                .and_then(|()| std::fs::write(&file, content))
-                            {
-                                Ok(()) => {
-                                    #[cfg(unix)]
-                                    {
-                                        use std::os::unix::fs::PermissionsExt;
-                                        let _ = std::fs::set_permissions(
-                                            &file,
-                                            std::fs::Permissions::from_mode(0o600),
-                                        );
-                                    }
-                                    staged[idx]["keyPath"] = json!(file.to_string_lossy());
-                                }
-                                Err(e) => warnings.push(format!("私钥写入失败：{}({})", e, name)),
-                            }
+                            pending_key_installs.push((row_idx, idx, name, content.to_string()));
                         }
                     }
                 }
@@ -409,6 +494,35 @@ impl Store {
 
         validate_jump_graph(&imported_graph)?;
         validate_jump_graph(&staged)?;
+
+        // 全部条目校验与凭据加密完成后再统一安装私钥文件；
+        // 每个已有目标路径在覆写前先同目录 `rename` 至唯一备份路径（零数据块拷贝），
+        // 若最终配置写盘失败则精确回滚：新建的删除、覆盖的 `rename` 恢复原路径（零额外空间），绝不丢失已有私钥。
+        let mut key_rollbacks: Vec<KeyRollback> = Vec::new();
+        if !pending_key_installs.is_empty() {
+            let dir = self.dir.join("keys");
+            for (row_idx, idx, name, content) in pending_key_installs {
+                let file = dir.join(format!(
+                    "{}-{}",
+                    staged[idx]["id"].as_str().unwrap_or("key"),
+                    name
+                ));
+                match install_key_file_with_backup(&dir, &file, content.as_bytes()) {
+                    Ok(rollback) => {
+                        staged[idx]["keyPath"] = json!(file.to_string_lossy());
+                        key_rollbacks.push(rollback);
+                    }
+                    Err(e) => {
+                        if let Some(w) = result_rows
+                            .get_mut(row_idx)
+                            .and_then(|r| r["warnings"].as_array_mut())
+                        {
+                            w.push(json!(format!("私钥写入失败：{}({})", e, name)));
+                        }
+                    }
+                }
+            }
+        }
 
         // 写盘前备份当前主机库(明文密码/私钥/口令置空,但保留 *Enc 密文——恢复时凭据还能用)。
         let backup = {
@@ -448,8 +562,45 @@ impl Store {
             d["hosts"] = json!(staged);
             d
         };
-        Self::write_data_at(&self.dir, &next)?;
+        #[cfg(test)]
+        Self::fire_hook(&self.before_disk_write_hook);
+        if let Err(e) = Self::write_data_at(&self.dir, &next) {
+            // 配置写盘失败时零额外空间精确回滚本次私钥变更：
+            // 新建的删除、覆盖的原私钥直接同目录 rename 归位；任何回滚失败一律并入返回错误。
+            let mut rollback_errs: Vec<String> = Vec::new();
+            for rb in key_rollbacks.into_iter().rev() {
+                match rb {
+                    KeyRollback::Remove(dest) => {
+                        if let Err(re) = std::fs::remove_file(&dest) {
+                            if re.kind() != std::io::ErrorKind::NotFound {
+                                rollback_errs
+                                    .push(format!("删除新建私钥 {} 失败：{re}", dest.display()));
+                            }
+                        }
+                    }
+                    KeyRollback::Restore { dest, backup } => {
+                        if let Err(re) = std::fs::rename(&backup, &dest) {
+                            rollback_errs.push(format!(
+                                "恢复原私钥 {}（备份 {}）失败：{re}",
+                                dest.display(),
+                                backup.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            if !rollback_errs.is_empty() {
+                return Err(format!("{e}；私钥回滚失败：{}", rollback_errs.join("；")));
+            }
+            return Err(e);
+        }
         *data = next;
+        // 配置已成功落盘，清理旧私钥临时备份。
+        for rb in key_rollbacks {
+            if let KeyRollback::Restore { backup, .. } = rb {
+                let _ = std::fs::remove_file(&backup);
+            }
+        }
 
         Ok(json!({
             "added": added,

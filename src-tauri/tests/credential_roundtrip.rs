@@ -11,7 +11,7 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn credential_survives_regardless_of_keyring() {
-    // 生产路径(use_keyring=true):无论 Keychain 是否可用,密码都必须能读回
+    // 生产路径:无论系统 Keychain 是否可用,本地 AES-256-GCM 凭据都必须能读回
     let store = Store::load(tmp("prod"));
     let saved = store
         .save_host(
@@ -46,16 +46,11 @@ fn encrypted_field_never_reads_back_empty() {
         "short",
         "a-very-long-password-with-特殊字符-0123456789",
     ] {
-        let cipher = store.enc(secret, "test.path");
+        let cipher = store.enc(secret).expect("正常环境下加密必须成功");
         assert!(!cipher.is_empty(), "非空输入必须产出密文标记");
         assert!(
-            cipher.starts_with("aes:") || cipher.starts_with("plain:"),
-            "密文必须是受支持格式(aes: 主格式 / plain: 极端回退): {}",
-            cipher
-        );
-        assert!(
             cipher.starts_with("aes:"),
-            "正常环境应使用 AES-GCM 加密: {}",
+            "正常环境应使用 AES-GCM 加密，绝不降级为 plain: {}",
             cipher
         );
         assert_eq!(store.dec(&cipher), secret, "往返必须还原: {}", secret);

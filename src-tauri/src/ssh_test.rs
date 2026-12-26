@@ -115,26 +115,23 @@ async fn check_server_key_accepts_legacy_hex_and_upgrades_it() {
         password: String::new(),
         store: std::sync::Arc::new(store),
         remote_targets: RemoteTargets::default(),
+        pending_remote_forwards: Default::default(),
         remote_pump: None,
         fp_mismatch: Default::default(),
         disconnect_signal: Default::default(),
     };
     // 预置 hex 遗留记录
-    {
-        let mut data = handler.store.data.lock().unwrap();
+    handler.store.mutate_data_for_test(|data| {
         data["knownHosts"]["127.0.0.1:22"] = json!(legacy_hex.clone());
-    }
+    });
     assert!(
         handler.check_server_key(&pk).await.unwrap(),
         "同一把密钥的 hex 遗留指纹必须放行"
     );
-    let upgraded = {
-        let data = handler.store.data.lock().unwrap();
-        data["knownHosts"]["127.0.0.1:22"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
+    let upgraded = handler
+        .store
+        .known_host_fingerprint("127.0.0.1:22")
+        .unwrap();
     assert_eq!(upgraded, fp, "放行的同时应把记录升级为现行 base64 格式");
 
     // 摘要真的不同 → 必须拒绝,且把"哪台、新旧指纹"回填到 fp_mismatch,
@@ -291,4 +288,50 @@ fn disconnect_reason_classification_maps_all_transport_causes() {
         russh::Error::Disconnect,
     )));
     assert_eq!(closed.reason, "closed");
+}
+
+#[tokio::test]
+async fn check_server_key_marks_store_dirty_when_persistence_fails() {
+    let dir = std::env::temp_dir().join(format!("nb-fp-unwritable-{}", uuid::Uuid::new_v4()));
+    let store = std::sync::Arc::new(crate::config::Store::load_plain(dir.clone()));
+    // 阻塞目录使写盘失败
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"blocker").unwrap();
+
+    let kp = russh::keys::key::KeyPair::generate_ed25519();
+    let pk = kp.clone_public_key().unwrap();
+    let fp = pk.fingerprint();
+
+    let mut handler = SshHandler {
+        host_id: "h-unwritable".into(),
+        key: "127.0.0.1:2202".into(),
+        password: String::new(),
+        store: store.clone(),
+        remote_targets: RemoteTargets::default(),
+        pending_remote_forwards: Default::default(),
+        remote_pump: None,
+        fp_mismatch: Default::default(),
+        disconnect_signal: Default::default(),
+    };
+
+    // 首次信任即使写盘失败也不应阻断连接，且应记录内存并置脏待重试
+    let ok = handler.check_server_key(&pk).await.expect("不应阻断连接");
+    assert!(ok);
+    assert_eq!(
+        store.known_host_fingerprint("127.0.0.1:2202").as_deref(),
+        Some(fp.as_str())
+    );
+
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(
+        store.flush_if_dirty(),
+        "SSH 指纹落盘失败后应置脏，目录恢复后可补写"
+    );
+    let reloaded = crate::config::Store::load_plain(dir.clone());
+    assert_eq!(
+        reloaded.known_host_fingerprint("127.0.0.1:2202").as_deref(),
+        Some(fp.as_str())
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

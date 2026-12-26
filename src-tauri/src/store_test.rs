@@ -516,10 +516,9 @@ fn export_ciphertext_is_nondeterministic() {
 #[test]
 fn fingerprint_tofu_store() {
     let store = tmp_store("fp");
-    {
-        let mut data = store.data.lock().unwrap();
+    store.mutate_data_for_test(|data| {
         data["knownHosts"]["127.0.0.1:22"] = json!("fp-abc");
-    }
+    });
     store.save().unwrap();
     let store2 = Store::load_plain(store.dir.clone());
     let list = store2.list_fingerprints_for_test();
@@ -535,10 +534,9 @@ fn dirty_flag_debounces_persistence() {
     assert!(!store.flush_if_dirty(), "无变更时不应写盘");
 
     // 模拟 history:add —— 只改内存 + 标脏,不立即落盘
-    {
-        let mut data = store.data.lock().unwrap();
+    store.mutate_data_for_test(|data| {
         data["history"] = json!([{ "cmd": "ls -la", "at": 1 }]);
-    }
+    });
     store.mark_dirty();
 
     // 磁盘上此刻还没有该变更(去抖生效)
@@ -556,10 +554,9 @@ fn dirty_flag_debounces_persistence() {
     assert!(!store.flush_if_dirty(), "写盘后脏位应被清除");
 
     // flush_now 无论脏否都写盘(退出路径),且不丢数据
-    {
-        let mut data = store.data.lock().unwrap();
+    store.mutate_data_for_test(|data| {
         data["history"] = json!([{ "cmd": "whoami", "at": 2 }]);
-    }
+    });
     store.flush_now();
     let on_disk = std::fs::read_to_string(&file).unwrap();
     assert!(
@@ -569,7 +566,7 @@ fn dirty_flag_debounces_persistence() {
 
     // 重启后仍能读到(真实持久化)
     let store2 = Store::load_plain(store.dir.clone());
-    let data = store2.data.lock().unwrap();
+    let data = store2.snapshot();
     assert_eq!(data["history"][0]["cmd"], json!("whoami"));
 
     let _ = std::fs::remove_dir_all(&store.dir);
@@ -578,7 +575,7 @@ fn dirty_flag_debounces_persistence() {
 #[test]
 fn diag_plain_enc() {
     let store = tmp_store("diag");
-    let c = store.enc("pw", "diag.password");
+    let c = store.enc("pw").unwrap();
     eprintln!("cipher={}", c);
     let d = store.dec(&c);
     eprintln!("dec={}", d);
@@ -597,7 +594,7 @@ fn cloud_accounts_migrate_from_legacy_single_key() {
     // 保证格式与旧版兼容(同一段代码自 v1.0 起未变)。
     {
         let probe = Store::load_plain(dir.clone());
-        let secret_enc = probe.enc("legacy-secret-1", "t");
+        let secret_enc = probe.enc("legacy-secret-1").unwrap();
         let legacy = json!({
             "version": 1, "hosts": [], "snippets": [], "forwards": [], "bookmarks": [], "history": [],
             "knownHosts": {},
@@ -614,13 +611,10 @@ fn cloud_accounts_migrate_from_legacy_single_key() {
     }
     let s2 = Store::load_plain(dir.clone());
     // 迁移发生(load 时 cloudAccounts 为空 → 从旧结构搬移)
-    let accounts = {
-        let data = s2.data.lock().unwrap();
-        data["settings"]["cloudAccounts"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    };
+    let accounts = s2.snapshot()["settings"]["cloudAccounts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(accounts.len(), 1, "应迁移出 1 个腾讯云账号");
     assert_eq!(accounts[0]["vendor"], json!("tencent"));
     assert_eq!(accounts[0]["keyId"], json!("AKID-legacy-1"));
@@ -789,7 +783,7 @@ fn history_is_cleaned_on_load() {
     .unwrap();
     let store = Store::load_plain(dir.clone());
     {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let history = data["history"].as_array().unwrap();
         let cmds: Vec<&str> = history.iter().map(|h| h["cmd"].as_str().unwrap()).collect();
         assert_eq!(cmds, vec!["ss -tulnp | grep -E '80|443'", "pwd", "ls -la"]);
@@ -809,15 +803,14 @@ fn add_history_cleans_dedups_and_survives_corrupt_field() {
     let store = tmp_store("add-history");
     assert!(!store.add_history(json!("h1"), json!("root@a"), "\u{1b}[A"));
     assert!(!store.flush_if_dirty(), "没记录就不置脏");
-    {
-        let mut data = store.data.lock().unwrap();
+    store.mutate_data_for_test(|data| {
         data["history"] = json!({ "broken": true });
-    }
+    });
     assert!(store.add_history(json!("h1"), json!("root@a"), "\u{1b}[200~uptime\u{1b}[201~"));
     assert!(store.add_history(json!("h1"), json!("root@a"), "df -h"));
     assert!(store.add_history(json!("h1"), json!("root@a"), " uptime "));
     {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let cmds: Vec<&str> = data["history"]
             .as_array()
             .unwrap()
@@ -838,7 +831,7 @@ fn history_dedupes_per_host_not_globally() {
     assert!(store.add_history(json!("h1"), json!("root@a"), "uptime"));
     assert!(store.add_history(json!("h2"), json!("root@b"), "uptime"));
     {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let items = data["history"].as_array().unwrap();
         assert_eq!(items.len(), 2, "两台主机的同名命令各留一份");
         assert_eq!(items[0]["hostId"], json!("h1"));
@@ -847,7 +840,7 @@ fn history_dedupes_per_host_not_globally() {
     // 同主机重复:原地更新为最新一条,总数不变
     assert!(store.add_history(json!("h1"), json!("root@a"), " uptime "));
     {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let items = data["history"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[1]["hostId"], json!("h1"), "重复命令移到队尾(最新)");
@@ -855,13 +848,7 @@ fn history_dedupes_per_host_not_globally() {
     }
     // 主机 id 缺失(null)与真实 id 不互相挤占
     assert!(store.add_history(Value::Null, json!("localhost"), "uptime"));
-    assert_eq!(
-        store.data.lock().unwrap()["history"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(store.snapshot()["history"].as_array().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(&store.dir);
 }
 
@@ -869,8 +856,7 @@ fn history_dedupes_per_host_not_globally() {
 #[test]
 fn history_caps_are_per_host_and_global() {
     let store = tmp_store("history-caps");
-    {
-        let mut data = store.data.lock().unwrap();
+    store.mutate_data_for_test(|data| {
         let mut items = Vec::new();
         for i in 0..520 {
             items.push(
@@ -878,10 +864,10 @@ fn history_caps_are_per_host_and_global() {
             );
         }
         data["history"] = json!(items);
-    }
+    });
     assert!(store.add_history(json!("h1"), json!("root@a"), "newest"));
     {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let items = data["history"].as_array().unwrap();
         assert_eq!(items.len(), HISTORY_PER_HOST_CAP, "单主机最多 500 条");
         assert_eq!(items.last().unwrap()["cmd"], json!("newest"));
@@ -893,8 +879,7 @@ fn history_caps_are_per_host_and_global() {
         assert_eq!(items[0]["at"], json!(21));
     }
     // 全局上限:12 台主机各 480 条 = 5760 条 → 裁到 5000 条,每台都还在
-    {
-        let mut data = store.data.lock().unwrap();
+    store.mutate_data_for_test(|data| {
         let mut items = Vec::new();
         for host in 0..12 {
             for i in 0..480 {
@@ -905,10 +890,10 @@ fn history_caps_are_per_host_and_global() {
             }
         }
         data["history"] = json!(items);
-    }
+    });
     assert!(store.add_history(json!("g0"), json!("root@g"), "global-newest"));
     {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let items = data["history"].as_array().unwrap();
         assert_eq!(items.len(), HISTORY_TOTAL_CAP, "全局最多 5000 条");
         assert_eq!(items.last().unwrap()["cmd"], json!("global-newest"));
@@ -991,7 +976,7 @@ fn history_clear_is_host_scoped() {
 fn bookmarks_add_alias_reorder_are_host_scoped() {
     let store = tmp_store("bookmarks");
     let paths = |store: &Store| -> Vec<(String, String, String)> {
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         data["bookmarks"]
             .as_array()
             .unwrap()
@@ -1005,36 +990,44 @@ fn bookmarks_add_alias_reorder_are_host_scoped() {
             })
             .collect()
     };
-    assert!(store.add_bookmark("h1", "/etc/nginx"));
-    assert!(store.add_bookmark("h2", "/srv"));
-    assert!(store.add_bookmark("h1", "/var/log"));
-    assert!(store.add_bookmark("h1", "/opt/app"));
-    assert!(!store.add_bookmark("h1", "/var/log"), "重复收藏不新增");
-    assert!(!store.add_bookmark("h1", "relative/dir"), "只收藏绝对路径");
-    assert!(!store.add_bookmark("", "/tmp"), "没有主机不收藏");
-
-    assert!(store.update_bookmark("h1", "/var/log", "  日志  "));
+    assert!(store.add_bookmark("h1", "/etc/nginx").unwrap());
+    assert!(store.add_bookmark("h2", "/srv").unwrap());
+    assert!(store.add_bookmark("h1", "/var/log").unwrap());
+    assert!(store.add_bookmark("h1", "/opt/app").unwrap());
     assert!(
-        !store.update_bookmark("h1", "/nope", "x"),
+        !store.add_bookmark("h1", "/var/log").unwrap(),
+        "重复收藏不新增"
+    );
+    assert!(
+        !store.add_bookmark("h1", "relative/dir").unwrap(),
+        "只收藏绝对路径"
+    );
+    assert!(!store.add_bookmark("", "/tmp").unwrap(), "没有主机不收藏");
+
+    assert!(store.update_bookmark("h1", "/var/log", "  日志  ").unwrap());
+    assert!(
+        !store.update_bookmark("h1", "/nope", "x").unwrap(),
         "找不到的书签返回 false"
     );
     assert_eq!(paths(&store)[2].2, "日志", "别名去首尾空白");
     let long = "长".repeat(80);
-    assert!(store.update_bookmark("h1", "/etc/nginx", &long));
+    assert!(store.update_bookmark("h1", "/etc/nginx", &long).unwrap());
     assert_eq!(paths(&store)[0].2.chars().count(), 64, "别名最长 64 字符");
-    assert!(store.update_bookmark("h1", "/etc/nginx", "   "));
+    assert!(store.update_bookmark("h1", "/etc/nginx", "   ").unwrap());
     assert_eq!(paths(&store)[0].2, "", "空别名清除");
 
     // h1 的三条按新顺序填回原位置(0、2、3),h2 的 /srv 仍在第 1 位;
     // 未列出的 /etc/nginx 排在列出的之后,未知路径忽略
-    store.reorder_bookmarks(
-        "h1",
-        &[
-            "/opt/app".to_string(),
-            "/var/log".to_string(),
-            "/unknown".to_string(),
-        ],
-    );
+    store
+        .reorder_bookmarks(
+            "h1",
+            &[
+                "/opt/app".to_string(),
+                "/var/log".to_string(),
+                "/unknown".to_string(),
+            ],
+        )
+        .unwrap();
     let after: Vec<(String, String)> = paths(&store).into_iter().map(|(h, p, _)| (h, p)).collect();
     assert_eq!(
         after,
@@ -1047,17 +1040,16 @@ fn bookmarks_add_alias_reorder_are_host_scoped() {
     );
     assert_eq!(paths(&store)[2].2, "日志", "重排保留别名");
 
-    assert!(store.remove_bookmark("h1", "/var/log"));
-    assert!(!store.remove_bookmark("h1", "/var/log"));
+    assert!(store.remove_bookmark("h1", "/var/log").unwrap());
+    assert!(!store.remove_bookmark("h1", "/var/log").unwrap());
     // 重启后顺序与别名仍在
     let reloaded = Store::load_plain(store.dir.clone());
     assert_eq!(paths(&reloaded).len(), 3);
-    {
-        let mut data = reloaded.data.lock().unwrap();
+    reloaded.mutate_data_for_test(|data| {
         data["bookmarks"] = json!({ "broken": true });
-    }
+    });
     assert!(
-        reloaded.add_bookmark("h1", "/tmp"),
+        reloaded.add_bookmark("h1", "/tmp").unwrap(),
         "字段被写坏时重置为空数组再收藏"
     );
     assert_eq!(paths(&reloaded).len(), 1);
@@ -1831,4 +1823,321 @@ fn session_log_custom_dir_resolution_and_scan_consistency() {
     );
 
     std::fs::remove_dir_all(&custom).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_transactional_commits_and_async_saves_never_lose_updates() {
+    let store = std::sync::Arc::new(tmp_store("tx-concurrent"));
+    let mut tasks = Vec::new();
+    for i in 0..8usize {
+        let s = store.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            s.save_host(&json!({
+                "name": format!("host-{i}"),
+                "host": format!("10.0.1.{i}"),
+                "username": "root",
+            }))
+            .unwrap();
+            s.add_bookmark("h-shared", &format!("/srv/dir-{i}"))
+                .unwrap();
+        }));
+    }
+    // 同步/异步刷盘穿插并发执行，不得用旧快照覆盖新提交
+    for _ in 0..6 {
+        let s = store.clone();
+        tasks.push(tokio::spawn(async move {
+            s.save_async().await.unwrap();
+        }));
+    }
+    {
+        let s = store.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            s.save_settings(&json!({ "terminal": { "fontSize": 17 } }))
+                .unwrap();
+        }));
+    }
+
+    for t in tasks {
+        t.await.expect("并发提交任务不应 panic");
+    }
+
+    // 内存与落盘文件都必须完整保留全部 8 台主机、8 条书签和最新设置
+    let reloaded = Store::load_plain(store.dir.clone());
+    assert_eq!(store.list_hosts().len(), 8);
+    assert_eq!(reloaded.list_hosts().len(), 8);
+    assert_eq!(reloaded.list_bookmarks().as_array().unwrap().len(), 8);
+    assert_eq!(reloaded.get_settings()["terminal"]["fontSize"], json!(17.0));
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
+fn failed_transactional_commit_never_contaminates_memory_or_disk() {
+    let store = tmp_store("tx-fail-clean");
+    let h1 = store
+        .save_host(&json!({ "name": "alpha", "host": "10.0.0.1", "username": "root" }))
+        .unwrap();
+    let h1_id = h1["id"].as_str().unwrap().to_string();
+    store
+        .save_settings(&json!({ "terminal": { "fontSize": 13 } }))
+        .unwrap();
+
+    // 临时破坏存储目录，触发写盘失败
+    let backup_cfg = std::fs::read(store.dir.join("nebulashell-config.json")).unwrap();
+    std::fs::remove_dir_all(&store.dir).unwrap();
+    std::fs::write(&store.dir, b"blocker").unwrap();
+
+    assert!(store
+        .save_host(&json!({ "name": "ghost", "host": "10.0.0.99", "username": "root" }))
+        .is_err());
+    assert!(store.delete_host(&h1_id).is_err());
+    assert!(store.clone_host(&h1_id).is_err());
+    assert!(store
+        .bulk_update_hosts(&[h1_id.clone()], &json!({ "group": "broken" }))
+        .is_err());
+    assert!(store
+        .save_settings(&json!({ "terminal": { "fontSize": 19 } }))
+        .is_err());
+
+    // 内存中完全没有残留任何失败变更
+    assert_eq!(store.list_hosts().len(), 1);
+    assert_eq!(store.list_hosts()[0]["id"], json!(h1_id));
+    assert_eq!(store.list_hosts()[0]["group"], json!(""));
+    assert_eq!(store.get_settings()["terminal"]["fontSize"], json!(13.0));
+
+    // 目录恢复后，后续正常 save() 写出的仍是干净状态，不包含之前失败的修改
+    std::fs::remove_file(&store.dir).unwrap();
+    std::fs::create_dir_all(&store.dir).unwrap();
+    std::fs::write(store.dir.join("nebulashell-config.json"), &backup_cfg).unwrap();
+    store.save().unwrap();
+    let reloaded = Store::load_plain(store.dir.clone());
+    assert_eq!(reloaded.list_hosts().len(), 1);
+    assert_eq!(reloaded.list_hosts()[0]["id"], json!(h1_id));
+    assert_eq!(reloaded.get_settings()["terminal"]["fontSize"], json!(13.0));
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_fingerprint_delete_and_record_known_host_never_clobber_each_other() {
+    let store = std::sync::Arc::new(tmp_store("fp-concurrent"));
+    for i in 0..8 {
+        store
+            .record_known_host(&format!("old-{i}:22"), &format!("SHA256:old-{i}"))
+            .unwrap();
+    }
+
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let s = store.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            s.commit(|data| {
+                if let Some(m) = data["knownHosts"].as_object_mut() {
+                    m.remove(&format!("old-{i}:22"));
+                }
+                Ok(((), true))
+            })
+            .unwrap();
+        }));
+        let s2 = store.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            s2.record_known_host(&format!("new-{i}:22"), &format!("SHA256:new-{i}"))
+                .unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.expect("指纹并发读写任务不应 panic");
+    }
+
+    let reloaded = Store::load_plain(store.dir.clone());
+    let map = reloaded.snapshot()["knownHosts"]
+        .as_object()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        map.len(),
+        8,
+        "应精确保留 8 条新增指纹并删除 8 条旧指纹: {map:?}"
+    );
+    for i in 0..8 {
+        assert!(!map.contains_key(&format!("old-{i}:22")));
+        assert_eq!(
+            map.get(&format!("new-{i}:22")),
+            Some(&json!(format!("SHA256:new-{i}")))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
+fn save_host_rejects_deleted_cloud_account_reference() {
+    let store = tmp_store("cloud-ref-guard");
+    let created = store
+        .save_cloud_account("", "主账号", "tencent", "AKID-1", "SEC-1", "")
+        .unwrap();
+    let acc_id = created["id"].as_str().unwrap().to_string();
+
+    // 账号存在时可以保存关联云主机
+    let saved = store
+        .save_host(&json!({
+            "name": "cvm-1",
+            "host": "10.0.10.1",
+            "cloud": { "accountId": acc_id, "provider": "cvm", "region": "ap-guangzhou", "instanceId": "ins-1" }
+        }))
+        .unwrap();
+    assert_eq!(saved["cloud"]["accountId"], json!(acc_id));
+
+    // 删除该云账号后，尝试保存携带旧 accountId 的新/旧云主机必须被事务拒绝
+    assert_eq!(store.delete_cloud_account(&acc_id).unwrap(), 1);
+    let err = store
+        .save_host(&json!({
+            "name": "cvm-stale",
+            "host": "10.0.10.2",
+            "cloud": { "accountId": acc_id, "provider": "cvm", "region": "ap-guangzhou", "instanceId": "ins-2" }
+        }))
+        .expect_err("已删除云账号的悬空引用必须被拒绝");
+    assert_eq!(err, "关联的云账号已删除，请刷新云主机列表");
+    assert_eq!(
+        store.list_hosts().len(),
+        1,
+        "被拒绝的主机不得写入内存或磁盘"
+    );
+
+    // 普通主机编辑（不带 cloud 或 cloud.accountId 为 null）不受影响
+    store
+        .save_host(&json!({
+            "id": saved["id"],
+            "name": "cvm-1-renamed",
+            "host": "10.0.10.1",
+        }))
+        .expect("未传 cloud 字段的普通编辑应正常放行");
+
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
+fn save_host_trims_cloud_account_id_so_delete_cloud_account_unbinds_cleanly() {
+    let store = tmp_store("cloud-id-trim");
+    let created = store
+        .save_cloud_account("", "主账号", "tencent", "AKID-trim", "SEC-trim", "")
+        .unwrap();
+    let acc_id = created["id"].as_str().unwrap().to_string();
+
+    // 带首尾空白的 accountId 应通过校验并规范化去空白后落盘
+    let saved = store
+        .save_host(&json!({
+            "name": "cvm-trimmed",
+            "host": "10.0.11.1",
+            "cloud": {
+                "accountId": format!("  {acc_id}  "),
+                "provider": "cvm",
+                "region": "ap-guangzhou",
+                "instanceId": "ins-trim"
+            }
+        }))
+        .unwrap();
+    assert_eq!(
+        saved["cloud"]["accountId"],
+        json!(acc_id),
+        "落盘前应将 cloud.accountId 规范化去首尾空格"
+    );
+
+    // 删除该云账号时能够精确匹配并解绑置空
+    assert_eq!(store.delete_cloud_account(&acc_id).unwrap(), 1);
+    let reloaded = Store::load_plain(store.dir.clone());
+    let host = reloaded.list_hosts().into_iter().next().unwrap();
+    assert!(
+        host["cloud"]["accountId"].is_null(),
+        "规范化保存后的 cloud.accountId 必须在删除账号后成功解绑: {:?}",
+        host["cloud"]
+    );
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
+fn save_host_deduplicates_cloud_instance_with_untrimmed_account_id() {
+    let store = tmp_store("cloud-id-dedup");
+    let created = store
+        .save_cloud_account("", "主账号", "tencent", "AKID-dedup", "SEC-dedup", "")
+        .unwrap();
+    let acc_id = created["id"].as_str().unwrap().to_string();
+    let padded = format!("  {acc_id}  ");
+
+    let first = store
+        .save_host(&json!({
+            "name": "cvm-dup",
+            "host": "10.0.12.1",
+            "cloud": {
+                "accountId": padded,
+                "provider": "cvm",
+                "region": "ap-guangzhou",
+                "instanceId": "ins-same-1"
+            }
+        }))
+        .unwrap();
+    let second = store
+        .save_host(&json!({
+            "name": "cvm-dup",
+            "host": "10.0.12.2",
+            "cloud": {
+                "accountId": format!("  {acc_id}  "),
+                "provider": "cvm",
+                "region": "ap-guangzhou",
+                "instanceId": "ins-same-1"
+            }
+        }))
+        .unwrap();
+
+    assert_eq!(
+        first["id"], second["id"],
+        "带首尾空格的相同云实例重试保存必须命中已有主机，不得新建重复条目"
+    );
+    assert_eq!(store.list_hosts().len(), 1);
+    assert_eq!(second["host"], json!("10.0.12.2"));
+    assert_eq!(second["cloud"]["accountId"], json!(acc_id));
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+#[test]
+fn record_known_host_if_unchanged_prevents_concurrent_first_connect_overwrite() {
+    use crate::config::KnownHostRecord;
+    let store = std::sync::Arc::new(tmp_store("fp-cas-race"));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+    let s1 = store.clone();
+    let b1 = barrier.clone();
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        s1.record_known_host_if_unchanged("10.0.0.9:22", None, "SHA256:fp-alpha")
+    });
+    let s2 = store.clone();
+    let b2 = barrier.clone();
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        s2.record_known_host_if_unchanged("10.0.0.9:22", None, "SHA256:fp-beta")
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    let winner = match (&r1, &r2) {
+        (KnownHostRecord::Persisted, KnownHostRecord::Conflict { current }) => {
+            assert_eq!(current, "SHA256:fp-alpha");
+            "SHA256:fp-alpha"
+        }
+        (KnownHostRecord::Conflict { current }, KnownHostRecord::Persisted) => {
+            assert_eq!(current, "SHA256:fp-beta");
+            "SHA256:fp-beta"
+        }
+        other => panic!("并发首连不同指纹必须一胜一冲突，绝不互相覆盖: {other:?}"),
+    };
+
+    // 幂等重复写入相同指纹应放行；写入另一不同指纹应继续冲突
+    assert_eq!(
+        store.record_known_host_if_unchanged("10.0.0.9:22", None, winner),
+        KnownHostRecord::Persisted
+    );
+    let reloaded = Store::load_plain(store.dir.clone());
+    assert_eq!(
+        reloaded.known_host_fingerprint("10.0.0.9:22").as_deref(),
+        Some(winner)
+    );
+    let _ = std::fs::remove_dir_all(&store.dir);
 }

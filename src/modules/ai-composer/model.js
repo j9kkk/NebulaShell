@@ -26,71 +26,6 @@ export const mentionState = {
   onPick: null,
 };
 
-/// 检测当前光标是否紧跟在一个合法的 `@[A-Za-z0-9_.-]*` 触发词后（F9）。
-export function detectMentionAtCursor(el) {
-  const root = composerEl(el);
-  if (!root) return null;
-  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
-  const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
-
-  let textNode = null;
-  let caretOffset = -1;
-
-  if (win && typeof win.getSelection === 'function') {
-    const sel = win.getSelection();
-    if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
-      const anchor = sel.anchorNode;
-      if (anchor && root.contains?.(anchor)) {
-        if (anchor.nodeType === 3) {
-          textNode = anchor;
-          caretOffset = sel.anchorOffset;
-        } else if (anchor === root && root.childNodes?.length) {
-          const idx = Math.min(sel.anchorOffset, root.childNodes.length) - 1;
-          const child = root.childNodes[idx];
-          if (child && child.nodeType === 3) {
-            textNode = child;
-            caretOffset = (child.nodeValue || '').length;
-          }
-        }
-      }
-    }
-  }
-
-  // Fallback（无 selection 或单测环境）：取最后一个文本节点末尾
-  if (!textNode) {
-    const kids = root.childNodes || root.children || [];
-    for (let i = kids.length - 1; i >= 0; i--) {
-      if (kids[i]?.nodeType === 3) {
-        textNode = kids[i];
-        caretOffset = (textNode.nodeValue || '').length;
-        break;
-      }
-    }
-  }
-
-  if (!textNode) return null;
-  const val = String(textNode.nodeValue ?? textNode.textContent ?? '');
-  const before = val.slice(0, caretOffset);
-  const atIdx = before.lastIndexOf('@');
-  if (atIdx < 0) return null;
-
-  // `@` 前一个字符若为 ASCII 单词字符（user@host），不触发
-  if (atIdx > 0 && /[A-Za-z0-9_.-]/.test(before[atIdx - 1])) {
-    return null;
-  }
-
-  const query = before.slice(atIdx + 1);
-  // `@` 后若已出现空格或换行，说明走出了本次 @ 引用
-  if (/[\s\n]/.test(query)) return null;
-
-  return {
-    textNode,
-    atOffset: atIdx,
-    caretOffset,
-    query,
-  };
-}
-
 /// 光标所在文本节点与偏移（无 selection 时退化到最后一个文本节点末尾，兼容单测）。
 function caretInComposer(root) {
   const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
@@ -128,6 +63,33 @@ function caretInComposer(root) {
   }
   if (!textNode) return null;
   return { textNode, caretOffset, before: String(textNode.nodeValue ?? textNode.textContent ?? '').slice(0, caretOffset) };
+}
+
+/// 检测当前光标是否紧跟在一个合法的 `@[A-Za-z0-9_.-]*` 触发词后（F9）。
+export function detectMentionAtCursor(el) {
+  const root = composerEl(el);
+  if (!root) return null;
+  const hit = caretInComposer(root);
+  if (!hit) return null;
+  const { textNode, caretOffset, before } = hit;
+  const atIdx = before.lastIndexOf('@');
+  if (atIdx < 0) return null;
+
+  // `@` 前一个字符若为 ASCII 单词字符（user@host），不触发
+  if (atIdx > 0 && /[A-Za-z0-9_.-]/.test(before[atIdx - 1])) {
+    return null;
+  }
+
+  const query = before.slice(atIdx + 1);
+  // `@` 后若已出现空格或换行，说明走出了本次 @ 引用
+  if (/[\s\n]/.test(query)) return null;
+
+  return {
+    textNode,
+    atOffset: atIdx,
+    caretOffset,
+    query,
+  };
 }
 
 /// 紧贴光标前方的主机 chip（chip 是 contenteditable=false 的原子节点，正则跨不过去）。

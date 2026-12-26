@@ -40,6 +40,15 @@ const readTerminalFiles = async () => {
 };
 const readTerminalBundle = async () => (await readTerminalFiles()).join('\n');
 
+const readCastPlayerFiles = async () => {
+  const dir = new URL('../src/modules/cast-player/', import.meta.url);
+  const subs = (await readdir(dir)).filter((n) => n.endsWith('.js')).sort();
+  return [
+    await read('../src/modules/cast-player.js'),
+    ...(await Promise.all(subs.map((n) => readFile(new URL(`../src/modules/cast-player/${n}`, import.meta.url), 'utf8')))),
+  ];
+};
+
 test('默认终端字号 12、默认等宽栈由 theme.js 单一常量导出', () => {
   assert.equal(DEFAULT_TERM_FONT_SIZE, 12);
   assert.equal(TERM_FONT_SIZE_MIN, 10);
@@ -68,7 +77,7 @@ test('默认字体栈/字号不再在设置、终端、回放器、HTML 里各�
   const files = [
     ...(await readSettingsFiles()),
     ...(await readTerminalFiles()),
-    await read('../src/modules/cast-player.js'),
+    ...(await readCastPlayerFiles()),
   ];
   for (const src of files) {
     assert.doesNotMatch(src, /Menlo, Consolas, "Liberation Mono", monospace/, '字体栈字面量只能留在 theme.js');

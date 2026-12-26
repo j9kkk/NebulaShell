@@ -1,11 +1,12 @@
-// 配置存储:与 Electron 版 nebulashell-config.json 同构;敏感字段经 AES-256-GCM 加密,
-// keyring 不可用时回退 base64 'plain:' 前缀(与 Electron 版 fallback 行为一致)。
+// 配置存储:与 Electron 版 nebulashell-config.json 同构;敏感字段经本机 AES-256-GCM 加密，
+// 加密失败时拒绝降级写入明文/base64，仅保留历史 'plain:' 凭据的只读兼容解密。
 //
 // 原单文件 config.rs 已按职责拆为 config/ 目录:
 // - mod.rs          Store 定义、默认值、加载/存档/异步快照原子落盘、备份清理与公共导出;
 // - crypto.rs       本机 AES 与导出 scrypt / 内置密钥加解密(Store::enc / Store::dec);
 // - history.rs      命令历史清洗与 CRUD;
 // - bookmarks.rs    SFTP 书签 CRUD;
+// - domain.rs       转发规则、主机指纹、会话日志/AI/升级/主机策略只读视图与受控写入;
 // - hosts.rs        主机 CRUD、批量操作、字段归一化、跳板链环检测与 merge;
 // - export.rs       主机导出(全量/子集导出,内置密钥或口令凭据块);
 // - import.rs       导出文件解析、导入预览 diff 辅助与导入/预检入口;
@@ -15,6 +16,7 @@
 // - tests.rs        原尾部内联单元测试。
 mod bookmarks;
 mod crypto;
+mod domain;
 mod export;
 mod history;
 mod hosts;
@@ -30,14 +32,167 @@ pub use history::{clean_command, clean_history, HISTORY_PER_HOST_CAP, HISTORY_TO
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// `Store::record_known_host_if_unchanged` 的原子写入结果：
+/// - `Persisted`：已落盘（或磁盘/内存已是相同指纹的幂等命中）；
+/// - `SavedInMemoryOnly(String)`：已写入进程内存并置脏待重试，但本次写盘失败；
+/// - `Conflict { current }`：并发期间已有另一条不同指纹先写入，拒绝覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownHostRecord {
+    Persisted,
+    SavedInMemoryOnly(String),
+    Conflict { current: String },
+}
 
 pub struct Store {
     pub dir: PathBuf,
-    pub data: Mutex<Value>,
-    pub use_keyring: bool,
+    pub(in crate::config) data: Arc<Mutex<Value>>,
+    /// 持久化写串行闸：所有事务式提交与落盘路径（`commit` / `save` / `save_async` /
+    /// `flush_*` / `apply_hosts_with` / `record_known_host*`）共享同一把写锁，
+    /// 且锁序严格为 `write_lock` → `data`。
+    pub(super) write_lock: Arc<Mutex<()>>,
+    /// 启动加载失败（IO/权限/JSON 损坏）时的写入保护状态：非 `None` 时拒绝自动刷盘与覆盖写入，
+    /// 保留磁盘原文件不被默认空配置覆写；需经 `backup_corrupt_and_unlock` 备份后才允许解锁。
+    /// 锁序严格为 `write_lock` → `load_error`（叶子锁，持锁内不再取其它锁）。
+    load_error: Arc<Mutex<Option<String>>>,
     /// 是否有未落盘的变更(由后台去抖任务消费)
     dirty: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) fail_encrypt: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    before_write_lock_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    #[cfg(test)]
+    pub(super) before_disk_write_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+/// 损坏文件备份（按给定基准前缀 `<stem>.bak` / `<stem>.<n>.bak`）：
+/// 1. 使用 `std::fs::metadata` 严格区分 `ErrorKind::NotFound` 与权限/IO 错误（绝不用 `Path::exists()` 折叠权限错误）；
+/// 2. 常规文件先用原子 `hard_link` 或 `OpenOptions::create_new(true)` 复制落盘再删除原文件，
+///    绝不覆盖任何已存在的同名备份文件（冲突时自动递增后缀）；
+/// 3. 目录占位等非常规路径检查目标 `symlink_metadata` 为 `NotFound` 后再原子 `rename`。
+pub(crate) fn backup_corrupt_file_with_stem(
+    dir: &std::path::Path,
+    file_name: &str,
+    stem: &str,
+) -> Result<Option<PathBuf>, String> {
+    let file = dir.join(file_name);
+    let meta = match std::fs::metadata(&file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "无法访问待备份的损坏文件（{}）: {e}",
+                file.display()
+            ));
+        }
+    };
+
+    for attempt in 0..1024usize {
+        let candidate_name = if attempt == 0 {
+            format!("{stem}.bak")
+        } else {
+            format!("{stem}.{attempt}.bak")
+        };
+        let backup = dir.join(&candidate_name);
+
+        if meta.is_file() {
+            // 优先原子 hard_link：目标若已存在必报 AlreadyExists，零拷贝且绝不覆盖已有备份。
+            match std::fs::hard_link(&file, &backup) {
+                Ok(()) => {
+                    if let Err(e) = std::fs::remove_file(&file) {
+                        let _ = std::fs::remove_file(&backup);
+                        return Err(format!(
+                            "备份损坏文件后清理原路径失败（{}）: {e}",
+                            file.display()
+                        ));
+                    }
+                    return Ok(Some(backup));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    // 跨文件系统或不支持 hard_link 时回退 create_new 独占创建 + 全量拷贝，同样绝不覆盖已有备份。
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&backup)
+                    {
+                        Ok(mut dst) => {
+                            let copy_res = std::fs::File::open(&file).and_then(|mut src| {
+                                std::io::copy(&mut src, &mut dst)?;
+                                dst.sync_all()
+                            });
+                            drop(dst);
+                            if let Err(e) = copy_res {
+                                let _ = std::fs::remove_file(&backup);
+                                return Err(format!(
+                                    "复制损坏文件到备份失败（{} → {}）: {e}",
+                                    file.display(),
+                                    backup.display()
+                                ));
+                            }
+                            if let Err(e) = std::fs::remove_file(&file) {
+                                let _ = std::fs::remove_file(&backup);
+                                return Err(format!(
+                                    "备份损坏文件后清理原路径失败（{}）: {e}",
+                                    file.display()
+                                ));
+                            }
+                            return Ok(Some(backup));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "创建损坏文件备份失败（{} → {}）: {e}",
+                                file.display(),
+                                backup.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            // 非常规文件（如目录占位）：先用原子 `create_dir` 创建唯一容器目录（Unix/Windows 均
+            // 对已存在同名文件或空目录严格返回 AlreadyExists，彻底消除 rename 覆写已有空目录的竞态），
+            // 成功后再把损坏目录移入该容器目录内 `<backup>/<file_name>`。
+            match std::fs::create_dir(&backup) {
+                Ok(()) => {
+                    let dest = backup.join(file_name);
+                    if let Err(e) = std::fs::rename(&file, &dest) {
+                        let _ = std::fs::remove_dir(&backup);
+                        return Err(format!(
+                            "备份损坏路径失败（{} → {}）: {e}",
+                            file.display(),
+                            dest.display()
+                        ));
+                    }
+                    return Ok(Some(backup));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "创建损坏目录备份容器失败（{}）: {e}",
+                        backup.display()
+                    ));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "无法为损坏文件找到可用的备份文件名（已尝试 1024 个后缀）：{}",
+        file.display()
+    ))
+}
+
+/// 损坏文件备份：将 `<dir>/<file_name>` 原子转移至 `<file_name>.corrupt.<ts>[.<n>].bak`，
+/// 保留原始损坏字节供用户排查或手工恢复。文件真正不存在（NotFound）时返回 `Ok(None)`。
+pub(crate) fn backup_corrupt_file(
+    dir: &std::path::Path,
+    file_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stem = format!("{file_name}.corrupt.{ts}");
+    backup_corrupt_file_with_stem(dir, file_name, &stem)
 }
 
 /// 进程内单调递增序号：与 pid、纳秒时间戳一起拼进临时文件名，保证并发落盘
@@ -177,14 +332,189 @@ fn validate_jump_graph(hosts: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+/// 加载归一化前校验配置容器字段类型：缺失或 `null` 允许按默认值补齐，
+/// 任意容器字段出现错误类型（如 `settings` 非对象、`hosts` 非数组等）立即返回错误进入保护态，
+/// 彻底杜绝后续 `serde_json::Value` 索引赋值触发 panic。
+fn validate_config_schema(data: &Value) -> Result<(), String> {
+    let Some(root) = data.as_object() else {
+        return Err("顶层必须为 JSON 对象".into());
+    };
+    for key in ["hosts", "snippets", "forwards", "bookmarks"] {
+        if let Some(v) = root.get(key) {
+            if !v.is_null() {
+                let Some(arr) = v.as_array() else {
+                    return Err(format!("字段 {key} 必须为数组"));
+                };
+                if arr.iter().any(|item| !item.is_object()) {
+                    return Err(format!("字段 {key} 中包含非对象元素"));
+                }
+            }
+        }
+    }
+    if let Some(v) = root.get("groups") {
+        if !v.is_null() {
+            let Some(arr) = v.as_array() else {
+                return Err("字段 groups 必须为数组".into());
+            };
+            if arr
+                .iter()
+                .any(|item| !(item.is_string() || item.is_object()))
+            {
+                return Err("字段 groups 中包含非法元素".into());
+            }
+        }
+    }
+    if let Some(v) = root.get("history") {
+        if !v.is_null() && !v.is_array() {
+            return Err("字段 history 必须为数组".into());
+        }
+    }
+    for key in ["knownHosts", "settings"] {
+        if let Some(v) = root.get(key) {
+            if !v.is_null() && !v.is_object() {
+                return Err(format!("字段 {key} 必须为对象"));
+            }
+        }
+    }
+    if let Some(settings) = root.get("settings").and_then(Value::as_object) {
+        for key in [
+            "ai",
+            "terminal",
+            "sessionLog",
+            "clouds",
+            "keybindings",
+            "ui",
+        ] {
+            if let Some(v) = settings.get(key) {
+                if !v.is_null() && !v.is_object() {
+                    return Err(format!("字段 settings.{key} 必须为对象"));
+                }
+            }
+        }
+        if let Some(v) = settings.get("cloudAccounts") {
+            if !v.is_null() {
+                let Some(arr) = v.as_array() else {
+                    return Err("字段 settings.cloudAccounts 必须为数组".into());
+                };
+                if arr.iter().any(|item| !item.is_object()) {
+                    return Err("字段 settings.cloudAccounts 中包含非对象元素".into());
+                }
+            }
+        }
+        if let Some(ai) = settings.get("ai").and_then(Value::as_object) {
+            if let Some(v) = ai.get("models") {
+                if !v.is_null() {
+                    let Some(arr) = v.as_array() else {
+                        return Err("字段 settings.ai.models 必须为数组".into());
+                    };
+                    if arr.iter().any(|item| !item.is_object()) {
+                        return Err("字段 settings.ai.models 中包含非对象元素".into());
+                    }
+                }
+            }
+            if let Some(v) = ai.get("toolSupport") {
+                if !v.is_null() && !v.is_object() {
+                    return Err("字段 settings.ai.toolSupport 必须为对象".into());
+                }
+            }
+        }
+        if let Some(term) = settings.get("terminal").and_then(Value::as_object) {
+            if let Some(v) = term.get("customThemes") {
+                if !v.is_null() {
+                    let Some(arr) = v.as_array() else {
+                        return Err("字段 settings.terminal.customThemes 必须为数组".into());
+                    };
+                    if arr.iter().any(|item| !item.is_object()) {
+                        return Err("字段 settings.terminal.customThemes 中包含非对象元素".into());
+                    }
+                }
+            }
+        }
+        if let Some(ui) = settings.get("ui").and_then(Value::as_object) {
+            for key in [
+                "favoriteHostIds",
+                "collapsedGroups",
+                "customGroups",
+                "groupOrder",
+            ] {
+                if let Some(v) = ui.get(key) {
+                    if !v.is_null() {
+                        let Some(arr) = v.as_array() else {
+                            return Err(format!("字段 settings.ui.{key} 必须为数组"));
+                        };
+                        if arr.iter().any(|item| !item.is_string()) {
+                            return Err(format!("字段 settings.ui.{key} 中包含非字符串元素"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(kb) = settings.get("keybindings").and_then(Value::as_object) {
+            for (action, v) in kb {
+                if v.is_null() || v.is_string() {
+                    continue;
+                }
+                let Some(arr) = v.as_array() else {
+                    return Err(format!(
+                        "字段 settings.keybindings.{action} 必须为字符串或字符串数组"
+                    ));
+                };
+                if arr.iter().any(|item| !item.is_string()) {
+                    return Err(format!(
+                        "字段 settings.keybindings.{action} 中包含非字符串元素"
+                    ));
+                }
+            }
+        }
+        if let Some(clouds) = settings.get("clouds").and_then(Value::as_object) {
+            for p in ["tencent", "aliyun"] {
+                if let Some(v) = clouds.get(p) {
+                    if !v.is_null() && !v.is_object() {
+                        return Err(format!("字段 settings.clouds.{p} 必须为对象"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn load(dir: PathBuf) -> Store {
         std::fs::create_dir_all(&dir).ok();
         let file = dir.join("nebulashell-config.json");
-        let mut data = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .unwrap_or_else(defaults);
+        let (mut data, load_err) = match std::fs::read_to_string(&file) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(v) => match validate_config_schema(&v) {
+                    Ok(()) => (v, None),
+                    Err(detail) => {
+                        let reason = format!(
+                            "配置文件结构损坏（{detail}），已进入保护态禁止覆盖原文件：{}",
+                            file.display()
+                        );
+                        eprintln!("[store] {reason}");
+                        (defaults(), Some(reason))
+                    }
+                },
+                Err(e) => {
+                    let reason = format!(
+                        "配置文件 JSON 解析失败（{e}），已进入保护态禁止覆盖原文件：{}",
+                        file.display()
+                    );
+                    eprintln!("[store] {reason}");
+                    (defaults(), Some(reason))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (defaults(), None),
+            Err(e) => {
+                let reason = format!(
+                    "配置文件读取失败（{e}），已进入保护态禁止覆盖原文件：{}",
+                    file.display()
+                );
+                eprintln!("[store] {reason}");
+                (defaults(), Some(reason))
+            }
+        };
         // 归一化默认值(镜像 JS _load)
         if data["settings"].is_null() {
             data["settings"] = defaults()["settings"].clone();
@@ -290,40 +620,274 @@ impl Store {
                 true
             }
         };
+        let dirty_init = load_err.is_none() && history_changed;
         Store {
             dir,
-            data: Mutex::new(data),
-            use_keyring: true,
-            dirty: std::sync::atomic::AtomicBool::new(history_changed),
+            data: Arc::new(Mutex::new(data)),
+            write_lock: Arc::new(Mutex::new(())),
+            load_error: Arc::new(Mutex::new(load_err)),
+            dirty: std::sync::atomic::AtomicBool::new(dirty_init),
+            #[cfg(test)]
+            fail_encrypt: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            before_write_lock_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_disk_write_hook: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 测试用:禁用 keyring,凭据走 base64 回退
+    /// 测试便捷入口：历史上用于禁用系统 keyring；当前生产与测试已统一使用本机 AES-256-GCM
+    /// 存储（不再依赖 keyring），行为与 `Store::load` 完全一致。
     pub fn load_plain(dir: PathBuf) -> Store {
-        let mut s = Store::load(dir);
-        s.use_keyring = false;
-        s
+        Store::load(dir)
     }
 
-    /// 短锁取一份快照，写盘在调用线程完成（同步变更接口与退出路径使用）。
-    /// 写盘失败不影响内存态；需要异步落盘的后台路径走 `save_async`。
+    /// 是否处于配置加载失败（IO/权限/JSON 损坏）导致的只读保护态。
+    pub fn is_degraded(&self) -> bool {
+        self.load_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// 返回加载失败保护态的错误原因；正常加载返回 `None`。
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 供持有 `write_lock` 的写盘路径校验是否允许覆写磁盘原文件。
+    pub(super) fn ensure_writable(&self) -> Result<(), String> {
+        Self::check_writable(&self.load_error)
+    }
+
+    fn check_writable(load_error: &Mutex<Option<String>>) -> Result<(), String> {
+        if let Some(reason) = load_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Err(reason.clone());
+        }
+        Ok(())
+    }
+
+    /// 显式恢复入口：在 `write_lock` 内先将损坏的原配置文件备份为
+    /// `nebulashell-config.json.corrupt.<ts>.<seq>.bak`，成功后再解除保护态允许写入。
+    pub fn backup_corrupt_and_unlock(&self) -> Result<Option<PathBuf>, String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let degraded = self
+            .load_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !degraded {
+            return Ok(None);
+        }
+        let backup = backup_corrupt_file(&self.dir, "nebulashell-config.json")?;
+        *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(backup)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_encrypt_for_test(&self, fail: bool) {
+        self.fail_encrypt
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_write_lock_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .before_write_lock_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_disk_write_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .before_disk_write_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fire_hook(slot: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>) {
+        let hook = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(cb) = hook {
+            cb();
+        }
+    }
+
+    /// 事务式原子提交：
+    /// 1. 获取 `write_lock` 串行化全部持久化提交；
+    /// 2. 短锁克隆当前 `self.data` 生成候选副本并执行 `mutate`；
+    /// 3. 若需要落盘，先 `write_data_at` 写盘；仅写盘成功后再短锁把变更字段发布到 `self.data`。
+    ///
+    /// 写盘失败时共享内存从未被触碰，无需回滚，彻底消除先改内存后回滚带来的并发覆盖与脏读窗口。
+    pub fn commit<T, F>(&self, mutate: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Value) -> Result<(T, bool), String>,
+    {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.snapshot();
+        let mut candidate = base.clone();
+        let (result, persist) = mutate(&mut candidate)?;
+        if persist {
+            self.ensure_writable()?;
+            #[cfg(test)]
+            Self::fire_hook(&self.before_disk_write_hook);
+            Self::write_data_at(&self.dir, &candidate)?;
+            let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(dst), Some(orig), Some(next)) = (
+                data.as_object_mut(),
+                base.as_object(),
+                candidate.as_object(),
+            ) {
+                for (k, v) in next {
+                    if orig.get(k) != Some(v) {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                for k in orig.keys() {
+                    if !next.contains_key(k) {
+                        dst.remove(k);
+                    }
+                }
+            } else {
+                *data = candidate;
+            }
+        }
+        Ok(result)
+    }
+
+    /// 在 `write_lock` 串行协调下按期望前置值原子记录主机指纹（CAS 语义，SSH TOFU / RDP 证书共用）：
+    /// - 若当前 `knownHosts[key]` 已等于 `new_fp`，视为幂等成功；
+    /// - 若当前值与 `expected` 一致（首连 `None`，或旧格式升级传旧值 `Some(&stored)`），
+    ///   写入 `new_fp` 并尝试 `write_data_at` 写盘（失败或处于保护态时保留进程内存并 `mark_dirty()`）；
+    /// - 若当前值已被并发请求改写为其它指纹，返回 `KnownHostRecord::Conflict { current }`，绝不覆盖。
+    pub fn record_known_host_if_unchanged(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        new_fp: &str,
+    ) -> KnownHostRecord {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let degraded_err = self.load_error();
+        let snapshot = {
+            let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            if !data["knownHosts"].is_object() {
+                data["knownHosts"] = json!({});
+            }
+            let current = data["knownHosts"][key].as_str().map(String::from);
+            if current.as_deref() == Some(new_fp) {
+                // 处于损坏保护态时从未落盘，即使再次命中同指纹也不得误报 Persisted。
+                if let Some(err) = degraded_err {
+                    return KnownHostRecord::SavedInMemoryOnly(err);
+                }
+                return KnownHostRecord::Persisted;
+            }
+            if current.as_deref() != expected {
+                return KnownHostRecord::Conflict {
+                    current: current.unwrap_or_default(),
+                };
+            }
+            data["knownHosts"][key] = json!(new_fp);
+            data.clone()
+        };
+        if let Some(err) = degraded_err {
+            self.mark_dirty();
+            return KnownHostRecord::SavedInMemoryOnly(err);
+        }
+        if let Err(e) = Self::write_data_at(&self.dir, &snapshot) {
+            self.mark_dirty();
+            return KnownHostRecord::SavedInMemoryOnly(e);
+        }
+        KnownHostRecord::Persisted
+    }
+
+    /// 在 `write_lock` 串行协调下记录主机指纹（无前置期望的便捷写入，供单测使用）。
+    pub fn record_known_host(&self, key: &str, fingerprint: &str) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_writable()?;
+        let snapshot = {
+            let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            if !data["knownHosts"].is_object() {
+                data["knownHosts"] = json!({});
+            }
+            data["knownHosts"][key] = json!(fingerprint);
+            data.clone()
+        };
+        if let Err(e) = Self::write_data_at(&self.dir, &snapshot) {
+            self.mark_dirty();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// 检查指定端口转发规则是否仍存在于当前已提交配置中（供 `forward:start` 登记前复核）。
+    pub fn has_forward_rule(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        data["forwards"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|f| f["id"].as_str() == Some(id)))
+    }
+
+    /// 在 `write_lock` 串行协调下取快照并落盘（同步路径与退出路径使用）。
     pub fn save(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_writable()?;
         let snapshot = self.snapshot();
+        #[cfg(test)]
+        Self::fire_hook(&self.before_disk_write_hook);
         Self::write_data_at(&self.dir, &snapshot)
     }
 
-    /// 短锁取快照，供异步落盘（`save_async` / `flush_if_dirty_async`）使用。
-    fn snapshot(&self) -> Value {
-        self.data.lock().unwrap().clone()
+    /// 短锁取只读快照，供 `commit` / `save` 与外部只读校验使用。
+    pub fn snapshot(&self) -> Value {
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 异步落盘：短锁取快照 → 序列化与原子写在阻塞线程池执行，不占用 tokio worker。
+    #[cfg(test)]
+    pub(crate) fn mutate_data_for_test<R>(&self, f: impl FnOnce(&mut Value) -> R) -> R {
+        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut data)
+    }
+
+    /// 异步落盘：在阻塞线程池内先取 `write_lock` 再取快照并原子写盘，
+    /// 不占用 tokio worker 且杜绝旧快照反超覆盖新提交。
     pub async fn save_async(&self) -> Result<(), String> {
-        let snapshot = self.snapshot();
+        let write_lock = self.write_lock.clone();
+        let data = self.data.clone();
+        let load_error = self.load_error.clone();
         let dir = self.dir.clone();
-        tokio::task::spawn_blocking(move || Self::write_data_at(&dir, &snapshot))
-            .await
-            .map_err(|e| format!("保存配置失败: {e}"))?
+        #[cfg(test)]
+        let before_lock_hook = self.before_write_lock_hook.clone();
+        #[cfg(test)]
+        let before_write_hook = self.before_disk_write_hook.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            Self::fire_hook(&before_lock_hook);
+            let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            Self::check_writable(&load_error)?;
+            let snapshot = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            #[cfg(test)]
+            Self::fire_hook(&before_write_hook);
+            Self::write_data_at(&dir, &snapshot)
+        })
+        .await
+        .map_err(|e| format!("保存配置失败: {e}"))?
     }
 
     /// 把给定快照写到磁盘(先写唯一 tmp 再 rename,避免半写与并发 rename 竞态)。
@@ -379,7 +943,11 @@ impl Store {
     }
 
     /// 若有未落盘的变更则立即写入;返回是否真的写了。(同步路径：退出事件/显式破坏性动作)
+    /// 处于加载失败保护态时禁止自动覆写原文件。
     pub fn flush_if_dirty(&self) -> bool {
+        if self.is_degraded() {
+            return false;
+        }
         if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
@@ -392,7 +960,11 @@ impl Store {
     }
 
     /// 后台去抖任务的异步版本：脏位有值才快照并把写盘下放阻塞线程池。
+    /// 处于加载失败保护态时禁止自动覆写原文件。
     pub async fn flush_if_dirty_async(&self) -> bool {
+        if self.is_degraded() {
+            return false;
+        }
         if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
@@ -404,16 +976,19 @@ impl Store {
     }
 
     /// 无论是否标记为脏都落盘一次(退出时调用,确保不丢数据)。
+    /// 若配置在启动时读取或解析失败，绝不以空默认状态覆盖磁盘原文件。
     pub fn flush_now(&self) {
+        if let Some(reason) = self.load_error() {
+            eprintln!("[store] 退出刷盘已跳过（{reason}）");
+            return;
+        }
         self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.save().ok();
+        if self.save().is_err() {
+            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub fn list_fingerprints_for_test(&self) -> Vec<Value> {
-        let data = self.data.lock().unwrap();
-        data["knownHosts"]
-            .as_object()
-            .map(|m| m.iter().map(|(k, v)| json!({ "id": k, "fp": v })).collect())
-            .unwrap_or_default()
+        self.list_fingerprints()
     }
 }

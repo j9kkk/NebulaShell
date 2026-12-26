@@ -28,7 +28,7 @@ fn history_list_large_set_matches_reference_filter() {
     }
     let reference = |host_id: &str, kw: &str, limit: usize| -> Vec<Value> {
         let kw_lower = kw.to_lowercase();
-        let data = store.data.lock().unwrap();
+        let data = store.snapshot();
         let mut list: Vec<Value> = data["history"].as_array().unwrap().clone();
         list.reverse();
         if !host_id.is_empty() {

@@ -9,7 +9,7 @@ use crate::state::record_session_event;
 
 use super::handler::{
     disconnect_reason_label, disconnect_status_payload, post_connect_drop_message,
-    DisconnectSignal, SshHandler,
+    DisconnectSignal, PendingRemoteForwards, SshHandler,
 };
 use super::page::PageBinding;
 use super::probe::PingChannel;
@@ -249,6 +249,8 @@ pub struct Session {
     /// 本代传输的强关器(链路根 TCP fd 副本,零锁同步 `shutdown(Both)` 兜底)。
     pub transport: Option<super::TransportKiller>,
     pub(super) disconnect_signal: Arc<DisconnectSignal>,
+    /// 本会话独立的远端转发启动登记在途计数（与该会话的 `SshHandler` 共享，不同会话间完全隔离）。
+    pub(super) pending_remote_forwards: PendingRemoteForwards,
     pub(super) open_channel_timeout: std::time::Duration,
     /// 存活标记(代际身份):被替换/主动断开/远端回收时置 false。
     pub alive: AtomicBool,
@@ -462,6 +464,7 @@ impl SshService {
             // 强关器不可复制:测试钩子只模拟"代次被接管",真连接仍归旧 Arc 所有
             transport: None,
             disconnect_signal: old.disconnect_signal.clone(),
+            pending_remote_forwards: old.pending_remote_forwards.clone(),
             open_channel_timeout: old.open_channel_timeout,
             alive: AtomicBool::new(old.alive.load(Ordering::Relaxed)),
             read_only: AtomicBool::new(old.read_only.load(Ordering::Relaxed)),

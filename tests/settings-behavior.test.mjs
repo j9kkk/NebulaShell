@@ -371,3 +371,25 @@ test('settings: 取消/Esc 共用 dismissSettings，外观配色字体完整回�
   assert.equal(calls.closeCloudForm, 1);
 });
 
+test('settings: 终端分区保存失败时保持未保存状态、不关窗并 toast 错误', async () => {
+  const env = await makeEnv({
+    onSave: async () => { throw new Error('磁盘只读无法写入'); },
+  });
+  const { mod, byId, calls, state, window } = env;
+  mod.bindSettings();
+  mod.openSettings('terminal');
+  byId('term-fontsize').value = '18';
+  byId('term-fontsize').dispatchEvent(new window.Event('input', { bubbles: true }));
+  const applyBefore = calls.applyTheme.length;
+
+  await mod.saveTermSettings();
+
+  assert.equal(state.settings.terminal.fontSize, 14, '写盘失败不得覆盖已保存设置');
+  assert.equal(calls.applyTheme.length, applyBefore, '写盘失败不得重新套用主题');
+  assert.equal(calls.closeAiSettings, 0, '写盘失败不得关闭设置窗口');
+  assert.equal(calls.toast.some((t) => t.type === 'success'), false, '写盘失败不得报成功');
+  assert.equal(calls.toast.at(-1).msg, '磁盘只读无法写入');
+  assert.equal(calls.toast.at(-1).type, 'error');
+  assert.equal(byId('term-draft-status').textContent, '有未保存的更改');
+});
+

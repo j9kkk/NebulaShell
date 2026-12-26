@@ -230,6 +230,7 @@ async fn await_abortable<F: std::future::Future>(
 
 pub(super) struct RunSpec<'a> {
     pub sid: &'a str,
+    pub epoch: u64,
     pub cmd: &'a str,
     pub cwd: &'a str,
     pub sudo_password: Option<&'a str>,
@@ -310,7 +311,7 @@ pub(super) async fn run(
     spec: RunSpec<'_>,
 ) -> Result<RunResult, String> {
     let started = Instant::now();
-    let is_win = super::hostinfo::is_windows_cached(spec.sid);
+    let is_win = super::hostinfo::is_windows_cached(spec.sid, spec.epoch);
     let stdin = if is_win {
         None
     } else {
@@ -324,7 +325,9 @@ pub(super) async fn run(
     let mut ch = match await_abortable(
         spec.abort,
         tokio::time::timeout_at(tokio::time::Instant::from_std(started + spec.hard), {
-            state.ssh.exec_open(spec.sid, &wrapped, stdin.as_deref())
+            state
+                .ssh
+                .exec_open_for_epoch(spec.sid, spec.epoch, &wrapped, stdin.as_deref())
         }),
     )
     .await
@@ -407,7 +410,16 @@ pub(super) async fn run(
         accept(&rest, &mut collector, &mut ui);
     }
     if end != RunEnd::Exited {
-        terminate(state, spec.sid, pgid, spec.sudo_password, spec.cmd, &mut ch).await;
+        terminate(
+            state,
+            spec.sid,
+            spec.epoch,
+            pgid,
+            spec.sudo_password,
+            spec.cmd,
+            &mut ch,
+        )
+        .await;
     }
     ch.close().await;
     if let Some(ui) = ui.as_mut() {
@@ -431,6 +443,7 @@ pub(super) async fn run(
 async fn terminate(
     state: &AppState,
     sid: &str,
+    epoch: u64,
     pgid: Option<u32>,
     password: Option<&str>,
     cmd: &str,
@@ -439,9 +452,9 @@ async fn terminate(
     let Some(pg) = pgid else {
         return;
     };
-    if super::hostinfo::is_windows_cached(sid) {
+    if super::hostinfo::is_windows_cached(sid, epoch) {
         let kill_cmd = format!("taskkill /PID {pg} /T /F");
-        let _ = quick(state, sid, &kill_cmd, None, Duration::from_secs(5)).await;
+        let _ = quick(state, sid, epoch, &kill_cmd, None, Duration::from_secs(5)).await;
         let _ = tokio::time::timeout(Duration::from_millis(1500), async {
             while ch.next().await.is_some() {}
         })
@@ -462,7 +475,7 @@ async fn terminate(
                 "; {sudo} kill -{sig} -- -{pg} 2>/dev/null || {sudo} kill -{sig} {pg} 2>/dev/null"
             ));
         }
-        let _ = quick(state, sid, &script, password, Duration::from_secs(5)).await;
+        let _ = quick(state, sid, epoch, &script, password, Duration::from_secs(5)).await;
         let closed = tokio::time::timeout(Duration::from_millis(wait), async {
             while ch.next().await.is_some() {}
         })
@@ -473,22 +486,26 @@ async fn terminate(
     }
 }
 
-/// 短命令：整段收集输出，超时即放弃（只用于探测类命令）。
+/// 短命令：整段收集输出，超时即放弃（只用于探测类命令，严格绑定 `epoch`）。
 pub(super) async fn quick(
     state: &AppState,
     sid: &str,
+    epoch: u64,
     cmd: &str,
     password: Option<&str>,
     timeout: Duration,
 ) -> Result<(Option<i64>, String), String> {
-    let is_win = super::hostinfo::is_windows_cached(sid);
+    let is_win = super::hostinfo::is_windows_cached(sid, epoch);
     let stdin = if is_win { None } else { sudo_stdin(password) };
     let wrapped = if is_win {
         wrap_windows("", cmd)
     } else {
         wrap("", cmd, password.is_some())
     };
-    let mut ch = state.ssh.exec_open(sid, &wrapped, stdin.as_deref()).await?;
+    let mut ch = state
+        .ssh
+        .exec_open_for_epoch(sid, epoch, &wrapped, stdin.as_deref())
+        .await?;
     let mut out = Vec::new();
     let mut code = None;
     let read = tokio::time::timeout(timeout, async {

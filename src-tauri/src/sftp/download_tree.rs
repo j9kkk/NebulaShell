@@ -11,9 +11,25 @@ pub(super) fn valid_local_root(path: &str) -> bool {
     !path.contains('\0') && std::path::Path::new(path).is_absolute()
 }
 
+/// 跨同代次只读重试共享的递归下载进度与已完成远端路径集合：
+/// 若中途遭遇 SFTP 通道死亡并在同 epoch 重试，跳过已成功落盘的远端文件，
+/// 避免重复下载、重复覆写或生成 `foo (1).txt` 重复副本。
+#[derive(Default)]
+pub struct DownloadTreeState {
+    completed_remote: std::collections::HashSet<String>,
+    recorded_skips: std::collections::HashSet<String>,
+    recorded_failures: std::collections::HashSet<String>,
+    done: u64,
+    skipped: u64,
+    failed: u64,
+    task_bytes: u64,
+    last_error: Option<String>,
+}
+
 /// 目录/批量递归下载引擎(任务中心编排,文件字节不进 JS)。
 /// - local_root 必须已存在:多选/目录下载共用,逐项写入其下;
-/// - 单文件/空目录逐项执行,子项失败不中断其它项,任务级计数由前端按事件聚合;
+/// - 单文件/空目录逐项执行,普通单文件业务错误不中断其它项;
+/// - 遇通道死亡/超时错误立即中止并向上返回 Err,由外层按同 epoch 自愈恢复;
 /// - 每文件先写 <name>.nbpart-<tag> 再 rename,取消/失败不留半成品;
 /// - 符号链接与特殊文件(lstat 类型位)按策略跳过并上报 skip;
 /// - cancel 检查在枚举与逐文件边界,取消返回 cancelled 计数。
@@ -29,6 +45,34 @@ pub async fn download_tree<
     task_id: Option<&str>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
+    let mut state = DownloadTreeState::default();
+    download_tree_with_state(
+        sftp,
+        app,
+        session_id,
+        remote_root,
+        local_root,
+        task_id,
+        cancel,
+        &mut state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_tree_with_state<
+    R: tauri::Runtime,
+    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
+>(
+    sftp: &russh_sftp::client::SftpSession,
+    app: E,
+    session_id: String,
+    remote_root: &str,
+    local_root: &str,
+    task_id: Option<&str>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    state: &mut DownloadTreeState,
+) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
     if !valid_local_root(local_root) {
         return Err("本地目标必须是绝对路径".into());
@@ -39,12 +83,6 @@ pub async fn download_tree<
             .map(|c| c.load(Ordering::Acquire))
             .unwrap_or(false)
     };
-    let mut done: u64 = 0;
-    let mut skipped: u64 = 0;
-    let mut failed: u64 = 0;
-    // 本任务已完成文件的字节数(进度事件的 taskBytes = 它 + 当前文件已传)
-    let mut task_bytes: u64 = 0;
-    let last_error: Option<String> = None;
     // (remote_dir, local_dir, display) 栈式遍历,避免 async 递归装箱
     // 顶层项先 lstat 分型:单文件直接 download_one,目录才入栈遍历
     // (copy 一个文件时 remote_root 本身是文件,readdir 必然失败)
@@ -66,6 +104,12 @@ pub async fn download_tree<
         );
     }
     if !root_meta.is_dir() {
+        if state.completed_remote.contains(&root_path) {
+            return Ok(json!({
+                "cancelled": false, "done": state.done, "skipped": state.skipped,
+                "failed": state.failed, "bytes": state.task_bytes, "lastError": None::<String>
+            }));
+        }
         let local_target = std::path::PathBuf::from(local_root).join(&root_name);
         if let Err(e) = tokio::fs::create_dir_all(local_root).await {
             return Err(format!("创建本地目标目录失败: {e}"));
@@ -78,17 +122,24 @@ pub async fn download_tree<
             &local_target,
             &root_name,
             task_id,
-            (0, 0),
+            (state.task_bytes, state.done),
             cancel.as_ref(),
         )
         .await
         {
-            Ok(bytes) => Ok(
-                json!({ "cancelled": false, "done": 1, "skipped": 0, "failed": 0, "bytes": bytes, "lastError": None::<String> }),
-            ),
+            Ok(bytes) => {
+                state.completed_remote.insert(root_path);
+                state.done += 1;
+                state.task_bytes += bytes;
+                Ok(json!({
+                    "cancelled": false, "done": state.done, "skipped": 0,
+                    "failed": 0, "bytes": state.task_bytes, "lastError": None::<String>
+                }))
+            }
             Err(e) if e == "__cancelled__" => Ok(
                 json!({ "cancelled": true, "done": 0, "skipped": 0, "failed": 0, "lastError": None::<String> }),
             ),
+            Err(e) if super::is_channel_dead_error(&e) => Err(e),
             Err(e) => Ok(
                 json!({ "cancelled": false, "done": 0, "skipped": 0, "failed": 1, "lastError": Some(format!("{root_name}: {e}")) }),
             ),
@@ -101,12 +152,18 @@ pub async fn download_tree<
         vec![(root_path, root_local_dir, String::new())];
     while let Some((remote_dir, local_dir, display)) = stack.pop() {
         if cancelled() {
-            return Ok(
-                json!({ "cancelled": true, "done": done, "skipped": skipped, "failed": failed, "bytes": task_bytes }),
-            );
+            return Ok(json!({
+                "cancelled": true, "done": state.done, "skipped": state.skipped,
+                "failed": state.failed, "bytes": state.task_bytes
+            }));
         }
         if let Err(e) = tokio::fs::create_dir_all(&local_dir).await {
-            failed += 1;
+            if state
+                .recorded_failures
+                .insert(format!("mkdir:{remote_dir}"))
+            {
+                state.failed += 1;
+            }
             emit_evt(
                 &app,
                 "sftp:progress",
@@ -121,14 +178,26 @@ pub async fn download_tree<
         let entries = match sftp.read_dir(&remote_dir).await {
             Ok(e) => e,
             Err(e) => {
-                failed += 1;
+                let msg = e.to_string();
+                // 通道死亡或根目录自身无法列举时直接返回 Err，避免把致命失败吞成 ok:true / failed:1，
+                // 同时让外层只读自愈逻辑在同代次重试失败时完整保留双错原因。
+                if display.is_empty() || super::is_channel_dead_error(&msg) {
+                    return Err(msg);
+                }
+                if state
+                    .recorded_failures
+                    .insert(format!("readdir:{remote_dir}"))
+                {
+                    state.failed += 1;
+                    state.last_error = Some(format!("{display}: {msg}"));
+                }
                 emit_evt(
                     &app,
                     "sftp:progress",
                     json!({
                         "sessionId": session_id, "taskId": task_id, "op": "download",
-                        "name": if display.is_empty() { remote_dir.clone() } else { display.clone() },
-                        "stage": "readdir-failed", "error": e.to_string(),
+                        "name": display.clone(),
+                        "stage": "readdir-failed", "error": msg,
                     }),
                 );
                 continue;
@@ -136,9 +205,10 @@ pub async fn download_tree<
         };
         for entry in entries {
             if cancelled() {
-                return Ok(
-                    json!({ "cancelled": true, "done": done, "skipped": skipped, "failed": failed, "bytes": task_bytes }),
-                );
+                return Ok(json!({
+                    "cancelled": true, "done": state.done, "skipped": state.skipped,
+                    "failed": state.failed, "bytes": state.task_bytes
+                }));
             }
             let child = entry.file_name();
             if child == "." || child == ".." {
@@ -156,19 +226,25 @@ pub async fn download_tree<
                 meta.is_symlink() || meta.permissions.map(|p| (p >> 12) & 0xf) == Some(0xa);
             let is_dir = meta.is_dir();
             if is_symlink {
-                skipped += 1;
-                emit_evt(
-                    &app,
-                    "sftp:progress",
-                    json!({
-                        "sessionId": session_id, "taskId": task_id, "op": "download",
-                        "name": display, "stage": "skip", "why": "symlink",
-                    }),
-                );
+                if state.recorded_skips.insert(remote_path) {
+                    state.skipped += 1;
+                    emit_evt(
+                        &app,
+                        "sftp:progress",
+                        json!({
+                            "sessionId": session_id, "taskId": task_id, "op": "download",
+                            "name": display, "stage": "skip", "why": "symlink",
+                        }),
+                    );
+                }
                 continue;
             }
             if is_dir {
                 stack.push((remote_path, local_dir.join(&child), display));
+                continue;
+            }
+            // 同代次重试恢复：已成功落盘的远端文件跳过，绝不重复下载或生成 `(1)` 重复文件。
+            if state.completed_remote.contains(&remote_path) {
                 continue;
             }
             match download_one(
@@ -179,22 +255,30 @@ pub async fn download_tree<
                 &local_dir.join(&child),
                 &display,
                 task_id,
-                (task_bytes, done),
+                (state.task_bytes, state.done),
                 cancel.as_ref(),
             )
             .await
             {
                 Ok(bytes) => {
-                    done += 1;
-                    task_bytes += bytes;
+                    state.completed_remote.insert(remote_path);
+                    state.done += 1;
+                    state.task_bytes += bytes;
                 }
                 Err(e) if e == "__cancelled__" => {
-                    return Ok(
-                        json!({ "cancelled": true, "done": done, "skipped": skipped, "failed": failed, "bytes": task_bytes }),
-                    );
+                    return Ok(json!({
+                        "cancelled": true, "done": state.done, "skipped": state.skipped,
+                        "failed": state.failed, "bytes": state.task_bytes
+                    }));
+                }
+                Err(e) if super::is_channel_dead_error(&e) => {
+                    return Err(e);
                 }
                 Err(e) => {
-                    failed += 1;
+                    if state.recorded_failures.insert(remote_path) {
+                        state.failed += 1;
+                        state.last_error = Some(format!("{display}: {e}"));
+                    }
                     emit_evt(
                         &app,
                         "sftp:progress",
@@ -207,9 +291,10 @@ pub async fn download_tree<
             }
         }
     }
-    Ok(
-        json!({ "cancelled": false, "done": done, "skipped": skipped, "failed": failed, "bytes": task_bytes, "lastError": last_error }),
-    )
+    Ok(json!({
+        "cancelled": false, "done": state.done, "skipped": state.skipped,
+        "failed": state.failed, "bytes": state.task_bytes, "lastError": state.last_error
+    }))
 }
 
 /// 单文件下载(带 .part 原子发布):download 的原子化变体,进度事件带 display。
@@ -274,15 +359,20 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err("__cancelled__".into());
         }
-        let n = remote.read(&mut buf).await.map_err(|e| {
-            let _ = tokio::fs::remove_file(&part_path);
-            e.to_string()
-        })?;
+        let n = match remote.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                drop(local);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e.to_string());
+            }
+        };
         if n == 0 {
             break;
         }
         if let Err(e) = local.write_all(&buf[..n]).await {
-            let _ = tokio::fs::remove_file(&part_path);
+            drop(local);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(e.to_string());
         }
         got += n as u64;
@@ -300,12 +390,13 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
         }
     }
     if let Err(e) = local.flush().await {
-        let _ = tokio::fs::remove_file(&part_path);
+        drop(local);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(e.to_string());
     }
     drop(local);
     if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(e.to_string());
     }
     Ok(got)

@@ -1,6 +1,6 @@
 // RDP 会话生命周期、后端事件、光标/证书恢复与组合键。
 
-import { api, parseFpError, showCtxMenu, state, stripFpMark, toast } from '../core.js';
+import { api, parseFpError, state, stripFpMark, toast } from '../core.js';
 import {
   canInflateFrames, makeFrameChannel, startNetStat, stopNetStat,
 } from '../desktop-pipeline.js';
@@ -195,9 +195,13 @@ export function bindRdpEvents() {
     return pending;
   };
   window.nebula.on('rdp:state', (payload) => {
+    const next = payload?.state;
+    if (next === 'cert-warning') {
+      toast(payload.warning || '远程桌面证书指纹已在本进程中信任，写盘失败，将稍后重试', 'warn');
+      return;
+    }
     const pane = route(payload?.sessionId);
     if (!pane) return;
-    const next = payload.state;
     if (next === 'connected' || next === 'resized') {
       pane.phase = 'connected';
       if (payload.width && payload.height) {
@@ -244,18 +248,6 @@ export function sendRdpCombo(pane, combo) {
   if (target.readOnly) return toast('只读模式下不能发送按键', 'error');
   api('rdp:input', { sessionId: target.sessionId, input: { kind: 'combo', combo } }).catch((e) => toast('发送按键失败:' + e.message, 'error'));
   target.surface?.focus?.({ preventScroll: true });
-}
-
-/// 右键菜单(单层 ≤10 行):组合键是二级,一级仍留给会话/布局动作。
-export function openRdpKeyMenu(x, y, pane) {
-  const target = pane || activeRdpPane();
-  if (!target) return;
-  showCtxMenu(x, y, RDP_COMBOS.map((item) => ({
-    label: item.label,
-    key: item.hint,
-    disabled: !target.sessionId,
-    run: () => sendRdpCombo(target, item.combo),
-  })));
 }
 
 export function setRdpReadOnly(pane, value) {

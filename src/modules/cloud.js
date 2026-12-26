@@ -25,12 +25,62 @@ export const CLOUD_KEY_HELP_FOOT = '密钥仅加密保存在本机，不会上�
 
 export function providerLabel(p) { return PROVIDER_LABEL[p] || p; }
 
+/// 单调世代号:每次刷新或本地变更账号列表递增,丢弃较旧的 cloud:accounts 迟到响应,
+/// 避免删除前发起的刷新晚到把已删账号写回 state.cloudAccounts。
+let accountsGen = 0;
+
 /// 账号列表(含已保存凭据的形态)。secret 不回传,编辑时留空 = 保持不变
 export async function refreshCloudAccounts() {
+  const gen = ++accountsGen;
   const r = await api('cloud:accounts');
+  if (gen !== accountsGen) return;
   state.cloudAccounts = r.accounts || [];
+  pruneCloudResultsByAccounts(new Set(state.cloudAccounts.map((a) => a.id)));
   renderCloudAccounts();
   renderCloudImportStrip();
+}
+
+function syncCloudResultsView() {
+  const tbody = $('#cloud-tbody');
+  if (!tbody) return;
+  if (!state.cloudResults?.length) {
+    tbody.innerHTML = '';
+    $('#cloud-table')?.classList.add('hidden');
+    const countEl = $('#cloud-count');
+    if (countEl) countEl.textContent = '';
+    $('#btn-cloud-import-selected')?.classList.add('hidden');
+    const statusEl = $('#cloud-status');
+    if (statusEl) {
+      statusEl.textContent = state.cloudAccounts?.length
+        ? '点击拉取将自动探测已配账号的所有地域'
+        : '请先在设置中添加云账号';
+    }
+    return;
+  }
+  renderCloudRows();
+  const statusEl = $('#cloud-status');
+  if (statusEl) statusEl.textContent = `获取到 ${state.cloudResults.length} 台实例(按地域分组)`;
+}
+
+function pruneDeletedAccountResults(accountId) {
+  if (!accountId || !Array.isArray(state.cloudResults) || !state.cloudResults.length) return false;
+  const before = state.cloudResults.length;
+  state.cloudResults = state.cloudResults.filter((it) => it?.cloud?.accountId !== accountId);
+  if (state.cloudResults.length === before) return false;
+  syncCloudResultsView();
+  return true;
+}
+
+function pruneCloudResultsByAccounts(validIds) {
+  if (!Array.isArray(state.cloudResults) || !state.cloudResults.length) return false;
+  const before = state.cloudResults.length;
+  state.cloudResults = state.cloudResults.filter((it) => {
+    const aid = it?.cloud?.accountId;
+    return !aid || validIds.has(aid);
+  });
+  if (state.cloudResults.length === before) return false;
+  syncCloudResultsView();
+  return true;
 }
 
 let formParkTimer = null;
@@ -120,9 +170,18 @@ export function renderCloudAccounts() {
     row.querySelector('.ca-edit').addEventListener('click', () => editCloudAccount(a));
     row.querySelector('.ca-del').addEventListener('click', async () => {
       if (!(await askConfirm(`删除云账号「${a.label || a.keyId}」?已导入的主机不受影响。`, { title: '删除云账号', okText: '删除' }))) return;
-      await api('cloud:deleteAccount', { id: a.id });
-      if (state.cloudEditing?.id === a.id) closeCloudForm();
-      await refreshCloudAccounts();
+      try {
+        await api('cloud:deleteAccount', { id: a.id });
+        // 立刻递增世代号并从本地账号列表移除,避免旧刷新或 refreshCloudAccounts 挂起期间
+        // 迟到的 cloud:accounts / cloud:fetchAll 误将已删账号视为有效
+        accountsGen += 1;
+        state.cloudAccounts = (state.cloudAccounts || []).filter((x) => x.id !== a.id);
+        if (state.cloudEditing?.id === a.id) closeCloudForm();
+        pruneDeletedAccountResults(a.id);
+        await refreshCloudAccounts();
+      } catch (e) {
+        toast('删除云账号失败：' + (e?.message || '未知错误'), 'error');
+      }
     });
     box.appendChild(row);
   }
@@ -452,11 +511,12 @@ export async function saveCloudAccountFromForm() {
   if (err) return toast(err, 'error');
   try {
     await api('cloud:saveAccount', p);
+    accountsGen += 1;
     toast(state.cloudEditing ? '云账号已更新' : '云账号已添加', 'success');
     closeCloudForm();
     await refreshCloudAccounts();
   } catch (e) {
-    toast('保存失败：' + e.message, 'error');
+    toast('保存失败：' + (e?.message || '未知错误'), 'error');
   }
 }
 
@@ -468,7 +528,13 @@ export async function cloudFetchAll() {
   $('#btn-cloud-fetch').disabled = true;
   try {
     const r = await api('cloud:fetchAll', { accountIds: ids });
-    state.cloudResults = (r.instances || []).filter((i) => i.host);
+    // 防止拉取期间删除云账号导致迟到响应把已删账号的实例回填进 cloudResults
+    const validIds = new Set((state.cloudAccounts || []).map((a) => a.id));
+    state.cloudResults = (r.instances || []).filter((i) => {
+      if (!i.host) return false;
+      const aid = i?.cloud?.accountId;
+      return !aid || validIds.has(aid);
+    });
     // 错误去重后展示(单地域失败不阻断)
     const errs = [...new Set(r.errors || [])];
     const errBox = $('#cloud-errors');
@@ -481,8 +547,11 @@ export async function cloudFetchAll() {
       errBox.classList.add('hidden');
     }
     if (!state.cloudResults.length) {
-      $('#cloud-status').textContent = '所有地域均未发现可用实例(无公网 IP 的实例已过滤)';
+      $('#cloud-status').textContent = state.cloudAccounts?.length
+        ? '所有地域均未发现可用实例(无公网 IP 的实例已过滤)'
+        : '请先在设置中添加云账号';
       renderCloudRows();
+      if (!state.cloudAccounts?.length) $('#cloud-table')?.classList.add('hidden');
       return;
     }
     $('#cloud-status').textContent = `获取到 ${state.cloudResults.length} 台实例(按地域分组)`;
@@ -579,8 +648,25 @@ export function instancePayload(it, group) {
   };
 }
 
+function assertCloudAccountPresent(it) {
+  const accountId = it?.cloud?.accountId;
+  if (!accountId) return;
+  if (Array.isArray(state.cloudAccounts) && !state.cloudAccounts.some((a) => a.id === accountId)) {
+    pruneDeletedAccountResults(accountId);
+    throw new Error('关联的云账号已删除，请刷新云主机列表');
+  }
+}
+
 export async function importInstance(it) {
-  return api('hosts:save', instancePayload(it, providerLabel(it.cloud.provider)));
+  assertCloudAccountPresent(it);
+  try {
+    return await api('hosts:save', instancePayload(it, providerLabel(it.cloud.provider)));
+  } catch (e) {
+    if (it?.cloud?.accountId && /云账号已删除/.test(String(e?.message || ''))) {
+      pruneDeletedAccountResults(it.cloud.accountId);
+    }
+    throw e;
+  }
 }
 
 export async function cloudImportSelected() {

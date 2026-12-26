@@ -33,7 +33,8 @@ pub(crate) use handler::{
 };
 pub use handler::{
     AsyncReadWrite, BoxStream, DisconnectInfo, DisconnectSignal, FpMismatch, HandlerError,
-    RemoteForward, RemoteTargets, SshHandler, EXEC_TIMEOUT_MSG, OPEN_CHANNEL_TIMEOUT_MSG,
+    PendingRemoteForwardGuard, PendingRemoteForwards, RemoteForward, RemoteTargets, SshHandler,
+    EXEC_TIMEOUT_MSG, OPEN_CHANNEL_TIMEOUT_MSG,
 };
 pub use page::{PageAuth, PageBinding};
 pub(crate) use page::{RevokedPageConn, PAGE_AUTH_REQUIRED_MSG, PAGE_STALE_MSG};
@@ -136,6 +137,7 @@ pub struct SetupHop {
     handle: Handle<SshHandler>,
     killer: Option<TransportKiller>,
     disconnect_signal: Arc<DisconnectSignal>,
+    pending_remote_forwards: PendingRemoteForwards,
 }
 
 impl SetupHandles {
@@ -144,11 +146,13 @@ impl SetupHandles {
         handle: Handle<SshHandler>,
         killer: Option<TransportKiller>,
         disconnect_signal: Arc<DisconnectSignal>,
+        pending_remote_forwards: PendingRemoteForwards,
     ) {
         self.0.push(SetupHop {
             handle,
             killer,
             disconnect_signal,
+            pending_remote_forwards,
         });
     }
 
@@ -157,7 +161,7 @@ impl SetupHandles {
         &mut self.0.last_mut().expect("setup 里至少已有一跳").handle
     }
 
-    /// 拆成「主连接句柄、跳板句柄、整条链路的强关器、主连接断连信号」。
+    /// 拆成「主连接句柄、跳板句柄、整条链路的强关器、主连接断连信号、主连接远端转发在途计数」。
     ///
     /// 链路上只有第一跳自建了 TCP socket,其余跳都是它之上的 direct-tcpip 通道,
     /// 因此整条链只有一个强关器;把它交给 Session,断开时才不受句柄锁影响。
@@ -168,21 +172,25 @@ impl SetupHandles {
         Vec<Handle<SshHandler>>,
         Option<TransportKiller>,
         Arc<DisconnectSignal>,
+        PendingRemoteForwards,
     ) {
         let hops = std::mem::take(&mut self.0);
         let mut killer = None;
         let mut last_signal = None;
+        let mut last_pending_remote = None;
         let mut handles = Vec::with_capacity(hops.len());
         for hop in hops {
             if killer.is_none() && hop.killer.is_some() {
                 killer = hop.killer;
             }
             last_signal = Some(hop.disconnect_signal);
+            last_pending_remote = Some(hop.pending_remote_forwards);
             handles.push(hop.handle);
         }
         let main = handles.pop().expect("建连成功后必有主句柄");
         let signal = last_signal.expect("建连成功后必有主连接断连信号");
-        (main, handles, killer, signal)
+        let pending_remote = last_pending_remote.expect("建连成功后必有主连接远端转发在途计数");
+        (main, handles, killer, signal, pending_remote)
     }
 }
 
@@ -347,12 +355,12 @@ impl SshService {
         // VNC 端口，构造一份只替换端口的副本。
         let mut ssh_host = host_full.clone();
         ssh_host["port"] = json!(ssh_port);
-        let (handle, killer, signal) = self
+        let (handle, killer, signal, pending_remote) = self
             .connect_one(self.store.clone(), &ssh_host, None)
             .await
             .map_err(|e| format!("同主机 SSH 隧道 {}:{} 失败: {}", host_addr, ssh_port, e))?;
         let mut setup = SetupHandles::default();
-        setup.push(handle, killer, signal);
+        setup.push(handle, killer, signal, pending_remote);
         let ch = setup
             .last_mut()
             .channel_open_direct_tcpip("127.0.0.1", u32::from(dest_port), "127.0.0.1", 0)

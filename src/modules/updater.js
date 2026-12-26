@@ -590,11 +590,3 @@ export async function startUpdater() {
   if (!snapshot.enabled) return;
   await checkForUpdates({ silent: true });
 }
-
-export function updaterSnapshot() {
-  return { status: { ...status }, progress: progress ? { ...progress } : null, pendingBadge, busy };
-}
-
-export function resetUpdaterState() {
-  status = { ...EMPTY_STATUS }; progress = null; loaded = false; checking = null; busy = false; pendingBadge = false;
-}

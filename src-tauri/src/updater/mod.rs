@@ -81,24 +81,15 @@ impl Blocked {
 
 /// 持久化的"跳过此版本"(存 `settings.skippedUpdateVersion`)。
 pub fn skipped_version(store: &crate::config::Store) -> Option<String> {
-    let data = store.data.lock().unwrap();
-    data["settings"]["skippedUpdateVersion"]
-        .as_str()
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
-        .map(str::to_string)
+    store.skipped_update_version()
 }
 
-/// 写入 / 清除跳过版本并立即落盘(低频操作,不值得走去抖)。
-pub fn set_skipped_version(store: &crate::config::Store, version: Option<&str>) {
-    {
-        let mut data = store.data.lock().unwrap();
-        data["settings"]["skippedUpdateVersion"] = match version {
-            Some(version) => json!(version),
-            None => Value::Null,
-        };
-    }
-    store.flush_now();
+/// 写入 / 清除跳过版本并经 Store::commit 事务落盘（与 save_settings / delete_cloud_account 串行）。
+pub fn set_skipped_version(
+    store: &crate::config::Store,
+    version: Option<&str>,
+) -> Result<(), String> {
+    store.set_skipped_update_version(version)
 }
 
 /// 把插件错误翻译成「可读中文摘要 + 原始详情」。摘要只按大类给,详情永远带原文。
@@ -358,6 +349,6 @@ fn skip(state: &AppState, payload: &Value) -> Result<Value, String> {
         .map(str::trim)
         .filter(|version| !version.is_empty())
         .map(str::to_string);
-    set_skipped_version(&state.store, version.as_deref());
+    set_skipped_version(&state.store, version.as_deref())?;
     Ok(json!({ "skippedVersion": version }))
 }

@@ -422,9 +422,14 @@ export async function refreshForwards() {
     });
     tr.querySelector('.fw-del').addEventListener('click', async () => {
       if (!(await askConfirm(`删除规则「${r.name}」?`, { title: '删除转发规则', okText: '删除' }))) return;
-      await api('forward:stop', { id: r.id }).catch(() => {});
-      await api('forwards:delete', { id: r.id });
-      refreshForwards();
+      try {
+        // 规则删除写盘与停止监听由后端原子协调:只有写盘成功后后端才停止活跃转发,
+        // 避免写盘失败时规则仍在但转发被提前断开。
+        await api('forwards:delete', { id: r.id });
+        await refreshForwards();
+      } catch (e) {
+        toast('删除失败:' + (e?.message || '未知错误'), 'error');
+      }
     });
     tbody.appendChild(tr);
   }

@@ -110,17 +110,7 @@ pub(crate) fn log_dir_from_setting(dir_setting: &str, test_mode: bool) -> PathBu
 /// 解析。`sessionLog:list` / `log:dir` / `log:start` / `start_auto_log` 全部经由此函数,
 /// 避免录制路径与扫描路径各走一套目录、用户改目录后录像列表扫不到的问题。
 pub(crate) fn resolve_log_dir(state: &AppState) -> PathBuf {
-    let dir = state
-        .store
-        .data
-        .lock()
-        .unwrap()
-        .get("settings")
-        .and_then(|s| s.get("sessionLog"))
-        .and_then(|sl| sl.get("dir"))
-        .and_then(|d| d.as_str())
-        .unwrap_or("")
-        .to_string();
+    let dir = state.store.session_log_dir_setting();
     log_dir_from_setting(&dir, state.test_mode)
 }
 

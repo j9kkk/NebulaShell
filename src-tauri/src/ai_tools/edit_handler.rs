@@ -4,8 +4,8 @@ use super::audit::audit;
 use super::edit::{self, EditError, EditSpec};
 use super::files;
 use super::{
-    ai_access, err, err_or_gone, host_key_in_run_scope, now_ms, path_error_or_gone,
-    session_allowed, session_host_in_run_scope, Ctx, SESSION_GONE_MSG,
+    err, err_or_gone, now_ms, path_error_or_gone, validate_tool_session, Ctx, ValidatedToolSession,
+    SESSION_GONE_MSG,
 };
 use crate::state::AppState;
 use async_trait::async_trait;
@@ -96,7 +96,7 @@ async fn edit_error_or_gone(state: &AppState, sid: &str, epoch: u64, e: EditErro
 }
 
 async fn open_sftp_io(ctx: &Ctx<'_>) -> Result<std::sync::Arc<SftpSession>, Value> {
-    match ctx.state.ssh.open_sftp(&ctx.sid).await {
+    match ctx.state.ssh.open_sftp_for_epoch(&ctx.sid, ctx.epoch).await {
         Ok(s) => Ok(s),
         Err(e) => Err(err_or_gone(
             ctx.state,
@@ -234,29 +234,18 @@ pub(super) async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Va
 }
 
 /// 回滚 IPC（`ai:rollback-edit`）：只允许回滚本会话刚写入的那份内容。
-/// 与工具调用共用同一套主机范围 / 会话白名单 / 敏感路径校验。
+/// 与工具调用共用同一套主机范围 / hostKey 一致性 / 会话白名单 / 连接代次绑定校验。
 pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
-    let sid = p["sessionId"].as_str().unwrap_or("").to_string();
-    if let Some(hk) = p["hostKey"].as_str() {
-        if !host_key_in_run_scope(p, hk) {
-            return err("out_of_scope", "目标主机不在本轮允许的主机范围内");
-        }
-    }
-    if !session_allowed(p, &sid) {
-        return err("host_not_linked", "该主机不在本对话已链接的主机内");
-    }
-    let session = state.ssh.sessions.lock().await.get(&sid).cloned();
-    let Some(session) = session.filter(|s| s.is_transport_alive()) else {
-        return err("session_gone", SESSION_GONE_MSG);
+    let ValidatedToolSession {
+        sid,
+        epoch,
+        session,
+        ..
+    } = match validate_tool_session(state, p).await {
+        Ok(v) => v,
+        Err(e) => return e,
     };
-    let epoch = session.epoch;
-    if !session_host_in_run_scope(p, &session.host) {
-        return err("out_of_scope", "目标会话所属主机不在本轮允许的主机范围内");
-    }
-    if ai_access(state, &session.host) == "deny" {
-        return err("host_denied", "该主机设置为禁止 AI 访问");
-    }
-    let sftp = match state.ssh.open_sftp(&sid).await {
+    let sftp = match state.ssh.open_sftp_for_epoch(&sid, epoch).await {
         Ok(s) => s,
         Err(e) => return err_or_gone(state, &sid, epoch, format!("无法打开 SFTP 通道：{e}")).await,
     };

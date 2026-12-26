@@ -143,50 +143,79 @@ fn ai_access(state: &AppState, host: &Value) -> String {
     let Some(id) = host["id"].as_str() else {
         return "default".to_string();
     };
-    let data = state.store.data.lock().unwrap();
-    data["hosts"]
-        .as_array()
-        .and_then(|hs| hs.iter().find(|h| h["id"] == id))
-        .and_then(|h| h["aiAccess"].as_str())
-        .unwrap_or("default")
-        .to_string()
+    state.store.host_ai_access(id)
 }
 
-/// 会话白名单校验:前端把本轮所有已链接会话一并带来,不在其中的一律拒绝。
-/// 防「模型在参数里编一个 sessionId」把命令落到另一台已打开标签的主机上 ——
-/// 边界判定放在后端,前端解析出错也拦得住。未提供 linkedSessions 时不做限制
-/// (旧客户端/旧代码块路径不传该字段)。
-fn session_allowed(p: &Value, sid: &str) -> bool {
-    let Some(list) = p["linkedSessions"].as_array() else {
-        return true;
+enum ScopeFieldError {
+    Missing,
+    InvalidType,
+}
+
+/// 严格校验字符串数组字段（fail-closed）：
+/// 缺失/null 判 `Missing`，非数组或包含非字符串元素（及可选空串）一律判 `InvalidType`。
+fn parse_strict_string_array<'a>(
+    p: &'a Value,
+    key: &str,
+    reject_empty_items: bool,
+) -> Result<Vec<&'a str>, ScopeFieldError> {
+    let Some(raw) = p.get(key) else {
+        return Err(ScopeFieldError::Missing);
     };
-    list.iter().any(|x| x.as_str() == Some(sid))
+    if raw.is_null() {
+        return Err(ScopeFieldError::Missing);
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err(ScopeFieldError::InvalidType);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(ScopeFieldError::InvalidType);
+        };
+        if reject_empty_items && s.trim().trim_start_matches('@').is_empty() {
+            return Err(ScopeFieldError::InvalidType);
+        }
+        out.push(s);
+    }
+    Ok(out)
 }
 
-/// 会话主机范围（runScope）硬边界校验（F20 / F22）：
-/// 前端把本轮快照 `runScope`（允许的主机 key 列表）一并带来；
-/// 若请求携带 `hostKey` 或目标会话的 `session.host` 不在 `runScope` 内，立即拒绝（返回 `out_of_scope`），
-/// 绝不发起或执行任何范围外主机操作。未提供 `runScope` 时不做限制（兼容旧调用路径）。
+/// 会话白名单校验（fail-closed）：前端必须显式传递字符串数组 `linkedSessions`，
+/// 缺失、类型非法（非数组或含非字符串元素）、或 `sid` 不在白名单内一律拒绝。
+/// 防「模型在参数里编一个 sessionId」把命令落到另一台已打开标签的主机上。
+fn session_allowed(p: &Value, sid: &str) -> bool {
+    if sid.trim().is_empty() {
+        return false;
+    }
+    let Ok(list) = parse_strict_string_array(p, "linkedSessions", false) else {
+        return false;
+    };
+    list.iter().any(|&x| x == sid)
+}
+
+/// 会话主机范围（runScope）硬边界校验（F20 / F22，fail-closed）：
+/// 前端必须显式传递本轮快照 `runScope`（非空字符串数组）；
+/// 缺失、非数组、含非字符串/空元素、空数组、或 `hostKey` / 目标会话的 `session.host`
+/// 不在 `runScope` 内，一律立即拒绝（返回 `out_of_scope`），绝不默认放行。
 fn scope_key_matches(entry: &str, candidate: &str) -> bool {
     !entry.is_empty() && !candidate.is_empty() && entry.eq_ignore_ascii_case(candidate)
 }
 
 fn host_key_in_run_scope(p: &Value, host_key: &str) -> bool {
-    let Some(list) = p["runScope"].as_array() else {
-        return true;
+    let Ok(list) = parse_strict_string_array(p, "runScope", true) else {
+        return false;
     };
     let hk = host_key.trim().trim_start_matches('@');
     if hk.is_empty() {
         return false;
     }
     list.iter()
-        .filter_map(|x| x.as_str())
         .any(|k| scope_key_matches(k.trim().trim_start_matches('@'), hk))
 }
 
 fn session_host_in_run_scope(p: &Value, host: &Value) -> bool {
-    let Some(list) = p["runScope"].as_array() else {
-        return true;
+    let Ok(list) = parse_strict_string_array(p, "runScope", true) else {
+        return false;
     };
     if list.is_empty() {
         return false;
@@ -201,7 +230,7 @@ fn session_host_in_run_scope(p: &Value, host: &Value) -> bool {
     } else {
         String::new()
     };
-    list.iter().filter_map(|x| x.as_str()).any(|raw| {
+    list.iter().any(|raw| {
         let k = raw.trim().trim_start_matches('@');
         scope_key_matches(k, id)
             || scope_key_matches(k, name)
@@ -210,38 +239,165 @@ fn session_host_in_run_scope(p: &Value, host: &Value) -> bool {
     })
 }
 
-pub async fn tool_exec(app: &tauri::AppHandle, state: &AppState, p: &Value) -> Value {
-    if let Some(hk) = p["hostKey"].as_str() {
-        if !host_key_in_run_scope(p, hk) {
-            return err(
-                "out_of_scope",
-                format!("主机「{hk}」不在本轮允许的主机范围（runScope）内"),
-            );
+/// 与前端 `ai-scope.js::hostKeyOf` 严格同口径的稳定主机唯一键：
+/// 主机库里带非空 `id` 且非 `quick` 的主机使用 `id`；快速连接使用 `user@host:port`。
+pub(super) fn session_host_key(host: &Value) -> String {
+    let quick = host["quick"].as_bool().unwrap_or(false);
+    if !quick {
+        if let Some(id) = host["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return id.to_string();
         }
-    } else if p["runScope"].as_array().is_some_and(|a| a.is_empty()) {
-        return err(
+    }
+    let user = host["username"]
+        .as_str()
+        .or_else(|| host["user"].as_str())
+        .unwrap_or("")
+        .trim();
+    let addr = host["host"]
+        .as_str()
+        .or_else(|| host["ip"].as_str())
+        .unwrap_or("")
+        .trim();
+    let port = host["port"].as_u64().unwrap_or(22);
+    if addr.is_empty() {
+        String::new()
+    } else {
+        format!("{user}@{addr}:{port}")
+    }
+}
+
+/// 统一入口范围校验（纯请求体校验）：
+/// 依次校验 `runScope`、`hostKey`、`linkedSessions` 与 `sessionId`，通过后返回 `(sessionId, hostKey)`。
+pub(super) fn validate_tool_scope(p: &Value) -> Result<(String, String), Value> {
+    match parse_strict_string_array(p, "runScope", true) {
+        Err(ScopeFieldError::Missing) => {
+            return Err(err(
+                "out_of_scope",
+                "缺少允许的主机范围参数（runScope），已拒绝执行",
+            ));
+        }
+        Err(ScopeFieldError::InvalidType) => {
+            return Err(err(
+                "out_of_scope",
+                "主机范围参数（runScope）格式非法，必须是非空字符串数组",
+            ));
+        }
+        Ok(list) if list.is_empty() => {
+            return Err(err(
+                "out_of_scope",
+                "当前会话未勾选任何可操作主机（runScope 为空）",
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let hk = match p.get("hostKey") {
+        None | Some(Value::Null) => {
+            return Err(err(
+                "out_of_scope",
+                "缺少目标主机标识（hostKey），已拒绝执行",
+            ));
+        }
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().trim_start_matches('@').is_empty() => {
+                s.trim().trim_start_matches('@')
+            }
+            _ => {
+                return Err(err(
+                    "out_of_scope",
+                    "目标主机标识（hostKey）格式非法，已拒绝执行",
+                ));
+            }
+        },
+    };
+    if !host_key_in_run_scope(p, hk) {
+        return Err(err(
             "out_of_scope",
-            "当前会话未勾选任何可操作主机（runScope 为空）",
-        );
+            format!("主机「{hk}」不在本轮允许的主机范围（runScope）内"),
+        ));
     }
-    let sid = p["sessionId"].as_str().unwrap_or("").to_string();
-    if !session_allowed(p, &sid) {
-        return err("host_not_linked", "该主机不在本对话已链接的主机内");
+
+    match parse_strict_string_array(p, "linkedSessions", false) {
+        Err(ScopeFieldError::Missing) => {
+            return Err(err(
+                "host_not_linked",
+                "缺少已链接会话白名单（linkedSessions），已拒绝执行",
+            ));
+        }
+        Err(ScopeFieldError::InvalidType) => {
+            return Err(err(
+                "host_not_linked",
+                "已链接会话白名单（linkedSessions）格式非法，必须是字符串数组",
+            ));
+        }
+        Ok(_) => {}
     }
+
+    let sid = p["sessionId"].as_str().unwrap_or("");
+    if !session_allowed(p, sid) {
+        return Err(err("host_not_linked", "该主机不在本对话已链接的主机内"));
+    }
+    Ok((sid.to_string(), hk.to_string()))
+}
+
+pub(super) struct ValidatedToolSession {
+    pub sid: String,
+    pub epoch: u64,
+    pub session: Arc<crate::ssh::Session>,
+    pub access: String,
+}
+
+/// 原子范围与会话绑定校验（`ai:tool-exec` 与 `ai:rollback-edit` 共用）：
+/// 1. 校验请求体 `runScope` / `hostKey` / `linkedSessions` / `sessionId`；
+/// 2. 一次查表取得目标 `sid` 对应的存活会话与连接代次 `epoch`；
+/// 3. 强制核验请求 `hostKey` 与会话实际稳定主机键 `session_host_key(&session.host)` 一致，
+///    杜绝多主机回合中 `hostKey` 与 `sessionId` 指向不同主机的错位执行；
+/// 4. 校验 `session.host` 在 `runScope` 内及主机 AI 访问策略非 `deny`。
+pub(super) async fn validate_tool_session(
+    state: &AppState,
+    p: &Value,
+) -> Result<ValidatedToolSession, Value> {
+    let (sid, hk) = validate_tool_scope(p)?;
     let session = state.ssh.sessions.lock().await.get(&sid).cloned();
     let Some(session) = session.filter(|s| s.is_transport_alive()) else {
-        return err("session_gone", SESSION_GONE_MSG);
+        return Err(err("session_gone", SESSION_GONE_MSG));
     };
+    let actual_key = session_host_key(&session.host);
+    if !scope_key_matches(&actual_key, &hk) {
+        return Err(err(
+            "out_of_scope",
+            format!("目标会话所属主机与请求主机标识「{hk}」不一致，已拒绝执行"),
+        ));
+    }
     if !session_host_in_run_scope(p, &session.host) {
-        return err(
+        return Err(err(
             "out_of_scope",
             "目标会话所属主机不在本轮允许的主机范围（runScope）内",
-        );
+        ));
     }
     let access = ai_access(state, &session.host);
     if access == "deny" {
-        return err("host_denied", "该主机设置为禁止 AI 访问");
+        return Err(err("host_denied", "该主机设置为禁止 AI 访问"));
     }
+    let epoch = session.epoch;
+    Ok(ValidatedToolSession {
+        sid,
+        epoch,
+        session,
+        access,
+    })
+}
+
+pub async fn tool_exec(app: &tauri::AppHandle, state: &AppState, p: &Value) -> Value {
+    let ValidatedToolSession {
+        sid,
+        epoch,
+        session,
+        access,
+    } = match validate_tool_session(state, p).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let label = session.host["name"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -254,7 +410,7 @@ pub async fn tool_exec(app: &tauri::AppHandle, state: &AppState, p: &Value) -> V
         state,
         app,
         sid,
-        epoch: session.epoch,
+        epoch,
         label,
         run_id,
         abort: guard.flag.clone(),
@@ -316,7 +472,7 @@ fn path_error(e: PathError, verb: &str) -> Value {
 }
 
 async fn sftp_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
-    let sftp = match ctx.state.ssh.open_sftp(&ctx.sid).await {
+    let sftp = match ctx.state.ssh.open_sftp_for_epoch(&ctx.sid, ctx.epoch).await {
         Ok(s) => s,
         Err(e) => {
             return err_or_gone(

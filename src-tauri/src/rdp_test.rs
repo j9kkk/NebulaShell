@@ -300,12 +300,9 @@ fn certificate_is_recorded_into_known_hosts() {
     let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
     let svc = RdpService::new(store.clone(), ssh);
     let key = rdp_tofu_lookup_key("10.1.2.3", 3389);
-    svc.record_certificate(&key, "SHA256:abc");
+    svc.record_certificate(&key, "SHA256:abc").unwrap();
 
-    let stored = {
-        let data = store.data.lock().unwrap();
-        data["knownHosts"][key.as_str()].as_str().map(String::from)
-    };
+    let stored = store.known_host_fingerprint(&key);
     assert_eq!(stored.as_deref(), Some("SHA256:abc"));
     assert_eq!(
         tofu_verdict(stored.as_deref(), "SHA256:abc"),
@@ -461,10 +458,7 @@ async fn smoke_real_rdp_server_reaches_cert_stage() {
     eprintln!("耗时 {:?}，结果: {result:?}", started.elapsed());
 
     let key = rdp_tofu_lookup_key(&host, port);
-    let recorded = {
-        let data = store.data.lock().unwrap();
-        data["knownHosts"][key.as_str()].as_str().map(String::from)
-    };
+    let recorded = store.known_host_fingerprint(&key);
     eprintln!("TOFU 记录 {key} = {recorded:?}");
     assert!(
         recorded.is_some(),
@@ -979,4 +973,67 @@ async fn pinned_clipboard_interval_is_not_starved_by_other_ready_branches() {
         ticks >= 4,
         "pinned interval 在高频其它分支下仍应持续触发，实际 {ticks}"
     );
+}
+
+#[test]
+fn record_certificate_reports_persistence_failure_while_preserving_session_trust() {
+    let (store, dir) = temp_store("record-fail");
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let svc = RdpService::new(store.clone(), ssh);
+    let key = rdp_tofu_lookup_key("10.1.2.4", 3389);
+
+    // 破坏存储目录使写盘失败
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"blocker").unwrap();
+
+    let err = svc
+        .record_certificate(&key, "SHA256:temp-trust")
+        .expect_err("写盘失败时必须向上返回 Err 以区分持久化失败");
+    assert!(
+        err.contains("已在本进程中信任，写盘失败，将稍后重试"),
+        "错误应如实说明进程内信任与写盘重试语义: {err}"
+    );
+
+    // 内存态已记录本次会话信任
+    let stored = store.known_host_fingerprint(&key);
+    assert_eq!(stored.as_deref(), Some("SHA256:temp-trust"));
+
+    // 恢复目录后，脏标记驱动 flush_if_dirty 自动补落盘
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(
+        store.flush_if_dirty(),
+        "持久化失败后应置脏，目录恢复后可重试落盘"
+    );
+    let reloaded = crate::config::Store::load_plain(dir.clone());
+    assert_eq!(
+        reloaded.known_host_fingerprint(&key).as_deref(),
+        Some("SHA256:temp-trust")
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn record_certificate_rejects_concurrent_different_fingerprint_without_overwriting() {
+    let (store, dir) = temp_store("record-conflict");
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let svc = RdpService::new(store.clone(), ssh);
+    let key = rdp_tofu_lookup_key("10.1.2.9", 3389);
+
+    svc.record_certificate(&key, "SHA256:first-cert").unwrap();
+    // 幂等重复写入同一指纹应成功
+    svc.record_certificate(&key, "SHA256:first-cert").unwrap();
+    // 并发后到不同指纹必须报冲突且绝不覆盖先写入的记录
+    let err = svc
+        .record_certificate(&key, "SHA256:second-cert")
+        .expect_err("不得覆盖并发期间先写入的不同证书指纹");
+    assert!(
+        err.contains("[NB-FP "),
+        "冲突错误应返回标准指纹变更标记: {err}"
+    );
+    assert_eq!(
+        store.known_host_fingerprint(&key).as_deref(),
+        Some("SHA256:first-cert")
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

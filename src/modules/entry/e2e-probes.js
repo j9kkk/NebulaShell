@@ -8,8 +8,14 @@ import { ed as remoteEditorState, isEditorOpen, openRemoteEditor, saveRemoteEdit
 import { rightPanelOpen, rightPanelTab } from '../right-panel.js';
 import { createUiProbes } from './e2e-ui-probes.js';
 
+export function isE2EEnabled() {
+  if (typeof window === 'undefined') return false;
+  return Boolean(window.__NB_E2E__ || window.nebula?.testMode);
+}
+
 export function installE2EProbes() {
-  if (!(window.__NB_E2E__ || window.nebula && window.nebula.testMode)) return;
+  if (!isE2EEnabled()) return false;
+  if (window.__nbTest) return true;
   // Identity tokens are observation-only: never tag production objects or mutate
   // layout trees. Repeated snapshots can detect recreation even when IDs match.
   const identities = new WeakMap();
@@ -384,4 +390,5 @@ export function installE2EProbes() {
       },
     ...createUiProbes(),
   };
+  return true;
 }

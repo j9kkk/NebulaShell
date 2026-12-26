@@ -463,41 +463,86 @@ impl SshService {
     /// 返回 None 表示探测不可用(非类 Unix/受限环境),由前端回落到
     /// OSC7 记录或家目录;这里不把"探测不出"当错误。
     pub async fn probe_cwd(&self, session_id: &str) -> Result<Option<String>, String> {
+        self.probe_cwd_inner(session_id, None).await
+    }
+
+    /// 绑定连接代次 `expected_epoch` 的 cwd 探测（供 AI 工具使用）：
+    /// 主探测与 `pwd` 兜底全部走 `exec_timeout_for_epoch`，若会话断开或换代立即返回 `Err`，
+    /// 绝不把探测命令误发到同 `sid` 换代后的新连接上。
+    pub async fn probe_cwd_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+    ) -> Result<Option<String>, String> {
+        self.probe_cwd_inner(session_id, Some(expected_epoch)).await
+    }
+
+    async fn probe_cwd_inner(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+    ) -> Result<Option<String>, String> {
         // 内部会话(AiLink/Batch)没有交互 PTY shell,跑 `ps`/`lsof` 永远找不到 tty 子进程,
         // 反而白耗一条通道与超时预算 —— 直接走轻量 `pwd || cd`。
         const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
-        let kind = {
+        let (kind, bound_epoch) = {
             let sessions = self.sessions.lock().await;
             match sessions.get(session_id).filter(|s| s.is_transport_alive()) {
-                Some(s) => s.kind,
-                None => return Ok(None),
+                Some(s) => {
+                    if expected_epoch.is_some_and(|want| s.epoch != want) {
+                        return Err("会话连接已换代，取消 cwd 探测".into());
+                    }
+                    (s.kind, s.epoch)
+                }
+                None => {
+                    if expected_epoch.is_some() {
+                        return Err("会话不存在或已断开".into());
+                    }
+                    return Ok(None);
+                }
             }
         };
         if kind == SessionKind::Terminal {
-            if let Ok((_, out, _, _)) = self
-                .exec_limited_timeout(session_id, Self::CWD_PROBE, usize::MAX, PROBE_TIMEOUT)
+            match self
+                .exec_timeout_for_epoch(session_id, bound_epoch, Self::CWD_PROBE, PROBE_TIMEOUT)
                 .await
             {
-                if let Some(p) = Self::extract_probed_cwd(&out, true) {
-                    return Ok(Some(p));
+                Ok((_, out)) => {
+                    if let Some(p) = Self::extract_probed_cwd(&out, true) {
+                        return Ok(Some(p));
+                    }
                 }
+                Err(e) if expected_epoch.is_some() => {
+                    if !self.is_session_epoch_alive(session_id, bound_epoch).await {
+                        return Err(e);
+                    }
+                }
+                Err(_) => {}
             }
         }
         // 兜底:exec 通道里 pwd (POSIX/PowerShell) 或 cd (Windows cmd.exe) = 登录家目录
-        if let Ok((code, out, _, _)) = self
-            .exec_limited_timeout(
+        match self
+            .exec_timeout_for_epoch(
                 session_id,
+                bound_epoch,
                 "pwd 2>/dev/null || cd",
-                usize::MAX,
                 PROBE_TIMEOUT,
             )
             .await
         {
-            if code == 0 {
-                if let Some(p) = Self::extract_probed_cwd(&out, false) {
-                    return Ok(Some(p));
+            Ok((code, out)) => {
+                if code == 0 {
+                    if let Some(p) = Self::extract_probed_cwd(&out, false) {
+                        return Ok(Some(p));
+                    }
                 }
             }
+            Err(e) if expected_epoch.is_some() => {
+                if !self.is_session_epoch_alive(session_id, bound_epoch).await {
+                    return Err(e);
+                }
+            }
+            Err(_) => {}
         }
         Ok(None)
     }

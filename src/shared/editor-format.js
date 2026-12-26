@@ -38,10 +38,6 @@ export function languageMeta(lang) {
   return BY_ID.get(lang) || BY_ID.get('plaintext');
 }
 
-export function languageLabel(lang) {
-  return languageMeta(lang).label;
-}
-
 /// 文件名 → 语言。只认「文件名/后缀」,不嗅探内容(猜错会让语法高亮和校验一起跑偏)。
 /// 顺序即优先级:先认整名特例(Dockerfile、.bashrc、nginx.conf),再认后缀。
 export function detectLanguage(filePath) {

@@ -6,9 +6,9 @@ use serde_json::{json, Value};
 // 设计取舍:不用 keyring 作为主存储。
 // 原因:keyring 在未签名/无 entitlements 的 macOS 进程中 set_password+get_password 均返回 Ok,
 // 但条目只存在于进程内的临时 keychain,进程结束即丢失 —— 表现为"密码保存成功却失效"。
-// 改为:本地文件 AES-256-GCM 加密,密钥由 机器标识 + 用户 + 应用盐 经 HKDF 派生。
-// 该方案无需系统授权、跨会话稳定、且密文与明文一样可随配置迁移(与 Electron 版 base64 回退同级,
-// 但强度显著更高)。keyring 保留为可选增强:仅当显式设置 NEBULA_USE_KEYRING=1 时尝试。
+// 改为:本地文件 AES-256-GCM 加密,密钥由 机器标识 + 用户 + 应用盐 经 SHA-256 派生。
+// 该方案无需系统授权、跨会话稳定；写入失败时直接返回错误阻止降级为可逆编码，
+// 仅在读取侧保留历史 'plain:' 格式的只读兼容解密能力。
 
 // Unix 原生 gethostname:零子进程。此前用 `hostname` 子进程取值,GUI 应用拉起
 // CLI 工具会在部分 macOS 版本上闪出命令行窗口,而首次派生恰好落在"打开云账号
@@ -280,44 +280,68 @@ pub(super) fn decrypt_builtin(block: &Value) -> Result<Vec<u8>, String> {
         .map_err(|_| "凭据解密失败,文件可能已损坏".to_string())
 }
 
+fn enc_with<F>(plain: &str, encrypt_fn: F) -> Result<String, String>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
+    let b64 = encrypt_fn(plain).map_err(|e| format!("凭据加密失败，已拒绝降级保存: {e}"))?;
+    Ok(format!("aes:{}", b64))
+}
+
 impl Store {
-    pub fn enc(&self, plain: &str, path: &str) -> String {
-        if plain.is_empty() {
-            return String::new();
+    /// 加密凭据并产出 `aes:` 密文；空串返回空串（合法无密码主机）。
+    /// 加密失败时直接返回 `Err`，绝不静默降级写入可逆 `plain:` 编码。
+    pub fn enc(&self, plain: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if self.fail_encrypt.load(std::sync::atomic::Ordering::SeqCst) {
+            return enc_with(plain, |_| Err("模拟加密器不可用".into()));
         }
-        match aes_encrypt(plain) {
-            Ok(b64) => format!("aes:{}", b64),
-            Err(_) => {
-                // 极端回退:加密不可用时保留可读性(base64),保证功能不丢
-                use base64::Engine;
-                format!(
-                    "plain:{}",
-                    base64::engine::general_purpose::STANDARD.encode(plain.as_bytes())
-                )
-            }
-        }
+        enc_with(plain, aes_encrypt)
     }
 
-    /// 解密:enc: → keyring;plain: → base64;失败返回空串(与 Electron 版一致)
-    pub fn dec(&self, cipher: &str) -> String {
+    /// 严格解密：明确区分「凭据为空/不存在（`Ok(None)`）」、「解密成功（`Ok(Some(plain))`）」
+    /// 与「密文损坏/旧格式不可读（`Err(reason)`）」。
+    /// 保留对历史 `plain:` 格式的只读兼容解密能力，不再新写入 `plain:`。
+    pub fn dec_checked(&self, cipher: &str) -> Result<Option<String>, String> {
         if cipher.is_empty() {
-            return String::new();
+            return Ok(None);
         }
         // aes: 主格式
         if let Some(b64) = cipher.strip_prefix("aes:") {
-            return aes_decrypt(b64).unwrap_or_default();
+            return aes_decrypt(b64)
+                .map(Some)
+                .map_err(|e| format!("凭据解密失败（密文损坏或本机密钥不匹配）: {e}"));
         }
-        // plain: 兼容(旧版回退格式)
+        // plain: 历史版本只读兼容格式
         if let Some(b64) = cipher.strip_prefix("plain:") {
             use base64::Engine;
-            return String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .unwrap_or_default(),
-            )
-            .unwrap_or_default();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("历史 plain: 凭据解码失败: {e}"))?;
+            let plain = String::from_utf8(bytes)
+                .map_err(|e| format!("历史 plain: 凭据 UTF-8 损坏: {e}"))?;
+            return Ok(Some(plain));
         }
-        // enc: 旧版 keyring 格式:无法再读(条目已随进程消失),返回空并按需重新设置
-        String::new()
+        // enc: 旧版系统钥匙串格式（已不再支持）
+        if cipher.starts_with("enc:") {
+            return Err("旧版系统钥匙串凭据（enc:）已无法读取，请重新输入并保存凭据".into());
+        }
+        Err("凭据密文格式损坏或不受支持".into())
+    }
+
+    /// 解密凭据供列表/展示路径使用：空凭据返回空串；损坏或无法解密时记录明确错误日志并返回空串，
+    /// 避免单台主机凭据损坏阻断整个主机列表或设置页加载。
+    pub fn dec(&self, cipher: &str) -> String {
+        match self.dec_checked(cipher) {
+            Ok(Some(plain)) => plain,
+            Ok(None) => String::new(),
+            Err(e) => {
+                eprintln!("[store] {e}");
+                String::new()
+            }
+        }
     }
 }

@@ -265,3 +265,164 @@ fn threads_export_writes_markdown_through_test_hook() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn threads_ipc_reports_degraded_and_blocks_writes_when_file_corrupt() {
+    let dir = std::env::temp_dir().join(format!("nb-ai-ipc-corrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let threads_dir = dir.join("threads");
+    std::fs::create_dir_all(&threads_dir).unwrap();
+    let corrupt_bytes = b"{ broken json";
+    let threads_file = threads_dir.join(nebulashell_lib::ai_threads::FILE_NAME);
+    std::fs::write(&threads_file, corrupt_bytes).unwrap();
+
+    let store = Arc::new(Store::load_plain(dir.clone()));
+    let remote_targets = nebulashell_lib::ssh::RemoteTargets::default();
+    let ssh = Arc::new(nebulashell_lib::ssh::SshService::new(
+        store.clone(),
+        remote_targets.clone(),
+    ));
+    let state = AppState {
+        store: store.clone(),
+        ssh: ssh.clone(),
+        rdp: nebulashell_lib::rdp::RdpService::new(store.clone(), ssh.clone()),
+        vnc: nebulashell_lib::vnc::VncService::new(store.clone(), ssh.clone()),
+        forwards: ForwardService::new(remote_targets),
+        transfers: Arc::new(nebulashell_lib::transfer::TransferManager::new(
+            ssh.clone(),
+            dir.clone(),
+        )),
+        transfer_aborts: Arc::new(Mutex::new(HashMap::new())),
+        force_exit: std::sync::atomic::AtomicBool::new(false),
+        monitors: Mutex::new(HashMap::new()),
+        logs: Mutex::new(HashMap::new()),
+        log_hosts: Mutex::new(HashMap::new()),
+        ai_aborts: Arc::new(Mutex::new(HashMap::new())),
+        batch_aborts: Arc::new(Mutex::new(HashMap::new())),
+        test_results: Arc::new(Mutex::new(HashMap::new())),
+        test_mode: true,
+        ai_threads: Arc::new(nebulashell_lib::ai_threads::AiThreads::load(threads_dir)),
+        updater: Default::default(),
+    };
+
+    let listed = invoke(&state, "ai:threads", json!({}));
+    assert_eq!(listed["ok"], json!(true));
+    assert_eq!(listed["data"]["degraded"], json!(true));
+    assert!(listed["data"]["error"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let save_res = invoke(
+        &state,
+        "ai:threadsSave",
+        json!({ "thread": thread("t1", "test") }),
+    );
+    assert_eq!(save_res["ok"], json!(false), "保护态下保存必须被拒绝");
+
+    let del_res = invoke(&state, "ai:threadsDelete", json!({ "ids": ["t1"] }));
+    assert_eq!(del_res["ok"], json!(false), "保护态下删除必须被拒绝");
+
+    let clear_res = invoke(&state, "ai:threadsClear", json!({ "mode": "all" }));
+    assert_eq!(clear_res["ok"], json!(false), "保护态下清理必须被拒绝");
+
+    state.ai_threads.flush_now();
+    assert_eq!(
+        std::fs::read(&threads_file).unwrap(),
+        corrupt_bytes,
+        "损坏原文件字节必须保持原封不动"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sol P2 回归：`ai:threadsSave` / `ai:threadsDelete` / `ai:threadsClear` 改为先写盘再发布内存；
+/// 当磁盘不可写时（目标文件被目录占位导致原子 rename 必败），IPC 必须返回 `{ ok: false, error }`，
+/// 且内存会话保持原样绝不产生前后端状态分叉。
+#[tokio::test]
+async fn threads_ipc_write_failure_returns_error_and_leaves_memory_unchanged() {
+    let (state, dir) = mock_state("write-fail-atomic");
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+        .handle()
+        .clone();
+
+    // 1. 先正常保存一条初始会话
+    let init = nebulashell_lib::commands::nebula_invoke_generic(
+        app.clone(),
+        &state,
+        "ai:threadsSave".into(),
+        json!({ "thread": thread("t1", "原始标题") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init["ok"], json!(true));
+    assert_eq!(state.ai_threads.len(), 1);
+
+    // 2. 将 ai-threads.json 替换为目录占位，制造必然的落盘失败
+    let file = state.ai_threads.path();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    // 3. 经异步 IPC（spawn_blocking）发起保存、删除、清空均必须失败且不改内存态
+    let save_err = nebulashell_lib::commands::nebula_invoke_generic(
+        app.clone(),
+        &state,
+        "ai:threadsSave".into(),
+        json!({ "thread": thread("t1", "被拒绝的改名") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        save_err["ok"],
+        json!(false),
+        "落盘失败必须返回 ok:false: {save_err}"
+    );
+    assert!(save_err["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let add_err = nebulashell_lib::commands::nebula_invoke_generic(
+        app.clone(),
+        &state,
+        "ai:threadsSave".into(),
+        json!({ "thread": thread("t2", "新增失败") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_err["ok"], json!(false));
+
+    let del_err = nebulashell_lib::commands::nebula_invoke_generic(
+        app.clone(),
+        &state,
+        "ai:threadsDelete".into(),
+        json!({ "ids": ["t1"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        del_err["ok"],
+        json!(false),
+        "删除落盘失败必须返回 ok:false: {del_err}"
+    );
+
+    let clear_err = nebulashell_lib::commands::nebula_invoke_generic(
+        app.clone(),
+        &state,
+        "ai:threadsClear".into(),
+        json!({ "mode": "all" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clear_err["ok"], json!(false));
+
+    // 4. 内存会话必须与落盘失败前完全一致（仍只有 t1 且标题为“原始标题”）
+    let listed = invoke(&state, "ai:threads", json!({}));
+    let threads = listed["data"]["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "写盘失败不得增删内存会话");
+    assert_eq!(threads[0]["id"], json!("t1"));
+    assert_eq!(
+        threads[0]["title"],
+        json!("原始标题"),
+        "写盘失败不得修改原会话内容"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

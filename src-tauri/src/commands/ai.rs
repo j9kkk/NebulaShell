@@ -1,5 +1,5 @@
 //! `ai:*` / `cloud:*` / `updater:*`（含纯数据入口 `ai_data_invoke` 与 Wry 专属分支）。
-use super::{err_msg, ok, AppState, RequestRegistration};
+use super::{err_msg, ok, string_array, AppState, RequestRegistration};
 use serde_json::{json, Value};
 
 /// AI 会话历史 / 路径守卫 / 凭据脱敏这几条纯数据 IPC 的实现。
@@ -13,13 +13,16 @@ pub fn ai_data_invoke(
     payload: &Value,
 ) -> Option<Result<Value, String>> {
     Some(match channel {
-        // 列表:顺带把生效上限一起给前端,避免两边各读一份配置算出不同结果。
+        // 列表:顺带把生效上限与保护态信息一起给前端,避免两边各读一份配置算出不同结果。
         "ai:threads" => {
-            let max = {
-                let data = state.store.data.lock().unwrap();
-                crate::ai_threads::max_threads_from_settings(&data["settings"])
-            };
-            ok(json!({ "threads": state.ai_threads.list(), "maxThreads": max }))
+            let max = state.store.ai_max_threads();
+            let load_err = state.ai_threads.load_error();
+            ok(json!({
+                "threads": state.ai_threads.list(),
+                "maxThreads": max,
+                "degraded": load_err.is_some(),
+                "error": load_err,
+            }))
         }
         // 保存/更新单条脏会话。evicted 是被上限挤掉的会话 id,前端据此同步内存态。
         "ai:threadsSave" => {
@@ -27,30 +30,28 @@ pub fn ai_data_invoke(
             if !thread.is_object() {
                 return Some(err_msg("缺少会话数据"));
             }
-            let max = {
-                let data = state.store.data.lock().unwrap();
-                crate::ai_threads::max_threads_from_settings(&data["settings"])
-            };
-            let evicted = state.ai_threads.upsert(thread, max);
-            ok(json!({ "saved": true, "evicted": evicted, "maxThreads": max }))
+            let max = state.store.ai_max_threads();
+            match state.ai_threads.upsert(thread, max) {
+                Ok(evicted) => ok(json!({ "saved": true, "evicted": evicted, "maxThreads": max })),
+                Err(e) => err_msg(e),
+            }
         }
         // 删除单条或批量:ids 为空时不动任何数据(防误清)。
         "ai:threadsDelete" => {
-            let ids: Vec<String> = payload["ids"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            ok(json!({ "removed": state.ai_threads.remove(&ids) }))
+            let ids = string_array(payload, "ids");
+            match state.ai_threads.remove(&ids) {
+                Ok(removed) => ok(json!({ "removed": removed })),
+                Err(e) => err_msg(e),
+            }
         }
         // 批量清理:all / unpinned / empty;keepId 为当前活动会话,永不清理。
         "ai:threadsClear" => {
             let mode = payload["mode"].as_str().unwrap_or("all");
             let keep = payload["keepId"].as_str().filter(|s| !s.is_empty());
-            ok(json!({ "removed": state.ai_threads.clear(mode, keep) }))
+            match state.ai_threads.clear(mode, keep) {
+                Ok(removed) => ok(json!({ "removed": removed })),
+                Err(e) => err_msg(e),
+            }
         }
         // 导出:空内容直接拒绝;测试模式落 NEBULA_TEST_SAVE_PATH,否则交给调用方弹对话框。
         "ai:threadsExport" => {
@@ -223,14 +224,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         // 一键拉取:按账号(可多个)全区域探测并拉取实例。
         // 腾讯云一次拉 CVM+轻量;单账号/单区域失败不阻断,错误汇总返回。
         "cloud:fetchAll" => {
-            let ids: Vec<String> = payload["accountIds"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = string_array(&payload, "accountIds");
             if ids.is_empty() {
                 return err_msg("请先添加云账号");
             }
@@ -270,21 +264,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             }
             ok(json!({ "instances": instances, "errors": errors }))
         }
-        "ai:revealApiKey" => {
-            let key = {
-                let data = state.store.data.lock().unwrap();
-                let saved = &data["settings"]["ai"];
-                state.store.dec(saved["apiKeyEnc"].as_str().unwrap_or(""))
-            };
-            ok(json!({ "apiKey": key }))
-        }
+        "ai:revealApiKey" => match state.store.reveal_ai_api_key() {
+            Ok(key) => ok(json!({ "apiKey": key.unwrap_or_default() })),
+            Err(e) => err_msg(e),
+        },
         "ai:models" => {
-            let (saved, saved_key) = {
-                let data = state.store.data.lock().unwrap();
-                let saved = data["settings"]["ai"].clone();
-                let key = state.store.dec(saved["apiKeyEnc"].as_str().unwrap_or(""));
-                (saved, key)
-            };
+            let (saved, saved_key) = state.store.ai_saved_config_and_key();
             let config = crate::ai::resolve_request_config(&saved, Some(&payload), &saved_key);
             match crate::ai::list_models(
                 &config.protocol,
@@ -303,12 +288,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             if request_id.is_empty() {
                 return err_msg("缺少 AI 请求标识");
             }
-            let (saved, saved_key) = {
-                let data = state.store.data.lock().unwrap();
-                let saved = data["settings"]["ai"].clone();
-                let key = state.store.dec(saved["apiKeyEnc"].as_str().unwrap_or(""));
-                (saved, key)
-            };
+            let (saved, saved_key) = state.store.ai_saved_config_and_key();
             let config = crate::ai::resolve_request_config(
                 &saved,
                 payload.get("ai").filter(|value| value.is_object()),
@@ -331,19 +311,21 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             tokio::spawn(async move {
                 // 流式任务与前端之间只有事件一条通道:Err 若在这里被吞掉,
                 // 前端会永远停在"生成中…"(表现为"配置后对话无响应"),必须转成 ai:error。
-                if let Err(e) = crate::ai::chat_stream_with_tools(
+                if let Err(e) = crate::ai::chat_stream_request(
                     app.clone(),
-                    request_id2.clone(),
-                    config.protocol,
-                    config.base_url,
-                    config.api_key,
-                    config.model,
-                    payload["messages"].clone(),
-                    payload["tools"].clone(),
-                    config.max_tokens,
-                    config.reasoning_params,
-                    config.idle_timeout,
-                    flag,
+                    crate::ai::ChatStreamRequest {
+                        request_id: request_id2.clone(),
+                        protocol: config.protocol,
+                        base_url: config.base_url,
+                        api_key: config.api_key,
+                        model: config.model,
+                        messages: payload["messages"].clone(),
+                        tools: payload["tools"].clone(),
+                        max_tokens: config.max_tokens,
+                        reasoning_params: config.reasoning_params,
+                        idle_timeout: config.idle_timeout,
+                        abort_flag: flag,
+                    },
                 )
                 .await
                 {
@@ -374,11 +356,48 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         "ai:tool-audit" => ok(crate::ai_tools::tool_audit(&state, &payload).await),
         "ai:rollback-edit" => ok(crate::ai_tools::rollback_edit(&state, &payload).await),
         "ai:guard-classify" => ok(crate::ai_tools::guard_classify(&payload)),
-        // ---- AI 会话历史 / 路径守卫 / 凭据脱敏 ----
+        // ---- AI 会话历史写入（事务式先落盘再发布内存，下放阻塞线程池避免占 tokio worker） ----
+        "ai:threadsSave" => {
+            let thread = payload["thread"].clone();
+            if !thread.is_object() {
+                return err_msg("缺少会话数据");
+            }
+            let max = state.store.ai_max_threads();
+            let threads = state.ai_threads.clone();
+            match tokio::task::spawn_blocking(move || threads.upsert(thread, max)).await {
+                Ok(Ok(evicted)) => {
+                    ok(json!({ "saved": true, "evicted": evicted, "maxThreads": max }))
+                }
+                Ok(Err(e)) => err_msg(e),
+                Err(e) => err_msg(format!("保存会话历史失败: {e}")),
+            }
+        }
+        "ai:threadsDelete" => {
+            let ids = string_array(&payload, "ids");
+            let threads = state.ai_threads.clone();
+            match tokio::task::spawn_blocking(move || threads.remove(&ids)).await {
+                Ok(Ok(removed)) => ok(json!({ "removed": removed })),
+                Ok(Err(e)) => err_msg(e),
+                Err(e) => err_msg(format!("删除会话历史失败: {e}")),
+            }
+        }
+        "ai:threadsClear" => {
+            let mode = payload["mode"].as_str().unwrap_or("all").to_string();
+            let keep = payload["keepId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let threads = state.ai_threads.clone();
+            match tokio::task::spawn_blocking(move || threads.clear(&mode, keep.as_deref())).await {
+                Ok(Ok(removed)) => ok(json!({ "removed": removed })),
+                Ok(Err(e)) => err_msg(e),
+                Err(e) => err_msg(format!("清理会话历史失败: {e}")),
+            }
+        }
+        // ---- AI 会话列表 / 路径守卫 / 凭据脱敏 ----
         // 这几条是纯数据分支（不碰 app / 窗口 / 对话框），统一走 ai_data_invoke ——
         // 单元测试可以直接传 &AppState 覆盖，不必构造 Tauri runtime。
-        "ai:threads" | "ai:threadsSave" | "ai:threadsDelete" | "ai:threadsClear"
-        | "ai:guard-path" | "ai:redact" => ai_data_invoke(state, channel, &payload)
+        "ai:threads" | "ai:guard-path" | "ai:redact" => ai_data_invoke(state, channel, &payload)
             .unwrap_or_else(|| err_msg("未知的 AI 数据命令")),
         // 导出 Markdown:测试模式落 NEBULA_TEST_SAVE_PATH(由 ai_data_invoke 处理)，
         // 否则走系统保存对话框。

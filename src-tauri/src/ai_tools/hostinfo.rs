@@ -123,8 +123,8 @@ fn cache() -> &'static Mutex<HashMap<(String, u64), HostInfo>> {
     C.get_or_init(Default::default)
 }
 
-fn cwd_cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
-    static C: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+fn cwd_cache() -> &'static Mutex<HashMap<(String, u64), (Instant, String)>> {
+    static C: OnceLock<Mutex<HashMap<(String, u64), (Instant, String)>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -134,14 +134,17 @@ pub(crate) fn clear_session_cache(session_id: &str) {
         .lock()
         .unwrap()
         .retain(|(sid, _), _| sid != session_id);
-    cwd_cache().lock().unwrap().remove(session_id);
+    cwd_cache()
+        .lock()
+        .unwrap()
+        .retain(|(sid, _), _| sid != session_id);
 }
 
-/// 查询某会话是否已被识别为 Windows 主机（供 run::quick / run::run 选择包装器）。
-pub(super) fn is_windows_cached(sid: &str) -> bool {
+/// 查询某会话当前连接代次是否已被识别为 Windows 主机（供 run::quick / run::run 选择包装器）。
+pub(super) fn is_windows_cached(sid: &str, epoch: u64) -> bool {
     let c = cache().lock().unwrap();
-    c.iter()
-        .any(|((s, _), info)| s == sid && info.os_family == "windows")
+    c.get(&(sid.to_string(), epoch))
+        .is_some_and(|info| info.os_family == "windows")
 }
 
 /// 按 (会话, 连接代次) 缓存；重连后代次变化自然重新探测。
@@ -152,19 +155,16 @@ pub(super) async fn get(state: &AppState, sid: &str, epoch: u64, refresh: bool) 
             return info.clone();
         }
     }
-    let mut info = match quick(state, sid, PROBE, None, Duration::from_secs(6)).await {
+    let mut info = match quick(state, sid, epoch, PROBE, None, Duration::from_secs(6)).await {
         Ok((_, out)) => parse(&out),
         Err(_) => HostInfo::default(),
     };
     if !info.os_known {
         // POSIX 探测失败（Windows OpenSSH 默认 cmd.exe 或 PowerShell 不支持 `exec sh -c`），
-        // 直接走原始 SSH exec 探测 Windows 主机信息。
-        // 超时必须走 exec_timeout(超时在通道读循环内部收口并显式关通道):
-        // 外层 tokio::time::timeout 取消 exec 会把已开通道裸 drop,服务端的
-        // MaxSessions 名额就永久少一个。
+        // 直接走代次绑定的原始 SSH exec 探测 Windows 主机信息。
         if let Ok((_, win_out)) = state
             .ssh
-            .exec_timeout(sid, WIN_PROBE, Duration::from_secs(6))
+            .exec_timeout_for_epoch(sid, epoch, WIN_PROBE, Duration::from_secs(6))
             .await
         {
             let win_info = parse(&win_out);
@@ -175,8 +175,10 @@ pub(super) async fn get(state: &AppState, sid: &str, epoch: u64, refresh: bool) 
     }
     if info.os_known || state.ssh.is_session_epoch_alive(sid, epoch).await {
         let mut c = cache().lock().unwrap();
-        c.retain(|(s, e), _| s != sid || *e == epoch);
-        c.insert(key, info.clone());
+        if !c.keys().any(|(s, e)| s == sid && *e > epoch) {
+            c.retain(|(s, e), _| s != sid || *e > epoch);
+            c.insert(key, info.clone());
+        }
     }
     info
 }
@@ -212,27 +214,100 @@ pub(super) fn summary(i: &HostInfo) -> String {
     )
 }
 
-/// 终端当前目录（exec 的默认工作目录），按会话缓存 30 秒。
-pub(super) async fn cwd(state: &AppState, sid: &str) -> String {
-    let c = cwd_cache();
-    if let Some((at, dir)) = c.lock().unwrap().get(sid) {
-        if at.elapsed() < Duration::from_secs(30) {
-            return dir.clone();
-        }
+/// 终端当前目录（exec 的默认工作目录），按 (会话, 代次) 缓存 30 秒。
+/// 缓存命中分支与探测完成分支均复核 `(sid, epoch)` 是否仍为当前活跃代次，
+/// 一旦已换代或断开则立即淘汰缓存并返回空串，绝不返回过时目录。
+pub(super) async fn cwd(state: &AppState, sid: &str, epoch: u64) -> String {
+    cwd_with_probe(state, sid, epoch, || {
+        state.ssh.probe_cwd_for_epoch(sid, epoch)
+    })
+    .await
+}
+
+/// 仅在缓存中不存在更高代次 `(sid, e > epoch)` 时写入当前 `(sid, epoch)` 并清理 `e <= epoch` 的旧项；
+/// 若更高代次已入缓存则直接放弃写入且绝不驱逐/覆盖新条目，返回 `false`。
+pub(super) fn store_cwd_cache_monotonic(sid: &str, epoch: u64, dir: &str) -> bool {
+    let mut guard = cwd_cache().lock().unwrap();
+    if guard.keys().any(|(s, e)| s == sid && *e > epoch) {
+        return false;
     }
-    let dir = state
-        .ssh
-        .probe_cwd(sid)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if !dir.is_empty() {
-        c.lock()
-            .unwrap()
-            .insert(sid.to_string(), (Instant::now(), dir.clone()));
+    guard.retain(|(s, e), _| s != sid || *e > epoch);
+    guard.insert((sid.to_string(), epoch), (Instant::now(), dir.to_string()));
+    true
+}
+
+async fn cwd_with_probe<F, Fut>(state: &AppState, sid: &str, epoch: u64, probe: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    let key = (sid.to_string(), epoch);
+    let c = cwd_cache();
+    let cached = {
+        let guard = c.lock().unwrap();
+        guard
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+            .map(|(_, dir)| dir.clone())
+    };
+    if let Some(dir) = cached {
+        if state.ssh.is_session_epoch_alive(sid, epoch).await {
+            return dir;
+        }
+        c.lock().unwrap().remove(&key);
+        return String::new();
+    }
+    if !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        return String::new();
+    }
+    let dir = probe().await.ok().flatten().unwrap_or_default();
+    if !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        c.lock().unwrap().remove(&key);
+        return String::new();
+    }
+    if !dir.is_empty() && !store_cwd_cache_monotonic(sid, epoch, &dir) {
+        return String::new();
     }
     dir
+}
+
+#[cfg(test)]
+pub(super) fn seed_cwd_cache_for_test(sid: &str, epoch: u64, dir: &str) {
+    cwd_cache()
+        .lock()
+        .unwrap()
+        .insert((sid.to_string(), epoch), (Instant::now(), dir.to_string()));
+}
+
+#[cfg(test)]
+pub(super) fn has_cwd_cache_for_test(sid: &str, epoch: u64) -> bool {
+    cwd_cache()
+        .lock()
+        .unwrap()
+        .contains_key(&(sid.to_string(), epoch))
+}
+
+#[cfg(test)]
+pub(super) fn get_cwd_cache_for_test(sid: &str, epoch: u64) -> Option<String> {
+    cwd_cache()
+        .lock()
+        .unwrap()
+        .get(&(sid.to_string(), epoch))
+        .map(|(_, dir)| dir.clone())
+}
+
+#[cfg(test)]
+pub(super) async fn cwd_with_probe_for_test<F, Fut>(
+    state: &AppState,
+    sid: &str,
+    epoch: u64,
+    probe: F,
+) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    cwd_with_probe(state, sid, epoch, probe).await
 }
 
 #[cfg(test)]

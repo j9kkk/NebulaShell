@@ -96,7 +96,7 @@ test('AI 分区新增默认执行模式下拉与悬停说明(三档边界 + 单�
 test('settings.js:「常规」分区独立保存 theme + openTempDir,取消走统一回滚', () => {
   assert.match(settings, /function fillGeneralSettings\(\) \{[\s\S]*?const tempdir = \$\('#term-open-tempdir'\);[\s\S]*?tempdir\.value = \(state\.settings && state\.settings\.openTempDir\) \|\| def \|\| '';[\s\S]*?markGeneralDirty\(false\);/, 'fillGeneralSettings 必须回填缓存的已保存路径');
   assert.match(settings, /function markGeneralDirty\(dirty = true\) \{[\s\S]*?\$\('#general-draft-status'\)/, '缺少常规分区脏标记提示');
-  assert.match(settings, /export async function saveGeneralSettings\(\) \{[\s\S]*?terminal: \{[\s\S]*?theme: termDraft\.theme,[\s\S]*?\}[\s\S]*?openTempDir: \$\('#term-open-tempdir'\)\.value\.trim\(\),[\s\S]*?state\.settings = await api\('settings:save', patch\);[\s\S]*?dismissSettings\(\);[\s\S]*?applyTheme\([\s\S]*?toast\('常规设置已保存', 'success'\);/, 'saveGeneralSettings 必须保存 theme + openTempDir 并关闭窗口');
+  assert.match(settings, /export async function saveGeneralSettings\(\) \{[\s\S]*?terminal: \{[\s\S]*?theme: termDraft\.theme,[\s\S]*?\}[\s\S]*?openTempDir: \$\('#term-open-tempdir'\)\.value\.trim\(\),[\s\S]*?const saved = await api\('settings:save', patch\);\s*state\.settings = mergeSettingsPreservingSnippets\(state\.settings, saved\);[\s\S]*?dismissSettings\(\);[\s\S]*?applyTheme\([\s\S]*?toast\('常规设置已保存', 'success'\);/, 'saveGeneralSettings 必须保存 theme + openTempDir 并关闭窗口');
   assert.match(settings, /fillGeneralSettings\(\);\s*fillTermSettings\(\);/, 'openSettings 首次打开必须回填常规分区');
   assert.match(settings, /\$\('#btn-general-cancel'\)\.addEventListener\('click', dismissSettings\);/, '常规取消必须走 dismissSettings 统一回滚');
   assert.match(settings, /\$\('#btn-general-save'\)\.addEventListener\('click', saveGeneralSettings\);/, '常规保存按钮未接线');

@@ -14,6 +14,7 @@ import { bindKeymapUI, configureKeymapUI, renderKeymapTable, resetKeyDraft, save
 import { cloneTheme, draftFontFamily, markGeneralDirty, markTermDirty, resetTermDraft, savedTerminal, termDraft } from './settings/term-draft.js';
 import { applySavedTermFont, applyTermFont, bindTermFontUI, renderFontControls, resetFontPreviewDirty } from './settings/term-font.js';
 import { bindTermThemeUI, closeTermSubdrawers, renderAppearance, renderCustomThemes, renderPresetGrid, renderPreview } from './settings/term-theme.js';
+import { mergeSettingsPreservingSnippets } from '../shared/settings-merge.js';
 
 export const SETTINGS_SECTIONS = ['general', 'terminal', 'ai', 'cloud', 'log', 'keys'];
 
@@ -229,7 +230,13 @@ export async function saveTermSettings() {
       customThemes: termDraft.customThemes.map(cloneTheme),
     },
   };
-  state.settings = await api('settings:save', patch);
+  try {
+    const saved = await api('settings:save', patch);
+    state.settings = mergeSettingsPreservingSnippets(state.settings, saved);
+  } catch (e) {
+    toast(e?.message || '保存失败', 'error');
+    return;
+  }
   // 自定义键位可能随 settings 更新:清缓存让下一次匹配/提示重新解析。
   invalidateKeymapCache();
   dismissSettings(); // 关窗口,同时回滚主题预览并丢弃 AI 分区未保存的草稿
@@ -269,7 +276,8 @@ export async function saveGeneralSettings() {
     openTempDir: $('#term-open-tempdir').value.trim(),
   };
   try {
-    state.settings = await api('settings:save', patch);
+    const saved = await api('settings:save', patch);
+    state.settings = mergeSettingsPreservingSnippets(state.settings, saved);
     dismissSettings(); // 关窗口,同时回滚未保存的终端草稿并丢弃其它分区草稿
     applyTheme((state.settings.terminal && state.settings.terminal.theme) || 'nebula', { force: true });
     toast('常规设置已保存', 'success');
@@ -289,7 +297,8 @@ async function saveLogSettings() {
     },
   };
   try {
-    state.settings = await api('settings:save', patch);
+    const saved = await api('settings:save', patch);
+    state.settings = mergeSettingsPreservingSnippets(state.settings, saved);
     dismissSettings(); // 关窗口,同时回滚主题预览并丢弃其它分区未保存的草稿
     toast('会话录制设置已保存（对之后开始的录制生效）', 'success');
   } catch (e) {

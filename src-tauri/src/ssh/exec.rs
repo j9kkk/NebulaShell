@@ -201,6 +201,26 @@ impl SshService {
             .map(|(code, output, _, _)| (code, output))
     }
 
+    /// 带超时的 exec（绑定连接 `epoch`）：若当前会话已断开或换代直接返回错误，
+    /// 绝不把校验于旧连接的命令误发到新连接上。
+    pub async fn exec_timeout_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(i64, String), String> {
+        self.exec_limited_inner(
+            session_id,
+            Some(expected_epoch),
+            command,
+            usize::MAX,
+            Some(tokio::time::Instant::now() + timeout),
+        )
+        .await
+        .map(|(code, output, _, _)| (code, output))
+    }
+
     /// Keep at most max_bytes of output while draining the entire channel. Returns
     /// (exit code, UTF-8 prefix, truncated, original byte count), including stderr.
     pub async fn exec_limited(
@@ -209,7 +229,7 @@ impl SshService {
         command: &str,
         max_bytes: usize,
     ) -> Result<(i64, String, bool, usize), String> {
-        self.exec_limited_inner(session_id, command, max_bytes, None)
+        self.exec_limited_inner(session_id, None, command, max_bytes, None)
             .await
     }
 
@@ -223,6 +243,7 @@ impl SshService {
     ) -> Result<(i64, String, bool, usize), String> {
         self.exec_limited_inner(
             session_id,
+            None,
             command,
             max_bytes,
             Some(tokio::time::Instant::now() + timeout),
@@ -233,6 +254,7 @@ impl SshService {
     async fn exec_limited_inner(
         &self,
         session_id: &str,
+        expected_epoch: Option<u64>,
         command: &str,
         max_bytes: usize,
         deadline: Option<tokio::time::Instant>,
@@ -240,7 +262,10 @@ impl SshService {
         // exec 的执行期(开通道 + 远端跑完 + 读到 Close)在高 RTT 链路上可达
         // 数秒,旧实现全程持有全局会话锁,期间所有会话的输入/输出一并冻结。
         // 这里只克隆会话指针,通道打开即放锁,读输出期间不占任何锁。
-        let session = self.session_arc(session_id).await?;
+        let session = match expected_epoch {
+            Some(epoch) => self.session_arc_for_epoch(session_id, epoch).await?,
+            None => self.session_arc(session_id).await?,
+        };
         let mut guard = Self::open_exec_channel(&session, deadline).await?;
         let channel = guard.channel_mut();
         // `russh 0.46` 的 `Channel::exec` 只是把请求塞进本地无界发送队列(不在这里
@@ -293,6 +318,24 @@ impl SshService {
             .get(session_id)
             .cloned()
             .ok_or_else(|| "会话不存在或已断开".to_string())
+    }
+
+    /// 按连接代次取存活会话指针：若会话已断开或已换代（epoch 不一致）立即拒绝。
+    async fn session_arc_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+    ) -> Result<Arc<Session>, String> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions
+            .get(session_id)
+            .filter(|s| s.is_transport_alive())
+            .cloned()
+            .ok_or_else(|| "会话不存在或已断开".to_string())?;
+        if session.epoch != expected_epoch {
+            return Err("会话连接已换代，已拒绝执行".to_string());
+        }
+        Ok(session)
     }
 
     /// 打开 session 通道，确认超时由独立任务强关本代连接。
@@ -350,6 +393,20 @@ impl SshService {
             .await
     }
 
+    /// `exec_open` 的代次绑定版本：仅在当前会话仍存活且处于 `expected_epoch` 时开通道执行，
+    /// 彻底消除范围校验与实际执行之间同 `sid` 换代的 TOCTOU 窗口。
+    pub async fn exec_open_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+        command: &str,
+        stdin: Option<&[u8]>,
+    ) -> Result<ExecChannel, String> {
+        let deadline = tokio::time::Instant::now() + super::EXEC_OPEN_BUDGET;
+        self.exec_open_inner(session_id, Some(expected_epoch), command, stdin, deadline)
+            .await
+    }
+
     /// `exec_open` 的有界 + 可取消版本:整个「开通道 → exec → stdin → EOF」共用
     /// 一个 deadline,且本函数在任意 await 点被丢弃时由 `PendingChannel` 补发
     /// 有界的 `CHANNEL_CLOSE`(AI 中止 / 页面换代都会直接丢 future)。
@@ -360,10 +417,28 @@ impl SshService {
         stdin: Option<&[u8]>,
         deadline: tokio::time::Instant,
     ) -> Result<ExecChannel, String> {
-        let session = self.session_arc(session_id).await?;
-        if !session.is_transport_alive() {
-            return Err("会话不存在或已断开".to_string());
-        }
+        self.exec_open_inner(session_id, None, command, stdin, deadline)
+            .await
+    }
+
+    async fn exec_open_inner(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+        command: &str,
+        stdin: Option<&[u8]>,
+        deadline: tokio::time::Instant,
+    ) -> Result<ExecChannel, String> {
+        let session = match expected_epoch {
+            Some(epoch) => self.session_arc_for_epoch(session_id, epoch).await?,
+            None => {
+                let s = self.session_arc(session_id).await?;
+                if !s.is_transport_alive() {
+                    return Err("会话不存在或已断开".to_string());
+                }
+                s
+            }
+        };
         let mut guard = Self::open_exec_channel(&session, Some(deadline)).await?;
         // `russh 0.46` 的 `Channel::exec` 只把请求塞进本地无界发送队列(确认由
         // 读循环消费),这里仍套 deadline 兜住发送队列异常阻塞。

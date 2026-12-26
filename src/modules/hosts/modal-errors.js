@@ -81,3 +81,11 @@ export function showHostFormErrors(errors) {
   const focusable = first?.querySelector?.('input') || first?.querySelector?.('button');
   focusable?.focus?.();
 }
+
+export function showHostSaveError(message) {
+  const msg = String(message || '未知错误').trim() || '未知错误';
+  const text = $('#host-form-error-text');
+  if (text) text.textContent = '保存失败：' + msg;
+  const banner = $('#host-form-error-banner');
+  if (banner) banner.classList.remove('hidden');
+}

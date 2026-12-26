@@ -30,7 +30,16 @@ pub(super) async fn ensure_preflight_alive(
 /// 随授权目标一并登记；合并目录、来源看不清只升档不登记，会话授权随之失效。
 async fn overwrite_check(ctx: &Ctx<'_>, cwd: &str, v: &mut Verdict) {
     let script = grant::overwrite_script(cwd, &v.redirect_targets, &v.copy_dests);
-    let out = match run::quick(ctx.state, &ctx.sid, &script, None, Duration::from_secs(10)).await {
+    let out = match run::quick(
+        ctx.state,
+        &ctx.sid,
+        ctx.epoch,
+        &script,
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Ok((_, out)) => out,
         // 查不了就当作会覆盖：宁可多一次确认。
         Err(_) => {
@@ -65,9 +74,16 @@ async fn overwrite_check(ctx: &Ctx<'_>, cwd: &str, v: &mut Verdict) {
 /// 授权复核：一次远端执行取回目标目录真实路径、命中进程与卸载模拟（脚本见 grant）。
 async fn grant_facts(ctx: &Ctx<'_>, cwd: &str, v: &Verdict) -> Option<grant::Facts> {
     let script = grant::facts_script(cwd, &v.grant_targets);
-    let (_, out) = run::quick(ctx.state, &ctx.sid, &script, None, Duration::from_secs(20))
-        .await
-        .ok()?;
+    let (_, out) = run::quick(
+        ctx.state,
+        &ctx.sid,
+        ctx.epoch,
+        &script,
+        None,
+        Duration::from_secs(20),
+    )
+    .await
+    .ok()?;
     Some(grant::parse_facts(&out, v.grant_targets.len()))
 }
 
@@ -80,6 +96,7 @@ async fn preview(ctx: &Ctx<'_>, cmd: &str, cwd: &str) -> Value {
         ctx.app,
         RunSpec {
             sid: &ctx.sid,
+            epoch: ctx.epoch,
             cmd: &pc,
             cwd,
             sudo_password: None,
@@ -230,7 +247,7 @@ pub(super) async fn exec_tool(
     }
     let cwd = match args["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
         Some(c) => c.trim().to_string(),
-        None => hostinfo::cwd(ctx.state, &ctx.sid).await,
+        None => hostinfo::cwd(ctx.state, &ctx.sid, ctx.epoch).await,
     };
     let mut verdict = classify(
         &cmd,
@@ -316,6 +333,7 @@ pub(super) async fn exec_tool(
                 let check = run::quick(
                     ctx.state,
                     &ctx.sid,
+                    ctx.epoch,
                     "sudo -k true",
                     Some(pw),
                     Duration::from_secs(15),
@@ -345,6 +363,7 @@ pub(super) async fn exec_tool(
                 let probe = run::quick(
                     ctx.state,
                     &ctx.sid,
+                    ctx.epoch,
                     "sudo -n true",
                     None,
                     Duration::from_secs(10),
@@ -385,6 +404,7 @@ pub(super) async fn exec_tool(
         ctx.app,
         RunSpec {
             sid: &ctx.sid,
+            epoch: ctx.epoch,
             cmd: &cmd,
             cwd: &cwd,
             sudo_password: password,

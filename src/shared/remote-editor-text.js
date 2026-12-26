@@ -6,9 +6,9 @@ export function errorCode(message) {
 }
 
 export function errorText(message) {
-  const msg = String(message || '');
-  const idx = msg.indexOf(':');
-  return idx >= 0 ? msg.slice(idx + 1).trim() : msg;
+  const msg = String(message || '').trim();
+  const m = /^E_[A-Z0-9_]+\s*:\s*/.exec(msg);
+  return m ? msg.slice(m[0].length).trim() : msg;
 }
 
 /// 光标行列:列从 1 起,与底部状态栏一致(文档恒为 \n 换行)。

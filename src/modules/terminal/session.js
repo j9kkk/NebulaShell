@@ -248,55 +248,55 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
     });
   } catch { /* 老版本 xterm 无 parser API:跳过 */ }
   state.sessions.set(sessionId, session);
-  // 观测钩子:从活跃终端实例读真实 options(含 WebGL 渲染时也能核字体/字号是否已套用)。
-  if (window.__NB_E2E__ || window.nebula?.testMode) {
-    window.__NB_TERM_OPTIONS__ = () => {
-      const active = state.sessions.get(state.activeId) || [...state.sessions.values()].at(-1);
-      const options = active?.term?.options;
-      return options ? { fontFamily: options.fontFamily || '', fontSize: options.fontSize } : null;
-    };
-  }
-  // e2e 钩子:WebGL 渲染下终端文本不再出现在 .xterm-rows 的 DOM 里,
-  // 测试统一从这里读(基于 buffer API,渲染无关)。
-  if (window.__NB_E2E__) {
-    window.__NB_TERM_TEXT__ = () => {
-      const s = state.sessions.get(state.activeId);
-      if (!s) return '';
-      const buf = s.term.buffer.active;
-      const lines = [];
-      for (let i = 0; i < buf.length; i++) {
-        const line = buf.getLine(i);
-        lines.push(line ? line.translateToString(true) : '');
-      }
-      return lines.join('\n');
-    };
-    // e2e 钩子:某段 buffer 文本在**屏幕上的单元格坐标**。buffer 行号是绝对行,
-    // 长会话里早已滚出视口,直接拿它当屏幕行会点到无关单元格(实测差上百行)。
-    window.__NB_TERM_CELL__ = (spans) => {
-      const s = state.sessions.get(state.activeId);
-      if (!s) return null;
-      const buf = s.term.buffer.active;
-      const screen = document.querySelector('.term-pane.focused .term-surface .xterm-screen')
-        || document.querySelector('.term-surface .xterm-screen');
-      if (!screen) return null;
-      const r = screen.getBoundingClientRect();
-      if (!(r.width > 0 && r.height > 0)) return null;
-      for (let i = 0; i < buf.length; i++) {
-        const line = buf.getLine(i);
-        const text = line ? line.translateToString(true) : '';
-        const col = text.indexOf(spans);
-        if (col < 0) continue;
-        const row = i - buf.viewportY;
-        if (row < 0 || row >= s.term.rows) continue;
-        const cw = r.width / s.term.cols;
-        const chh = r.height / s.term.rows;
-        return {
-          x: Math.round(r.x + (col + 4) * cw + cw / 2),
-          y: Math.round(r.y + row * chh + chh / 2),
-        };
-      }
-      return null;
-    };
+  // 观测与 E2E 钩子：受构建期开关门控，NEBULA_INCLUDE_E2E_PROBES=0 时整段由 esbuild 死代码裁剪。
+  if (globalThis.__NB_BUILD_E2E_PROBES__ !== false) {
+    if (window.__NB_E2E__ || window.nebula?.testMode) {
+      window.__NB_TERM_OPTIONS__ = () => {
+        const active = state.sessions.get(state.activeId) || [...state.sessions.values()].at(-1);
+        const options = active?.term?.options;
+        return options ? { fontFamily: options.fontFamily || '', fontSize: options.fontSize } : null;
+      };
+    }
+    // WebGL 渲染下终端文本不再出现在 .xterm-rows 的 DOM 里，测试统一基于 buffer API 读取。
+    if (window.__NB_E2E__) {
+      window.__NB_TERM_TEXT__ = () => {
+        const s = state.sessions.get(state.activeId);
+        if (!s) return '';
+        const buf = s.term.buffer.active;
+        const lines = [];
+        for (let i = 0; i < buf.length; i++) {
+          const line = buf.getLine(i);
+          lines.push(line ? line.translateToString(true) : '');
+        }
+        return lines.join('\n');
+      };
+      // 某段 buffer 文本在屏幕上的单元格坐标（相对 viewportY，避免长会话滚出视口偏移）。
+      window.__NB_TERM_CELL__ = (spans) => {
+        const s = state.sessions.get(state.activeId);
+        if (!s) return null;
+        const buf = s.term.buffer.active;
+        const screen = document.querySelector('.term-pane.focused .term-surface .xterm-screen')
+          || document.querySelector('.term-surface .xterm-screen');
+        if (!screen) return null;
+        const r = screen.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) return null;
+        for (let i = 0; i < buf.length; i++) {
+          const line = buf.getLine(i);
+          const text = line ? line.translateToString(true) : '';
+          const col = text.indexOf(spans);
+          if (col < 0) continue;
+          const row = i - buf.viewportY;
+          if (row < 0 || row >= s.term.rows) continue;
+          const cw = r.width / s.term.cols;
+          const chh = r.height / s.term.rows;
+          return {
+            x: Math.round(r.x + (col + 4) * cw + cw / 2),
+            y: Math.round(r.y + row * chh + chh / 2),
+          };
+        }
+        return null;
+      };
+    }
   }
   tab.sessionId = sessionId;
   hub.syncTabChrome();

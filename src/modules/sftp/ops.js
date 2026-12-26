@@ -3,6 +3,7 @@ import { ctxSections } from '../../shared/menu-spec.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../../shared/format.js';
 import { accelOf } from '../keymap.js';
 import { escapeHtml } from '../../shared/host-util.js';
+import { isUncertainSftpError } from '../../shared/sftp-error.js';
 import { openRemoteEditor } from '../remote-editor.js';
 import {
   openLocalPath, registerUploadTask, registerDownloadTask, registerTreeDownloadTask,
@@ -300,11 +301,26 @@ export async function commitFileRename(name, pane) {
   const target = pane && pane.renameMode;
   if (!target || !isFilePaneCurrent(target)) throw new Error('目录已切换,请重新选择重命名目标');
   if (!validEntryName(name)) throw new Error('名称不能为空、包含路径分隔符或为 . / ..');
-  await api('sftp:rename', {
-    sessionId: target.sessionId,
-    from: remoteEntryPath(target.cwd, target.from),
-    to: remoteEntryPath(target.cwd, name),
-  });
+  try {
+    await api('sftp:rename', {
+      sessionId: target.sessionId,
+      from: remoteEntryPath(target.cwd, target.from),
+      to: remoteEntryPath(target.cwd, name),
+    });
+  } catch (e) {
+    const uncertain = isUncertainSftpError(e);
+    setFilePaneStatus(
+      target,
+      uncertain
+        ? `重命名失败（结果不确定，正在刷新目录）:${e.message}`
+        : `重命名失败:${e.message}`,
+    );
+    if (uncertain && isFilePaneCurrent(target)) {
+      const cur = findFilePane(target.paneId);
+      if (cur && paneSession(cur)) await loadFileDir(cur, target.cwd, { force: true });
+    }
+    throw e;
+  }
   const cur = findFilePane(target.paneId);
   if (cur && cur.renameMode === target) {
     cur.renameMode = null;
@@ -348,8 +364,13 @@ export async function removeEntry(en, paneArg) {
       errors.push(`${item.name}: ${e.message}`);
     }
   }
-  if (errors.length) toast(`删除失败(${errors.length}):${errors.slice(0, 3).join(';')}${errors.length > 3 ? '…' : ''}`, 'error');
-  else toast(`已删除 ${ok} 项`, 'success');
+  if (errors.length) {
+    const detail = `${errors.slice(0, 3).join(';')}${errors.length > 3 ? '…' : ''}`;
+    const msg = ok > 0
+      ? `已删除 ${ok} 项，删除失败(${errors.length}):${detail}`
+      : `删除失败(${errors.length}):${detail}`;
+    toast(msg, 'error');
+  } else toast(`已删除 ${ok} 项`, 'success');
   if (isFilePaneCurrent(target)) await loadFileDir(findFilePane(target.paneId), target.cwd, { force: true });
 }
 
@@ -449,10 +470,14 @@ async function runUploadQueue(paths, target) {
       handle.mark(name, result?.skipped ? 'skipped' : 'done', undefined, result?.bytes);
       setFilePaneStatus(target, result?.skipped ? `已跳过 ${name}` : `已上传 ${result?.remotePath || name}`);
     } catch (e) {
-      results.push({ localPath, error: e.message, ok: false });
+      const uncertain = isUncertainSftpError(e);
+      const errMsg = uncertain
+        ? `上传失败(${name})（结果不确定，请确认远端状态）:${e.message}`
+        : `上传失败(${name}):${e.message}`;
+      results.push({ localPath, error: e.message, uncertain, ok: false });
       handle.mark(name, 'failed', e.message);
-      setFilePaneStatus(target, `上传失败(${name}):${e.message}`);
-      toast(`上传失败(${name}):${e.message}`, 'error');
+      setFilePaneStatus(target, errMsg);
+      toast(errMsg, 'error');
     }
   }
   const okCount = results.filter((r) => r.ok).length;

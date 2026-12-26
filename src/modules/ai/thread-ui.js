@@ -5,7 +5,7 @@ import { isAiDrawerOpen, renderAiDrawer, softDeleteThreads } from './drawer.js';
 import { aiBodyOf, isAiPinned, refreshAiCodeActions, restoreThreadScroll } from './message-dom.js';
 import { renderAiMessage, setAiBusy } from './stream.js';
 import { refreshThreadScopeChips } from './thread-scope.js';
-import { activeAiThread, discardHolder, flushThreadPersist, historyScopeHostCount, persistThreadsDelete, scheduleThreadPersist, threadBusy, nextThreadSeq } from './threads.js';
+import { activeAiThread, discardHolder, enqueueThreadDelete, flushThreadPersist, historyScopeHostCount, markThreadsDeleting, persistThreadsDelete, scheduleThreadPersist, threadBusy, nextThreadSeq } from './threads.js';
 import { buildTurnFoldFragment, createTurnGroup, fmtClock, paintTurnMeta, setTurnScopeOnGroup } from './turn-dom.js';
 import { attachTurnFoldHead, finalizeTurnConclusion } from './turn-end.js';
 import { aiBridge } from './bridge.js';
@@ -224,34 +224,64 @@ export function ensureDefaultAiThread() {
 }
 
 
+/// 超限淘汰：经统一串行持久化队列等后端 `ai:threadsDelete` 确认后再移除本地最旧候选会话；
+/// 若后端处于保护态或写盘拒绝，不得静默移除本地会话导致前后端分叉。
+function evictOldestThreadIfOverLimit(limit, protectedId) {
+  return enqueueThreadDelete(async () => {
+    if (!state.aiThreads || state.aiThreads.size <= limit) return false;
+    const candidates = [...state.aiThreads.values()]
+      .filter((th) => th.id !== state.activeThreadId && th.id !== protectedId && !threadBusy(th) && !th.pinned);
+    if (!candidates.length) return false;
+    candidates.sort((a, b) => {
+      const aEmpty = a.history.length === 0 ? 0 : 1;
+      const bEmpty = b.history.length === 0 ? 0 : 1;
+      if (aEmpty !== bEmpty) return aEmpty - bEmpty;
+      return (a.updatedAt || 0) - (b.updatedAt || 0);
+    });
+    const victim = candidates[0];
+    const releaseVictim = markThreadsDeleting([victim.id]);
+    try {
+      const deleted = await persistThreadsDelete([victim.id]);
+      if (!deleted) return false;
+      const current = state.aiThreads.get(victim.id);
+      if (!current || current !== victim) return false;
+      // 后端已确认删除：必须无条件移除本地对话（即使等待期间被用户切换为活动对话），防止前后端分叉。
+      if (current.req) {
+        discardHolder(current.req);
+        current.req = null;
+      }
+      current.agentRun?.ctrl.abort();
+      if (current.history.length > 0) {
+        toast(`对话已达上限（${limit} 条），已移除较早的「${current.title || '对话'}」`, 'info');
+      }
+      clearThreadLinks(current);
+      releaseConfirmAnchor(current.id);
+      current.pendingConfirm = false;
+      if (current.containerEl) current.containerEl.remove();
+      state.aiThreads.delete(current.id);
+      if (state.activeThreadId === current.id) {
+        const next = (protectedId && state.aiThreads.get(protectedId))
+          || [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+        if (next) switchAiThread(next.id);
+        else refreshThreadUi();
+      } else {
+        refreshThreadUi();
+      }
+      if (isAiDrawerOpen()) renderAiDrawer($('#ai-drawer-search')?.value || '');
+      return true;
+    } finally {
+      releaseVictim();
+    }
+  });
+}
+
+
 export function createAiThread({ scope = null, hostId = null, hostName = null, sessionId = null, title = '新对话' } = {}) {
   if (!state.aiThreads) state.aiThreads = new Map();
 
   // 上限由 settings.ai.maxThreads 决定（默认 100，钳制 20..=500）：
   // 淘汰非活动、非忙碌会话，空会话优先、最旧其次；后端 upsert 时也会按同一口径淘汰并把 id 回报。
   const limit = aiMaxThreads();
-  if (state.aiThreads.size >= limit) {
-    const candidates = [...state.aiThreads.values()]
-      .filter((th) => th.id !== state.activeThreadId && !threadBusy(th) && !th.pinned);
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => {
-        const aEmpty = a.history.length === 0 ? 0 : 1;
-        const bEmpty = b.history.length === 0 ? 0 : 1;
-        if (aEmpty !== bEmpty) return aEmpty - bEmpty;
-        return (a.updatedAt || 0) - (b.updatedAt || 0);
-      });
-      const victim = candidates[0];
-      if (victim.history.length > 0) {
-        toast(`对话已达上限（${limit} 条），已移除较早的「${victim.title || '对话'}」`, 'info');
-      }
-      clearThreadLinks(victim);
-      releaseConfirmAnchor(victim.id);
-      victim.pendingConfirm = false;
-      if (victim.containerEl) victim.containerEl.remove();
-      state.aiThreads.delete(victim.id);
-      persistThreadsDelete([victim.id]);
-    }
-  }
 
   const id = 'th-' + Date.now().toString(36) + '-' + nextThreadSeq();
   const container = document.createElement('div');
@@ -294,6 +324,9 @@ export function createAiThread({ scope = null, hostId = null, hostName = null, s
 
   state.aiThreads.set(id, thread);
   switchAiThread(id);
+  if (state.aiThreads.size > limit) {
+    evictOldestThreadIfOverLimit(limit, id);
+  }
   return thread;
 }
 
@@ -408,32 +441,41 @@ export function clearCurrentAiThread() {
 
 
 export function deleteAiThread(threadId) {
-  const thread = state.aiThreads.get(threadId);
-  if (!thread) return;
-  if (state.aiThreads.size <= 1) {
-    clearCurrentAiThread();
-    return;
-  }
-  if (thread.req) {
-    discardHolder(thread.req);
-    thread.req = null;
-  }
-  thread.agentRun?.ctrl.abort();
-  releaseConfirmAnchor(threadId);
-  thread.pendingConfirm = false;
-  // 删除对话要连带断开它自己的无头链接;别人引着的池条目由引用计数保留。
-  clearThreadLinks(thread);
-  if (thread.containerEl) {
-    thread.containerEl.remove();
-  }
-  state.aiThreads.delete(threadId);
-  persistThreadsDelete([threadId]);
-  if (state.activeThreadId === threadId) {
-    const latest = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-    if (latest) switchAiThread(latest.id);
-  } else {
-    refreshThreadUi();
-  }
+  const hadMultiple = (state.aiThreads?.size || 0) > 1;
+  return enqueueThreadDelete(async () => {
+    const thread = state.aiThreads.get(threadId);
+    if (!thread) return false;
+    if (state.aiThreads.size <= 1) {
+      // 并发删除导致此时已只剩最后 1 条：直接阻止且绝不发 IPC，防止覆盖或破坏最后一条对话。
+      if (hadMultiple) return false;
+      clearCurrentAiThread();
+      return true;
+    }
+    const deleted = await persistThreadsDelete([threadId]);
+    if (!deleted) return false;
+    const current = state.aiThreads.get(threadId);
+    if (!current || current !== thread || state.aiThreads.size <= 1) return false;
+    if (current.req) {
+      discardHolder(current.req);
+      current.req = null;
+    }
+    current.agentRun?.ctrl.abort();
+    releaseConfirmAnchor(threadId);
+    current.pendingConfirm = false;
+    // 删除对话要连带断开它自己的无头链接;别人引着的池条目由引用计数保留。
+    clearThreadLinks(current);
+    if (current.containerEl) {
+      current.containerEl.remove();
+    }
+    state.aiThreads.delete(threadId);
+    if (state.activeThreadId === threadId) {
+      const latest = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+      if (latest) switchAiThread(latest.id);
+    } else {
+      refreshThreadUi();
+    }
+    return true;
+  }, hadMultiple ? [threadId] : []);
 }
 
 
@@ -458,7 +500,7 @@ export async function requestDeleteAiThread(threadId) {
     );
     if (!ok) return;
   }
-  softDeleteThreads([id], { label: '已删除', force: isBusy });
+  await softDeleteThreads([id], { label: '已删除', force: isBusy });
   renderAiDrawer($('#ai-drawer-search')?.value || '');
 }
 

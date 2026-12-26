@@ -87,18 +87,6 @@ export function isOverlayOpen(id) {
   return stack.some((e) => e.id === id);
 }
 
-export function topOverlay({ kinds = null } = {}) {
-  for (let i = stack.length - 1; i >= 0; i--) {
-    const e = stack[i];
-    if (!kinds || kinds.includes(e.kind)) return e;
-  }
-  return null;
-}
-
-export function listOverlays() {
-  return stack.map((e) => e.id);
-}
-
 /// 找出「承载着 node 的浮层」:用于打开菜单/子浮层时排除宿主自身,
 /// 避免在会话抽屉里点开行菜单时把抽屉一起收掉。
 export function overlaysContaining(node) {
@@ -233,10 +221,4 @@ export function bindOverlayManager() {
       }
     });
   }
-}
-
-export function resetOverlayManager() {
-  stack.length = 0;
-  closingIds.clear();
-  bound = false;
 }

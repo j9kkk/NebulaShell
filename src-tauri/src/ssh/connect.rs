@@ -50,6 +50,7 @@ impl SshService {
             Handle<SshHandler>,
             Option<TransportKiller>,
             Arc<DisconnectSignal>,
+            super::PendingRemoteForwards,
         ),
         String,
     > {
@@ -61,12 +62,15 @@ impl SshService {
         // 这样跳板链上"哪一跳换钥"能定位到具体主机,而不是笼统报最终目标失败。
         let fp_mismatch: FpMismatch = Arc::new(std::sync::Mutex::new(None));
         let disconnect_signal = Arc::new(DisconnectSignal::default());
+        // 每个 SSH 会话各自独立的远端转发启动在途计数，避免会话 A 的启动窗口掩盖会话 B 的孤儿监听。
+        let pending_remote_forwards = super::PendingRemoteForwards::default();
         let handler = SshHandler {
             host_id: host["id"].as_str().unwrap_or("").to_string(),
             key,
             password: host["password"].as_str().unwrap_or("").to_string(),
             store: store.clone(),
             remote_targets: self.remote_targets.clone(),
+            pending_remote_forwards: pending_remote_forwards.clone(),
             remote_pump: None,
             fp_mismatch: fp_mismatch.clone(),
             disconnect_signal: disconnect_signal.clone(),
@@ -95,10 +99,10 @@ impl SshService {
             .await
             .map_err(|e| connect_err(host_addr, e, &fp_mismatch))?;
         let mut guard = SetupHandles::default();
-        guard.push(handle, killer, disconnect_signal);
+        guard.push(handle, killer, disconnect_signal, pending_remote_forwards);
         Self::auth(guard.last_mut(), user, host).await?;
-        let (handle, _, killer, signal) = guard.into_session_parts();
-        Ok((handle, killer, signal))
+        let (handle, _, killer, signal, pending_remote) = guard.into_session_parts();
+        Ok((handle, killer, signal, pending_remote))
     }
 
     /// 打开到 `host_full` 的底层字节流（支持无跳板 TCP 直连，或多跳 SSH `direct_tcpip` 隧道）。
@@ -162,7 +166,7 @@ impl SshService {
                 .connect_one(self.store.clone(), &jump, prev_sock.take())
                 .await
                 .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.push(jh.0, jh.1, jh.2);
+            setup.push(jh.0, jh.1, jh.2, jh.3);
             let ch = setup
                 .last_mut()
                 .channel_open_direct_tcpip(&target_host, target_port, "127.0.0.1", 0)
@@ -215,7 +219,7 @@ impl SshService {
                 .connect_one(self.store.clone(), &jump, prev_sock.take())
                 .await
                 .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.push(jh.0, jh.1, jh.2);
+            setup.push(jh.0, jh.1, jh.2, jh.3);
             let ch = setup
                 .last_mut()
                 .channel_open_direct_tcpip(
@@ -230,7 +234,7 @@ impl SshService {
             prev_sock = Some(stream);
         }
 
-        let (handle, killer, signal) = self
+        let (handle, killer, signal, pending_remote) = self
             .connect_one(self.store.clone(), &host_full, prev_sock)
             .await
             .map_err(|e| {
@@ -241,7 +245,7 @@ impl SshService {
                 }
             })?;
 
-        setup.push(handle, killer, signal);
+        setup.push(handle, killer, signal, pending_remote);
         // 终端会话:开 PTY + shell,之后由数据泵接管读写。
         // 内部通道(AiLink/Batch)只在远端跑 exec:申请 PTY 会白开一个登录 shell
         // 进程 + 100x30 的 pty,再挂一条永远没人读的 ssh:data 泵。
@@ -303,7 +307,8 @@ impl SshService {
         let (pub_app, pub_sid) = (app.clone(), session_id.clone());
         let open_channel_timeout = self.open_channel_timeout();
         let publish = move |sessions: &mut std::collections::HashMap<String, Arc<Session>>| {
-            let (handle, jump_handles, transport, disconnect_signal) = setup.into_session_parts();
+            let (handle, jump_handles, transport, disconnect_signal, pending_remote_forwards) =
+                setup.into_session_parts();
             let session = Arc::new(Session {
                 handle: Arc::new(tokio::sync::RwLock::new(handle)),
                 writer: writer_tx,
@@ -313,6 +318,7 @@ impl SshService {
                 jump_handles,
                 transport,
                 disconnect_signal,
+                pending_remote_forwards,
                 open_channel_timeout,
                 alive: AtomicBool::new(true),
                 read_only: AtomicBool::new(false),

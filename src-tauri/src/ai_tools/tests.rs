@@ -61,10 +61,28 @@ fn needs_confirm_matches_the_three_tiers() {
 }
 
 #[test]
-fn linked_sessions_whitelist_rejects_unlisted_sessions() {
-    // 未带白名单(旧路径):不限制。
-    assert!(session_allowed(&json!({ "sessionId": "s1" }), "s1"));
-    // 带白名单:只放行列表内。
+fn linked_sessions_whitelist_is_fail_closed_and_rejects_invalid_types() {
+    // 缺失 / null / 非数组 / 含非字符串元素 / 空 sessionId 一律拒绝（fail-closed）
+    assert!(
+        !session_allowed(&json!({ "sessionId": "s1" }), "s1"),
+        "缺失 linkedSessions 必须拒绝"
+    );
+    assert!(!session_allowed(&json!({ "linkedSessions": null }), "s1"));
+    assert!(!session_allowed(&json!({ "linkedSessions": "s1" }), "s1"));
+    assert!(!session_allowed(&json!({ "linkedSessions": {} }), "s1"));
+    assert!(!session_allowed(&json!({ "linkedSessions": 123 }), "s1"));
+    assert!(!session_allowed(&json!({ "linkedSessions": true }), "s1"));
+    assert!(
+        !session_allowed(&json!({ "linkedSessions": ["s1", 42] }), "s1"),
+        "含非字符串元素必须整条拒绝"
+    );
+    assert!(
+        !session_allowed(&json!({ "linkedSessions": ["s1", null] }), "s1"),
+        "含 null 元素必须整条拒绝"
+    );
+    assert!(!session_allowed(&json!({ "linkedSessions": ["s1"] }), ""));
+
+    // 带合法白名单:只放行列表内。
     let p = json!({ "sessionId": "s2", "linkedSessions": ["s1", "s2"] });
     assert!(session_allowed(&p, "s1"));
     assert!(session_allowed(&p, "s2"));
@@ -74,18 +92,33 @@ fn linked_sessions_whitelist_rejects_unlisted_sessions() {
 }
 
 #[test]
-fn run_scope_whitelist_rejects_out_of_scope_hosts() {
-    // 未带 runScope（兼容旧路径）：默认放行。
-    assert!(host_key_in_run_scope(
-        &json!({ "sessionId": "s1" }),
-        "h-web-01"
-    ));
-    assert!(session_host_in_run_scope(
-        &json!({ "sessionId": "s1" }),
-        &json!({ "id": "h-web-01", "name": "web-prod-01" })
-    ));
+fn run_scope_whitelist_is_fail_closed_and_rejects_missing_or_invalid_types() {
+    let web_host = json!({ "id": "h-web-01", "name": "web-prod-01", "host": "10.0.1.11" });
 
-    // 带 runScope：仅允许快照内的主机 key / name，范围外主机立即拒绝。
+    // 缺失 / null / 非数组 / 含非字符串或空元素：一律拒绝（fail-closed）
+    for bad in [
+        json!({ "sessionId": "s1" }),
+        json!({ "runScope": null }),
+        json!({ "runScope": "h-web-01" }),
+        json!({ "runScope": { "id": "h-web-01" } }),
+        json!({ "runScope": 1 }),
+        json!({ "runScope": true }),
+        json!({ "runScope": ["h-web-01", 123] }),
+        json!({ "runScope": ["h-web-01", null] }),
+        json!({ "runScope": ["h-web-01", ""] }),
+        json!({ "runScope": ["h-web-01", " @ "] }),
+    ] {
+        assert!(
+            !host_key_in_run_scope(&bad, "h-web-01"),
+            "非法或缺失 runScope 必须拒绝 hostKey: {bad}"
+        );
+        assert!(
+            !session_host_in_run_scope(&bad, &web_host),
+            "非法或缺失 runScope 必须拒绝 session.host: {bad}"
+        );
+    }
+
+    // 带合法 runScope：仅允许快照内的主机 key / name，范围外主机立即拒绝。
     let p = json!({
         "sessionId": "s1",
         "runScope": ["h-web-01", "h-db-02"]
@@ -98,10 +131,7 @@ fn run_scope_whitelist_rejects_out_of_scope_hosts() {
     );
     assert!(!host_key_in_run_scope(&p, ""), "空 hostKey 必须被拒");
 
-    assert!(session_host_in_run_scope(
-        &p,
-        &json!({ "id": "h-web-01", "name": "web-prod-01", "host": "10.0.1.11" })
-    ));
+    assert!(session_host_in_run_scope(&p, &web_host));
     assert!(!session_host_in_run_scope(
         &p,
         &json!({ "id": "h-cache-03", "name": "cache-redis-03", "host": "10.0.1.30" })
@@ -110,10 +140,96 @@ fn run_scope_whitelist_rejects_out_of_scope_hosts() {
     // 空 runScope（0 台可操作 / 纯对话模式）：任何主机都必须被拒。
     let empty_scope = json!({ "runScope": [] });
     assert!(!host_key_in_run_scope(&empty_scope, "h-web-01"));
-    assert!(!session_host_in_run_scope(
-        &empty_scope,
-        &json!({ "id": "h-web-01", "name": "web-prod-01" })
-    ));
+    assert!(!session_host_in_run_scope(&empty_scope, &web_host));
+}
+
+#[test]
+fn validate_tool_scope_enforces_complete_valid_scope_and_linked_sessions() {
+    // 合法完整请求
+    let valid = json!({
+        "sessionId": "s1",
+        "hostKey": "h-web-01",
+        "runScope": ["h-web-01", "h-db-02"],
+        "linkedSessions": ["s1", "s2"],
+    });
+    assert_eq!(
+        validate_tool_scope(&valid).unwrap(),
+        ("s1".to_string(), "h-web-01".to_string())
+    );
+
+    // 缺失/非法 runScope
+    for p in [
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "runScope": "h-web-01", "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "runScope": ["h-web-01", 7], "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "runScope": [], "linkedSessions": ["s1"] }),
+    ] {
+        let e = validate_tool_scope(&p).unwrap_err();
+        assert_eq!(e["status"], json!("error"));
+        assert_eq!(
+            e["code"],
+            json!("out_of_scope"),
+            "应返回 out_of_scope: {p} -> {e}"
+        );
+    }
+
+    // 缺失/非法/越界 hostKey
+    for p in [
+        json!({ "sessionId": "s1", "runScope": ["h-web-01"], "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "s1", "hostKey": 123, "runScope": ["h-web-01"], "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "s1", "hostKey": "  ", "runScope": ["h-web-01"], "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "s1", "hostKey": "h-other", "runScope": ["h-web-01"], "linkedSessions": ["s1"] }),
+    ] {
+        let e = validate_tool_scope(&p).unwrap_err();
+        assert_eq!(
+            e["code"],
+            json!("out_of_scope"),
+            "应返回 out_of_scope: {p} -> {e}"
+        );
+    }
+
+    // 缺失/非法/越界 linkedSessions 或 sessionId
+    for p in [
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "runScope": ["h-web-01"] }),
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "runScope": ["h-web-01"], "linkedSessions": "s1" }),
+        json!({ "sessionId": "s1", "hostKey": "h-web-01", "runScope": ["h-web-01"], "linkedSessions": ["s1", false] }),
+        json!({ "sessionId": "s2", "hostKey": "h-web-01", "runScope": ["h-web-01"], "linkedSessions": ["s1"] }),
+        json!({ "sessionId": "", "hostKey": "h-web-01", "runScope": ["h-web-01"], "linkedSessions": [""] }),
+    ] {
+        let e = validate_tool_scope(&p).unwrap_err();
+        assert_eq!(
+            e["code"],
+            json!("host_not_linked"),
+            "应返回 host_not_linked: {p} -> {e}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rollback_edit_rejects_missing_or_invalid_scope_fail_closed() {
+    let dir = std::env::temp_dir().join(format!("nb-ai-rb-scope-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+
+    let missing = rollback_edit(&state, &json!({ "sessionId": "s1", "path": "/etc/hosts" })).await;
+    assert_eq!(missing["status"], json!("error"));
+    assert_eq!(missing["code"], json!("out_of_scope"));
+
+    let bad_type = rollback_edit(
+        &state,
+        &json!({
+            "sessionId": "s1",
+            "hostKey": "h1",
+            "runScope": ["h1"],
+            "linkedSessions": "s1",
+            "path": "/etc/hosts",
+        }),
+    )
+    .await;
+    assert_eq!(bad_type["status"], json!("error"));
+    assert_eq!(bad_type["code"], json!("host_not_linked"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -463,7 +579,225 @@ async fn dead_transport_returns_session_gone_before_alive_flips() {
     assert_eq!(denied["code"], "path_denied");
 
     // 断连后 hostinfo::cwd 不得缓存空路径。
-    let _ = hostinfo::cwd(&state, sid).await;
+    let _ = hostinfo::cwd(&state, sid, epoch).await;
     hostinfo::clear_session_cache(sid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol P1 回归：多主机回合中 `hostKey` 与 `sessionId` 指向不同主机时，
+/// 即使两者分别都在 `runScope` 与 `linkedSessions` 内，也必须立即拒绝；
+/// 且校验通过后若同 `sid` 发生连接换代，绑定 `epoch` 的 exec/SFTP 入口全部拒绝执行。
+#[tokio::test]
+async fn validate_tool_session_binds_host_key_and_epoch_across_multi_host_and_reconnect() {
+    let (port, _mock) = crate::ssh::tests_probe::fixtures::start_mock_sshd().await;
+    let dir = std::env::temp_dir().join(format!("nb-ai-bind-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+        .handle()
+        .clone();
+
+    let sid1 = "ailink-bind-h1";
+    let sid2 = "ailink-bind-h2";
+    state
+        .ssh
+        .connect(
+            app.clone(),
+            crate::ssh::tests_probe::fixtures::host_json(port, "h1"),
+            sid1.into(),
+        )
+        .await
+        .expect("h1 建连失败");
+    state
+        .ssh
+        .connect(
+            app,
+            crate::ssh::tests_probe::fixtures::host_json(port, "h2"),
+            sid2.into(),
+        )
+        .await
+        .expect("h2 建连失败");
+
+    // 1. 多主机回合中 hostKey="h1" 但 sessionId 指向 h2 → 必须拒绝
+    let mismatched = json!({
+        "sessionId": sid2,
+        "hostKey": "h1",
+        "runScope": ["h1", "h2"],
+        "linkedSessions": [sid1, sid2],
+        "path": "/etc/hosts",
+        "writtenSha": "abc",
+    });
+    let err_v = validate_tool_session(&state, &mismatched)
+        .await
+        .err()
+        .expect("hostKey 与 session.host 不一致必须拒绝");
+    assert_eq!(err_v["code"], json!("out_of_scope"));
+    let rb_err = rollback_edit(&state, &mismatched).await;
+    assert_eq!(rb_err["code"], json!("out_of_scope"));
+
+    // 2. 匹配的 hostKey="h1" + sid1 → 校验通过并返回准确 epoch
+    let matched = json!({
+        "sessionId": sid1,
+        "hostKey": "h1",
+        "runScope": ["h1", "h2"],
+        "linkedSessions": [sid1, sid2],
+    });
+    let ok_v = validate_tool_session(&state, &matched)
+        .await
+        .expect("匹配的 hostKey 与 sessionId 应通过");
+    let orig_epoch = ok_v.epoch;
+    assert_eq!(ok_v.sid, sid1);
+
+    // 2b. 先为当前活跃代次预热 cwd 缓存，验证活跃期命中返回缓存目录
+    hostinfo::seed_cwd_cache_for_test(sid1, orig_epoch, "/srv/old-host");
+    assert_eq!(
+        hostinfo::cwd(&state, sid1, orig_epoch).await,
+        "/srv/old-host",
+        "活跃代次温缓存命中应返回原目录"
+    );
+
+    // 3. 校验后同 sid 换代（epoch 变化）→ 所有绑定 epoch 的执行与 SFTP 入口必须拒绝
+    state
+        .ssh
+        .replace_session_epoch_for_test(sid1, orig_epoch + 10)
+        .await
+        .expect("换代应成功");
+    assert!(
+        state
+            .ssh
+            .exec_open_for_epoch(sid1, orig_epoch, "echo hi", None)
+            .await
+            .is_err(),
+        "换代后旧 epoch 的 exec_open_for_epoch 必须拒绝"
+    );
+    assert!(
+        state
+            .ssh
+            .exec_timeout_for_epoch(
+                sid1,
+                orig_epoch,
+                "echo hi",
+                std::time::Duration::from_secs(2)
+            )
+            .await
+            .is_err(),
+        "换代后旧 epoch 的 exec_timeout_for_epoch 必须拒绝"
+    );
+    assert!(
+        state
+            .ssh
+            .open_sftp_for_epoch(sid1, orig_epoch)
+            .await
+            .is_err(),
+        "换代后旧 epoch 的 open_sftp_for_epoch 必须拒绝"
+    );
+    assert!(
+        run::quick(
+            &state,
+            sid1,
+            orig_epoch,
+            "echo hi",
+            None,
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .is_err(),
+        "换代后旧 epoch 的 run::quick 必须拒绝"
+    );
+    assert!(
+        state
+            .ssh
+            .probe_cwd_for_epoch(sid1, orig_epoch)
+            .await
+            .is_err(),
+        "换代后旧 epoch 的 probe_cwd_for_epoch 必须拒绝"
+    );
+    // 3a. 温缓存命中但同 sid 已换代：必须淘汰旧缓存并返回空串，且不发起探测
+    let opens_before = _mock.opens();
+    let stale_cwd = hostinfo::cwd(&state, sid1, orig_epoch).await;
+    assert!(
+        stale_cwd.is_empty(),
+        "温缓存命中但同 sid 已换代时 hostinfo::cwd 必须返回空串，实际: {stale_cwd}"
+    );
+    assert!(
+        !hostinfo::has_cwd_cache_for_test(sid1, orig_epoch),
+        "换代后命中旧 cwd 缓存必须被立即淘汰"
+    );
+    assert_eq!(
+        _mock.opens(),
+        opens_before,
+        "换代后旧 epoch 的 hostinfo::cwd 不得向新连接发起任何探测"
+    );
+
+    // 3b. 探测期间同 sid 发生换代：即使探测已返回目录，探测完成后复核 epoch 失效仍必须返回空串且不写缓存
+    let ok_v2 = validate_tool_session(
+        &state,
+        &json!({
+            "sessionId": sid2,
+            "hostKey": "h2",
+            "runScope": ["h1", "h2"],
+            "linkedSessions": [sid1, sid2],
+        }),
+    )
+    .await
+    .expect("sid2 校验应通过");
+    let orig_epoch2 = ok_v2.epoch;
+    hostinfo::clear_session_cache(sid2);
+    let post_probe_cwd = hostinfo::cwd_with_probe_for_test(&state, sid2, orig_epoch2, || async {
+        state
+            .ssh
+            .replace_session_epoch_for_test(sid2, orig_epoch2 + 10)
+            .await
+            .expect("探测期间换代应成功");
+        Ok(Some("/srv/stale-probed".to_string()))
+    })
+    .await;
+    assert!(
+        post_probe_cwd.is_empty(),
+        "探测完成后复核发现已换代必须返回空串，实际: {post_probe_cwd}"
+    );
+    assert!(
+        !hostinfo::has_cwd_cache_for_test(sid2, orig_epoch2),
+        "探测完成后已换代的结果绝不得写入 cwd 缓存"
+    );
+
+    // 3c. cwd_cache 写入严格按 epoch 单调递增：旧代次绝不得覆盖或驱逐已写入的新代次缓存
+    let sid_mono = "ailink-mono-cache";
+    hostinfo::clear_session_cache(sid_mono);
+    assert!(
+        hostinfo::store_cwd_cache_monotonic(sid_mono, 20, "/srv/new-epoch"),
+        "首次写入新代次应成功"
+    );
+    assert!(
+        !hostinfo::store_cwd_cache_monotonic(sid_mono, 10, "/srv/old-epoch"),
+        "旧代次写入必须被单调门禁拒绝"
+    );
+    assert_eq!(
+        hostinfo::get_cwd_cache_for_test(sid_mono, 20).as_deref(),
+        Some("/srv/new-epoch"),
+        "新代次缓存条目不得被旧代次驱逐或覆盖"
+    );
+    assert!(
+        !hostinfo::has_cwd_cache_for_test(sid_mono, 10),
+        "旧代次不得写入缓存"
+    );
+    assert!(
+        hostinfo::store_cwd_cache_monotonic(sid_mono, 25, "/srv/newer-epoch"),
+        "更高代次应正常更新并清理旧项"
+    );
+    assert!(
+        !hostinfo::has_cwd_cache_for_test(sid_mono, 20),
+        "更高代次写入后应清理低代次旧项"
+    );
+    assert_eq!(
+        hostinfo::get_cwd_cache_for_test(sid_mono, 25).as_deref(),
+        Some("/srv/newer-epoch")
+    );
+    hostinfo::clear_session_cache(sid_mono);
+
+    hostinfo::clear_session_cache(sid1);
+    hostinfo::clear_session_cache(sid2);
     let _ = std::fs::remove_dir_all(&dir);
 }

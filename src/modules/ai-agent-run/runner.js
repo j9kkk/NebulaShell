@@ -7,7 +7,7 @@ import { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI } from '../../shared/ai-tools-sche
 import { clearThreadLinks, ensureScopeOwners, reviveLink, unlinkHost } from '../ai-links.js';
 import { readTerminalLines } from '../terminal.js';
 import { bridge } from './bridge.js';
-import { createRunGuard, recoverGoneTarget } from './run-guard.js';
+import { buildScopedToolPayload, createRunGuard, executeLiveRollback, hasValidRawThreadScope, recoverGoneTarget } from './run-guard.js';
 import {
   addGrant, addTaint, refreshAgentHostBar, redrawTargetMenu, resetScopeGuards, sudoCache,
 } from './scope-controller.js';
@@ -16,6 +16,12 @@ import {
   connectedSessionForKey, hostForKey, hostUnreachableReason, terminalForHost,
 } from './sessions.js';
 export async function runAgentSend(thread, binding, { content, display, md, mentions = [] }) {
+  // 生产入口先严格校验原始 thread.scope，绝不先经 threadScope() 静默过滤非法类型元素后放行。
+  if (!hasValidRawThreadScope(thread)) {
+    const message = '当前对话的主机范围（scope）包含非法类型元素，已拒绝执行';
+    toast(message, 'error');
+    return { status: 'error', code: 'out_of_scope', message };
+  }
   // F22：回合开始时拍下 runScope 快照，回合进行中用户在选择器里改范围不影响当前回合的白名单判定
   const runScope = snapshotRunScope(threadScope(thread, state.hosts));
   const runExecMode = threadExecMode(thread);
@@ -357,39 +363,22 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
       return ok;
     },
     onRollbackEdit: async ({ step, written }) => {
-      const wantedHost = step?.hostName || step?.args?.host;
+      const wantedHost = step?.hostKey || step?.hostName || step?.args?.host;
       const target = resolveExecSession({ args: { host: wantedHost } });
-      if (target.error) return { status: 'error', message: target.error };
-      const rollback = async (sessionId) => {
-        if (sessionId && !allowedIds.includes(sessionId)) allowedIds.push(sessionId);
-        return api('ai:rollback-edit', {
-          sessionId,
-          hostKey: target.hostKey,
-          path: written.path,
-          writtenSha: written.writtenSha,
-          runScope,
-          linkedSessions: allowedIds,
-        });
-      };
+      if (target.error) return { status: 'error', code: target.code || 'out_of_scope', message: target.error };
       let res = null;
       try {
-        res = await rollback(target.sessionId);
-        if (res && (res.code === 'session_gone' || res.code === 'host_not_linked') && hostStillAllowed(target.hostKey)) {
-          let deadSid = target.sessionId;
-          const liveSid = connectedSessionForKey(target.hostKey)?.sessionId || null;
-          if (liveSid && liveSid !== deadSid) {
-            syncHostIndex(target.hostKey, liveSid);
-            deadSid = liveSid;
-            res = await rollback(liveSid);
-          }
-          if (res && (res.code === 'session_gone' || res.code === 'host_not_linked') && hostStillAllowed(target.hostKey)) {
-            const revived = await reviveLink(thread, target.hostKey, { force: true }).catch(() => null);
-            if (revived?.ok && revived.sessionId && revived.sessionId !== deadSid && hostStillAllowed(target.hostKey)) {
-              syncHostIndex(target.hostKey, revived.sessionId);
-              res = await rollback(revived.sessionId);
-            }
-          }
-        }
+        res = await executeLiveRollback({
+          thread,
+          state,
+          target,
+          written,
+          getLiveScope: () => threadScope(thread, state.hosts),
+          getLiveSession: (k) => connectedSessionForKey(k),
+          invokeRollback: (payload) => api('ai:rollback-edit', payload),
+          reviveLink,
+          syncHostIndex,
+        });
       } catch (e) {
         return { status: 'error', message: e?.message || String(e) };
       }
@@ -495,14 +484,14 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
             tainted: isMultiTurn ? [] : (thread.taint || []),
           }
           : {};
-        const send = (sessionId) => api('ai:tool-exec', {
-          ...req,
-          ...policy,
-          sessionId,
-          hostKey: target.hostKey,
-          runScope,
-          linkedSessions: allowedIds,
-        });
+        const send = (sessionId) => {
+          const built = buildScopedToolPayload(
+            { ...req, ...policy },
+            { sessionId, hostKey: target.hostKey, runScope, linkedSessions: allowedIds },
+          );
+          if (!built.ok) return Promise.resolve(built.error);
+          return api('ai:tool-exec', built.payload);
+        };
         const res = await recoverGoneTarget({
           target,
           thread,

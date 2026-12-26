@@ -25,8 +25,12 @@ export async function openFingerprints() {
         });
         tr.querySelector('.fp-del').addEventListener('click', async () => {
           if (!(await askConfirm(`删除主机 ${f.id} 的指纹?下次连接将重新信任。`, { title: '删除指纹', okText: '删除' }))) return;
-          await api('fingerprints:delete', { id: f.id });
-          openFingerprints();
+          try {
+            await api('fingerprints:delete', { id: f.id });
+            await openFingerprints();
+          } catch (e) {
+            toast('删除指纹失败:' + (e?.message || '未知错误'), 'error');
+          }
         });
         tbody.appendChild(tr);
       }

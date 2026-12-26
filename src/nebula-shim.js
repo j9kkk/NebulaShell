@@ -12,7 +12,6 @@
     const value = meta && meta.getAttribute('content');
     return value ? value : null;
   };
-  window.__NB_E2E__ = true;
   window.nebula = {
     invoke: (channel, payload) => {
       const args = {
@@ -32,8 +31,39 @@
     setAppearance: (theme) => tauri.core.invoke('nebula_set_appearance', { theme }),
     on: (channel, cb) => {
       let un = null;
-      tauri.event.listen(map(channel), (e) => cb(e.payload)).then((u) => { un = u; });
-      return () => { if (un) un(); };
+      let cancelled = false;
+      const dispose = (fn) => {
+        if (typeof fn !== 'function') return;
+        try {
+          const ret = fn();
+          if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+        } catch { /* ignore unlisten failure */ }
+      };
+      try {
+        Promise.resolve(
+          tauri.event.listen(map(channel), (e) => {
+            if (!cancelled) cb(e.payload);
+          }),
+        ).then(
+          (u) => {
+            if (cancelled) {
+              dispose(u);
+              return;
+            }
+            un = u;
+          },
+          () => { /* ignore listen failure to prevent unhandled rejection */ },
+        );
+      } catch { /* ignore synchronous listen failure */ }
+      return () => {
+        if (cancelled) return;
+        cancelled = true;
+        if (un) {
+          const fn = un;
+          un = null;
+          dispose(fn);
+        }
+      };
     },
     platform: navigator.userAgent.includes('Mac')
       ? 'darwin'

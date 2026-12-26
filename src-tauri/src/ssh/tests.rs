@@ -63,12 +63,14 @@ mod lifecycle_tests {
             server_stream,
             ForwardServer(requests),
         ));
+        let pending_remote_forwards = crate::ssh::PendingRemoteForwards::default();
         let handler = SshHandler {
             host_id: "host".into(),
             key: key.into(),
             password: String::new(),
             store: ssh.store.clone(),
             remote_targets: ssh.remote_targets.clone(),
+            pending_remote_forwards: pending_remote_forwards.clone(),
             remote_pump: None,
             fp_mismatch: Default::default(),
             disconnect_signal: Default::default(),
@@ -87,6 +89,7 @@ mod lifecycle_tests {
             jump_handles: Vec::new(),
             transport: None,
             disconnect_signal: Default::default(),
+            pending_remote_forwards,
             open_channel_timeout: OPEN_CHANNEL_TIMEOUT,
             alive: AtomicBool::new(true),
             read_only: AtomicBool::new(false),
@@ -114,7 +117,7 @@ mod lifecycle_tests {
             .lock()
             .await
             .insert("same-id".into(), old.clone());
-        let (port, registration) = ssh
+        let (port, registration, _guard) = ssh
             .remote_forward_listen("same-id", "127.0.0.1", 0)
             .await
             .unwrap();
@@ -129,7 +132,7 @@ mod lifecycle_tests {
             .lock()
             .await
             .insert("same-id".into(), new.clone());
-        let (_, replacement) = ssh
+        let (_, replacement, _guard2) = ssh
             .remote_forward_listen("same-id", "127.0.0.1", port)
             .await
             .unwrap();

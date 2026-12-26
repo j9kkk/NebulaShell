@@ -5,6 +5,7 @@ import { LANGUAGES, detectLanguage, formatDocument, languageMeta, offsetOfLineCo
 import { $, api, askConfirm, closeModal, openModal, setModalDismissHandler, setModalEscapeHandler, toast } from './core.js';
 import { CONFLICT_ID, MAX_CHECK_CHARS, MODAL_ID, ed, isDirty } from './remote-editor/state.js';
 import { cursorAt, errorCode, errorText, findAll, fmtBytes, hitOrdinal, lineCount, normalizeForSave, stepHit } from '../shared/remote-editor-text.js';
+import { isUncertainSftpError } from '../shared/sftp-error.js';
 import { isImeKeydown } from '../shared/ime.js';
 import {
   bumpFind, canRender, docText, focusEditor, loadDocument, mountEditor, refreshView, replaceAllText,
@@ -363,7 +364,7 @@ export async function saveRemoteEditor({ force = false } = {}) {
       force: !!force,
     });
     if (seq !== ed.seq || !isEditorOpen()) {
-      ed.saving = false;
+      if (seq === ed.seq) ed.saving = false;
       return { saved: false, stale: true };
     }
     if (r?.conflict) {
@@ -375,6 +376,9 @@ export async function saveRemoteEditor({ force = false } = {}) {
       if (choice === 'reload') return reloadRemoteEditor();
       setStatus('已取消保存(远端内容未变)');
       return { saved: false, conflict: true };
+    }
+    if (!r || r.saved !== true) {
+      throw new Error(r?.message || '远端未确认写入成功');
     }
     ed.baseline = snapshot;
     ed.baselineEol = snapshotEol;
@@ -393,11 +397,24 @@ export async function saveRemoteEditor({ force = false } = {}) {
     // 成功不弹 toast:底栏已就地反馈,连续保存两次会叠两层浮层盖住编辑器底部
     return r;
   } catch (e) {
+    const rawMsg = e?.message || String(e || '未知错误');
+    if (seq !== ed.seq || !isEditorOpen()) {
+      if (seq === ed.seq) ed.saving = false;
+      return { saved: false, stale: true, error: rawMsg };
+    }
     ed.saving = false;
+    // 写入失败绝不推进基线/sha256、绝不覆盖正文，且按当前正文重新核定脏态，
+    // 确保未保存草稿不会误标已保存。
+    ed.dirty = isDirty(docText());
     renderMeta();
-    setStatus(`保存失败:${errorText(e.message)}`, 'error');
-    toast('保存失败:' + errorText(e.message), 'error');
-    return { saved: false, error: e.message };
+    const uncertain = isUncertainSftpError(rawMsg);
+    const detail = errorText(rawMsg);
+    const msg = uncertain
+      ? `保存失败（结果不确定，本地修改已保留，请先确认远端内容后重试）:${detail}`
+      : `保存失败:${detail}`;
+    setStatus(msg, 'error');
+    toast(msg, 'error');
+    return { saved: false, uncertain, error: rawMsg };
   }
 }
 

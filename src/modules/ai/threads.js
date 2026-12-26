@@ -3,7 +3,7 @@ import { releaseConfirmAnchor, syncConfirmAnchorForActiveThread } from './confir
 import { ensureLiveSteps, refreshLiveSteps } from './live-steps.js';
 import { markTurnNode, paintTurnMeta } from './turn-dom.js';
 import { aiBridge } from './bridge.js';
-import { $, api, state } from '../core.js';
+import { $, api, state, toast } from '../core.js';
 import { clearThreadLinks } from '../ai-links.js';
 import { hydrateThread, pushThreadEntry, snapshotThread, threadEntriesOf } from '../../shared/ai-thread-store.js';
 
@@ -115,7 +115,62 @@ export function discardHolder(h) {
 // 落盘走 Rust `ai:threadsSave`（独立 ai-threads.json，原子写 + 落盘前 redact）。
 // 前端只做「脏集合 + 短去抖」：Rust 那边已有 2s 去抖，这里再快一点是为了
 // 切会话/关抽屉时立刻看到写盘结果，而不是等两个窗口叠加。
-const threadPersist = { queued: false, ids: new Set() };
+const threadPersist = {
+  queued: false,
+  ids: new Set(),
+  lastErrorMsg: '',
+  lastErrorAt: 0,
+};
+
+const deletingThreadCounts = new Map();
+let threadPersistQueue = Promise.resolve();
+
+/// 统一串行持久化队列：保存（ai:threadsSave）与删除（ai:threadsDelete）共用同一 FIFO 队列，
+/// 彻底杜绝「删除在途时并发自动保存把已删对话重新写回磁盘」及并发删除竞态。
+function enqueueThreadPersistOp(task) {
+  const run = () => Promise.resolve().then(task);
+  const next = threadPersistQueue.then(run, run);
+  threadPersistQueue = next.catch(() => {});
+  return next;
+}
+
+export function isThreadDeleting(id) {
+  return !!id && (deletingThreadCounts.get(id) || 0) > 0;
+}
+
+/// 标记目标对话正在删除（引用计数）；不提前清除 threadPersist.ids，
+/// 仅在后端确认删除成功后由 persistThreadsDelete 清理，避免删除被拒时丢失待保存脏标记。
+export function markThreadsDeleting(ids) {
+  const list = (Array.isArray(ids) ? ids : [ids]).filter(Boolean);
+  for (const id of list) {
+    deletingThreadCounts.set(id, (deletingThreadCounts.get(id) || 0) + 1);
+  }
+  return () => {
+    for (const id of list) {
+      const next = (deletingThreadCounts.get(id) || 0) - 1;
+      if (next > 0) deletingThreadCounts.set(id, next);
+      else deletingThreadCounts.delete(id);
+    }
+  };
+}
+
+/// 仅纯 Web 预览没有 desktop IPC 时（window.nebula 未挂载触发的 TypeError）静默回落内存态；
+/// 真实桌面后端返回的配置损坏保护态 / 写盘失败等错误必须清晰提示给用户。
+function isPreviewWithoutIpc(err) {
+  if (!err) return true;
+  const isTypeErr = err instanceof TypeError || err?.name === 'TypeError';
+  return isTypeErr && /nebula|invoke/i.test(String(err.message || ''));
+}
+
+function reportThreadPersistError(prefix, err) {
+  if (isPreviewWithoutIpc(err)) return;
+  const reason = String(err?.message || '未知错误').trim() || '未知错误';
+  const now = Date.now();
+  if (reason === threadPersist.lastErrorMsg && now - threadPersist.lastErrorAt < 4000) return;
+  threadPersist.lastErrorMsg = reason;
+  threadPersist.lastErrorAt = now;
+  toast(`${prefix}：${reason}`, 'error');
+}
 
 
 /// 标记某条会话需要落盘（同一条重复标记只写一次）。
@@ -136,43 +191,88 @@ export function scheduleThreadPersist(thread) {
 
 
 /// 立刻把脏会话写下去（切会话 / 关抽屉 / 退出前调用）。
-export async function flushThreadPersist() {
-  const ids = [...threadPersist.ids];
-  threadPersist.ids.clear();
-  for (const id of ids) {
-    const th = state.aiThreads?.get(id);
-    if (!th) continue;
-    try {
-      const res = await api('ai:threadsSave', { thread: snapshotThread(th) });
-      // 上限淘汰：磁盘已经不认这条会话了，内存也必须同步，否则重启后它又冒出来。
-      const evicted = Array.isArray(res?.evicted) ? res.evicted : [];
-      for (const evictedId of evicted) {
-        const victim = state.aiThreads?.get(evictedId);
-        if (!victim) continue;
-        // 对话被淘汰 = 它对这些主机的引用消失，必须回收 ailink 连接，
-        // 否则池里留下一个没有主人、也永远不会被断开的后台会话。
-        clearThreadLinks(victim);
-        releaseConfirmAnchor(evictedId);
-        victim.pendingConfirm = false;
-        victim.containerEl?.remove?.();
-        state.aiThreads.delete(evictedId);
-        if (state.activeThreadId === evictedId) {
-          const next = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-          if (next) aiBridge.switchAiThread(next.id);
-        }
+/// 经统一串行持久化队列执行：若目标会话已处于删除中或已被确认删除，直接跳过绝不写回磁盘。
+export function flushThreadPersist() {
+  return enqueueThreadPersistOp(async () => {
+    const ids = [...threadPersist.ids];
+    threadPersist.ids.clear();
+    for (const id of ids) {
+      if (isThreadDeleting(id)) {
+        // 删除在途期间暂跳过写盘，但保留脏标记：若删除确认成功由 persistThreadsDelete 清除；
+        // 若删除被拒，保留的脏标记可在下次 flush 正常落盘。
+        if (state.aiThreads?.has(id)) threadPersist.ids.add(id);
+        continue;
       }
-      if (evicted.length) aiBridge.refreshThreadUi();
-    } catch { /* 纯 Web 预览没有 IPC：内存态照常可用 */ }
-  }
+      const th = state.aiThreads?.get(id);
+      if (!th) continue;
+      try {
+        const res = await api('ai:threadsSave', { thread: snapshotThread(th) });
+        threadPersist.lastErrorMsg = '';
+        // 上限淘汰：磁盘已经不认这条会话了，内存也必须同步，否则重启后它又冒出来。
+        const evicted = Array.isArray(res?.evicted) ? res.evicted : [];
+        for (const evictedId of evicted) {
+          const victim = state.aiThreads?.get(evictedId);
+          if (!victim) continue;
+          // 对话被淘汰 = 它对这些主机的引用消失，必须回收 ailink 连接，
+          // 否则池里留下一个没有主人、也永远不会被断开的后台会话。
+          clearThreadLinks(victim);
+          releaseConfirmAnchor(evictedId);
+          victim.pendingConfirm = false;
+          victim.containerEl?.remove?.();
+          state.aiThreads.delete(evictedId);
+          if (state.activeThreadId === evictedId) {
+            const next = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+            if (next) aiBridge.switchAiThread(next.id);
+          }
+        }
+        if (evicted.length) aiBridge.refreshThreadUi();
+      } catch (e) {
+        // 落盘失败（如 ai-threads.json 损坏保护态或磁盘错误）绝不破坏内存会话，
+        // 只要该会话仍在 state.aiThreads 中即把失败的 id 重新合回 dirty 集合（即使此时有删除在队列中：
+        // 若后续删除成功由 persistThreadsDelete 清除；若删除亦被拒则下次 flush 仍会重新落盘）。
+        if (!isPreviewWithoutIpc(e) && state.aiThreads?.has(id)) {
+          threadPersist.ids.add(id);
+        }
+        reportThreadPersistError('保存 AI 对话失败', e);
+      }
+    }
+  });
+}
+
+
+/// 串行化全部对话删除（单删 / 软删 / 批量删 / 超限淘汰共用）：
+/// 与 flushThreadPersist 共用同一条串行持久化队列；入队即标记 deletingThreadIds 并从待保存集剔除，
+/// 每步轮到执行时基于最新内存对话集合校验，等后端 `ai:threadsDelete` 确认后再提交本地移除。
+export function enqueueThreadDelete(task, targetIds = []) {
+  const release = markThreadsDeleting(targetIds);
+  return enqueueThreadPersistOp(async () => {
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  });
 }
 
 
 /// 会话被删除时同步磁盘（单条 / 批量共用）。
-export function persistThreadsDelete(ids) {
+/// 返回是否可安全提交本地移除：后端确认成功（或纯 Web 预览无 IPC）返回 true；
+/// 保护态/磁盘拒绝写入时弹错并返回 false，调用方不得移除本地会话。
+export async function persistThreadsDelete(ids) {
   const list = (Array.isArray(ids) ? ids : [ids]).filter(Boolean);
-  if (!list.length) return;
-  for (const id of list) threadPersist.ids.delete(id);
-  api('ai:threadsDelete', { ids: list }).catch(() => {});
+  if (!list.length) return true;
+  try {
+    await api('ai:threadsDelete', { ids: list });
+    for (const id of list) threadPersist.ids.delete(id);
+    return true;
+  } catch (e) {
+    if (isPreviewWithoutIpc(e)) {
+      for (const id of list) threadPersist.ids.delete(id);
+      return true;
+    }
+    reportThreadPersistError('删除 AI 对话记录失败', e);
+    return false;
+  }
 }
 
 
@@ -182,8 +282,13 @@ export async function loadAiThreadsFromDisk() {
   let res = null;
   try {
     res = await api('ai:threads', {});
-  } catch {
+  } catch (e) {
+    reportThreadPersistError('加载 AI 对话历史失败', e);
     return 0;
+  }
+  if (res?.degraded) {
+    const detail = String(res.error || '历史文件读取异常，已进入保护态阻止覆写原文件').trim();
+    toast(`AI 对话历史处于保护态：${detail}`, 'error');
   }
   const raw = Array.isArray(res?.threads) ? res.threads : [];
   if (!raw.length) return 0;

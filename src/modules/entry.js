@@ -109,5 +109,16 @@ export async function boot() {
 
 boot();
 
-installUiContract();
-installE2EProbes();
+function installRuntimeHooks() {
+  installUiContract();
+  if (globalThis.__NB_BUILD_E2E_PROBES__ !== false) {
+    installE2EProbes();
+  }
+}
+
+installRuntimeHooks();
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  // 兜底:若 Rust 侧在 page load 完成后再派发 nebula:e2e-enable(仅 test_mode),
+  // 补装测试探针与 UI 契约观察器(幂等)。正常生产运行不会触发此事件。
+  window.addEventListener('nebula:e2e-enable', installRuntimeHooks, { once: true });
+}

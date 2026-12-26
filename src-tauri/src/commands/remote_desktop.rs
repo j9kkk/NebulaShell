@@ -3,6 +3,39 @@ use super::{err_msg, ok, AppState};
 use serde_json::{json, Value};
 use tauri::Manager;
 
+/// RDP / VNC 共用的二进制帧通道协商结果：是否启用 deflate 压缩 + Tauri Channel 推帧闭包。
+pub(super) struct FrameChannelConfig {
+    pub(super) compress_frames: bool,
+    pub(super) frame_sink: Option<crate::remote_frame::FrameSink>,
+}
+
+/// 统一构造 `rdp:connect` / `vnc:connect` 的压缩开关与二进制 `frameChannel` 推帧闭包：
+/// - 前端显式声明 `compression == "deflate"` 时开启压缩（缺 `DecompressionStream` 的引擎走原样）；
+/// - `frameChannel` 缺失、Channel ID 解析失败或 `main` 窗口不存在时降级为 `None`；
+/// - 发送失败按原语义忽略，避免前端关闭窗口时反压或 panic。
+pub(super) fn build_frame_channel<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    payload: &Value,
+) -> FrameChannelConfig {
+    let compress_frames = payload["compression"].as_str() == Some("deflate");
+    let frame_sink = payload["frameChannel"]
+        .as_str()
+        .and_then(|spec| spec.parse::<tauri::ipc::JavaScriptChannelId>().ok())
+        .and_then(|id| {
+            let window = app.get_webview_window("main")?;
+            let channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody> =
+                id.channel_on(window.as_ref().clone());
+            let sink: crate::remote_frame::FrameSink = std::sync::Arc::new(move |bytes| {
+                let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(bytes));
+            });
+            Some(sink)
+        });
+    FrameChannelConfig {
+        compress_frames,
+        frame_sink,
+    }
+}
+
 pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
     app: tauri::AppHandle<R>,
     state: &AppState,
@@ -17,24 +50,11 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let width = payload["width"].as_u64().map(|v| v as u32);
             let height = payload["height"].as_u64().map(|v| v as u32);
             let prompt_cert = payload["promptCert"].as_bool().unwrap_or(false);
-            // 前端声明支持 deflate 才压缩帧（DecompressionStream 不可用的引擎走原样）
-            let compress_frames = payload["compression"]
-                .as_str()
-                .map(|c| c == "deflate")
-                .unwrap_or(false);
             // 画面帧走 Tauri Channel(二进制),不占 JSON 事件通道
-            let frame_sink: Option<crate::rdp::FrameSink> = payload["frameChannel"]
-                .as_str()
-                .and_then(|spec| spec.parse::<tauri::ipc::JavaScriptChannelId>().ok())
-                .and_then(|id| {
-                    let window = app.get_webview_window("main")?;
-                    let channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody> =
-                        id.channel_on(window.as_ref().clone());
-                    let sink: crate::rdp::FrameSink = std::sync::Arc::new(move |bytes| {
-                        let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(bytes));
-                    });
-                    Some(sink)
-                });
+            let FrameChannelConfig {
+                compress_frames,
+                frame_sink,
+            } = build_frame_channel(&app, &payload);
             // Box::pin:把未来收敛到具体生命周期后再 await。RdpService 的方法在
             // 泛型命令处理函数里直接 await 会触发 rustc 的
             // 「Send is not general enough」误报(&AppState)。
@@ -97,22 +117,10 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let vnc = state.vnc.clone();
             let host_id = payload["hostId"].as_str().unwrap_or("");
             let session_id = payload["sessionId"].as_str().map(String::from);
-            let compress_frames = payload["compression"]
-                .as_str()
-                .map(|c| c == "deflate")
-                .unwrap_or(false);
-            let frame_sink: Option<crate::remote_frame::FrameSink> = payload["frameChannel"]
-                .as_str()
-                .and_then(|spec| spec.parse::<tauri::ipc::JavaScriptChannelId>().ok())
-                .and_then(|id| {
-                    let window = app.get_webview_window("main")?;
-                    let channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody> =
-                        id.channel_on(window.as_ref().clone());
-                    let sink: crate::remote_frame::FrameSink = std::sync::Arc::new(move |bytes| {
-                        let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(bytes));
-                    });
-                    Some(sink)
-                });
+            let FrameChannelConfig {
+                compress_frames,
+                frame_sink,
+            } = build_frame_channel(&app, &payload);
             let fut = vnc.connect(
                 app.clone(),
                 host_id,

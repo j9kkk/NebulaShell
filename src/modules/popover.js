@@ -1,8 +1,8 @@
 /// 锚定浮层公共原语（Popover）：统一全站锚定定位、挂 body 防裁切、aria-expanded 同步、
-/// 接入全局 overlay-manager（互斥 / Esc / 点外 / resize / 焦点归还）与悬停防抖桥。
+/// 接入全局 overlay-manager（互斥 / Esc / 点外 / resize / 焦点归还）。
 
 import { computeAnchorPosition } from '../shared/overlay-position.js';
-import { closeOverlay, isOverlayOpen, openOverlay } from './overlay-manager.js';
+import { closeOverlay, openOverlay } from './overlay-manager.js';
 
 const MOTION_KEY = Symbol.for('nebula.motion');
 const getMotion = () => (typeof globalThis !== 'undefined' ? globalThis[MOTION_KEY] : null);
@@ -128,22 +128,4 @@ export function openAnchoredPopover(opts = {}) {
 
 export function closeAnchoredPopover(id, opts = {}) {
   return closeOverlay(id, opts);
-}
-
-export function isAnchoredPopoverOpen(id) {
-  return isOverlayOpen(id);
-}
-
-/// 悬停防抖桥：鼠标从触发钮移进浮层时不闪烁关闭，离开两者后按 delay 收起。
-export function bindHoverPopover(trigger, pop, { onOpen, onClose, delay = 150 } = {}) {
-  if (!trigger || !pop) return { cancel() {} };
-  let timer = null;
-  const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
-  const open = () => { cancel(); onOpen?.(); };
-  const scheduleClose = () => { cancel(); timer = setTimeout(() => { timer = null; onClose?.(); }, delay); };
-  trigger.addEventListener?.('mouseenter', open);
-  trigger.addEventListener?.('mouseleave', scheduleClose);
-  pop.addEventListener?.('mouseenter', cancel);
-  pop.addEventListener?.('mouseleave', scheduleClose);
-  return { cancel, open, scheduleClose };
 }

@@ -445,10 +445,3 @@ export const IMPORT_SAMPLES = {
     '</plist>',
   ].join('\n'),
 };
-
-export const IMPORT_SAMPLE_LABELS = {
-  json: 'NebulaShell JSON',
-  base16: 'Base16 YAML',
-  alacritty: 'Alacritty TOML',
-  itermcolors: '.itermcolors',
-};

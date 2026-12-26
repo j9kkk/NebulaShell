@@ -130,15 +130,50 @@ function readPort() {
 
 async function waitReady(timeoutMs = 120000) {
   const t0 = Date.now();
+  let bridgePort = null;
+  let pageLoadedAt = 0;
+  let lastProbe = null;
   for (;;) {
-    try {
-      readPort();
-      const res = await fetch(`http://127.0.0.1:${readPort()}/ping`, { signal: AbortSignal.timeout(2000) });
-      if (res.ok) return readPort();
-    } catch { /* 还没起来 */ }
+    if (!bridgePort) {
+      try {
+        const port = readPort();
+        const res = await fetch(`http://127.0.0.1:${port}/ping`, { signal: AbortSignal.timeout(2000) });
+        if (res.ok) bridgePort = port;
+      } catch { /* 还没起来 */ }
+    }
+    if (bridgePort) {
+      try {
+        const probe = await evalJs(`return {
+          readyState: document.readyState,
+          hasNebula: Boolean(window.nebula),
+          e2e: Boolean(window.__NB_E2E__ || window.nebula?.testMode),
+          hasTest: Boolean(window.__nbTest),
+        }`, 5000);
+        lastProbe = probe;
+        if (probe && probe.hasTest) return bridgePort;
+        if (probe && probe.readyState === 'complete' && probe.hasNebula) {
+          if (!pageLoadedAt) pageLoadedAt = Date.now();
+          // 页面与 nebula 已就绪超过 5s 仍无 window.__nbTest，直接给出明确诊断，不等满 120s。
+          if (Date.now() - pageLoadedAt > 5000) {
+            if (probe.e2e) {
+              throw new Error('测试桥已就绪且 __NB_E2E__=true，但 window.__nbTest 未安装：构建产物可能使用了 NEBULA_INCLUDE_E2E_PROBES=0，请用默认 npm run build:web 重新打包后再执行 ui-check');
+            }
+            throw new Error('测试桥已就绪，但 window.__NB_E2E__ 未注入导致 window.__nbTest 未安装：请确认以 NEBULA_TEST=1 启动');
+          }
+        }
+      } catch (e) {
+        if (e?.message?.includes('window.__nbTest')) throw e;
+        /* 页面或探针仍在加载 */
+      }
+    }
     if (Date.now() - t0 > timeoutMs) {
       const log = existsSync(join(DATA, 'run', 'app.log')) ? readFileSync(join(DATA, 'run', 'app.log'), 'utf8').slice(-2000) : '(无)';
-      throw new Error(`测试桥 ${timeoutMs}ms 内未就绪。app.log 末尾:\n${log}`);
+      const reason = !bridgePort
+        ? `测试桥 ${timeoutMs}ms 内未就绪`
+        : lastProbe?.e2e
+          ? '测试桥已就绪，但 window.__nbTest 探针未安装（请确认未使用 NEBULA_INCLUDE_E2E_PROBES=0 打包）'
+          : '测试桥已就绪，但页面探针 window.__nbTest 未在超时内就绪（请确认以 NEBULA_TEST=1 启动且未使用 NEBULA_INCLUDE_E2E_PROBES=0 打包）';
+      throw new Error(`${reason}。app.log 末尾:\n${log}`);
     }
     await sleep(500);
   }

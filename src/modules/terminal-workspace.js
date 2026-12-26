@@ -25,10 +25,6 @@ export function planWorkspace(tabs, width, height) {
   });
 }
 
-export function workspaceMinSize(node, tabs) {
-  return layoutMinSize(node, (leaf) => tabMinimum(tabs.get(leaf.tabId)));
-}
-
 export function ensureWorkspaceTile(tab, { document, activate, close, reorder, tabs }) {
   if (tab.workspaceTile) {
     tab.workspaceTile._workspaceCtx = { tabs, reorder };

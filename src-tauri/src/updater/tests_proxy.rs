@@ -570,7 +570,7 @@ fn skipped_version_round_trips_through_store() {
     let store = crate::config::Store::load_plain(dir.clone());
     assert_eq!(skipped_version(&store), None);
 
-    set_skipped_version(&store, Some("0.12.3"));
+    set_skipped_version(&store, Some("0.12.3")).unwrap();
     assert_eq!(skipped_version(&store).as_deref(), Some("0.12.3"));
     // 已落盘:重新读一遍配置文件
     let reloaded = crate::config::Store::load_plain(dir.clone());
@@ -580,7 +580,7 @@ fn skipped_version_round_trips_through_store() {
         "skip 必须立即落盘"
     );
 
-    set_skipped_version(&store, None);
+    set_skipped_version(&store, None).unwrap();
     assert_eq!(skipped_version(&store), None);
     let cleared = crate::config::Store::load_plain(dir.clone());
     assert_eq!(skipped_version(&cleared), None, "清除也要落盘");

@@ -9,23 +9,10 @@
 
 import {
   SCOPE_CHAT_LABEL,
-  SCOPE_EMPTY_LABEL,
-  allowsHost,
-  defaultScopeForNewThread,
-  folderOf,
-  groupHostsByFolder,
-  groupState,
   hostKeyOf,
-  hostLabelOf,
-  isInScope,
-  mentionState,
   normalizeScope,
   resolveScopeTarget,
   scopeSummary,
-   setGroup,
-  snapshotRunScope,
-  toggleHost,
-  validateToolHost,
 } from './ai-scope.js';
 
 export {
@@ -47,12 +34,11 @@ export {
   snapshotRunScope,
   toggleHost,
   validateToolHost,
-};
+} from './ai-scope.js';
 
 export const EXEC_MODES = ['manual', 'auto', 'full'];
 /// 新建 AI 会话未配置默认执行模式时的档位(设置页默认 auto)。
 export const DEFAULT_EXEC_MODE = 'auto';
-export const CHAT_SUMMARY = SCOPE_EMPTY_LABEL;
 
 export function toolSupportKey(aiSettings) {
   const ai = aiSettings || {};

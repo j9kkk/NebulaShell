@@ -1,5 +1,5 @@
 import { releaseConfirmAnchor } from './confirm-anchor.js';
-import { activeAiThread, discardHolder, persistThreadsDelete, scheduleThreadPersist, threadBusy } from './threads.js';
+import { activeAiThread, discardHolder, enqueueThreadDelete, markThreadsDeleting, persistThreadsDelete, scheduleThreadPersist, threadBusy } from './threads.js';
 import { aiBridge } from './bridge.js';
 import { $, api, copyText, showCtxMenu, state, toast } from '../core.js';
 import { cancelExitTransition, runExitTransition } from '../core/motion.js';
@@ -184,65 +184,89 @@ function syncBatchBar() {
 }
 
 
-export function requestBatchDelete() {
+export async function requestBatchDelete() {
   const ids = [...batchSelected];
   if (!ids.length) return 0;
-  batchSelected.clear();
-  const removed = softDeleteThreads(ids, { label: '批量删除' });
-  if (!removed) toast('没有可删除的对话', 'info');
+  const { removed, failed } = await softDeleteThreadsWithStatus(ids, { label: '批量删除' });
+  if (removed > 0) batchSelected.clear();
+  else if (!failed) toast('没有可删除的对话', 'info');
   renderAiDrawer($('#ai-drawer-search')?.value || '');
   syncBatchBar();
   return removed;
 }
 
 
-/// 软删：从内存移除但保留快照，10s 内可撤销（撤销只还原数据，不自动建连）。
+/// 软删：经统一串行持久化队列先基于最新列表校验「至少保留 1 条」，等待后端确认删除后再提交本地移除。
 /// `force` 用于用户已二次确认中止生成的忙碌会话（请求持有者会被解绑）。
-export function softDeleteThreads(ids, { label = '删除', force = false } = {}) {
-  const pool = (Array.isArray(ids) ? ids : [ids])
-    .map((id) => state.aiThreads?.get(id))
-    .filter(Boolean);
-  const removed = [];
-  for (const th of pool) {
-    if (state.aiThreads.size <= 1) break;
-    if (!force && threadBusy(th)) continue;
-    if (th.req) {
-      discardHolder(th.req);
-      th.req = null;
+function softDeleteThreadsWithStatus(ids, { label = '删除', force = false } = {}) {
+  const requestedIds = (Array.isArray(ids) ? ids : [ids]).filter(Boolean);
+  return enqueueThreadDelete(async () => {
+    const pool = requestedIds
+      .map((id) => state.aiThreads?.get(id))
+      .filter(Boolean);
+    const candidates = [];
+    let remaining = state.aiThreads?.size || 0;
+    for (const th of pool) {
+      if (remaining <= 1) break;
+      if (!force && threadBusy(th)) continue;
+      candidates.push(th);
+      remaining -= 1;
     }
-    th.agentRun?.ctrl.abort();
-    releaseConfirmAnchor(th.id);
-    th.pendingConfirm = false;
-    clearThreadLinks(th);
-    th.containerEl?.remove?.();
-    state.aiThreads.delete(th.id);
-    removed.push(th);
-  }
-  if (!removed.length) return 0;
-  persistThreadsDelete(removed.map((th) => th.id));
-  if (removed.some((th) => th.id === state.activeThreadId)) {
-    const latest = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-    if (latest) aiBridge.switchAiThread(latest.id);
-  } else {
-    aiBridge.refreshThreadUi();
-  }
-  toast(`${label} ${removed.length} 条对话`, 'info', {
-    countdown: true,
-    action: {
-      label: '撤销',
-      run: () => {
-        for (const th of removed) {
-          if (state.aiThreads.has(th.id)) continue;
-          state.aiThreads.set(th.id, th);
-          scheduleThreadPersist(th);
+    if (!candidates.length) return { removed: 0, failed: false };
+    const candidateIds = candidates.map((th) => th.id);
+    const releaseDeleting = markThreadsDeleting(candidateIds);
+    try {
+      const ok = await persistThreadsDelete(candidateIds);
+      if (!ok) return { removed: 0, failed: true };
+      const removed = [];
+      for (const th of candidates) {
+        if (state.aiThreads.size <= 1) break;
+        if (state.aiThreads.get(th.id) !== th) continue;
+        if (th.req) {
+          discardHolder(th.req);
+          th.req = null;
         }
+        th.agentRun?.ctrl.abort();
+        releaseConfirmAnchor(th.id);
+        th.pendingConfirm = false;
+        clearThreadLinks(th);
+        th.containerEl?.remove?.();
+        state.aiThreads.delete(th.id);
+        removed.push(th);
+      }
+      if (!removed.length) return { removed: 0, failed: false };
+      if (removed.some((th) => th.id === state.activeThreadId)) {
+        const latest = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+        if (latest) aiBridge.switchAiThread(latest.id);
+      } else {
         aiBridge.refreshThreadUi();
-        renderAiDrawer($('#ai-drawer-search')?.value || '');
-        toast(`已撤销，恢复 ${removed.length} 条对话`, 'success');
-      },
-    },
+      }
+      toast(`${label} ${removed.length} 条对话`, 'info', {
+        countdown: true,
+        action: {
+          label: '撤销',
+          run: () => {
+            for (const th of removed) {
+              if (state.aiThreads.has(th.id)) continue;
+              state.aiThreads.set(th.id, th);
+              scheduleThreadPersist(th);
+            }
+            aiBridge.refreshThreadUi();
+            renderAiDrawer($('#ai-drawer-search')?.value || '');
+            toast(`已撤销，恢复 ${removed.length} 条对话`, 'success');
+          },
+        },
+      });
+      return { removed: removed.length, failed: false };
+    } finally {
+      releaseDeleting();
+    }
   });
-  return removed.length;
+}
+
+export async function softDeleteThreads(ids, opts) {
+  const { removed } = await softDeleteThreadsWithStatus(ids, opts);
+  return removed;
 }
 
 

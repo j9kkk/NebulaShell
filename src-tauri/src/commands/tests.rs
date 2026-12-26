@@ -4,6 +4,8 @@ use super::logs::{
     already_recording_message, cast_busy_reason, duplicate_start_reason, log_state_body,
     resolve_start_format, settings_log_format, CAST_RECORDING_BUSY,
 };
+use super::remote_desktop::build_frame_channel;
+use super::sftp::register_transfer_abort;
 use super::ssh::{
     batch_output_result, batch_test_export_path, export_batch_results, wait_for_cancel,
 };
@@ -524,4 +526,422 @@ fn duplicate_start_rejects_only_an_active_entry() {
 
     // 表里没有条目 → 放行
     assert_eq!(duplicate_start_reason(None), None);
+}
+
+// ---- 远程桌面二进制帧通道构造（RDP / VNC 共用）----
+
+#[test]
+fn build_frame_channel_negotiates_compression_and_handles_missing_or_invalid_channel() {
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+        .handle()
+        .clone();
+
+    // 仅显式 "deflate" 开启压缩；缺失 / 其它值 / 非字符串一律关闭
+    for (payload, expected_compress) in [
+        (json!({ "compression": "deflate" }), true),
+        (json!({ "compression": "none" }), false),
+        (json!({ "compression": "gzip" }), false),
+        (json!({ "compression": true }), false),
+        (json!({}), false),
+    ] {
+        let cfg = build_frame_channel(&app, &payload);
+        assert_eq!(
+            cfg.compress_frames, expected_compress,
+            "compression 解析不符: {payload}"
+        );
+        assert!(cfg.frame_sink.is_none(), "未传 frameChannel 应降级为 None");
+    }
+
+    // 非法 Channel ID 降级为 None
+    let bad_id = build_frame_channel(
+        &app,
+        &json!({ "compression": "deflate", "frameChannel": "not-a-channel" }),
+    );
+    assert!(bad_id.compress_frames);
+    assert!(bad_id.frame_sink.is_none());
+
+    // 合法 Channel ID 但无 "main" 窗口时降级为 None（不 panic）
+    let no_window = build_frame_channel(
+        &app,
+        &json!({ "compression": "deflate", "frameChannel": "__CHANNEL__:42" }),
+    );
+    assert!(no_window.compress_frames);
+    assert!(no_window.frame_sink.is_none());
+}
+
+#[test]
+fn build_frame_channel_binds_main_window_and_sends_raw_bytes() {
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+        .build()
+        .expect("创建 mock main 窗口");
+
+    let cfg = build_frame_channel(
+        app.handle(),
+        &json!({ "compression": "deflate", "frameChannel": "__CHANNEL__:7" }),
+    );
+    assert!(cfg.compress_frames);
+    let sink = cfg
+        .frame_sink
+        .expect("存在 main 窗口且 Channel ID 合法时必须构造推帧闭包");
+    // 推送二进制帧包不应 panic（底层 channel.send 失败按原语义静默忽略）
+    sink(vec![0x4E, 0x42, 0x46, 0x52, 0, 1, 2, 3]);
+}
+
+#[test]
+fn string_array_filters_non_strings_and_handles_missing_key() {
+    assert_eq!(
+        string_array(&json!({ "ids": ["a", 1, null, "b"] }), "ids"),
+        vec!["a".to_string(), "b".to_string()]
+    );
+    assert!(string_array(&json!({ "ids": "not-array" }), "ids").is_empty());
+    assert!(string_array(&json!({}), "ids").is_empty());
+}
+
+#[test]
+fn register_transfer_abort_skips_empty_task_id_and_rejects_duplicate() {
+    let dir = std::env::temp_dir().join(format!("nb-sftp-abort-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+
+    assert!(register_transfer_abort(&state, &json!({}))
+        .unwrap()
+        .is_none());
+    assert!(register_transfer_abort(&state, &json!({ "taskId": "" }))
+        .unwrap()
+        .is_none());
+
+    let reg = register_transfer_abort(&state, &json!({ "taskId": "t-1" }))
+        .unwrap()
+        .expect("非空 taskId 应登记取消标记");
+    let dup = register_transfer_abort(&state, &json!({ "taskId": "t-1" }));
+    assert_eq!(dup.err().as_deref(), Some("任务正在执行"));
+    drop(reg);
+    // 释放后同 taskId 可重新登记
+    assert!(register_transfer_abort(&state, &json!({ "taskId": "t-1" }))
+        .unwrap()
+        .is_some());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn parse_payload_preserves_loose_compat_defaults_and_rejects_non_object_payloads() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    struct SampleReq {
+        #[serde(default, deserialize_with = "de_string_default")]
+        session_id: String,
+        #[serde(default, deserialize_with = "de_opt_string")]
+        kind: Option<String>,
+        #[serde(default, deserialize_with = "de_bool_default")]
+        recursive: bool,
+        #[serde(default, deserialize_with = "de_string_vec_default")]
+        paths: Vec<String>,
+        #[serde(default, deserialize_with = "de_opt_u64")]
+        cols: Option<u64>,
+    }
+
+    // 缺省与显式 null 均兼容既有默认值语义
+    let empty: SampleReq = parse_payload(json!({})).unwrap();
+    assert_eq!(
+        empty,
+        SampleReq {
+            session_id: String::new(),
+            kind: None,
+            recursive: false,
+            paths: Vec::new(),
+            cols: None,
+        }
+    );
+    let nulls: SampleReq = parse_payload(json!({
+        "sessionId": null,
+        "kind": null,
+        "recursive": null,
+        "paths": null,
+        "cols": null,
+    }))
+    .unwrap();
+    assert_eq!(nulls, empty);
+
+    // 非匹配标量 / 负数 / 小数平滑回退默认，混合数组过滤保留字符串元素
+    let loose: SampleReq = parse_payload(json!({
+        "sessionId": 12345,
+        "kind": false,
+        "recursive": "yes",
+        "paths": ["/ok-a", 42, null, "/ok-b", true],
+        "cols": "wide",
+    }))
+    .unwrap();
+    assert_eq!(
+        loose,
+        SampleReq {
+            session_id: String::new(),
+            kind: None,
+            recursive: false,
+            paths: vec!["/ok-a".to_string(), "/ok-b".to_string()],
+            cols: None,
+        }
+    );
+    for malformed_u64 in [json!(-1), json!(12.5), json!("0755"), json!(null)] {
+        let parsed: SampleReq = parse_payload(json!({ "cols": malformed_u64 })).unwrap();
+        assert_eq!(parsed.cols, None);
+    }
+    let non_array: SampleReq = parse_payload(json!({ "paths": "/var/log" })).unwrap();
+    assert!(non_array.paths.is_empty());
+
+    // 顶层非对象载荷仍返回可读中文错误
+    for bad_root in [json!("not-an-object"), json!([1, 2, 3]), json!(42)] {
+        let err = parse_payload::<SampleReq>(bad_root).unwrap_err();
+        assert!(err.starts_with("请求参数格式错误:"), "意外错误: {err}");
+    }
+}
+
+#[tokio::test]
+async fn typed_ipc_dispatch_preserves_legacy_fallbacks_and_business_envelopes() {
+    let app = tauri::test::mock_app();
+    let dir = std::env::temp_dir().join(format!("nb-typed-ipc-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+
+    // 1. ssh:resize：缺失 / null / 字符串 / 负数 / 小数平滑回退默认（100/30），不得报“请求参数格式错误”
+    for payload in [
+        json!({ "sessionId": "missing-sid" }),
+        json!({ "sessionId": "missing-sid", "cols": null, "rows": null }),
+        json!({ "sessionId": "missing-sid", "cols": "wide", "rows": "tall" }),
+        json!({ "sessionId": "missing-sid", "cols": -10, "rows": 24.5 }),
+    ] {
+        let res = nebula_invoke_generic(app.handle().clone(), &state, "ssh:resize".into(), payload)
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], json!(false));
+        assert!(
+            !res["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("请求参数格式错误:"),
+            "ssh:resize 不得因畸形尺寸报参数格式错误: {res}"
+        );
+    }
+
+    // 2. sftp:chmod：缺失 / null / 字符串 / 负数 / 小数平滑回退默认 0o644，不得报“请求参数格式错误”
+    for payload in [
+        json!({ "sessionId": "missing-sid", "path": "/tmp/a" }),
+        json!({ "sessionId": "missing-sid", "path": "/tmp/a", "mode": null }),
+        json!({ "sessionId": "missing-sid", "path": "/tmp/a", "mode": "0755" }),
+        json!({ "sessionId": "missing-sid", "path": "/tmp/a", "mode": -1 }),
+        json!({ "sessionId": "missing-sid", "path": "/tmp/a", "mode": 644.5 }),
+    ] {
+        let res = nebula_invoke_generic(app.handle().clone(), &state, "sftp:chmod".into(), payload)
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], json!(false));
+        assert!(
+            !res["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("请求参数格式错误:"),
+            "sftp:chmod 不得因畸形 mode 报参数格式错误: {res}"
+        );
+    }
+
+    // 3. sftp:statMeta：混合数组按既有 string_array 语义过滤保留字符串元素；非数组退空数组；缺 sessionId 保留原业务文案
+    let stat_mixed = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "sftp:statMeta".into(),
+        json!({ "sessionId": "ghost-sid", "paths": ["/var/log/a.log", 123, null, false] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stat_mixed["ok"],
+        json!(true),
+        "混合 paths 不得拒收: {stat_mixed}"
+    );
+    assert_eq!(stat_mixed["data"]["entries"], json!([]));
+
+    let stat_non_array = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "sftp:statMeta".into(),
+        json!({ "sessionId": "ghost-sid", "paths": "/var/log/a.log" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stat_non_array["ok"], json!(true));
+    assert_eq!(stat_non_array["data"]["entries"], json!([]));
+
+    let stat_no_sid = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "sftp:statMeta".into(),
+        json!({ "sessionId": 42, "paths": ["/var/log/a.log"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stat_no_sid["ok"], json!(false));
+    assert_eq!(stat_no_sid["error"], json!("缺少会话 ID"));
+
+    // 4. 顶层非对象载荷仍返回统一错误信封
+    let bad_root = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "ssh:write".into(),
+        json!(["not-an-object"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_root["ok"], json!(false));
+    assert!(bad_root["error"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("请求参数格式错误:"));
+
+    // 5. Store 领域方法：转发规则与指纹 CRUD 完整闭环
+    let saved = state
+        .store
+        .save_forward(json!({ "hostId": "h1", "type": "local", "localPort": 8080 }))
+        .unwrap();
+    let fw_id = saved["id"].as_str().unwrap().to_string();
+    assert!(!fw_id.is_empty());
+    assert_eq!(state.store.forward_rules().len(), 1);
+    assert!(state.store.has_forward_rule(&fw_id));
+    state.store.delete_forward(&fw_id).unwrap();
+    assert!(state.store.forward_rules().is_empty());
+
+    state
+        .store
+        .record_known_host("10.0.0.8:22", "SHA256:test-fp")
+        .unwrap();
+    assert_eq!(
+        state.store.known_host_fingerprint("10.0.0.8:22").as_deref(),
+        Some("SHA256:test-fp")
+    );
+    assert_eq!(state.store.list_fingerprints().len(), 1);
+    state.store.delete_fingerprint("10.0.0.8:22").unwrap();
+    assert!(state.store.list_fingerprints().is_empty());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn forwards_ipc_preserves_explicit_nulls_legacy_autostart_and_mixed_state_ids() {
+    let app = tauri::test::mock_app();
+    let dir = std::env::temp_dir().join(format!("nb-forwards-compat-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+
+    // 1. forwards:save 显式 null 字段与扩展字段往返原样保留（不因结构体 skip_serializing_if 丢失）
+    let saved = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "forwards:save".into(),
+        json!({
+            "id": "fw-nulls",
+            "hostId": null,
+            "autoStart": null,
+            "type": "local",
+            "localPort": 8080,
+            "customMeta": "keep-me",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["ok"], json!(true), "forwards:save 应成功: {saved}");
+    assert_eq!(saved["data"].get("hostId"), Some(&Value::Null));
+    assert_eq!(saved["data"].get("autoStart"), Some(&Value::Null));
+    assert_eq!(saved["data"]["customMeta"], json!("keep-me"));
+
+    let listed = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "forwards:list".into(),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["ok"], json!(true));
+    let item = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "fw-nulls")
+        .expect("应找到保存的转发规则");
+    assert_eq!(item.get("hostId"), Some(&Value::Null));
+    assert_eq!(item.get("autoStart"), Some(&Value::Null));
+    assert_eq!(item["customMeta"], json!("keep-me"));
+
+    // 2. forward:start 存量规则含非布尔 autoStart 时不得被反序列化拒绝，应正常进入业务启动校验
+    let legacy_rule = json!({
+        "id": "fw-legacy-autostart",
+        "hostId": "h-offline",
+        "autoStart": "yes",
+        "type": "local",
+        "localPort": 18081,
+        "remoteHost": "127.0.0.1",
+        "remotePort": 80,
+    });
+    let saved_legacy = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "forwards:save".into(),
+        legacy_rule.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_legacy["ok"], json!(true));
+    let started = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "forward:start".into(),
+        legacy_rule,
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["ok"], json!(false));
+    assert!(
+        !started["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("请求参数格式错误:"),
+        "非布尔 autoStart 不得触发参数反序列化拒绝: {started}"
+    );
+
+    // 3. forward:states 混合 ids 数组逐项过滤字符串 ID，仍正确返回同批活跃转发状态
+    let task = tokio::spawn(std::future::pending::<()>());
+    let abort = task.abort_handle();
+    state.forwards.running.lock().unwrap().insert(
+        "fw-active".to_string(),
+        crate::forward::RunningEntry {
+            session_id: "sid-live".to_string(),
+            kind: 'L',
+            bind_host: "127.0.0.1".to_string(),
+            bound_port: 18080,
+            task,
+            remote_forward: None,
+        },
+    );
+    let states = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "forward:states".into(),
+        json!({ "ids": ["fw-active", 42, null, { "bad": true }, "fw-stopped"] }),
+    )
+    .await
+    .unwrap();
+    abort.abort();
+    assert_eq!(
+        states["ok"],
+        json!(true),
+        "混合 ids 不得拒绝整批查询: {states}"
+    );
+    assert_eq!(states["data"]["fw-active"]["running"], json!(true));
+    assert_eq!(states["data"]["fw-active"]["port"], json!(18080));
+    assert_eq!(states["data"]["fw-stopped"]["running"], json!(false));
+
+    std::fs::remove_dir_all(&dir).ok();
 }

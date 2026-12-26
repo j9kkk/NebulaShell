@@ -294,9 +294,13 @@ export function renderHosts() {
     };
     const delThis = async () => {
       if (!(await askConfirm(`确定删除主机「${h.name}」吗？此操作不可撤销。`, { title: '删除主机', okText: '删除' }))) return;
-      await api('hosts:delete', { id: h.id });
-      toast('已删除', 'success');
-      refreshHosts();
+      try {
+        await api('hosts:delete', { id: h.id });
+        toast('已删除', 'success');
+        refreshHosts();
+      } catch (err) {
+        toast('删除失败：' + (err?.message || '未知错误'), 'error');
+      }
     };
     const starThis = (e) => {
       e.stopPropagation();

@@ -1,5 +1,5 @@
 //! `hosts:*` / `bookmarks:*` / `history:*` / `fingerprints:*` 与主机导入导出数据层。
-use super::{err_msg, ok, AppState};
+use super::{err_msg, ok, string_array, AppState};
 use crate::config::Store;
 use crate::host_io;
 use serde_json::{json, Value};
@@ -215,15 +215,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         // 批量与排序:一次加锁一次落盘。循环调 hosts:save 会为每台主机全量重写
         // 整份配置(含全部加密凭据),100 台即 100 次全量写。
         "hosts:reorder" => {
-            let ids: Vec<String> = payload["orderedIds"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = string_array(&payload, "orderedIds");
             if ids.is_empty() {
                 return err_msg("orderedIds 不能为空");
             }
@@ -233,15 +225,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             }
         }
         "hosts:bulkUpdate" => {
-            let ids: Vec<String> = payload["ids"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = string_array(&payload, "ids");
             if ids.is_empty() {
                 return err_msg("请先选择主机");
             }
@@ -251,15 +235,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             }
         }
         "hosts:bulkDelete" => {
-            let ids: Vec<String> = payload["ids"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = string_array(&payload, "ids");
             if ids.is_empty() {
                 return err_msg("请先选择主机");
             }
@@ -274,11 +250,8 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             if !matches!(field, "password" | "passphrase") {
                 return err_msg("不支持的凭据字段");
             }
-            match state.store.host_full(id) {
-                Ok(h) => {
-                    let secret = h[field].as_str().unwrap_or("");
-                    ok(json!({ "field": field, "value": secret }))
-                }
+            match state.store.reveal_host_secret(id, field) {
+                Ok(secret) => ok(json!({ "field": field, "value": secret })),
                 Err(e) => err_msg(e),
             }
         }
@@ -512,14 +485,15 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             }
         }
         "history:add" => {
-            // 入库前清洗(去控制序列);每敲一条命令都全量重写配置文件的代价过高
-            // (含加密凭据的整份 JSON),只改内存并标记脏位,由后台去抖任务合并落盘。
-            state.store.add_history(
+            // 入库前清洗(去控制序列);处于配置保护态时拒绝修改并返回明确错误。
+            match state.store.try_add_history(
                 payload["hostId"].clone(),
                 payload["host"].clone(),
                 payload["cmd"].as_str().unwrap_or(""),
-            );
-            ok(json!(null))
+            ) {
+                Ok(_) => ok(json!(null)),
+                Err(e) => err_msg(e),
+            }
         }
         "history:list" => {
             // hostId 非空 = 只看该主机(命令历史按主机隔离);limit 默认 200,上限 500。
@@ -530,68 +504,57 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             ok(json!(list))
         }
         "history:clear" => {
-            // hostId 非空时只清该主机;缺省清空全部。
-            state
+            // hostId 非空时只清该主机;缺省清空全部;保护态时拒绝修改并返回错误。
+            match state
                 .store
-                .history_clear(payload["hostId"].as_str().unwrap_or(""));
-            ok(json!(null))
-        }
-        "fingerprints:list" => {
-            let data = state.store.data.lock().unwrap();
-            let list: Vec<Value> = data["knownHosts"]
-                .as_object()
-                .map(|m| m.iter().map(|(k, v)| json!({ "id": k, "fp": v })).collect())
-                .unwrap_or_default();
-            ok(json!(list))
-        }
-        "fingerprints:delete" => {
+                .try_history_clear(payload["hostId"].as_str().unwrap_or(""))
             {
-                let mut data = state.store.data.lock().unwrap();
-                if let Some(m) = data["knownHosts"].as_object_mut() {
-                    m.remove(payload["id"].as_str().unwrap_or(""));
-                }
+                Ok(_) => ok(json!(null)),
+                Err(e) => err_msg(e),
             }
-            state.store.save().ok();
-            ok(json!(null))
         }
-        "bookmarks:list" => {
-            let data = state.store.data.lock().unwrap();
-            ok(data["bookmarks"].clone())
+        "fingerprints:list" => ok(json!(state.store.list_fingerprints())),
+        "fingerprints:delete" => {
+            let id = payload["id"].as_str().unwrap_or("");
+            match state.store.delete_fingerprint(id) {
+                Ok(()) => ok(json!(null)),
+                Err(e) => err_msg(e),
+            }
         }
-        "bookmarks:add" => {
-            state.store.add_bookmark(
-                payload["hostId"].as_str().unwrap_or(""),
-                payload["path"].as_str().unwrap_or(""),
-            );
-            ok(json!(null))
-        }
-        "bookmarks:remove" => {
-            state.store.remove_bookmark(
-                payload["hostId"].as_str().unwrap_or(""),
-                payload["path"].as_str().unwrap_or(""),
-            );
-            ok(json!(null))
-        }
+        "bookmarks:list" => ok(state.store.list_bookmarks()),
+        "bookmarks:add" => match state.store.add_bookmark(
+            payload["hostId"].as_str().unwrap_or(""),
+            payload["path"].as_str().unwrap_or(""),
+        ) {
+            Ok(_) => ok(json!(null)),
+            Err(e) => err_msg(e),
+        },
+        "bookmarks:remove" => match state.store.remove_bookmark(
+            payload["hostId"].as_str().unwrap_or(""),
+            payload["path"].as_str().unwrap_or(""),
+        ) {
+            Ok(_) => ok(json!(null)),
+            Err(e) => err_msg(e),
+        },
         // 书签别名(空串清除);返回是否找到该书签
-        "bookmarks:update" => ok(json!(state.store.update_bookmark(
+        "bookmarks:update" => match state.store.update_bookmark(
             payload["hostId"].as_str().unwrap_or(""),
             payload["path"].as_str().unwrap_or(""),
             payload["name"].as_str().unwrap_or(""),
-        ))),
+        ) {
+            Ok(found) => ok(json!(found)),
+            Err(e) => err_msg(e),
+        },
         // 重排某主机的书签(只动该主机的条目)
         "bookmarks:reorder" => {
-            let paths: Vec<String> = payload["paths"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|p| p.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            state
+            let paths = string_array(&payload, "paths");
+            match state
                 .store
-                .reorder_bookmarks(payload["hostId"].as_str().unwrap_or(""), &paths);
-            ok(json!(null))
+                .reorder_bookmarks(payload["hostId"].as_str().unwrap_or(""), &paths)
+            {
+                Ok(()) => ok(json!(null)),
+                Err(e) => err_msg(e),
+            }
         }
         _ => err_msg(format!("IPC 通道未授权: {}", channel)),
     }

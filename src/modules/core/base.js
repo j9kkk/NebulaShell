@@ -200,3 +200,14 @@ export async function copyText(text) {
     return false;
   }
 }
+
+/// 在系统文件管理器中显示本地路径（后端 local:reveal），供回放器等非传输模块直接复用。
+export async function revealLocalPath(path) {
+  try {
+    await api('local:reveal', { path });
+    return true;
+  } catch (e) {
+    toast('无法在文件夹中显示:' + (e && e.message ? e.message : e), 'error');
+    return false;
+  }
+}

@@ -123,11 +123,29 @@ pub(super) fn should_auto_log(store: &Store, host: &serde_json::Value, sid: &str
     match host["sessionLog"].as_str() {
         Some("always") => true,
         Some("never") => false,
-        _ => {
-            let data = store.data.lock().unwrap();
-            data["settings"]["sessionLog"]["auto"]
-                .as_bool()
-                .unwrap_or(false)
+        _ => store.session_log_auto(),
+    }
+}
+
+/// 自动录像与手动录像共用的写入错误回调：仅当 `state.logs[sid]` 仍指向本次录制文件
+/// （未被停止或新录制替换）时才发射 `log:state` 错误事件，避免过期录制覆盖新录制状态。
+pub(super) fn log_error_callback<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    sid: String,
+    log_file: PathBuf,
+    log_format: &'static str,
+) -> impl Fn(String) + Send + 'static {
+    move |message| {
+        let current = app.try_state::<AppState>().is_some_and(|state| {
+            state
+                .logs
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .is_some_and(|entry| entry.file == log_file)
+        });
+        if current {
+            emit_log_state(&app, &sid, &log_file, log_format, false, "error", &message);
         }
     }
 }
@@ -142,10 +160,9 @@ pub(super) async fn start_auto_log<R: tauri::Runtime>(
 ) -> Result<String, String> {
     let meta = host_meta_of(host);
     let (format, timestamps) = {
-        let data = state.store.data.lock().unwrap();
-        let sl = &data["settings"]["sessionLog"];
+        let sl = state.store.session_log_settings();
         (
-            crate::session_log::LogFormat::parse(settings_log_format(sl)),
+            crate::session_log::LogFormat::parse(settings_log_format(&sl)),
             sl["timestamps"].as_bool().unwrap_or(true),
         )
     };
@@ -161,38 +178,12 @@ pub(super) async fn start_auto_log<R: tauri::Runtime>(
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let (file, handle) = open_log_file_checked(&dir, &label, &stamp, format.extension())?;
     let file_str = file.to_string_lossy().to_string();
-    let app_log = app.clone();
-    let sid_log = sid.to_string();
-    let log_file = file.clone();
     let log_format_str = format.as_str();
+    let on_error = log_error_callback(app.clone(), sid.to_string(), file.clone(), log_format_str);
     let entry = LogEntry::new(
-        file,
-        handle,
-        format,
-        timestamps,
-        false,
+        file, handle, format, timestamps, false,
         false, // 开在连接之前:首次连接成功不算重连
-        move |message| {
-            let current = app_log.try_state::<AppState>().is_some_and(|state| {
-                state
-                    .logs
-                    .lock()
-                    .unwrap()
-                    .get(&sid_log)
-                    .is_some_and(|entry| entry.file == log_file)
-            });
-            if current {
-                emit_log_state(
-                    &app_log,
-                    &sid_log,
-                    &log_file,
-                    log_format_str,
-                    false,
-                    "error",
-                    &message,
-                );
-            }
-        },
+        on_error,
     )?;
     entry.push_header(&meta.name, &meta.userhost, 80, 24);
     let previous = state.logs.lock().unwrap().insert(sid.to_string(), entry);
@@ -290,10 +281,9 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             // 录制格式:payload 显式指定优先,未指定时沿用全局 settings.sessionLog.format;
             // 两者都缺失时回落默认 cast(config 默认值与设置页显示同口径)。
             let (format, timestamps, include_screen) = {
-                let data = state.store.data.lock().unwrap();
-                let sl = &data["settings"]["sessionLog"];
+                let sl = state.store.session_log_settings();
                 (
-                    resolve_start_format(payload["format"].as_str(), settings_log_format(sl)),
+                    resolve_start_format(payload["format"].as_str(), settings_log_format(&sl)),
                     sl["timestamps"].as_bool().unwrap_or(true),
                     sl["includeScreen"].as_bool().unwrap_or(true),
                 )
@@ -320,37 +310,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             )?;
             let file_str = file.to_string_lossy().to_string();
             let alt_screen = payload["altScreen"].as_bool().unwrap_or(false);
-            let app_log = app.clone();
-            let sid_log = sid.clone();
-            let log_file = file.clone();
+            let on_error =
+                log_error_callback(app.clone(), sid.clone(), file.clone(), log_format_str);
             let entry = match LogEntry::new(
-                file,
-                handle,
-                format,
-                timestamps,
-                alt_screen,
+                file, handle, format, timestamps, alt_screen,
                 true, // 手动开始时会话已连接:下一次连接成功必是重连
-                move |message| {
-                    let current = app_log.try_state::<AppState>().is_some_and(|state| {
-                        state
-                            .logs
-                            .lock()
-                            .unwrap()
-                            .get(&sid_log)
-                            .is_some_and(|entry| entry.file == log_file)
-                    });
-                    if current {
-                        emit_log_state(
-                            &app_log,
-                            &sid_log,
-                            &log_file,
-                            log_format_str,
-                            false,
-                            "error",
-                            &message,
-                        );
-                    }
-                },
+                on_error,
             ) {
                 Ok(entry) => entry,
                 Err(error) => return err_msg(error),
@@ -407,8 +372,13 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                     let name = entry.name();
                     let bytes = entry.bytes();
                     let format = entry.format;
-                    match tokio::task::spawn_blocking(move || entry.stop(reason)).await {
-                        Ok(Ok(())) => {
+                    let stop_res =
+                        match tokio::task::spawn_blocking(move || entry.stop(reason)).await {
+                            Ok(r) => r,
+                            Err(error) => Err(error.to_string()),
+                        };
+                    match stop_res {
+                        Ok(()) => {
                             emit_log_state(
                                 &app,
                                 &sid,
@@ -420,7 +390,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                             );
                             ok(log_state_body(format, false, Some(&file), &name, bytes))
                         }
-                        Ok(Err(error)) => {
+                        Err(error) => {
                             emit_log_state(
                                 &app,
                                 &sid,
@@ -431,18 +401,6 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                                 &error,
                             );
                             err_msg(error)
-                        }
-                        Err(error) => {
-                            emit_log_state(
-                                &app,
-                                &sid,
-                                std::path::Path::new(&file),
-                                format.as_str(),
-                                false,
-                                "error",
-                                &error.to_string(),
-                            );
-                            err_msg(error.to_string())
                         }
                     }
                 }

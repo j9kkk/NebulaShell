@@ -34,6 +34,32 @@ pub struct ForwardService {
     pub remote_targets: crate::ssh::RemoteTargets, // "bindHost:port" -> (destHost, destPort, ruleId)
     /// ruleId -> 该规则已 accept/建立的转发连接任务；stop 时同步取消。
     conns: Mutex<HashMap<String, Arc<ConnTracker>>>,
+    /// ruleId -> 在途 `start_checked` 的取消标记列表；统一与 `running` 锁线性化：
+    /// `stop()` 在持 `running` 锁期间置位全部在途标记，`start_checked()` 登记前也在 `running` 锁内复核，
+    /// 杜绝在途绑定与删除交错留下孤立活跃监听。
+    starting: Mutex<HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>>,
+}
+
+struct StartingGuard<'a> {
+    service: &'a ForwardService,
+    rule_id: String,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        let mut starting = self
+            .service
+            .starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = starting.get_mut(&self.rule_id) {
+            list.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            if list.is_empty() {
+                starting.remove(&self.rule_id);
+            }
+        }
+    }
 }
 
 /// 单条转发规则下所有活跃连接的任务句柄表；连接自然结束时自摘除。
@@ -207,6 +233,7 @@ impl ForwardService {
             running: Mutex::new(HashMap::new()),
             remote_targets,
             conns: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -265,16 +292,52 @@ impl ForwardService {
         ssh: Arc<crate::ssh::SshService>,
         rule: &Value,
     ) -> Result<u32, String> {
+        self.start_checked(app, ssh, rule, || true).await
+    }
+
+    /// 启动转发并在正式登记到 `running` 前执行存活复核 `still_valid`：
+    /// 若在途期间收到 `stop()`（如 `forwards:delete`）或 `still_valid()` 返回 false，
+    /// 立刻关闭刚绑定的本地监听 / 取消远端转发并报错，绝不留下孤立活跃监听。
+    pub async fn start_checked<R: tauri::Runtime, F>(
+        &self,
+        app: tauri::AppHandle<R>,
+        ssh: Arc<crate::ssh::SshService>,
+        rule: &Value,
+        still_valid: F,
+    ) -> Result<u32, String>
+    where
+        F: Fn() -> bool,
+    {
         let rule_id = rule["id"].as_str().unwrap_or("").to_string();
         if self.is_running(&rule_id) {
             return Err("规则已在运行".into());
         }
+        if !still_valid() {
+            return Err("转发规则已删除".into());
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+            starting
+                .entry(rule_id.clone())
+                .or_default()
+                .push(cancel.clone());
+        }
+        let _starting_guard = StartingGuard {
+            service: self,
+            rule_id: rule_id.clone(),
+            flag: cancel.clone(),
+        };
+
         let kind = rule["type"].as_str().unwrap_or("L").to_string();
         let session_id = match rule["hostId"].as_str() {
             Some(hid) => ssh.find_by_host(hid).await,
             None => None,
         }
         .ok_or("该主机会话未连接,无法建立转发")?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) || !still_valid() {
+            return Err("转发规则已删除或已停止".into());
+        }
         let bind_host = rule["bindHost"].as_str().unwrap_or("127.0.0.1").to_string();
         let bind_port = rule["bindPort"].as_u64().unwrap_or(0) as u32;
 
@@ -288,6 +351,17 @@ impl ForwardService {
                 let bound_addr = listener.local_addr().map_err(|e| e.to_string())?;
                 let bound_port = bound_addr.port() as u32;
                 let bind_host = bound_addr.ip().to_string();
+                let mut running = self.running.lock().unwrap();
+                if cancel.load(std::sync::atomic::Ordering::Acquire) || !still_valid() {
+                    drop(running);
+                    drop(listener);
+                    return Err("转发规则已删除或已停止".into());
+                }
+                if running.get(&rule_id).is_some_and(entry_is_running) {
+                    drop(running);
+                    drop(listener);
+                    return Err("规则已在运行".into());
+                }
                 let sid = session_id.clone();
                 let rid = rule_id.clone();
                 let tracker = Arc::new(ConnTracker::default());
@@ -310,7 +384,7 @@ impl ForwardService {
                     let _ = rid;
                 });
                 self.conns.lock().unwrap().insert(rule_id.clone(), tracker);
-                self.running.lock().unwrap().insert(
+                running.insert(
                     rule_id.clone(),
                     RunningEntry {
                         session_id,
@@ -321,6 +395,7 @@ impl ForwardService {
                         remote_forward: None,
                     },
                 );
+                drop(running);
                 self.emit_runtime_state(&app, &rule_id);
                 Ok(bound_port)
             }
@@ -331,6 +406,17 @@ impl ForwardService {
                 let bound_addr = listener.local_addr().map_err(|e| e.to_string())?;
                 let bound_port = bound_addr.port() as u32;
                 let bind_host = bound_addr.ip().to_string();
+                let mut running = self.running.lock().unwrap();
+                if cancel.load(std::sync::atomic::Ordering::Acquire) || !still_valid() {
+                    drop(running);
+                    drop(listener);
+                    return Err("转发规则已删除或已停止".into());
+                }
+                if running.get(&rule_id).is_some_and(entry_is_running) {
+                    drop(running);
+                    drop(listener);
+                    return Err("规则已在运行".into());
+                }
                 let ssh2 = ssh.clone();
                 let sid = session_id.clone();
                 let rid = rule_id.clone();
@@ -413,7 +499,7 @@ impl ForwardService {
                     let _ = rid;
                 });
                 self.conns.lock().unwrap().insert(rule_id.clone(), tracker);
-                self.running.lock().unwrap().insert(
+                running.insert(
                     rule_id.clone(),
                     RunningEntry {
                         session_id,
@@ -424,30 +510,49 @@ impl ForwardService {
                         remote_forward: None,
                     },
                 );
+                drop(running);
                 self.emit_runtime_state(&app, &rule_id);
                 Ok(bound_port)
             }
             "R" => {
                 let dest_host = rule["destHost"].as_str().unwrap_or("").to_string();
                 let dest_port = rule["destPort"].as_u64().unwrap_or(0) as u32;
-                let (bound_port, remote_forward) = ssh
+                // 同一次 sessions 查表内原子绑定 handle 与该会话的在途登记守卫，
+                // 守卫一直持有到 remote_targets 写入完成或失败/取消回收后才释放，
+                // 避免服务端紧随绑定成功送来首包回连时被误判为孤儿取消，也杜绝同 sid 换代错位。
+                let (bound_port, remote_forward, _pending_remote_guard) = ssh
                     .remote_forward_listen(&session_id, &bind_host, bind_port)
                     .await?;
-                self.remote_targets.lock().unwrap().insert(
-                    format!("{}:{}", bind_host, bound_port),
-                    (dest_host.clone(), dest_port, rule_id.clone()),
-                );
-                self.running.lock().unwrap().insert(
-                    rule_id.clone(),
-                    RunningEntry {
-                        session_id,
-                        kind: 'R',
-                        bind_host,
-                        bound_port,
-                        task: tokio::spawn(async {}),
-                        remote_forward: Some(remote_forward),
-                    },
-                );
+                let reject_reason: Option<(&'static str, crate::ssh::RemoteForward)> = {
+                    let mut running = self.running.lock().unwrap();
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) || !still_valid() {
+                        Some(("转发规则已删除或已停止", remote_forward))
+                    } else if running.get(&rule_id).is_some_and(entry_is_running) {
+                        Some(("规则已在运行", remote_forward))
+                    } else {
+                        self.remote_targets.lock().unwrap().insert(
+                            format!("{}:{}", bind_host, bound_port),
+                            (dest_host.clone(), dest_port, rule_id.clone()),
+                        );
+                        running.insert(
+                            rule_id.clone(),
+                            RunningEntry {
+                                session_id,
+                                kind: 'R',
+                                bind_host,
+                                bound_port,
+                                task: tokio::spawn(async {}),
+                                remote_forward: Some(remote_forward),
+                            },
+                        );
+                        None
+                    }
+                };
+                if let Some((reason, rf)) = reject_reason {
+                    rf.cancel().await;
+                    return Err(reason.into());
+                }
+                drop(_pending_remote_guard);
                 self.emit_runtime_state(&app, &rule_id);
                 Ok(bound_port)
             }
@@ -461,7 +566,22 @@ impl ForwardService {
         _ssh: Arc<crate::ssh::SshService>,
         rule_id: &str,
     ) -> bool {
-        let entry = self.running.lock().unwrap().remove(rule_id);
+        let entry = {
+            let mut running = self.running.lock().unwrap();
+            // 与 start_checked() 的登记临界区共用 running 锁线性化：
+            // 置位全部在途启动的取消标记，确保即使此时尚未入 running，绑定完成后也会立刻回收。
+            if let Some(list) = self
+                .starting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(rule_id)
+            {
+                for flag in list {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            running.remove(rule_id)
+        };
         let conns = self.conns.lock().unwrap().remove(rule_id);
         match entry {
             Some(e) => {

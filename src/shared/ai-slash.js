@@ -58,7 +58,3 @@ export function matchSlashCommands(query = '') {
   if (!q) return [...SLASH_COMMANDS];
   return SLASH_COMMANDS.filter((c) => c.id.startsWith(q) || c.label.includes(q) || c.name.slice(1).startsWith(q));
 }
-
-export function slashById(id) {
-  return SLASH_COMMANDS.find((c) => c.id === id || c.name === id || c.name === `/${id}`) || null;
-}

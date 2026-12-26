@@ -330,6 +330,98 @@ test('保存期间继续输入:成功回包只前移基线到请求快照,晚输
   assert.equal(ed.ed.dirty, false, '两次保存后回到干净态');
 });
 
+test('保存失败(超时/断连结果不确定):保留本地草稿与脏态、不推进基线、明确提示结果不确定', async () => {
+  seedDirty('local-unsaved-draft\n');
+  writeQueue.push({ ok: false, error: 'SFTP write Timeout' });
+  const r = await ed.saveRemoteEditor();
+  assert.equal(r.saved, false);
+  assert.equal(r.uncertain, true);
+  assert.equal(writeCount(), 1, '写失败后前端不得自动重放');
+  assert.equal(ed.ed.saving, false, '保存中标志已释放');
+  assert.equal(ed.ed.dirty, true, '绝不能误标为已保存');
+  assert.equal(ed.ed.baseline, 'remote\n', '基线保持原值');
+  assert.equal(ed.ed.sha256, 'a'.repeat(64), 'sha256 保持原值');
+  assert.equal(bodyEl().value, 'local-unsaved-draft\n', '用户未保存草稿必须完整保留');
+  assert.equal(elements.get('#btn-re-save').disabled, false, '保存按钮保持可重试');
+  assert.equal(elements.get('#remote-editor-dirty').classList.contains('hidden'), false, '脏点保持亮起');
+  const status = elements.get('#remote-editor-status').textContent;
+  assert.match(status, /保存失败/);
+  assert.match(status, /结果不确定/);
+  assert.match(status, /本地修改已保留/);
+  assert.match(status, /Timeout/);
+});
+
+test('保存失败(确定性业务错误):保留本地草稿与脏态、清晰展示原始原因', async () => {
+  seedDirty('local-perm-draft\n');
+  writeQueue.push({ ok: false, error: 'Permission denied' });
+  const r = await ed.saveRemoteEditor();
+  assert.equal(r.saved, false);
+  assert.equal(r.uncertain, false);
+  assert.equal(ed.ed.dirty, true);
+  assert.equal(ed.ed.baseline, 'remote\n');
+  assert.equal(bodyEl().value, 'local-perm-draft\n');
+  const status = elements.get('#remote-editor-status').textContent;
+  assert.equal(status, '保存失败:Permission denied');
+});
+
+test('保存迟到失败(已切文件/换代):不得污染新文件的 saving 与状态栏', async () => {
+  seedDirty('old-file-draft\n');
+  const d = deferredResponse();
+  writeQueue.push(() => d.promise);
+  const p = ed.saveRemoteEditor();
+  await tick();
+  // 模拟切到另一份文件（代次推进）且新文件也在保存中
+  ed.ed.seq += 1;
+  ed.ed.saving = true;
+  elements.get('#remote-editor-status').textContent = '新文件保存中…';
+  d.release({ ok: false, error: 'session closed' });
+  const r = await p;
+  assert.equal(r.saved, false);
+  assert.equal(r.stale, true);
+  assert.equal(ed.ed.saving, true, '旧文件迟到失败不得误清当前新文件的 saving');
+  assert.equal(elements.get('#remote-editor-status').textContent, '新文件保存中…', '旧文件失败不得覆盖新文件状态栏');
+});
+
+test('保存迟到成功(已切文件/换代):不得误清当前新编辑器的 saving，也不得推进基线/哈希', async () => {
+  seedDirty('old-file-draft\n');
+  const d = deferredResponse();
+  writeQueue.push(() => d.promise);
+  const p = ed.saveRemoteEditor();
+  await tick();
+  // 模拟切到新文件并开始新文件的保存
+  ed.ed.seq += 1;
+  ed.ed.saving = true;
+  ed.ed.baseline = 'new-file-base\n';
+  ed.ed.sha256 = 'f'.repeat(64);
+  d.release({ ok: true, data: { saved: true, conflict: false, sha256: 'e'.repeat(64), size: 15, mtime: 9 } });
+  const r = await p;
+  assert.equal(r.saved, false);
+  assert.equal(r.stale, true);
+  assert.equal(ed.ed.saving, true, '迟到成功回包绝不能误清当前新编辑器的 saving');
+  assert.equal(ed.ed.baseline, 'new-file-base\n', '迟到成功回包不得推进新文件基线');
+  assert.equal(ed.ed.sha256, 'f'.repeat(64), '迟到成功回包不得覆盖新文件 sha256');
+});
+
+test('保存响应缺少 saved:true 时拒绝推进基线，保留草稿与脏态', async () => {
+  seedDirty('local-unconfirmed\n');
+  writeQueue.push({ ok: true, data: { sha256: 'e'.repeat(64) } });
+  const r = await ed.saveRemoteEditor();
+  assert.equal(r.saved, false);
+  assert.equal(ed.ed.dirty, true);
+  assert.equal(ed.ed.baseline, 'remote\n');
+  assert.equal(ed.ed.sha256, 'a'.repeat(64));
+  assert.equal(bodyEl().value, 'local-unconfirmed\n');
+});
+
+test('errorText: 仅剥离 E_* 机器码前缀，完整保留后端双原因重试错误', () => {
+  assert.equal(ed.errorText('E_BINARY: 二进制文件不支持在线编辑'), '二进制文件不支持在线编辑');
+  assert.equal(ed.errorText('E_NOT_FILE: 目标是目录'), '目标是目录');
+  assert.equal(
+    ed.errorText('首次失败: Timeout；重试(建连)失败: session closed'),
+    '首次失败: Timeout；重试(建连)失败: session closed',
+  );
+});
+
 test('保存期间切 LF/CRLF:晚于请求的换行决策同样保留为脏态', async () => {
   seedDirty('local\n');
   const d = deferredResponse();

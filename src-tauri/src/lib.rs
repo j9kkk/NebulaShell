@@ -108,6 +108,85 @@ mod close_tests {
     }
 }
 
+#[cfg(test)]
+mod test_mode_gating_tests {
+    use super::{e2e_page_load_script, record_test_result, AppState};
+    use crate::config::Store;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    fn state_with_test_mode(test_mode: bool) -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nb-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::load_plain(dir.clone()));
+        let remote_targets = crate::ssh::RemoteTargets::default();
+        let ssh = Arc::new(crate::ssh::SshService::new(
+            store.clone(),
+            remote_targets.clone(),
+        ));
+        let state = AppState {
+            store: store.clone(),
+            ssh: ssh.clone(),
+            rdp: crate::rdp::RdpService::new(store.clone(), ssh.clone()),
+            vnc: crate::vnc::VncService::new(store.clone(), ssh.clone()),
+            forwards: crate::forward::ForwardService::new(remote_targets),
+            transfers: Arc::new(crate::transfer::TransferManager::new(
+                ssh.clone(),
+                dir.join("ledger"),
+            )),
+            transfer_aborts: Arc::new(Mutex::new(HashMap::new())),
+            force_exit: AtomicBool::new(false),
+            monitors: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
+            log_hosts: Mutex::new(HashMap::new()),
+            ai_aborts: Arc::new(Mutex::new(HashMap::new())),
+            batch_aborts: Arc::new(Mutex::new(HashMap::new())),
+            test_results: Arc::new(Mutex::new(HashMap::new())),
+            test_mode,
+            ai_threads: Arc::new(crate::ai_threads::AiThreads::load(dir.join("threads"))),
+            updater: Default::default(),
+        };
+        (state, dir)
+    }
+
+    #[test]
+    fn nebula_test_result_is_rejected_outside_test_mode() {
+        let (prod, dir_prod) = state_with_test_mode(false);
+        let err = record_test_result(&prod, "e1".into(), "ok".into())
+            .expect_err("非测试模式必须拒绝 nebula_test_result");
+        assert_eq!(err, "仅测试模式可用");
+        assert!(
+            prod.test_results.lock().unwrap().is_empty(),
+            "被拒绝后不得写入 test_results"
+        );
+        std::fs::remove_dir_all(&dir_prod).ok();
+
+        let (test, dir_test) = state_with_test_mode(true);
+        record_test_result(&test, "e2".into(), "42".into()).expect("测试模式应放行");
+        assert_eq!(
+            test.test_results
+                .lock()
+                .unwrap()
+                .get("e2")
+                .map(String::as_str),
+            Some("42")
+        );
+        std::fs::remove_dir_all(&dir_test).ok();
+    }
+
+    #[test]
+    fn e2e_page_load_injection_requires_test_mode() {
+        assert!(
+            e2e_page_load_script(false).is_none(),
+            "非测试模式不得注入 window.__NB_E2E__"
+        );
+        let script = e2e_page_load_script(true).expect("测试模式应返回注入脚本");
+        assert!(script.contains("window.__NB_E2E__ = true"));
+        assert!(script.contains("nebula:e2e-enable"));
+    }
+}
+
 use serde_json::json;
 use state::AppState;
 use std::collections::HashMap;
@@ -232,7 +311,7 @@ pub fn run() {
             app.manage(lease.clone());
             // 主文档换代/销毁 → 同步撤销该视图代次的 AI 连接 + 异步元数据收口。
             crate::state::install_document_reclaimer(&handle, &lease);
-            document_lease::assemble_main_window(app, &lease)?;
+            document_lease::assemble_main_window(app, &lease, test_mode)?;
             if test_mode {
                 // 测试桥:HTTP eval 通道 + 端口写文件
                 let port_file = std::env::var("NEBULA_TEST_BRIDGE_FILE")
@@ -262,13 +341,15 @@ pub fn run() {
             void(&handle);
             Ok(())
         })
-        .on_page_load(|webview, payload| {
+        .on_page_load(move |webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 eprintln!(
                     "[page] loaded: {}",
                     webview.url().map(|u| u.to_string()).unwrap_or_default()
                 );
-                webview.eval("window.__NB_E2E__ = true; 0").ok();
+                if let Some(script) = e2e_page_load_script(test_mode) {
+                    webview.eval(script).ok();
+                }
             }
         })
         .build(context)
@@ -345,14 +426,36 @@ pub(crate) fn should_block_close(
 
 fn void<T>(_: T) {}
 
+/// 仅测试模式在页面加载完成回调中执行的兜底脚本：
+/// 配合主窗口的 `initialization_script`，非测试模式返回 `None`（绝不向生产页面注入 E2E 标记）。
+pub(crate) fn e2e_page_load_script(test_mode: bool) -> Option<&'static str> {
+    if test_mode {
+        Some("window.__NB_E2E__ = true; window.dispatchEvent(new Event('nebula:e2e-enable')); 0")
+    } else {
+        None
+    }
+}
+
+/// 仅测试模式：记录测试桥 eval 回传结果，非测试模式拒绝执行（与 `nebula_test_pin_window` 一致）。
+pub(crate) fn record_test_result(
+    state: &AppState,
+    id: String,
+    value: String,
+) -> Result<(), String> {
+    if !state.test_mode {
+        return Err("仅测试模式可用".into());
+    }
+    state.test_results.lock().unwrap().insert(id, value);
+    Ok(())
+}
+
 #[tauri::command]
 fn nebula_test_result(
     state: tauri::State<'_, AppState>,
     id: String,
     value: String,
 ) -> Result<(), String> {
-    state.test_results.lock().unwrap().insert(id, value);
-    Ok(())
+    record_test_result(state.inner(), id, value)
 }
 
 /// 仅测试模式:主窗口设为"所有 Space 可见"并聚焦。

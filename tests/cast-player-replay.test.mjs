@@ -3,7 +3,7 @@
 // 4) .cast-term 的 inset 布局(避免 addon-fit 把 padding 算进行列导致截断/挡滚动条)。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { readAllCss } from './helpers/source-bundle.mjs';
 import {
   compressTimeline,
@@ -14,6 +14,15 @@ import {
 } from '../src/modules/cast-player.js';
 
 const read = (rel) => readFile(new URL(rel, import.meta.url), 'utf8');
+const readCastPlayerBundle = async () => {
+  const dir = new URL('../src/modules/cast-player/', import.meta.url);
+  const subs = (await readdir(dir)).filter((n) => n.endsWith('.js')).sort();
+  const files = await Promise.all([
+    read('../src/modules/cast-player.js'),
+    ...subs.map((n) => readFile(new URL(`../src/modules/cast-player/${n}`, import.meta.url), 'utf8')),
+  ]);
+  return files.join('\n');
+};
 
 function naiveUpTo(items, t) {
   let n = 0;
@@ -128,7 +137,7 @@ test('compileOps: start/end 切片与空数据安全', () => {
 });
 
 test('回放器调度源码约束:二分 seek + 合批 + 拖动节流 + 代次取消 + ResizeObserver', async () => {
-  const src = await read('../src/modules/cast-player.js');
+  const src = await readCastPlayerBundle();
   // renderTo 递增代次号,重放作业在每块前检查代次并在落后时中止
   assert.match(src, /P\.seekGen \+= 1/);
   assert.match(src, /P\.seekGen !== job\.gen/);
@@ -387,7 +396,7 @@ test('loadRecording() 收掉旧拖动态与挂起 seekRaf,并让旧录像在途�
 });
 
 test('重放状态机源码约束:tick busy 等待 / stop 取消 / loadRecording 复位', async () => {
-  const src = await read('../src/modules/cast-player.js');
+  const src = await readCastPlayerBundle();
   assert.match(src, /function tick\(ts\)\s*\{[\s\S]{0,300}?if \(P\.busy\)\s*\{[\s\S]{0,300}?P\.lastTs = ts;[\s\S]{0,200}?requestAnimationFrame\(tick\)/);
   assert.match(src, /function stop\(\)\s*\{[\s\S]{0,300}?P\.seekGen \+= 1;[\s\S]{0,120}?P\.pendingRender = null;/);
   assert.match(src, /function loadRecording\([\s\S]{0,400}?P\.dragging = false;[\s\S]{0,200}?cancelAnimationFrame\(P\.seekRaf\)/);

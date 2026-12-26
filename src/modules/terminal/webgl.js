@@ -31,7 +31,7 @@ function guardOffscreenSelection(term) {
 /// dispose 只摘 canvas 不销毁 GL 上下文(addon 源码无 loseContext 调用),
 /// 实测 GPU 进程内存不归还;必须补 loseContext 才真正释放。
 function attachWebgl(session) {
-  if (!session?.term || session._webgl || window.__NB_E2E__) return;
+  if (!session?.term || session._webgl || (globalThis.__NB_BUILD_E2E_PROBES__ !== false && window.__NB_E2E__)) return;
   // e2e 测试桥环境下禁用 WebGL:遮挡窗口的 WebGL 合成器暂停刷新,
   // canvas 尺寸不随 fit 更新,布局审计会得到成片的假"裁切"。
   // DOM 渲染器走主线程布局,无此问题;正常使用仍默认 WebGL。
@@ -80,7 +80,7 @@ function detachWebgl(session) {
 /// 按当前可见性对齐全量会话的渲染器:可见挂 WebGL,不可见回 DOM。
 /// renderLayout 与 activateSession 后调用,覆盖切标签/分屏/缩放/平铺切换。
 function syncWebglForVisibility() {
-  if (window.__NB_E2E__) return;
+  if (globalThis.__NB_BUILD_E2E_PROBES__ !== false && window.__NB_E2E__) return;
   const visible = hub.visibleSessions();
   for (const s of state.sessions.values()) {
     if (visible.includes(s)) attachWebgl(s);

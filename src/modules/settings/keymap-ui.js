@@ -1,6 +1,7 @@
 // 快捷键分区:键位表渲染、录制/冲突检测、恢复默认与保存。
 // 取消/关闭状态由 settings.js 门面在模块初始化时注入,子模块不反向 import 门面。
 import { $, accel, api, applyAccelTitles, closeModal, state, toast } from '../core.js';
+import { mergeSettingsPreservingSnippets } from '../../shared/settings-merge.js';
 import { listCommands } from '../commands.js';
 import { DEFAULT_KEYMAP, bindingSignature, customSpecsOf, defaultSpecsOf, editableActionIds, findKeyConflicts, invalidateKeymapCache, keybindingsPatchOf, specOfEvent, specsOf } from '../keymap.js';
 
@@ -211,7 +212,8 @@ export async function saveKeybindings() {
   const patch = keybindingsPatch();
   if (!Object.keys(patch).length) { dismissKeysSection(); return true; }
   try {
-    state.settings = await api('settings:save', { keybindings: patch });
+    const saved = await api('settings:save', { keybindings: patch });
+    state.settings = mergeSettingsPreservingSnippets(state.settings, saved);
   } catch (e) {
     toast(e?.message || '保存失败', 'error');
     return false;

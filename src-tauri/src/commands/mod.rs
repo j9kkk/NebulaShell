@@ -7,7 +7,6 @@
 //!   唯一横向边是 `ssh` → `logs`（连接即录辅助），不存在反向依赖。
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tauri::Manager;
 
 #[cfg(test)]
 pub(crate) use crate::state::log_dir_from_setting;
@@ -48,16 +47,81 @@ pub(crate) fn uid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-pub async fn notify<R: tauri::Runtime>(app: &tauri::AppHandle<R>, title: &str, body: &str) {
-    if let Some(win) = app.get_webview_window("main") {
-        // 使用原生通知的轻量途径:macOS 通知中心
-        let script = format!(
-            "new Notification({}, {});",
-            serde_json::to_string(title).unwrap_or_default(),
-            serde_json::to_string(body).unwrap_or_default()
-        );
-        win.eval(&script).ok();
+/// 从 IPC payload 中提取字符串数组字段（忽略非字符串元素，缺失或非数组返回空 Vec）。
+pub(super) fn string_array(payload: &Value, key: &str) -> Vec<String> {
+    payload[key]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 将 IPC 请求载荷反序列化为强类型请求结构体；顶层非 JSON 对象或结构非法时返回可读中文错误（由外层 `err_msg` 包装）。
+pub(super) fn parse_payload<T: serde::de::DeserializeOwned>(payload: Value) -> Result<T, String> {
+    if !payload.is_object() {
+        return Err("请求参数格式错误: 载荷必须是 JSON 对象".to_string());
     }
+    serde_json::from_value(payload).map_err(|e| format!("请求参数格式错误: {e}"))
+}
+
+/// 兼容既有 `payload[k].as_str().unwrap_or("")` 语义：缺失、`null` 或非字符串平滑回退空串。
+pub(super) fn de_string_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().unwrap_or("").to_string())
+}
+
+/// 兼容既有 `payload[k].as_str().map(String::from)` 语义：缺失、`null` 或非字符串平滑回退 `None`。
+pub(super) fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(String::from))
+}
+
+/// 兼容既有 `payload[k].as_bool().unwrap_or(false)` 语义：缺失、`null` 或非布尔平滑回退 `false`。
+pub(super) fn de_bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
+}
+
+/// 兼容既有 `payload[k].as_u64()` 语义：缺失、`null`、字符串、负数或小数平滑回退 `None`。
+pub(super) fn de_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_u64())
+}
+
+/// 兼容既有 `string_array` 语义：混合数组按元素过滤保留字符串项，非数组/缺失/`null` 返回空 Vec。
+pub(super) fn de_string_vec_default<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// AiLink 建连/断开的主文档入口校验:只有 `ssh:connect*` / `ssh:disconnect` 的

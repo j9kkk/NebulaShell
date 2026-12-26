@@ -8,8 +8,16 @@
 use super::*;
 use std::sync::Arc;
 
+/// 仅测试模式注入的文档前置脚本：在任何页面脚本（nebula-shim.js / entry.js）之前标记 E2E 环境，
+/// 避免与 PageLoadEvent::Finished 之间产生探针安装竞态。
+pub const E2E_INIT_SCRIPT: &str = "window.__NB_E2E__ = true;";
+
 /// 装配主窗口的文档身份钩子并启动首载。
-pub fn assemble_main_window(app: &tauri::App, lease: &Arc<DocumentLease>) -> tauri::Result<()> {
+pub fn assemble_main_window(
+    app: &tauri::App,
+    lease: &Arc<DocumentLease>,
+    test_mode: bool,
+) -> tauri::Result<()> {
     let Some(cfg) = app
         .config()
         .app
@@ -25,7 +33,7 @@ pub fn assemble_main_window(app: &tauri::App, lease: &Arc<DocumentLease>) -> tau
     let nav_view = view.clone();
     let res_lease = lease.clone();
     let res_view = view.clone();
-    let window = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?
         .on_navigation(move |url| nav_lease.begin_navigation(&nav_view, is_trusted_entry_url(url)))
         .on_web_resource_request(move |request, response| {
             apply_entry_response(
@@ -36,8 +44,11 @@ pub fn assemble_main_window(app: &tauri::App, lease: &Arc<DocumentLease>) -> tau
                 request.headers(),
                 response,
             );
-        })
-        .build()?;
+        });
+    if test_mode {
+        builder = builder.initialization_script(E2E_INIT_SCRIPT);
+    }
+    let window = builder.build()?;
     let destroy_lease = lease.clone();
     let destroy_view = view;
     window.on_window_event(move |event| {

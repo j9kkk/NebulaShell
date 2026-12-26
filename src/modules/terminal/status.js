@@ -240,7 +240,12 @@ export async function offerFpRetrust(session, info) {
     { title: '服务器指纹已变更', okText: '重新信任并重连', cancelText: '不信任（取消）', danger: true, defaultFocus: 'cancel' },
   );
   if (!ok) return;
-  await api('fingerprints:delete', { id: info.key });
+  try {
+    await api('fingerprints:delete', { id: info.key });
+  } catch (e) {
+    toast('删除指纹失败:' + (e?.message || '未知错误'), 'error');
+    return;
+  }
   // Reuse the same terminal, pane and tab; only transport is replaced.
   if (!session || state.sessions.get(session.sessionId) !== session) return;
   await reconnectSession(session.sessionId);

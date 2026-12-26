@@ -19,16 +19,20 @@ let timer = 0;
 let last = { issues: [], checked: 0, at: 0 };
 let runs = 0;
 
-const isOn = () => {
+export function isUiContractEnabled() {
   try {
-    // __NB_E2E__ 由测试桥注入(真身 NEBULA_TEST=1 时存在);nebula.testMode 在部分
-    // 构建里是 undefined,两个都要认,否则契约在真身里永远不装。
-    if (globalThis.__NB_E2E__ || globalThis.__NB_UI_CONTRACT__) return true;
-    if (window.nebula?.testMode) return true;
-    if (new URLSearchParams(location.search).has('ui-contract')) return true;
-    return localStorage.getItem('nb.uiContract') === '1';
+    const w = typeof window !== 'undefined' ? window : null;
+    // 测试模式注入的运行期标记受构建期开关门控，NEBULA_INCLUDE_E2E_PROBES=0 时整项被裁剪；
+    // __NB_UI_CONTRACT__ / ?ui-contract / localStorage['nb.uiContract']='1' 仍可供开发者主动开启自检。
+    if (globalThis.__NB_BUILD_E2E_PROBES__ !== false && (w?.__NB_E2E__ || globalThis.__NB_E2E__)) return true;
+    if (w?.__NB_UI_CONTRACT__ || globalThis.__NB_UI_CONTRACT__) return true;
+    if (w?.nebula?.testMode) return true;
+    const search = typeof location !== 'undefined' ? location.search : w?.location?.search;
+    if (search && new URLSearchParams(search).has('ui-contract')) return true;
+    const storage = typeof localStorage !== 'undefined' ? localStorage : w?.localStorage;
+    return storage?.getItem?.('nb.uiContract') === '1';
   } catch { return false; }
-};
+}
 
 const visible = (el) => !!el && el.getClientRects().length > 0 && !el.closest('.hidden');
 const rectOf = (el) => el.getBoundingClientRect();
@@ -212,7 +216,7 @@ function report(result) {
 
 /// 弹窗显隐、列表重绘、窗口尺寸变化后各跑一次(去抖),覆盖"改完就看到"的场景。
 export function installUiContract() {
-  if (installed || !isOn()) return false;
+  if (installed || !isUiContractEnabled()) return false;
   installed = true;
   const schedule = (scope) => {
     clearTimeout(timer);

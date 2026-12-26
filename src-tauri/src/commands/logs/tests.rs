@@ -449,3 +449,115 @@ async fn ailink_log_guard_keeps_terminal_recording_lifecycle_and_batch() {
     );
     assert!(h.state.logs.lock().unwrap().is_empty());
 }
+
+/// 统一录像错误回调（自动录像与手动录像共用）：
+/// 仅当 `state.logs[sid]` 仍指向本次录制文件时才发 `log:state` error 事件；
+/// 已被替换、已停止或 AppHandle 未托管 AppState 时均静默跳过，不覆盖新录制状态。
+#[test]
+fn log_error_callback_emits_only_for_matching_active_file() {
+    use super::log_error_callback;
+    use tauri::Manager;
+
+    let root = std::env::temp_dir().join(format!(
+        "nb-log-error-cb-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    let state = AppState::for_test(root.clone());
+    let file_a = log_dir.join("a.cast");
+    let file_b = log_dir.join("b.cast");
+    std::fs::write(&file_a, "{\"version\": 2}\n").unwrap();
+    std::fs::write(&file_b, "{\"version\": 2}\n").unwrap();
+    let entry_a = LogEntry::new(
+        file_a.clone(),
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file_a)
+            .unwrap(),
+        LogFormat::Cast,
+        true,
+        false,
+        false,
+        |_| {},
+    )
+    .unwrap();
+    let entry_b = LogEntry::new(
+        file_b.clone(),
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file_b)
+            .unwrap(),
+        LogFormat::Cast,
+        true,
+        false,
+        true,
+        |_| {},
+    )
+    .unwrap();
+
+    state
+        .logs
+        .lock()
+        .unwrap()
+        .insert("sid-1".into(), entry_a.clone());
+
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+        .handle()
+        .clone();
+    let events = log_state_events(&app);
+
+    let cb_a = log_error_callback(app.clone(), "sid-1".into(), file_a.clone(), "cast");
+
+    // 1. 当前条目匹配 file_a → 必须发出 error 事件
+    cb_a("磁盘已满".into());
+    {
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 1, "匹配的当前录制必须发射错误事件: {evs:?}");
+        assert_eq!(evs[0]["sessionId"], json!("sid-1"));
+        assert_eq!(evs[0]["file"], json!(file_a.to_string_lossy()));
+        assert_eq!(evs[0]["format"], json!("cast"));
+        assert_eq!(evs[0]["active"], json!(false));
+        assert_eq!(evs[0]["reason"], json!("error"));
+        assert_eq!(evs[0]["message"], json!("磁盘已满"));
+        assert_eq!(evs[0]["name"], json!("a.cast"));
+    }
+
+    // 2. 同一 sid 被新录制 file_b 替换后，旧回调不得再发错误事件
+    app.state::<AppState>()
+        .logs
+        .lock()
+        .unwrap()
+        .insert("sid-1".into(), entry_b.clone());
+    cb_a("过期错误".into());
+    assert_eq!(
+        events.lock().unwrap().len(),
+        1,
+        "被新录制替换后，旧文件回调不得覆盖当前录制状态"
+    );
+
+    // 3. 录制已停止摘表后，旧回调不得再发错误事件
+    app.state::<AppState>().logs.lock().unwrap().remove("sid-1");
+    cb_a("摘表后错误".into());
+    assert_eq!(
+        events.lock().unwrap().len(),
+        1,
+        "摘表后回调不得发射错误事件"
+    );
+
+    // 4. AppHandle 未托管 AppState 时不 panic、不发事件
+    let bare_app = mock_app();
+    let bare_events = log_state_events(&bare_app);
+    let bare_cb = log_error_callback(bare_app, "sid-1".into(), file_a.clone(), "cast");
+    bare_cb("no state".into());
+    assert!(bare_events.lock().unwrap().is_empty());
+
+    let _ = entry_a.stop("test cleanup");
+    let _ = entry_b.stop("test cleanup");
+    std::fs::remove_dir_all(&root).ok();
+}

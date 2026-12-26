@@ -67,12 +67,16 @@ export function renderFileBookmarks(pane) {
 export async function toggleBookmark(pane) {
   const s = paneSession(pane);
   if (!s || !pane?.cwd) return toast('请先连接并打开目录', 'error');
-  await loadBookmarks();
-  const marked = isBookmarked(pane);
-  await api(marked ? 'bookmarks:remove' : 'bookmarks:add', { hostId: s.host.id, path: pane.cwd });
-  await loadBookmarks(true);
-  refreshBookmarkButtons();
-  toast(marked ? '已取消收藏当前目录' : '已收藏当前目录', 'success');
+  try {
+    await loadBookmarks();
+    const marked = isBookmarked(pane);
+    await api(marked ? 'bookmarks:remove' : 'bookmarks:add', { hostId: s.host.id, path: pane.cwd });
+    await loadBookmarks(true);
+    refreshBookmarkButtons();
+    toast(marked ? '已取消收藏当前目录' : '已收藏当前目录', 'success');
+  } catch (e) {
+    toast('保存书签失败:' + (e?.message || '未知错误'), 'error');
+  }
 }
 
 /// ▾ 下拉(同步生成,读缓存):最多 15 个书签,当前目录打勾;之后是「全部书签」与「管理书签」。
@@ -168,8 +172,13 @@ function renderBookmarkManager() {
     pathEl.title = b.path;
     name.addEventListener('change', async () => {
       if (name.value.trim() === (b.name || '')) return;
-      await api('bookmarks:update', { hostId: s.host.id, path: b.path, name: name.value });
-      await afterBookmarkChange();
+      try {
+        await api('bookmarks:update', { hostId: s.host.id, path: b.path, name: name.value });
+        await afterBookmarkChange();
+      } catch (e) {
+        name.value = b.name || '';
+        toast('保存书签失败:' + (e?.message || '未知错误'), 'error');
+      }
     });
     name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); name.blur(); } });
     const up = row.querySelector('.bm-up');
@@ -185,16 +194,24 @@ function renderBookmarkManager() {
       const order = all.map((x) => x.path);
       const [moved] = order.splice(index, 1);
       order.splice(index + delta, 0, moved);
-      await api('bookmarks:reorder', { hostId: s.host.id, paths: order });
-      await afterBookmarkChange();
-      const rows = [...box.querySelectorAll('.bm-row')];
-      rows[index + delta]?.querySelector(delta < 0 ? '.bm-up:not(:disabled)' : '.bm-down:not(:disabled)')?.focus();
+      try {
+        await api('bookmarks:reorder', { hostId: s.host.id, paths: order });
+        await afterBookmarkChange();
+        const rows = [...box.querySelectorAll('.bm-row')];
+        rows[index + delta]?.querySelector(delta < 0 ? '.bm-up:not(:disabled)' : '.bm-down:not(:disabled)')?.focus();
+      } catch (e) {
+        toast('调整书签顺序失败:' + (e?.message || '未知错误'), 'error');
+      }
     };
     up.addEventListener('click', () => move(-1));
     down.addEventListener('click', () => move(1));
     row.querySelector('.bm-del').addEventListener('click', async () => {
-      await api('bookmarks:remove', { hostId: s.host.id, path: b.path });
-      await afterBookmarkChange();
+      try {
+        await api('bookmarks:remove', { hostId: s.host.id, path: b.path });
+        await afterBookmarkChange();
+      } catch (e) {
+        toast('删除书签失败:' + (e?.message || '未知错误'), 'error');
+      }
     });
     box.appendChild(row);
   }

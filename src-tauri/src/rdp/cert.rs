@@ -130,12 +130,7 @@ impl RdpService {
         prompt: bool,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
-        let stored = {
-            let data = self.store.data.lock().unwrap_or_else(|e| e.into_inner());
-            data["knownHosts"][summary.lookup_key.as_str()]
-                .as_str()
-                .map(String::from)
-        };
+        let stored = self.store.known_host_fingerprint(&summary.lookup_key);
 
         match tofu_verdict(stored.as_deref(), &summary.fingerprint) {
             TofuVerdict::Match => Ok(()),
@@ -146,8 +141,7 @@ impl RdpService {
             )),
             TofuVerdict::FirstSeen => {
                 if !prompt {
-                    self.record_certificate(&summary.lookup_key, &summary.fingerprint);
-                    return Ok(());
+                    return self.commit_first_seen_cert(app, session_id, summary);
                 }
 
                 let request_id = format!("{session_id}:{}", unix_millis());
@@ -197,19 +191,70 @@ impl RdpService {
                 if !accept {
                     return Err("用户未信任该远程桌面证书，连接已取消".to_string());
                 }
-                self.record_certificate(&summary.lookup_key, &summary.fingerprint);
-                Ok(())
+                // 用户确认返回后在 write_lock 内原子复核当前 knownHosts[key] 仍为空（或与本次一致），
+                // 防止确认等待期间并发连接已写入不同指纹被覆盖。
+                self.commit_first_seen_cert(app, session_id, summary)
             }
         }
     }
 
-    /// 落盘 TOFU 记录（首次信任）。
-    pub fn record_certificate(&self, lookup_key: &str, fingerprint: &str) {
-        {
-            let mut data = self.store.data.lock().unwrap_or_else(|e| e.into_inner());
-            data["knownHosts"][lookup_key] = json!(fingerprint);
+    fn commit_first_seen_cert<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        session_id: &str,
+        summary: &RdpCertSummary,
+    ) -> Result<(), String> {
+        match self.store.record_known_host_if_unchanged(
+            &summary.lookup_key,
+            None,
+            &summary.fingerprint,
+        ) {
+            crate::config::KnownHostRecord::Persisted => Ok(()),
+            crate::config::KnownHostRecord::SavedInMemoryOnly(e) => {
+                eprintln!(
+                    "[rdp] 保存证书指纹失败（已在本进程中信任，写盘失败，将稍后重试） host={}: {}",
+                    summary.lookup_key, e
+                );
+                let warning =
+                    format!("保存 RDP 证书指纹失败（已在本进程中信任，写盘失败，将稍后重试）: {e}");
+                emit_state(
+                    app,
+                    json!({
+                        "sessionId": session_id,
+                        "state": "cert-warning",
+                        "host": summary.lookup_key,
+                        "warning": warning,
+                    }),
+                );
+                Ok(())
+            }
+            crate::config::KnownHostRecord::Conflict { current } => Err(
+                fingerprint_mismatch_error(&summary.lookup_key, &current, &summary.fingerprint),
+            ),
         }
-        self.store.save().ok();
+    }
+
+    /// 落盘 TOFU 记录（首次信任，CAS 语义：仅在原记录为空或已相同时写入，绝不覆盖并发写入的不同指纹）。
+    /// 若写盘失败则保留进程内存信任、置脏待重试并返回 `Err`。
+    pub fn record_certificate(&self, lookup_key: &str, fingerprint: &str) -> Result<(), String> {
+        match self
+            .store
+            .record_known_host_if_unchanged(lookup_key, None, fingerprint)
+        {
+            crate::config::KnownHostRecord::Persisted => Ok(()),
+            crate::config::KnownHostRecord::SavedInMemoryOnly(e) => {
+                eprintln!(
+                    "[rdp] 保存证书指纹失败（已在本进程中信任，写盘失败，将稍后重试） host={}: {}",
+                    lookup_key, e
+                );
+                Err(format!(
+                    "保存 RDP 证书指纹失败（已在本进程中信任，写盘失败，将稍后重试）: {e}"
+                ))
+            }
+            crate::config::KnownHostRecord::Conflict { current } => Err(
+                fingerprint_mismatch_error(lookup_key, &current, fingerprint),
+            ),
+        }
     }
 }
 

@@ -5,11 +5,25 @@ use tokio::sync::RwLock as AsyncRwLock;
 use super::SshService;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type RemoteTargets = Arc<std::sync::Mutex<HashMap<String, (String, u32, String)>>>;
+pub type PendingRemoteForwards = Arc<AtomicUsize>;
+
+/// 远端端口转发启动在途守卫：在发起 `tcpip_forward` 前递增计数，
+/// 直至 `remote_targets` 完成登记或启动失败/取消后释放，防止服务端紧随成功应答
+/// 送来的首个回连被 `server_channel_open_forwarded_tcpip` 误判为孤儿监听而取消。
+pub struct PendingRemoteForwardGuard {
+    counter: PendingRemoteForwards,
+}
+
+impl Drop for PendingRemoteForwardGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// 传输层断连原因快照(机器码对齐前端 `DROP_REASON_TEXT` + 不含凭据的诊断详情)。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,8 +200,9 @@ pub struct SshHandler {
     pub password: String,
     pub store: Arc<crate::config::Store>,
     pub remote_targets: RemoteTargets,
-    pub remote_pump: Option<(String, u32)>, // 回连目的地缓存
-    pub fp_mismatch: FpMismatch,            // 指纹不匹配时回填,供上层给出可操作的恢复提示
+    pub pending_remote_forwards: PendingRemoteForwards, // 启动登记在途计数（避免误取消首包回连）
+    pub remote_pump: Option<(String, u32)>,             // 回连目的地缓存
+    pub fp_mismatch: FpMismatch, // 指纹不匹配时回填,供上层给出可操作的恢复提示
     pub disconnect_signal: Arc<DisconnectSignal>, // 传输断开原因与即时唤醒信号
 }
 
@@ -281,21 +296,32 @@ impl client::Handler for SshHandler {
         key: &russh::keys::key::PublicKey,
     ) -> Result<bool, Self::Error> {
         let fp = key.fingerprint(); // russh_keys::key::PublicKey 自带 SHA256 指纹(base64-nopad)
-        let known = {
-            let data = self.store.data.lock().unwrap();
-            data["knownHosts"][self.key.clone()]
-                .as_str()
-                .map(String::from)
-        };
+        let known = self.store.known_host_fingerprint(&self.key);
         match known {
-            None => {
-                {
-                    let mut data = self.store.data.lock().unwrap();
-                    data["knownHosts"][self.key.clone()] = json!(fp);
+            None => match self
+                .store
+                .record_known_host_if_unchanged(&self.key, None, &fp)
+            {
+                crate::config::KnownHostRecord::Persisted => Ok(true),
+                crate::config::KnownHostRecord::SavedInMemoryOnly(e) => {
+                    eprintln!(
+                        "[ssh] 保存主机指纹失败（已在本进程中信任，写盘失败，将稍后重试） host={}: {}",
+                        self.key, e
+                    );
+                    Ok(true)
                 }
-                self.store.save().ok();
-                Ok(true)
-            }
+                crate::config::KnownHostRecord::Conflict { current } => {
+                    // 并发首连期间已有另一条指纹先入库：仅摘要等价时放行，否则按指纹冲突拒绝
+                    if fp_matches(&current, &fp) {
+                        Ok(true)
+                    } else {
+                        if let Ok(mut m) = self.fp_mismatch.lock() {
+                            *m = Some((self.key.clone(), current, fp));
+                        }
+                        Ok(false)
+                    }
+                }
+            },
             Some(stored) => {
                 if stored == fp {
                     return Ok(true);
@@ -308,14 +334,31 @@ impl client::Handler for SshHandler {
                     }
                     return Ok(false); // 摘要真的不同:服务器换钥,拒绝连接
                 }
-                // 同一把密钥、仅编码不同(hex 遗留):升级为现行格式,自愈迁移数据,
-                // 之后走快速字符串比较,不再进兼容分支。
-                {
-                    let mut data = self.store.data.lock().unwrap();
-                    data["knownHosts"][self.key.clone()] = json!(fp);
+                // 同一把密钥、仅编码不同(hex 遗留):原子升级为现行格式,绝不覆盖并发写入的新指纹。
+                match self.store.record_known_host_if_unchanged(
+                    &self.key,
+                    Some(stored.as_str()),
+                    &fp,
+                ) {
+                    crate::config::KnownHostRecord::Persisted => Ok(true),
+                    crate::config::KnownHostRecord::SavedInMemoryOnly(e) => {
+                        eprintln!(
+                            "[ssh] 升级主机指纹格式落盘失败（已在本进程中信任，写盘失败，将稍后重试） host={}: {}",
+                            self.key, e
+                        );
+                        Ok(true)
+                    }
+                    crate::config::KnownHostRecord::Conflict { current } => {
+                        if fp_matches(&current, &fp) {
+                            Ok(true)
+                        } else {
+                            if let Ok(mut m) = self.fp_mismatch.lock() {
+                                *m = Some((self.key.clone(), current, fp));
+                            }
+                            Ok(false)
+                        }
+                    }
                 }
-                self.store.save().ok();
-                Ok(true)
             }
         }
     }
@@ -338,9 +381,13 @@ impl client::Handler for SshHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
-        _session: &mut client::Session,
+        session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let key = format!("{}:{}", connected_address, connected_port);
+        // 必须在查 remote_targets 之前读取在途计数（与 forward.rs 的 fetch_add -> insert -> fetch_sub 配对）：
+        // 若此处 target 为 None 且 pending_before == 0，由于 insert 严格先于 fetch_sub，
+        // 可彻底排除“服务端刚接受 tcpip_forward、客户端尚未写入 remote_targets”的竞态。
+        let pending_before = self.pending_remote_forwards.load(Ordering::SeqCst);
         let target = self.remote_targets.lock().unwrap().get(&key).cloned();
         match target {
             Some((dest_host, dest_port, rule_id)) => {
@@ -387,7 +434,24 @@ impl client::Handler for SshHandler {
                 });
                 Ok(())
             }
-            None => Err(HandlerError::Msg(format!("未注册的远程转发目标: {}", key))),
+            None if pending_before > 0 => {
+                // 有远端转发正在启动登记途中：绝不误调用 cancel_tcpip_forward 破坏有效监听，
+                // 仅通过 session.close 直接非阻塞关闭该过早到达的子通道（避免在回调内 await channel.close 死锁）。
+                eprintln!(
+                    "[ssh] 远端转发尚在登记途中，仅关闭过早到达的回连通道（不取消监听）: {}",
+                    key
+                );
+                session.close(channel.id());
+                Ok(())
+            }
+            None => {
+                // 未注册/已超时的孤立远端转发（例如 port=0 超出宽限期后才绑定成功）：
+                // 主动发 cancel-tcpip-forward 回收远端监听并直接非阻塞关闭子通道，不中断主 SSH 会话。
+                eprintln!("[ssh] 收到未注册的远端转发回连，主动取消远端监听: {}", key);
+                session.cancel_tcpip_forward(None, connected_address, connected_port);
+                session.close(channel.id());
+                Ok(())
+            }
         }
     }
 
@@ -471,26 +535,61 @@ pub(super) fn channel_open_error(err: &russh::Error) -> String {
 
 /// A remote registration owns the exact transport that accepted it. Session IDs
 /// can be reused before asynchronous stop cleanup gets a chance to run.
+/// 若未显式调用 `cancel().await` 即被 drop（例如 `oneshot::send` 成功后调用方在消费前被取消），
+/// `Drop` 会在当前 tokio runtime 内异步补发 `cancel_tcpip_forward` 兜底回收，杜绝孤立远端监听泄漏。
 pub struct RemoteForward {
     handle: Arc<AsyncRwLock<Handle<SshHandler>>>,
     bind_host: String,
     bound_port: u32,
+    cancelled: bool,
 }
 impl RemoteForward {
-    pub async fn cancel(self) {
+    pub async fn cancel(mut self) {
+        self.cancelled = true;
+        Self::send_cancel(self.handle.clone(), self.bind_host.clone(), self.bound_port).await;
+    }
+
+    async fn send_cancel(
+        handle: Arc<AsyncRwLock<Handle<SshHandler>>>,
+        bind_host: String,
+        bound_port: u32,
+    ) {
         // 读锁即可发 cancel_tcpip_forward(&self);两段都要有界,否则关闭路径会
         // 排在一条卡住的转发请求后面。
-        let Ok(handle) = tokio::time::timeout(super::HANDLE_LOCK_WAIT, self.handle.read()).await
-        else {
+        let Ok(handle) = tokio::time::timeout(super::HANDLE_LOCK_WAIT, handle.read()).await else {
             return;
         };
         let _ = tokio::time::timeout(
             super::FORWARD_REQUEST_TIMEOUT,
-            handle.cancel_tcpip_forward(&self.bind_host, self.bound_port),
+            handle.cancel_tcpip_forward(&bind_host, bound_port),
         )
         .await;
     }
 }
+impl Drop for RemoteForward {
+    fn drop(&mut self) {
+        if self.cancelled {
+            return;
+        }
+        self.cancelled = true;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let handle = self.handle.clone();
+            let bind_host = self.bind_host.clone();
+            let bound_port = self.bound_port;
+            rt.spawn(async move {
+                Self::send_cancel(handle, bind_host, bound_port).await;
+            });
+        }
+    }
+}
+
+/// 远端转发迟到回收的后台最大宽限期：客户端超时后后台任务最多再等待有界宽限期接收迟到应答；
+/// 若对端永不回包，到期立即释放 SSH 句柄写锁，避免永久阻塞同一连接的后续操作。
+const LATE_FORWARD_GRACE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+const LATE_FORWARD_GRACE_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+/// 固定端口在后台宽限期满后、释放 `&mut Handle` 写锁前原地发起 `cancel_tcpip_forward` 的短超时上限：
+/// 既保证取消包在写锁释放前严格排入发送队列（先于任何排队中的同端口重试），又不会因对端无响应而长久占锁。
+const FIXED_PORT_GRACE_CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl SshService {
     pub async fn direct_tcpip(
@@ -536,42 +635,104 @@ impl SshService {
         session_id: &str,
         bind_host: &str,
         bind_port: u32,
-    ) -> Result<(u32, RemoteForward), String> {
-        let handle = {
+    ) -> Result<(u32, RemoteForward, PendingRemoteForwardGuard), String> {
+        self.remote_forward_listen_with_timeout(
+            session_id,
+            bind_host,
+            bind_port,
+            super::FORWARD_REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// 发起 SSH 远端端口转发监听，支持显式超时预算。
+    /// 在同一次 `sessions` 锁内原子取出该会话的 `handle` 与独立 `pending_remote_forwards` 计数器并
+    /// 立即创建 RAII 守卫返回给调用方（由调用方持有至 `remote_targets` 登记完成或失败回收后释放），
+    /// 确保即使期间同 `session_id` 重连换代，守卫与 `RemoteForward` 也严格绑定到同一个连接实例。
+    /// 请求在后台可观察任务中执行：若调用方超时或被取消导致 oneshot 接收端已释放，
+    /// 后台任务收到对端迟到的成功应答（含 port=0 动态分配端口）后会立刻调用
+    /// `cancel_tcpip_forward` 回收远端监听，杜绝孤立远端端口。
+    pub async fn remote_forward_listen_with_timeout(
+        &self,
+        session_id: &str,
+        bind_host: &str,
+        bind_port: u32,
+        timeout: std::time::Duration,
+    ) -> Result<(u32, RemoteForward, PendingRemoteForwardGuard), String> {
+        let (handle, pending_guard) = {
             let sessions = self.sessions.lock().await;
-            sessions
-                .get(session_id)
-                .ok_or("会话不存在或已断开")?
-                .handle
-                .clone()
-        };
-        // `tcpip_forward` 需要 `&mut Handle`:唯一走写锁的地方,必须有界。
-        let allocated_port = {
-            let mut h = tokio::time::timeout(super::HANDLE_LOCK_WAIT, handle.write())
-                .await
-                .map_err(|_| "开始远端转发超时".to_string())?;
-            tokio::time::timeout(
-                super::FORWARD_REQUEST_TIMEOUT,
-                h.tcpip_forward(bind_host, bind_port),
+            let session = sessions.get(session_id).ok_or("会话不存在或已断开")?;
+            let counter = session.pending_remote_forwards.clone();
+            counter.fetch_add(1, Ordering::SeqCst);
+            (
+                session.handle.clone(),
+                PendingRemoteForwardGuard { counter },
             )
-            .await
-            .map_err(|_| "开始远端转发超时".to_string())?
-            .map_err(|e| e.to_string())?
         };
-        // SSH replies include an allocated port only for a port-0 request;
-        // russh returns 0 on successful fixed-port registrations.
-        let bound_port = if bind_port == 0 {
-            allocated_port
-        } else {
-            bind_port
-        };
-        Ok((
-            bound_port,
-            RemoteForward {
-                handle,
-                bind_host: bind_host.to_string(),
-                bound_port,
-            },
-        ))
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(u32, RemoteForward), String>>();
+        let bg_handle = handle.clone();
+        let bg_host = bind_host.to_string();
+        let bg_wait =
+            timeout.saturating_add(timeout.clamp(LATE_FORWARD_GRACE_MIN, LATE_FORWARD_GRACE_MAX));
+        tokio::spawn(async move {
+            let res: Result<(u32, RemoteForward), String> = async {
+                // `russh 0.46` 的 `Handle::tcpip_forward` 硬性要求 `&mut self`（sender 私有），
+                // 因此必须持有写锁并施加有界宽限 `bg_wait`，防止对端永不回包无限期占锁；
+                // 写锁在离开本块时释放，确保后续 `cancel()` 读锁绝不自死锁。
+                let mut h = tokio::time::timeout(super::HANDLE_LOCK_WAIT, bg_handle.write())
+                    .await
+                    .map_err(|_| "开始远端转发超时".to_string())?;
+                let allocated_port =
+                    match tokio::time::timeout(bg_wait, h.tcpip_forward(&bg_host, bind_port)).await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => return Err(e.to_string()),
+                        Err(_) => {
+                            // 宽限期满仍未收到应答且属于固定端口（port > 0）：
+                            // 趁仍持有同一个 `&mut Handle` 写锁直接执行短超时 `cancel_tcpip_forward`，
+                            // 之后再释放写锁；这样任何排队等待写锁的同端口重试必然排在旧取消之后发出，
+                            // 绝不会被旧请求的延迟清理误杀。
+                            if bind_port > 0 {
+                                let _ = tokio::time::timeout(
+                                    FIXED_PORT_GRACE_CANCEL_TIMEOUT,
+                                    h.cancel_tcpip_forward(&bg_host, bind_port),
+                                )
+                                .await;
+                            }
+                            return Err("开始远端转发超时".to_string());
+                        }
+                    };
+                // SSH replies include an allocated port only for a port-0 request;
+                // russh returns 0 on successful fixed-port registrations.
+                let bound_port = if bind_port == 0 {
+                    allocated_port
+                } else {
+                    bind_port
+                };
+                Ok((
+                    bound_port,
+                    RemoteForward {
+                        handle: bg_handle.clone(),
+                        bind_host: bg_host.clone(),
+                        bound_port,
+                        cancelled: false,
+                    },
+                ))
+            }
+            .await;
+            // 若调用方已提前 drop rx（超时/取消），显式立即回收；若 tx.send 成功但 rx 随后在消费前被 drop，
+            // RemoteForward::drop 也会在 tokio runtime 内自动补发 cancel_tcpip_forward 兜底回收。
+            if let Err(Ok((_, late_forward))) = tx.send(res) {
+                late_forward.cancel().await;
+            }
+        });
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok((bound_port, remote_forward)))) => {
+                Ok((bound_port, remote_forward, pending_guard))
+            }
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("开始远端转发任务异常终止".to_string()),
+            Err(_) => Err("开始远端转发超时".to_string()),
+        }
     }
 }

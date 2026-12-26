@@ -25,11 +25,34 @@ fn text(value: &Value) -> String {
 fn cloud(account: &str, region: &str) -> Value {
     json!({"accountId":account,"provider":"cvm","region":region,"instanceId":"ins-same","os":"Linux"})
 }
+fn seed_cloud_accounts(store: &Store, ids: &[&str]) {
+    store
+        .commit(|data| {
+            let arr = data["settings"]["cloudAccounts"]
+                .as_array_mut()
+                .ok_or("云账号存储损坏")?;
+            for id in ids {
+                if !arr.iter().any(|a| a["id"].as_str() == Some(*id)) {
+                    arr.push(json!({
+                        "id": id,
+                        "label": id,
+                        "vendor": "tencent",
+                        "keyId": format!("AKID-{id}"),
+                        "secretEnc": "",
+                        "endpoint": "",
+                    }));
+                }
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+}
 
 #[test]
 fn cloud_refresh_preserves_user_fields_and_credentials_but_refreshes_metadata() {
     let f = Fixture::new();
     let s = &f.0;
+    seed_cloud_accounts(s, &["a"]);
     let jump = s.save_host(&json!({"host":"jump.test"})).unwrap();
     let original = s
         .save_host(&json!({"host":"192.0.2.1","name":"discovered","cloud":cloud("a","r1")}))
@@ -66,6 +89,7 @@ fn cloud_refresh_preserves_user_fields_and_credentials_but_refreshes_metadata() 
 fn cloud_identity_is_account_region_and_service_scoped_with_safe_legacy_upgrade() {
     let f = Fixture::new();
     let s = &f.0;
+    seed_cloud_accounts(s, &["a", "b"]);
     for (account, region) in [("a", "r1"), ("b", "r1"), ("a", "r2")] {
         s.save_host(&json!({"host":"192.0.2.1","cloud":cloud(account,region)}))
             .unwrap();
@@ -75,6 +99,7 @@ fn cloud_identity_is_account_region_and_service_scoped_with_safe_legacy_upgrade(
         .save_host(&json!({"host":"192.0.2.2","cloud":{"provider":"cvm","instanceId":"ins-same"}}))
         .is_err());
     let legacy = Fixture::new();
+    seed_cloud_accounts(&legacy.0, &["a"]);
     let first = legacy
         .0
         .save_host(&json!({"host":"old.test","cloud":{"provider":"cvm","instanceId":"ins-same"}}))
@@ -91,6 +116,7 @@ fn cloud_identity_is_account_region_and_service_scoped_with_safe_legacy_upgrade(
 fn v3_full_roundtrip_remaps_forward_references_and_keeps_per_id_credentials() {
     let source = Fixture::new();
     let s = &source.0;
+    seed_cloud_accounts(s, &["a"]);
     let jump = s
         .save_host(&json!({"host":"shared.test","name":"jump","password":"jump-secret"}))
         .unwrap();
@@ -267,6 +293,7 @@ fn v1_and_v2_duplicate_imports_fill_missing_credentials_without_overwrite() {
 #[test]
 fn repeat_import_into_local_duplicate_remembers_source_after_user_changes_login() {
     let source = Fixture::new();
+    seed_cloud_accounts(&source.0, &["a"]);
     source
         .0
         .save_host(&json!({"host":"local.test","password":"imported","cloud":cloud("a","r1")}))

@@ -1011,3 +1011,55 @@ test('SFTP 大目录:DocumentFragment 分批挂载 + Set 选区 O(1) + 事件委
   });
   assert.equal(h.ctxMenus.length, 1, '容器级 contextmenu 委托打开右键菜单');
 });
+
+test('viewDirSize: backend error resets pending cell, does not cache, and shows error toast', async () => {
+  const dir = { name: 'secret', dir: true, size: 0, mtime: 1, mode: 0o040700, perms: 'drwx------' };
+  const h = await harness('sftp', { invoke: async (channel) => {
+    if (channel === 'sftp:list') return { path: '/d', entries: [dir] };
+    if (channel === 'sftp:statMeta') return { entries: [] };
+    if (channel === 'sftp:dirSize') throw new Error('du: permission denied');
+    return [];
+  } });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d' });
+  await h.module.loadFileDir(pane, '/d');
+  const row = pane.el.querySelector('.file-list').children.find((c) => c.dataset.name === 'secret');
+
+  const res = await h.module.viewDirSize(dir, pane);
+  assert.equal(res, null);
+  assert.equal(row.querySelector('.f-size').textContent, '', '失败后应清空 计算中…');
+  assert.equal(pane.dirSizes.size, 0, '失败结果不得写入缓存');
+  assert.equal(pane.dirSizePending.size, 0, '失败后应释放 pending 状态允许重试');
+  assert.equal(h.toasts.some(([, kind]) => kind === 'success'), false, '失败不得弹成功 toast');
+  assert.ok(h.toasts.some(([msg, kind]) => kind === 'error' && msg.includes('du: permission denied')));
+});
+
+test('removeEntry: recursive directory delete error reports failure toast and never reports success', async () => {
+  let listCalls = 0;
+  const dir = { name: 'locked-dir', dir: true, size: 0, mtime: 1, mode: 0o040755, perms: 'drwxr-xr-x' };
+  const okFile = { name: 'ok.txt', dir: false, size: 5, mtime: 1, mode: 0o100644, perms: '-rw-r--r--' };
+  const h = await harness('sftp', { invoke: async (channel, payload) => {
+    if (channel === 'sftp:list') { listCalls += 1; return { path: '/d', entries: [dir, okFile] }; }
+    if (channel === 'sftp:statMeta') return { entries: [] };
+    if (channel === 'sftp:remove') {
+      if (payload.path === '/d/locked-dir') throw new Error('remove_dir /d/locked-dir: permission denied');
+      return { ok: true };
+    }
+    return [];
+  } });
+  h.connect('a', '/d');
+  const pane = h.mkPane('a', { cwd: '/d', entries: [dir, okFile] });
+
+  // 单目录递归删除失败（如内容删完但 remove_dir 被拒）：必须报 error，绝不报 success
+  await h.module.removeEntry(dir, pane);
+  assert.equal(h.toasts.some(([, kind]) => kind === 'success'), false, '目录删除失败不得报成功');
+  assert.ok(h.toasts.some(([msg, kind]) => kind === 'error' && msg.includes('locked-dir') && msg.includes('permission denied')));
+  assert.equal(listCalls, 1, '删除结束后应刷新目录呈现真实远端状态');
+
+  // 批量删除部分成功部分失败：以 error 提示同时汇报成功数与失败数
+  h.toasts.length = 0;
+  pane.selectedNames = ['ok.txt', 'locked-dir'];
+  await h.module.removeEntry(null, pane);
+  assert.equal(h.toasts.some(([, kind]) => kind === 'success'), false, '部分失败不得报纯成功');
+  assert.ok(h.toasts.some(([msg, kind]) => kind === 'error' && msg.includes('已删除 1 项') && msg.includes('删除失败(1)') && msg.includes('locked-dir')));
+});

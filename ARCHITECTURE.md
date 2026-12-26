@@ -4,35 +4,34 @@
 > 「依赖方向 / 循环依赖 / 拆分边界 / 契约」为准，拆分完成后同步更新，不留过期路径。
 
 NebulaShell 是一个 Tauri 2 桌面客户端（Rust 后端 + 原生 ES Module 前端，Tauri
-WebView；macOS / Linux / Windows）。所有终端字节、SFTP 与端口转发流量走 Rust 侧
-russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` 与后端交互。
+WebView；macOS / Linux / Windows）。SSH、SFTP、端口转发与跨主机文件传输的协议解析及网络传输均在 Rust 侧执行（大文件传输与跨主机流式中继不经过 JS）；交互式终端输入通过业务通道 `ssh:write` 发送、终端输出由 Rust 数据泵经 Tauri 事件 `ssh:data` 推送到前端（经 `terminal/stream.js` 微任务合批后写入 xterm），远程文件在线编辑文本内容通过业务 IPC（`sftp:readText` / `sftp:writeText`）读写，RDP/VNC 画面走二进制 Channel。Tauri 共注册 5 个 command：统一业务 IPC 入口 `nebula_invoke` 以及 4 个窗口/外观/测试专用命令（`nebula_test_result`、`nebula_test_pin_window`、`nebula_set_appearance`、`nebula_bring_all_windows_to_front`）。
 
 ## 1. 目录与职责
 
 | 路径 | 职责 |
 |---|---|
 | `src/index.html`、`src/style.css` | 静态页面壳与全局样式（焦点环/边框/圆角/主题 token 的全局规则所在）；`style.css` 为 46 行 `@import` 入口，43 个域 partial 在 `src/styles/*.css`（单测 `readAllCss` 按入口顺序拼接） |
-| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / file-transfer / remote-editor / rdp / desktop-pipeline / ai* / hosts / snippets / keymap / theme 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` / `terminal.js` / `sftp.js` / `file-transfer.js` / `remote-editor.js` / `rdp.js` / `ai-agent-ui.js` / `ai-agent-run.js` / `ai-composer.js` / `ai-links.js` / `ai.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/`、`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai-links/`、`ai/` 子目录） |
-| `src/shared/*.js` | 前后端无耦合的纯函数库（format、ai-scope、ai-thread-store、import-plan、menu-spec、snippet-vars、host-util 等），可被前端模块与单测直接 import |
-| `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册唯一的 IPC command `nebula_invoke` |
+| `src/app.js`、`src/modules/*.js` | 前端功能模块：terminal / sftp / file-transfer / remote-editor / rdp / desktop-pipeline / ai* / hosts / snippets / keymap / theme / cast-player 等；`entry.js` 为薄装配门面（实现在 `entry/`）、`core.js` / `monitor.js` / `settings.js` / `hosts.js` / `transfer.js` / `terminal.js` / `sftp.js` / `file-transfer.js` / `remote-editor.js` / `rdp.js` / `cast-player.js` / `ai-agent-ui.js` / `ai-agent-run.js` / `ai-composer.js` / `ai-links.js` / `ai.js` 为薄门面（实现分别在 `core/`、`monitor/`、`settings/`、`hosts/`、`transfer/`、`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`cast-player/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai-links/`、`ai/` 子目录） |
+| `src/shared/*.js` | 以无 DOM / 无副作用的纯计算工具为主（`format`、`ai-scope`、`ai-thread-store`、`import-plan`、`menu-spec`、`snippet-vars`、`host-util`、`settings-merge`、`sftp-error` 等，可被前端模块与 Node 单测直接 import），另含少量浏览器 DOM 辅助工具（如 `scroll-fade.js`、`drag.js`） |
+| `src-tauri/src/main.rs`、`lib.rs` | 进程入口：`lib.rs` 声明模块、`run()` 装配 Tauri Builder / 窗口 / 托盘 / bridge，并注册 5 个 Tauri command：统一业务 IPC 入口 `nebula_invoke` 与 4 个窗口/外观/测试专用命令（`nebula_test_result`、`nebula_test_pin_window`、`nebula_set_appearance`、`nebula_bring_all_windows_to_front`） |
 | `src-tauri/src/events.rs` | 事件发射原语：`emit_evt`（事件名 `:` 归一为 `__`；`EventSink` 类型擦除出口），非 AI 模块唯一事件依赖 |
 | `src-tauri/src/state.rs` | 共享状态底座：`AppState`、连接生命周期原语（`ConnectionLifecycle` / `RequestRegistration` / `AbortRegistry`）、连接生命周期注册表、会话日志记录桥接（`record_session_*` / 日志目录解析）与 AI 工具取消表 |
 | `src-tauri/src/session_meta.rs` | 会话元数据与远端路径纯工具：`Endpoint` / `label_of` / `host_summary_of`、`is_windows_drive_path` / `normalize_sftp_path`（原 `transfer.rs` / `sftp/` re-export 兼容） |
-| `src-tauri/src/commands/` | IPC 统一分发目录（Batch 2B-1 由单文件拆出）：`mod.rs` 仅做前缀路由 + 公开入口（`nebula_invoke` / `nebula_invoke_generic<R>`）与信封助手；领域子模块 `app.rs`（`app/clipboard/local/dialog/plugins/settings`）、`hosts.rs`（`hosts/bookmarks/history/fingerprints` + 导入导出数据层）、`ssh.rs`（`ssh/session:endpoint/forward/forwards/batch`）、`sftp.rs`（`sftp/transfer`）、`remote_desktop.rs`（`rdp/vnc`）、`logs.rs`（`log/sessionLog` + 录制桥接辅助）、`ai.rs`（`ai/cloud/updater` + `ai_data_invoke`）、`tests.rs`（迁出的内联单测）；`AppState` 等仍在此 `pub use` 兼容既有路径 |
-| `src-tauri/src/config/` | 配置与主机库（`Store`，Batch 2B-2 由单文件 `config.rs` 拆出）：`mod.rs` 负责 `Store` 定义、默认值、`load`/`save`/`flush_*` 与 Batch 0C 异步快照原子落盘/备份清理及公共导出；`crypto.rs`（本机 AES 与导出 scrypt/内置密钥）、`history.rs`（命令历史清洗与 CRUD）、`bookmarks.rs`（SFTP 书签 CRUD）、`hosts.rs`（主机 CRUD/批量/字段归一化/merge；调用 `mod.rs` 跳板图校验）、`export.rs`（主机导出）、`import.rs` + `import_apply.rs` + `import_match.rs`（导出解析/预览 diff/导入落盘/匹配索引）、`settings.rs`（设置/云账号/主题/快捷键清洗）、`tests.rs`（迁出的内联单测）；`crate::config::*` 对外签名不变 |
+| `src-tauri/src/commands/` | IPC 统一分发目录（Batch 2B-1 由单文件拆出，阶段 4 进一步拆细强类型解析与会话编排）：`mod.rs` 负责前缀路由 + 公开入口（`nebula_invoke` / `nebula_invoke_generic<R>`）、`parse_payload<T>` 反序列化助手与信封助手；领域子模块 `app.rs`（`app/clipboard/local/dialog/plugins/settings`）、`hosts.rs`（`hosts/bookmarks/history/fingerprints` + 导入导出数据层）、`ssh/`（`mod.rs` 薄 IPC 路由 + `session_lifecycle.rs` 连接后置激活/断开协调 + `batch.rs` 批量执行与导出）、`sftp/`（`mod.rs` 路由 + `requests.rs` 强类型请求 + `ops.rs` 自愈操作封装）、`remote_desktop.rs`（`rdp/vnc`）、`logs.rs`（`log/sessionLog` + 录制桥接辅助）、`ai.rs`（`ai/cloud/updater` + `ai_data_invoke`）、`tests.rs`（迁出的内联单测）；`AppState` 等仍在此 `pub use` 兼容既有路径 |
+| `src-tauri/src/config/` | 配置与主机库（`Store`，Batch 2B-2 由单文件 `config.rs` 拆出，阶段 4 收紧 `Store.data` 可见性为 `pub(in crate::config)`）：`mod.rs` 负责 `Store` 定义、默认值、`load`/`save`/`flush_*` 与 Batch 0C 异步快照原子落盘/备份清理及公共导出；`domain.rs`（转发规则/指纹/日志/AI/升级跳过版本等领域方法，统一经 `Store::commit` 串行事务提交）；`crypto.rs`（本机 AES 与导出 scrypt/内置密钥）、`history.rs`（命令历史清洗与 CRUD）、`bookmarks.rs`（SFTP 书签 CRUD）、`hosts.rs`（主机 CRUD/批量/字段归一化/merge；调用 `mod.rs` 跳板图校验）、`export.rs`（主机导出）、`import.rs` + `import_apply.rs` + `import_match.rs`（导出解析/预览 diff/导入落盘/匹配索引）、`settings.rs`（设置/云账号/主题/快捷键清洗）、`tests.rs`（迁出的内联单测）；`crate::config::*` 对外签名不变 |
 | `src-tauri/src/ssh/` | SSH 会话生命周期（Batch 2C-1 由单文件 `ssh.rs` 拆出）：`mod.rs` 负责 `SshService` 定义、对外公开门面与 `pub` 类型转发导出（`crate::ssh::*` 外部签名不变）；`handler.rs`（`SshHandler`、TOFU 指纹确认、连接错误归一、通道拒绝诊断、`RemoteForward` 远端端口转发回调）；`session.rs`（`Session` / `SessionKind` / `PendingGuard` / 代次 epoch、断开回收与 shell 通道热路径）；`connect.rs`（连接建立、认证、跳板链、直连隧道与 shell 输出泵）；`exec.rs`（`exec` / `ExecChannel` / `BoundedOutput`、UTF-8 流式截断与通道超时收口）；`sftp_pool.rs`（SFTP 通道缓存、协商去重与失效清理）；`probe.rs`（`PingChannel`、配额让路降级、延迟探活与 cwd 探测）；`tests.rs`（lifecycle_tests）与 `tests_probe.rs` + `tests_probe/{fixtures,kind_tests,probe_tests,quota_tests}.rs`（迁出的原尾部 session_kind_tests 内联单测）；每个生产子文件 ≤ 600 行，子模块仅单向依赖基础层（`config` / `events` / `session_meta` / `state`），不反向依赖 `commands` / `transfer` / `sftp`；`RemoteTargets` 保存 R 转发注册表 |
 | `src-tauri/src/sftp/` | SFTP 文件操作（Batch 2C-2 由单文件 `sftp.rs` 拆出）：`mod.rs` 负责基础 CRUD（`list`/`mkdir`/`rename`/`remove`/`chmod`）、`parent_sftp_path` 与公开门面导出（`pub use crate::session_meta::{normalize_sftp_path, is_windows_drive_path}` 兼容导出，`crate::sftp::*` 外部签名不变）；`meta.rs`（权限格式化、`stat_meta`/`dir_size` 远端命令构造与输出解析、Windows 盘符探测）；`transfer.rs`（`upload`/`upload_with_policy`、`download` 含 ≥8 MiB 并发分段下载与 `remote.seek(start)`、`ProgressThrottle`）；`download_tree.rs`（`download_tree`/`download_one` 递归目录下载与 `.nbpart` 原子发布，由 `transfer.rs` 超 600 行拆出）；`editor.rs`（在线编辑 `read_text`/`write_text`、二进制探测、EOL 保留与 SHA-256 冲突检测）；`local_open.rs`（`open_remote`/`reveal`/系统程序打开、本机临时打开文件清洗与回收）；`tests.rs`（原 5 处内联测试块）；每个生产子文件 ≤ 600 行，子模块仅向下依赖 `ssh`/`session_meta`/`events`，彼此无循环依赖 |
 | `src-tauri/src/transfer/` | 远端到远端流式中继（跨主机复制，Batch 2C-3 由单文件 `transfer.rs` 拆出）：`mod.rs` 负责 `TransferManager` 任务提交/取消/并发信号量、`classify`/`join_remote`/`parent_of`/`free_name`/`alloc_part` 路径与临时文件助手及公开门面（`pub use crate::session_meta::{host_summary_of, label_of, Endpoint}` 兼容导出）；`task.rs`（`Task`/`Counts`/`TaskState`、状态跃迁、终态不可逆守卫与快照构建、计数写入）；`engine.rs`（`copy_top`/`copy_dir`/`copy_file`、冲突决策、有界并发管道 `stream_copy`/`stream_pipe`：8 槽 × 64KB mpsc 双端并发 + 取消检查 + 按阈值/间隔批量落账进度）；`ledger.rs`（`.nbpart-*` 台账：短锁快照 + pid+seq 唯一临时文件 + `tokio::task::spawn_blocking` 原子落盘、断连清理）；`tests.rs`（迁出原内联单测 + 台账并发落盘与管道拷贝/取消单测）；每个生产子文件 ≤ 600 行 |
 | `src-tauri/src/forward.rs` | 端口转发：L（本地监听 → `direct-tcpip`）、D（SOCKS5 → `direct_tcpip`）、R（`tcpip-forward` + `remote_targets`），运行态与事件；每条规则用 `ConnTracker` 追踪已建立的转发连接任务，`stop`/`stop_by_session` 取消连接并关闭既有 TCP；`pump` 用 `tokio::join!` 等双向半关闭写完再收尾 |
 | `src-tauri/src/session_log/` | 会话录像/日志目录模块（Batch 2D-2 由单文件 `session_log.rs` 拆出）：`mod.rs` 负责 `LogEntry`、`LogFormat`、文件名清洗与安全建档（`sanitize_label` / `next_log_file*` / `open_log_file*` / `friendly_io_error`）及对外门面（`pub use cast::*`，`crate::session_log::*` 公开路径 100% 兼容）；`text_fmt.rs`（`RawFilter`、`TextFormatter`、CSI/OSC 状态机与超长内联图片占位）；`cast.rs`（`CastWriter` asciicast v2 写入、`scan_cast_dir`/`peek_cast`/`read_cast`/`sanitize_cast_name`/`cast_in_log_dir`/`rename_cast`/`delete_cast` 与目录越界校验）；`worker.rs`（后台日志写线程 `Worker::new`/`spawn` 与刷盘循环、`human_size`）；`tests.rs` + `tests_cast.rs`（迁出原 ~830 行内联单测，断言零修改）；每个生产子文件 ≤ 600 行 |
 | `src-tauri/src/rdp/` + `rdp_clipboard/`、`src-tauri/src/vnc/`、`src-tauri/src/remote_frame.rs` | RDP / VNC 目录模块（Batch 2D-1 由单文件 `rdp.rs` / `vnc.rs` 拆出）：`rdp/{mod,cert,settings,input,frame_out,session,session_io}.rs`（门面/LocalRuntime、证书 TOFU、主机设置与客户端配置、输入映射与错误分类、帧输出与脏矩形合帧、握手与帧泵、Deactivation-Reactivation 与剪贴板结账）；`vnc/{mod,protocol,framebuffer,input,session}.rs`（`VncService` 与会话主循环/空闲退避、协议认证与连接器、RGB24 离屏帧缓冲与脏瓦片、输入映射、连接建立）；`rdp_clipboard.rs` 的 `pbpaste`/`pbcopy` 轮询与读写仅编译在 macOS（非 macOS 为 noop 句柄与空读写）；每个生产子文件 ≤ 600 行 |
-| `src-tauri/src/ai.rs`、`ai_wire.rs`、`ai_tools/`、`ai_exec_guard/`、`ai_threads.rs` | AI 助手：流式对话编排、工具协议、主机工具执行（runScope 守卫）、命令执行许可判定（词法/规则/网络/脱敏/预览）、会话线程存储。Batch 2D-3 拆出：`ai_tools/{mod,audit,edit_handler,cmd_builders,exec_handler,edit,files,hostinfo,run}.rs`（门面/范围校验与 `tool_exec`、异步审计、edit/rollback 桥接、命令构造、ExecPolicy/预览/exec；`edit_tests.rs`、`hostinfo_tests.rs`、`tests.rs` 为测试文件；`hostinfo::clear_session_cache` 在 SSH 断连/重连回收时清理两张全局缓存）；`ai_exec_guard/rules/{mod,destructive,git,containers}.rs` 与 `rules_write.rs`/`rules_interp.rs`/`rules_disconnect.rs`/`rules_net.rs`（`rules_net` 保留 `in_exec_dir`/`sensitive_write_location`/`B_*` 兼容导出）；`ai.rs` 内联测试迁至 `ai_test.rs`；本次拆出的 `ai_tools/` 与 `ai_exec_guard/` 生产子文件均 ≤ 600 行，全后端生产 `.rs` 均 ≤ 800 行（未触及的 `ai.rs`、`grant.rs` 各 765 / 771 行）。**Batch 2 后端模块化至此清零全部 >1,000 行生产 `.rs` 文件** |
+| `src-tauri/src/ai/`、`ai_wire.rs`、`ai_tools/`、`ai_exec_guard/`、`ai_threads.rs` | AI 助手：流式对话编排、工具协议、主机工具执行（runScope 守卫）、命令执行许可判定（词法/规则/网络/脱敏/预览）、会话线程存储。阶段 4 将原 `ai.rs` 拆为 `ai/{mod,config,models,usage,deltas,stream}.rs`（门面与公共类型、请求配置与密钥解析、模型列表发现、用量与结束原因解析、增量事件映射、流式主流程），并引入 `ChatStreamRequest` / `chat_stream_request` 替代 12 参数的 `chat_stream_with_tools`（保留兼容包装）；Batch 2D-3 拆出：`ai_tools/{mod,audit,edit_handler,cmd_builders,exec_handler,edit,files,hostinfo,run}.rs`（门面/范围校验与 `tool_exec`、异步审计、edit/rollback 桥接、命令构造、ExecPolicy/预览/exec；`edit_tests.rs`、`hostinfo_tests.rs`、`tests.rs` 为测试文件；`hostinfo::clear_session_cache` 在 SSH 断连/重连回收时清理两张全局缓存）；`ai_exec_guard/rules/{mod,destructive,git,containers}.rs` 与 `rules_write.rs`/`rules_interp.rs`/`rules_disconnect.rs`/`rules_net.rs`（`rules_net` 保留 `in_exec_dir`/`sensitive_write_location`/`B_*` 兼容导出）；原 `ai.rs` 内联测试已迁至 `ai_test.rs`。**全后端生产 `.rs` 无 >1,000 行文件** |
 | `src-tauri/src/host_io/`、`updater/`、`cloud.rs`、`monitor.rs`、`signing.rs`、`bridge.rs`、`term_text.rs`、`traffic_lights.rs`、`win32.rs` | 主机导入导出、自动升级（含验签）、云同步、探活监控、窗口/桥接/终端文本清理、平台适配：`host_io/{mod,decode,validate,validate_keys,ssh_config,xshell}.rs`（Batch 2D-2 拆出：`mod.rs` 负责 `ImportFormat`、`AdaptedSource`、`adapt_paths` 与多格式适配编排及公开门面；`decode.rs` BOM/UTF-16 解码、摘要校验、`ImportSource` 读取与 `json_error_message`；`validate.rs` `ImportIssue`、`format_issues` 与 v4 主机项语义校验 `validate_items`；`validate_keys.rs` 由 `validate.rs` 拆出（保 ≤600 行）的去重键 `endpoint_key`/`duplicate_key`/`cloud_key` 与 JSON 行号扫描 `item_lines`/`hosts_array_start`；`ssh_config.rs` OpenSSH config 解析器；`xshell.rs` Xshell `.xsh` INI 解析器；每个生产子文件 ≤ 600 行）；`updater/{mod,proxy,state}.rs`（Batch 2D-2 拆出：`mod.rs` 负责 IPC `handle`/`check`/`download`/`restart`/`skip`、会话守卫 `session_guard`/`Blocked`、`describe`/`error_detail`/`update_target_host`、`flush_before_plugin_exit`/`cleanup_before_exit` 与公开导出；`proxy.rs` `ProxyChoice`/`ProxySource`/`ProxyUrlError`、NO_PROXY/CIDR、Win 注册表/macOS `scutil` 探测、`resolve_proxy` 阻塞线程池化与错误脱敏；`state.rs` `Installer`、`Phase`、`UpdaterState`、`ProgressEmitter`、`percent_of` 与 `snapshot`；`crate::updater::*` 公开路径 100% 兼容；每个生产子文件 ≤ 600 行） |
 | `src-tauri/src/*_test.rs`、`sftp_mock.rs` | 模块级单元测试（`#[cfg(test)]`），含 SFTP/SSH/RDP/VNC/Store/Monitor/Cloud 等测试床 |
 | `src-tauri/tests/*.rs` | 集成测试（真实协议 mock sshd + MockRuntime 黑盒 IPC），见 §6 |
 | `e2e/helpers/ssh-server.mjs`、`sshd-standalone.mjs` | 真实 `ssh2` 协议 mock sshd：密码/公钥、exec/shell、内存 SFTP（含读延迟）、`direct-tcpip`、`tcpip-forward`；单进程启动器 |
 | `e2e/*.mjs` | UI e2e（Playwright / 真实构建）与浏览器级单测 |
-| `tests/`、`scripts/` | 前端静态单测、CSS 契约与 token 对比度门禁、发布脚本单测、版本/变更日志工具 |
+| `tests/`、`scripts/` | 前端静态单测、CSS 契约与 token 对比度门禁、架构健康门禁（`scripts/check-arch-guards.mjs`）、发布脚本单测、版本/变更日志工具 |
 | `docs/` | 设计/迁移/契约文档（`docs/design-refactor/` 为 UI 重构审计与原型） |
 
 ## 2. 模块依赖方向（现状）
@@ -46,17 +45,17 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
               │  ├─ mod.rs     (前缀路由 / 信封 / nebula_invoke(_generic))
               │  ├─ app.rs    (app / clipboard / local / dialog / plugins / settings)
               │  ├─ hosts.rs  (hosts / bookmarks / history / fingerprints + 导入导出)
-              │  ├─ ssh.rs    (ssh / session:endpoint / forward* / batch)
-              │  ├─ sftp.rs   (sftp + 自愈包装 / transfer)
+              │  ├─ ssh/      (mod / session_lifecycle / batch: ssh, session:endpoint, forward*, batch)
+              │  ├─ sftp/     (mod / requests / ops: sftp + 自愈包装 / transfer)
               │  ├─ remote_desktop.rs (rdp / vnc)
               │  ├─ logs.rs   (log / sessionLog + 录制桥接辅助)
               │  ├─ ai.rs     (ai / cloud / updater + ai_data_invoke)
               │  └─ tests.rs  (内联单测)
               │  ├─ state.rs   (AppState / 生命周期 / 日志桥接 / AI 工具取消表)
-              │  │   ├─ config/ (Store / crypto / hosts / import / settings)
+              │  │   ├─ config/ (Store / domain / crypto / hosts / import / settings)
               │  │   ├─ session_log/ (mod, text_fmt, cast, worker, tests, tests_cast)
               │  │   └─ ssh/ (mod, handler, session, connect, exec, sftp_pool, probe) / sftp/ (mod, meta, transfer, download_tree, editor, local_open, tests) / transfer/ (mod, task, engine, ledger, tests) / rdp/ (mod, cert, settings, input, frame_out, session, session_io) / vnc/ (mod, protocol, framebuffer, input, session) / forward / ai_threads / updater(UpdaterState)
-              │  ├─ config/    (Store: 主机/设置/导入导出)
+              │  ├─ config/    (Store: 主机/设置/导入导出/domain 领域写方法)
               │  ├─ ssh/       ──► state.rs(日志桥接), session_meta.rs, events.rs, config/
               │  ├─ sftp/      ──► ssh/, session_meta.rs(re-export), events.rs
               │  ├─ forward.rs ──► ssh/(RemoteTargets/direct_tcpip/tcpip_forward), events.rs
@@ -66,7 +65,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
               │  ├─ rdp/ / vnc/ ─► ssh/(隧道), config/, remote_frame.rs, events.rs
               │  ├─ host_io/ ─► config/
               │  ├─ cloud.rs   ─► config/
-              │  ├─ ai.rs      ─► ai_wire.rs, ai_tools/, config/, events.rs
+              │  ├─ ai/        ─► ai_wire.rs, ai_tools/, config/, events.rs (mod, config, models, usage, deltas, stream)
               │  │   └─ ai_tools/ ─► state.rs, ssh/sftp/session_log/ai_exec_guard/session_meta
               │  └─ updater/ ─► state.rs, config/, signing.rs, events.rs
               └──────────────────────────────────────────────┘
@@ -74,7 +73,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 - 事件通道统一由 `events::emit_evt<R: Runtime, E: Emitter<R>>` 发出，事件名把 `:` 换成
   `__`（如 `transfer:event` → `transfer__event`、`forward:state` → `forward__state`）；
-  非 AI 模块不再依赖 `ai.rs`。
+  非 AI 模块不再依赖 `ai/`。
 - `AppHandle` 在底层原语（`ssh/` / `sftp/` / `forward.rs` / `transfer/` /
   `session_log.rs` / `rdp/` / `vnc/` / `commands/*` 的多数助手）均为泛型
   `R: tauri::Runtime`；仅 `ai_tools::tool_exec` 与 `updater::handle` 仍绑定具体
@@ -93,11 +92,12 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `host_summary_of` 与 `normalize_sftp_path` / `is_windows_drive_path` 移入
    `session_meta.rs`，`ssh/` 不再引用 `crate::transfer` / `crate::sftp`；
    `transfer/mod.rs` 与 `sftp/mod.rs` 保留 re-export 兼容。
-3. **`commands/` 目录模块（Batch 2B-1 已拆完）**：原 ~3.3k 行 `commands.rs` 巨型 `match`
-   已拆为 `commands/{mod.rs,app.rs,hosts.rs,ssh.rs,sftp.rs,remote_desktop.rs,logs.rs,ai.rs,tests.rs}`，
-   每个生产子文件 ≤ 600 行；`mod.rs` 只按 `前缀:` 分发，各领域子模块只向下调用
-   `state` / `events` / 各领域服务（子模块间为单向 DAG，唯一横向边 `ssh.rs → logs.rs`
-   复用「连接即录」辅助，无反向依赖）。
+3. **`commands/` 目录模块（Batch 2B-1 拆完、阶段 4 进一步细化）**：原 ~3.3k 行 `commands.rs` 巨型 `match`
+   已拆为 `commands/{mod.rs,app.rs,hosts.rs,ssh/,sftp/,remote_desktop.rs,logs.rs,ai.rs,tests.rs}`（其中
+   `ssh/{mod.rs,session_lifecycle.rs,batch.rs}` 分离薄 IPC 路由与会话生命周期编排/批量执行，
+   `sftp/{mod.rs,requests.rs,ops.rs}` 分离强类型请求解析与自愈操作封装），每个生产子文件 ≤ 600 行；
+   `mod.rs` 只按 `前缀:` 分发，各领域子模块只向下调用 `state` / `events` / 各领域服务（子模块间为单向 DAG，
+   唯一横向边 `ssh/session_lifecycle.rs → logs.rs` 复用「连接即录」辅助，无反向依赖）。
 4. **`ssh/` 目录模块（Batch 2C-1 已拆完）**：原 ~4.1k 行 `ssh.rs`（含 ~1.6k 行内联测试）已拆为
    `ssh/{mod.rs,auth.rs,handler.rs,session.rs,connect.rs,exec.rs,sftp_pool.rs,probe.rs,page.rs,tests.rs,tests_probe.rs,tests_probe/}`，
    每个生产子文件 ≤ 600 行；`mod.rs` 保留 `SshService` 定义与对外公开门面，`crate::ssh::*` 外部签名
@@ -200,10 +200,12 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    指向各自新子模块（全量 `npm run test:unit` 1,191/1,191 通过）。
 
 12. **`monitor/`、`settings/` 目录模块（Batch 3C-1 已完成）**：`src/modules/monitor.js`（1,962 行）
-   拆为 17 行薄门面 + `monitor/{format,store,charts,cards,l2,drawer}.js`（最大 `charts.js` 550 行）：
+   拆为 17 行薄门面 + `monitor/{format,store,charts-series,charts,cards,l2,drawer}.js`（阶段 4 将
+   `charts.js` 进一步拆为纯计算无 DOM 的 `charts-series.js` 246 行 + 悬停与绘制交互 `charts.js` 419 行）：
    `format.js` 数值/时间格式化与 spark/latClass；`store.js` 三层时序桶、多主机聚合与
-   `monitorDotHosts` 轻量摘要；`charts.js` 时间对齐/保极值降采样 `buildSmoothPath`、SVG 几何、
-   L1/L2 rAF 合帧悬停与二分定位（`seriesSnapshots`/悬停态封装于此）；`cards.js` L1 迷你波形卡与
+   `monitorDotHosts` 轻量摘要；`charts-series.js` 无 DOM 纯计算（时间对齐、保极值降采样、
+   `buildSmoothPath` 贝塞尔平滑、网络量程上限、二分定位与浮层布局/文案）；`charts.js` 承接
+   L1/L2 SVG/DOM rAF 合帧悬停交互并封装 `seriesSnapshots`/悬停态（同时 re-export 兼容原有导出）；`cards.js` L1 迷你波形卡与
    主机卡 HTML + `renderL1` 装配；`l2.js` 诊断卡、L2 折线图（`renderTrendCharts`/`plotTimeSeries`/
    时间轴）与顶栏主机快切；`drawer.js` `renderMonitorDrawer` 路由（Batch 0B 隐藏态早退 +
    `#rp-mon-dot` 轻量同步 + 悬停清场）、空态/红点/交互与 `renderMonitorBar` 底栏遥测。
@@ -254,8 +256,8 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `compact-guard.js`（历史压缩/凭据守卫/发送主流程）、`models-modal.js` + `models-config.js`
    （连通性/模型拉取与配置弹窗）、`models-menu.js` + `context-meter.js` + `settings-panel.js`、
    `live-steps.js`、`confirm-anchor.js`、`bridge.js`（4B-1 注入的 `ai-agent-run` 桥）、
-   `debounce.js`（输入 Token 估算与抽屉搜索共用的防抖工具）。所有子文件
-   ≤ 600 行（最大 583 行），全前端 `src/` 0 循环依赖；跨模块单赋值状态改走访问器（`isAiPinned()`、
+   `debounce.js`（输入 Token 估算与抽屉搜索共用的防抖工具）。Batch 4 拆分完成时所有 `ai/` 子文件均
+   ≤ 600 行（当时最大 583 行），全前端 `src/` 保持 0 静态循环依赖；跨模块单赋值状态改走访问器（`isAiPinned()`、
    `nextThreadSeq()`），桥调用（`aiBridge.*`）只在运行时取值，避免 ESM 静态边成环。
 
    长会话性能：① `src/shared/markdown.js` 新增 `createMarkdownBlockStream` /
@@ -312,37 +314,69 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
    `tests/p0-contract.test.mjs` 改读门面+子模块源码合集并加 owners/代次/范围外拒绝断言。
    前端全量门禁 1,253/1,253 通过。
 
+17. **阶段 4 前端结构治理与自动化架构门禁（已完成）**：
+   - **`cast-player/` 目录模块**：原 834 行前端最大超标业务文件 `src/modules/cast-player.js` 拆为
+     22 行薄门面 + `cast-player/{timeline,playback,library,index}.js`（181 / 328 / 221 / 162 行，全部 ≤ 350 行，零新增循环依赖）：
+     `timeline.js`（无 DOM 纯函数：时间轴压缩、二分查找、操作合批编译、倍速推进、格式化、文件名清洗、列表过滤与快捷键/重命名/删除规则）、
+     `playback.js`（xterm 创建、串行重放队列、播放/暂停/跳转循环与资源清理、`__castPlayerTestHooks`）、
+     `library.js`（录像列表加载、选择、右键菜单、重命名、在文件夹中显示与删除）、
+     `index.js`（弹窗生命周期、主题同步、UI 事件装配与统一 re-export）。
+     同时将 `revealLocalPath` 下沉至 `core/base.js`（`core.js` 再导出），消除 `cast-player` 对 `file-transfer.js`
+     的反向动态导入，使前端动态导入循环依赖集合从 18 个模块收紧至 17 个模块。
+   - **`monitor/charts-series.js` + `monitor/charts.js` 职责拆分**：原 627 行 `src/modules/monitor/charts.js`
+     拆分为无 DOM 纯计算模块 `src/modules/monitor/charts-series.js`（246 行：时间对齐序列、保极值降采样、
+     Catmull-Rom 平滑路径、网络量程天花板、有序二分吸附、稀疏悬停区间守卫与 L1/L2 浮层文案/布局计算）与
+     `src/modules/monitor/charts.js`（419 行：SVG/DOM 悬停合帧交互并完整 re-export 兼容原有导出），两文件均 ≤ 450 行。
+   - **前端全局状态 6 大业务域边界收拢（`src/modules/core/state.js`）**：100% 向后兼容全部存量读取方，
+     按 6 大业务域（工作区与终端 `workspace`、连接与会话 `session`、主机库与配置 `hostConfig`、文件传输 `transfer`、
+     AI 助手 `ai`、监控 `monitor`）组织 JSDoc 契约定义与 `STATE_DOMAIN_KEYS` / `stateDomains` 实时零拷贝域视图，
+     提供受控领域写/重置助手（`updateHostState`、`updateSettingsState`、`updateMonitorState`、`updateWorkspaceState`、
+     `updateAiState`、`resetSessionTransientState`，经 `core.js` 再导出）。
+   - **生产态 E2E 探针全量裁剪与自动化门禁 `scripts/check-arch-guards.mjs`**：补齐 `terminal/session.js`、
+     `terminal/webgl.js`、`ui-contract.js` 中剩余 `__NB_E2E__` 分支的构建期 `globalThis.__NB_BUILD_E2E_PROBES__ !== false`
+     门控，并在 `build.mjs` 导出共享配置构造器 `createAppEsbuildConfig`（`includeE2EProbes: false` 时启用 `minifySyntax: true`
+     彻底裁剪死分支）；新增 `scripts/check-arch-guards.mjs` 复用同一真实配置（仅覆写 `write: false, metafile: true`，零磁盘写入）并接入
+     `npm run check:arch`，自动校验 4 项架构不变量并由 `tests/cast-player-timeline.test.mjs`、`tests/monitor-charts-series.test.mjs`、
+     `tests/arch-guards-and-state.test.mjs` 守护。
+
 ### Batch 2–4 目标拆分边界（不改变外部契约）
 
 | 批次 | 范围 | 不变量 |
 |---|---|---|
 | Batch 2 | 拆 `commands.rs`：Batch 2A 已抽出 `state.rs`（`AppState`、`ConnectionLifecycle`、`RequestRegistration`、`AbortRegistry`、日志桥接、AI 工具取消表）与 `events.rs` / `session_meta.rs`；Batch 2B-1 已完成按领域拆为 `commands/` 目录模块（`mod.rs` 纯前缀路由，`nebula_invoke_generic<R>` 入口签名保留） | 所有 IPC channel 名、`{ok,data|error}` 信封与错误文案不变；`tests/commands_ipc_contract.rs` 不改一行仍通过 |
 | Batch 3 | `sftp/` 目录模块已在 Batch 2C-2 拆完（CRUD / 元信息 / 传输 / 下载树 / 编辑器 / 本机打开边界；`ssh/` 已在 Batch 2C-1 拆完；`transfer/` 已在 Batch 2C-3 拆完（`mod/task/engine/ledger/tests`，含台账并发落盘与并发管道拷贝修复）；`rdp/` 与 `vnc/` 已在 Batch 2D-1 拆完（`rdp/{mod,cert,settings,input,frame_out,session,session_io}`、`vnc/{mod,protocol,framebuffer,input,session}`，非 macOS 剪贴板轮询下线）；`Endpoint` 等共享类型已在 Batch 2A 移入 `session_meta`） | `tests/resource_lifecycle.rs`、`slow_download.rs`、`ssh_forward_lifecycle.rs`、`transfer_relay.rs`、`rdp_test.rs`、`vnc_test.rs`、`rdp_clipboard/tests.rs` 不改一行仍通过 |
-| Batch 4 | 拆前端 `src/modules` 大文件已完成：`terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai-links/`、`ai/` 全部按域拆为 ≤600 行子模块并保留薄门面（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/` 目录，`config.rs` 已在 Batch 2B-2 拆为 `config/` 目录） | `tests/*.test.mjs` 静态守卫与 `npm run test:web` 不改语义；全前端 0 循环依赖 |
+| Batch 4 | 历史拆分里程碑（已完成）：将前端 `src/modules` 大文件按域拆分为 `terminal/`、`sftp/`、`file-transfer/`、`remote-editor/`、`rdp/`、`ai-agent-ui/`、`ai-agent-run/`、`ai-composer/`、`ai-links/`、`ai/`、`host-library/` 与 `cast-player/` 并保留薄门面（`session_log.rs` 已在 Batch 2D-2 拆为 `session_log/`、`config.rs` 已在 Batch 2B-2 拆为 `config/`）。阶段 4 进一步将 `cast-player.js`（834 行）拆为 `cast-player/{timeline,playback,library,index}.js`（均 ≤350 行）、将 `monitor/charts.js`（627 行）拆为 `charts-series.js`（246 行）+ `charts.js`（419 行），全仓 `src/` 生产 JS/CSS 无 >1,000 行文件（由 `npm run check:arch` 持续门控） | `tests/*.test.mjs` 静态守卫、`npm run check:arch` 与 `npm run test:web` 不改语义；全前端 0 静态循环依赖 |
 
 ## 3. 核心 IPC 契约
 
-- 唯一注册命令：`#[tauri::command] async fn nebula_invoke(app, state, channel, payload)`。
-- 信封：成功 `{ "ok": true, "data": <Value> }`；可预期失败 `{ "ok": false, "error": "<中文可读文案>" }`。
+- 注册的 Tauri command（共 5 个，见 `src-tauri/src/lib.rs`）：
+  - 统一业务 IPC 入口：`#[tauri::command] async fn nebula_invoke(app, webview, state, lease, channel, payload, page_nonce)`；
+  - 窗口与外观专用命令：`nebula_set_appearance`、`nebula_bring_all_windows_to_front`（独立于 `nebula_invoke` 巨型 `match`，避免窗口 drop glue 触发 macOS objc2 trait 递归上限 E0275）；
+  - 测试模式专用命令：`nebula_test_result`、`nebula_test_pin_window`，二者均强制校验 `state.test_mode`（非测试模式返回拒绝）。
+- 信封：所有普通业务通道（含 `sftp:statMeta`、`sftp:dirSize`）成功统一返回 `{ "ok": true, "data": <Value> }`；可预期失败返回 `{ "ok": false, "error": "<中文可读文案>" }`。
   少数需要让 JS `try/catch` 感知的硬错误（如录像目录越界、录像文件不存在）直接返回
   `Err(String)`（Tauri promise reject）。未知 channel 一律
   `{ok:false, error:"IPC 通道未授权: <channel>"}`。
-- 入口拆分（Batch 1C 测试接缝，行为与拆分前逐分支一致）：
-  - `commands::nebula_invoke`（Wry 专用薄包装）：归一 `null` payload → `{}`；先分发
-    Wry-only 分支 `ai:tool-exec`、`updater:{status,check,download,restart,skip}`；其余
-    全部委托给 `nebula_invoke_generic`。
+- 前端事件订阅契约（`src/nebula-shim.js` `window.nebula.on`）：异步 `tauri.event.listen` 完成前若调用方已触发注销，内部置 `cancelled` 标志并在 `listen` resolve 后立即自动执行真实 `unlisten`，且注销函数幂等、吞并注册/注销异常避免未处理拒绝。
+- 入口拆分（Batch 1C 测试接缝 + 主文档租约收口，行为与拆分前逐分支一致）：
+  - `commands::nebula_invoke`（Wry 专用薄包装）：归一 `null` payload → `{}`；先通过 `ai::dispatch_wry`
+    分发 Wry-only 分支 `ai:tool-exec`、`updater:{status,check,download,restart,skip}`；其余全部
+    委托给 `nebula_invoke_with_page`（携带已验签的 `Option<ssh::PageAuth>`）。
   - `commands::nebula_invoke_generic<R: tauri::Runtime + 'static>(app: AppHandle<R>, state: &AppState, channel: String, payload: Value)`：
-    与生产入口共用同一份 match，集成测试用 `tauri::test::MockRuntime` 直接黑盒调用。
-- channel 分组（以 `commands/*.rs` 各领域子模块的 match 分支为准，`mod.rs` 按 `前缀:`
+    以 `page = None` 委托给 `nebula_invoke_with_page`，集成测试用 `tauri::test::MockRuntime`
+    直接黑盒调用，与生产入口共同汇入 `nebula_invoke_with_page<R>` 同一份前缀分发实现。
+- channel 分组（以 `commands/*.rs` 及 `commands/{ssh,sftp}/` 各领域子模块的 match 分支为准，`mod.rs` 按 `前缀:`
   路由）：`app:*`、`clipboard:readText`、`local:reveal`、`hosts:*`、`sessionLog:*`、
   `ssh:*`（连接/断连/输入/只读/探活）、`session:endpoint`、`sftp:*`、`rdp:*`、`vnc:*`、
   `forward:*` + `forwards:*`、`transfer:*`、`log:*`、`ai:*`、`batch:*`、`cloud:*`、
   `bookmarks:*`、`history:*`、`fingerprints:*`、`dialog:*`、`plugins:info`、`updater:*`、
   `settings:*`。变更 channel 名/分支顺序前先跑 `tests/commands_ipc_contract.rs` 与
   `commands/tests.rs` 内联单测。
-- 测试模式：`NEBULA_TEST=1`、`NEBULA_USER_DATA`、`NEBULA_TEST_SAVE_PATH`；`test_mode`
-  下日志目录隔离、`local:*` 不派生外部进程。集成测试需要真实扫描目录时用
+- 测试模式与生产态 E2E 探针门控：`NEBULA_TEST=1`、`NEBULA_USER_DATA`、`NEBULA_TEST_SAVE_PATH`；`test_mode`
+  下日志目录隔离、`local:*` 不派生外部进程、`nebula_test_result`/`nebula_test_pin_window` 放行。集成测试需要真实扫描目录时用
   `test_mode=false` + `settings.sessionLog.dir=<绝对临时目录>` 隔离。
+  - **构建期门控**：`build.mjs` 通过 `NEBULA_INCLUDE_E2E_PROBES`（设为 `0` 时置 `globalThis.__NB_BUILD_E2E_PROBES__ = false`）控制是否在发布产物中裁剪 E2E 探针代码。
+  - **运行期门控**：`src/nebula-shim.js` 不再无条件置位 `window.__NB_E2E__`；仅 Rust 侧在 `test_mode=true` 时通过页面加载脚本注入 `window.__NB_E2E__ = true` 并派发 `nebula:e2e-enable` 事件触发 `entry.js` 幂等装配；`ui-contract.js` 常规生产态不安装 `MutationObserver`，仅在测试模式或开发者显式开启（`__NB_UI_CONTRACT__` / `?ui-contract` / `localStorage['nb.uiContract']='1'`）时启用。
 - 主文档身份租约（`document_lease.rs`，不依赖 `ssh` / `commands` / `AppState`）：
   - 窗口装配：`tauri.conf.json` / `tauri.macos.conf.json` 的主窗口 `create:false`；`lib.rs`
     的 `setup` 用 `WebviewWindowBuilder::from_config` 先装 `on_navigation` /
@@ -391,18 +425,18 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 
 | 字段 | 职责与并发规则 |
 |---|---|
-| `store: Arc<Store>` | 主机库与设置唯一读写口；`data: Mutex<Value>`，落盘在 Store 内部串行 |
+| `store: Arc<Store>` | 主机库与设置唯一读写口；在 `write_lock` 下分别访问 `data: Mutex<Value>` 与叶子锁 `load_error`（锁序分别为 `write_lock` → `data` 与 `write_lock` → `load_error`，叶子锁内不再取其它锁），全部同步/异步/导入/退出落盘经 `write_lock` 串行取最新快照并原子写盘（杜绝旧快照覆盖新快照）；显式保存失败必须向上返回不得静默吞没；配置读取或 JSON 解析损坏时进入损坏保护态（`load_error`），禁止常规写盘与退出 `flush_*` 自动覆盖磁盘原文件，须经 `backup_corrupt_and_unlock` 备份为 `nebulashell-config.json.corrupt.<ts>[.<n>].bak` 后解锁；凭据加密 `Store::enc` 失败直接返回 `Err` 禁止降级写入可逆 `plain:`（读取侧仅保留历史 `plain:` 的只读兼容解密） |
 | `ssh: Arc<SshService>` | 会话表 `sessions: AsyncMutex<HashMap<String, Arc<Session>>>`；`connect` 用 pending token 取消旧连接；`disconnect` 顺序：摘 pending → cancel token → 摘 session → `alive=false` → 停探活 → `forget_sftp` → `shut_down_session`；`page_bindings: Mutex<PageRegistry>`（同步短锁）登记已验签 AI 连接与视图代次，供租约失效回调同步撤销（`revoke_page`）后异步定点清理（`cleanup_revoked`） |
 | `forwards: ForwardService` | `running: Mutex<HashMap<ruleId, RunningEntry>>` + `conns: Mutex<HashMap<ruleId, Arc<ConnTracker>>>`；`entry_is_running` 对 `kind=='R'` 视为仍在运行（远端监听靠 `RemoteForward` 句柄）；`stop_by_session` 在 `ssh:disconnect` 内调用，停止监听同时取消既有活跃连接 |
 | `transfers: Arc<TransferManager>` + `transfer_aborts` | 任务台账 `GLOBAL_CONCURRENCY=2`（`transfer/mod.rs` 唯一并发信号量），锁按 `sessionId` 排序防死锁；临时文件 `.nbpart-*` 记 `temps`，清理台账落盘走 `ledger_io` 串行闸 + pid/seq 唯一 `.tmp` + `spawn_blocking`；`epoch` 在 submit 时校验，重连后旧操作被拒 |
 | `logs: Mutex<HashMap<sid, LogEntry>>` + `log_hosts` | 活跃录制表；`LogEntry::active()` 为真时 `sessionLog:renameCast` / `deleteCast` 返回 `该录像正在录制中，请先停止录制`；断开不停录（日志跟会话走）；**AiLink 临时无 PTY 会话不拥有终端录制元数据**：`log:start` / `log:stop` / `log:status` 在 `logs/guard.rs` 按 `SessionKind::from_session_id`（sessionId 前缀，不信 payload 类型声明、不查当前 epoch）在任何录制副作用之前隔离 `ailink-` 目标并返回 `AI 临时会话不支持终端录制`，不得仅凭 sid 新建、覆盖或删除其 `log_hosts`；AiLink 成功建连也不写 `log_hosts`，页面回收仅在无同 SID 存活/在途会话时清其 `log_hosts`/monitor/forward；终端（启动/停止/断开不停录）与 batch 行为不变 |
 | `monitors: Mutex<HashMap<sid, JoinHandle>>` | 会话探活任务，重复 `start_monitor` 先 abort 旧任务（见 `tests/monitor_lifecycle.rs`） |
 | `connection_lifecycle(sid)` | 进程级 `OnceLock` 弱引用表；`activation: tokio::sync::Mutex<()>` 串行化连接/断连，`begin()` 生成新 token 并使旧 token 置位 |
-| `ai_aborts` / `batch_aborts` / `ai_threads` / `updater` / `test_results` / `force_exit` | 按流/按批取消注册表、AI 线程存储、升级状态机、测试模式结果、强制退出标志 |
+| `ai_aborts` / `batch_aborts` / `ai_threads` / `updater` / `test_results` / `force_exit` | 按流/按批取消注册表、AI 线程存储（`AiThreads` 与 `Store` 对齐：在 `write_lock` 下直接检查叶子锁 `load_error`，线程表与脱敏缓存另按 `write_lock` → `inner.threads` → `inner.clean_cache` 锁序串行事务提交，防旧快照反超及损坏覆写，经 `backup_corrupt_and_unlock` 备份恢复）、升级状态机、测试模式结果、强制退出标志 |
 
-约定：跨 await 不得持有 `std::sync::MutexGuard`；请求级注册一律用 `RequestRegistration`
-（`Drop` 仅在槽位仍指向自身时移除，防误删替代请求）；任何「替换式」资源（连接、
-探活任务、转发 listener）必须先撤销旧的再发布新的。
+约定：跨 await 不得持有 `std::sync::MutexGuard`；请求级取消登记优先使用 `RequestRegistration`
+（`Drop` 仅在槽位仍指向自身时移除，防误删替代请求；AI 工具执行目前另有独立的 `RunGuard` 与
+`state::ai_tool_runs` 取消表）；任何「替换式」资源（连接、探活任务、转发 listener）必须先撤销旧的再发布新的。
 
 ## 5. 流式与文件数据路径不变量
 
@@ -416,9 +450,13 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
   `PageAuth::with_current` 同步复验租约后才移交句柄与入表（闭包内零 await）；租约失效回调只用同步
   `PageRegistry` 撤销在途 token / 强关已发布会话 fd，再 `spawn` 异步按代次清理，旧代绝不误伤同 SID
   新代；页面换代后旧文档的迟到建连/断开在入口与发布点双重被拒。
-- 终端字节只走 `ssh/connect.rs` 的 shell 通道回调 → 前端事件，不经 SFTP/文件接口。
-- `sftp_op` 对死通道（`Timeout` / `session closed` / `UnexpectedEof`）做一次
-  `forget_sftp` + 重试；上传下载默认不覆盖、`EXCLUDE` 独占创建、发布用 rename。
+- 终端与编辑数据路径：SSH 网络协议处理在 Rust `ssh/connect.rs`，终端输入走 `ssh:write`、输出经 Rust shell 数据泵发 `ssh:data` 事件到前端并由 `terminal/stream.js` 微任务合批写入 xterm（不经 SFTP/文件接口）；远程文件在线编辑内容走业务 IPC（`sftp:readText` / `sftp:writeText`）；RDP/VNC 画面走二进制 Channel。
+- SFTP 通道自愈与操作语义分离（`commands/sftp/`：`ops.rs` / `mod.rs`）：
+  - 只读操作（`sftp_readonly_op`：`list` / `download` / `downloadTree` / `openRemote` / `readText`）绑定 `(epoch, sftp)`，命中死通道（`Timeout` / `session closed` / `UnexpectedEof`）时按 `(epoch, Arc::ptr_eq)` 条件清理缓存，仅在会话仍处于同一 `epoch` 时重开 SFTP 重试 1 次；重试失败时同时保留首次与重试两次失败原因。
+  - 非幂等变更操作禁止超时/断链后自动重放：
+    - `mkdir` / `rename` / `chmod` / `upload` / `writeText` 经 `sftp_mutate_op` 执行，命中死通道时仅按原 `(epoch, Arc::ptr_eq)` 清理缓存并直接返回失败信封；
+    - `sftp:remove` 不经 `sftp_mutate_op`，直接调用 `crate::sftp::remove_checked`，同样禁止自动重放，并依据结构化 `err.channel_dead` 按 `(epoch, Arc::ptr_eq)` 清理缓存；递归删除汇总目录 `remove_dir` 失败，不再忽略目录删除错误而报虚假成功；上传下载默认不覆盖、`EXCLUDE` 独占创建、发布用 rename。
+- `ai_tools` 范围与会话绑定（fail-closed）：`ai:tool-exec` 与 `ai:rollback-edit` 共用 `validate_tool_scope` / `validate_tool_session`，强制要求合法非空 `runScope`、目标 `hostKey` 与 `linkedSessions` 白名单（缺项或类型非法一律拒绝，不再静默放行），并在执行前一次性校验目标 `sid` 活跃会话的真实主机键与请求 `hostKey` 一致且绑定当前连接 `epoch`（`ValidatedToolSession`），杜绝多主机错位或重连换代后跨会话执行。
 - `transfer/` 编排全在 Rust：`CHUNK=64KiB`、`PIPE_SLOTS=8`（`stream_pipe` 有界并发管道）、`MAX_DEPTH=128`、`MAX_ENTRIES=100_000`、
   `RENAME_ATTEMPTS=1000`、`MAX_RETAINED=100`；终态（`done/done-partial/partial/failed/
   cancelled/interrupted`）不可回退，冲突决策通过 `resolve_conflict(taskId, conflictId, {policy, applyToAll})`
@@ -440,7 +478,7 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 | `src-tauri/tests/monitor_lifecycle.rs` | 重复 `start_monitor` 不累积探活任务 | MockRuntime |
 | `src-tauri/tests/{ai_threads_ipc,credential_roundtrip,host_config_ux,import_export_acceptance,integration,latency_probe,ops_note_field,persistence_across_restart,sftp_editor}.rs` | AI 线程 IPC、凭据往返、主机配置/导入导出、SFTP 编辑器、持久化等 | 单元/集成混合 |
 | `src-tauri/src/*_test.rs` | 模块级单元测试（Store、SSH、SFTP、RDP、VNC、Monitor、Cloud、AI guard 等）；`rdp_test.rs` / `vnc_test.rs` / `rdp_clipboard/tests.rs` 仍经 `crate::rdp::*` / `crate::vnc::*` 门面路径导入，目录拆分后零修改通过 | 纯 Rust |
-| 前端 `tests/*.test.mjs`、`src/modules/*.test.mjs`、`src/shared/*.test.mjs`、`e2e/*.test.mjs` | UI 契约：焦点环、图标注册、菜单约定、CSS 守卫、AI 作用域、主题、覆盖层、终端等 | `node --test`（`npm run test:unit`） |
+| 前端 `tests/*.test.mjs`、`src/modules/*.test.mjs`、`src/shared/*.test.mjs`、`e2e/*.test.mjs` | UI 契约与核心行为：焦点环、图标注册、菜单约定、CSS 守卫、AI 作用域、主题、覆盖层、终端、`nebula-shim` 取消竞态与 E2E 探针门控（`tests/nebula-shim-and-probes.test.mjs`）、阶段 2 一致性与范围守卫（`tests/s2-consistency-and-scope.test.mjs`）、回放纯时间轴（`tests/cast-player-timeline.test.mjs`）、监控图表纯序列计算（`tests/monitor-charts-series.test.mjs`）、架构健康门禁与状态域收拢（`tests/arch-guards-and-state.test.mjs`）等 | `node --test`（`npm run test:unit`） |
 | `e2e/ui.e2e.mjs`、`e2e/layout.e2e.mjs` | 真实构建 UI e2e 与布局审计 | `npm run test:web` / `node scripts/ui-check.mjs` |
 
 所有集成测试端口均为动态（mock sshd `port: 0`、转发 `bindPort: 0`、回环 echo
@@ -449,8 +487,8 @@ russh，不经 JS/IPC；前端只通过统一的 Tauri command `nebula_invoke` �
 ## 7. 静态门禁与验证命令
 
 ```bash
-# 前端/静态单测 + CSS 契约 + token 对比度 + 构建
-npm run test:unit && npm run lint:css -- --strict && node scripts/token-contrast.mjs && npm run build:web
+# 前端/静态单测 + 全量 CSS 门禁 + 自动化架构健康门禁 + 构建
+npm run test:unit && npm run lint:css:all && npm run check:arch && npm run build:web
 
 # 发布脚本单测
 python3 -m unittest discover -s tests -p 'release_scripts.test.py'
@@ -460,6 +498,11 @@ cargo fmt --check
 cargo test --all-targets
 ```
 
+- 自动化架构健康门禁 `npm run check:arch`（`scripts/check-arch-guards.mjs`，仅使用仓内 `esbuild` 与 Node 内置模块，全程 `write: false` 内存打包、零磁盘写入副作用）强制校验 4 项基线：
+  1. 前端生产 ESM 静态循环依赖 === 0；
+  2. 含动态导入的跨领域循环依赖集合规模 ≤ 17 个模块（阶段 4 将 `cast-player` 解耦出环后自 18 收紧至 17）；
+  3. `NEBULA_INCLUDE_E2E_PROBES=0` 真实构建配置内存打包产物中绝对不包含 `window.__nbTest`、`__NB_E2E__`、`__NB_TERM_OPTIONS__`、`__NB_TERM_TEXT__`、`__NB_TERM_CELL__` 全部 5 项测试探针；
+  4. 重点拆分业务文件（`cast-player.js` 及 `cast-player/*.js`、`monitor/charts.js`、`monitor/charts-series.js`）均 ≤ 500 行，且全仓 `src/` 生产 JS/CSS 无任何文件超过 1,000 行。
 - 三项 UI 静态守卫（`tests/focus-spec.test.mjs`、`tests/icons-registry.test.mjs`、
   `tests/menu-conventions.test.mjs`）与 CSS 契约 `scripts/lint-css-contract.mjs --strict`
   约束任何新 UI 控件；焦点环/边框/圆角遵循全局规则，不做组件级变体。

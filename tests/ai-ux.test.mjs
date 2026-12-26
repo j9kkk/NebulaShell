@@ -1240,7 +1240,7 @@ test('multi-thread lifecycle: create, derive title, switch, clear and delete', a
   assert.equal(t1.history.length, 0);
   assert.equal(t1.title, '新对话');
 
-  ai.deleteAiThread(t1.id);
+  await ai.deleteAiThread(t1.id);
   assert.equal(state.aiThreads.has(t1.id), false);
   assert.equal(state.activeThreadId, t2.id);
 });
@@ -1429,7 +1429,7 @@ test('deleting busy background thread resolves promise as aborted, emits ai:abor
   const th2 = ai.createAiThread({ title: 'Active Thread' });
   assert.equal(state.activeThreadId, th2.id);
 
-  ai.deleteAiThread(th1.id);
+  await ai.deleteAiThread(th1.id);
   assert.equal(state.aiThreads.has(th1.id), false);
 
   const res = await reqPromise;
@@ -1775,6 +1775,7 @@ test('settings.ai.maxThreads 控制会话上限（默认 100 / 钳制 20..=500�
 
   // 第 21 条应淘汰 Thread 0（最旧的空闲会话）
   ai.createAiThread({ title: 'Thread 20' });
+  await ai.flushThreadPersist();
   assert.equal(state.aiThreads.size, 20);
   assert.equal(state.aiThreads.has(threads[0].id), false);
   assert.equal(state.aiThreads.has(threads[1].id), true);
@@ -1785,6 +1786,7 @@ test('settings.ai.maxThreads 控制会话上限（默认 100 / 钳制 20..=500�
     if (t.history.length === 0) t.history.push({ role: 'user', content: 'fill' });
   }
   ai.createAiThread({ title: 'Thread 21' });
+  await ai.flushThreadPersist();
   assert.equal(state.aiThreads.size, 20);
   assert.equal(state.aiThreads.has(threads[1].id), false);
   assert.ok(toasts.some((t) => t.message.includes('Thread 1')));
@@ -2652,7 +2654,7 @@ test('P1 批量管理：行首复选框 + 底栏已选计数，批量删除给 1
   assert.equal($('#ai-batch-count').textContent, '已选 1 项');
   assert.equal($('#ai-batch-delete').disabled, false);
 
-  const removed = ai.requestBatchDelete();
+  const removed = await ai.requestBatchDelete();
   assert.equal(removed, 1);
   assert.equal(state.aiThreads.has(b.id), false);
   const tip = toasts.at(-1);
@@ -2754,7 +2756,7 @@ test('P1 双轨持久化：用户/助手消息进 entries，脏会话走 ai:thre
   assert.ok(th.entries.some((e) => e.kind === 'message' && e.role === 'assistant'), '助手回复也进 entries');
 
   ai.createAiThread({ title: 'B' });
-  ai.deleteAiThread(th.id);
+  await ai.deleteAiThread(th.id);
   assert.ok(calls.some((c) => c.channel === 'ai:threadsDelete' && c.payload.ids.includes(th.id)), '删除同步磁盘');
   assert.equal(state.aiThreads.has(th.id), false);
 });
@@ -3213,6 +3215,7 @@ test('会话上限淘汰保护置顶会话', async () => {
   }
   threads[0].pinned = true; // 最旧但置顶
   ai.createAiThread({ title: 'overflow' });
+  await ai.flushThreadPersist();
   assert.equal(state.aiThreads.has(threads[0].id), true, '置顶会话不被淘汰');
   assert.equal(state.aiThreads.has(threads[1].id), false, '淘汰最旧的非置顶会话');
 });
@@ -3666,7 +3669,7 @@ test('#3 底部确认卡锚定槽按线程隔离：切走不串台、切回继�
   // 删除线程 A：清掉 A 的登记与卡，槽位保持隐藏
   ai.switchAiThread(thA.id);
   assert.equal(anchor.querySelector('.ai-confirm-context'), aPending.ctx);
-  ai.deleteAiThread(thA.id);
+  await ai.deleteAiThread(thA.id);
   assert.equal(anchor.classList.contains('hidden'), true, '删除后槽位隐藏');
   assert.equal(anchor.children.length, 0);
   assert.equal(anchor.__pending.has(thA.id), false, '删除释放 A 的待确认卡');

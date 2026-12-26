@@ -120,13 +120,13 @@ pub fn clean_history(history: &mut Vec<Value>) -> bool {
 }
 
 impl Store {
-    /// 记一条命令历史:清洗后为空不记;同一主机下的同一命令只保留最新一条
-    /// (不同主机的同名命令各留一份);单主机最多 500 条,全局最多 5000 条。
-    /// 返回是否记录了。只改内存并置脏,由去抖任务落盘。
-    pub fn add_history(&self, host_id: Value, host: Value, raw: &str) -> bool {
+    /// 记一条命令历史（带保护态检查，IPC 入口使用）：
+    /// 处于配置损坏保护态时拒绝修改内存与置脏，直接返回明确错误。
+    pub fn try_add_history(&self, host_id: Value, host: Value, raw: &str) -> Result<bool, String> {
+        self.ensure_writable()?;
         let cmd = clean_command(raw);
         if cmd.is_empty() {
-            return false;
+            return Ok(false);
         }
         let key = match &host_id {
             Value::String(s) => s.clone(),
@@ -147,7 +147,14 @@ impl Store {
             }
         }
         self.mark_dirty();
-        true
+        Ok(true)
+    }
+
+    /// 记一条命令历史:清洗后为空不记;同一主机下的同一命令只保留最新一条
+    /// (不同主机的同名命令各留一份);单主机最多 500 条,全局最多 5000 条。
+    /// 返回是否记录了。处于配置保护态时静默拒绝不修改内存。
+    pub fn add_history(&self, host_id: Value, host: Value, raw: &str) -> bool {
+        self.try_add_history(host_id, host, raw).unwrap_or(false)
     }
 
     /// 命令历史列表(最新在前):host_id 非空时只看该主机;kw 按命令内容模糊过滤;
@@ -181,12 +188,13 @@ impl Store {
         out
     }
 
-    /// 清空命令历史:host_id 非空时只清该主机。返回是否真的删除了条目(无命中不落盘)。
-    pub fn history_clear(&self, host_id: &str) -> bool {
+    /// 清空命令历史（带保护态检查，IPC 入口使用）：保护态直接返回明确错误，不修改内存。
+    pub fn try_history_clear(&self, host_id: &str) -> Result<bool, String> {
+        self.ensure_writable()?;
         let removed = {
             let mut data = self.data.lock().unwrap();
             if !data["history"].is_array() {
-                return false;
+                return Ok(false);
             }
             let before = data["history"].as_array().map(|a| a.len()).unwrap_or(0);
             if host_id.is_empty() {
@@ -201,6 +209,11 @@ impl Store {
             self.mark_dirty();
             self.flush_if_dirty();
         }
-        removed
+        Ok(removed)
+    }
+
+    /// 清空命令历史:host_id 非空时只清该主机。返回是否真的删除了条目(无命中或保护态不落盘)。
+    pub fn history_clear(&self, host_id: &str) -> bool {
+        self.try_history_clear(host_id).unwrap_or(false)
     }
 }

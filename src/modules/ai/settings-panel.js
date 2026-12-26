@@ -3,6 +3,7 @@ import { AI_TIMEOUT_DEFAULT_SEC, AI_TIMEOUT_MAX_SEC, AI_TIMEOUT_MIN_SEC, aiDraft
 import { aiSend } from './send.js';
 import { aiBridge } from './bridge.js';
 import { $, api, closeModal, openModal, state, toast } from '../core.js';
+import { mergeSettingsPreservingSnippets } from '../../shared/settings-merge.js';
 import { setFoldOpen } from '../core/motion.js';
 import { classifyAiCredential } from '../../shared/credential-paste.js';
 import { stripTerminalNoise } from '../../shared/term-text.js';
@@ -246,11 +247,12 @@ export async function saveAiSettings() {
   // 换端点且未填新密钥,或主动清空已有密钥时通知后端清除密钥。
   else if (draft.clearApiKey || !draft.useSavedApiKey) payload.ai.clearApiKey = true;
   try {
-    state.settings = await api('settings:save', payload);
+    const saved = await api('settings:save', payload);
+    state.settings = mergeSettingsPreservingSnippets(state.settings, saved);
     closeAiSettings();
     toast('AI 设置已保存', 'success');
   } catch (e) {
-    toast('保存失败：' + e.message, 'error');
+    toast('保存失败：' + (e?.message || '未知错误'), 'error');
   }
 }
 

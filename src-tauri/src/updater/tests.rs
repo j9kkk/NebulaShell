@@ -182,3 +182,52 @@ fn check_never_overwrites_an_in_flight_download() {
         assert_eq!(updater.with(|inner| inner.phase), Phase::Checking);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_skipped_version_reports_disk_error_and_preserves_concurrent_settings() {
+    let dir = std::env::temp_dir().join(format!("nb-updater-skip-{}", uuid::Uuid::new_v4()));
+    let store = std::sync::Arc::new(crate::config::Store::load_plain(dir.clone()));
+
+    // 1. 不可写目录：set_skipped_version 必须返回 Err 且不污染内存
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"blocker").unwrap();
+    let err = set_skipped_version(&store, Some("9.9.9"))
+        .expect_err("写盘失败时 updater:skip / set_skipped_version 不得静默成功");
+    assert!(!err.is_empty());
+    assert_eq!(
+        skipped_version(&store),
+        None,
+        "写盘失败后内存不得残留未落盘的 skippedUpdateVersion"
+    );
+
+    // 2. 恢复目录后：与 save_settings 并发交错，两侧更新都必须完整落盘
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut tasks = Vec::new();
+    for sz in 11..=18 {
+        let s = store.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            s.save_settings(&json!({ "terminal": { "fontSize": sz } }))
+                .unwrap();
+        }));
+    }
+    {
+        let s = store.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            set_skipped_version(&s, Some("2.3.4")).unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.expect("并发任务不应 panic");
+    }
+
+    assert_eq!(skipped_version(&store).as_deref(), Some("2.3.4"));
+    let reloaded = crate::config::Store::load_plain(dir.clone());
+    assert_eq!(
+        skipped_version(&reloaded).as_deref(),
+        Some("2.3.4"),
+        "与 save_settings 并发后 skippedUpdateVersion 不得丢失"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

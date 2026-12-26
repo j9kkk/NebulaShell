@@ -1,6 +1,11 @@
 // 共享底座门面：保持原导出路径与签名；实现拆分在 ./core/*.js。
-export { $, api, FP_MARK, parseFpError, stripFpMark, PLATFORM, IS_MAC, isAppModifier, accel, applyAccelTitles, toast, copyText } from './core/base.js';
-export { state, activeTab, activeAiThread, PROVIDER_LABEL } from './core/state.js';
+export { $, api, FP_MARK, parseFpError, stripFpMark, PLATFORM, IS_MAC, isAppModifier, accel, applyAccelTitles, toast, copyText, revealLocalPath } from './core/base.js';
+export {
+  state, activeTab, activeAiThread, PROVIDER_LABEL,
+  STATE_DOMAIN_KEYS, stateDomains,
+  updateHostState, updateSettingsState, updateMonitorState,
+  updateWorkspaceState, updateAiState, resetSessionTransientState,
+} from './core/state.js';
 export { topModal, hasOpenModal } from './core/modal-registry.js';
 export { setModalDismissHandler, setModalEscapeHandler, openModal, closeModal, linkFormGridLabels, bindModalInteractions, askPrompt, askConfirm, askConflict, openExternalLink } from './core/modal-dialogs.js';
 export { isMenuItemDisabled, showMenuReason, bindMenuKeyboard, closeCtxMenu, closeCtxSubmenu, showCtxMenu } from './core/ctx-menu.js';

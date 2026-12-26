@@ -203,5 +203,3 @@ export const AI_AGENT_TOOLS_MULTI = [
 export const AI_EXEC_TOOL = 'exec';
 // edit_file 工具名（循环层走「Diff 预览 → 确认写入 → 撤销」专用流程）
 export const AI_EDIT_TOOL = 'edit_file';
-// 前端执行（读终端缓冲）的工具名
-export const AI_FRONTEND_TOOLS = ['read_terminal'];

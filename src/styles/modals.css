@@ -155,31 +155,7 @@
 .modal-snippets-card .nb-help-tip .mi svg { width: 14px; height: 14px; }
 .modal-snippets-card .nb-help-tip:hover,
 .modal-snippets-card .nb-help-tip:focus-visible { color: var(--text); }
-/* 说明浮层:全局 #nb-tooltip 接入时由它统一渲染,此处为弹窗自包含的同视觉浮层 */
-.modal-snippets-tip {
-  position: fixed; left: 0; top: 0;
-  z-index: var(--z-tooltip);
-  width: max-content;
-  max-width: min(280px, calc(100vw - 16px));
-  padding: 6px 9px;
-  border-radius: var(--radius-xs);
-  background: var(--titlebar-bg);
-  border: 1px solid var(--border-hover);
-  box-shadow: var(--shadow-pop);
-  color: var(--text);
-  font-family: var(--font-ui);
-  font-size: var(--fs-xs);
-  line-height: 1.5;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  pointer-events: none;
-  opacity: 0;
-  visibility: hidden;
-  transform: translateY(-2px);
-  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
-}
-.modal-snippets-tip[data-side="top"] { transform: translateY(2px); }
-.modal-snippets-tip.show { opacity: 1; visibility: visible; transform: translateY(0); }
+/* 说明浮层:全局 #nb-tooltip 接入时由它统一渲染,未接入时复用下方公共 Tooltip 基础样式并叠加位移入场 */
 /* {{}} 参数模板开关:新增栏与行内编辑共用同一枚轻量复选盒 + 等宽字形,
    关闭时原样直出,开启后才在含合法变量时弹填参框。 */
 .modal-snippet-add .snippet-param-toggle,
@@ -318,7 +294,9 @@
 .nb-help-tip .mi, .nb-help-tip .mi svg { width: 14px; height: 14px; }
 .nb-help-tip:hover, .nb-help-tip:focus-visible { color: var(--text); }
 /* 浮层单实例(core.js bindHelpTips 创建):fixed 挂 body,脱离 .settings-sec 滚动/吸附层裁切;
-   视觉 token 复用左轨 tooltip,支持多行换行,定位按 trigger rect 自动避让视口四边。 */
+   视觉 token 复用左轨 tooltip,支持多行换行,定位按 trigger rect 自动避让视口四边;
+   片段弹窗说明浮层(.modal-snippets-tip)共用此基础样式。 */
+.modal-snippets-tip,
 #nb-tooltip {
   position: fixed; left: 0; top: 0;
   z-index: var(--z-tooltip);
@@ -340,7 +318,14 @@
   visibility: hidden;
   transition: opacity var(--dur-1) var(--ease-out-expo);
 }
+.modal-snippets-tip.show,
 #nb-tooltip.show { opacity: 1; visibility: visible; }
+.modal-snippets-tip {
+  transform: translateY(-2px);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+}
+.modal-snippets-tip[data-side="top"] { transform: translateY(2px); }
+.modal-snippets-tip.show { transform: translateY(0); }
 .settings-sec > .modal-actions {
   position: sticky; bottom: 0; margin-top: auto; padding-top: 18px;
   margin-left: -4px; margin-right: -6px; margin-bottom: 0;

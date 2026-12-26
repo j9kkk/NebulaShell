@@ -322,3 +322,1018 @@ async fn epoch_change_during_negotiation_closes_old_channel_and_skips_cache() {
         "缓存代次与会话不一致必须判为未命中"
     );
 }
+
+// ───────────────────────── 递归删除目录错误处理 ─────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_remove_returns_error_when_rmdir_fails_after_contents_deleted() {
+    use std::collections::{HashMap, HashSet};
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        "/root".to_string(),
+        vec![("a.txt".to_string(), false), ("sub".to_string(), true)],
+    );
+    dirs.insert("/root/sub".to_string(), vec![]);
+    let mut fail_rmdir = HashSet::new();
+    fail_rmdir.insert("/root".to_string());
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        fail_rmdir,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+
+    let res = crate::sftp::remove(&sftp, "/root", true, true).await;
+    let err = res.expect_err("目录内容删完但 remove_dir 失败时绝不能返回 Ok(())");
+    assert!(
+        err.contains("/root"),
+        "错误信息应包含失败的目录路径，实际: {err}"
+    );
+    assert_eq!(
+        *fx.observed.removed_files.lock().unwrap(),
+        vec!["/root/a.txt".to_string()]
+    );
+    assert_eq!(
+        *fx.observed.removed_dirs.lock().unwrap(),
+        vec!["/root/sub".to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_remove_continues_best_effort_cleanup_after_rmdir_failure() {
+    use std::collections::{HashMap, HashSet};
+    // 栈式遍历先 pop sub_ok 再 pop sub_fail → to_rmdir = [/root, /root/sub_ok, /root/sub_fail]
+    // 反转执行顺序为 /root/sub_fail（先失败）→ /root/sub_ok（失败后仍继续清理）→ /root。
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        "/root".to_string(),
+        vec![("sub_fail".to_string(), true), ("sub_ok".to_string(), true)],
+    );
+    dirs.insert("/root/sub_ok".to_string(), vec![]);
+    dirs.insert("/root/sub_fail".to_string(), vec![]);
+    let mut fail_rmdir = HashSet::new();
+    fail_rmdir.insert("/root/sub_fail".to_string());
+    fail_rmdir.insert("/root".to_string());
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        fail_rmdir,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+
+    let err = crate::sftp::remove(&sftp, "/root", true, true)
+        .await
+        .expect_err("存在目录删除失败必须返回 Err");
+    assert!(
+        err.contains("共 2 次操作失败"),
+        "多处失败应汇总失败计数，实际: {err}"
+    );
+    let attempts = fx.observed.rmdir_attempts.lock().unwrap().clone();
+    assert_eq!(
+        attempts,
+        vec![
+            "/root/sub_fail".to_string(),
+            "/root/sub_ok".to_string(),
+            "/root".to_string(),
+        ],
+        "必须先触发 sub_fail 失败，再继续尝试删除兄弟目录 sub_ok 与父目录 /root"
+    );
+    let removed_dirs = fx.observed.removed_dirs.lock().unwrap().clone();
+    assert_eq!(
+        removed_dirs,
+        vec!["/root/sub_ok".to_string()],
+        "单个目录 rmdir 失败后仍应尽力清理兄弟目录"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_remove_succeeds_when_all_files_and_dirs_removed() {
+    use std::collections::HashMap;
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        "/root".to_string(),
+        vec![("a.txt".to_string(), false), ("sub".to_string(), true)],
+    );
+    dirs.insert("/root/sub".to_string(), vec![("b.txt".to_string(), false)]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+
+    crate::sftp::remove(&sftp, "/root", true, true)
+        .await
+        .expect("全部内容与目录均删除成功应返回 Ok(())");
+    assert_eq!(
+        *fx.observed.removed_files.lock().unwrap(),
+        vec!["/root/a.txt".to_string(), "/root/sub/b.txt".to_string()]
+    );
+    assert_eq!(
+        *fx.observed.removed_dirs.lock().unwrap(),
+        vec!["/root/sub".to_string(), "/root".to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_remove_timeout_does_not_replay_and_invalidates_only_original_epoch() {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    let mut dirs = HashMap::new();
+    dirs.insert("/root".to_string(), vec![]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        // 服务端 3s 后才响应 rmdir，而客户端 SFTP 超时设为 1s → 稳定触发 Timeout
+        rmdir_delay: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    sftp.set_timeout(1);
+    let orig_epoch = fx.ssh.session_epoch(&fx.sid).await.expect("会话应存在");
+
+    let store = Arc::new(crate::config::Store::load_plain(fx.dir.clone()));
+    let remote_targets = crate::ssh::RemoteTargets::default();
+    let state = crate::state::AppState {
+        store: store.clone(),
+        ssh: fx.ssh.clone(),
+        rdp: crate::rdp::RdpService::new(store.clone(), fx.ssh.clone()),
+        vnc: crate::vnc::VncService::new(store.clone(), fx.ssh.clone()),
+        forwards: crate::forward::ForwardService::new(remote_targets),
+        transfers: Arc::new(crate::transfer::TransferManager::new(
+            fx.ssh.clone(),
+            fx.dir.join("ledger"),
+        )),
+        transfer_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        force_exit: AtomicBool::new(false),
+        monitors: StdMutex::new(HashMap::new()),
+        logs: StdMutex::new(HashMap::new()),
+        log_hosts: StdMutex::new(HashMap::new()),
+        ai_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        batch_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        test_results: Arc::new(StdMutex::new(HashMap::new())),
+        test_mode: true,
+        ai_threads: Arc::new(crate::ai_threads::AiThreads::load(fx.dir.join("threads"))),
+        updater: Default::default(),
+    };
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:remove".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "path": "/root",
+            "isDir": true,
+            "recursive": true,
+        }),
+    )
+    .await
+    .expect("sftp:remove 应返回失败信封");
+
+    assert_eq!(res["ok"], json!(false), "rmdir 超时必须返回失败信封: {res}");
+    assert!(
+        res["error"].as_str().unwrap_or("").contains("Timeout"),
+        "错误应保留 Timeout 原因: {res}"
+    );
+    assert_eq!(
+        fx.observed.rmdir_attempts.lock().unwrap().len(),
+        1,
+        "rmdir 响应超时后绝不能自动重放第二次删除"
+    );
+    assert_eq!(
+        fx.observed.subsystems.load(Ordering::SeqCst),
+        1,
+        "超时后不应立即重连子系统重放删除"
+    );
+    assert!(
+        fx.ssh.cached_sftp(&fx.sid).await.is_none(),
+        "超时后原 epoch 的僵死 SFTP 缓存应被按代次清理"
+    );
+
+    // 验证按代次清理不会误伤新一代连接的 SFTP 缓存
+    fx.ssh
+        .replace_session_epoch_for_test(&fx.sid, orig_epoch + 10)
+        .await
+        .expect("会话应存在");
+    let fresh = fx.open_sftp().await;
+    fx.ssh.forget_sftp_if_epoch(&fx.sid, orig_epoch).await;
+    let still_cached = fx
+        .ssh
+        .cached_sftp(&fx.sid)
+        .await
+        .expect("旧 epoch 的 forget_sftp_if_epoch 不得清理新代次缓存");
+    assert!(Arc::ptr_eq(&fresh, &still_cached));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_remove_still_invalidates_epoch_when_timeout_follows_permission_error() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex as StdMutex;
+    // 栈式遍历反转后 rmdir 顺序: /root/sub_perm（先权限拒绝）→ /root/sub_slow（后超时）→ /root
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        "/root".to_string(),
+        vec![
+            ("sub_perm".to_string(), true),
+            ("sub_slow".to_string(), true),
+        ],
+    );
+    dirs.insert("/root/sub_perm".to_string(), vec![]);
+    dirs.insert("/root/sub_slow".to_string(), vec![]);
+    let mut fail_rmdir = HashSet::new();
+    fail_rmdir.insert("/root/sub_perm".to_string());
+    let mut delay_rmdir_paths = HashMap::new();
+    delay_rmdir_paths.insert("/root/sub_slow".to_string(), Duration::from_secs(3));
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        fail_rmdir,
+        delay_rmdir_paths,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    sftp.set_timeout(1);
+
+    let store = Arc::new(crate::config::Store::load_plain(fx.dir.clone()));
+    let state = crate::state::AppState {
+        store: store.clone(),
+        ssh: fx.ssh.clone(),
+        rdp: crate::rdp::RdpService::new(store.clone(), fx.ssh.clone()),
+        vnc: crate::vnc::VncService::new(store.clone(), fx.ssh.clone()),
+        forwards: crate::forward::ForwardService::new(crate::ssh::RemoteTargets::default()),
+        transfers: Arc::new(crate::transfer::TransferManager::new(
+            fx.ssh.clone(),
+            fx.dir.join("ledger"),
+        )),
+        transfer_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        force_exit: AtomicBool::new(false),
+        monitors: StdMutex::new(HashMap::new()),
+        logs: StdMutex::new(HashMap::new()),
+        log_hosts: StdMutex::new(HashMap::new()),
+        ai_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        batch_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        test_results: Arc::new(StdMutex::new(HashMap::new())),
+        test_mode: true,
+        ai_threads: Arc::new(crate::ai_threads::AiThreads::load(fx.dir.join("threads"))),
+        updater: Default::default(),
+    };
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:remove".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "path": "/root",
+            "isDir": true,
+            "recursive": true,
+        }),
+    )
+    .await
+    .expect("应返回失败信封");
+
+    assert_eq!(res["ok"], json!(false), "组合失败应返回失败信封: {res}");
+    let err = res["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("/root/sub_perm"),
+        "首个错误应保留先发生的权限错误，实际: {err}"
+    );
+    assert!(
+        fx.ssh.cached_sftp(&fx.sid).await.is_none(),
+        "即使首错是权限拒绝，后续命中 Timeout 后也必须按原 epoch 失效 SFTP 缓存"
+    );
+    assert_eq!(
+        fx.observed.subsystems.load(Ordering::SeqCst),
+        1,
+        "不得自动重连子系统重放删除"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_remove_does_not_replay_when_remote_deleted_before_response_timeout() {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    let mut dirs = HashMap::new();
+    dirs.insert("/root".to_string(), vec![]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        rmdir_delay: Duration::from_secs(3),
+        // 服务端实际已完成删除后再延迟回包，客户端 1s 超时未收到确认
+        rmdir_apply_before_delay: true,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    sftp.set_timeout(1);
+
+    let store = Arc::new(crate::config::Store::load_plain(fx.dir.clone()));
+    let state = crate::state::AppState {
+        store: store.clone(),
+        ssh: fx.ssh.clone(),
+        rdp: crate::rdp::RdpService::new(store.clone(), fx.ssh.clone()),
+        vnc: crate::vnc::VncService::new(store.clone(), fx.ssh.clone()),
+        forwards: crate::forward::ForwardService::new(crate::ssh::RemoteTargets::default()),
+        transfers: Arc::new(crate::transfer::TransferManager::new(
+            fx.ssh.clone(),
+            fx.dir.join("ledger"),
+        )),
+        transfer_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        force_exit: AtomicBool::new(false),
+        monitors: StdMutex::new(HashMap::new()),
+        logs: StdMutex::new(HashMap::new()),
+        log_hosts: StdMutex::new(HashMap::new()),
+        ai_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        batch_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        test_results: Arc::new(StdMutex::new(HashMap::new())),
+        test_mode: true,
+        ai_threads: Arc::new(crate::ai_threads::AiThreads::load(fx.dir.join("threads"))),
+        updater: Default::default(),
+    };
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:remove".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "path": "/root",
+            "isDir": true,
+            "recursive": true,
+        }),
+    )
+    .await
+    .expect("应返回失败信封");
+
+    assert_eq!(res["ok"], json!(false));
+    assert!(res["error"].as_str().unwrap_or("").contains("Timeout"));
+    assert_eq!(
+        *fx.observed.removed_dirs.lock().unwrap(),
+        vec!["/root".to_string()],
+        "远端实际已执行删除"
+    );
+    assert_eq!(
+        fx.observed.rmdir_attempts.lock().unwrap().len(),
+        1,
+        "远端已删但确认超时时，客户端只允许发出 1 次删除请求，绝不得重放"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_remove_failure_does_not_evict_rebuilt_sftp_instance_in_same_epoch() {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    let mut dirs = HashMap::new();
+    dirs.insert("/root".to_string(), vec![]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        rmdir_delay: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .await;
+    let sftp_old = fx.open_sftp().await;
+    sftp_old.set_timeout(1);
+
+    let store = Arc::new(crate::config::Store::load_plain(fx.dir.clone()));
+    let state = Arc::new(crate::state::AppState {
+        store: store.clone(),
+        ssh: fx.ssh.clone(),
+        rdp: crate::rdp::RdpService::new(store.clone(), fx.ssh.clone()),
+        vnc: crate::vnc::VncService::new(store.clone(), fx.ssh.clone()),
+        forwards: crate::forward::ForwardService::new(crate::ssh::RemoteTargets::default()),
+        transfers: Arc::new(crate::transfer::TransferManager::new(
+            fx.ssh.clone(),
+            fx.dir.join("ledger"),
+        )),
+        transfer_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        force_exit: AtomicBool::new(false),
+        monitors: StdMutex::new(HashMap::new()),
+        logs: StdMutex::new(HashMap::new()),
+        log_hosts: StdMutex::new(HashMap::new()),
+        ai_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        batch_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        test_results: Arc::new(StdMutex::new(HashMap::new())),
+        test_mode: true,
+        ai_threads: Arc::new(crate::ai_threads::AiThreads::load(fx.dir.join("threads"))),
+        updater: Default::default(),
+    });
+
+    // 在途发起旧通道的 sftp:remove（将于 ~1s 后超时）
+    let rm_app = fx.app.clone();
+    let rm_state = state.clone();
+    let rm_sid = fx.sid.clone();
+    let rm_task = tokio::spawn(async move {
+        crate::commands::nebula_invoke_generic(
+            rm_app,
+            &rm_state,
+            "sftp:remove".to_string(),
+            json!({
+                "sessionId": rm_sid,
+                "path": "/root",
+                "isDir": true,
+                "recursive": true,
+            }),
+        )
+        .await
+        .expect("应返回失败信封")
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            fx.observed.rmdir_attempts.lock().unwrap().len() == 1
+        })
+        .await,
+        "旧删除请求应已发出 rmdir"
+    );
+
+    // 同一连接 epoch 内，其他请求重建了全新的 SFTP 通道实例
+    fx.ssh.forget_sftp(&fx.sid).await;
+    let sftp_new = fx.open_sftp().await;
+    assert!(!Arc::ptr_eq(&sftp_old, &sftp_new));
+
+    // 等待旧删除请求超时返回：forget_sftp_if_match 不得误删同 epoch 的新实例
+    let res = rm_task.await.expect("任务不应 panic");
+    assert_eq!(res["ok"], json!(false));
+    assert!(res["error"].as_str().unwrap_or("").contains("Timeout"));
+
+    let cached = fx
+        .ssh
+        .cached_sftp(&fx.sid)
+        .await
+        .expect("同 epoch 已重建的新 SFTP 实例绝不能被旧删除的超时报错误删");
+    assert!(Arc::ptr_eq(&cached, &sftp_new));
+}
+
+fn app_state_for_sftp_fx(fx: &Fixture) -> Arc<crate::state::AppState> {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    let store = Arc::new(crate::config::Store::load_plain(fx.dir.clone()));
+    Arc::new(crate::state::AppState {
+        store: store.clone(),
+        ssh: fx.ssh.clone(),
+        rdp: crate::rdp::RdpService::new(store.clone(), fx.ssh.clone()),
+        vnc: crate::vnc::VncService::new(store.clone(), fx.ssh.clone()),
+        forwards: crate::forward::ForwardService::new(crate::ssh::RemoteTargets::default()),
+        transfers: Arc::new(crate::transfer::TransferManager::new(
+            fx.ssh.clone(),
+            fx.dir.join("ledger"),
+        )),
+        transfer_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        force_exit: AtomicBool::new(false),
+        monitors: StdMutex::new(HashMap::new()),
+        logs: StdMutex::new(HashMap::new()),
+        log_hosts: StdMutex::new(HashMap::new()),
+        ai_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        batch_aborts: Arc::new(StdMutex::new(HashMap::new())),
+        test_results: Arc::new(StdMutex::new(HashMap::new())),
+        test_mode: true,
+        ai_threads: Arc::new(crate::ai_threads::AiThreads::load(fx.dir.join("threads"))),
+        updater: Default::default(),
+    })
+}
+
+/// 任务 4：只读操作（sftp:list）在同 epoch 下命中通道死亡特征时自动清理并重试 1 次；
+/// 若重试仍失败，错误信息必须同时保留首次失败原因与重试失败原因，绝不吞掉真实二次错误。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_readonly_retry_preserves_both_initial_and_retry_error_reasons() {
+    use std::collections::HashMap;
+    let mut dirs = HashMap::new();
+    dirs.insert("/root".to_string(), vec![]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        opendir_first_delay: Duration::from_secs(3),
+        fail_opendir_after_first: true,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    sftp.set_timeout(1);
+    let state = app_state_for_sftp_fx(&fx);
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:list".to_string(),
+        json!({ "sessionId": fx.sid, "path": "/root" }),
+    )
+    .await
+    .expect("应返回失败信封");
+
+    assert_eq!(res["ok"], json!(false), "二次失败应返回失败信封: {res}");
+    let err = res["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("首次失败:") && err.contains("Timeout"),
+        "错误信息必须保留首次超时原因: {err}"
+    );
+    assert!(
+        err.contains("重试失败:") && (err.contains("Permission") || err.contains("permission")),
+        "错误信息必须保留二次真实失败原因，不得覆盖为首次错误: {err}"
+    );
+    assert_eq!(
+        fx.observed.opendir_attempts.lock().unwrap().len(),
+        2,
+        "只读操作在同 epoch 下应精确重试 1 次"
+    );
+    assert_eq!(
+        fx.observed.subsystems.load(Ordering::SeqCst),
+        2,
+        "应在同 epoch 下重开一次 SFTP 子系统"
+    );
+}
+
+/// 任务 4：只读操作（sftp:list）在途超时期间发生同 SID 换代（epoch 变化），
+/// 不得误清理新连接缓存，也不得把旧请求重试到新一代连接上，且错误保留两次失败原因。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_readonly_retry_does_not_retry_across_epoch_replacement() {
+    use std::collections::HashMap;
+    let mut dirs = HashMap::new();
+    dirs.insert("/root".to_string(), vec![]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        opendir_first_delay: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .await;
+    let sftp_old = fx.open_sftp().await;
+    sftp_old.set_timeout(1);
+    let orig_epoch = fx.ssh.session_epoch(&fx.sid).await.expect("会话应存在");
+    let state = app_state_for_sftp_fx(&fx);
+
+    let notified = fx.observed.op_entered.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let list_app = fx.app.clone();
+    let list_state = state.clone();
+    let list_sid = fx.sid.clone();
+    let list_task = tokio::spawn(async move {
+        crate::commands::nebula_invoke_generic(
+            list_app,
+            &list_state,
+            "sftp:list".to_string(),
+            json!({ "sessionId": list_sid, "path": "/root" }),
+        )
+        .await
+        .expect("应返回失败信封")
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), notified)
+        .await
+        .expect("旧只读请求应已发出 opendir");
+
+    // 同 SID 换代为新 epoch 并建立新一代 SFTP 缓存
+    fx.ssh
+        .replace_session_epoch_for_test(&fx.sid, orig_epoch + 10)
+        .await
+        .expect("换代应成功");
+    let sftp_new = fx.open_sftp().await;
+    assert!(!Arc::ptr_eq(&sftp_old, &sftp_new));
+
+    let res = list_task.await.expect("任务不应 panic");
+    assert_eq!(res["ok"], json!(false), "换代后不得误重试成功: {res}");
+    let err = res["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("首次失败:") && err.contains("Timeout"),
+        "应保留首次失败原因: {err}"
+    );
+    assert!(
+        err.contains("重试建连失败:") && err.contains("换代"),
+        "应明确指出会话已换代取消重试: {err}"
+    );
+    assert_eq!(
+        fx.observed.opendir_attempts.lock().unwrap().len(),
+        1,
+        "同 SID 换代后绝不得在新连接上重试旧只读请求"
+    );
+    let cached = fx
+        .ssh
+        .cached_sftp(&fx.sid)
+        .await
+        .expect("新 epoch 的 SFTP 缓存不得被旧请求误删");
+    assert!(Arc::ptr_eq(&cached, &sftp_new));
+}
+
+/// 任务 4：非幂等变更操作（mkdir / rename / writeText）超时绝不自动重放，
+/// 且按 `(epoch, Arc::ptr_eq)` 条件清理缓存，不误伤同 epoch 已重建的新实例。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_mutations_never_replay_on_timeout_and_evict_only_matching_instance() {
+    // 1) sftp:mkdir 超时不重放 + 不误删同 epoch 新重建实例
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            mkdir_delay: Duration::from_secs(3),
+            ..Default::default()
+        })
+        .await;
+        let sftp_old = fx.open_sftp().await;
+        sftp_old.set_timeout(1);
+        let state = app_state_for_sftp_fx(&fx);
+
+        let notified = fx.observed.op_entered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let app = fx.app.clone();
+        let st = state.clone();
+        let sid = fx.sid.clone();
+        let task = tokio::spawn(async move {
+            crate::commands::nebula_invoke_generic(
+                app,
+                &st,
+                "sftp:mkdir".to_string(),
+                json!({ "sessionId": sid, "path": "/tmp/newdir" }),
+            )
+            .await
+            .expect("应返回失败信封")
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .expect("mkdir 请求应已发出");
+
+        // 同 epoch 下其他请求重建了新实例
+        fx.ssh.forget_sftp(&fx.sid).await;
+        let sftp_new = fx.open_sftp().await;
+        assert!(!Arc::ptr_eq(&sftp_old, &sftp_new));
+
+        let res = task.await.expect("任务不应 panic");
+        assert_eq!(res["ok"], json!(false));
+        assert!(res["error"].as_str().unwrap_or("").contains("Timeout"));
+        assert_eq!(
+            fx.observed.mkdir_attempts.lock().unwrap().len(),
+            1,
+            "sftp:mkdir 超时绝不得自动重放"
+        );
+        let cached = fx
+            .ssh
+            .cached_sftp(&fx.sid)
+            .await
+            .expect("旧 mkdir 超时不得误删同 epoch 新建的 SFTP 实例");
+        assert!(Arc::ptr_eq(&cached, &sftp_new));
+    }
+
+    // 2) sftp:rename 超时不重放且清理当前僵死缓存
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            rename_delay: Duration::from_secs(3),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+        sftp.set_timeout(1);
+        let state = app_state_for_sftp_fx(&fx);
+
+        let res = crate::commands::nebula_invoke_generic(
+            fx.app.clone(),
+            &state,
+            "sftp:rename".to_string(),
+            json!({ "sessionId": fx.sid, "from": "/a", "to": "/b" }),
+        )
+        .await
+        .expect("应返回失败信封");
+
+        assert_eq!(res["ok"], json!(false));
+        assert!(res["error"].as_str().unwrap_or("").contains("Timeout"));
+        assert_eq!(
+            fx.observed.rename_attempts.lock().unwrap().len(),
+            1,
+            "sftp:rename 超时绝不得自动重放"
+        );
+        assert_eq!(fx.observed.subsystems.load(Ordering::SeqCst), 1);
+        assert!(
+            fx.ssh.cached_sftp(&fx.sid).await.is_none(),
+            "sftp:rename 超时后应按匹配实例清理僵死缓存"
+        );
+    }
+
+    // 3) sftp:writeText 超时不重放（既不走 sftp 通道重放，也不回退二次原位覆写）
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            data: Arc::new(b"hello".to_vec()),
+            write_open_delay: Duration::from_secs(3),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+        sftp.set_timeout(1);
+        let state = app_state_for_sftp_fx(&fx);
+
+        let res = crate::commands::nebula_invoke_generic(
+            fx.app.clone(),
+            &state,
+            "sftp:writeText".to_string(),
+            json!({
+                "sessionId": fx.sid,
+                "remotePath": "/tmp/app.conf",
+                "content": "updated",
+                "force": true,
+            }),
+        )
+        .await
+        .expect("应返回失败信封");
+
+        assert_eq!(res["ok"], json!(false));
+        assert!(res["error"].as_str().unwrap_or("").contains("Timeout"));
+        assert_eq!(
+            fx.observed.write_open_attempts.lock().unwrap().len(),
+            1,
+            "sftp:writeText 超时绝不得重放或触发第二次写入"
+        );
+        assert_eq!(fx.observed.subsystems.load(Ordering::SeqCst), 1);
+        assert!(
+            fx.ssh.cached_sftp(&fx.sid).await.is_none(),
+            "sftp:writeText 超时后应清理原僵死缓存"
+        );
+    }
+}
+
+/// Sol P2 回归：`is_channel_dead_error` 必须识别 `write channel closed` 与 `sender dropped`，
+/// 且 `write_text` 遇到此类通道死亡错误（服务端提前关闭通道）时不得回退二次原位覆写。
+#[test]
+fn channel_dead_error_recognizes_write_channel_closed_and_sender_dropped() {
+    for dead in [
+        "Timeout",
+        "session closed",
+        "UnexpectedEof",
+        "SendError: channel closed",
+        "channel closed",
+        "write channel closed",
+        "Write channel closed unexpectedly",
+        "sender dropped",
+        "SFTP error: Sender dropped",
+    ] {
+        assert!(
+            crate::sftp::is_channel_dead_error(dead),
+            "应识别为 SFTP 通道死亡错误: {dead}"
+        );
+    }
+    for non_dead in ["Permission denied", "No such file", "File already exists"] {
+        assert!(
+            !crate::sftp::is_channel_dead_error(non_dead),
+            "普通业务错误不得误判为通道死亡: {non_dead}"
+        );
+    }
+}
+
+/// Sol P2 回归：`sftp:downloadTree` 中途遭遇通道死亡（第 1 个文件已落盘，第 2 个文件超时）时：
+/// 1. 不得把通道死亡吞进成功信封的 `failed`，必须触发外层同 `epoch` 自愈重试；
+/// 2. 重试恢复时跳过已完成的第 1 个文件（绝不重复下载、绝不生成 `a (1).txt` 重复副本）；
+/// 3. 最终两个文件完整落盘一次且计数精确。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_download_tree_recovers_mid_tree_channel_death_without_duplicating_done_files() {
+    use std::collections::HashMap;
+    let payload = b"nebula-tree-file-body".to_vec();
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        "/tree".to_string(),
+        vec![("a.txt".to_string(), false), ("b.txt".to_string(), false)],
+    );
+    let mut delay_first_read_open_paths = HashMap::new();
+    delay_first_read_open_paths.insert("/tree/b.txt".to_string(), Duration::from_secs(3));
+
+    let fx = Fixture::start(MockSftpOpts {
+        data: Arc::new(payload.clone()),
+        dirs,
+        delay_first_read_open_paths,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    sftp.set_timeout(1);
+    let state = app_state_for_sftp_fx(&fx);
+    let local_root = fx.local("dl-root");
+    std::fs::create_dir_all(&local_root).unwrap();
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:downloadTree".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "remotePath": "/tree",
+            "localPath": local_root.to_string_lossy(),
+        }),
+    )
+    .await
+    .expect("应返回响应信封");
+
+    assert_eq!(res["ok"], json!(true), "同 epoch 自愈恢复应成功: {res}");
+    assert_eq!(res["data"]["done"], json!(2), "两份文件都应计入 done");
+    assert_eq!(
+        res["data"]["failed"],
+        json!(0),
+        "通道死亡恢复后 failed 应为 0"
+    );
+    assert_eq!(
+        fx.observed.subsystems.load(Ordering::SeqCst),
+        2,
+        "中途通道死亡必须中断并触发同 epoch 重建 SFTP 子系统"
+    );
+
+    let read_opens = fx.observed.read_open_attempts.lock().unwrap().clone();
+    let a_opens = read_opens
+        .iter()
+        .filter(|p| p.as_str() == "/tree/a.txt")
+        .count();
+    let b_opens = read_opens
+        .iter()
+        .filter(|p| p.as_str() == "/tree/b.txt")
+        .count();
+    assert_eq!(
+        a_opens, 1,
+        "已完成的 a.txt 在重试时绝不得重新下载: {read_opens:?}"
+    );
+    assert_eq!(
+        b_opens, 2,
+        "失败的 b.txt 应在重试时补齐下载: {read_opens:?}"
+    );
+
+    let out_dir = local_root.join("tree");
+    let mut files: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        vec!["a.txt".to_string(), "b.txt".to_string()],
+        "不得生成 a (1).txt 重复文件"
+    );
+    assert_eq!(std::fs::read(out_dir.join("a.txt")).unwrap(), payload);
+    assert_eq!(std::fs::read(out_dir.join("b.txt")).unwrap(), payload);
+}
+
+/// Sol P2 回归：`sftp:downloadTree` 在目录遍历 `read_dir` 命中通道死亡且重试仍失败时，
+/// 不得吞错为 `ok:true / failed:1`，必须返回失败信封且同时保留首次与重试两次失败原因。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_download_tree_propagates_dual_error_when_readdir_channel_dies_and_retry_fails() {
+    use std::collections::HashMap;
+    let mut dirs = HashMap::new();
+    dirs.insert("/tree".to_string(), vec![("a.txt".to_string(), false)]);
+
+    let fx = Fixture::start(MockSftpOpts {
+        dirs,
+        opendir_first_delay: Duration::from_secs(3),
+        fail_opendir_after_first: true,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    sftp.set_timeout(1);
+    let state = app_state_for_sftp_fx(&fx);
+    let local_root = fx.local("dl-fail-root");
+    std::fs::create_dir_all(&local_root).unwrap();
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:downloadTree".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "remotePath": "/tree",
+            "localPath": local_root.to_string_lossy(),
+        }),
+    )
+    .await
+    .expect("应返回失败信封");
+
+    assert_eq!(res["ok"], json!(false), "通道死亡不得吞成 ok:true: {res}");
+    let err = res["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("首次失败:") && err.contains("Timeout") && err.contains("重试失败:"),
+        "必须保留首次超时与重试失败两次原因: {err}"
+    );
+}
+
+/// Sol P2 回归：`write_text` 遇到已关闭 SFTP 通道（触发 `write channel closed` / `session closed`）时，
+/// 不得回退执行原位覆写，且外层 `sftp_mutate_op` 必须按匹配实例清理坏缓存。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_write_text_on_closed_channel_never_falls_back_and_evicts_dead_cache() {
+    let fx = Fixture::start(MockSftpOpts {
+        data: Arc::new(b"hello".to_vec()),
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    // 主动关闭底层 SFTP 通道但保留在缓存中，模拟「通道半死/写通道关闭」
+    let _ = sftp.close().await;
+    assert!(fx.ssh.cached_sftp(&fx.sid).await.is_some());
+    let state = app_state_for_sftp_fx(&fx);
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:writeText".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "remotePath": "/tmp/app.conf",
+            "content": "updated",
+            "force": true,
+        }),
+    )
+    .await
+    .expect("应返回失败信封");
+
+    assert_eq!(res["ok"], json!(false), "死通道写入必须失败: {res}");
+    let err = res["error"].as_str().unwrap_or("");
+    assert!(
+        crate::sftp::is_channel_dead_error(err),
+        "底层关闭通道错误必须被识别为通道死亡: {err}"
+    );
+    assert!(
+        fx.observed.write_open_attempts.lock().unwrap().is_empty(),
+        "死通道不得触发原位覆写"
+    );
+    assert!(
+        fx.ssh.cached_sftp(&fx.sid).await.is_none(),
+        "命中通道死亡特征后外层必须清理该僵死缓存"
+    );
+}
+
+/// Sol P2 回归：`sftp:downloadTree` 在文件**读取期**遭遇远端关闭通道（触发 `channel closed` / EOF）时：
+/// 1. 失败分支正确 `.await` 删除 `.nbpart-*` 临时文件（零残留）；
+/// 2. 通道死亡错误向上透传触发同 `epoch` 自愈重试，跳过已完成的 `a.txt`、补齐 `b.txt`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sftp_download_tree_cleans_nbpart_and_recovers_on_read_phase_channel_closed() {
+    use std::collections::HashMap;
+    let payload = b"read-phase-channel-closed-payload".to_vec();
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        "/tree".to_string(),
+        vec![("a.txt".to_string(), false), ("b.txt".to_string(), false)],
+    );
+
+    let fx = Fixture::start(MockSftpOpts {
+        data: Arc::new(payload.clone()),
+        dirs,
+        drop_stream_on_first_read_path: Some("/tree/b.txt".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let _ = fx.open_sftp().await;
+    let state = app_state_for_sftp_fx(&fx);
+    let local_root = fx.local("dl-read-close-root");
+    std::fs::create_dir_all(&local_root).unwrap();
+
+    let res = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:downloadTree".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "remotePath": "/tree",
+            "localPath": local_root.to_string_lossy(),
+        }),
+    )
+    .await
+    .expect("应返回响应信封");
+
+    assert_eq!(
+        res["ok"],
+        json!(true),
+        "读期断链应在同 epoch 重试恢复: {res}"
+    );
+    assert_eq!(res["data"]["done"], json!(2));
+    assert_eq!(res["data"]["failed"], json!(0));
+    assert_eq!(
+        fx.observed.subsystems.load(Ordering::SeqCst),
+        2,
+        "读期通道关闭必须重建 SFTP 子系统"
+    );
+
+    let out_dir = local_root.join("tree");
+    let mut entries: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["a.txt".to_string(), "b.txt".to_string()],
+        "不得残留任何 .nbpart-* 临时文件或重复副本: {entries:?}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("a.txt")).unwrap(), payload);
+    assert_eq!(std::fs::read(out_dir.join("b.txt")).unwrap(), payload);
+
+    let read_opens = fx.observed.read_open_attempts.lock().unwrap().clone();
+    assert_eq!(
+        read_opens
+            .iter()
+            .filter(|p| p.as_str() == "/tree/a.txt")
+            .count(),
+        1,
+        "已完成的 a.txt 不得重复下载"
+    );
+}

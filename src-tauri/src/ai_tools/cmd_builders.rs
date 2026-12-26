@@ -126,7 +126,7 @@ pub(super) async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Val
         }
         journal_cmd(args)
     } else {
-        let sftp = match ctx.state.ssh.open_sftp(&ctx.sid).await {
+        let sftp = match ctx.state.ssh.open_sftp_for_epoch(&ctx.sid, ctx.epoch).await {
             Ok(s) => s,
             Err(e) => {
                 return err_or_gone(
@@ -165,6 +165,7 @@ pub(super) async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Val
         ctx.app,
         RunSpec {
             sid: &ctx.sid,
+            epoch: ctx.epoch,
             cmd: &cmd,
             cwd: "",
             sudo_password: None,

@@ -4,7 +4,7 @@ import { refreshHosts } from './refresh.js';
 import { MASKED_SECRET, addHostTag } from './modal-form.js';
 import { HOST_PROTOCOLS, RDP_FRAME_RATES, normalizeProtocol } from './protocols.js';
 import { hostForm } from './modal-state.js';
-import { clearHostFormErrors, showHostFormErrors, vncArdCredentialErrors } from './modal-errors.js';
+import { clearHostFormErrors, showHostFormErrors, showHostSaveError, vncArdCredentialErrors } from './modal-errors.js';
 
 /// 从主机弹窗收集 VNC 专属字段;非 VNC 协议返回 undefined(不写入 payload)。
 export function collectVncPayload(protocol) {
@@ -217,10 +217,17 @@ export async function saveHostModal() {
 
   try {
     await api('hosts:save', payload);
-    closeModal('#modal-host');
-    toast('已保存主机', 'success');
+  } catch (e) {
+    const msg = e?.message || '未知错误';
+    showHostSaveError(msg);
+    toast('保存失败：' + msg, 'error');
+    return;
+  }
+  closeModal('#modal-host');
+  toast('已保存主机', 'success');
+  try {
     await refreshHosts();
   } catch (e) {
-    toast('保存失败：' + e.message, 'error');
+    toast('刷新主机列表失败：' + (e?.message || '未知错误'), 'error');
   }
 }

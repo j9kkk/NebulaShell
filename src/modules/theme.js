@@ -364,9 +364,6 @@ export const TERM_PALETTES = [
   },
 ];
 
-/// 内置预设(不含 follow);UI 的预设网格直接按这个顺序铺 9 张卡。
-export const BUILTIN_TERM_PALETTES = TERM_PALETTES;
-
 /// 导入时缺键的补全基准:一律以星云暗为底,不跟随当前外观 —— 导入的主题必须
 /// 和「当时屏幕是什么外观」无关,否则同一份文件在两台机器上导进来颜色不同。
 export const TERM_FALLBACK_COLORS = { ...APP_PALETTES.nebula };

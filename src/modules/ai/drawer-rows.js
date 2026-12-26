@@ -320,24 +320,24 @@ export function openDrawerMoreMenu(trigger) {
 }
 
 
-function purgeEmptyThreads() {
+async function purgeEmptyThreads() {
   const act = activeAiThread();
   const victims = [...state.aiThreads.values()]
     .filter((th) => th !== act && !th.history?.length && !threadEntriesOf(th).length && !threadBusy(th))
     .map((th) => th.id);
   if (!victims.length) return toast('没有可清理的空对话', 'info');
   // 软删自己会弹带 10s 倒计时与「撤销」的 Toast，这里不再补第二条，避免双 Toast 叠压。
-  softDeleteThreads(victims, { label: '已清理' });
+  await softDeleteThreads(victims, { label: '已清理' });
   renderAiDrawer($('#ai-drawer-search')?.value || '');
 }
 
 
-function purgeUnpinnedThreads() {
+async function purgeUnpinnedThreads() {
   const act = activeAiThread();
   const victims = [...state.aiThreads.values()]
     .filter((th) => th !== act && !th.pinned && !threadBusy(th))
     .map((th) => th.id);
   if (!victims.length) return toast('没有可清理的非置顶对话', 'info');
-  softDeleteThreads(victims, { label: '已清空' });
+  await softDeleteThreads(victims, { label: '已清空' });
   renderAiDrawer($('#ai-drawer-search')?.value || '');
 }

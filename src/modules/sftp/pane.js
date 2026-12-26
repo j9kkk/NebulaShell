@@ -4,10 +4,11 @@ import { fmtDateTime, fmtMtime, fmtSize } from '../../shared/format.js';
 import { accelOf } from '../keymap.js';
 import { ctxSections } from '../../shared/menu-spec.js';
 import { escapeHtml } from '../../shared/host-util.js';
+import { isUncertainSftpError } from '../../shared/sftp-error.js';
 import {
   fileActions, filePaneFromEl, filePanesIn, fileParent, findFilePane, isFilePaneCurrent,
   ownerOf, paneSession, paneSnapshot, paneTransportSessionOf, q, reconnectFilePane, remoteEntryPath,
-  snapshotFileTarget, tabHasTerminalPane, validEntryName,
+  setFilePaneStatus, snapshotFileTarget, tabHasTerminalPane, validEntryName,
 } from './state.js';
 import {
   cancelFileListRender, clearFileSelection, focusFileList, moveFileSelection, renderFilePane, scheduleStatMeta, selectAllEntries,
@@ -163,14 +164,15 @@ export function buildFilePane(pane) {
     const okBtn = q('.fp-mkdir-ok');
     const name = q('.fp-mkdir-name').value.trim();
     if (!validEntryName(name)) return toast('名称不能为空、包含路径分隔符或为 . / ..', 'error');
+    const isRename = !!pane.renameMode;
+    const target = isRename ? pane.renameMode : pane.mkdirTarget;
     okBtn.disabled = true;
     try {
-      if (pane.renameMode) {
+      if (isRename) {
         await fileActions.commitFileRename(name, pane);
         toast('已重命名', 'success');
         return;
       }
-      const target = pane.mkdirTarget;
       if (!isFilePaneCurrent(target)) return toast('目录已切换,请重新新建', 'error');
       await api('sftp:mkdir', { sessionId: target.sessionId, path: remoteEntryPath(target.cwd, name) });
       toast('目录已创建', 'success');
@@ -180,7 +182,16 @@ export function buildFilePane(pane) {
         await loadFileDir(pane, target.cwd, { force: true });
       }
     } catch (e) {
-      toast('操作失败:' + e.message, 'error');
+      const uncertain = isUncertainSftpError(e);
+      const label = isRename ? '重命名失败' : '新建目录失败';
+      const msg = uncertain
+        ? `${label}（结果不确定，请确认远端目录）:${e.message}`
+        : `${isRename ? '重命名失败' : '操作失败'}:${e.message}`;
+      if (target) setFilePaneStatus(target, msg);
+      toast(msg, 'error');
+      if (uncertain && !isRename && isFilePaneCurrent(target) && paneSession(pane)) {
+        await loadFileDir(pane, target.cwd, { force: true });
+      }
     } finally { okBtn.disabled = false; }
   });
   q('.fp-mkdir-cancel').addEventListener('click', () => {
@@ -201,8 +212,17 @@ export function buildFilePane(pane) {
         q('.fp-chmod-row').classList.add('hidden');
         await loadFileDir(pane, target.cwd, { force: true });
       }
-    } catch (e) { toast('修改权限失败:' + e.message, 'error'); }
-    finally { okBtn.disabled = false; }
+    } catch (e) {
+      const uncertain = isUncertainSftpError(e);
+      const msg = uncertain
+        ? `修改权限失败（结果不确定，请确认远端权限）:${e.message}`
+        : `修改权限失败:${e.message}`;
+      setFilePaneStatus(target, msg);
+      toast(msg, 'error');
+      if (uncertain && isFilePaneCurrent(target) && paneSession(pane)) {
+        await loadFileDir(pane, target.cwd, { force: true });
+      }
+    } finally { okBtn.disabled = false; }
   });
   q('.fp-chmod-cancel').addEventListener('click', () => q('.fp-chmod-row').classList.add('hidden'));
   // 断链提示条的「重连」:真正重连当前标签主机;连上后由 syncFilePanesForTab
