@@ -7,6 +7,24 @@
 > （最后到 1.5.0），那些版本均未作为正式版发布，相关 tag 与 Release 已移除；
 > 其间积累的全部功能都包含在 0.1.0 中。
 
+## [0.21.5] - 2026-12-26
+
+一条主线：四阶段全仓稳定性修复、数据与会话一致性加固及长期架构治理——修复 IPC 信封与并发竞态缺陷，统一配置/AI 历史事务落盘与损坏保护，收紧凭据存储、SFTP 代次重试与 AI 主机范围校验，并拆分前后端超大模块、落地自动化架构门禁。
+
+### 确定性缺陷与并发修复
+- **SFTP IPC 契约与递归删除**：修复 `sftp:statMeta` 与 `sftp:dirSize` 缺少统一 `{ ok, data }` 外层信封导致前端 `api()` 判错的问题；修复递归删除吞掉 `remove_dir` 错误的问题（错误汇总上报且保留兄弟目录尽力清理，前端部分失败精确展示成功/失败计数）。
+- **前端异步监听与生产探针隔离**：修复 `nebula-shim.js` 异步事件监听在 `listen()` 未 resolve 前调用 `off()` 丢失注销的竞态；收紧 E2E 探针、`ui-contract` 全量 DOM 观察器与 `nebula_test_result` 的测试模式门控（仅 `NEBULA_TEST=1` 生效，生产构建可通过 `NEBULA_INCLUDE_E2E_PROBES=0` 零残留裁剪）。
+- **显式保存反馈与并发保护**：消除设置、书签、转发规则、指纹与云账号等显式保存路径的 `.save().ok()` 静默吞错；常用命令新增/编辑/删除改为稳定运行期 ID 串行队列并保护行内编辑草稿与其他设置字段；云账号删除引入单调世代号防旧刷新与迟到拉取回填；远端端口转发补齐删除先提交后停监听、在途取消、超时宽限回收与按会话隔离防误杀孤儿监听。
+
+### 数据一致性与安全边界
+- **配置与 AI 历史事务落盘及损坏保护**：`Store` 与 `AiThreads` 统一引入 `write_lock` 串行提交与先写盘再发布内存事务，消除旧快照覆盖新快照竞态；加载期严格校验顶层及嵌套容器 schema，区分文件不存在与 IO/JSON 损坏，损坏时进入 `load_error` 保护态禁止退出刷盘覆盖原文件并提供原子防覆写备份解锁；AI 对话保存/删除/超限淘汰收口至统一串行持久化队列。
+- **凭据存储与私钥导入安全**：禁止 `Store::enc` 在加密失败时静默降级写入 `plain:` 可逆编码（保留历史 `plain:` 兼容只读），新增 `dec_checked` 区分缺失与坏密文；导入覆盖私钥改用同目录临时文件与零额外空间 `rename` 备份回滚，并拒绝非普通文件目标路径。
+- **SFTP 代次重试与 AI 范围绑定**：SFTP 明确区分只读操作（绑定 `(epoch, Arc::ptr_eq)` 同代次重试 1 次并保留双失败原因，`download_tree` 中途断连清理 `.nbpart` 且不重复覆盖已完成文件）与变更操作（禁止自动重放）；`ai:tool-exec` 与 `ai:rollback-edit` 前后端统一 fail-closed 范围校验，将 `hostKey` 与目标会话稳定主机键及 `epoch` 原子绑定（含 `cwd` 探测与单调缓存）。
+
+### 架构治理与代码精简
+- **重复清理与模块拆分**：合并 AI 输入框光标解析、Tooltip 公共基础样式、自动/手动录像错误回调与 RDP/VNC 二进制帧通道构造，清理 15 个零引用 JS 导出、未调用 Rust 辅助函数与无引用依赖 `notify-rust`；按职责拆分 `src-tauri/src/ai/`、`commands/ssh/`、`commands/sftp/`、`src/modules/cast-player/` 与 `monitor/charts-series.js`。
+- **边界收拢与自动化门禁**：`Store.data` 收紧为 `pub(in crate::config)` 并封装至 `config/domain.rs`，高频 IPC 引入向后兼容的强类型反序列化结构体；前端 `core/state.js` 按 6 大业务域提供域视图与受控写助手；新增零磁盘副作用架构门禁 `scripts/check-arch-guards.mjs`（`npm run check:arch`）并全量同步 `ARCHITECTURE.md`。
+
 ## [0.21.4] - 2026-12-25
 
 一条主线：集中修复菜单搜索与全站中文输入法组合态（IME）交互、优化 Windows ClearType 字体与滚动画布清晰度，并强化 SSH 断连即时诊断、通道超时分层与 AI 多机链路恢复稳定性。
