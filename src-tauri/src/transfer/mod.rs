@@ -29,8 +29,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 mod engine;
 mod ledger;
@@ -44,15 +44,76 @@ use task::Task;
 const MAX_DEPTH: usize = 128;
 const MAX_ENTRIES: usize = 100_000;
 const GLOBAL_CONCURRENCY: usize = 2;
+const ENDPOINT_CONCURRENCY: usize = 1;
+const ENDPOINT_SEM_SWEEP_INTERVAL: u64 = 64;
+const ENDPOINT_MAP_SHRINK_THRESHOLD: usize = 64;
 const RENAME_ATTEMPTS: usize = 1000;
 /// 注册表里的终态任务上限:超出后先淘汰最早的终态任务(UI 自己留快照)
 const MAX_RETAINED: usize = 100;
+
+type EndpointSemMap = Arc<Mutex<HashMap<String, Weak<Semaphore>>>>;
+
+/// 端点信号量的强引用租约:持有期间保证映射表中的 `Weak<Semaphore>` 可被同端点
+/// 并发等待者升级复用;释放时先 drop 自身 `Arc<Semaphore>`,再在同一把锁下仅当
+/// 对应表项 `strong_count() == 0` 时移除失效键,避免交接窗口误删活跃信号量。
+pub(super) struct EndpointSem {
+    sem: Option<Arc<Semaphore>>,
+    session_id: String,
+    table: EndpointSemMap,
+}
+
+/// 端点并发许可:按 Rust 字段声明顺序先释放 `_permit`(归还许可并释放其持有的
+/// `Arc<Semaphore>`),再 drop `_guard` 回收已无强引用的表项。
+pub(super) struct EndpointPermit {
+    _permit: OwnedSemaphorePermit,
+    _guard: EndpointSem,
+}
+
+impl EndpointSem {
+    #[cfg(test)]
+    pub(super) fn semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(self.sem.as_ref().expect("EndpointSem active"))
+    }
+
+    pub(super) async fn acquire_owned(self) -> Result<EndpointPermit, AcquireError> {
+        let sem = Arc::clone(self.sem.as_ref().expect("EndpointSem active"));
+        let permit = sem.acquire_owned().await?;
+        Ok(EndpointPermit {
+            _permit: permit,
+            _guard: self,
+        })
+    }
+}
+
+impl Drop for EndpointSem {
+    fn drop(&mut self) {
+        drop(self.sem.take());
+        if let Ok(mut map) = self.table.lock() {
+            if map
+                .get(&self.session_id)
+                .is_some_and(|w| w.strong_count() == 0)
+            {
+                map.remove(&self.session_id);
+                TransferManager::maybe_shrink_endpoint_map(&mut map);
+            }
+        }
+    }
+}
+
+impl EndpointPermit {
+    #[cfg(test)]
+    pub(super) fn semaphore(&self) -> &Arc<Semaphore> {
+        self._permit.semaphore()
+    }
+}
 
 pub struct TransferManager {
     pub(super) ssh: Arc<SshService>,
     tasks: Mutex<Vec<Arc<Task>>>,
     schedule: Arc<Semaphore>,
-    endpoint_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
+    endpoint_sems: EndpointSemMap,
+    /// 端点信号量获取计数:周期性清扫可能残留的失效 Weak 项
+    endpoint_sem_ops: AtomicU64,
     ledger_path: PathBuf,
     /// 主机摘要 → 待清理的远端临时文件路径(跨重启持久化)
     ledger: Mutex<HashMap<String, Vec<String>>>,
@@ -156,7 +217,8 @@ impl TransferManager {
             ssh,
             tasks: Mutex::new(Vec::new()),
             schedule: Arc::new(Semaphore::new(GLOBAL_CONCURRENCY)),
-            endpoint_sems: Mutex::new(HashMap::new()),
+            endpoint_sems: Arc::new(Mutex::new(HashMap::new())),
+            endpoint_sem_ops: AtomicU64::new(0),
             ledger_path,
             ledger: Mutex::new(ledger),
             ledger_seq: AtomicU64::new(0),
@@ -164,11 +226,66 @@ impl TransferManager {
         }
     }
 
-    fn endpoint_sem(&self, session_id: &str) -> Arc<Semaphore> {
+    fn maybe_shrink_endpoint_map(map: &mut HashMap<String, Weak<Semaphore>>) {
+        if map.capacity() > ENDPOINT_MAP_SHRINK_THRESHOLD && map.len() * 4 < map.capacity() {
+            map.shrink_to(map.len().max(16));
+        }
+    }
+
+    fn prune_endpoint_map(map: &mut HashMap<String, Weak<Semaphore>>) {
+        map.retain(|_, w| w.strong_count() > 0);
+        Self::maybe_shrink_endpoint_map(map);
+    }
+
+    pub(super) fn endpoint_sem(&self, session_id: &str) -> EndpointSem {
         let mut map = self.endpoint_sems.lock().unwrap();
-        map.entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(1)))
-            .clone()
+        if self.endpoint_sem_ops.fetch_add(1, Ordering::Relaxed) % ENDPOINT_SEM_SWEEP_INTERVAL == 0
+        {
+            Self::prune_endpoint_map(&mut map);
+        }
+        let sem = match map.get(session_id).and_then(Weak::upgrade) {
+            Some(existing) => existing,
+            None => {
+                let fresh = Arc::new(Semaphore::new(ENDPOINT_CONCURRENCY));
+                map.insert(session_id.to_string(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        EndpointSem {
+            sem: Some(sem),
+            session_id: session_id.to_string(),
+            table: Arc::clone(&self.endpoint_sems),
+        }
+    }
+
+    pub(super) async fn acquire_endpoint_permits(
+        &self,
+        src_session: &str,
+        dst_session: &str,
+    ) -> Result<Vec<EndpointPermit>, AcquireError> {
+        if src_session == dst_session {
+            let sem = self.endpoint_sem(src_session);
+            return Ok(vec![sem.acquire_owned().await?]);
+        }
+        let (first_id, second_id) = if src_session <= dst_session {
+            (src_session, dst_session)
+        } else {
+            (dst_session, src_session)
+        };
+        let first_permit = self.endpoint_sem(first_id).acquire_owned().await?;
+        let second_permit = self.endpoint_sem(second_id).acquire_owned().await?;
+        Ok(vec![first_permit, second_permit])
+    }
+
+    #[cfg(test)]
+    pub(super) fn endpoint_sem_count(&self) -> usize {
+        self.endpoint_sems.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn sweep_endpoint_sems(&self) {
+        let mut map = self.endpoint_sems.lock().unwrap();
+        Self::prune_endpoint_map(&mut map);
     }
 
     /// 提交跨主机复制任务。expected_src_epoch/expected_dst_epoch 由前端在
@@ -355,38 +472,14 @@ impl TransferManager {
             .acquire_owned()
             .await
             .expect("semaphore closed");
-        // 每连接同时只跑 1 个数据传输;按 sessionId 排序获取防死锁。
-        // 同端点复制(src/dst 同 sessionId)时,两个"端点信号量"是同一个
-        // 容量 1 的许可 —— join! 里双 acquire,第一个 future 把唯一许可握在
-        // 自己的输出里,第二个永远 Pending,任务会永久卡在排队中。
-        // 同端点只 acquire 一次:本来只占这一条连接,一个许可同时覆盖两端。
-        let same_endpoint = task.src.session_id == task.dst.session_id;
-        let sems = [
-            self.endpoint_sem(&task.src.session_id),
-            self.endpoint_sem(&task.dst.session_id),
-        ];
-        let (first, second) = if task.src.session_id <= task.dst.session_id {
-            (sems[0].clone(), sems[1].clone())
-        } else {
-            (sems[1].clone(), sems[0].clone())
-        };
-        let (permits, sf, df) = if same_endpoint {
-            let (p, sf, df) = tokio::join!(
-                first.acquire_owned(),
-                self.ssh.open_sftp(&task.src.session_id),
-                self.ssh.open_sftp(&task.dst.session_id)
-            );
-            (vec![p], sf, df)
-        } else {
-            let (a, b, sf, df) = tokio::join!(
-                first.acquire_owned(),
-                second.acquire_owned(),
-                self.ssh.open_sftp(&task.src.session_id),
-                self.ssh.open_sftp(&task.dst.session_id)
-            );
-            (vec![a, b], sf, df)
-        };
-        let _endpoint_permits = match permits.into_iter().collect::<Result<Vec<_>, _>>() {
+        // 每连接同时只跑 1 个数据传输;按 sessionId 排序顺序获取防死锁。
+        // 同端点复制(src/dst 同 sessionId)只 acquire 一次,避免同一容量 1 信号量自锁。
+        let (permits, sf, df) = tokio::join!(
+            self.acquire_endpoint_permits(&task.src.session_id, &task.dst.session_id),
+            self.ssh.open_sftp(&task.src.session_id),
+            self.ssh.open_sftp(&task.dst.session_id)
+        );
+        let _endpoint_permits = match permits {
             Ok(p) => p,
             Err(_) => return self.fail(&task, "传输调度失败".into()).await,
         };
