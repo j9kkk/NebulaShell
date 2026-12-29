@@ -518,3 +518,40 @@ test('VNC 帧管线生命周期:溢出触发 vnc:resync,断开与销毁取消挂
   assert.equal(pane.frameQueueBytes, 0);
   assert.ok(pane.frameGeneration > genBefore, '销毁必须推进帧代次以屏蔽迟到回调');
 });
+
+test('VNC 建连完成前发生帧溢流:sessionId 落地后立刻补发 vnc:resync 且节流过期后可重试', async () => {
+  const connectDeferred = Promise.withResolvers();
+  const { vnc, rdp, calls } = await fixture({
+    apiImpl: (channel) => (channel === 'vnc:connect' ? connectDeferred.promise : Promise.resolve({})),
+  });
+  const pane = vnc.createVncPaneState({ id: 'h-early', host: 'm.local' });
+  wireCanvas(pane);
+  wireOverlay(pane);
+  const connecting = vnc.connectVncPane(pane);
+
+  // connect 尚未返回前 sessionId 为 null：溢流记下 frameNeedsResync，但不锁死 frameResyncPending
+  pane.maxFrameQueueBytes = 1024;
+  rdp.queueFramePacket(pane, { pixels: new Uint8Array(2048) });
+  assert.equal(pane.frameNeedsResync, true);
+  assert.equal(pane.frameResyncPending, false, 'sessionId 未就绪时不应锁存 frameResyncPending');
+  assert.equal(calls.filter((c) => c.channel === 'vnc:resync').length, 0);
+
+  // connect 返回 sessionId 后立刻补发 vnc:resync
+  connectDeferred.resolve({ sessionId: 'vnc-early-1', width: 64, height: 64 });
+  await connecting;
+  assert.equal(
+    calls.filter((c) => c.channel === 'vnc:resync' && c.payload.sessionId === 'vnc-early-1').length,
+    1,
+    'sessionId 落地后应立刻补发 vnc:resync',
+  );
+
+  // 节流窗口过期后若脏帧持续到达，必须再次触发 vnc:resync 重试
+  pane.lastFrameResyncAt = 0;
+  rdp.queueFramePacket(pane, { kind: rdp.FRAME_KIND_DIRTY, pixels: new Uint8Array(64) });
+  assert.equal(
+    calls.filter((c) => c.channel === 'vnc:resync' && c.payload.sessionId === 'vnc-early-1').length,
+    2,
+    '节流过期后继续收到脏帧应重试 vnc:resync',
+  );
+  vnc.disposeVncPane(pane);
+});

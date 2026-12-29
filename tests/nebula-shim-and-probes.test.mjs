@@ -656,6 +656,7 @@ test('rdp: 收到 rdp:state cert-warning 时弹出 warn toast 提示用户且不
         canInflateFrames: () => false,
         disposeFramePipeline: () => 0,
         makeFrameChannel: () => ({}),
+        requestFrameResync: () => false,
         resetFramePipeline: () => 0,
         startNetStat: () => {},
         stopNetStat: () => {},

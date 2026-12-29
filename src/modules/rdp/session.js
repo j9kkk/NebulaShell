@@ -2,8 +2,8 @@
 
 import { api, parseFpError, state, stripFpMark, toast } from '../core.js';
 import {
-  canInflateFrames, disposeFramePipeline, makeFrameChannel, resetFramePipeline,
-  startNetStat, stopNetStat,
+  canInflateFrames, disposeFramePipeline, makeFrameChannel, requestFrameResync,
+  resetFramePipeline, startNetStat, stopNetStat,
 } from '../desktop-pipeline.js';
 import {
   activeRdpPane, overlayHost, refreshRdpBar, remoteSizeFor, renderRdpOverlay,
@@ -58,8 +58,13 @@ export async function connectRdpPane(pane) {
   stopNetStat(pane);
   const frameGen = resetFramePipeline(pane, {
     onResync: () => {
-      if (pane.disposed || pane.connectToken !== token || !pane.sessionId) return;
-      api('rdp:resync', { sessionId: pane.sessionId }).catch(() => {});
+      if (pane.disposed || pane.connectToken !== token) return false;
+      const sid = pane.sessionId || pane.pendingSessionId;
+      if (!sid) return false;
+      api('rdp:resync', { sessionId: sid }).catch(() => {
+        if (!pane.disposed && pane.connectToken === token) pane.frameResyncPending = false;
+      });
+      return true;
     },
   });
   pane.connecting = true;
@@ -97,6 +102,10 @@ export async function connectRdpPane(pane) {
     pane.sessionId = data.sessionId;
     pane.cert = null;
     pane.phase = 'connected';
+    if (pane.frameNeedsResync) {
+      pane.frameResyncPending = false;
+      requestFrameResync(pane, 'post-connect');
+    }
     startNetStat(pane, (p) => refreshRdpBar(p));
     renderRdpOverlay(pane);
     scheduleRemoteResize(pane);

@@ -491,10 +491,13 @@ export function requestFrameResync(pane, reason = 'overflow') {
   if (pane.frameResyncPending && now - (pane.lastFrameResyncAt || 0) < FRAME_RESYNC_THROTTLE_MS) {
     return false;
   }
+  if (pane.onFrameResync && pane.onFrameResync(pane, reason) === false) {
+    pane.frameResyncPending = false;
+    return false;
+  }
   pane.frameResyncPending = true;
   pane.lastFrameResyncAt = now;
   pane.frameResyncCount = (pane.frameResyncCount || 0) + 1;
-  pane.onFrameResync?.(pane, reason);
   return true;
 }
 
@@ -537,6 +540,7 @@ export function resetFramePipeline(pane, { onResync = null, releaseFramebuffer =
   pane.frameInflateQueue = [];
   pane.frameInflateQueueBytes = 0;
   pane.frameInflatingBytes = 0;
+  pane.frameInflatingItem = null;
   pane.frameInflating = false;
   pane.frameNeedsResync = false;
   pane.frameResyncPending = false;
@@ -653,9 +657,14 @@ export function queueFramePacket(pane, packet, options = null) {
   }
   const maxQueueBytes = options?.maxQueueBytes ?? pane.maxFrameQueueBytes ?? MAX_FRAME_QUEUE_BYTES;
   if (pane.frameNeedsResync) {
-    if (packet.kind !== FRAME_KIND_FULL) return false;
-    pane.frameNeedsResync = false;
-    pane.frameResyncPending = false;
+    if (packet.kind !== FRAME_KIND_FULL) {
+      requestFrameResync(pane, 'awaiting-full-frame');
+      return false;
+    }
+    if (!options?.keepResync) {
+      pane.frameNeedsResync = false;
+      pane.frameResyncPending = false;
+    }
   }
   if (!pane.frameQueue) {
     pane.frameQueue = [];
@@ -759,8 +768,23 @@ export function createFrameHandler(pane, options = {}) {
 
   const isStale = () => !pane || pane.disposed || (pane.frameGeneration || 0) !== gen;
 
-  const triggerResync = (reason) => {
+  const triggerResync = (reason, { preserveFull = false } = {}) => {
     if (isStale()) return;
+    const inflatingFull = preserveFull && pane.frameInflatingItem?.packet.kind === FRAME_KIND_FULL
+      ? pane.frameInflatingItem
+      : null;
+    const queuedFull = preserveFull
+      ? (pane.frameInflateQueue?.find?.((entry) => entry.packet.kind === FRAME_KIND_FULL) || null)
+      : null;
+    if (inflatingFull || queuedFull) {
+      // 正在解压/排队中的整帧必须保留并绘出，仅丢弃其后的溢出脏尾并预约补帧，避免大整帧自毁活锁
+      pane.frameInflateQueue = queuedFull ? [queuedFull] : [];
+      pane.frameInflateQueueBytes = queuedFull ? queuedFull.bytes : 0;
+      (queuedFull || inflatingFull).tailDropped = true;
+      pane.frameNeedsResync = true;
+      requestFrameResync(pane, reason);
+      return;
+    }
     pane.frameInflateQueue = [];
     pane.frameInflateQueueBytes = 0;
     pane.frameQueue = [];
@@ -792,6 +816,7 @@ export function createFrameHandler(pane, options = {}) {
             continue;
           }
           pane.frameInflatingBytes = item.bytes;
+          pane.frameInflatingItem = item;
           let pixels;
           try {
             pixels = await inflateFn(item.packet.pixels);
@@ -802,14 +827,21 @@ export function createFrameHandler(pane, options = {}) {
             }
             continue;
           } finally {
-            if (!isStale()) pane.frameInflatingBytes = 0;
+            if (!isStale()) {
+              pane.frameInflatingBytes = 0;
+              pane.frameInflatingItem = null;
+            }
           }
           if (isStale()) break;
           if (item.resyncEpoch !== (pane.frameResyncEpoch || 0)) continue;
           if (pane.frameNeedsResync && item.packet.kind !== FRAME_KIND_FULL) continue;
           pane.frames = (pane.frames || 0) + 1;
           try {
-            queueFramePacket(pane, { ...item.packet, compressed: false, pixels }, { generation: gen, maxQueueBytes });
+            queueFramePacket(pane, { ...item.packet, compressed: false, pixels }, {
+              generation: gen,
+              maxQueueBytes,
+              keepResync: !!item.tailDropped,
+            });
           } catch (error) {
             console.error('[desktop] 画布绘制失败', error);
           }
@@ -818,6 +850,7 @@ export function createFrameHandler(pane, options = {}) {
         if (!isStale()) {
           pane.frameInflating = false;
           pane.frameInflatingBytes = 0;
+          pane.frameInflatingItem = null;
         }
       }
     })();
@@ -835,6 +868,7 @@ export function createFrameHandler(pane, options = {}) {
     }
     pane.bytesIn = (pane.bytesIn || 0) + bytes.length;
     if (pane.frameNeedsResync && packet.kind !== FRAME_KIND_FULL) {
+      requestFrameResync(pane, 'awaiting-full-frame');
       return;
     }
     if (packet.kind === FRAME_KIND_FULL) {
@@ -854,7 +888,13 @@ export function createFrameHandler(pane, options = {}) {
         return;
       }
       const itemBytes = packetByteLength(packet);
-      pane.frameInflateQueue = [{ packet, bytes: itemBytes, gen, resyncEpoch: pane.frameResyncEpoch }];
+      pane.frameInflateQueue = [{
+        packet,
+        bytes: itemBytes,
+        gen,
+        resyncEpoch: pane.frameResyncEpoch,
+        tailDropped: false,
+      }];
       pane.frameInflateQueueBytes = itemBytes;
       pump();
       return;
@@ -873,7 +913,7 @@ export function createFrameHandler(pane, options = {}) {
     const itemBytes = packetByteLength(packet);
     const preInflateBytes = (pane.frameInflateQueueBytes || 0) + (pane.frameInflatingBytes || 0);
     if (preInflateBytes + itemBytes > maxPreInflateBytes) {
-      triggerResync('inflate-overflow');
+      triggerResync('inflate-overflow', { preserveFull: true });
       return;
     }
     if (!pane.frameInflateQueue) pane.frameInflateQueue = [];

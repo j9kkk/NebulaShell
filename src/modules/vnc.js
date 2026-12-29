@@ -15,8 +15,9 @@ import {
   KEYSYMS, MAC_VNC_SHORTCUTS, VNC_WHEEL_UP, VNC_WHEEL_DOWN, bindDesktopPointer, canInflateFrames,
   beginDesktopOverlay, compositePackets, createVncPaneState, disposeFramePipeline, findVncShortcut,
   fitRect, hasNonLatin1, initDesktopPipeline, keysymForCode, keysymForEvent, makeFrameChannel,
-  resetFramePipeline, sendVncClipboard, shortcutKeyEvents, sizeVisibleCanvas, updateDesktopStatusbar,
-  vncButtonBit, vncClipboardEnabled, vncWheelBit, applyVncClipboardText, syncVncClipboardFromLocal,
+  requestFrameResync, resetFramePipeline, sendVncClipboard, shortcutKeyEvents, sizeVisibleCanvas,
+  updateDesktopStatusbar, vncButtonBit, vncClipboardEnabled, vncWheelBit, applyVncClipboardText,
+  syncVncClipboardFromLocal,
 } from './desktop-pipeline.js';
 
 initDesktopPipeline({
@@ -408,8 +409,11 @@ export async function connectVncPane(pane) {
   const token = (pane.connectToken = (pane.connectToken || 0) + 1);
   const frameGen = resetFramePipeline(pane, {
     onResync: () => {
-      if (pane.disposed || pane.connectToken !== token || !pane.sessionId) return;
-      api('vnc:resync', { sessionId: pane.sessionId }).catch(() => {});
+      if (pane.disposed || pane.connectToken !== token || !pane.sessionId) return false;
+      api('vnc:resync', { sessionId: pane.sessionId }).catch(() => {
+        if (!pane.disposed && pane.connectToken === token) pane.frameResyncPending = false;
+      });
+      return true;
     },
   });
   pane.connecting = true;
@@ -444,6 +448,10 @@ export async function connectVncPane(pane) {
     pane.authMode = data.authMode || '';
     if (data.width && data.height) pane.desktop = { width: data.width, height: data.height };
     pane.phase = 'connected';
+    if (pane.frameNeedsResync) {
+      pane.frameResyncPending = false;
+      requestFrameResync(pane, 'post-connect');
+    }
     sizeVisibleCanvas(pane);
     renderVncOverlay(pane);
     pane.surface?.focus?.({ preventScroll: true });

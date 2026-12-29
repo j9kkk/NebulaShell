@@ -262,8 +262,11 @@ export function renderRdpOverlay(pane) {
     cancel.textContent = '取消';
     cancel.addEventListener('click', async () => {
       const requestId = pane.cert?.requestId;
-      await rdpActions.disconnectRdpPane(pane);
+      const disconnectTask = rdpActions.disconnectRdpPane(pane);
+      const token = pane.connectToken;
+      await disconnectTask;
       await rdpActions.replyCert(requestId, false);
+      if (pane.disposed || pane.connectToken !== token) return;
       pane.cert = null;
       pane.phase = 'idle';
       renderRdpOverlay(pane);

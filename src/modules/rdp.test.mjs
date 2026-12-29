@@ -920,3 +920,184 @@ test('慢解压链容量边界与代次守卫:超出解压前上限触发全帧�
     globalThis.cancelAnimationFrame = prevCancel;
   }
 });
+
+test('大压缩整帧解压期间脏帧超限:保留并绘出在途整帧,同时预约后续全帧补齐丢失脏尾', async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  let rafCallback = null;
+  globalThis.requestAnimationFrame = (fn) => { rafCallback = fn; return 1; };
+  globalThis.cancelAnimationFrame = () => { rafCallback = null; };
+
+  const makeCompressed = ({ kind = FRAME_KIND_DIRTY, bodyLen = 128, w = 2, h = 2, dw = 4, dh = 4 } = {}) => {
+    const buf = new Uint8Array(FRAME_HEADER_LEN + bodyLen);
+    const view = new DataView(buf.buffer);
+    view.setUint32(0, FRAME_MAGIC, true);
+    view.setUint16(4, FRAME_VERSION_DEFLATE, true);
+    view.setUint16(6, kind, true);
+    view.setUint16(12, w, true);
+    view.setUint16(14, h, true);
+    view.setUint16(16, dw, true);
+    view.setUint16(18, dh, true);
+    return buf;
+  };
+
+  try {
+    const pane = fakePane();
+    const resyncs = [];
+    const inflates = [];
+    const gen = resetFramePipeline(pane, {
+      onResync: (_p, reason) => { resyncs.push(reason); return true; },
+    });
+    const handler = createFrameHandler(pane, {
+      generation: gen,
+      maxPreInflateBytes: 300,
+      inflate: () => {
+        const d = Promise.withResolvers();
+        inflates.push(d);
+        return d.promise;
+      },
+    });
+
+    // 1) 一个 260B 压缩 FULL 整帧正在解压（接近 300B 上限）
+    handler(makeCompressed({ kind: FRAME_KIND_FULL, bodyLen: 260, w: 4, h: 4, dw: 4, dh: 4 }));
+    assert.equal(inflates.length, 1);
+
+    // 2) 解压期间陆续到达的脏帧触发 pre-inflate 溢出：绝不能作废在途 FULL
+    handler(makeCompressed({ kind: FRAME_KIND_DIRTY, bodyLen: 100 }));
+    handler(makeCompressed({ kind: FRAME_KIND_DIRTY, bodyLen: 100 }));
+    assert.equal(pane.frameNeedsResync, true);
+    assert.equal(resyncs.length, 1);
+    assert.equal(resyncs[0], 'inflate-overflow');
+    assert.ok(getFrameBacklogBytes(pane).preInflateBytes <= 300);
+
+    // 3) 在途 FULL 解压完成：必须正常入队并绘制建立 pane.fb，且保留 frameNeedsResync=true 等待补帧
+    inflates.shift().resolve(new Uint8Array(4 * 4 * 4).fill(200));
+    await pane.frameChain;
+    assert.equal(pane.frames, 1, '在途整帧必须被应用而非自毁丢弃');
+    assert.equal(pane.frameQueue.length, 1);
+    rafCallback();
+    assert.ok(pane.fb && pane.fb.width === 4 && pane.fb.height === 4, '在途整帧必须建立背板并绘出');
+    assert.ok(pane.draws.length >= 1, '可见画布必须绘出整帧而非黑屏活锁');
+    assert.equal(pane.frameNeedsResync, true, '丢失过脏尾，需保持重同步态直到下一张干净整帧');
+
+    // 4) 节流期过后若脏帧继续到达，应重试触发 resync（绝不永久卡死）
+    pane.lastFrameResyncAt = 0;
+    handler(makeCompressed({ kind: FRAME_KIND_DIRTY, bodyLen: 50 }));
+    assert.equal(resyncs.length, 2);
+    assert.equal(resyncs[1], 'awaiting-full-frame');
+
+    // 5) 补发的新 FULL 整帧到达且无脏尾溢出：解除 resync 恢复正常增量流
+    handler(makeCompressed({ kind: FRAME_KIND_FULL, bodyLen: 200, w: 4, h: 4, dw: 4, dh: 4 }));
+    inflates.shift().resolve(new Uint8Array(4 * 4 * 4).fill(150));
+    await pane.frameChain;
+    assert.equal(pane.frameNeedsResync, false);
+    assert.equal(pane.frames, 2);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancel;
+  }
+});
+
+test('RDP 建连完成前发生溢流或早期 resync 失败:connect 落地后立即补发 rdp:resync 且节流过期可重试', async () => {
+  const connectDeferred = Promise.withResolvers();
+  let failFirstResync = true;
+  const { pane: paneNs, session, pipeline, calls } = await rdpSessionFixture({
+    apiImpl: (channel) => {
+      if (channel === 'rdp:connect') return connectDeferred.promise;
+      if (channel === 'rdp:resync' && failFirstResync) {
+        failFirstResync = false;
+        return Promise.reject(new Error('session not ready'));
+      }
+      return Promise.resolve({});
+    },
+  });
+  const p = paneNs.createRdpPaneState({ id: 'h-early-resync', host: '10.0.0.9' });
+  const connecting = session.connectRdpPane(p);
+  const preSid = calls.find((c) => c.channel === 'rdp:connect').payload.sessionId;
+
+  // 建连 Promise 尚未落地前帧队列溢流：先用 pendingSessionId 尝试 resync（后端未就绪失败后清除 pending 锁存）
+  p.maxFrameQueueBytes = 1024;
+  pipeline.queueFramePacket(p, { pixels: new Uint8Array(2048) });
+  await Promise.resolve();
+  assert.equal(p.frameNeedsResync, true);
+  assert.equal(
+    calls.filter((c) => c.channel === 'rdp:resync' && c.payload.sessionId === preSid).length,
+    1,
+  );
+
+  // connect 落地后发现仍处于 frameNeedsResync，必须立刻补发 rdp:resync
+  connectDeferred.resolve({ sessionId: preSid, width: 800, height: 600 });
+  await connecting;
+  assert.equal(
+    calls.filter((c) => c.channel === 'rdp:resync' && c.payload.sessionId === preSid).length,
+    2,
+    'connect 落地后应立即补发 rdp:resync',
+  );
+
+  // 节流窗口过后继续收到脏帧：应再次触发 rdp:resync 而非永久冻结
+  p.lastFrameResyncAt = 0;
+  pipeline.queueFramePacket(p, { kind: FRAME_KIND_DIRTY, pixels: new Uint8Array(64) });
+  assert.equal(
+    calls.filter((c) => c.channel === 'rdp:resync' && c.payload.sessionId === preSid).length,
+    3,
+    '节流过期后继续收到脏帧必须能重试 rdp:resync',
+  );
+  session.disposeRdpPane(p);
+});
+
+test('RDP 证书浮层点击取消后立即重连:未决 IPC 落地绝不覆盖新一代连接状态', async () => {
+  const connectDeferreds = [];
+  const disconnectDeferred = Promise.withResolvers();
+  const certReplyDeferred = Promise.withResolvers();
+  const { pane: paneNs, session, state, emit } = await rdpSessionFixture({
+    apiImpl: (channel) => {
+      if (channel === 'rdp:connect') {
+        const d = Promise.withResolvers();
+        connectDeferreds.push(d);
+        return d.promise;
+      }
+      if (channel === 'rdp:disconnect') return disconnectDeferred.promise;
+      if (channel === 'rdp:cert_reply') return certReplyDeferred.promise;
+      return Promise.resolve({});
+    },
+  });
+
+  const hostNode = new FakeNode();
+  const p = paneNs.createRdpPaneState({ id: 'h-cert-race', host: '10.0.0.10' });
+  p.id = 'p-cert-race';
+  p.el = { querySelector: (sel) => (sel === '.rdp-overlay' ? hostNode : null), classList: { contains: () => false } };
+  p.surface = new FakeNode();
+  state.tabs.set('t1', { panes: new Map([['p-cert-race', p]]) });
+
+  const c1 = session.connectRdpPane(p);
+  const sid1 = p.pendingSessionId;
+  emit('rdp:cert_confirm', { sessionId: sid1, requestId: 'req-race-1', sha256Hex: 'AA:BB' });
+  assert.equal(p.phase, 'cert');
+
+  // 点击证书卡片的「取消」按钮（此时 disconnect / cert_reply 均仍在等待中）
+  const cancelBtn = hostNode.children.at(-1).children.at(-1).children[0];
+  const cancelClick = cancelBtn.click();
+  assert.equal(p.phase, 'idle');
+
+  // 用户在旧取消 IPC 落地前立即点击重连，进入新一代连接并收到新证书
+  const c2 = session.connectRdpPane(p);
+  const sid2 = p.pendingSessionId;
+  assert.notEqual(sid1, sid2);
+  emit('rdp:cert_confirm', { sessionId: sid2, requestId: 'req-race-2', sha256Hex: 'CC:DD' });
+  assert.equal(p.phase, 'cert');
+  assert.equal(p.cert?.requestId, 'req-race-2');
+
+  // 旧取消流程的两个 IPC 此时才 settle：绝不能清空新一代的 phase 或 cert
+  disconnectDeferred.resolve({});
+  certReplyDeferred.resolve({});
+  await cancelClick;
+  assert.equal(p.phase, 'cert', '旧取消回调不得覆盖新一代 phase');
+  assert.equal(p.cert?.requestId, 'req-race-2', '旧取消回调不得清空新一代 cert');
+
+  connectDeferreds[0].reject(new Error('cancelled'));
+  connectDeferreds[1].resolve({ sessionId: sid2, width: 1024, height: 768 });
+  await Promise.all([c1, c2]);
+  assert.equal(p.phase, 'connected');
+  assert.equal(p.sessionId, sid2);
+  session.disposeRdpPane(p);
+});
