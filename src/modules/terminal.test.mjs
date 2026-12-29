@@ -955,18 +955,21 @@ test('manual onData preserves trimming, chunked history, collection, modal/reado
   h.state.activeId = s.sessionId; s.status = 'connected';
   h.state.broadcast = new Set([s.sessionId, other.sessionId]);
   s.term.data('  echo '); s.term.data('one\r echo two\r');
+  await new Promise(setImmediate);
   assert.deepEqual(histories(h).map((c) => c.payload.cmd), ['echo one', 'echo two']);
   assert.equal(s.lastCmd, 'echo two'); assert.equal(s.collectOutput, true); assert.equal(s.lastOutput, '');
   assert.equal(writes(h).length, 4);
   assert.deepEqual(writes(h).map((c) => c.payload.sessionId), [s.sessionId, other.sessionId, s.sessionId, other.sessionId]);
   s.readOnly = true; s.term.data('blocked\r');
   s.readOnly = false; h.setModal(true); s.term.data('blocked\r');
+  await new Promise(setImmediate);
   assert.equal(writes(h).length, 4); assert.equal(histories(h).length, 2);
   assert.equal(s.histBuf, '');
   h.setModal(false);
   const target = h.getCommandBlockTarget().target;
   assert.equal((await h.submitCommandBlock(target, 'echo block')).ok, true);
   s.term.data('echo after\r');
+  await new Promise(setImmediate);
   assert.deepEqual(histories(h).map((c) => c.payload.cmd), ['echo one', 'echo two', 'echo block', 'echo after']);
   assert.equal(writes(h).length, 7, 'block writes once, subsequent manual input still broadcasts');
 });
@@ -986,6 +989,7 @@ test('终端自动应答照常发送但不进命令历史,用户按键仍然进'
   assert.equal(s.histBuf, '', '自动应答不能进命令行模型');
 
   s.term.autoReply('\x1b[?1;0;256S');
+  await new Promise(setImmediate);
   assert.equal(writes(h).length, before + 2);
   assert.equal(s.histBuf, '');
 
@@ -1827,4 +1831,197 @@ test('关闭分屏中的已连接 VNC/RDP 窗格:走 disposeDesktopPane 摘除,�
     assert.equal(h.state.sessions.has(s.sessionId), true, 'SSH 会话不受影响');
     assert.equal(h.calls.some((c) => c.name === 'ssh:disconnect'), false, '不误伤 SSH 会话');
   }
+});
+
+test('writeSessionInput serializes per-session ssh:write in strict order and surfaces busy feedback', async () => {
+  const h = await harness({ renderStatusbar: true });
+  const s = h.addSession();
+  const other = h.addSession();
+  s.status = 'connected';
+  other.status = 'connected';
+  h.state.activeId = s.sessionId;
+
+  const resolvers = new Map();
+  let inFlightForS = 0;
+  let peakInFlightForS = 0;
+  h.setAPI((name, payload) => {
+    if (name !== 'ssh:write') return Promise.resolve({});
+    if (payload.sessionId !== s.sessionId) return Promise.resolve({});
+    inFlightForS += 1;
+    peakInFlightForS = Math.max(peakInFlightForS, inFlightForS);
+    return new Promise((resolve) => {
+      const list = resolvers.get(payload.sessionId) || [];
+      list.push(() => {
+        inFlightForS -= 1;
+        resolve({});
+      });
+      resolvers.set(payload.sessionId, list);
+    });
+  });
+
+  const p1 = h.writeSessionInput(s.sessionId, 'first ');
+  const p2 = h.writeSessionInput(s.sessionId, 'second ');
+  const p3 = h.writeSessionInput(s.sessionId, '\x03');
+
+  // 严格串行：仅第一笔 IPC 在途，后续按键排队且不堆积并发 IPC Promise
+  assert.equal(writes(h).filter((c) => c.payload.sessionId === s.sessionId).length, 1);
+  assert.equal(peakInFlightForS, 1);
+  assert.equal(s.writeBusy, true);
+  assert.equal(s.writeOverflow, false);
+  assert.match(h.elements.get('#status-text').textContent, /输入繁忙/);
+  assert.equal(h.elements.get('#status-hint').textContent, '输入繁忙，正在排队发送…');
+  assert.equal(h.elements.get('#status-hint').classes.has('hidden'), false);
+
+  // 其它会话不受阻塞，立即独立发送
+  assert.equal(await h.writeSessionInput(other.sessionId, 'independent'), true);
+  assert.equal(writes(h).filter((c) => c.payload.sessionId === other.sessionId).length, 1);
+
+  // 逐条放行，验证严格 FIFO 顺序与状态栏繁忙提示恢复
+  resolvers.get(s.sessionId).shift()();
+  assert.equal(await p1, true);
+  assert.equal(writes(h).filter((c) => c.payload.sessionId === s.sessionId).length, 2);
+  assert.equal(s.writeBusy, true);
+
+  resolvers.get(s.sessionId).shift()();
+  assert.equal(await p2, true);
+  assert.equal(writes(h).filter((c) => c.payload.sessionId === s.sessionId).length, 3);
+
+  resolvers.get(s.sessionId).shift()();
+  assert.equal(await p3, true);
+  assert.equal(peakInFlightForS, 1, '同会话并发 ssh:write 峰值必须为 1');
+  assert.deepEqual(
+    writes(h).filter((c) => c.payload.sessionId === s.sessionId).map((c) => c.payload.data),
+    ['first ', 'second ', '\x03'],
+  );
+  assert.equal(s.writeBusy, false);
+  assert.equal(s.writeQueuedBytes, 0);
+  assert.doesNotMatch(h.elements.get('#status-text').textContent, /输入繁忙/);
+  assert.equal(h.elements.get('#status-hint').classes.has('hidden'), true);
+});
+
+test('writeSessionInput bounds local queue and shows explicit overflow feedback without silent drops', async () => {
+  const clock = { now: 10_000 };
+  const h = await harness({ renderStatusbar: true, clock });
+  const s = h.addSession();
+  s.status = 'connected';
+  h.state.activeId = s.sessionId;
+
+  const pendingResolvers = [];
+  h.setAPI((name) => {
+    if (name !== 'ssh:write') return Promise.resolve({});
+    return new Promise((resolve) => pendingResolvers.push(() => resolve({})));
+  });
+
+  // 1) 首包在途
+  const p0 = h.writeSessionInput(s.sessionId, 'head');
+  assert.equal(pendingResolvers.length, 1);
+
+  // 2) 本地排队填满 256 KiB (4 * 64 KiB)
+  const chunk64k = 'a'.repeat(64 * 1024);
+  const queued = [];
+  for (let i = 0; i < 4; i++) {
+    queued.push(h.writeSessionInput(s.sessionId, chunk64k));
+  }
+  assert.equal(s.writeQueuedBytes, 256 * 1024);
+  assert.equal(s.writeBusy, true);
+  assert.equal(s.writeOverflow, false);
+  assert.equal(h.notices.length, 0);
+
+  // 3) 超出 256 KiB 上限：明确返回 false + 状态栏与 toast 显式反馈，绝不静默丢键或无限增长
+  assert.equal(await h.writeSessionInput(s.sessionId, 'overflow-key'), false);
+  assert.equal(s.writeQueuedBytes, 256 * 1024);
+  assert.equal(s.writeOverflow, true);
+  assert.match(h.elements.get('#status-text').textContent, /输入缓冲已满/);
+  assert.equal(h.elements.get('#status-hint').textContent, '输入缓冲已满，请稍候重试');
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.notices[0][1], 'warn');
+  assert.match(h.notices[0][0], /缓冲已满/);
+
+  // 4) 3s 冷却期内重复触发不再刷屏 toast；过冷却期后可再次提示
+  assert.equal(await h.writeSessionInput(s.sessionId, 'overflow-key-2'), false);
+  assert.equal(h.notices.length, 1);
+  clock.now += 3500;
+  assert.equal(await h.writeSessionInput(s.sessionId, 'overflow-key-3'), false);
+  assert.equal(h.notices.length, 2);
+
+  // 5) 放行积压队列后恢复可写且清空所有繁忙/溢出状态
+  while (pendingResolvers.length > 0) {
+    pendingResolvers.shift()();
+    await new Promise(setImmediate);
+  }
+  assert.equal(await p0, true);
+  assert.deepEqual(await Promise.all(queued), [true, true, true, true]);
+  assert.equal(s.writeBusy, false);
+  assert.equal(s.writeOverflow, false);
+  assert.equal(s.writeQueuedBytes, 0);
+});
+
+test('disconnect clears queued unsent writes immediately and never leaks them to a reconnected session', async () => {
+  const h = await harness({ renderStatusbar: true });
+  const s = h.addSession();
+  s.status = 'connected';
+  h.state.activeId = s.sessionId;
+
+  let firstWriteResolve;
+  let writeCount = 0;
+  h.setAPI((name) => {
+    if (name !== 'ssh:write') return Promise.resolve({});
+    writeCount += 1;
+    if (writeCount === 1) return new Promise((r) => { firstWriteResolve = () => r({}); });
+    return Promise.resolve({});
+  });
+
+  const pInFlight = h.writeSessionInput(s.sessionId, 'old-in-flight');
+  const pQueued1 = h.writeSessionInput(s.sessionId, 'old-queued-1');
+  const pQueued2 = h.writeSessionInput(s.sessionId, 'old-queued-2');
+  assert.equal(s.writeBusy, true);
+
+  await h.disconnectSession(s.sessionId);
+  // 断开立即清空未发出的本地排队条目并解除繁忙态
+  assert.deepEqual(await Promise.all([pQueued1, pQueued2]), [false, false]);
+  assert.equal(s.writeBusy, false);
+  assert.equal(s.writeQueuedBytes, 0);
+
+  // 重连后的新写入不等待旧代在途写入，也绝不发送旧代排队数据
+  assert.equal(await h.reconnectSession(s.sessionId), true);
+  assert.equal(await h.writeSessionInput(s.sessionId, 'fresh-after-reconnect'), true);
+  firstWriteResolve();
+  assert.equal(await pInFlight, true);
+  assert.deepEqual(
+    writes(h).map((c) => c.payload.data),
+    ['old-in-flight', 'fresh-after-reconnect'],
+  );
+});
+
+test('initcmd shares per-session write serializer so subsequent keystrokes strictly follow initcmd', async () => {
+  const h = await harness();
+  const s = h.addSession();
+  s.host.initcmd = 'cd /srv/app';
+
+  const pendingWrites = [];
+  h.setAPI((name) => {
+    if (name === 'ssh:write') return new Promise((r) => pendingWrites.push(() => r({})));
+    return Promise.resolve({});
+  });
+
+  const connecting = h.runSessionConnection(s);
+  // 等待 ssh:connect 完成并开始发送 initcmd
+  await new Promise(setImmediate);
+  assert.equal(pendingWrites.length, 1);
+  assert.equal(writes(h)[0].payload.data, 'cd /srv/app\r');
+
+  // initcmd 尚在途时用户输入，必须排在 initcmd 之后而非并发插队
+  const userWrite = h.writeSessionInput(s.sessionId, 'ls\r');
+  assert.equal(writes(h).length, 1);
+  assert.equal(s.writeBusy, true);
+
+  pendingWrites.shift()();
+  assert.equal(await connecting, true);
+  assert.equal(s.initcmdExecuted, true);
+  assert.equal(writes(h).length, 2);
+  assert.equal(writes(h)[1].payload.data, 'ls\r');
+
+  pendingWrites.shift()();
+  assert.equal(await userWrite, true);
+  assert.equal(s.writeBusy, false);
 });

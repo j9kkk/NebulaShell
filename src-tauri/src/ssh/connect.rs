@@ -14,10 +14,268 @@ use super::handler::{
 };
 use super::page::{PageAuth, PAGE_STALE_MSG};
 use super::session::{
-    is_alive, next_epoch, pump_exit_reason, reclaim_session, watch_internal_transport,
-    PendingConnection, Session, SessionKind,
+    bounded_write_channel, coalesced_resize_channel, is_alive, next_epoch, pump_exit_reason,
+    reclaim_session, watch_internal_transport, PendingConnection, QueuedWrite, ResizeReceiver,
+    Session, SessionKind, WriteReceiver, MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES,
 };
 use super::{SetupHandles, SshService, TransportKiller};
+
+/// 数据泵每轮输出预算(条数 + 字节数)，防止持续洪泛独占单轮调度。
+pub(super) const PUMP_OUTPUT_MAX_MSGS: usize = 32;
+pub(super) const PUMP_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+/// 数据泵每轮输入预算(条数 + 字节数)：每轮独立执行，确保持续输出下交互按键与 Ctrl+C 不饥饿。
+pub(super) const PUMP_INPUT_MAX_MSGS: usize = 16;
+pub(super) const PUMP_INPUT_MAX_BYTES: usize = 32 * 1024;
+
+#[async_trait::async_trait]
+pub(super) trait ShellPumpChannel: Send {
+    async fn wait_msg(&mut self) -> Option<russh::ChannelMsg>;
+    async fn send_data(&mut self, data: &[u8]) -> Result<(), String>;
+    async fn send_window_change(&mut self, cols: u32, rows: u32) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+impl ShellPumpChannel for russh::Channel<client::Msg> {
+    async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
+        self.wait().await
+    }
+
+    async fn send_data(&mut self, data: &[u8]) -> Result<(), String> {
+        self.data(data).await.map_err(|e| e.to_string())
+    }
+
+    async fn send_window_change(&mut self, cols: u32, rows: u32) -> Result<(), String> {
+        self.window_change(cols, rows, 0, 0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub(super) trait ShellPumpSink: Send {
+    fn on_data(&mut self, text: &str);
+    fn on_exit(&mut self, status: Value);
+    fn on_write_error(&mut self, error: &str);
+}
+
+struct TauriPumpSink<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+    session_id: String,
+}
+
+impl<R: tauri::Runtime> ShellPumpSink for TauriPumpSink<R> {
+    fn on_data(&mut self, text: &str) {
+        record_session_log(&self.app, &self.session_id, text);
+        emit_evt(
+            &self.app,
+            "ssh:data",
+            json!({ "sessionId": self.session_id, "data": text }),
+        );
+    }
+
+    fn on_exit(&mut self, status: Value) {
+        record_session_event(
+            &self.app,
+            &self.session_id,
+            &format!("连接已断开：{}", pump_exit_reason(&status)),
+        );
+        emit_evt(&self.app, "ssh:status", status);
+    }
+
+    fn on_write_error(&mut self, error: &str) {
+        emit_evt(
+            &self.app,
+            "ssh:status",
+            json!({
+                "sessionId": self.session_id,
+                "state": "disconnected",
+                "reason": "network",
+                "error": error
+            }),
+        );
+        record_session_event(&self.app, &self.session_id, "连接已断开：网络中断");
+    }
+}
+
+enum IdlePumpEvent {
+    Resize(Result<Option<(u32, u32)>, ()>),
+    Write(Option<QueuedWrite>),
+    Channel(Option<russh::ChannelMsg>),
+}
+
+/// 终端 shell 双向数据泵：每轮独立调度窗口尺寸合并、有界输入预算与有界输出合帧，
+/// 即使远端持续满速输出，按键/Ctrl+C/resize 仍在每轮稳定前进。
+pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
+    mut channel: C,
+    mut writer_rx: WriteReceiver,
+    mut resize_rx: ResizeReceiver,
+    pump_session: Arc<Session>,
+    pump_sid: String,
+    mut sink: S,
+) {
+    let mut pending: Vec<u8> = Vec::new(); // 跨消息未拼完的多字节序列
+    let mut batch: Vec<u8> = Vec::new(); // 本轮累积的数据(合帧)
+    let mut exit: Option<Value> = None;
+
+    'pump: loop {
+        if !is_alive(&pump_session) {
+            break 'pump;
+        }
+        let mut did_control_or_input = false;
+
+        // 1) 每轮优先处理最新合并后的窗口尺寸(O(1) 覆盖槽)，不因持续输出而饥饿。
+        match resize_rx.take_pending() {
+            Ok(Some((cols, rows))) => {
+                let _ = channel.send_window_change(cols, rows).await;
+                did_control_or_input = true;
+            }
+            Ok(None) => {}
+            Err(()) => break 'pump,
+        }
+
+        // 2) 每轮独立输入预算(条数 + 字节数)：确保交互输入(含 Ctrl+C)按序前进，
+        //    单条超大包(<= 32 KiB)也可在 input_msgs == 0 时前进一次，既不饥饿也不独占泵。
+        let mut input_msgs = 0usize;
+        let mut input_bytes = 0usize;
+        while input_msgs < PUMP_INPUT_MAX_MSGS
+            && (input_msgs == 0 || input_bytes < PUMP_INPUT_MAX_BYTES)
+        {
+            match writer_rx.try_recv() {
+                Ok(item) => {
+                    input_msgs += 1;
+                    input_bytes += item.len();
+                    did_control_or_input = true;
+                    if !pump_session.read_only.load(Ordering::SeqCst) && is_alive(&pump_session) {
+                        if let Err(error) = channel.send_data(item.as_slice()).await {
+                            if is_alive(&pump_session) {
+                                sink.on_write_error(&error);
+                            }
+                            break 'pump;
+                        }
+                    }
+                    // `item` 在此处 drop：归还字节许可并扣减 queued_bytes。
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break 'pump,
+            }
+        }
+
+        if !is_alive(&pump_session) {
+            break 'pump;
+        }
+
+        // 3) 有界收干已就绪输出(条数 + 字节数上限)，避免单轮积压抬高输入延迟。
+        batch.clear();
+        let mut output_msgs = 0usize;
+        while output_msgs < PUMP_OUTPUT_MAX_MSGS && batch.len() < PUMP_OUTPUT_MAX_BYTES {
+            match channel.wait_msg().now_or_never() {
+                Some(Some(russh::ChannelMsg::Data { ref data }))
+                | Some(Some(russh::ChannelMsg::ExtendedData { ref data, .. })) => {
+                    batch.extend_from_slice(data);
+                    output_msgs += 1;
+                }
+                Some(Some(russh::ChannelMsg::ExitStatus { exit_status })) => {
+                    exit = Some(json!({
+                        "sessionId": pump_sid,
+                        "state": "exited",
+                        "code": exit_status
+                    }));
+                    break;
+                }
+                Some(Some(russh::ChannelMsg::ExitSignal { .. })) => {
+                    exit = Some(
+                        json!({ "sessionId": pump_sid, "state": "exited", "reason": "exit-signal" }),
+                    );
+                    break;
+                }
+                Some(Some(russh::ChannelMsg::Close)) | Some(None) => {
+                    exit = Some(pump_session.disconnect_status_payload(&pump_sid));
+                    break;
+                }
+                Some(Some(_)) => {
+                    output_msgs += 1;
+                }
+                None => break,
+            }
+        }
+
+        // 4) 仅当本轮无输入、无尺寸变化、无输出且未退出时才阻塞等待事件。
+        let mut blocked_in_idle = false;
+        if !did_control_or_input && batch.is_empty() && exit.is_none() {
+            blocked_in_idle = true;
+            let ev = tokio::select! {
+                r = resize_rx.changed() => IdlePumpEvent::Resize(r),
+                d = writer_rx.recv() => IdlePumpEvent::Write(d),
+                m = channel.wait_msg() => IdlePumpEvent::Channel(m),
+            };
+            match ev {
+                IdlePumpEvent::Resize(Ok(Some((cols, rows)))) => {
+                    let _ = channel.send_window_change(cols, rows).await;
+                    continue 'pump;
+                }
+                IdlePumpEvent::Resize(Ok(None)) => continue 'pump,
+                IdlePumpEvent::Resize(Err(())) => break 'pump,
+                IdlePumpEvent::Write(Some(item)) => {
+                    if !pump_session.read_only.load(Ordering::SeqCst) && is_alive(&pump_session) {
+                        if let Err(error) = channel.send_data(item.as_slice()).await {
+                            if is_alive(&pump_session) {
+                                sink.on_write_error(&error);
+                            }
+                            break 'pump;
+                        }
+                    }
+                    continue 'pump;
+                }
+                IdlePumpEvent::Write(None) => break 'pump,
+                IdlePumpEvent::Channel(msg) => match msg {
+                    Some(russh::ChannelMsg::Data { ref data })
+                    | Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
+                        batch.extend_from_slice(data);
+                    }
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        exit = Some(json!({
+                            "sessionId": pump_sid,
+                            "state": "exited",
+                            "code": exit_status
+                        }));
+                    }
+                    Some(russh::ChannelMsg::ExitSignal { .. }) => {
+                        exit = Some(
+                            json!({ "sessionId": pump_sid, "state": "exited", "reason": "exit-signal" }),
+                        );
+                    }
+                    Some(russh::ChannelMsg::Close) | None => {
+                        exit = Some(pump_session.disconnect_status_payload(&pump_sid));
+                    }
+                    Some(_) => continue 'pump,
+                },
+            }
+        }
+
+        // 5) 发射数据(仅当仍是该会话的主人,避免旧泵污染新会话)
+        if !batch.is_empty() {
+            pending.extend_from_slice(&batch);
+            let text = take_utf8(&mut pending);
+            if !text.is_empty() && is_alive(&pump_session) {
+                sink.on_data(&text);
+            }
+        }
+
+        // 6) 通道结束:发退出状态后退出泵。日志同步写"连接已断开"标记,
+        //    只在仍是该会话主人时写(避免旧泵污染重连后的新日志)。
+        if let Some(st) = exit {
+            if is_alive(&pump_session) {
+                sink.on_exit(st);
+            }
+            break 'pump;
+        }
+
+        // 7) 持续洪泛下(未在空闲 select 挂起时)每轮主动让出执行权，
+        //    确保同运行时上的 write/resize/disconnect 及时调度。
+        if !blocked_in_idle && (did_control_or_input || !batch.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
 
 /// 同 SID 替换时,调用方等旧代收口(缓存/登记/优雅断开)的上限。
 /// 旧代 TCP 在发布点已经被同步强关,这里只是「等清理跑完」的体面等待 ——
@@ -276,8 +534,9 @@ impl SshService {
             }
             Some(channel)
         };
-        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+        let (writer_tx, writer_rx) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx, resize_rx) = coalesced_resize_channel();
 
         // 先登记会话再启动数据泵:数据泵靠 session.alive 判断自己是否仍是该
         // 会话的主人,登记与否不影响首批输出(Arc 克隆自持),但保持先登记的
@@ -334,7 +593,7 @@ impl SshService {
                 self.bind_page_session(registration, &session);
             }
             if let Some(old) = old.as_ref() {
-                old.alive.store(false, Ordering::Relaxed);
+                old.mark_dead();
             }
             // 同 SID 替换:旧代必须在**发布的同时**被强关,而不是等清理 future 跑完。
             // 旧实现的清理(`forget_sftp_for` 的 await)一旦被调用方取消(重连/页面
@@ -394,7 +653,7 @@ impl SshService {
 
         // 终端会话才有 shell 通道;内部通道到这儿就收工 —— 它没有可泵的通道,
         // 收尾改由 transport 关闭信号监控负责(见 watch_internal_transport)。
-        let mut channel = match shell {
+        let channel = match shell {
             Some(channel) => channel,
             None => {
                 drop(writer_rx);
@@ -412,134 +671,23 @@ impl SshService {
         let pump_svc = Arc::clone(self);
         let pump_session = session.clone();
         tokio::spawn(async move {
-            let mut pending: Vec<u8> = Vec::new(); // 跨消息未拼完的多字节序列
-            let mut batch: Vec<u8> = Vec::new(); // 本轮累积的数据(合帧)
-            let mut exit: Option<Value> = None;
-            'pump: loop {
-                if !is_alive(&pump_session) {
-                    break 'pump;
-                }
-                batch.clear();
-                // 1) 先收干"已就绪"的数据消息,合成单个事件(降低 IPC 次数与 GC 压力)。
-                //    设上限 64 条,避免持续洪泛把写入/尺寸变化饿死。
-                for _ in 0..64 {
-                    match channel.wait().now_or_never() {
-                        Some(Some(russh::ChannelMsg::Data { ref data }))
-                        | Some(Some(russh::ChannelMsg::ExtendedData { ref data, .. })) => {
-                            batch.extend_from_slice(data);
-                        }
-                        Some(Some(russh::ChannelMsg::ExitStatus { exit_status })) => {
-                            exit = Some(json!({
-                                "sessionId": pump_sid,
-                                "state": "exited",
-                                "code": exit_status
-                            }));
-                            break;
-                        }
-                        Some(Some(russh::ChannelMsg::ExitSignal { .. })) => {
-                            exit = Some(
-                                json!({ "sessionId": pump_sid, "state": "exited", "reason": "exit-signal" }),
-                            );
-                            break;
-                        }
-                        Some(Some(russh::ChannelMsg::Close)) | Some(None) => {
-                            exit = Some(pump_session.disconnect_status_payload(&pump_sid));
-                            break;
-                        }
-                        Some(Some(_)) => {}
-                        None => break, // 没有更多就绪数据
-                    }
-                }
+            let sink = TauriPumpSink {
+                app: pump_app,
+                session_id: pump_sid.clone(),
+            };
+            run_shell_pump(
+                channel,
+                writer_rx,
+                resize_rx,
+                pump_session.clone(),
+                pump_sid.clone(),
+                sink,
+            )
+            .await;
 
-                // 2) 空闲时阻塞等待数据 / 输入 / 尺寸变化
-                if batch.is_empty() && exit.is_none() {
-                    let msg = tokio::select! {
-                        m = channel.wait() => m,
-                        r = resize_rx.recv() => {
-                            // None = Session 已从会话表移除(发送端随之 drop)。
-                            // 此时必须退出,否则 recv() 会持续立即返回 None 形成忙等。
-                            match r {
-                                Some((cols, rows)) => {
-                                    let _ = channel.window_change(cols, rows, 0, 0).await;
-                                    continue;
-                                }
-                                None => break 'pump,
-                            }
-                        }
-                        d = writer_rx.recv() => {
-                            match d {
-                                Some(bytes) => {
-                                    if !pump_session.read_only.load(Ordering::SeqCst) && is_alive(&pump_session) {
-                                        if let Err(error) = channel.data(&bytes[..]).await {
-                                            if is_alive(&pump_session) {
-                                                emit_evt(&pump_app, "ssh:status", json!({ "sessionId": pump_sid, "state": "disconnected", "reason": "network", "error": error.to_string() }));
-                                                record_session_event(&pump_app, &pump_sid, "连接已断开：网络中断");
-                                            }
-                                            break 'pump;
-                                        }
-                                    }
-                                    continue;
-                                }
-                                None => break 'pump,
-                            }
-                        }
-                    };
-                    match msg {
-                        Some(russh::ChannelMsg::Data { ref data })
-                        | Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
-                            batch.extend_from_slice(data);
-                        }
-                        Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
-                            exit = Some(json!({
-                                "sessionId": pump_sid,
-                                "state": "exited",
-                                "code": exit_status
-                            }));
-                        }
-                        Some(russh::ChannelMsg::ExitSignal { .. }) => {
-                            exit = Some(
-                                json!({ "sessionId": pump_sid, "state": "exited", "reason": "exit-signal" }),
-                            );
-                        }
-                        Some(russh::ChannelMsg::Close) | None => {
-                            exit = Some(pump_session.disconnect_status_payload(&pump_sid));
-                        }
-                        Some(_) => continue,
-                    }
-                }
-
-                // 3) 发射数据(仅当仍是该会话的主人,避免旧泵污染新会话)
-                if !batch.is_empty() {
-                    pending.extend_from_slice(&batch);
-                    let text = take_utf8(&mut pending);
-                    if !text.is_empty() && is_alive(&pump_session) {
-                        record_session_log(&pump_app, &pump_sid, &text);
-                        emit_evt(
-                            &pump_app,
-                            "ssh:data",
-                            json!({ "sessionId": pump_sid, "data": text }),
-                        );
-                    }
-                }
-
-                // 4) 通道结束:发退出状态后退出泵。日志同步写"连接已断开"标记,
-                //    只在仍是该会话主人时写(避免旧泵污染重连后的新日志)。
-                if let Some(st) = exit {
-                    if is_alive(&pump_session) {
-                        record_session_event(
-                            &pump_app,
-                            &pump_sid,
-                            &format!("连接已断开：{}", pump_exit_reason(&st)),
-                        );
-                        emit_evt(&pump_app, "ssh:status", st);
-                    }
-                    break 'pump;
-                }
-            }
-
-            // 5) 自回收:远端主动断开时,会话必须从 sessions 移除,
-            //    否则连接(含跳板链)与通道会一直留在 map 里。
-            //    Arc 指针不一致说明本会话已被重连替换,不能动新会话。
+            // 自回收:远端主动断开时,会话必须从 sessions 移除,
+            // 否则连接(含跳板链)与通道会一直留在 map 里。
+            // Arc 指针不一致说明本会话已被重连替换,不能动新会话。
             reclaim_session(&pump_svc, &pump_sid, &pump_session).await;
         });
         Ok(chain_len)

@@ -528,7 +528,11 @@ export function resizeResizeSync() {
       const prev = lastResize.get(s);
       if (prev && prev.cols === cols && prev.rows === rows) continue;
       lastResize.set(s, { cols, rows });
-      api('ssh:resize', { sessionId: s.sessionId, cols, rows }).catch(() => {});
+      api('ssh:resize', { sessionId: s.sessionId, cols, rows }).catch(() => {
+        if (lastResize.get(s)?.cols === cols && lastResize.get(s)?.rows === rows) {
+          lastResize.delete(s);
+        }
+      });
     }
   }, 150);
 }

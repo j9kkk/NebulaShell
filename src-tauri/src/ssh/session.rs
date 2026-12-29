@@ -1,7 +1,7 @@
 // SSH 会话模型与生命周期:Session / SessionKind / PendingGuard、代次(epoch)、断开回收。
 use russh::client::Handle;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::events::emit_evt;
@@ -36,6 +36,7 @@ pub(crate) fn pump_exit_reason(st: &serde_json::Value) -> String {
 
 /// 彻底关闭一个会话(跳板链 + 主连接):先有界发 DISCONNECT,再同步强关 fd 兜底。
 pub(super) async fn shut_down_session(session: Arc<Session>) {
+    session.mark_dead();
     struct CloseOnDrop(Arc<Session>);
     impl Drop for CloseOnDrop {
         fn drop(&mut self) {
@@ -95,7 +96,7 @@ pub(super) async fn reclaim_session(
     let Some(removed) = removed else {
         return false;
     };
-    removed.alive.store(false, Ordering::Relaxed);
+    removed.mark_dead();
     crate::ai_tools::hostinfo::clear_session_cache(session_id);
     // 只回收这一代的探活:`.await` 期间同 sessionId 可能已经重连出新一代并挂上
     // 自己的循环,按 epoch 匹配才不会误杀新代际、也不留下死会话的句柄。
@@ -238,11 +239,251 @@ impl SessionKind {
     }
 }
 
+/// 单会话待写输入队列字节上限(256 KiB):覆盖交互按键与中大型粘贴，同时防慢链路/持续输出期无界积压。
+pub const MAX_PENDING_WRITE_BYTES: usize = 256 * 1024;
+/// 单次分片写入上限(32 KiB，对齐 SSH maximum_packet_size)，确保超大粘贴按片申请字节许可而不死锁。
+pub const WRITE_CHUNK_BYTES: usize = 32 * 1024;
+
+async fn wait_closed(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+/// 携带字节许可与队列计数守卫的待写分片：Drop 时先扣减 `queued_bytes` 再归还信号量许可，
+/// 确保并发观测到的 `queued_bytes` 永不瞬时越过 `max_bytes`。
+#[derive(Debug)]
+pub(super) struct QueuedWrite {
+    bytes: Vec<u8>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl QueuedWrite {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl Drop for QueuedWrite {
+    fn drop(&mut self) {
+        self.queued_bytes
+            .fetch_sub(self.bytes.len(), Ordering::AcqRel);
+    }
+}
+
+/// 按字节有界、支持断开即时唤醒的会话写入端。
+#[derive(Clone)]
+pub struct WriteSender {
+    tx: tokio::sync::mpsc::UnboundedSender<QueuedWrite>,
+    permits: Arc<tokio::sync::Semaphore>,
+    order_lock: Arc<tokio::sync::Mutex<()>>,
+    closed: tokio::sync::watch::Sender<bool>,
+    max_bytes: usize,
+    chunk_bytes: usize,
+    queued_bytes: Arc<AtomicUsize>,
+    peak_bytes: Arc<AtomicUsize>,
+}
+
+pub(super) struct WriteReceiver {
+    rx: tokio::sync::mpsc::UnboundedReceiver<QueuedWrite>,
+    permits: Arc<tokio::sync::Semaphore>,
+    closed_tx: tokio::sync::watch::Sender<bool>,
+    closed_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+pub(super) fn bounded_write_channel(
+    max_bytes: usize,
+    chunk_bytes: usize,
+) -> (WriteSender, WriteReceiver) {
+    let max_bytes = max_bytes.max(1);
+    let chunk_bytes = chunk_bytes.clamp(1, max_bytes);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_bytes));
+    let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let peak_bytes = Arc::new(AtomicUsize::new(0));
+    (
+        WriteSender {
+            tx,
+            permits: permits.clone(),
+            order_lock: Arc::new(tokio::sync::Mutex::new(())),
+            closed: closed_tx.clone(),
+            max_bytes,
+            chunk_bytes,
+            queued_bytes,
+            peak_bytes,
+        },
+        WriteReceiver {
+            rx,
+            permits,
+            closed_tx,
+            closed_rx,
+        },
+    )
+}
+
+impl WriteSender {
+    /// 同步关闭写入队列：立即唤醒全部等待容量或排队的调用方与消费泵（无锁、幂等）。
+    pub fn close(&self) {
+        let _ = self.closed.send(true);
+        self.permits.close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow() || self.permits.is_closed() || self.tx.is_closed()
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        self.peak_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// 写入字节切片：在 `sessions` 锁之外按分片等待字节许可，保持同会话严格顺序；
+    /// 会话断开或泵退出时立即中断等待并返回错误。
+    pub(super) async fn enqueue(
+        &self,
+        data: &[u8],
+        is_alive: impl Fn() -> bool,
+        is_read_only: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if !is_alive() || self.is_closed() {
+            return Err("会话已断开".into());
+        }
+        if is_read_only() {
+            return Err("会话为只读模式".into());
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut closed_rx = self.closed.subscribe();
+        let _order = tokio::select! {
+            biased;
+            _ = wait_closed(&mut closed_rx) => return Err("会话已断开".into()),
+            guard = self.order_lock.lock() => guard,
+        };
+        for chunk in data.chunks(self.chunk_bytes) {
+            if !is_alive() || self.is_closed() {
+                return Err("会话已断开".into());
+            }
+            if is_read_only() {
+                return Err("会话为只读模式".into());
+            }
+            let len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            let permit = tokio::select! {
+                biased;
+                _ = wait_closed(&mut closed_rx) => return Err("会话已断开".into()),
+                res = self.permits.clone().acquire_many_owned(len_u32) => {
+                    res.map_err(|_| "会话已断开".to_string())?
+                }
+            };
+            if !is_alive() || self.is_closed() {
+                return Err("会话已断开".into());
+            }
+            if is_read_only() {
+                return Err("会话为只读模式".into());
+            }
+            let len = chunk.len();
+            let queued = self.queued_bytes.fetch_add(len, Ordering::AcqRel) + len;
+            self.peak_bytes.fetch_max(queued, Ordering::AcqRel);
+            let item = QueuedWrite {
+                bytes: chunk.to_vec(),
+                _permit: permit,
+                queued_bytes: self.queued_bytes.clone(),
+            };
+            if self.tx.send(item).is_err() {
+                return Err("会话已断开".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WriteReceiver {
+    pub(super) fn try_recv(
+        &mut self,
+    ) -> Result<QueuedWrite, tokio::sync::mpsc::error::TryRecvError> {
+        if *self.closed_rx.borrow() {
+            return Err(tokio::sync::mpsc::error::TryRecvError::Disconnected);
+        }
+        self.rx.try_recv()
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<QueuedWrite> {
+        tokio::select! {
+            biased;
+            _ = wait_closed(&mut self.closed_rx) => None,
+            item = self.rx.recv() => item,
+        }
+    }
+}
+
+impl Drop for WriteReceiver {
+    fn drop(&mut self) {
+        let _ = self.closed_tx.send(true);
+        self.permits.close();
+    }
+}
+
+/// 仅保留最新 `(cols, rows)` 的 O(1) 窗口尺寸合并通道，消除无界 resize 队列。
+#[derive(Clone)]
+pub struct ResizeSender {
+    tx: tokio::sync::watch::Sender<Option<(u32, u32)>>,
+}
+
+pub(super) struct ResizeReceiver {
+    rx: tokio::sync::watch::Receiver<Option<(u32, u32)>>,
+}
+
+pub(super) fn coalesced_resize_channel() -> (ResizeSender, ResizeReceiver) {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    (ResizeSender { tx }, ResizeReceiver { rx })
+}
+
+impl ResizeSender {
+    pub fn send(&self, cols: u32, rows: u32) -> Result<(), String> {
+        self.tx
+            .send(Some((cols, rows)))
+            .map_err(|_| "会话已断开".to_string())
+    }
+}
+
+impl ResizeReceiver {
+    pub(super) fn take_pending(&mut self) -> Result<Option<(u32, u32)>, ()> {
+        match self.rx.has_changed() {
+            Ok(true) => Ok(*self.rx.borrow_and_update()),
+            Ok(false) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    pub(super) async fn changed(&mut self) -> Result<Option<(u32, u32)>, ()> {
+        self.rx.changed().await.map_err(|_| ())?;
+        Ok(*self.rx.borrow_and_update())
+    }
+}
+
 pub struct Session {
     /// 读写锁共享 Handle:开通道/exec/子系统/PING 走读锁,仅 `tcpip_forward` 走写锁。
     pub handle: Arc<tokio::sync::RwLock<Handle<SshHandler>>>,
-    pub writer: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+    pub writer: WriteSender,
+    pub resize_tx: ResizeSender,
     pub host: Value,
     pub kind: SessionKind,
     pub jump_handles: Vec<Handle<SshHandler>>,
@@ -332,6 +573,12 @@ impl Session {
         }
     }
 
+    /// 同步标记本代会话已失效并关闭输入写入队列，立即唤醒任何阻塞等待容量的写调用。
+    pub(super) fn mark_dead(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.writer.close();
+    }
+
     /// 同步强关本代传输(fd 副本 `shutdown(Both)`):不加锁、不 await、不可被取消。
     pub fn kill_transport(&self) {
         if let Some(transport) = &self.transport {
@@ -398,7 +645,7 @@ impl Drop for PendingGuard {
                     .unwrap_or(false);
                 let removed = if owned { sessions.remove(&sid) } else { None };
                 if let Some(session) = removed.as_ref() {
-                    session.alive.store(false, Ordering::Relaxed);
+                    session.mark_dead();
                     // 只回收这一代的探活:并发重连若已登记新代际,epoch 不匹配
                     // 就不会动它的循环。
                     service.stop_latency_probe_for(&sid, session.epoch);
@@ -490,14 +737,19 @@ impl SshService {
     }
 
     pub async fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
-        let sessions = self.sessions.lock().await;
-        let session = sessions.get(session_id).ok_or("会话不存在或已断开")?;
-        if session.kind.is_internal() {
-            // 内部通道没有 shell 通道,落进来的按键没有去处:明确报错,
-            // 不要伪装成"会话已断开"。
-            return Err("内部通道会话不支持终端输入".into());
-        }
-        if !is_alive(session) {
+        // 关键约束：仅在查表取 Arc<Session> 时短持 sessions 锁，立即释放后再等待写容量，
+        // 避免某条拥塞会话阻塞其它会话、resize 或 ssh:disconnect。
+        let session = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions.get(session_id).ok_or("会话不存在或已断开")?.clone();
+            if session.kind.is_internal() {
+                // 内部通道没有 shell 通道,落进来的按键没有去处:明确报错,
+                // 不要伪装成"会话已断开"。
+                return Err("内部通道会话不支持终端输入".into());
+            }
+            session
+        };
+        if !is_alive(&session) {
             return Err("会话已断开".into());
         }
         if session.read_only.load(Ordering::SeqCst) {
@@ -505,8 +757,12 @@ impl SshService {
         }
         session
             .writer
-            .send(data.as_bytes().to_vec())
-            .map_err(|_| "会话已断开".to_string())
+            .enqueue(
+                data.as_bytes(),
+                || is_alive(&session),
+                || session.read_only.load(Ordering::SeqCst),
+            )
+            .await
     }
 
     pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> Result<(), String> {
@@ -518,17 +774,18 @@ impl SshService {
                 // 免得前端因为一条无害的 resize 弹错误。
                 return Ok(());
             }
+            if !is_alive(session) {
+                return Err("会话已断开".into());
+            }
             session.resize_tx.clone()
         };
-        resize_tx
-            .send((cols, rows))
-            .map_err(|_| "会话已断开".to_string())
+        resize_tx.send(cols, rows)
     }
 
     pub async fn disconnect(&self, session_id: &str) {
         // 与 connect_pending 的发布屏障共用 pending 锁:先在临界区内摘掉令牌、
-        // 摘除会话并置 alive=false,再停延迟探活。顺序反过来(先在锁外停探活)
-        // 会让并发建连在两者之间登记新任务,既泄漏句柄又可能被后续 abort 误杀。
+        // 摘除会话并置 alive=false(同步关闭写入队列中断阻塞写者),再停延迟探活。顺序反过来
+        // (先在锁外停探活)会让并发建连在两者之间登记新任务,既泄漏句柄又可能被后续 abort 误杀。
         let mut pending = self.pending.lock().await;
         if let Some(token) = pending.remove(session_id) {
             token.cancel();
@@ -536,7 +793,7 @@ impl SshService {
         let mut sessions = self.sessions.lock().await;
         let removed = sessions.remove(session_id);
         if let Some(s) = removed.as_ref() {
-            s.alive.store(false, Ordering::Relaxed);
+            s.mark_dead();
         }
         // 本卡已摘除且 alive=false,任何 connect_pending 都拿不到这把 pending
         // 锁,不可能在 stop 与 drop(pending) 之间登记新代际 —— 这里可以无条件停。

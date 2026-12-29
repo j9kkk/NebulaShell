@@ -138,9 +138,17 @@ export function updateStatusbar(session, error = session?.lastError) {
     if (dot) dot.className = 'dot connected';
     if (text) {
       const fileOnly = session.headless ? ' · 仅文件' : '';
-      text.textContent = `已连接 ${label}${fileOnly}` + (state.broadcast && state.broadcast.has(session.sessionId) ? ' · 广播中' : '');
-      text.title = '';
+      const broadcast = state.broadcast && state.broadcast.has(session.sessionId) ? ' · 广播中' : '';
+      const busy = session.writeOverflow ? ' · 输入缓冲已满' : session.writeBusy ? ' · 输入繁忙' : '';
+      text.textContent = `已连接 ${label}${fileOnly}${broadcast}${busy}`;
+      text.title = session.writeOverflow
+        ? '终端写入繁忙，本地待发送缓冲已满，请稍候重试'
+        : session.writeBusy
+          ? '远端写入繁忙，按键正按序排队发送'
+          : '';
     }
+    if (session.writeOverflow) setHint('输入缓冲已满，请稍候重试');
+    else if (session.writeBusy) setHint('输入繁忙，正在排队发送…');
     setBtn(btnRe, false, '已连接');
     setBtn(btnDis, true, '断开连接');
   } else if (connecting) {
@@ -268,6 +276,155 @@ function cancelReconnect(s) {
   s.reconnectScheduled = false;
 }
 
+export const SSH_WRITE_QUEUE_MAX_BYTES = 256 * 1024;
+export const SSH_WRITE_QUEUE_MAX_ENTRIES = 256;
+const SSH_WRITE_BUSY_TOAST_COOLDOWN_MS = 3000;
+const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+const sessionWriteQueues = new WeakMap();
+
+function utf8ByteLength(text) {
+  const str = String(text ?? '');
+  if (utf8Encoder) return utf8Encoder.encode(str).length;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function syncSessionWriteFeedback(s, { busy, overflow, queuedBytes }) {
+  if (!s) return;
+  const nextBusy = !!busy;
+  const nextOverflow = !!overflow;
+  const nextBytes = Math.max(0, Number(queuedBytes) || 0);
+  const changed = !!s.writeBusy !== nextBusy || !!s.writeOverflow !== nextOverflow;
+  s.writeBusy = nextBusy;
+  s.writeOverflow = nextOverflow;
+  s.writeQueuedBytes = nextBytes;
+  if (changed && state.activeId === s.sessionId) {
+    hub.updateStatusbar(s);
+  }
+}
+
+/// 清空某会话当前连接代次的本地待发写队列：断开/重连/销毁时立即唤醒并拒绝未发出的排队条目，
+/// 已在途的那一次 ssh:write 仍按其自身 IPC 结果自然收口，不阻塞新一代连接。
+export function resetSessionWriteQueue(s) {
+  if (!s) return;
+  const q = sessionWriteQueues.get(s);
+  if (q) {
+    q.cancelled = true;
+    sessionWriteQueues.delete(s);
+    const pending = q.items.splice(0);
+    q.queuedBytes = 0;
+    for (const entry of pending) {
+      if (entry.rethrow) entry.reject(new Error('会话已断开'));
+      else entry.resolve(false);
+    }
+  }
+  syncSessionWriteFeedback(s, { busy: false, overflow: false, queuedBytes: 0 });
+}
+
+function dispatchSessionWrite(s, q, entry) {
+  let req;
+  try {
+    req = Promise.resolve(api('ssh:write', { sessionId: s.sessionId, data: entry.data }));
+  } catch (err) {
+    req = Promise.reject(err);
+  }
+  req.then(
+    () => {
+      entry.resolve(true);
+      drainSessionWriteQueue(s, q);
+    },
+    (err) => {
+      if (entry.rethrow) entry.reject(err);
+      else entry.resolve(false);
+      drainSessionWriteQueue(s, q);
+    },
+  );
+}
+
+function drainSessionWriteQueue(s, q) {
+  if (q.cancelled || sessionWriteQueues.get(s) !== q) {
+    q.inFlight = false;
+    return;
+  }
+  while (q.items.length > 0) {
+    const next = q.items.shift();
+    q.queuedBytes = Math.max(0, q.queuedBytes - next.bytes);
+    const valid = state.sessions.get(s.sessionId) === s
+      && (s.connectionEpoch || 0) === next.epoch
+      && s.status === 'connected'
+      && !s.manualDisconnect
+      && !s.readOnly;
+    if (!valid) {
+      if (next.rethrow) next.reject(new Error('会话已断开或处于只读模式'));
+      else next.resolve(false);
+      continue;
+    }
+    const stillOverflow = q.queuedBytes >= SSH_WRITE_QUEUE_MAX_BYTES || q.items.length >= SSH_WRITE_QUEUE_MAX_ENTRIES;
+    syncSessionWriteFeedback(s, {
+      busy: q.items.length > 0 || !!s.writeBusy,
+      overflow: stillOverflow,
+      queuedBytes: q.queuedBytes,
+    });
+    dispatchSessionWrite(s, q, next);
+    return;
+  }
+  q.inFlight = false;
+  syncSessionWriteFeedback(s, { busy: false, overflow: false, queuedBytes: 0 });
+}
+
+function enqueueSessionWrite(s, data, { lifecycle = false, rethrow = false } = {}) {
+  const fail = (msg) => (rethrow ? Promise.reject(new Error(msg)) : Promise.resolve(false));
+  if (!s || state.sessions.get(s.sessionId) !== s || s.status !== 'connected' || s.readOnly || s.manualDisconnect || (!lifecycle && hasOpenModal())) {
+    return fail('会话不可写');
+  }
+  const epoch = s.connectionEpoch || 0;
+  let q = sessionWriteQueues.get(s);
+  if (q && (q.cancelled || q.epoch !== epoch)) {
+    resetSessionWriteQueue(s);
+    q = null;
+  }
+  if (!q) {
+    q = { epoch, inFlight: false, items: [], queuedBytes: 0, cancelled: false, lastOverflowToastAt: 0 };
+    sessionWriteQueues.set(s, q);
+  }
+  const text = String(data ?? '');
+  const bytes = utf8ByteLength(text);
+
+  return new Promise((resolve, reject) => {
+    const entry = { data: text, bytes, epoch, lifecycle, rethrow, resolve, reject };
+    if (!q.inFlight && q.items.length === 0) {
+      q.inFlight = true;
+      dispatchSessionWrite(s, q, entry);
+      return;
+    }
+    if (q.queuedBytes + bytes > SSH_WRITE_QUEUE_MAX_BYTES || q.items.length >= SSH_WRITE_QUEUE_MAX_ENTRIES) {
+      syncSessionWriteFeedback(s, { busy: true, overflow: true, queuedBytes: q.queuedBytes });
+      const now = Date.now();
+      if (now - q.lastOverflowToastAt >= SSH_WRITE_BUSY_TOAST_COOLDOWN_MS) {
+        q.lastOverflowToastAt = now;
+        toast('终端输入繁忙，本地待发送缓冲已满，请稍候重试', 'warn');
+      }
+      if (rethrow) reject(new Error('终端输入缓冲已满'));
+      else resolve(false);
+      return;
+    }
+    q.items.push(entry);
+    q.queuedBytes += bytes;
+    syncSessionWriteFeedback(s, { busy: true, overflow: false, queuedBytes: q.queuedBytes });
+  });
+}
+
 export async function disconnectSession(sessionId) {
   const s = state.sessions.get(sessionId);
   if (s) {
@@ -275,6 +432,7 @@ export async function disconnectSession(sessionId) {
     s.connectionEpoch = (s.connectionEpoch || 0) + 1;
     s.manualDisconnect = true;
     s.status = 'disconnected';
+    resetSessionWriteQueue(s);
     hub.hideGhost(s);
     // 后端断连不发 ssh:status(事件只覆盖网络侧断开),这里直接同步文件分屏状态。
     syncFilePanesForSession(sessionId);
@@ -298,15 +456,15 @@ export async function disconnectSession(sessionId) {
   try { await api('ssh:disconnect', { sessionId }); return true; } catch { return false; }
 }
 
-export async function writeSessionInput(sessionId, data) {
+export function writeSessionInput(sessionId, data) {
   const s = state.sessions.get(sessionId);
-  if (!s || s.status !== 'connected' || s.readOnly || s.manualDisconnect || hasOpenModal()) return false;
-  try { await api('ssh:write', { sessionId, data }); return true; } catch { return false; }
+  return enqueueSessionWrite(s, data, { lifecycle: false, rethrow: false });
 }
 
 export async function runSessionConnection(s, automatic = false) {
   if (state.sessions.get(s.sessionId) !== s) return false;
   const epoch = s.connectionEpoch = (s.connectionEpoch || 0) + 1;
+  resetSessionWriteQueue(s);
   hub.resetCommandCapture(s);
   s.manualDisconnect = false;
   s.status = 'connecting';
@@ -347,7 +505,7 @@ export async function runSessionConnection(s, automatic = false) {
     if (s.readOnly) await api('ssh:setReadonly', { sessionId: s.sessionId, readOnly: true });
     // initcmd is lifecycle input, not modal-scoped user input. Epoch/status still gate it.
     if (s.host.initcmd && !s.initcmdExecuted && !s.readOnly && state.sessions.get(s.sessionId) === s && s.connectionEpoch === epoch && !s.manualDisconnect && s.status === 'connected') {
-      await api('ssh:write', { sessionId: s.sessionId, data: s.host.initcmd + '\r' });
+      await enqueueSessionWrite(s, s.host.initcmd + '\r', { lifecycle: true, rethrow: true });
       s.initcmdExecuted = true;
     }
     return true;
@@ -429,6 +587,7 @@ export function handleSessionStatus({ sessionId, state: status, error, reason, c
     syncFilePanesForSession(sessionId);
   } else if (status === 'disconnected' || status === 'error' || status === 'exited') {
     lastResize.delete(s);
+    resetSessionWriteQueue(s);
     hub.hideGhost(s);
     // 日志跟会话走:断开只写标记并显示"已暂停",不停止录制,重连后继续写
     // 同一个文件。唯一停止入口是用户操作、关闭会话/标签和应用退出。
@@ -521,6 +680,7 @@ Object.assign(hub, {
   parseQuickTarget,
   quickConnect,
   reconnectSession,
+  resetSessionWriteQueue,
   runSessionConnection,
   scheduleReconnect,
   syncAllPaneStatusBanners,

@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod lifecycle_tests {
     use super::super::exec::BoundedOutput;
-    use super::super::session::{next_epoch, shut_down_session, PendingConnection, PendingGuard};
+    use super::super::session::{
+        bounded_write_channel, coalesced_resize_channel, next_epoch, shut_down_session,
+        PendingConnection, PendingGuard, MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES,
+    };
     use super::super::*;
     use russh::client;
     use serde_json::json;
@@ -80,10 +83,13 @@ mod lifecycle_tests {
             .unwrap();
         assert!(handle.authenticate_none("test").await.unwrap());
         server.await.unwrap().unwrap();
+        let (writer, _writer_rx) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx, _resize_rx) = coalesced_resize_channel();
         Arc::new(Session {
             handle: Arc::new(tokio::sync::RwLock::new(handle)),
-            writer: tokio::sync::mpsc::unbounded_channel().0,
-            resize_tx: tokio::sync::mpsc::unbounded_channel().0,
+            writer,
+            resize_tx,
             host: json!({"id": "host"}),
             kind: SessionKind::Terminal,
             jump_handles: Vec::new(),
@@ -322,5 +328,732 @@ mod lifecycle_tests {
             ),
             Some("/D:/Projects/Nebula".to_string())
         );
+    }
+
+    /// 持续就绪输出洪泛桩通道：每次 `wait_msg()` 均立即就绪返回 1 KiB 数据，
+    /// 用于确定性复现原泵“输出永不为空导致输入与 resize 永久饥饿”的故障模式。
+    struct FloodShellChannel {
+        stop_flood: Arc<AtomicBool>,
+        chunk: russh::CryptoVec,
+        sent_inputs: Arc<std::sync::Mutex<Vec<(Vec<u8>, std::time::Instant)>>>,
+        resizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+        input_notify: Arc<tokio::sync::Notify>,
+        resize_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::connect::ShellPumpChannel for FloodShellChannel {
+        async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
+            if self.stop_flood.load(Ordering::Acquire) {
+                return Some(russh::ChannelMsg::Close);
+            }
+            Some(russh::ChannelMsg::Data {
+                data: self.chunk.clone(),
+            })
+        }
+
+        async fn send_data(&mut self, data: &[u8]) -> Result<(), String> {
+            self.sent_inputs
+                .lock()
+                .unwrap()
+                .push((data.to_vec(), std::time::Instant::now()));
+            self.input_notify.notify_waiters();
+            Ok(())
+        }
+
+        async fn send_window_change(&mut self, cols: u32, rows: u32) -> Result<(), String> {
+            self.resizes.lock().unwrap().push((cols, rows));
+            self.resize_notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    struct CountingPumpSink {
+        output_bytes: Arc<std::sync::atomic::AtomicUsize>,
+        exits: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl super::super::connect::ShellPumpSink for CountingPumpSink {
+        fn on_data(&mut self, text: &str) {
+            self.output_bytes.fetch_add(text.len(), Ordering::Relaxed);
+        }
+
+        fn on_exit(&mut self, status: Value) {
+            self.exits.lock().unwrap().push(status);
+        }
+
+        fn on_write_error(&mut self, _error: &str) {}
+    }
+
+    async fn synthetic_terminal_session(
+        ssh: &SshService,
+        key: &str,
+        writer: super::super::session::WriteSender,
+        resize_tx: super::super::session::ResizeSender,
+    ) -> Arc<Session> {
+        let base = forward_session(ssh, key, Default::default()).await;
+        Arc::new(Session {
+            handle: base.handle.clone(),
+            writer,
+            resize_tx,
+            host: json!({"id": "pump-host"}),
+            kind: SessionKind::Terminal,
+            jump_handles: Vec::new(),
+            transport: None,
+            disconnect_signal: Default::default(),
+            pending_remote_forwards: base.pending_remote_forwards.clone(),
+            open_channel_timeout: OPEN_CHANNEL_TIMEOUT,
+            alive: AtomicBool::new(true),
+            read_only: AtomicBool::new(false),
+            epoch: next_epoch(),
+            ping: tokio::sync::Mutex::new(None),
+            ping_disabled: AtomicBool::new(false),
+            ping_release: tokio::sync::Mutex::new(()),
+            generation: Arc::new(PendingConnection::default()),
+            page: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn pump_schedules_sequenced_input_and_ctrl_c_under_continuous_output_flood() {
+        let dir = std::env::temp_dir().join(format!("nb-pump-flood-{}", uuid::Uuid::new_v4()));
+        let ssh = SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        );
+        let (writer_tx, writer_rx) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx, resize_rx) = coalesced_resize_channel();
+        let session =
+            synthetic_terminal_session(&ssh, "flood-host", writer_tx.clone(), resize_tx.clone())
+                .await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("flood-sid".into(), session.clone());
+
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let sent_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let input_notify = Arc::new(tokio::sync::Notify::new());
+        let resize_notify = Arc::new(tokio::sync::Notify::new());
+        let output_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let channel = FloodShellChannel {
+            stop_flood: stop_flood.clone(),
+            chunk: russh::CryptoVec::from(vec![b'A'; 1024]),
+            sent_inputs: sent_inputs.clone(),
+            resizes: resizes.clone(),
+            input_notify: input_notify.clone(),
+            resize_notify: resize_notify.clone(),
+        };
+        let sink = CountingPumpSink {
+            output_bytes: output_bytes.clone(),
+            exits: exits.clone(),
+        };
+
+        let started = std::time::Instant::now();
+        let pump_session = session.clone();
+        let pump = tokio::spawn(async move {
+            super::super::connect::run_shell_pump(
+                channel,
+                writer_rx,
+                resize_rx,
+                pump_session,
+                "flood-sid".into(),
+                sink,
+            )
+            .await;
+        });
+
+        // 等输出洪泛先跑起来，再在持续洪泛中依次发送 100 条有序输入与 20 次 Ctrl+C。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while output_bytes.load(Ordering::Relaxed) < 64 * 1024 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("output flood should emit data");
+
+        let mut expected_inputs: Vec<Vec<u8>> = Vec::with_capacity(120);
+        let mut submit_times: Vec<std::time::Instant> = Vec::with_capacity(120);
+        for i in 0..120usize {
+            let payload = if i % 6 == 5 {
+                "\x03".to_string()
+            } else {
+                format!("cmd-{:03}\n", i)
+            };
+            expected_inputs.push(payload.as_bytes().to_vec());
+            let t0 = std::time::Instant::now();
+            submit_times.push(t0);
+            ssh.write("flood-sid", &payload).await.unwrap();
+            // 同时交错发送 resize，验证不会饥饿
+            if i % 10 == 0 {
+                ssh.resize("flood-sid", 100 + i as u32, 30 + (i / 10) as u32)
+                    .await
+                    .unwrap();
+            }
+            // 等待该条输入被泵消费，精确测量端到端输入延迟
+            let want = i + 1;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if sent_inputs.lock().unwrap().len() >= want {
+                        break;
+                    }
+                    input_notify.notified().await;
+                }
+            })
+            .await
+            .expect("input must not starve under continuous output flood");
+        }
+
+        // 阶段 2：在持续洪泛中突发批量提交 64 KiB 输入，观测队列峰值受控且全部按序送达
+        let burst_chunk = "B".repeat(4096);
+        for _ in 0..16 {
+            expected_inputs.push(burst_chunk.as_bytes().to_vec());
+            ssh.write("flood-sid", &burst_chunk).await.unwrap();
+        }
+        let total_expected_inputs = expected_inputs.len();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent_inputs.lock().unwrap().len() >= total_expected_inputs {
+                    break;
+                }
+                input_notify.notified().await;
+            }
+        })
+        .await
+        .expect("burst input must drain under continuous output flood");
+
+        // 确保最后一次 resize 也最终送达
+        ssh.resize("flood-sid", 188, 52).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if resizes.lock().unwrap().last().copied() == Some((188, 52)) {
+                    break;
+                }
+                resize_notify.notified().await;
+            }
+        })
+        .await
+        .expect("resize must converge under continuous output flood");
+
+        let elapsed = started.elapsed();
+        let total_output = output_bytes.load(Ordering::Relaxed);
+        stop_flood.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let delivered = sent_inputs.lock().unwrap();
+        assert_eq!(delivered.len(), expected_inputs.len());
+        let mut latencies_us: Vec<u128> = Vec::with_capacity(submit_times.len());
+        for (idx, (bytes, arrived_at)) in delivered.iter().enumerate() {
+            assert_eq!(bytes, &expected_inputs[idx], "input #{idx} out of order");
+            if idx < submit_times.len() {
+                latencies_us
+                    .push(arrived_at.saturating_duration_since(submit_times[idx]).as_micros());
+            }
+        }
+        latencies_us.sort_unstable();
+        let p95_us = latencies_us[(latencies_us.len() * 95 / 100).min(latencies_us.len() - 1)];
+        let p99_us = latencies_us[(latencies_us.len() * 99 / 100).min(latencies_us.len() - 1)];
+        let peak_bytes = writer_tx.peak_bytes();
+        let throughput_mib_s =
+            (total_output as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(1e-6);
+        eprintln!(
+            "[ssh-pump-metrics] inputs={} p95={}us p99={}us peak_queue_bytes={} total_output_bytes={} elapsed_ms={:.2} throughput={:.2}MiB/s",
+            delivered.len(),
+            p95_us,
+            p99_us,
+            peak_bytes,
+            total_output,
+            elapsed.as_secs_f64() * 1000.0,
+            throughput_mib_s
+        );
+        assert!(
+            p99_us < 100_000,
+            "p99 input latency too high under flood: {p99_us}us"
+        );
+        assert!(
+            peak_bytes <= MAX_PENDING_WRITE_BYTES,
+            "peak queue bytes {peak_bytes} exceeded bound {MAX_PENDING_WRITE_BYTES}"
+        );
+        assert_eq!(writer_tx.queued_bytes(), 0);
+        assert!(
+            total_output >= 256 * 1024,
+            "output throughput starved: only {total_output} bytes emitted"
+        );
+        assert_eq!(exits.lock().unwrap().len(), 1);
+        shut_down_session(session).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rapid_resizes_coalesce_to_latest_dimensions_in_o1_memory() {
+        let dir = std::env::temp_dir().join(format!("nb-resize-coalesce-{}", uuid::Uuid::new_v4()));
+        let ssh = SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        );
+        let (writer_tx, writer_rx) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx, resize_rx) = coalesced_resize_channel();
+        let session =
+            synthetic_terminal_session(&ssh, "resize-host", writer_tx, resize_tx).await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("resize-sid".into(), session.clone());
+
+        // 泵尚未开始消费前，突发 5000 次连续 resize：只应覆盖同一个 O(1) 槽位。
+        for i in 0..4999u32 {
+            ssh.resize("resize-sid", 80 + (i % 120), 24 + (i % 40))
+                .await
+                .unwrap();
+        }
+        ssh.resize("resize-sid", 197, 53).await.unwrap();
+
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let resizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resize_notify = Arc::new(tokio::sync::Notify::new());
+        let channel = FloodShellChannel {
+            stop_flood: stop_flood.clone(),
+            chunk: russh::CryptoVec::from(vec![b'B'; 512]),
+            sent_inputs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resizes: resizes.clone(),
+            input_notify: Arc::new(tokio::sync::Notify::new()),
+            resize_notify: resize_notify.clone(),
+        };
+        let sink = CountingPumpSink {
+            output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            exits: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        let pump = tokio::spawn(super::super::connect::run_shell_pump(
+            channel,
+            writer_rx,
+            resize_rx,
+            session.clone(),
+            "resize-sid".into(),
+            sink,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if resizes.lock().unwrap().last().copied() == Some((197, 53)) {
+                    break;
+                }
+                resize_notify.notified().await;
+            }
+        })
+        .await
+        .expect("latest resize should be applied");
+
+        // 5000 次突击 resize 被合并为 1 次最终尺寸
+        assert_eq!(*resizes.lock().unwrap(), vec![(197, 53)]);
+
+        stop_flood.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        shut_down_session(session).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_write_queue_releases_sessions_lock_and_unblocks_on_disconnect() {
+        let dir = std::env::temp_dir().join(format!("nb-write-bound-{}", uuid::Uuid::new_v4()));
+        let ssh = Arc::new(SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        ));
+        let (congested_tx, congested_rx) = bounded_write_channel(256, 64);
+        let (congested_resize_tx, mut congested_resize_rx) = coalesced_resize_channel();
+        let congested = synthetic_terminal_session(
+            &ssh,
+            "congested-host",
+            congested_tx.clone(),
+            congested_resize_tx,
+        )
+        .await;
+
+        let (healthy_tx, mut healthy_rx) = bounded_write_channel(256, 64);
+        let (healthy_resize_tx, _healthy_resize_rx) = coalesced_resize_channel();
+        let healthy = synthetic_terminal_session(
+            &ssh,
+            "healthy-host",
+            healthy_tx.clone(),
+            healthy_resize_tx,
+        )
+        .await;
+
+        {
+            let mut map = ssh.sessions.lock().await;
+            map.insert("congested".into(), congested.clone());
+            map.insert("healthy".into(), healthy.clone());
+        }
+
+        // 先填满 congested 会话的 256 字节待写上限
+        ssh.write("congested", &"x".repeat(256)).await.unwrap();
+        assert_eq!(congested_tx.queued_bytes(), 256);
+        assert_eq!(congested_tx.peak_bytes(), 256);
+
+        // 下一次写入必须阻塞在容量上，且绝不越过 256 字节上限
+        let ssh_blocked = ssh.clone();
+        let mut blocked_write =
+            tokio::spawn(async move { ssh_blocked.write("congested", "blocked-tail").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !blocked_write.is_finished(),
+            "write past byte limit must wait for capacity"
+        );
+        assert_eq!(congested_tx.queued_bytes(), 256);
+        assert_eq!(congested_tx.peak_bytes(), 256);
+
+        // 关键验收：congested 阻塞等待容量期间，sessions 锁已释放！
+        // 1) 其它会话 healthy 可立即写入
+        tokio::time::timeout(Duration::from_millis(200), ssh.write("healthy", "ping"))
+            .await
+            .expect("other session must not be blocked by congested session")
+            .unwrap();
+        let got = healthy_rx.try_recv().unwrap();
+        assert_eq!(got.as_slice(), b"ping");
+        drop(got);
+        assert_eq!(healthy_tx.queued_bytes(), 0);
+
+        // 2) congested 自身的 resize 也不受阻
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            ssh.resize("congested", 132, 43),
+        )
+        .await
+        .expect("resize must not be blocked by congested write")
+        .unwrap();
+        assert_eq!(
+            congested_resize_rx.take_pending().unwrap(),
+            Some((132, 43))
+        );
+
+        // 3) disconnect 立即执行且瞬间中断阻塞的写入等待者
+        tokio::time::timeout(Duration::from_secs(2), ssh.disconnect("congested"))
+            .await
+            .expect("disconnect must not be blocked by waiting writer");
+        let err = tokio::time::timeout(Duration::from_millis(500), &mut blocked_write)
+            .await
+            .expect("disconnect must immediately wake blocked writer")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "会话已断开");
+
+        drop(congested_rx);
+        assert_eq!(congested_tx.queued_bytes(), 0);
+        ssh.disconnect("healthy").await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn large_write_exceeding_queue_capacity_chunks_in_order_without_deadlock() {
+        let (tx, mut rx) = bounded_write_channel(256, 64);
+        let payload: Vec<u8> = (0..1024usize).map(|i| b'a' + (i % 26) as u8).collect();
+        let expected = payload.clone();
+        let tx_bg = tx.clone();
+        let writer = tokio::spawn(async move {
+            tx_bg.enqueue(&payload, || true, || false).await
+        });
+
+        let mut received = Vec::with_capacity(1024);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while received.len() < 1024 {
+                let item = rx.recv().await.expect("chunk");
+                assert!(
+                    tx.queued_bytes() <= 256,
+                    "queued bytes {} exceeded max 256",
+                    tx.queued_bytes()
+                );
+                received.extend_from_slice(item.as_slice());
+            }
+        })
+        .await
+        .expect("chunked write must complete without deadlock");
+
+        writer.await.unwrap().unwrap();
+        assert_eq!(received, expected);
+        assert!(tx.peak_bytes() <= 256);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_channel_close_immediately_unblocks_blocked_writer() {
+        let dir = std::env::temp_dir().join(format!("nb-remote-close-{}", uuid::Uuid::new_v4()));
+        let ssh = Arc::new(SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        ));
+        let (writer_tx, writer_rx) = bounded_write_channel(128, 64);
+        let (resize_tx, resize_rx) = coalesced_resize_channel();
+        let session =
+            synthetic_terminal_session(&ssh, "remote-close-host", writer_tx.clone(), resize_tx)
+                .await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("rc-sid".into(), session.clone());
+
+        // 填满 128 字节待写队列（泵尚未启动消费）
+        ssh.write("rc-sid", &"z".repeat(128)).await.unwrap();
+        let ssh_bg = ssh.clone();
+        let mut blocked = tokio::spawn(async move { ssh_bg.write("rc-sid", "more").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished());
+
+        // 模拟远端立即关闭通道：泵退出并丢弃 WriteReceiver，必须立刻唤醒阻塞写者
+        let stop_flood = Arc::new(AtomicBool::new(true));
+        let channel = FloodShellChannel {
+            stop_flood,
+            chunk: russh::CryptoVec::from(vec![b'C'; 64]),
+            sent_inputs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resizes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            input_notify: Arc::new(tokio::sync::Notify::new()),
+            resize_notify: Arc::new(tokio::sync::Notify::new()),
+        };
+        let sink = CountingPumpSink {
+            output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            exits: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        // 将只读置 true 避免泵消费第一批数据时把容量释放给 blocked，而是直接因 Close 退出
+        // 即使被 Close 退出，先 drop receiver 同样必须立刻报错
+        struct ImmediateCloseChannel;
+        #[async_trait::async_trait]
+        impl super::super::connect::ShellPumpChannel for ImmediateCloseChannel {
+            async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
+                Some(russh::ChannelMsg::Close)
+            }
+            async fn send_data(&mut self, _data: &[u8]) -> Result<(), String> {
+                Err("channel closed".into())
+            }
+            async fn send_window_change(&mut self, _cols: u32, _rows: u32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        drop(channel);
+        super::super::connect::run_shell_pump(
+            ImmediateCloseChannel,
+            writer_rx,
+            resize_rx,
+            session.clone(),
+            "rc-sid".into(),
+            sink,
+        )
+        .await;
+
+        let err = tokio::time::timeout(Duration::from_millis(500), &mut blocked)
+            .await
+            .expect("remote channel close must unblock waiting writer")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "会话已断开");
+        assert_eq!(writer_tx.queued_bytes(), 0);
+        shut_down_session(session).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 端到端真实 russh TCP 终端会话测试：服务端持续向 shell 通道洪泛输出，
+    /// 验证 `SshService::write`（含 Ctrl+C）按序到达、`SshService::resize` 最终一致收敛。
+    #[tokio::test]
+    async fn real_russh_shell_flood_delivers_sequenced_input_and_latest_resize() {
+        struct FloodServer {
+            received_data: Arc<std::sync::Mutex<Vec<u8>>>,
+            received_resizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+            data_notify: Arc<tokio::sync::Notify>,
+            resize_notify: Arc<tokio::sync::Notify>,
+            stop_flood: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl russh::server::Handler for FloodServer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                _password: &str,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                _session: &mut russh::server::Session,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _term: &str,
+                _col_width: u32,
+                _row_height: u32,
+                _pix_width: u32,
+                _pix_height: u32,
+                _modes: &[(russh::Pty, u32)],
+                session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel);
+                Ok(())
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel);
+                let handle = session.handle();
+                let stop = self.stop_flood.clone();
+                tokio::spawn(async move {
+                    let payload = russh::CryptoVec::from(vec![b'O'; 2048]);
+                    while !stop.load(Ordering::Acquire) {
+                        if handle.data(channel, payload.clone()).await.is_err() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                });
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                _channel: russh::ChannelId,
+                data: &[u8],
+                _session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                self.received_data.lock().unwrap().extend_from_slice(data);
+                self.data_notify.notify_waiters();
+                Ok(())
+            }
+
+            async fn window_change_request(
+                &mut self,
+                _channel: russh::ChannelId,
+                col_width: u32,
+                row_height: u32,
+                _pix_width: u32,
+                _pix_height: u32,
+                _session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                self.received_resizes
+                    .lock()
+                    .unwrap()
+                    .push((col_width, row_height));
+                self.resize_notify.notify_waiters();
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received_data = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received_resizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let data_notify = Arc::new(tokio::sync::Notify::new());
+        let resize_notify = Arc::new(tokio::sync::Notify::new());
+        let stop_flood = Arc::new(AtomicBool::new(false));
+
+        let srv_data = received_data.clone();
+        let srv_resizes = received_resizes.clone();
+        let srv_data_notify = data_notify.clone();
+        let srv_resize_notify = resize_notify.clone();
+        let srv_stop = stop_flood.clone();
+        let server_cfg = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::key::KeyPair::generate_ed25519()],
+            auth_rejection_time: Duration::from_millis(0),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                let handler = FloodServer {
+                    received_data: srv_data,
+                    received_resizes: srv_resizes,
+                    data_notify: srv_data_notify,
+                    resize_notify: srv_resize_notify,
+                    stop_flood: srv_stop,
+                };
+                if let Ok(running) = russh::server::run_stream(server_cfg, sock, handler).await {
+                    let _ = running.await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("nb-real-flood-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(crate::config::Store::load_plain(dir.clone()));
+        let ssh = Arc::new(SshService::new(store, Default::default()));
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap()
+            .handle()
+            .clone();
+        let host = json!({
+            "id": "real-flood",
+            "name": "real-flood",
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "test",
+            "password": "***",
+            "authType": "password"
+        });
+        ssh.connect(app, host, "term-flood".into()).await.unwrap();
+
+        // 在服务端持续输出洪泛下发送多条有序输入 + Ctrl+C + 连续 resize
+        let mut expected = Vec::new();
+        for i in 0..30u32 {
+            let s = format!("line-{i:02}\n");
+            expected.extend_from_slice(s.as_bytes());
+            ssh.write("term-flood", &s).await.unwrap();
+        }
+        expected.push(0x03);
+        ssh.write("term-flood", "\x03").await.unwrap();
+
+        for i in 0..50u32 {
+            ssh.resize("term-flood", 80 + i, 24 + (i % 15))
+                .await
+                .unwrap();
+        }
+        ssh.resize("term-flood", 160, 48).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if received_data.lock().unwrap().len() >= expected.len() {
+                    break;
+                }
+                data_notify.notified().await;
+            }
+        })
+        .await
+        .expect("real russh session must deliver all inputs under flood");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if received_resizes.lock().unwrap().last().copied() == Some((160, 48)) {
+                    break;
+                }
+                resize_notify.notified().await;
+            }
+        })
+        .await
+        .expect("real russh session must converge to latest resize under flood");
+
+        assert_eq!(*received_data.lock().unwrap(), expected);
+        assert_eq!(received_resizes.lock().unwrap().last().copied(), Some((160, 48)));
+
+        stop_flood.store(true, Ordering::Release);
+        ssh.disconnect("term-flood").await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

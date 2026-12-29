@@ -1,6 +1,6 @@
 // 终端域子模块:session
 import { $, activeTab, api, copyText, hasOpenModal, openExternalLink, state, toast } from '../core.js';
-import { focusState } from './shared-state.js';
+import { focusState, lastResize } from './shared-state.js';
 import { appShortcutOf, matchAction } from '../keymap.js';
 import { dropSessionMetrics, renderMonitorBar, renderMonitorDrawer } from '../monitor.js';
 import { syncFilePaneTerminalEntries } from '../sftp.js';
@@ -445,6 +445,7 @@ function closeSessionNow(sessionId) {
   const keepAsTransport = !!tab && !tab.closing && !!pane && !s.headless
     && s.status === 'connected' && hasFilePane && remainingTermPanes.length === 0;
   if (keepAsTransport) {
+    hub.resetSessionWriteQueue?.(s);
     void hub.stopSessionLog(sessionId);
     if (s._paintTimer) { clearInterval(s._paintTimer); s._paintTimer = null; }
     hub.resetCommandCapture(s);
@@ -553,7 +554,16 @@ export function fitActive() {
   try {
     s.fit.fit();
     if (s.status === 'connected') {
-      api('ssh:resize', { sessionId: s.sessionId, cols: s.term.cols, rows: s.term.rows }).catch(() => {});
+      const cols = s.term.cols;
+      const rows = s.term.rows;
+      const prev = lastResize.get(s);
+      if (prev && prev.cols === cols && prev.rows === rows) return;
+      lastResize.set(s, { cols, rows });
+      api('ssh:resize', { sessionId: s.sessionId, cols, rows }).catch(() => {
+        if (lastResize.get(s)?.cols === cols && lastResize.get(s)?.rows === rows) {
+          lastResize.delete(s);
+        }
+      });
     }
   } catch { /* ignore */ }
 }
