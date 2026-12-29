@@ -122,7 +122,7 @@ impl RdpService {
     /// TOFU：匹配放行；首次见到的证书在 `prompt` 为 false 时直接信任并落盘
     /// （与 SSH 一致：未知主机自动信任，指纹变更才拦截），`prompt` 为 true 时等前端确认；
     /// 指纹变更一律拒绝并返回带 `[NB-FP]` 标记的错误。
-    pub(super) async fn verify_certificate<R: tauri::Runtime>(
+    pub(crate) async fn verify_certificate<R: tauri::Runtime>(
         &self,
         app: &tauri::AppHandle<R>,
         session_id: &str,
@@ -150,6 +150,26 @@ impl RdpService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(request_id.clone(), tx);
+
+                // 外层 select! 若因取消直接丢弃 handshake Future，Drop 守卫确保 cert_waiters 必清理。
+                struct CertWaiterGuard<'a> {
+                    waiters: &'a std::sync::Mutex<
+                        std::collections::HashMap<String, oneshot::Sender<bool>>,
+                    >,
+                    request_id: String,
+                }
+                impl Drop for CertWaiterGuard<'_> {
+                    fn drop(&mut self) {
+                        self.waiters
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.request_id);
+                    }
+                }
+                let _guard = CertWaiterGuard {
+                    waiters: &self.cert_waiters,
+                    request_id: request_id.clone(),
+                };
 
                 crate::events::emit_evt(
                     app,
@@ -183,10 +203,7 @@ impl RdpService {
                     }
                     _ = wait_cancelled(&mut cancel) => false,
                 };
-                self.cert_waiters
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&request_id);
+                drop(_guard);
 
                 if !accept {
                     return Err("用户未信任该远程桌面证书，连接已取消".to_string());

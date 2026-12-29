@@ -9,8 +9,11 @@ bindRdpActions({ connectRdpPane, disconnectRdpPane, replyCert });
 export {
   FRAME_MAGIC, FRAME_HEADER_LEN, FRAME_KIND_DIRTY, FRAME_KIND_FULL, FRAME_VERSION_RAW,
   FRAME_VERSION_DEFLATE, FRAME_VERSION_RGB24, FRAME_VERSION_RGB24_DEFLATE, REMOTE_PIXEL_BUDGET,
+  MAX_PRE_INFLATE_BYTES, MAX_FRAME_QUEUE_BYTES, FRAME_RESYNC_THROTTLE_MS,
   decodeFramePacket, canInflateFrames, expandRgb24, inflateFrameBody, sizeVisibleCanvas, fitRect,
-  compositePackets, applyFramePacket, queueFramePacket, makeFrameChannel,
+  compositePackets, applyFramePacket, queueFramePacket, flushFrameQueue, createFrameHandler,
+  makeFrameChannel, resetFramePipeline, disposeFramePipeline, getFrameBacklogBytes,
+  requestFrameResync,
 } from './desktop-pipeline.js';
 export * from './rdp/input.js';
 export * from './rdp/pane.js';

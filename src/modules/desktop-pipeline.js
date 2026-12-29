@@ -16,6 +16,11 @@ export const FRAME_VERSION_RGB24 = 3;
 export const FRAME_VERSION_RGB24_DEFLATE = 4;
 
 export const REMOTE_PIXEL_BUDGET = 1_600_000;
+/// 帧队列容量边界：解压前（压缩帧体）4 MiB，解压后（原始像素队列）8 MiB。
+export const MAX_PRE_INFLATE_BYTES = 4 * 1024 * 1024;
+export const MAX_FRAME_QUEUE_BYTES = 8 * 1024 * 1024;
+/// 溢出触发全帧重同步的最小间隔，避免背压风暴里连续重复发 IPC。
+export const FRAME_RESYNC_THROTTLE_MS = 250;
 
 /// 解码一帧:magic(4) version(2) kind(2) x(2) y(2) w(2) h(2) dw(2) dh(2) reserved(4) + RGBA。
 /// 全部小端;像素不足一帧视为坏包返回 null(不抛错,丢帧比崩界面好)。
@@ -262,8 +267,25 @@ export function createVncPaneState(host) {
     connecting: false,
     frameChannel: null,
     frameQueue: [],
+    frameQueueBytes: 0,
+    framePendingDirty: null,
+    frameInflateQueue: [],
+    frameInflateQueueBytes: 0,
+    frameInflatingBytes: 0,
+    frameInflating: false,
+    frameGeneration: 0,
+    frameResyncEpoch: 0,
+    frameNeedsResync: false,
+    frameResyncPending: false,
+    lastFrameResyncAt: 0,
+    frameResyncCount: 0,
+    frameCoalescedCount: 0,
+    onFrameResync: null,
     frameRaf: 0,
+    frameRafKind: null,
     frameChain: Promise.resolve(),
+    resizeTimer: 0,
+    disposed: false,
     frames: 0,
     badFrames: 0,
     bytesIn: 0,
@@ -322,15 +344,19 @@ export function updateDesktopStatusbar(pane, { kind, defaultPort, defaultReason 
 
 
 /* ---------------- 画布合成 ---------------- */
-function ensureFramebuffer(pane, width, height) {
-  if (pane.fb && pane.fb.width === width && pane.fb.height === height) return;
+function ensureFramebuffer(pane, width, height, { blit = true } = {}) {
+  if (pane.fb && pane.fb.width === width && pane.fb.height === height) return false;
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return false;
   const fb = document.createElement('canvas');
   fb.width = width;
   fb.height = height;
+  const ctx = fb.getContext?.('2d') || null;
+  if (!ctx) return false;
   pane.fb = fb;
-  pane.fbCtx = fb.getContext('2d');
+  pane.fbCtx = ctx;
   pane.desktop = { width, height };
-  sizeVisibleCanvas(pane);
+  if (blit) sizeVisibleCanvas(pane);
+  return true;
 }
 
 /// 设备像素比(单测环境没有 window,退回 globalThis)。
@@ -392,54 +418,196 @@ function blitFull(pane) {
   pane.ctx.drawImage(pane.fb, ox, oy, pane.fb.width * scale, pane.fb.height * scale);
 }
 
+function packetByteLength(packet) {
+  if (!packet) return 0;
+  return typeof packet.pixels?.byteLength === 'number' ? packet.pixels.byteLength : 0;
+}
+
+function paintPacketToFramebuffer(pane, packet, bounds) {
+  const expect = packet.width * packet.height * (packet.rgb ? 3 : 4);
+  if (!expect || !packet.pixels || packet.pixels.length < expect) return false;
+  // 尺寸已经变过（resize 生效）的旧帧直接丢，别画到新缓冲上
+  if (!pane.fb || !pane.fbCtx) return false;
+  if (packet.desktopWidth !== pane.fb.width || packet.desktopHeight !== pane.fb.height) return false;
+  const rgba = packet.rgb
+    ? expandRgb24(packet.pixels, packet.width, packet.height)
+    : new Uint8ClampedArray(packet.pixels.subarray(0, expect));
+  const image = new ImageData(rgba, packet.width, packet.height);
+  pane.fbCtx.putImageData(image, packet.x, packet.y);
+  if (packet.kind === FRAME_KIND_FULL) bounds.full = true;
+  bounds.minX = Math.min(bounds.minX, packet.x);
+  bounds.minY = Math.min(bounds.minY, packet.y);
+  bounds.maxX = Math.max(bounds.maxX, packet.x + packet.width);
+  bounds.maxY = Math.max(bounds.maxY, packet.y + packet.height);
+  return true;
+}
+
+function canCoalesceToFramebuffer(pane, packet) {
+  if (!pane || !packet) return false;
+  if (!(packet.desktopWidth > 0 && packet.desktopHeight > 0 && packet.width > 0 && packet.height > 0)) {
+    return false;
+  }
+  const expect = packet.width * packet.height * (packet.rgb ? 3 : 4);
+  if (!expect || !packet.pixels || packet.pixels.length < expect) return false;
+  if (typeof ImageData !== 'function') return false;
+  if (pane.fb && pane.fbCtx && pane.fb.width === packet.desktopWidth && pane.fb.height === packet.desktopHeight) {
+    return true;
+  }
+  return typeof document !== 'undefined' && typeof document.createElement === 'function';
+}
+
+function coalesceIntoFramebuffer(pane, packets) {
+  if (!pane || !packets || packets.length === 0) return false;
+  const last = packets[packets.length - 1];
+  if (!canCoalesceToFramebuffer(pane, last)) return false;
+  const resized = ensureFramebuffer(pane, last.desktopWidth, last.desktopHeight, { blit: false });
+  if (!pane.fb || !pane.fbCtx) return false;
+  const bounds = (pane.framePendingDirty && !resized)
+    ? pane.framePendingDirty
+    : {
+      minX: Infinity,
+      minY: Infinity,
+      maxX: -Infinity,
+      maxY: -Infinity,
+      full: resized,
+      needResize: resized,
+    };
+  let applied = 0;
+  for (const packet of packets) {
+    if (paintPacketToFramebuffer(pane, packet, bounds)) applied += 1;
+  }
+  if (applied > 0 || resized) {
+    pane.framePendingDirty = bounds;
+    pane.frameCoalescedCount = (pane.frameCoalescedCount || 0) + applied;
+  }
+  return applied > 0;
+}
+
+export function requestFrameResync(pane, reason = 'overflow') {
+  if (!pane || pane.disposed) return false;
+  const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+  if (pane.frameResyncPending && now - (pane.lastFrameResyncAt || 0) < FRAME_RESYNC_THROTTLE_MS) {
+    return false;
+  }
+  pane.frameResyncPending = true;
+  pane.lastFrameResyncAt = now;
+  pane.frameResyncCount = (pane.frameResyncCount || 0) + 1;
+  pane.onFrameResync?.(pane, reason);
+  return true;
+}
+
+export function getFrameBacklogBytes(pane) {
+  const preInflateBytes = (pane?.frameInflateQueueBytes || 0) + (pane?.frameInflatingBytes || 0);
+  const queueBytes = pane?.frameQueueBytes || 0;
+  return {
+    preInflateBytes,
+    queueBytes,
+    totalBytes: preInflateBytes + queueBytes,
+  };
+}
+
+function cancelScheduledFrame(pane) {
+  if (!pane?.frameRaf) return;
+  const handle = pane.frameRaf;
+  const kind = pane.frameRafKind;
+  pane.frameRaf = 0;
+  pane.frameRafKind = null;
+  if (kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(handle);
+  } else if (kind === 'timeout') {
+    clearTimeout(handle);
+  } else if (typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(handle);
+  } else {
+    clearTimeout(handle);
+  }
+}
+
+/// 重置帧管线（新连接起跑或重连前调用）：推进代次、取消未执行 RAF、清空两级队列。
+export function resetFramePipeline(pane, { onResync = null, releaseFramebuffer = false } = {}) {
+  if (!pane) return 0;
+  const gen = (pane.frameGeneration = (pane.frameGeneration || 0) + 1);
+  pane.frameResyncEpoch = (pane.frameResyncEpoch || 0) + 1;
+  cancelScheduledFrame(pane);
+  pane.frameQueue = [];
+  pane.frameQueueBytes = 0;
+  pane.framePendingDirty = null;
+  pane.frameInflateQueue = [];
+  pane.frameInflateQueueBytes = 0;
+  pane.frameInflatingBytes = 0;
+  pane.frameInflating = false;
+  pane.frameNeedsResync = false;
+  pane.frameResyncPending = false;
+  pane.lastFrameResyncAt = 0;
+  pane.frameChain = Promise.resolve();
+  pane.onFrameResync = onResync;
+  if (releaseFramebuffer) {
+    if (pane.fb) {
+      try { pane.fb.width = 0; pane.fb.height = 0; } catch { /* ignore */ }
+    }
+    pane.fb = null;
+    pane.fbCtx = null;
+  }
+  return gen;
+}
+
+/// 关闭/断开/销毁窗格时彻底回收帧管线：取消 RAF、作废在途解压回调、释放队列与离屏缓冲。
+export function disposeFramePipeline(pane, { releaseFramebuffer = true } = {}) {
+  if (!pane) return 0;
+  const gen = resetFramePipeline(pane, { onResync: null, releaseFramebuffer });
+  pane.frameChannel = null;
+  return gen;
+}
+
 /// 把一批帧包合成到离屏缓冲，再整体重采样到可见画布。
 ///
 /// 服务端一次操作会推很多小脏矩形（动画、光标、窗口重绘），每包单独 `putImageData`
 /// 再 `drawImage` 会把主线程打满，鼠标事件排到后面，表现就是卡顿与操作延迟。
 /// 这里按帧合并：所有脏块先贴进缓冲，最后只按包围盒重绘一次。
-export function compositePackets(pane, packets) {
-  if (!pane || !packets || packets.length === 0) return;
-  const last = packets[packets.length - 1];
-  const needFramebuffer = !pane.fb
-    || pane.fb.width !== last.desktopWidth
-    || pane.fb.height !== last.desktopHeight;
-  if (needFramebuffer) ensureFramebuffer(pane, last.desktopWidth, last.desktopHeight);
+export function compositePackets(pane, packets, pendingDirty = null) {
+  if (!pane) return;
+  const list = Array.isArray(packets) ? packets : [];
+  if (list.length === 0 && !pendingDirty) return;
+  let needFramebuffer = false;
+  if (list.length > 0) {
+    const last = list[list.length - 1];
+    needFramebuffer = !pane.fb
+      || pane.fb.width !== last.desktopWidth
+      || pane.fb.height !== last.desktopHeight;
+    if (needFramebuffer) ensureFramebuffer(pane, last.desktopWidth, last.desktopHeight);
+  }
   if (!pane.fbCtx) return;
 
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let whole = false;
-  for (const packet of packets) {
-    const expect = packet.width * packet.height * (packet.rgb ? 3 : 4);
-    if (!expect || packet.pixels.length < expect) continue;
-    // 尺寸已经变过（resize 生效）的旧帧直接丢，别画到新缓冲上
-    if (packet.desktopWidth !== pane.fb.width || packet.desktopHeight !== pane.fb.height) continue;
-    const rgba = packet.rgb
-      ? expandRgb24(packet.pixels, packet.width, packet.height)
-      : new Uint8ClampedArray(packet.pixels.slice(0, expect));
-    const image = new ImageData(rgba, packet.width, packet.height);
-    pane.fbCtx.putImageData(image, packet.x, packet.y);
-    if (packet.kind === FRAME_KIND_FULL) whole = true;
-    minX = Math.min(minX, packet.x);
-    minY = Math.min(minY, packet.y);
-    maxX = Math.max(maxX, packet.x + packet.width);
-    maxY = Math.max(maxY, packet.y + packet.height);
+  const bounds = {
+    minX: pendingDirty ? pendingDirty.minX : Infinity,
+    minY: pendingDirty ? pendingDirty.minY : Infinity,
+    maxX: pendingDirty ? pendingDirty.maxX : -Infinity,
+    maxY: pendingDirty ? pendingDirty.maxY : -Infinity,
+    full: !!pendingDirty?.full,
+  };
+  for (const packet of list) {
+    paintPacketToFramebuffer(pane, packet, bounds);
   }
-  if (!Number.isFinite(minX)) return;
-  if (whole || needFramebuffer) {
+  if (pendingDirty?.needResize && !needFramebuffer) {
+    sizeVisibleCanvas(pane);
+    return;
+  }
+  if (!Number.isFinite(bounds.minX)) return;
+  if (bounds.full || needFramebuffer) {
     blitFull(pane);
     return;
   }
+  if (!pane.ctx) return;
   const { scale, ox, oy } = fitRect(pane);
   // 缩小时高质量重采样在 CPU 上很贵（每帧整块画面），降到 low 肉眼几乎看不出差别
   pane.ctx.imageSmoothingQuality = scale < 1 ? 'low' : 'high';
   pane.ctx.drawImage(
     pane.fb,
-    minX, minY, maxX - minX, maxY - minY,
-    ox + minX * scale, oy + minY * scale,
-    (maxX - minX) * scale, (maxY - minY) * scale,
+    bounds.minX, bounds.minY, bounds.maxX - bounds.minX, bounds.maxY - bounds.minY,
+    ox + bounds.minX * scale, oy + bounds.minY * scale,
+    (bounds.maxX - bounds.minX) * scale, (bounds.maxY - bounds.minY) * scale,
   );
 }
 
@@ -448,21 +616,94 @@ export function applyFramePacket(pane, packet) {
   compositePackets(pane, [packet]);
 }
 
-/// 按动画帧合帧：一帧内到达的包只重绘一次。
-export function queueFramePacket(pane, packet) {
-  if (!pane || !packet) return;
-  if (!pane.frameQueue) pane.frameQueue = [];
-  pane.frameQueue.push(packet);
-  if (pane.frameRaf) return;
-  const schedule = typeof requestAnimationFrame === 'function'
-    ? requestAnimationFrame
-    : (fn) => setTimeout(fn, 16);
+function scheduleFrameFlush(pane) {
+  if (!pane || pane.frameRaf || pane.disposed) return;
+  const gen = pane.frameGeneration || 0;
+  const useRaf = typeof requestAnimationFrame === 'function';
+  pane.frameRafKind = useRaf ? 'raf' : 'timeout';
+  const schedule = useRaf ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
   pane.frameRaf = schedule(() => {
     pane.frameRaf = 0;
-    const queue = pane.frameQueue || [];
-    pane.frameQueue = [];
-    compositePackets(pane, queue);
+    pane.frameRafKind = null;
+    if ((pane.frameGeneration || 0) !== gen || pane.disposed) return;
+    flushFrameQueue(pane);
   });
+}
+
+export function flushFrameQueue(pane) {
+  if (!pane || pane.disposed) return;
+  const queue = pane.frameQueue || [];
+  const pending = pane.framePendingDirty || null;
+  pane.frameQueue = [];
+  pane.frameQueueBytes = 0;
+  pane.framePendingDirty = null;
+  if (queue.length === 0 && !pending) return;
+  compositePackets(pane, queue, pending);
+}
+
+/// 按动画帧合帧并执行容量边界：
+/// - 正常负载：积压在 `maxQueueBytes` 以内，一帧内到达的包只重绘一次；
+/// - 整帧（FULL）到达：直接取代旧积压与挂起脏区，解除重同步等待；
+/// - 暂停绘制导致超出字节预算：有固定尺寸离屏背板时把增量脏矩形原序合入背板并释放
+///   包引用（像素不丢、内存恒定）；无背板时清空积压并触发全帧重同步，绝不静默丢脏块。
+export function queueFramePacket(pane, packet, options = null) {
+  if (!pane || !packet || pane.disposed) return false;
+  if (options?.generation !== undefined && (pane.frameGeneration || 0) !== options.generation) {
+    return false;
+  }
+  const maxQueueBytes = options?.maxQueueBytes ?? pane.maxFrameQueueBytes ?? MAX_FRAME_QUEUE_BYTES;
+  if (pane.frameNeedsResync) {
+    if (packet.kind !== FRAME_KIND_FULL) return false;
+    pane.frameNeedsResync = false;
+    pane.frameResyncPending = false;
+  }
+  if (!pane.frameQueue) {
+    pane.frameQueue = [];
+    pane.frameQueueBytes = 0;
+  }
+  const bytes = packetByteLength(packet);
+  if (packet.kind === FRAME_KIND_FULL) {
+    pane.frameQueue = [packet];
+    pane.frameQueueBytes = bytes;
+    pane.framePendingDirty = null;
+    scheduleFrameFlush(pane);
+    return true;
+  }
+  if (packet.desktopWidth > 0 && pane.frameQueue.length > 0) {
+    const last = pane.frameQueue[pane.frameQueue.length - 1];
+    if (last.desktopWidth > 0 && (last.desktopWidth !== packet.desktopWidth || last.desktopHeight !== packet.desktopHeight)) {
+      pane.frameQueue = [];
+      pane.frameQueueBytes = 0;
+      pane.framePendingDirty = null;
+    }
+  }
+  // 暂停绘制期间已进入背板合帧模式：后续脏矩形直接贴进背板，队列保持 0 字节
+  if (pane.framePendingDirty && canCoalesceToFramebuffer(pane, packet)) {
+    coalesceIntoFramebuffer(pane, [packet]);
+    scheduleFrameFlush(pane);
+    return true;
+  }
+  if ((pane.frameQueueBytes || 0) + bytes <= maxQueueBytes) {
+    pane.frameQueue.push(packet);
+    pane.frameQueueBytes = (pane.frameQueueBytes || 0) + bytes;
+    scheduleFrameFlush(pane);
+    return true;
+  }
+  // 超出字节上限：优先把已有队列与新包合入固定尺寸背板（不丢增量像素）
+  const batch = pane.frameQueue.length > 0 ? [...pane.frameQueue, packet] : [packet];
+  if (coalesceIntoFramebuffer(pane, batch)) {
+    pane.frameQueue = [];
+    pane.frameQueueBytes = 0;
+    scheduleFrameFlush(pane);
+    return true;
+  }
+  // 无可用背板且无法在预算内容纳：丢弃不完整增量队列并请求后端全帧重同步
+  pane.frameQueue = [];
+  pane.frameQueueBytes = 0;
+  pane.framePendingDirty = null;
+  pane.frameNeedsResync = true;
+  requestFrameResync(pane, 'queue-overflow');
+  return false;
 }
 
 /* ---------------- 尺寸 ---------------- */
@@ -508,37 +749,149 @@ export function stopNetStat(pane) {
 
 /* ---------------- 帧通道 ---------------- */
 
-export function makeFrameChannel(pane) {
-  const api2 = window.__TAURI__?.core;
-  if (!api2 || typeof api2.Channel !== 'function') return null;
-  const channel = new api2.Channel((message) => {
+/// 创建带代次守卫、解压前/后双字节边界与全帧重同步的帧消息处理器（供 Tauri Channel 与单测共用）。
+export function createFrameHandler(pane, options = {}) {
+  const gen = options.generation ?? (pane.frameGeneration || 0);
+  const inflateFn = options.inflate || inflateFrameBody;
+  const maxPreInflateBytes = options.maxPreInflateBytes ?? pane.maxPreInflateBytes ?? MAX_PRE_INFLATE_BYTES;
+  const maxQueueBytes = options.maxQueueBytes ?? pane.maxFrameQueueBytes ?? MAX_FRAME_QUEUE_BYTES;
+  if (options.onResync) pane.onFrameResync = options.onResync;
+
+  const isStale = () => !pane || pane.disposed || (pane.frameGeneration || 0) !== gen;
+
+  const triggerResync = (reason) => {
+    if (isStale()) return;
+    pane.frameInflateQueue = [];
+    pane.frameInflateQueueBytes = 0;
+    pane.frameQueue = [];
+    pane.frameQueueBytes = 0;
+    pane.framePendingDirty = null;
+    pane.frameResyncEpoch = (pane.frameResyncEpoch || 0) + 1;
+    pane.frameNeedsResync = true;
+    requestFrameResync(pane, reason);
+  };
+
+  const pump = () => {
+    if (isStale() || pane.frameInflating) return;
+    pane.frameInflating = true;
+    const chain = (async () => {
+      try {
+        while (!isStale() && pane.frameInflateQueue && pane.frameInflateQueue.length > 0) {
+          const item = pane.frameInflateQueue.shift();
+          pane.frameInflateQueueBytes = Math.max(0, (pane.frameInflateQueueBytes || 0) - item.bytes);
+          if (item.gen !== (pane.frameGeneration || 0)) continue;
+          if (item.resyncEpoch !== (pane.frameResyncEpoch || 0)) continue;
+          if (pane.frameNeedsResync && item.packet.kind !== FRAME_KIND_FULL) continue;
+          if (!item.packet.compressed) {
+            pane.frames = (pane.frames || 0) + 1;
+            try {
+              queueFramePacket(pane, item.packet, { generation: gen, maxQueueBytes });
+            } catch (error) {
+              console.error('[desktop] 画布绘制失败', error);
+            }
+            continue;
+          }
+          pane.frameInflatingBytes = item.bytes;
+          let pixels;
+          try {
+            pixels = await inflateFn(item.packet.pixels);
+          } catch (error) {
+            console.warn('[desktop] 帧解压失败', error);
+            if (!isStale() && item.resyncEpoch === (pane.frameResyncEpoch || 0)) {
+              triggerResync('inflate-error');
+            }
+            continue;
+          } finally {
+            if (!isStale()) pane.frameInflatingBytes = 0;
+          }
+          if (isStale()) break;
+          if (item.resyncEpoch !== (pane.frameResyncEpoch || 0)) continue;
+          if (pane.frameNeedsResync && item.packet.kind !== FRAME_KIND_FULL) continue;
+          pane.frames = (pane.frames || 0) + 1;
+          try {
+            queueFramePacket(pane, { ...item.packet, compressed: false, pixels }, { generation: gen, maxQueueBytes });
+          } catch (error) {
+            console.error('[desktop] 画布绘制失败', error);
+          }
+        }
+      } finally {
+        if (!isStale()) {
+          pane.frameInflating = false;
+          pane.frameInflatingBytes = 0;
+        }
+      }
+    })();
+    pane.frameChain = chain;
+  };
+
+  return (message) => {
+    if (isStale()) return;
     const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
     const packet = decodeFramePacket(bytes);
     if (!packet) {
       pane.badFrames = (pane.badFrames || 0) + 1;
-      if (pane.badFrames === 1) console.warn('[rdp] 帧包无法解析', bytes?.length);
+      if (pane.badFrames === 1) console.warn('[desktop] 帧包无法解析', bytes?.length);
       return;
     }
     pane.bytesIn = (pane.bytesIn || 0) + bytes.length;
-    if (!packet.compressed) {
+    if (pane.frameNeedsResync && packet.kind !== FRAME_KIND_FULL) {
+      return;
+    }
+    if (packet.kind === FRAME_KIND_FULL) {
+      // 整帧覆盖所有未解压的旧积压与在途脏帧
+      pane.frameInflateQueue = [];
+      pane.frameInflateQueueBytes = 0;
+      pane.frameResyncEpoch = (pane.frameResyncEpoch || 0) + 1;
+      pane.frameNeedsResync = false;
+      pane.frameResyncPending = false;
+      if (!packet.compressed) {
+        pane.frames = (pane.frames || 0) + 1;
+        try {
+          queueFramePacket(pane, packet, { generation: gen, maxQueueBytes });
+        } catch (error) {
+          console.error('[desktop] 画布绘制失败', error);
+        }
+        return;
+      }
+      const itemBytes = packetByteLength(packet);
+      pane.frameInflateQueue = [{ packet, bytes: itemBytes, gen, resyncEpoch: pane.frameResyncEpoch }];
+      pane.frameInflateQueueBytes = itemBytes;
+      pump();
+      return;
+    }
+    // 非整帧且当前无在途解压队列：直接走同步快路径
+    if (!packet.compressed && !pane.frameInflating && (!pane.frameInflateQueue || pane.frameInflateQueue.length === 0)) {
       pane.frames = (pane.frames || 0) + 1;
       try {
-        queueFramePacket(pane, packet);
+        queueFramePacket(pane, packet, { generation: gen, maxQueueBytes });
       } catch (error) {
-        console.error('[rdp] 画布绘制失败', error);
+        console.error('[desktop] 画布绘制失败', error);
       }
       return;
     }
-    // 压缩帧要异步解压：串成一条链保证顺序，乱序贴图会让画面撕裂
-    pane.frameChain = (pane.frameChain || Promise.resolve())
-      .then(async () => {
-        const pixels = await inflateFrameBody(packet.pixels);
-        pane.frames = (pane.frames || 0) + 1;
-        queueFramePacket(pane, { ...packet, compressed: false, pixels });
-      })
-      .catch((error) => console.warn('[rdp] 帧解压失败', error));
-  });
-  return channel;
+    // 压缩帧（或紧随压缩帧之后的未压缩帧）走显式有界 FIFO，保证顺序并严格限制积压字节
+    const itemBytes = packetByteLength(packet);
+    const preInflateBytes = (pane.frameInflateQueueBytes || 0) + (pane.frameInflatingBytes || 0);
+    if (preInflateBytes + itemBytes > maxPreInflateBytes) {
+      triggerResync('inflate-overflow');
+      return;
+    }
+    if (!pane.frameInflateQueue) pane.frameInflateQueue = [];
+    pane.frameInflateQueue.push({
+      packet,
+      bytes: itemBytes,
+      gen,
+      resyncEpoch: pane.frameResyncEpoch || 0,
+    });
+    pane.frameInflateQueueBytes = (pane.frameInflateQueueBytes || 0) + itemBytes;
+    pump();
+  };
+}
+
+export function makeFrameChannel(pane, options = {}) {
+  const api2 = typeof window !== 'undefined' ? window.__TAURI__?.core : null;
+  if (!api2 || typeof api2.Channel !== 'function') return null;
+  return new api2.Channel(createFrameHandler(pane, options));
 }
 
 

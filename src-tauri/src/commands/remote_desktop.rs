@@ -95,6 +95,13 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Err(e) => err_msg(e),
             }
         }
+        "rdp:resync" => {
+            let session_id = payload["sessionId"].as_str().unwrap_or("");
+            match Box::pin(state.rdp.resync(session_id)).await {
+                Ok(()) => ok(json!(null)),
+                Err(e) => err_msg(e),
+            }
+        }
         "rdp:disconnect" => {
             let session_id = payload["sessionId"].as_str().unwrap_or("");
             match Box::pin(state.rdp.disconnect(session_id)).await {
@@ -144,6 +151,14 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                     Err(e) => err_msg(e),
                 },
                 Err(e) => err_msg(format!("输入载荷格式错误: {e}")),
+            }
+        }
+        "vnc:resync" => {
+            let vnc = state.vnc.clone();
+            let session_id = payload["sessionId"].as_str().unwrap_or("");
+            match Box::pin(vnc.resync(session_id)).await {
+                Ok(()) => ok(json!(null)),
+                Err(e) => err_msg(e),
             }
         }
         "vnc:disconnect" => {

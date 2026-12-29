@@ -78,6 +78,10 @@ impl FrameBuffer {
         self.dirty.iter().any(|&d| d)
     }
 
+    pub fn clear_dirty(&mut self) {
+        self.dirty.fill(false);
+    }
+
     /// 距上次推帧是否已到节流间隔。
     pub fn due(&self, interval: Duration) -> bool {
         self.last_flush

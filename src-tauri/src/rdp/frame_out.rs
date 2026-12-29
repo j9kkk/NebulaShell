@@ -465,6 +465,11 @@ impl FrameOut {
         }
     }
 
+    /// 清空尚未发出的脏矩形（全帧重同步前调用，避免整帧后又发陈旧脏块）。
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }

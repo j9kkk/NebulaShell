@@ -73,6 +73,7 @@ pub enum RdpCommand {
         height: u32,
         scale_factor: Option<u32>,
     },
+    Resync,
     Disconnect,
 }
 
@@ -146,7 +147,8 @@ pub struct RdpService {
     pub store: Arc<Store>,
     pub ssh: Arc<SshService>,
     sessions: AsyncMutex<HashMap<String, Arc<RdpSession>>>,
-    cancels: AsyncMutex<HashMap<String, watch::Sender<bool>>>,
+    /// 按连接代次记录取消发送端：只有代次匹配的清理才会移除条目，防止旧代迟到清理误删新代。
+    cancels: AsyncMutex<HashMap<String, (u64, watch::Sender<bool>)>>,
     cert_waiters: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
     epoch: AtomicU64,
     /// 同步可读的在线会话计数（窗口关闭守卫在同步回调里，拿不到 tokio 锁）。
@@ -201,6 +203,102 @@ impl RdpService {
             }
             removed
         }
+    }
+
+    /// 仅当会话表当前条目的代次与 `epoch` 一致时移除，避免旧代任务退出误删新代会话。
+    pub(super) fn drop_session_if_epoch<'a>(
+        &'a self,
+        session_id: &'a str,
+        epoch: u64,
+    ) -> impl std::future::Future<Output = Option<Arc<RdpSession>>> + Send + 'a {
+        async move {
+            let mut map = self.sessions.lock().await;
+            if map.get(session_id).is_some_and(|s| s.epoch == epoch) {
+                let removed = map.remove(session_id);
+                if removed.is_some() {
+                    self.live.fetch_sub(1, Ordering::SeqCst);
+                }
+                return removed;
+            }
+            None
+        }
+    }
+
+    /// 仅当取消表当前条目的代次与 `epoch` 一致时移除，避免旧代失败/退出误删新代取消发送端。
+    pub(super) fn remove_cancel_if_epoch<'a>(
+        &'a self,
+        session_id: &'a str,
+        epoch: u64,
+    ) -> impl std::future::Future<Output = bool> + Send + 'a {
+        async move {
+            let mut cancels = self.cancels.lock().await;
+            if cancels.get(session_id).is_some_and(|(e, _)| *e == epoch) {
+                cancels.remove(session_id);
+                return true;
+            }
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn cancel_count(&self) -> usize {
+        self.cancels.lock().await.len()
+    }
+
+    #[cfg(test)]
+    pub async fn has_cancel(&self, session_id: &str) -> bool {
+        self.cancels.lock().await.contains_key(session_id)
+    }
+
+    #[cfg(test)]
+    pub fn cert_waiter_count(&self) -> usize {
+        self.cert_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register_cancel_for_test(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.cancels
+            .lock()
+            .await
+            .insert(session_id.to_string(), (epoch, tx));
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn remove_cancel_if_epoch_for_test(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> bool {
+        self.remove_cancel_if_epoch(session_id, epoch).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn install_test_session(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> mpsc::UnboundedReceiver<RdpCommand> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.add_session(Arc::new(RdpSession {
+            session_id: session_id.to_string(),
+            host: json!({}),
+            desktop_size: (1280, 800),
+            hops: 0,
+            epoch,
+            alive: Arc::new(AtomicBool::new(true)),
+            tx,
+        }))
+        .await;
+        rx
     }
 
     /// 在线会话数（关窗守卫用）。
@@ -259,7 +357,7 @@ impl RdpService {
         self.cancels
             .lock()
             .await
-            .insert(session_id.clone(), cancel_tx);
+            .insert(session_id.clone(), (epoch, cancel_tx));
 
         // 固定分辨率优先于「跟随窗口」;用户选了固定档就不要再被窗格尺寸改回去
         let (req_w, req_h) = match settings.resolution {
@@ -308,11 +406,10 @@ impl RdpService {
                     res = &mut handshake => res,
                     _ = wait_cancelled(&mut cancel) => Err("连接已取消".to_string()),
                 };
-                // 注意：这里**不能**把 cancels 里的发送端移除。
+                // 注意：握手**成功**时不能把 cancels 里的发送端移除。
                 // 握手成功后 run_session 仍然持有 cancel_rx，发送端被丢掉会让
-                // `Receiver::changed()` 立刻返回 Err，帧泵以为「已手动断开」当场退出 ——
-                // 表现就是连上瞬间弹「远程桌面已断开 · 已手动断开」。
-                // 发送端由 disconnect / retire / drop_session 负责回收。
+                // `Receiver::changed()` 立刻返回 Err，帧泵以为「已手动断开」当场退出。
+                // 握手**失败/取消**则必须按代次回收，否则失败连接会持续滞留在 cancels 表中。
 
                 let out = match result {
                     Ok(ready) => Ok(json!({
@@ -323,6 +420,8 @@ impl RdpService {
                         "epoch": epoch,
                     })),
                     Err(err) => {
+                        service.remove_cancel_if_epoch(&sid, epoch).await;
+                        service.drop_session_if_epoch(&sid, epoch).await;
                         let (code, message) = classify_rdp_error(&err);
                         emit_state(
                             &app,
@@ -343,7 +442,11 @@ impl RdpService {
 
         match ready_rx.await {
             Ok(result) => result,
-            Err(_) => Err("RDP 会话任务异常退出".to_string()),
+            Err(_) => {
+                self.remove_cancel_if_epoch(&session_id, epoch).await;
+                self.drop_session_if_epoch(&session_id, epoch).await;
+                Err("RDP 会话任务异常退出".to_string())
+            }
         }
     }
 
@@ -375,6 +478,13 @@ impl RdpService {
         .map_err(|_| "RDP 会话已结束".to_string())
     }
 
+    /// 请求立即重推一帧整桌面（前端帧队列溢流恢复用）。
+    pub async fn resync(&self, session_id: &str) -> Result<(), String> {
+        let tx = self.command_tx(session_id).await?;
+        tx.send(RdpCommand::Resync)
+            .map_err(|_| "RDP 会话已结束".to_string())
+    }
+
     async fn command_tx(
         &self,
         session_id: &str,
@@ -390,7 +500,7 @@ impl RdpService {
     /// 断开一个会话（连接中或已连接都适用）。
     pub async fn disconnect(&self, session_id: &str) -> Result<(), String> {
         let canceled = match self.cancels.lock().await.remove(session_id) {
-            Some(tx) => tx.send(true).is_ok(),
+            Some((_, tx)) => tx.send(true).is_ok(),
             None => false,
         };
         let session = self.sessions.lock().await.get(session_id).cloned();
@@ -411,14 +521,14 @@ impl RdpService {
             let _ = self.disconnect(&id).await;
         }
         let mut cancels = self.cancels.lock().await;
-        for (_, tx) in cancels.drain() {
+        for (_, (_, tx)) in cancels.drain() {
             let _ = tx.send(true);
         }
     }
 
     /// 旧代次回收：同 sessionId 重连时先终止上一代。
     async fn retire(&self, session_id: &str) {
-        if let Some(tx) = self.cancels.lock().await.remove(session_id) {
+        if let Some((_, tx)) = self.cancels.lock().await.remove(session_id) {
             let _ = tx.send(true);
         }
         if let Some(session) = self.drop_session(session_id).await {

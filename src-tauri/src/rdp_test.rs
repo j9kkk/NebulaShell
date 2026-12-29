@@ -375,16 +375,17 @@ async fn cancel_during_handshake_closes_stream_and_session() {
     let err = result.expect_err("取消后 connect 应失败");
     assert!(err.contains("取消"), "错误信息: {err}");
 
-    // 会话表清理干净（后台任务异步收尾，最多等 2s）
+    // 会话表与取消表均清理干净（后台任务异步收尾，最多等 2s）
     let mut live = service.active_sessions();
     for _ in 0..40 {
-        if live == 0 {
+        if live == 0 && service.cancel_count().await == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         live = service.active_sessions();
     }
     assert_eq!(live, 0, "取消后不应残留会话");
+    assert_eq!(service.cancel_count().await, 0, "取消后不应残留取消发送端");
 
     // 底层 socket 已被丢弃：对端读到 EOF
     let eof = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buf)).await;
@@ -1035,5 +1036,164 @@ fn record_certificate_rejects_concurrent_different_fingerprint_without_overwriti
         store.known_host_fingerprint(&key).as_deref(),
         Some("SHA256:first-cert")
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 连续握手失败后，取消表与会话表计数必须归零（绝不残留失败尝试的 cancel sender）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consecutive_handshake_failures_leave_cancel_map_empty() {
+    let (store, dir) = temp_store("cancel-cleanup-fail");
+    // 监听后立刻释放端口得到必然拒绝连接的端口，并用多个唯一 sessionId 连续失败
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定临时端口");
+    let closed_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let saved = store
+        .save_host(&json!({
+            "host": "127.0.0.1",
+            "port": closed_port,
+            "username": "Administrator",
+            "password": "secret",
+            "protocol": "rdp",
+        }))
+        .expect("保存主机");
+    let host_id = saved["id"].as_str().expect("host id").to_string();
+
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let service = RdpService::new(store.clone(), ssh);
+    let app = tauri::test::mock_app();
+
+    for i in 0..5 {
+        let sid = format!("rdp-fail-attempt-{i}");
+        let res = service
+            .connect(
+                app.handle().clone(),
+                &host_id,
+                Some(sid),
+                Some(800),
+                Some(600),
+                None,
+                false,
+                false,
+            )
+            .await;
+        assert!(res.is_err(), "第 {i} 次握手应失败");
+        assert_eq!(
+            service.cancel_count().await,
+            0,
+            "第 {i} 次握手失败后取消表必须立刻归零"
+        );
+        assert_eq!(service.active_sessions(), 0);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 取消表按代次删除：旧代迟到清理绝不能误删同 sessionId 新一代的取消发送端。
+#[tokio::test]
+async fn cancel_map_removal_checks_generation_identity() {
+    let (store, dir) = temp_store("cancel-gen");
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let service = RdpService::new(store.clone(), ssh);
+
+    let _rx1 = service.register_cancel_for_test("same-sid", 1).await;
+    let rx2 = service.register_cancel_for_test("same-sid", 2).await;
+
+    assert!(
+        !service.remove_cancel_if_epoch_for_test("same-sid", 1).await,
+        "旧代 epoch=1 绝不能删除新代 epoch=2 的取消端"
+    );
+    assert!(service.has_cancel("same-sid").await);
+    assert!(!*rx2.borrow(), "新代取消通道仍处于未取消状态");
+
+    assert!(
+        service.remove_cancel_if_epoch_for_test("same-sid", 2).await,
+        "匹配本代 epoch=2 应成功移除"
+    );
+    assert_eq!(service.cancel_count().await, 0);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 证书确认等待期间被取消（包括外层 select! 直接 drop future）：cert_waiters 必归零。
+#[tokio::test]
+async fn cancel_during_cert_wait_cleans_waiter_map() {
+    let (store, dir) = temp_store("cert-cancel");
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let service = RdpService::new(store.clone(), ssh);
+    let app = tauri::test::mock_app();
+    let summary = summary_of_der(&test_cert_der(), "10.0.0.88", 3389).expect("解析证书");
+
+    // 1) 通过 cancel_tx 显式取消
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let svc = service.clone();
+    let handle = app.handle().clone();
+    let s1 = summary.clone();
+    let task = tokio::spawn(async move {
+        svc.verify_certificate(&handle, "cert-sid-1", &s1, true, rx)
+            .await
+    });
+    for _ in 0..40 {
+        if service.cert_waiter_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(service.cert_waiter_count(), 1);
+    let _ = tx.send(true);
+    let err = task.await.unwrap().expect_err("取消证书确认应返回错误");
+    assert!(err.contains("取消"), "{err}");
+    assert_eq!(service.cert_waiter_count(), 0);
+
+    // 2) 外层 select! 因取消直接丢弃 future：Drop 守卫也必须清理 cert_waiters
+    let (_tx2, rx2) = tokio::sync::watch::channel(false);
+    {
+        let mut fut = Box::pin(service.verify_certificate(
+            app.handle(),
+            "cert-sid-2",
+            &summary,
+            true,
+            rx2,
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("未应答证书不应完成"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert_eq!(service.cert_waiter_count(), 1);
+    }
+    assert_eq!(
+        service.cert_waiter_count(),
+        0,
+        "Future 被丢弃后 Drop 守卫必须清理 cert_waiters"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// RDP 全帧重同步命令转发与 pending 脏块清理。
+#[tokio::test]
+async fn rdp_resync_dispatches_command_and_clears_pending_rects() {
+    use ironrdp_pdu::geometry::InclusiveRectangle;
+    let (store, dir) = temp_store("rdp-resync");
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let service = RdpService::new(store.clone(), ssh);
+
+    let mut rx = service.install_test_session("rdp-resync-1", 1).await;
+    service.resync("rdp-resync-1").await.expect("resync 指令");
+    assert!(matches!(rx.try_recv(), Ok(crate::rdp::RdpCommand::Resync)));
+
+    let mut frames = crate::rdp::FrameOut::new(None, false, Duration::from_millis(30));
+    frames.merge(&InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 10,
+        bottom: 10,
+    });
+    assert!(frames.has_pending());
+    frames.clear_pending();
+    assert!(!frames.has_pending());
+
     std::fs::remove_dir_all(&dir).ok();
 }

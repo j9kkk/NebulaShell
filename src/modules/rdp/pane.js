@@ -28,6 +28,9 @@ export function createRdpPaneState(host) {
     kind: 'rdp',
     host: host ? { ...host } : null,
     sessionId: null,
+    pendingSessionId: null,
+    connectToken: 0,
+    disposed: false,
     phase: 'idle', // idle | connecting | cert | connected | down
     reason: '',
     readOnly: false,
@@ -36,11 +39,31 @@ export function createRdpPaneState(host) {
     surface: null,
     canvas: null,
     fb: null,
+    fbCtx: null,
     lastPos: { x: 0, y: 0 },
     wheelAcc: 0,
     connecting: false,
     wantSize: { width: 0, height: 0 },
     frameChannel: null,
+    frameQueue: [],
+    frameQueueBytes: 0,
+    framePendingDirty: null,
+    frameInflateQueue: [],
+    frameInflateQueueBytes: 0,
+    frameInflatingBytes: 0,
+    frameInflating: false,
+    frameGeneration: 0,
+    frameResyncEpoch: 0,
+    frameNeedsResync: false,
+    frameResyncPending: false,
+    lastFrameResyncAt: 0,
+    frameResyncCount: 0,
+    frameCoalescedCount: 0,
+    onFrameResync: null,
+    frameRaf: 0,
+    frameRafKind: null,
+    frameChain: Promise.resolve(),
+    resizeTimer: 0,
   };
 }
 
@@ -237,14 +260,23 @@ export function renderRdpOverlay(pane) {
     cancel.type = 'button';
     cancel.className = 'btn';
     cancel.textContent = '取消';
-    cancel.addEventListener('click', async () => { await rdpActions.replyCert(pane.cert?.requestId, false); pane.cert = null; pane.phase = 'idle'; renderRdpOverlay(pane); });
+    cancel.addEventListener('click', async () => {
+      const requestId = pane.cert?.requestId;
+      await rdpActions.disconnectRdpPane(pane);
+      await rdpActions.replyCert(requestId, false);
+      pane.cert = null;
+      pane.phase = 'idle';
+      renderRdpOverlay(pane);
+    });
     const trust = document.createElement('button');
     trust.type = 'button';
     trust.className = 'btn primary';
     trust.textContent = '信任并连接';
     trust.addEventListener('click', async () => {
       trust.disabled = true;
+      const token = pane.connectToken;
       await rdpActions.replyCert(pane.cert?.requestId, true);
+      if (pane.disposed || pane.connectToken !== token) return;
       pane.cert = null;
       // 回执发出后后端的 rdp:connect 可能已经落地(微任务早于本行执行),
       // 此时再写 connecting 会把刚到的 connected 盖回去,窗格永远停在"正在连接"。
@@ -309,15 +341,17 @@ export function fingerprintRows(fpText) {
 
 export function bindRdpResize(pane) {
   if (typeof ResizeObserver !== 'function') return;
-  let timer = null;
   const flush = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
+    clearTimeout(pane.resizeTimer);
+    pane.resizeTimer = setTimeout(() => {
+      pane.resizeTimer = 0;
+      if (pane.disposed) return;
       sizeVisibleCanvas(pane);
       scheduleRemoteResize(pane);
     }, 180);
   };
   const observer = new ResizeObserver(() => {
+    if (pane.disposed) return;
     if (isLayoutResizing()) { scheduleAfterResize(flush); return; }
     flush();
   });

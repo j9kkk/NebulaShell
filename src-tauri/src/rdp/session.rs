@@ -173,6 +173,10 @@ impl RdpService {
         .map_err(|e| format!("RDP 认证/激活失败: {e}"))?;
         let connection = outcome.into_connected().map_err(|e| e.to_string())?;
 
+        if *cancel_rx.borrow() {
+            return Err("连接已取消".to_string());
+        }
+
         let desktop = (
             connection.desktop_size.width,
             connection.desktop_size.height,
@@ -226,14 +230,16 @@ impl RdpService {
                 clip,
             )
             .await;
-            service.drop_session(&sid).await;
-            // 会话自然结束：回收取消信号的发送端，别让它留在表里
-            service.cancels.lock().await.remove(&sid);
-            emit(json!({
-                "sessionId": sid,
-                "state": "disconnected",
-                "reason": reason,
-            }));
+            let was_current = service.drop_session_if_epoch(&sid, epoch).await.is_some();
+            // 会话自然结束：仅回收本代取消发送端，避免误删同 sessionId 新一代条目
+            service.remove_cancel_if_epoch(&sid, epoch).await;
+            if was_current {
+                emit(json!({
+                    "sessionId": sid,
+                    "state": "disconnected",
+                    "reason": reason,
+                }));
+            }
         });
 
         Ok(Ready {
@@ -329,6 +335,10 @@ impl RdpService {
                             let _ = write_outputs(&mut writer, &image, outs, &mut frames, &mut pointer).await;
                             reason = "已手动断开".to_string();
                             break;
+                        }
+                        Some(RdpCommand::Resync) => {
+                            frames.clear_pending();
+                            frames.send_full(&image);
                         }
                         // 用户在主机里钉死了分辨率时,窗格拖拽不再改远端
                         Some(RdpCommand::Resize { .. }) if settings.resolution.is_some() => {}

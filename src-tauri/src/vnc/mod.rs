@@ -88,6 +88,7 @@ struct VncSession {
 
 pub(crate) enum VncCommand {
     Input(VncInputPayload),
+    Resync,
     Disconnect,
 }
 
@@ -284,6 +285,18 @@ impl VncService {
             .map_err(|_| format!("VNC 会话已断开: {session_id}"))
     }
 
+    /// 请求立即重推一帧整桌面（前端帧队列溢流恢复用）。
+    pub async fn resync(&self, session_id: &str) -> Result<(), String> {
+        let sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get(session_id) else {
+            return Err(format!("VNC 会话不存在: {session_id}"));
+        };
+        session
+            .tx
+            .send(VncCommand::Resync)
+            .map_err(|_| format!("VNC 会话已断开: {session_id}"))
+    }
+
     pub async fn disconnect(&self, session_id: &str) -> Result<(), String> {
         let sessions = self.sessions.lock().await;
         let Some(session) = sessions.get(session_id) else {
@@ -358,6 +371,10 @@ async fn run_session(
             match cmd_rx.try_recv() {
                 Ok(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
                 Ok(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
+                Ok(VncCommand::Resync) => {
+                    ctx.fb.clear_dirty();
+                    ctx.send_full();
+                }
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok("会话已关闭".to_string()),
             }
@@ -371,6 +388,10 @@ async fn run_session(
                     match cmd {
                         Some(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
                         Some(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
+                        Some(VncCommand::Resync) => {
+                            ctx.fb.clear_dirty();
+                            ctx.send_full();
+                        }
                         None => return Ok("会话已关闭".to_string()),
                     }
                 }

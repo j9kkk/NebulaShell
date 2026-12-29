@@ -13,10 +13,10 @@ import { icon } from '../shared/icons.js';
 import { escapeHtml } from '../shared/host-util.js';
 import {
   KEYSYMS, MAC_VNC_SHORTCUTS, VNC_WHEEL_UP, VNC_WHEEL_DOWN, bindDesktopPointer, canInflateFrames,
-  beginDesktopOverlay, compositePackets, createVncPaneState, findVncShortcut, fitRect, hasNonLatin1, initDesktopPipeline,
-  keysymForCode, keysymForEvent, makeFrameChannel, sendVncClipboard, shortcutKeyEvents,
-  sizeVisibleCanvas, updateDesktopStatusbar, vncButtonBit, vncClipboardEnabled, vncWheelBit,
-  applyVncClipboardText, syncVncClipboardFromLocal,
+  beginDesktopOverlay, compositePackets, createVncPaneState, disposeFramePipeline, findVncShortcut,
+  fitRect, hasNonLatin1, initDesktopPipeline, keysymForCode, keysymForEvent, makeFrameChannel,
+  resetFramePipeline, sendVncClipboard, shortcutKeyEvents, sizeVisibleCanvas, updateDesktopStatusbar,
+  vncButtonBit, vncClipboardEnabled, vncWheelBit, applyVncClipboardText, syncVncClipboardFromLocal,
 } from './desktop-pipeline.js';
 
 initDesktopPipeline({
@@ -383,12 +383,16 @@ export function dispatchVncKeyUp(pane, event) {
 
 function bindVncResize(pane) {
   if (typeof ResizeObserver !== 'function') return;
-  let timer = null;
   const flush = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => sizeVisibleCanvas(pane), 180);
+    clearTimeout(pane.resizeTimer);
+    pane.resizeTimer = setTimeout(() => {
+      pane.resizeTimer = 0;
+      if (pane.disposed) return;
+      sizeVisibleCanvas(pane);
+    }, 180);
   };
   const observer = new ResizeObserver(() => {
+    if (pane.disposed) return;
     if (isLayoutResizing()) { scheduleAfterResize(flush); return; }
     flush();
   });
@@ -399,9 +403,15 @@ function bindVncResize(pane) {
 /* ---------------- 连接 / 断开 ---------------- */
 
 export async function connectVncPane(pane) {
-  if (!pane || pane.connecting) return;
+  if (!pane || pane.disposed || pane.connecting) return;
   if (!pane.host?.id) return toast('找不到 VNC 主机', 'error');
   const token = (pane.connectToken = (pane.connectToken || 0) + 1);
+  const frameGen = resetFramePipeline(pane, {
+    onResync: () => {
+      if (pane.disposed || pane.connectToken !== token || !pane.sessionId) return;
+      api('vnc:resync', { sessionId: pane.sessionId }).catch(() => {});
+    },
+  });
   pane.connecting = true;
   pane.sessionId = null;
   pane.phase = 'connecting';
@@ -410,13 +420,10 @@ export async function connectVncPane(pane) {
   pane.frames = 0;
   pane.badFrames = 0;
   pane.bytesIn = 0;
-  pane.frameQueue = [];
-  pane.frameRaf = 0;
-  pane.frameChain = Promise.resolve();
   pane.buttonMask = 0;
   pane.pressedKeys?.clear?.();
   renderVncOverlay(pane);
-  const channel = makeFrameChannel(pane);
+  const channel = makeFrameChannel(pane, { generation: frameGen });
   pane.frameChannel = channel;
   try {
     const data = await api('vnc:connect', {
@@ -426,8 +433,8 @@ export async function connectVncPane(pane) {
     });
     if (!data?.sessionId) throw new Error('后端未返回会话');
     // 等待期间被取消 / 关闭 / 重连:刚建好的后端会话立刻回收,不能把窗格拉回已连接
-    if (pane.connectToken !== token || pane.phase === 'down') {
-      pane.sessionId = null;
+    if (pane.disposed || pane.connectToken !== token || pane.phase === 'down') {
+      if (!pane.disposed && pane.connectToken === token) pane.sessionId = null;
       api('vnc:disconnect', { sessionId: data.sessionId }).catch(() => {});
       return;
     }
@@ -441,7 +448,8 @@ export async function connectVncPane(pane) {
     renderVncOverlay(pane);
     pane.surface?.focus?.({ preventScroll: true });
   } catch (error) {
-    if (pane.connectToken !== token) return;
+    if (pane.disposed || pane.connectToken !== token) return;
+    disposeFramePipeline(pane, { releaseFramebuffer: true });
     pane.phase = 'down';
     pane.reason = String(error?.message || error || '连接失败');
     renderVncOverlay(pane);
@@ -450,41 +458,50 @@ export async function connectVncPane(pane) {
   }
 }
 
-export async function disconnectVncPane(pane) {
-  if (!pane) return;
+function teardownVncPane(pane, { phase = 'idle', reason = '', dispose = false } = {}) {
+  if (!pane) return null;
+  if (dispose) pane.disposed = true;
+  pane.connectToken = (pane.connectToken || 0) + 1;
+  disposeFramePipeline(pane, { releaseFramebuffer: true });
+  if (dispose) {
+    if (pane.resizeTimer) {
+      clearTimeout(pane.resizeTimer);
+      pane.resizeTimer = 0;
+    }
+    try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
+    pane.resizeObserver = null;
+  }
   const sessionId = pane.sessionId;
   pane.sessionId = null;
-  pane.phase = 'idle';
+  pane.phase = phase;
+  if (reason !== undefined) pane.reason = reason;
   pane.connecting = false;
-  // 作废仍在等待的 vnc:connect 结果(见 connectVncPane 的 token 校验)
-  pane.connectToken = (pane.connectToken || 0) + 1;
   pane.pendingPaste = null;
   pane.buttonMask = 0;
   pane.pressedKeys?.clear?.();
+  return sessionId;
+}
+
+export async function disconnectVncPane(pane) {
+  if (!pane) return;
+  const sessionId = teardownVncPane(pane, { phase: 'idle', reason: '', dispose: false });
   // 断开后必须立刻刷新标题栏/遮罩/状态栏/标签状态点,否则 UI 停在「已连接」假死
   renderVncOverlay(pane);
   if (!sessionId) return;
   try { await api('vnc:disconnect', { sessionId }); } catch { /* 已断开 */ }
 }
 
-/// 关闭窗格 / 关标签时回收:断开后端会话、停掉观察者、清掉按键状态。
+/// 关闭窗格 / 关标签时回收:断开后端会话、停掉观察者、清掉按键状态与帧管线。
 export function disposeVncPane(pane) {
   if (!pane) return;
-  try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
-  pane.resizeObserver = null;
-  pane.pressedKeys?.clear?.();
-  pane.pendingPaste = null;
-  pane.buttonMask = 0;
-  pane.connecting = false;
-  pane.connectToken = (pane.connectToken || 0) + 1;
-  const sessionId = pane.sessionId;
-  pane.sessionId = null;
-  pane.phase = 'idle';
+  const sessionId = teardownVncPane(pane, { phase: 'idle', reason: '', dispose: true });
   if (sessionId) api('vnc:disconnect', { sessionId }).catch(() => {});
 }
 
 export function reconnectVncPane(pane) {
-  disposeVncPane(pane);
+  if (!pane || pane.disposed) return;
+  const sessionId = teardownVncPane(pane, { phase: 'idle', reason: '', dispose: false });
+  if (sessionId) api('vnc:disconnect', { sessionId }).catch(() => {});
   return connectVncPane(pane);
 }
 
@@ -535,13 +552,18 @@ export function bindVncEvents() {
         renderVncOverlay(pane);
       }
     } else if (next === 'disconnected') {
-      pane.sessionId = null;
-      pane.phase = 'down';
-      pane.reason = payload.reason || payload.message || '远端已断开';
+      teardownVncPane(pane, {
+        phase: 'down',
+        reason: payload.reason || payload.message || '远端已断开',
+        dispose: false,
+      });
       renderVncOverlay(pane);
     } else if (next === 'error') {
-      pane.phase = 'down';
-      pane.reason = payload.message || payload.rawError || payload.reason || 'VNC 连接失败';
+      teardownVncPane(pane, {
+        phase: 'down',
+        reason: payload.message || payload.rawError || payload.reason || 'VNC 连接失败',
+        dispose: false,
+      });
       renderVncOverlay(pane);
     }
   });

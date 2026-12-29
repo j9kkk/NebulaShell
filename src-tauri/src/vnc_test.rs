@@ -2083,6 +2083,37 @@ fn idle_backoff_steps_up_and_resets() {
     );
 }
 
+/// VNC 全帧重同步命令与脏瓦片清理。
+#[tokio::test]
+async fn vnc_resync_dispatches_command_and_clears_dirty_tiles() {
+    let store = Arc::new(tmp_store("vnc-resync"));
+    let ssh = Arc::new(SshService::new(
+        store.clone(),
+        crate::ssh::RemoteTargets::default(),
+    ));
+    let svc = VncService::new(store.clone(), ssh);
+
+    let mut rx = svc.install_test_session("vnc-resync-1").await;
+    svc.resync("vnc-resync-1").await.expect("vnc resync");
+    assert!(matches!(rx.try_recv(), Ok(crate::vnc::VncCommand::Resync)));
+
+    let mut fb = FrameBuffer::new(128, 128);
+    fb.blit_rgba(
+        vnc::Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        },
+        &vec![255u8; 4 * 4 * 4],
+    );
+    assert!(fb.has_dirty());
+    fb.clear_dirty();
+    assert!(!fb.has_dirty());
+
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
 /// 浮点/局部测试辅助避免未使用告警：DuplexStream 仅用于类型标注。
 #[allow(dead_code)]
 async fn _type_check(_io: DuplexStream) {}

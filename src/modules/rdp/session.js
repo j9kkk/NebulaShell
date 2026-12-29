@@ -2,12 +2,47 @@
 
 import { api, parseFpError, state, stripFpMark, toast } from '../core.js';
 import {
-  canInflateFrames, makeFrameChannel, startNetStat, stopNetStat,
+  canInflateFrames, disposeFramePipeline, makeFrameChannel, resetFramePipeline,
+  startNetStat, stopNetStat,
 } from '../desktop-pipeline.js';
 import {
   activeRdpPane, overlayHost, refreshRdpBar, remoteSizeFor, renderRdpOverlay,
   scheduleRemoteResize,
 } from './pane.js';
+
+let rdpSessionSeq = 0;
+
+export function createRdpSessionId(hostId = '') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `rdp_${crypto.randomUUID()}`;
+  }
+  rdpSessionSeq += 1;
+  return `rdp_${hostId || 'pane'}_${Date.now()}_${rdpSessionSeq}`;
+}
+
+function teardownRdpPane(pane, { phase = 'idle', reason = '', dispose = false } = {}) {
+  if (!pane) return null;
+  if (dispose) pane.disposed = true;
+  pane.connectToken = (pane.connectToken || 0) + 1;
+  stopNetStat(pane);
+  disposeFramePipeline(pane, { releaseFramebuffer: true });
+  if (dispose) {
+    if (pane.resizeTimer) {
+      clearTimeout(pane.resizeTimer);
+      pane.resizeTimer = 0;
+    }
+    try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
+    pane.resizeObserver = null;
+  }
+  const sessionId = pane.sessionId || pane.pendingSessionId || null;
+  pane.sessionId = null;
+  pane.pendingSessionId = null;
+  pane.cert = null;
+  pane.connecting = false;
+  pane.phase = phase;
+  if (reason !== undefined) pane.reason = reason;
+  return sessionId;
+}
 
 export async function replyCert(requestId, accept) {
   if (!requestId) return;
@@ -15,27 +50,35 @@ export async function replyCert(requestId, accept) {
 }
 
 export async function connectRdpPane(pane) {
-  if (!pane || pane.connecting) return;
+  if (!pane || pane.disposed || pane.connecting) return;
   if (!pane.host?.id) return toast('找不到 RDP 主机', 'error');
   const size = remoteSizeFor(pane) || { width: 1280, height: 800, scaleFactor: 1 };
+  const token = (pane.connectToken = (pane.connectToken || 0) + 1);
+  const sessionId = createRdpSessionId(pane.host.id);
+  stopNetStat(pane);
+  const frameGen = resetFramePipeline(pane, {
+    onResync: () => {
+      if (pane.disposed || pane.connectToken !== token || !pane.sessionId) return;
+      api('rdp:resync', { sessionId: pane.sessionId }).catch(() => {});
+    },
+  });
   pane.connecting = true;
   pane.sessionId = null;
+  pane.pendingSessionId = sessionId;
   pane.cert = null;
   pane.phase = 'connecting';
   pane.reason = '';
   pane.frames = 0;
   pane.badFrames = 0;
   pane.bytesIn = 0;
-  pane.frameQueue = [];
-  pane.frameRaf = 0;
-  pane.frameChain = Promise.resolve();
   pane.wantSize = { width: size.width, height: size.height };
   renderRdpOverlay(pane);
-  const channel = makeFrameChannel(pane);
+  const channel = makeFrameChannel(pane, { generation: frameGen });
   pane.frameChannel = channel;
   try {
     const data = await api('rdp:connect', {
       hostId: pane.host.id,
+      sessionId,
       width: size.width,
       height: size.height,
       frameChannel: channel || undefined,
@@ -43,17 +86,33 @@ export async function connectRdpPane(pane) {
       compression: canInflateFrames() ? 'deflate' : undefined,
       promptCert: true,
     });
+    const resolvedSessionId = data?.sessionId || sessionId;
+    // 建连期间窗格已被关闭 / 取消 / 新一轮重连取代：立即发补偿断开，绝不写回状态或重启统计
+    if (pane.disposed || pane.connectToken !== token) {
+      if (resolvedSessionId) api('rdp:disconnect', { sessionId: resolvedSessionId }).catch(() => {});
+      return;
+    }
     if (!data?.sessionId) throw new Error('后端未返回会话');
+    pane.pendingSessionId = null;
     pane.sessionId = data.sessionId;
+    pane.cert = null;
     pane.phase = 'connected';
     startNetStat(pane, (p) => refreshRdpBar(p));
     renderRdpOverlay(pane);
     scheduleRemoteResize(pane);
     pane.surface?.focus?.({ preventScroll: true });
   } catch (error) {
+    if (pane.disposed || pane.connectToken !== token) return;
+    pane.pendingSessionId = null;
+    pane.cert = null;
+    stopNetStat(pane);
+    disposeFramePipeline(pane, { releaseFramebuffer: true });
     handleConnectError(pane, error);
   } finally {
-    pane.connecting = false;
+    if (pane.connectToken === token) {
+      pane.connecting = false;
+      if (pane.pendingSessionId === sessionId) pane.pendingSessionId = null;
+    }
   }
 }
 
@@ -101,28 +160,23 @@ function addRetrustAction(pane, fp) {
 
 export async function disconnectRdpPane(pane) {
   if (!pane) return;
-  const sessionId = pane.sessionId;
-  pane.sessionId = null;
-  pane.phase = 'idle';
-  pane.connecting = false;
+  const sessionId = teardownRdpPane(pane, { phase: 'idle', reason: '', dispose: false });
+  renderRdpOverlay(pane);
   if (!sessionId) return;
   try { await api('rdp:disconnect', { sessionId }); } catch { /* 已断开 */ }
 }
 
-/// 关闭窗格 / 关标签时回收:断开后端会话、停掉观察者、解绑事件。
+/// 关闭窗格 / 关标签时回收:断开后端会话、停掉观察者与统计、取消绘制并释放帧引用。
 export function disposeRdpPane(pane) {
   if (!pane) return;
-  stopNetStat(pane);
-  try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
-  pane.resizeObserver = null;
-  const sessionId = pane.sessionId;
-  pane.sessionId = null;
-  pane.phase = 'idle';
+  const sessionId = teardownRdpPane(pane, { phase: 'idle', reason: '', dispose: true });
   if (sessionId) api('rdp:disconnect', { sessionId }).catch(() => {});
 }
 
 export function reconnectRdpPane(pane) {
-  disposeRdpPane(pane);
+  if (!pane || pane.disposed) return;
+  const sessionId = teardownRdpPane(pane, { phase: 'idle', reason: '', dispose: false });
+  if (sessionId) api('rdp:disconnect', { sessionId }).catch(() => {});
   return connectRdpPane(pane);
 }
 
@@ -176,17 +230,24 @@ export function bindRdpEvents() {
   if (eventsBound || typeof window === 'undefined' || !window.nebula?.on) return;
   eventsBound = true;
   const route = (sessionId) => {
-    for (const tab of state.tabs.values()) {
-      for (const pane of tab.panes.values()) {
-        if (pane.kind === 'rdp' && pane.sessionId === sessionId) return pane;
+    if (sessionId) {
+      for (const tab of state.tabs.values()) {
+        for (const pane of tab.panes.values()) {
+          if (
+            pane.kind === 'rdp'
+            && !pane.disposed
+            && (pane.sessionId === sessionId || pane.pendingSessionId === sessionId)
+          ) {
+            return pane;
+          }
+        }
       }
     }
-    // 证书阶段后端还没把 sessionId 交给前端(connect 的 Promise 尚未落地),
-    // 此时按"正在等待的桌面窗格"兜底,否则 TOFU 卡片永远弹不出来。
+    // 兼容未预填 pendingSessionId 的孤立单连接场景；若已有明确 pendingSessionId 则绝不误路由旧代事件。
     let pending = null;
     for (const tab of state.tabs.values()) {
       for (const pane of tab.panes.values()) {
-        if (pane.kind === 'rdp' && !pane.sessionId && pane.connecting) {
+        if (pane.kind === 'rdp' && !pane.disposed && !pane.sessionId && !pane.pendingSessionId && pane.connecting) {
           if (pending) return null; // 多个在连的窗格无法判定归属,不猜
           pending = pane;
         }
@@ -201,7 +262,7 @@ export function bindRdpEvents() {
       return;
     }
     const pane = route(payload?.sessionId);
-    if (!pane) return;
+    if (!pane || pane.disposed) return;
     if (next === 'connected' || next === 'resized') {
       pane.phase = 'connected';
       if (payload.width && payload.height) {
@@ -213,19 +274,22 @@ export function bindRdpEvents() {
       pane.phase = 'cert';
       renderRdpOverlay(pane);
     } else if (next === 'disconnected') {
-      pane.sessionId = null;
-      pane.phase = 'down';
-      pane.reason = payload.reason || payload.message || '远端已断开';
+      teardownRdpPane(pane, {
+        phase: 'down',
+        reason: payload.reason || payload.message || '远端已断开',
+        dispose: false,
+      });
       renderRdpOverlay(pane);
     } else if (next === 'pointer') {
       applyRdpCursor(pane, payload);
     } else if (next === 'error') {
+      teardownRdpPane(pane, { phase: 'down', reason: '', dispose: false });
       handleConnectError(pane, new Error(payload.message || payload.rawError || '远程桌面连接失败'));
     }
   });
   window.nebula.on('rdp:cert_confirm', (payload) => {
     const pane = route(payload?.sessionId);
-    if (!pane) return;
+    if (!pane || pane.disposed) return;
     pane.cert = payload;
     pane.phase = 'cert';
     renderRdpOverlay(pane);

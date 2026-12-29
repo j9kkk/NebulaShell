@@ -482,3 +482,39 @@ test('⌘V:非 Latin-1 剪贴板给温和提示但仍发按键;只读时不发�
   assert.equal(calls.filter((c) => c.channel === 'vnc:input' && c.payload.sessionId === 's2').length, 0, '只读拦截粘贴键');
   assert.equal(before, calls.length);
 });
+
+test('VNC 帧管线生命周期:溢出触发 vnc:resync,断开与销毁取消挂起 RAF 并释放离屏缓冲', async () => {
+  const { vnc, rdp, calls } = await fixture({
+    apiImpl: (channel) => (channel === 'vnc:connect'
+      ? Promise.resolve({ sessionId: 'vnc-s1', width: 64, height: 64 })
+      : Promise.resolve({})),
+  });
+  const pane = vnc.createVncPaneState({ id: 'h1', host: 'm.local' });
+  wireCanvas(pane);
+  wireOverlay(pane);
+  await vnc.connectVncPane(pane);
+  assert.equal(pane.phase, 'connected');
+  assert.equal(pane.sessionId, 'vnc-s1');
+
+  // 触发帧队列溢出（无背板几何信息）应回调 vnc:resync
+  pane.maxFrameQueueBytes = 1024;
+  rdp.queueFramePacket(pane, { pixels: new Uint8Array(2048) });
+  assert.equal(pane.frameNeedsResync, true);
+  assert.equal(
+    calls.filter((c) => c.channel === 'vnc:resync' && c.payload.sessionId === 'vnc-s1').length,
+    1,
+    '溢出必须触发 vnc:resync',
+  );
+
+  // 断开/销毁必须释放帧队列、离屏缓冲并推进 frameGeneration
+  pane.fb = { width: 64, height: 64 };
+  pane.fbCtx = {};
+  const genBefore = pane.frameGeneration;
+  vnc.disposeVncPane(pane);
+  assert.equal(pane.disposed, true);
+  assert.equal(pane.fb, null);
+  assert.equal(pane.fbCtx, null);
+  assert.equal(pane.frameQueue.length, 0);
+  assert.equal(pane.frameQueueBytes, 0);
+  assert.ok(pane.frameGeneration > genBefore, '销毁必须推进帧代次以屏蔽迟到回调');
+});

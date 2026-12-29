@@ -3,7 +3,16 @@
 // 编解码任何一侧漂移都会让画面或输入整体失效,所以逐字段断言而不是只测往返。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FRAME_HEADER_LEN, FRAME_KIND_FULL, FRAME_MAGIC, FRAME_VERSION_RGB24, REMOTE_PIXEL_BUDGET, applyFramePacket, decodeFramePacket, expandRgb24, inflateFrameBody, queueFramePacket, fingerprintRows, fitRect, rdpMouseButton, scancodeFor, wheelSteps, remoteSizeFor, bindRdpActions, renderRdpOverlay } from './rdp.js';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import {
+  FRAME_HEADER_LEN, FRAME_KIND_DIRTY, FRAME_KIND_FULL, FRAME_MAGIC, FRAME_VERSION_DEFLATE,
+  FRAME_VERSION_RGB24, MAX_FRAME_QUEUE_BYTES, MAX_PRE_INFLATE_BYTES, REMOTE_PIXEL_BUDGET,
+  applyFramePacket, createFrameHandler, decodeFramePacket, disposeFramePipeline, expandRgb24,
+  flushFrameQueue, getFrameBacklogBytes, inflateFrameBody, queueFramePacket, resetFramePipeline,
+  fingerprintRows, fitRect, rdpMouseButton, scancodeFor, wheelSteps, remoteSizeFor, bindRdpActions,
+  renderRdpOverlay,
+} from './rdp.js';
 
 /// 按后端 encode_frame_packet 的字段次序造一个帧包
 function packet({ kind = 0, x = 0, y = 0, w = 2, h = 2, dw = 4, dh = 4, pixels = null } = {}) {
@@ -392,4 +401,522 @@ test('RDP 浮层三态按钮:取消连接 / 证书取消与信任 / 立即重连
   renderRdpOverlay(down);
   await down.host.children.at(-1).children[0].children[1].click();
   assert.deepEqual(calls.at(-1), ['connect', down]);
+});
+
+/* ---------------- Phase 1: RDP 取消生命周期 + 帧队列边界回归 ---------------- */
+
+async function rdpSessionFixture({ apiImpl = null } = {}) {
+  const calls = [];
+  const toasts = [];
+  const listeners = new Map();
+  const state = { tabs: new Map(), activeTabId: null };
+  let rafSeq = 0;
+  const rafQueue = new Map();
+  const cancelledRafs = [];
+  const channelHandlers = [];
+  const windowStub = {
+    devicePixelRatio: 1,
+    nebula: {
+      on(name, fn) {
+        if (!listeners.has(name)) listeners.set(name, []);
+        listeners.get(name).push(fn);
+      },
+    },
+    __TAURI__: {
+      core: {
+        Channel: class FakeChannel {
+          constructor(fn) {
+            this.onmessage = fn;
+            channelHandlers.push(fn);
+          }
+        },
+      },
+    },
+  };
+  const context = vm.createContext({
+    console,
+    crypto: globalThis.crypto,
+    performance: globalThis.performance,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (fn) => {
+      const id = ++rafSeq;
+      rafQueue.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      cancelledRafs.push(id);
+      rafQueue.delete(id);
+    },
+    ImageData: class ImageData {
+      constructor(data, width, height) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    },
+    document: {
+      createElement: () => new FakeNode(),
+      querySelector: () => null,
+    },
+    window: windowStub,
+  });
+  const core = {
+    $: () => null,
+    state,
+    api: (channel, payload) => {
+      calls.push({ channel, payload });
+      return apiImpl ? apiImpl(channel, payload) : Promise.resolve({});
+    },
+    parseFpError: () => null,
+    stripFpMark: (s) => s,
+    showCtxMenu: () => {},
+    toast: (msg, type) => toasts.push({ msg, type }),
+  };
+  const synthetic = (exports) =>
+    new vm.SyntheticModule(
+      Object.keys(exports),
+      function () { for (const [k, v] of Object.entries(exports)) this.setExport(k, v); },
+      { context },
+    );
+  const pipelineMod = new vm.SourceTextModule(
+    await readFile(new URL('./desktop-pipeline.js', import.meta.url), 'utf8'),
+    { context },
+  );
+  const paneMod = new vm.SourceTextModule(
+    await readFile(new URL('./rdp/pane.js', import.meta.url), 'utf8'),
+    { context },
+  );
+  const sessionMod = new vm.SourceTextModule(
+    await readFile(new URL('./rdp/session.js', import.meta.url), 'utf8'),
+    { context },
+  );
+  const map = new Map([
+    ['../core.js', synthetic(core)],
+    ['../core/resize-gate.js', synthetic({ isLayoutResizing: () => false, scheduleAfterResize: (fn) => fn?.() })],
+    ['../../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
+    ['../../shared/host-util.js', synthetic({ escapeHtml: (s) => String(s) })],
+    ['./input.js', synthetic({ bindRdpInput() {} })],
+    ['../desktop-pipeline.js', pipelineMod],
+    ['./pane.js', paneMod],
+    ['./session.js', sessionMod],
+  ]);
+  for (const mod of [pipelineMod, paneMod, sessionMod]) {
+    await mod.link((spec) => map.get(spec));
+    await mod.evaluate();
+  }
+  const paneNs = paneMod.namespace;
+  const sessionNs = sessionMod.namespace;
+  paneNs.bindRdpActions({
+    connectRdpPane: sessionNs.connectRdpPane,
+    disconnectRdpPane: sessionNs.disconnectRdpPane,
+    replyCert: sessionNs.replyCert,
+  });
+  sessionNs.bindRdpEvents();
+  const emit = (name, payload) => {
+    for (const fn of listeners.get(name) || []) fn(payload);
+  };
+  return {
+    pipeline: pipelineMod.namespace,
+    pane: paneNs,
+    session: sessionNs,
+    calls,
+    toasts,
+    state,
+    emit,
+    rafQueue,
+    cancelledRafs,
+    channelHandlers,
+  };
+}
+
+test('RDP 握手中销毁窗格:预生成 sessionId 立即断开,迟到成功仅发补偿断开且绝不重启统计', async () => {
+  const pending = Promise.withResolvers();
+  const { pane: paneNs, session, calls } = await rdpSessionFixture({
+    apiImpl: (channel) => (channel === 'rdp:connect' ? pending.promise : Promise.resolve({})),
+  });
+  const p = paneNs.createRdpPaneState({ id: 'h-rdp-1', host: '10.0.0.1' });
+  const connecting = session.connectRdpPane(p);
+
+  const connectCall = calls.find((c) => c.channel === 'rdp:connect');
+  assert.ok(connectCall, '必须发起 rdp:connect');
+  const preSessionId = connectCall.payload.sessionId;
+  assert.equal(typeof preSessionId, 'string');
+  assert.ok(preSessionId.length > 0, '前端必须预生成非空唯一 sessionId');
+  assert.equal(p.pendingSessionId, preSessionId);
+  assert.equal(p.sessionId, null);
+
+  // 握手中销毁窗格：立刻用预生成 sessionId 发 rdp:disconnect
+  session.disposeRdpPane(p);
+  assert.equal(p.disposed, true);
+  assert.equal(p.phase, 'idle');
+  assert.equal(p.statTimer || 0, 0);
+  const discAfterDispose = calls.filter((c) => c.channel === 'rdp:disconnect');
+  assert.equal(discAfterDispose.length, 1);
+  assert.equal(discAfterDispose[0].payload.sessionId, preSessionId);
+
+  // 迟到的 rdp:connect 成功：发补偿断开，不复活 phase/sessionId/statTimer
+  pending.resolve({ sessionId: preSessionId, width: 1280, height: 800 });
+  await connecting;
+  assert.equal(p.phase, 'idle', '已销毁窗格绝不变回 connected');
+  assert.equal(p.sessionId, null);
+  assert.equal(p.statTimer || 0, 0, '绝不能重启 netstat 统计计时器');
+  const discAfterLate = calls.filter((c) => c.channel === 'rdp:disconnect');
+  assert.equal(discAfterLate.length, 2, '迟到成功必须发补偿断开');
+  assert.equal(discAfterLate[1].payload.sessionId, preSessionId);
+});
+
+test('RDP 证书等待期间取消:立即按预生成 sessionId 断开,迟到拒绝或成功均不覆盖状态', async () => {
+  const pending = Promise.withResolvers();
+  const { pane: paneNs, session, calls, state, emit } = await rdpSessionFixture({
+    apiImpl: (channel) => (channel === 'rdp:connect' ? pending.promise : Promise.resolve({})),
+  });
+  const p = paneNs.createRdpPaneState({ id: 'h-cert', host: '10.0.0.2' });
+  p.id = 'p-cert';
+  state.tabs.set('t1', { panes: new Map([['p-cert', p]]) });
+
+  const connecting = session.connectRdpPane(p);
+  const preSessionId = calls.find((c) => c.channel === 'rdp:connect').payload.sessionId;
+  emit('rdp:cert_confirm', { sessionId: preSessionId, requestId: 'req-cert-1', sha256Hex: 'AA:BB' });
+  assert.equal(p.phase, 'cert');
+  assert.equal(p.cert?.requestId, 'req-cert-1');
+
+  await session.disconnectRdpPane(p);
+  assert.equal(p.phase, 'idle');
+  assert.equal(p.cert, null);
+  assert.equal(p.connecting, false);
+  const disc = calls.filter((c) => c.channel === 'rdp:disconnect');
+  assert.equal(disc.length, 1);
+  assert.equal(disc[0].payload.sessionId, preSessionId);
+
+  // 后端随后因取消拒绝 rdp:connect：旧代错误绝不能把 phase 改回 down
+  pending.reject(new Error('连接已取消'));
+  await connecting;
+  assert.equal(p.phase, 'idle');
+  assert.equal(p.reason, '');
+  assert.equal(p.statTimer || 0, 0);
+});
+
+test('RDP 同窗格快速重连:旧代延迟拒绝与延迟成功均不破坏新代状态,正常断开停表并清帧管线', async () => {
+  const deferreds = [];
+  const { pane: paneNs, session, calls, rafQueue, cancelledRafs } = await rdpSessionFixture({
+    apiImpl: (channel) => {
+      if (channel === 'rdp:connect') {
+        const d = Promise.withResolvers();
+        deferreds.push(d);
+        return d.promise;
+      }
+      return Promise.resolve({});
+    },
+  });
+  const p = paneNs.createRdpPaneState({ id: 'h-fast', host: '10.0.0.3' });
+  const c1 = session.connectRdpPane(p);
+  const sid1 = calls.filter((c) => c.channel === 'rdp:connect')[0].payload.sessionId;
+
+  // 迅速重连两次
+  const c2 = session.reconnectRdpPane(p);
+  const sid2 = calls.filter((c) => c.channel === 'rdp:connect')[1].payload.sessionId;
+  const c3 = session.reconnectRdpPane(p);
+  const sid3 = calls.filter((c) => c.channel === 'rdp:connect')[2].payload.sessionId;
+  assert.notEqual(sid1, sid2);
+  assert.notEqual(sid2, sid3);
+  assert.equal(p.connecting, true);
+  assert.equal(p.pendingSessionId, sid3);
+
+  // 第 1 代迟到拒绝 + finally：不得清除第 3 代 connecting 或改写 phase
+  deferreds[0].reject(new Error('first failed'));
+  await c1;
+  assert.equal(p.connecting, true, '旧代 finally 不得覆盖新代 connecting');
+  assert.equal(p.phase, 'connecting');
+  assert.equal(p.pendingSessionId, sid3);
+
+  // 第 3 代连上
+  deferreds[2].resolve({ sessionId: sid3, width: 1024, height: 768 });
+  await c3;
+  assert.equal(p.sessionId, sid3);
+  assert.equal(p.phase, 'connected');
+  assert.ok(p.statTimer, '第 3 代应启动统计计时器');
+
+  // 第 2 代在已连接之后迟到成功：发补偿断开且不得覆盖第 3 代
+  deferreds[1].resolve({ sessionId: sid2, width: 800, height: 600 });
+  await c2;
+  assert.equal(p.sessionId, sid3);
+  assert.equal(p.phase, 'connected');
+  assert.ok(
+    calls.some((c) => c.channel === 'rdp:disconnect' && c.payload.sessionId === sid2),
+    '第 2 代迟到成功必须补偿断开',
+  );
+
+  // 正常断开：停止统计计时器、取消已调度 RAF、释放帧缓冲
+  p.frameQueue = [{ pixels: new Uint8Array(16) }];
+  p.frameQueueBytes = 16;
+  p.frameRaf = 42;
+  p.frameRafKind = 'raf';
+  rafQueue.set(42, () => {});
+  p.fb = { width: 1024, height: 768 };
+  p.fbCtx = {};
+  await session.disconnectRdpPane(p);
+  assert.equal(p.statTimer, 0, '普通断开必须停掉 netstat 计时器');
+  assert.equal(p.frameRaf, 0);
+  assert.ok(cancelledRafs.includes(42), '普通断开必须取消挂起 RAF');
+  assert.equal(p.frameQueue.length, 0);
+  assert.equal(p.frameQueueBytes, 0);
+  assert.equal(p.fb, null);
+  assert.equal(p.fbCtx, null);
+});
+
+test('暂停 RAF 投递 300×256×256 RGB 包:无背板时严格不超字节预算并触发全帧重同步,整帧到达后恢复', () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  let scheduled = 0;
+  globalThis.requestAnimationFrame = () => ++scheduled;
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    const resyncReasons = [];
+    const pane = {
+      onFrameResync: (_p, reason) => resyncReasons.push(reason),
+    };
+    let peakBytes = 0;
+    for (let i = 0; i < 300; i += 1) {
+      queueFramePacket(pane, { pixels: new Uint8Array(256 * 256 * 3) });
+      peakBytes = Math.max(peakBytes, pane.frameQueueBytes || 0);
+    }
+    assert.equal(scheduled, 1, '暂停 RAF 下只应调度一次回调');
+    assert.ok(peakBytes <= MAX_FRAME_QUEUE_BYTES, `峰值字节 ${peakBytes} 超出预算 ${MAX_FRAME_QUEUE_BYTES}`);
+    assert.equal(pane.frameQueueBytes, 0, '溢出后清空不完整增量队列');
+    assert.equal(pane.frameNeedsResync, true, '溢出必须进入等待全帧重同步状态');
+    assert.equal(resyncReasons.length, 1, '突发溢出应节流为单次全帧重同步请求');
+
+    // 重同步等待期间继续投递脏块被丢弃，直到 FULL 整帧到达恢复
+    assert.equal(queueFramePacket(pane, { kind: FRAME_KIND_DIRTY, pixels: new Uint8Array(64) }), false);
+    assert.equal(pane.frameQueue.length, 0);
+    const full = { kind: FRAME_KIND_FULL, x: 0, y: 0, width: 4, height: 4, desktopWidth: 4, desktopHeight: 4, rgb: true, pixels: new Uint8Array(4 * 4 * 3) };
+    assert.equal(queueFramePacket(pane, full), true);
+    assert.equal(pane.frameNeedsResync, false);
+    assert.equal(pane.frameQueue.length, 1);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancel;
+  }
+});
+
+test('暂停 RAF 投递 300×256×256 RGB 脏矩形:有固定背板时原序合入背板,零丢块且像素逐字节一致', () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  const prevDoc = globalThis.document;
+  const prevImg = globalThis.ImageData;
+  const prevWin = globalThis.window;
+
+  const dw = 512;
+  const dh = 512;
+  const actualFb = new Uint8ClampedArray(dw * dh * 4);
+  const expectedFb = new Uint8ClampedArray(dw * dh * 4);
+  const draws = [];
+  let rafCallback = null;
+  let scheduled = 0;
+
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.requestAnimationFrame = (fn) => {
+    scheduled += 1;
+    rafCallback = fn;
+    return scheduled;
+  };
+  globalThis.cancelAnimationFrame = () => { rafCallback = null; };
+  globalThis.ImageData = class {
+    constructor(data, width, height) {
+      this.data = data;
+      this.width = width;
+      this.height = height;
+    }
+  };
+  globalThis.document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      style: {},
+      getContext() {
+        return {
+          putImageData(image, ox, oy) {
+            for (let row = 0; row < image.height; row += 1) {
+              const dstOff = ((oy + row) * dw + ox) * 4;
+              const srcOff = row * image.width * 4;
+              actualFb.set(image.data.subarray(srcOff, srcOff + image.width * 4), dstOff);
+            }
+          },
+        };
+      },
+    }),
+  };
+
+  try {
+    const pane = {
+      canvas: { width: dw, height: dh, style: {} },
+      ctx: {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        clearRect() {},
+        drawImage(...args) { draws.push(args); },
+      },
+      surface: { getBoundingClientRect: () => ({ width: dw, height: dh }) },
+      desktop: { width: dw, height: dh },
+      fb: null,
+      fbCtx: null,
+    };
+
+    // 先贴一帧整图建立背板
+    const initRgb = new Uint8Array(dw * dh * 3).fill(10);
+    applyFramePacket(pane, {
+      kind: FRAME_KIND_FULL, rgb: true, x: 0, y: 0, width: dw, height: dh,
+      desktopWidth: dw, desktopHeight: dh, pixels: initRgb,
+    });
+    for (let i = 0; i < dw * dh; i += 1) {
+      expectedFb[i * 4] = 10;
+      expectedFb[i * 4 + 1] = 10;
+      expectedFb[i * 4 + 2] = 10;
+      expectedFb[i * 4 + 3] = 255;
+    }
+    draws.length = 0;
+
+    // 暂停 RAF 投递 300 个 256×256 RGB 脏矩形（56.25 MiB），预算 1 MiB
+    let peakQueueBytes = 0;
+    const positions = [[0, 0], [256, 0], [0, 256], [256, 256]];
+    for (let i = 0; i < 300; i += 1) {
+      const [rx, ry] = positions[i % 4];
+      const r = (i * 3) & 0xff;
+      const g = (i * 5 + 17) & 0xff;
+      const b = (i * 7 + 53) & 0xff;
+      const rgb = new Uint8Array(256 * 256 * 3);
+      for (let p = 0; p < 256 * 256; p += 1) {
+        rgb[p * 3] = r;
+        rgb[p * 3 + 1] = g;
+        rgb[p * 3 + 2] = b;
+      }
+      queueFramePacket(pane, {
+        kind: FRAME_KIND_DIRTY, rgb: true, x: rx, y: ry, width: 256, height: 256,
+        desktopWidth: dw, desktopHeight: dh, pixels: rgb,
+      }, { maxQueueBytes: 1024 * 1024 });
+      peakQueueBytes = Math.max(peakQueueBytes, pane.frameQueueBytes || 0);
+      // 同步写入参考缓冲
+      for (let row = 0; row < 256; row += 1) {
+        for (let col = 0; col < 256; col += 1) {
+          const off = ((ry + row) * dw + (rx + col)) * 4;
+          expectedFb[off] = r;
+          expectedFb[off + 1] = g;
+          expectedFb[off + 2] = b;
+          expectedFb[off + 3] = 255;
+        }
+      }
+    }
+
+    assert.equal(scheduled, 1);
+    assert.ok(peakQueueBytes <= 1024 * 1024, `队列峰值 ${peakQueueBytes} 不得超过 1 MiB`);
+    assert.equal(pane.frameQueueBytes, 0, '进入背板合帧后队列保持 0 字节');
+    assert.equal(draws.length, 0, 'RAF 暂停期间不绘可见画布');
+    assert.equal(pane.frameResyncCount || 0, 0, '有背板合帧无需重同步');
+
+    // 恢复 RAF：仅一次 drawImage，且背板像素与参考逐字节一致
+    rafCallback();
+    assert.equal(draws.length, 1, '恢复 RAF 只重绘一次合并包围盒');
+    assert.deepEqual(actualFb, expectedFb, '300 个增量矩形合入背板后像素必须完全一致');
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancel;
+    globalThis.document = prevDoc;
+    globalThis.ImageData = prevImg;
+    globalThis.window = prevWin;
+  }
+});
+
+test('慢解压链容量边界与代次守卫:超出解压前上限触发全帧重同步,旧代迟到回调被丢弃', async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  let rafScheduled = 0;
+  let rafCancelled = 0;
+  globalThis.requestAnimationFrame = () => ++rafScheduled;
+  globalThis.cancelAnimationFrame = () => { rafCancelled += 1; };
+
+  const makeCompressed = ({ kind = FRAME_KIND_DIRTY, bodyLen = 128 } = {}) => {
+    const buf = new Uint8Array(FRAME_HEADER_LEN + bodyLen);
+    const view = new DataView(buf.buffer);
+    view.setUint32(0, FRAME_MAGIC, true);
+    view.setUint16(4, FRAME_VERSION_DEFLATE, true);
+    view.setUint16(6, kind, true);
+    view.setUint16(12, 2, true);
+    view.setUint16(14, 2, true);
+    view.setUint16(16, 4, true);
+    view.setUint16(18, 4, true);
+    return buf;
+  };
+
+  try {
+    const pane = {};
+    const resyncs = [];
+    const inflateQueue = [];
+    const gen1 = resetFramePipeline(pane, {
+      onResync: (_p, reason) => resyncs.push(reason),
+    });
+    const handler1 = createFrameHandler(pane, {
+      generation: gen1,
+      maxPreInflateBytes: 300,
+      inflate: () => {
+        const d = Promise.withResolvers();
+        inflateQueue.push(d);
+        return d.promise;
+      },
+    });
+
+    // 投递 3 个 120B 压缩脏包：前 2 个在 300B 预算内（1 个在途 + 1 个排队），第 3 个超限触发 resync
+    handler1(makeCompressed({ bodyLen: 120 }));
+    handler1(makeCompressed({ bodyLen: 120 }));
+    assert.ok(getFrameBacklogBytes(pane).preInflateBytes <= 300);
+    assert.equal(resyncs.length, 0);
+
+    handler1(makeCompressed({ bodyLen: 120 }));
+    assert.equal(resyncs.length, 1);
+    assert.equal(resyncs[0], 'inflate-overflow');
+    assert.equal(pane.frameNeedsResync, true);
+    assert.equal(pane.frameInflateQueue.length, 0);
+    assert.ok(getFrameBacklogBytes(pane).preInflateBytes <= 300);
+
+    // 此时旧在途脏包解压完成：因 resyncEpoch 已失效，绝不入队也不推进 frames
+    inflateQueue.shift().resolve(new Uint8Array(2 * 2 * 4));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(pane.frames || 0, 0);
+    assert.equal(pane.frameQueue.length, 0);
+
+    // 收到压缩整帧 FULL：解除 resync 等待并成功解压入队
+    handler1(makeCompressed({ kind: FRAME_KIND_FULL, bodyLen: 100 }));
+    assert.equal(pane.frameNeedsResync, false);
+    inflateQueue.shift().resolve(new Uint8Array(2 * 2 * 4));
+    await pane.frameChain;
+    assert.equal(pane.frames, 1);
+    assert.equal(pane.frameQueue.length, 1);
+
+    // 新一包开始解压后立刻关闭/销毁管线：取消 RAF、清空队列、释放缓冲，旧解压迟到完成被忽略
+    handler1(makeCompressed({ bodyLen: 100 }));
+    const staleDeferred = inflateQueue.shift();
+    pane.fb = { width: 4, height: 4 };
+    pane.fbCtx = {};
+    disposeFramePipeline(pane);
+    assert.equal(rafCancelled, 1);
+    assert.equal(pane.frameRaf, 0);
+    assert.equal(pane.frameQueue.length, 0);
+    assert.equal(pane.frameInflateQueue.length, 0);
+    assert.equal(pane.fb, null);
+    assert.equal(pane.fbCtx, null);
+
+    const framesBefore = pane.frames;
+    staleDeferred.resolve(new Uint8Array(2 * 2 * 4));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(pane.frames, framesBefore, '关闭后旧代解压回调必须被忽略');
+    assert.equal(pane.frameQueue.length, 0);
+    assert.equal(pane.frameRaf, 0);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancel;
+  }
 });
