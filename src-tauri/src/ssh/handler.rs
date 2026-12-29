@@ -434,7 +434,6 @@ impl client::Handler for SshHandler {
     }
 }
 
-
 /// 关闭一条已开通道的短超时。
 ///
 /// `russh 0.46` 的 `Channel` 没有 `Drop` 实现:直接丢弃**不会**给服务端发

@@ -553,8 +553,11 @@ mod lifecycle_tests {
         for (idx, (bytes, arrived_at)) in delivered.iter().enumerate() {
             assert_eq!(bytes, &expected_inputs[idx], "input #{idx} out of order");
             if idx < submit_times.len() {
-                latencies_us
-                    .push(arrived_at.saturating_duration_since(submit_times[idx]).as_micros());
+                latencies_us.push(
+                    arrived_at
+                        .saturating_duration_since(submit_times[idx])
+                        .as_micros(),
+                );
             }
         }
         latencies_us.sort_unstable();
@@ -601,8 +604,7 @@ mod lifecycle_tests {
         let (writer_tx, writer_rx) =
             bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
         let (resize_tx, resize_rx) = coalesced_resize_channel();
-        let session =
-            synthetic_terminal_session(&ssh, "resize-host", writer_tx, resize_tx).await;
+        let session = synthetic_terminal_session(&ssh, "resize-host", writer_tx, resize_tx).await;
         ssh.sessions
             .lock()
             .await
@@ -683,13 +685,9 @@ mod lifecycle_tests {
 
         let (healthy_tx, mut healthy_rx) = bounded_write_channel(256, 64);
         let (healthy_resize_tx, _healthy_resize_rx) = coalesced_resize_channel();
-        let healthy = synthetic_terminal_session(
-            &ssh,
-            "healthy-host",
-            healthy_tx.clone(),
-            healthy_resize_tx,
-        )
-        .await;
+        let healthy =
+            synthetic_terminal_session(&ssh, "healthy-host", healthy_tx.clone(), healthy_resize_tx)
+                .await;
 
         {
             let mut map = ssh.sessions.lock().await;
@@ -726,17 +724,11 @@ mod lifecycle_tests {
         assert_eq!(healthy_tx.queued_bytes(), 0);
 
         // 2) congested 自身的 resize 也不受阻
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            ssh.resize("congested", 132, 43),
-        )
-        .await
-        .expect("resize must not be blocked by congested write")
-        .unwrap();
-        assert_eq!(
-            congested_resize_rx.take_pending().unwrap(),
-            Some((132, 43))
-        );
+        tokio::time::timeout(Duration::from_millis(200), ssh.resize("congested", 132, 43))
+            .await
+            .expect("resize must not be blocked by congested write")
+            .unwrap();
+        assert_eq!(congested_resize_rx.take_pending().unwrap(), Some((132, 43)));
 
         // 3) disconnect 立即执行且瞬间中断阻塞的写入等待者
         tokio::time::timeout(Duration::from_secs(2), ssh.disconnect("congested"))
@@ -761,9 +753,7 @@ mod lifecycle_tests {
         let payload: Vec<u8> = (0..1024usize).map(|i| b'a' + (i % 26) as u8).collect();
         let expected = payload.clone();
         let tx_bg = tx.clone();
-        let writer = tokio::spawn(async move {
-            tx_bg.enqueue(&payload, || true, || false).await
-        });
+        let writer = tokio::spawn(async move { tx_bg.enqueue(&payload, || true, || false).await });
 
         let mut received = Vec::with_capacity(1024);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1050,7 +1040,10 @@ mod lifecycle_tests {
         .expect("real russh session must converge to latest resize under flood");
 
         assert_eq!(*received_data.lock().unwrap(), expected);
-        assert_eq!(received_resizes.lock().unwrap().last().copied(), Some((160, 48)));
+        assert_eq!(
+            received_resizes.lock().unwrap().last().copied(),
+            Some((160, 48))
+        );
 
         stop_flood.store(true, Ordering::Release);
         ssh.disconnect("term-flood").await;

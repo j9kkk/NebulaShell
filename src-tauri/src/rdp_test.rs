@@ -1150,13 +1150,8 @@ async fn cancel_during_cert_wait_cleans_waiter_map() {
     // 2) 外层 select! 因取消直接丢弃 future：Drop 守卫也必须清理 cert_waiters
     let (_tx2, rx2) = tokio::sync::watch::channel(false);
     {
-        let mut fut = Box::pin(service.verify_certificate(
-            app.handle(),
-            "cert-sid-2",
-            &summary,
-            true,
-            rx2,
-        ));
+        let mut fut =
+            Box::pin(service.verify_certificate(app.handle(), "cert-sid-2", &summary, true, rx2));
         tokio::select! {
             _ = &mut fut => panic!("未应答证书不应完成"),
             _ = tokio::time::sleep(Duration::from_millis(20)) => {}

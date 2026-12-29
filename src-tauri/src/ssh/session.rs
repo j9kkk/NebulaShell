@@ -741,7 +741,10 @@ impl SshService {
         // 避免某条拥塞会话阻塞其它会话、resize 或 ssh:disconnect。
         let session = {
             let sessions = self.sessions.lock().await;
-            let session = sessions.get(session_id).ok_or("会话不存在或已断开")?.clone();
+            let session = sessions
+                .get(session_id)
+                .ok_or("会话不存在或已断开")?
+                .clone();
             if session.kind.is_internal() {
                 // 内部通道没有 shell 通道,落进来的按键没有去处:明确报错,
                 // 不要伪装成"会话已断开"。

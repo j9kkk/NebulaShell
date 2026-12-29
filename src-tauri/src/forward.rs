@@ -480,12 +480,8 @@ pub fn emit_state<R: tauri::Runtime>(
     );
 }
 
-pub(crate) async fn pump_halves<R1, W1, R2, W2>(
-    mut ra: R1,
-    mut wa: W1,
-    mut rb: R2,
-    mut wb: W2,
-) where
+pub(crate) async fn pump_halves<R1, W1, R2, W2>(mut ra: R1, mut wa: W1, mut rb: R2, mut wb: W2)
+where
     R1: tokio::io::AsyncRead + Unpin,
     W1: tokio::io::AsyncWrite + Unpin,
     R2: tokio::io::AsyncRead + Unpin,
@@ -710,12 +706,17 @@ impl ForwardService {
     }
 
     pub fn socks5_handshake_timeout(&self) -> Duration {
-        Duration::from_millis(self.socks5_handshake_timeout_ms.load(Ordering::Relaxed).max(1))
+        Duration::from_millis(
+            self.socks5_handshake_timeout_ms
+                .load(Ordering::Relaxed)
+                .max(1),
+        )
     }
 
     pub fn set_socks5_handshake_timeout(&self, timeout: Duration) {
         let ms = (timeout.as_millis() as u64).max(1);
-        self.socks5_handshake_timeout_ms.store(ms, Ordering::Relaxed);
+        self.socks5_handshake_timeout_ms
+            .store(ms, Ordering::Relaxed);
     }
 
     pub fn max_conns_per_rule(&self) -> usize {
@@ -723,7 +724,8 @@ impl ForwardService {
     }
 
     pub fn set_max_conns_per_rule(&self, limit: usize) {
-        self.max_conns_per_rule.store(limit.max(1), Ordering::Relaxed);
+        self.max_conns_per_rule
+            .store(limit.max(1), Ordering::Relaxed);
     }
 
     /// 返回该规则当前登记中的活跃连接数（未运行返回 0）。
@@ -1102,8 +1104,7 @@ impl ForwardService {
                     let expected_gen = conns.as_ref().map(|t| t.generation());
                     let mut targets = self.remote_targets.lock().unwrap();
                     let matches = targets.get(&key).is_some_and(|t| {
-                        t.rule_id == rule_id
-                            && expected_gen.map_or(true, |g| t.generation == g)
+                        t.rule_id == rule_id && expected_gen.map_or(true, |g| t.generation == g)
                     });
                     if matches {
                         targets.remove(&key);
@@ -1625,10 +1626,8 @@ mod phase1_forward_tests {
                 });
             }
 
-            let dir = std::env::temp_dir().join(format!(
-                "nebula-fwd-p1-{tag}-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("nebula-fwd-p1-{tag}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let store = Arc::new(crate::config::Store::load_plain(dir.clone()));
             let remote_targets = crate::ssh::RemoteTargets::default();
@@ -1688,11 +1687,7 @@ mod phase1_forward_tests {
         }
     }
 
-    async fn socks5_handshake_only(
-        stream: &mut TcpStream,
-        host: &str,
-        port: u16,
-    ) {
+    async fn socks5_handshake_only(stream: &mut TcpStream, host: &str, port: u16) {
         stream.write_all(&[5, 1, 0]).await.unwrap();
         let mut resp = [0u8; 2];
         stream.read_exact(&mut resp).await.unwrap();
@@ -1992,7 +1987,9 @@ mod phase1_forward_tests {
         let tracker = h.forwards.tracker_for("rule-d-to").unwrap();
 
         // 1. 0 字节静默挂起
-        let mut silent = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+        let mut silent = TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .unwrap();
         let mut buf = [0u8; 16];
         let r = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut buf)).await;
         assert!(
@@ -2003,7 +2000,9 @@ mod phase1_forward_tests {
         drop(silent);
 
         // 2. 完成方法协商后只发半个 IPv4 请求并挂起
-        let mut half = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+        let mut half = TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .unwrap();
         half.write_all(&[5, 1, 0]).await.unwrap();
         let mut meth = [0u8; 2];
         half.read_exact(&mut meth).await.unwrap();
@@ -2018,7 +2017,9 @@ mod phase1_forward_tests {
         drop(half);
 
         // 3. 慢速滴灌（每 50ms 发 1 字节）仍受整体 120ms 截止时间约束，不能靠缓慢喂字节续命
-        let mut drip = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+        let mut drip = TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .unwrap();
         let drip_started = tokio::time::Instant::now();
         let drip_bytes = [5u8, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
         let mut timed_out = false;
@@ -2053,7 +2054,9 @@ mod phase1_forward_tests {
         //    且受跟踪任务数、活跃计数与并发许可全部归零回落。
         let mut stalled = Vec::new();
         for _ in 0..8 {
-            let mut s = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+            let mut s = TcpStream::connect(("127.0.0.1", port as u16))
+                .await
+                .unwrap();
             let _ = s.write_all(&[5, 1]).await;
             stalled.push(s);
         }
@@ -2068,9 +2071,7 @@ mod phase1_forward_tests {
         }
 
         let reclaimed = wait_for(Duration::from_secs(2), || {
-            tracker.active() == 0
-                && tracker.live_tasks() == 0
-                && tracker.available_permits() == 8
+            tracker.active() == 0 && tracker.live_tasks() == 0 && tracker.available_permits() == 8
         })
         .await;
         assert!(
@@ -2108,7 +2109,9 @@ mod phase1_forward_tests {
 
         // A. SSH 开通道被卡住 220ms（大于 120ms 握手超时）：
         //    期间客户端绝不能提前收到成功应答，放行后才收到 [5, 0, ...] 且可正常转发。
-        let mut s_ok = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+        let mut s_ok = TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .unwrap();
         {
             let entered = h.ctrl.direct_open_entered.notified();
             tokio::pin!(entered);
@@ -2144,7 +2147,9 @@ mod phase1_forward_tests {
         drop(s_ok);
 
         // B. SSH 开通道失败（reject.test）→ 客户端必须收到非 0 错误应答并干净关闭
-        let mut s_err = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+        let mut s_err = TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .unwrap();
         socks5_handshake_only(&mut s_err, "reject.test", 80).await;
         let mut err_reply = [0u8; 10];
         tokio::time::timeout(Duration::from_secs(2), s_err.read_exact(&mut err_reply))
@@ -2198,7 +2203,9 @@ mod phase1_forward_tests {
             .unwrap();
         let tracker = h.forwards.tracker_for("rule-d-idle").unwrap();
 
-        let mut s = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .unwrap();
         socks5_handshake_only(&mut s, "ok.test", 8080).await;
         let mut reply = [0u8; 10];
         s.read_exact(&mut reply).await.unwrap();
