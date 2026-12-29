@@ -7,9 +7,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub type RemoteTargets = Arc<std::sync::Mutex<HashMap<String, (String, u32, String)>>>;
+pub type RemoteTargets = Arc<std::sync::Mutex<HashMap<String, crate::forward::RemoteTarget>>>;
 pub type PendingRemoteForwards = Arc<AtomicUsize>;
 
 /// 远端端口转发启动在途守卫：在发起 `tcpip_forward` 前递增计数，
@@ -390,48 +389,11 @@ impl client::Handler for SshHandler {
         let pending_before = self.pending_remote_forwards.load(Ordering::SeqCst);
         let target = self.remote_targets.lock().unwrap().get(&key).cloned();
         match target {
-            Some((dest_host, dest_port, rule_id)) => {
-                let stream = channel.into_stream();
-                void_rule(&rule_id);
-                tokio::spawn(async move {
-                    match tokio::net::TcpStream::connect((dest_host.as_str(), dest_port as u16))
-                        .await
-                    {
-                        Ok(sock) => {
-                            let _ = sock.set_nodelay(true); // 同 connect_one:转发的交互流量也不该吃 Nagle
-                            let (mut ra, mut wa) = tokio::io::split(sock);
-                            let (mut rb, mut wb) = tokio::io::split(stream);
-                            let t1 = tokio::spawn(async move {
-                                let mut buf = vec![0u8; 64 * 1024];
-                                loop {
-                                    match ra.read(&mut buf).await {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            if wb.write_all(&buf[..n]).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                let _ = wb.shutdown().await;
-                            });
-                            let mut buf = vec![0u8; 64 * 1024];
-                            loop {
-                                match rb.read(&mut buf).await {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(n) => {
-                                        if wa.write_all(&buf[..n]).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = wa.shutdown().await;
-                            t1.abort();
-                        }
-                        Err(_) => {}
-                    }
-                });
+            Some(target) => {
+                let channel_id = channel.id();
+                if !crate::forward::spawn_remote_forward_channel(&target, channel) {
+                    session.close(channel_id);
+                }
                 Ok(())
             }
             None if pending_before > 0 => {
@@ -472,7 +434,6 @@ impl client::Handler for SshHandler {
     }
 }
 
-fn void_rule(_: &str) {}
 
 /// 关闭一条已开通道的短超时。
 ///
@@ -592,14 +553,14 @@ const LATE_FORWARD_GRACE_MIN: std::time::Duration = std::time::Duration::from_mi
 const FIXED_PORT_GRACE_CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl SshService {
-    pub async fn direct_tcpip(
+    pub(crate) async fn direct_tcpip_channel(
         &self,
         session_id: &str,
         dest_host: &str,
         dest_port: u32,
         src_ip: &str,
         src_port: u32,
-    ) -> Result<BoxStream, String> {
+    ) -> Result<russh::Channel<client::Msg>, String> {
         let session = {
             let sessions = self.sessions.lock().await;
             sessions
@@ -607,12 +568,13 @@ impl SshService {
                 .cloned()
                 .ok_or("会话不存在或已断开")?
         };
+        let open_timeout = self.open_channel_timeout();
         let ch = {
             let h = tokio::time::timeout(super::HANDLE_LOCK_WAIT, session.handle.read())
                 .await
                 .map_err(|_| OPEN_CHANNEL_TIMEOUT_MSG.to_string())?;
             match tokio::time::timeout(
-                super::OPEN_CHANNEL_TIMEOUT,
+                open_timeout,
                 h.channel_open_direct_tcpip(dest_host, dest_port, src_ip, src_port),
             )
             .await
@@ -627,6 +589,20 @@ impl SshService {
                 }
             }
         };
+        Ok(ch)
+    }
+
+    pub async fn direct_tcpip(
+        &self,
+        session_id: &str,
+        dest_host: &str,
+        dest_port: u32,
+        src_ip: &str,
+        src_port: u32,
+    ) -> Result<BoxStream, String> {
+        let ch = self
+            .direct_tcpip_channel(session_id, dest_host, dest_port, src_ip, src_port)
+            .await?;
         Ok(Box::new(ch.into_stream()) as BoxStream)
     }
 
