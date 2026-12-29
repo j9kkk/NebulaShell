@@ -30,14 +30,21 @@ function addCommandHistory(session, cmd) {
 
 /// 刚执行的命令立刻前插进本机补全缓存:缓存是异步拉的、TTL 30s,不等它过期的话
 /// 刚跑过的命令在 30 秒内反而补不出来(偏偏这是最想补的那条)。
-function rememberGhostHistory(session, cmd) {
+export function rememberGhostHistory(session, cmd) {
+  if (!session || !cmd || !isActiveGhostSession(session)) return;
   const key = ghostHostKey(session);
-  const hit = ghostHistory.get(key);
+  const hit = readGhostHistoryEntry(session, key);
   if (!hit) return; // 还没缓存过:下一次查询直接从后端取,天然含这条
   const same = (it) => (typeof it === 'string' ? it : it && it.cmd) === cmd;
-  const entry = { hostId: session.host && session.host.id, host: `${session.host.username}@${session.host.host}`, cmd, at: Date.now() };
+  const hostLabel = session.host ? `${session.host.username}@${session.host.host}` : '';
+  const entry = { hostId: session.host && session.host.id, host: hostLabel, cmd, at: Date.now() };
   // 不刷新 hit.at:缓存仍按 TTL 过期后重新对齐后端
-  ghostHistory.set(key, { at: hit.at, list: [entry, ...(hit.list || []).filter((it) => !same(it))].slice(0, GHOST_LIST_LIMIT) });
+  writeGhostHistoryEntry(
+    session,
+    key,
+    { at: hit.at, list: [entry, ...(hit.list || []).filter((it) => !same(it))].slice(0, GHOST_LIST_LIMIT) },
+    ghostHistoryVersion,
+  );
 }
 
 // —— 行内 Ghost Text 补全 ——
@@ -49,8 +56,20 @@ const GHOST_HISTORY_TTL = 30_000;
 
 const GHOST_LIST_LIMIT = 200;
 
-/** hostId → { at, list }:补全候选来源,按主机缓存(每敲一个字符查一次后端太重)。 */
-const ghostHistory = new Map();
+/** 普通已保存主机的补全历史 LRU 容量上限(防止长期运行无限累积)。 */
+export const GHOST_HOST_CACHE_LIMIT = 64;
+
+/** hostId → { at, list }:普通已保存主机的补全候选缓存(有界 LRU,同主机多标签共享)。 */
+export const ghostHistory = new Map();
+
+/** session → { at, list, version }:快速连接会话级缓存(随会话关闭自动可 GC,不进全局 Map)。 */
+export const quickGhostHistory = new WeakMap();
+
+/** 历史清空版本号:每次清空递增,阻止清空前发起的在途请求回填旧数据。 */
+let ghostHistoryVersion = 0;
+
+/** 单调递增请求令牌:避免旧请求 finally 误清清空后已发起的新请求状态。 */
+let ghostFetchSeq = 0;
 
 function inlineSuggestOn() {
   const t = (state.settings && state.settings.terminal) || {};
@@ -64,25 +83,109 @@ function ghostSnippets() {
 }
 
 function ghostHostKey(s) {
-  const id = s.host && s.host.id;
+  const id = s && s.host && s.host.id;
   return id == null ? '' : String(id);
 }
 
-/// 该会话所属主机的历史(新→旧)。缓存过期时异步补一次,回来后重算当前行。
-function ghostHistoryOf(s) {
-  const key = ghostHostKey(s);
+function isQuickGhostSession(s) {
+  if (!s) return false;
+  if (s.connection && s.connection.kind === 'quick') return true;
+  const host = s.host;
+  if (!host) return false;
+  if (host.quick === true) return true;
+  return typeof host.id === 'string' && host.id.startsWith('quick-');
+}
+
+function isActiveGhostSession(s) {
+  return !!s && !!(state && state.sessions) && state.sessions.get(s.sessionId) === s;
+}
+
+function canCommitGhostHistory(s, version) {
+  return version === ghostHistoryVersion && isActiveGhostSession(s);
+}
+
+function getHostGhostHistory(key) {
+  if (!ghostHistory.has(key)) return null;
   const hit = ghostHistory.get(key);
+  ghostHistory.delete(key);
+  ghostHistory.set(key, hit);
+  return hit;
+}
+
+function setHostGhostHistory(key, entry) {
+  if (ghostHistory.has(key)) ghostHistory.delete(key);
+  ghostHistory.set(key, entry);
+  while (ghostHistory.size > GHOST_HOST_CACHE_LIMIT) {
+    const oldestKey = ghostHistory.keys().next().value;
+    ghostHistory.delete(oldestKey);
+  }
+}
+
+function readGhostHistoryEntry(s, key) {
+  if (isQuickGhostSession(s)) {
+    const hit = quickGhostHistory.get(s);
+    if (!hit) return null;
+    if (hit.version !== ghostHistoryVersion) {
+      quickGhostHistory.delete(s);
+      return null;
+    }
+    return hit;
+  }
+  return getHostGhostHistory(key);
+}
+
+function writeGhostHistoryEntry(s, key, entry, version) {
+  if (isQuickGhostSession(s)) {
+    quickGhostHistory.set(s, { at: entry.at, list: entry.list, version });
+    return;
+  }
+  setHostGhostHistory(key, { at: entry.at, list: entry.list });
+}
+
+/// 清空所有补全历史缓存并递增版本号,阻断在途请求回填并允许立即重新拉取。
+export function clearGhostHistory() {
+  ghostHistoryVersion += 1;
+  ghostHistory.clear();
+  if (state && state.sessions) {
+    for (const s of state.sessions.values()) {
+      quickGhostHistory.delete(s);
+      s.ghostFetching = false;
+      s.ghostFetchToken = 0;
+      s.ghostFetchVersion = 0;
+    }
+  }
+}
+
+/// 该会话所属主机的历史(新→旧)。缓存过期时异步补一次,回来后重算当前行。
+export function ghostHistoryOf(s) {
+  if (!isActiveGhostSession(s)) return [];
+  const key = ghostHostKey(s);
+  const hit = readGhostHistoryEntry(s, key);
   if (!hit || Date.now() - hit.at > GHOST_HISTORY_TTL) {
-    if (!s.ghostFetching) {
+    if (!s.ghostFetching || s.ghostFetchVersion !== ghostHistoryVersion) {
+      const version = ghostHistoryVersion;
+      const token = ++ghostFetchSeq;
       s.ghostFetching = true;
+      s.ghostFetchVersion = version;
+      s.ghostFetchToken = token;
       const query = key ? { hostId: key, limit: GHOST_LIST_LIMIT } : { limit: GHOST_LIST_LIMIT };
       api('history:list', query)
-        .then((list) => { ghostHistory.set(key, { at: Date.now(), list: Array.isArray(list) ? list : [] }); })
-        .catch(() => { ghostHistory.set(key, { at: Date.now(), list: hit ? hit.list : [] }); })
+        .then((list) => {
+          if (!canCommitGhostHistory(s, version)) return;
+          writeGhostHistoryEntry(s, key, { at: Date.now(), list: Array.isArray(list) ? list : [] }, version);
+        })
+        .catch(() => {
+          if (!canCommitGhostHistory(s, version)) return;
+          const fallback = readGhostHistoryEntry(s, key) || hit;
+          writeGhostHistoryEntry(s, key, { at: Date.now(), list: fallback ? fallback.list : [] }, version);
+        })
         .finally(() => {
-          s.ghostFetching = false;
-          // 会话可能在这期间被关掉/替换:只有仍是同一个实例才重画
-          if (state.sessions.get(s.sessionId) === s) refreshGhost(s);
+          if (s.ghostFetchToken === token) {
+            s.ghostFetching = false;
+            s.ghostFetchToken = 0;
+          }
+          // 会话可能在这期间被关掉/替换,或历史已被清空:只有同版本且仍是同一个活动实例才重画
+          if (canCommitGhostHistory(s, version)) refreshGhost(s);
         });
     }
     // 首次查询还没回来:这一拍先不提示(有旧缓存就先用旧的)
@@ -235,7 +338,7 @@ function acceptGhost(s) {
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('nb:inline-suggest', () => refreshInlineSuggest());
   window.addEventListener('nb:history-changed', () => {
-    ghostHistory.clear();
+    clearGhostHistory();
     hideAllGhosts();
   });
 }
@@ -465,6 +568,7 @@ Object.assign(hub, {
   anchorNewLine,
   beginCommandCollection,
   canVerify,
+  clearGhostHistory,
   computeGhost,
   consumeCommandKeys,
   cursorRow,
@@ -481,6 +585,7 @@ Object.assign(hub, {
   hideAllGhosts,
   hideGhost,
   inlineSuggestOn,
+  isQuickGhostSession,
   judgeCommand,
   lineHooks,
   lineOf,

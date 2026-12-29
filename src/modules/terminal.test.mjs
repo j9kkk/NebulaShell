@@ -123,10 +123,21 @@ async function harness({ renderStatusbar = false, terminal = null, clock = null,
     '@xterm/addon-image': { ImageAddon: Addon },
     'src/modules/theme.js': { ...theme, termTheme: (k) => theme.termTheme(k, state), applyTheme: (k) => theme.applyTheme(k, state) },
   };
+  const windowListeners = new Map();
   const globals = {
     state, crypto: globalThis.crypto, console,
     Terminal: terminal || Terminal, FitAddon: Addon, SearchAddon: Addon, WebLinksAddon: Addon, WebglAddon: Addon, ImageAddon: Addon,
-    window: { addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, innerWidth: 1300, innerHeight: 800 },
+    window: {
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
+      dispatchEvent(ev) {
+        for (const fn of windowListeners.get(ev?.type) || []) fn(ev);
+      },
+      innerWidth: 1300, innerHeight: 800,
+    },
     document: {
       body: { classList: { add() {}, remove() {}, toggle() {} }, appendChild() {}, querySelector: () => null },
       documentElement: {}, dispatchEvent() {}, addEventListener() {}, querySelector: () => null, createElement: paneElement,
@@ -173,6 +184,13 @@ async function harness({ renderStatusbar = false, terminal = null, clock = null,
     runSessionConnection: statusNs.runSessionConnection,
     consumeCommandKeys: inlineNs.consumeCommandKeys,
     setAltScreen: inlineNs.setAltScreen,
+    ghostHistory: inlineNs.ghostHistory,
+    quickGhostHistory: inlineNs.quickGhostHistory,
+    ghostHistoryOf: inlineNs.ghostHistoryOf,
+    rememberGhostHistory: inlineNs.rememberGhostHistory,
+    clearGhostHistory: inlineNs.clearGhostHistory,
+    GHOST_HOST_CACHE_LIMIT: inlineNs.GHOST_HOST_CACHE_LIMIT,
+    dispatchWindowEvent: (ev) => globals.window.dispatchEvent(ev),
   };
   function addSession(host = { id: 'host-a', host: 'example.invalid', username: 'root', port: 22 }) {
     const s = {
@@ -1631,6 +1649,223 @@ test('Ghost:刚执行的命令立即进缓存(不等 30s TTL,不重新拉历史)
   await settle();
   assert.equal(ghostText(s), 'atus --short');
   assert.equal(historyCalls(), 1, '命中本机缓存,不该再拉一次 history:list');
+});
+
+test('Ghost:快速连接使用会话级缓存，循环打开/关闭 1,000 次（含在途 resolve/reject）不泄漏到全局 Map', async () => {
+  const h = await harness();
+  const settle = () => new Promise(setImmediate);
+
+  // 1) 活跃快速连接会话：验证三种 quick 形态（connection.kind、quick-* 前缀、host.quick）都走会话级缓存
+  let fetchCount = 0;
+  h.setAPI(async (name) => {
+    if (name === 'history:list') {
+      fetchCount += 1;
+      return [{ cmd: 'uname -a', at: 1 }];
+    }
+    return {};
+  });
+  const activeQuickVariants = [
+    { sessionId: 'q-conn', host: { id: 'ephemeral-no-prefix', username: 'root', host: '10.0.0.1' }, connection: { kind: 'quick' } },
+    { sessionId: 'q-prefix', host: { id: 'quick-' + crypto.randomUUID(), username: 'root', host: '10.0.0.2' } },
+    { sessionId: 'q-flag', host: { id: 'temp-flag', quick: true, username: 'root', host: '10.0.0.3' } },
+  ];
+  for (const qs of activeQuickVariants) {
+    h.state.sessions.set(qs.sessionId, qs);
+    assert.equal(h.ghostHistoryOf(qs).length, 0);
+    await settle();
+    assert.equal(h.ghostHistory.size, 0, '快速连接绝不能写入全局 ghostHistory');
+    assert.equal(h.quickGhostHistory.has(qs), true, '快速连接写入会话级 WeakMap 缓存');
+    assert.equal(h.ghostHistoryOf(qs)[0].cmd, 'uname -a');
+    // rememberGhostHistory 也只更新会话级缓存，不污染全局 ghostHistory
+    h.rememberGhostHistory(qs, 'uptime -p');
+    assert.equal(h.ghostHistory.size, 0);
+    assert.equal(h.ghostHistoryOf(qs)[0].cmd, 'uptime -p');
+    h.state.sessions.delete(qs.sessionId);
+  }
+  assert.equal(fetchCount, activeQuickVariants.length);
+
+  // 2) 循环 1,000 次快速连接会话：发起 history:list 后立即关闭，覆盖 resolve（500 次）与 reject（500 次）
+  const pending = [];
+  h.setAPI((name) => {
+    if (name !== 'history:list') return Promise.resolve({});
+    return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  });
+  const closedSessions = [];
+  for (let i = 0; i < 1000; i++) {
+    const qs = i % 2 === 0
+      ? { sessionId: `quick-loop-${i}`, host: { id: 'quick-' + crypto.randomUUID(), username: 'u', host: 'h' } }
+      : { sessionId: `quick-loop-${i}`, host: { id: `ephemeral-${i}`, username: 'u', host: 'h' }, connection: { kind: 'quick' } };
+    h.state.sessions.set(qs.sessionId, qs);
+    h.ghostHistoryOf(qs);
+    h.state.sessions.delete(qs.sessionId);
+    closedSessions.push(qs);
+  }
+  assert.equal(pending.length, 1000);
+  for (let i = 0; i < 1000; i++) {
+    if (i < 500) pending[i].resolve([{ cmd: `cmd-${i}`, at: i }]);
+    else pending[i].reject(new Error(`fail-${i}`));
+  }
+  await settle();
+  assert.equal(h.state.sessions.size, 0);
+  assert.equal(h.ghostHistory.size, 0, '1,000 次快速连接关闭后全局 ghostHistory 必须保持 0 键');
+  for (const qs of closedSessions) {
+    assert.equal(h.quickGhostHistory.has(qs), false, '在途关闭的快速连接不得在 resolve/reject 后回填会话缓存');
+    assert.equal(qs.ghostFetching, false, 'finally 必须清理 ghostFetching');
+  }
+
+  // 3) 普通主机在途关闭时（resolve 与 reject）同样不得回填全局缓存
+  for (const shouldReject of [false, true]) {
+    let settleReq;
+    h.setAPI((name) => name === 'history:list'
+      ? new Promise((resolve, reject) => { settleReq = () => shouldReject ? reject(new Error('closed')) : resolve([{ cmd: 'late', at: 1 }]); })
+      : Promise.resolve({}));
+    const s = h.addSession({ id: `saved-closed-${shouldReject}`, host: 'example.invalid', username: 'root', port: 22 });
+    h.ghostHistoryOf(s);
+    h.state.sessions.delete(s.sessionId);
+    settleReq();
+    await settle();
+    assert.equal(h.ghostHistory.size, 0, '已关闭的普通会话迟到响应不得回填缓存');
+    assert.equal(s.ghostFetching, false);
+  }
+});
+
+test('Ghost:并发清空历史阻断在途请求回填（resolve/reject），且后续查询与重叠重拉均干净生效', async () => {
+  const settle = () => new Promise(setImmediate);
+
+  // 1) 普通主机与快速连接：在途期间清空历史（直接调用与 nb:history-changed 事件），resolve/reject 均不回填
+  for (const isQuick of [false, true]) {
+    for (const shouldReject of [false, true]) {
+      const h = await harness();
+      const pending = [];
+      h.setAPI((name) => {
+        if (name !== 'history:list') return Promise.resolve({});
+        return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      });
+      const host = isQuick
+        ? { id: 'quick-' + crypto.randomUUID(), quick: true, host: 'q.invalid', username: 'root', port: 22 }
+        : { id: 'host-clear', host: 'example.invalid', username: 'root', port: 22 };
+      const s = h.addSession(host);
+      s.status = 'connected';
+
+      // 发起第 1 次请求（v0）
+      assert.equal(h.ghostHistoryOf(s).length, 0);
+      assert.equal(pending.length, 1);
+      assert.equal(s.ghostFetching, true);
+
+      // 在途期间清空历史
+      if (shouldReject) h.dispatchWindowEvent({ type: 'nb:history-changed' });
+      else h.clearGhostHistory();
+      assert.equal(s.ghostFetching, false, '清空历史后立即释放拉取锁，允许下一次查询重拉');
+
+      // 第 1 次过期请求落地（resolve 或 reject）
+      if (shouldReject) pending[0].reject(new Error('stale-failure'));
+      else pending[0].resolve([{ cmd: 'stale-before-clear', at: 1 }]);
+      await settle();
+
+      assert.equal(h.ghostHistory.size, 0, '过期回包不得回填全局缓存');
+      assert.equal(h.quickGhostHistory.has(s), false, '过期回包不得回填快速连接缓存');
+      assert.equal(pending.length, 1, '过期回包不得触发多余重拉');
+
+      // 下一次查询发起全新请求（v1）并正常落库
+      assert.equal(h.ghostHistoryOf(s).length, 0);
+      assert.equal(pending.length, 2);
+      pending[1].resolve([{ cmd: 'fresh-after-clear', at: 2 }]);
+      await settle();
+
+      assert.equal(s.ghostFetching, false);
+      const list = h.ghostHistoryOf(s);
+      assert.deepEqual(Array.from(list, (it) => it.cmd), ['fresh-after-clear']);
+      assert.equal(h.ghostHistory.size, isQuick ? 0 : 1);
+      assert.equal(h.quickGhostHistory.has(s), isQuick);
+    }
+  }
+
+  // 2) 清空后尚未等旧请求结束就立刻发起新查询：旧请求迟到不得覆盖新缓存或错清 s.ghostFetching
+  const h = await harness();
+  const pending = [];
+  h.setAPI((name) => name === 'history:list'
+    ? new Promise((resolve, reject) => pending.push({ resolve, reject }))
+    : Promise.resolve({}));
+  const s = h.addSession({ id: 'host-overlap', host: 'example.invalid', username: 'root', port: 22 });
+  h.ghostHistoryOf(s);
+  assert.equal(pending.length, 1);
+
+  h.clearGhostHistory();
+  // 在请求 #1 仍在途时发起请求 #2
+  h.ghostHistoryOf(s);
+  assert.equal(pending.length, 2);
+  assert.equal(s.ghostFetching, true);
+
+  // 旧请求 #1 先落地：不得写入旧数据，也不得把请求 #2 的 ghostFetching 清掉
+  pending[0].resolve([{ cmd: 'old-v0', at: 1 }]);
+  await settle();
+  assert.equal(h.ghostHistory.size, 0);
+  assert.equal(s.ghostFetching, true, '旧请求 finally 不得清除新请求的 ghostFetching');
+
+  // 新请求 #2 落地：正常写入并释放状态
+  pending[1].resolve([{ cmd: 'new-v1', at: 2 }]);
+  await settle();
+  assert.equal(s.ghostFetching, false);
+  assert.deepEqual(Array.from(h.ghostHistoryOf(s), (it) => it.cmd), ['new-v1']);
+});
+
+test('Ghost:普通主机多标签共享缓存、rememberGhostHistory 跨标签传播，且 LRU 超容淘汰最久未用键', async () => {
+  const h = await harness();
+  const settle = () => new Promise(setImmediate);
+  let historyCalls = 0;
+  h.setAPI(async (name, payload) => {
+    if (name === 'history:list') {
+      historyCalls += 1;
+      return [{ cmd: `seed-${payload.hostId}`, at: 1 }];
+    }
+    return {};
+  });
+
+  // 1) 同主机多标签共享缓存与前插传播
+  const hostShared = { id: 'host-shared', host: 'shared.invalid', username: 'dev', port: 22 };
+  const tab1 = h.addSession(hostShared);
+  const tab2 = h.addSession(hostShared);
+  h.ghostHistoryOf(tab1);
+  await settle();
+  assert.equal(historyCalls, 1);
+  assert.deepEqual(Array.from(h.ghostHistoryOf(tab2), (it) => it.cmd), ['seed-host-shared']);
+  assert.equal(historyCalls, 1, '同主机第二标签直接命中共享缓存，不重复拉取');
+
+  h.rememberGhostHistory(tab1, 'kubectl get pods');
+  assert.deepEqual(Array.from(h.ghostHistoryOf(tab2), (it) => it.cmd), ['kubectl get pods', 'seed-host-shared']);
+  assert.equal(historyCalls, 1);
+
+  // 2) 有界 LRU：填满 GHOST_HOST_CACHE_LIMIT 后，读命中与写更新均刷新最近使用顺序并淘汰最旧键
+  h.clearGhostHistory();
+  const limit = h.GHOST_HOST_CACHE_LIMIT;
+  assert.ok(limit > 0 && Number.isInteger(limit));
+  const sessions = [];
+  for (let i = 0; i < limit; i++) {
+    const s = h.addSession({ id: `lru-host-${i}`, host: `h${i}.invalid`, username: 'root', port: 22 });
+    sessions.push(s);
+    h.ghostHistoryOf(s);
+  }
+  await settle();
+  assert.equal(h.ghostHistory.size, limit);
+
+  // 读刷新 lru-host-0，写刷新 lru-host-2 → 最久未用依次变为 lru-host-1、lru-host-3
+  assert.equal(h.ghostHistoryOf(sessions[0])[0].cmd, 'seed-lru-host-0');
+  h.rememberGhostHistory(sessions[2], 'echo touched');
+
+  // 新增两个普通主机触发淘汰
+  const extra1 = h.addSession({ id: 'lru-host-extra-1', host: 'e1.invalid', username: 'root', port: 22 });
+  const extra2 = h.addSession({ id: 'lru-host-extra-2', host: 'e2.invalid', username: 'root', port: 22 });
+  h.ghostHistoryOf(extra1);
+  h.ghostHistoryOf(extra2);
+  await settle();
+
+  assert.equal(h.ghostHistory.size, limit, '全局普通主机缓存不得超过 LRU 容量上限');
+  assert.equal(h.ghostHistory.has('lru-host-0'), true, '读命中应刷新 LRU 顺序，不被淘汰');
+  assert.equal(h.ghostHistory.has('lru-host-2'), true, 'rememberGhostHistory 应刷新 LRU 顺序，不被淘汰');
+  assert.equal(h.ghostHistory.has('lru-host-1'), false, '最久未用的 lru-host-1 应被淘汰');
+  assert.equal(h.ghostHistory.has('lru-host-3'), false, '次久未用的 lru-host-3 应被淘汰');
+  assert.equal(h.ghostHistory.has('lru-host-extra-1'), true);
+  assert.equal(h.ghostHistory.has('lru-host-extra-2'), true);
 });
 
 /* ---------------- 纯文件分屏保活 / 真断链重连 ---------------- */
