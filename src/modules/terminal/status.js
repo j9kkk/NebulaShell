@@ -432,6 +432,7 @@ export async function disconnectSession(sessionId) {
     s.connectionEpoch = (s.connectionEpoch || 0) + 1;
     s.manualDisconnect = true;
     s.status = 'disconnected';
+    state.metrics?.delete?.(sessionId);
     resetSessionWriteQueue(s);
     hub.hideGhost(s);
     // 后端断连不发 ssh:status(事件只覆盖网络侧断开),这里直接同步文件分屏状态。
@@ -464,6 +465,7 @@ export function writeSessionInput(sessionId, data) {
 export async function runSessionConnection(s, automatic = false) {
   if (state.sessions.get(s.sessionId) !== s) return false;
   const epoch = s.connectionEpoch = (s.connectionEpoch || 0) + 1;
+  state.metrics?.delete?.(s.sessionId);
   resetSessionWriteQueue(s);
   hub.resetCommandCapture(s);
   s.manualDisconnect = false;
@@ -482,8 +484,8 @@ export async function runSessionConnection(s, automatic = false) {
   try {
     const descriptor = s.connection;
     const result = await api(descriptor.kind === 'quick' ? 'ssh:connectQuick' : 'ssh:connect', descriptor.kind === 'quick'
-      ? { host: descriptor.host, sessionId: s.sessionId }
-      : { hostId: descriptor.hostId, sessionId: s.sessionId });
+      ? { host: descriptor.host, sessionId: s.sessionId, connectionEpoch: epoch }
+      : { hostId: descriptor.hostId, sessionId: s.sessionId, connectionEpoch: epoch });
     if (state.sessions.get(s.sessionId) !== s || s.connectionEpoch !== epoch || s.manualDisconnect) return false;
     if (result?.cancelled) {
       s.status = 'disconnected';

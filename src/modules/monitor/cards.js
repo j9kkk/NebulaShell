@@ -86,12 +86,18 @@ function l1CardAxis(series, spec, nowTs) {
   // 与 buildTimeAlignedSeries 同口径:只认窗口内 [now - windowMs, now] 的采样时刻。
   // 环形桶容量可能按桶宽把更早的旧点也留着,不过滤会让轴标的起/终与曲线脱节。
   const windowStart = nowTs - spec.windowMs;
-  const ts = (series.ts || []).filter((t) => Number.isFinite(t) && t >= windowStart);
-  if (!ts.length) {
+  const ts = Array.isArray(series.ts) ? series.ts : [];
+  let startTs = null;
+  let endTs = null;
+  for (let i = 0; i < ts.length; i++) {
+    const t = ts[i];
+    if (!Number.isFinite(t) || t < windowStart) continue;
+    if (startTs == null) startTs = t;
+    endTs = t;
+  }
+  if (startTs == null) {
     return `<div class="mon-card-axis"><span class="mon-card-axis-start">等待采样…</span><span class="mon-card-axis-end">${spec.grainLabel}</span></div>`;
   }
-  const startTs = ts[0];
-  const endTs = ts[ts.length - 1];
   const spanMs = nowTs - startTs;
   const sparse = spanMs < spec.windowMs * 0.9;
   const left = sparse ? `已采 ${fmtSpanShort(spanMs)} · ${fmtTimeHM(startTs)}` : fmtTimeHM(startTs);

@@ -1962,3 +1962,276 @@ test('AC3 R1 L2 悬停后切 AI 页/收起面板再采样,切回监控页不复�
   assert.equal(dot.dataset.visible, 'false');
   assert.equal(tt.getAttribute('aria-hidden'), 'true');
 });
+
+// ---------------------------------------------------------------- P2 监控读写零整桶复制 & 迟到监控事件守卫回归
+
+function measureSliceCalls(vmArray, fn) {
+  const protos = new Set([Array.prototype]);
+  const vmProto = vmArray ? Object.getPrototypeOf(vmArray) : null;
+  if (vmProto && typeof vmProto.slice === 'function') protos.add(vmProto);
+  const originals = new Map();
+  let count = 0;
+  let slots = 0;
+  for (const proto of protos) {
+    const orig = proto.slice;
+    originals.set(proto, orig);
+    proto.slice = function (...args) {
+      count += 1;
+      slots += this.length;
+      return orig.apply(this, args);
+    };
+  }
+  try {
+    fn();
+  } finally {
+    for (const [proto, orig] of originals) proto.slice = orig;
+  }
+  return { count, slots };
+}
+
+test('P2 重复采样写 + 读零整桶 slice 复制(对比基线 36 次 / 35,136 槽)', async () => {
+  const { mod, state } = await createMonitorModule();
+  const sample = { ts: BASE, cpuPct: 12, memPct: 34, rxBps: 100, txBps: 200, memUsedMB: 1024, memTotalMB: 4096 };
+  mod.recordSessionMetrics('sess-1', sample);
+  const key = mod.historyKeyOf('sess-1');
+  const hist = state.metricHistory.get(key);
+  for (const spec of Object.values(mod.MONITOR_RANGES)) {
+    const series = hist[spec.bucketKey];
+    for (const column of Object.values(series)) {
+      if (Array.isArray(column)) column.length = spec.maxPts;
+    }
+  }
+
+  // 与 reports/resource-audit/probes.mjs 同口径:满容量桶下重复写 + 读必须 0 次 slice
+  const dupAndRead = measureSliceCalls(hist.raw3s.cpu, () => {
+    mod.recordSessionMetrics('sess-1', sample);
+    mod.hostHistoryFor('sess-1');
+  });
+  assert.equal(dupAndRead.count, 0, '重复采样写 + 读不得触发整桶 slice 复制');
+  assert.equal(dupAndRead.slots, 0, '重复采样写 + 读逻辑复制槽数必须为 0');
+
+  // 新采样原地写入规范桶:同样 0 次整桶 slice,且三档维持 maxPts 上限
+  const freshWrite = measureSliceCalls(hist.raw3s.cpu, () => {
+    mod.recordSessionMetrics('sess-1', { ...sample, ts: BASE + 3000, cpuPct: 25 });
+    mod.hostHistoryFor('sess-1');
+  });
+  assert.equal(freshWrite.count, 0, '规范桶原地写入与只读访问不得触发整桶 slice');
+  assert.equal(hist.raw3s.cpu.length, mod.MONITOR_RANGES['1h'].maxPts);
+  assert.equal(hist.raw3s.cpu[hist.raw3s.cpu.length - 1], 25);
+
+  // snapshotSeriesForRange 仅复制请求的单一展示档(6 列),绝不跨三档复制 18 列
+  const snapStats = measureSliceCalls(hist.raw3s.cpu, () => {
+    const snap = mod.snapshotSeriesForRange(hist, '1d');
+    assert.equal(snap.cpu.length, mod.MONITOR_RANGES['1d'].maxPts);
+    snap.cpu.push(999);
+    assert.equal(hist.bucket5m.cpu.length, mod.MONITOR_RANGES['1d'].maxPts, '快照隔离:改快照不影响规范桶');
+  });
+  assert.equal(snapStats.count, 6, '按需快照只复制目标档位 6 列而非全量 18 列');
+  assert.equal(snapStats.slots, mod.MONITOR_RANGES['1d'].maxPts * 6, '按需快照仅复制目标档槽位');
+});
+
+test('P2 旧格式(裸数组 / 扁平对象 / 不齐列)仅首次归一化一次,缺失键读不污染 Map', async () => {
+  const { mod, state } = await createMonitorModule();
+
+  // 缺失键:hostHistoryFor 返回空壳且不写回 Map
+  state.metricHistory.clear();
+  const missing = mod.hostHistoryFor('no-such-session');
+  assert.equal(state.metricHistory.size, 0, '读不存在的会话历史不得改写 metricHistory');
+  assert.deepEqual([...missing.raw3s.cpu], []);
+
+  // 1) 裸数组旧格式:首次读取就地归一化,后续读写零 slice
+  state.metricHistory.set('legacy-arr', [15, 25, 35]);
+  const firstRead = mod.hostHistoryFor('legacy-arr');
+  assert.deepEqual([...firstRead.raw3s.cpu], [15, 25, 35]);
+  assert.deepEqual([...firstRead.raw3s.ts], [null, null, null]);
+  assert.equal(state.metricHistory.get('legacy-arr'), firstRead, '规范对象已原地回写 Map');
+
+  const secondRead = measureSliceCalls(firstRead.raw3s.cpu, () => {
+    const again = mod.hostHistoryFor('legacy-arr');
+    assert.equal(again, firstRead);
+  });
+  assert.equal(secondRead.count, 0, '旧格式归一化后再次读取零 slice');
+
+  // 2) 扁平旧对象:首次写入就地归一化,重复写与后续读零 slice
+  state.metricHistory.set('legacy-obj', { cpu: [10, 20], mem: [50] });
+  const m = { cpuPct: 30, memPct: 60, rxBps: 100, txBps: 200, ts: BASE };
+  mod.recordSessionMetrics('legacy-obj', m);
+  const normObj = state.metricHistory.get('legacy-obj');
+  assert.deepEqual([...normObj.raw3s.cpu], [10, 20, 30]);
+  assert.deepEqual([...normObj.raw3s.mem], [null, 50, 60]);
+  assert.deepEqual([...normObj.raw3s.ts], [null, null, BASE]);
+
+  const afterObj = measureSliceCalls(normObj.raw3s.cpu, () => {
+    mod.recordSessionMetrics('legacy-obj', m);
+    mod.hostHistoryFor('legacy-obj');
+  });
+  assert.equal(afterObj.count, 0, '旧扁平对象归一化后重复写 + 读零 slice');
+});
+
+test('P2 入口 ssh:metrics 拒绝已关闭/断开/旧代次会话,同 ID 重连不丢新代首帧', async () => {
+  const { mod: monMod, state } = await createMonitorModule();
+  const ipcHandlers = new Map();
+  const barCalls = [];
+  let drawerTimers = 0;
+  const noopEl = new Element();
+
+  const ipcMod = await loadModule('src/modules/entry/ipc-listeners.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: () => noopEl,
+        api: async () => null,
+        bindMenuButton: () => {},
+        copyText: async () => true,
+        hasOpenModal: () => false,
+        state,
+        toast: () => {},
+      },
+      'src/modules/interaction.js': { isDocumentSelectAll: () => false, isEditableTarget: () => false },
+      'src/modules/commands.js': { executeCommand: async () => false },
+      'src/modules/terminal.js': {
+        activateSessionById: () => {}, activateTab: () => {}, bindSelectionExplain: () => {},
+        closeTermSearch: () => {}, enqueueSshData: () => {}, flushSshData: () => {},
+        handleSessionStatus: (p) => {
+          const s = state.sessions.get(p.sessionId);
+          if (!s || s.manualDisconnect) return false;
+          s.status = p.state;
+          return true;
+        },
+        openLogFolder: () => {}, toggleSessionRecord: () => {},
+        updateStatusbar: () => {}, updateTab: () => {},
+      },
+      'src/modules/ai.js': {
+        aiFinishHolder: () => {}, aiMarkNewContent: () => {}, aiSealThinking: () => {},
+        aiShowThinking: () => {}, aiStickScroll: () => {}, aiTouchRequest: () => {},
+        appendToThreadView: () => {}, clearBubbleState: () => {}, closeAiDrawer: () => {},
+        cycleAiReasoningEffort: () => {}, findRequestHolder: () => null, flushThinking: () => {},
+        markBubbleStreaming: () => {}, newAiThread: () => {}, openDrawerMoreMenu: () => {},
+        openDrawerFilterMenu: () => {}, renderAiDrawer: () => {}, requestBatchDelete: () => {},
+        scheduleDrawerSearch: () => {}, setAiBody: () => {}, setAiDrawerFilter: () => {},
+        setBatchMode: () => {}, activeAiThread: () => null, toggleAiDrawer: () => {},
+      },
+      'src/modules/ai-reference.js': { referenceMetricsForHost: () => {} },
+      'src/modules/ai-agent-ui.js': { routeToolOutput: () => {} },
+      'src/modules/ai-agent-run.js': { redrawTargetMenu: () => {}, refreshAgentHostBar: () => {} },
+      'src/modules/ai-links.js': {
+        clearThreadLinks: () => {}, handleLinkSessionStatus: () => false,
+        setLinkLatency: () => {}, setLinksChangeHandler: () => {},
+      },
+      'src/modules/monitor.js': {
+        ...monMod,
+        renderMonitorBar: () => { barCalls.push(state.activeId); },
+        renderMonitorDrawer: () => {},
+      },
+      'src/modules/sftp.js': {
+        focusedFilePane: () => null, routeProgress: () => {},
+        selectAllEntries: () => {}, syncFilePanesForSession: () => {},
+      },
+      'src/modules/right-panel.js': { rightTabShown: () => true, toggleRightTab: () => {} },
+      'src/modules/keymap.js': { appShortcutOf: () => null, digitOf: () => 0, matchAction: () => false },
+      'src/modules/entry/command-registry.js': { sessionMoreItems: () => [], confirmAppClose: () => {} },
+      'src/shared/ime.js': { isImeKeydown: () => false },
+    },
+    globals: {
+      window: {
+        nebula: {
+          on: (ch, fn) => {
+            if (!ipcHandlers.has(ch)) ipcHandlers.set(ch, []);
+            ipcHandlers.get(ch).push(fn);
+          },
+        },
+        addEventListener: () => {},
+      },
+      document: {
+        addEventListener: () => {},
+        createElement: () => new Element(),
+      },
+      setTimeout: () => { drawerTimers += 1; return drawerTimers; },
+      clearTimeout: () => {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      Date: FakeDate,
+    },
+  });
+  ipcMod.bindIpcListeners();
+  const emit = (ch, payload) => { for (const fn of ipcHandlers.get(ch) || []) fn(payload); };
+
+  // 1) 关闭会话后迟到的 ssh:metrics 绝不能重建 state.metrics 或 state.metricHistory
+  state.sessions.clear();
+  state.metrics.clear();
+  state.metricHistory.clear();
+  const host = hostOf('h-late', 'late-01', '10.0.9.1');
+  const s1 = { sessionId: 's-late', status: 'connected', connectionEpoch: 1, manualDisconnect: false, host };
+  state.sessions.set('s-late', s1);
+  state.activeId = 's-late';
+
+  emit('ssh:metrics', { sessionId: 's-late', connectionEpoch: 1, cpuPct: 22, memPct: 33, ts: BASE });
+  assert.equal(state.metrics.size, 1);
+  assert.equal(state.metricHistory.size, 1);
+
+  // 模拟 closeSessionNow:清 metrics、dropSessionMetrics、从 sessions 移除
+  state.metrics.delete('s-late');
+  monMod.dropSessionMetrics('s-late');
+  state.sessions.delete('s-late');
+  assert.equal(state.metrics.size, 0);
+  assert.equal(state.metricHistory.size, 0);
+
+  // 迟到事件(带/不带 connectionEpoch)均不得重建记录
+  emit('ssh:metrics', { sessionId: 's-late', connectionEpoch: 1, cpuPct: 88, ts: BASE + 3000 });
+  emit('ssh:metrics', { sessionId: 's-late', cpuPct: 99, ts: BASE + 6000 });
+  assert.equal(state.metrics.size, 0, '已关闭会话的迟到指标不得写回 state.metrics');
+  assert.equal(state.metricHistory.size, 0, '已关闭会话的迟到指标不得重建 state.metricHistory');
+
+  // 直接调用 recordSessionMetrics 时，带 connectionEpoch 的关闭会话同样被拒
+  assert.equal(monMod.recordSessionMetrics('s-late', { sessionId: 's-late', connectionEpoch: 1, cpuPct: 77 }), null);
+  assert.equal(state.metricHistory.size, 0);
+
+  // 2) 同 ID 重连:旧代次迟到事件被拒,新代首帧(即便在 connecting 态或刚 connected 未 resolve 时)立即放行不丢
+  const s2 = { sessionId: 's-reconn', status: 'connected', connectionEpoch: 1, manualDisconnect: false, host: hostOf('h-r', 'reconn-01', '10.0.9.2') };
+  state.sessions.set('s-reconn', s2);
+  state.activeId = 's-reconn';
+  const rKey = monMod.historyKeyOf('s-reconn');
+
+  emit('ssh:metrics', { sessionId: 's-reconn', connectionEpoch: 1, cpuPct: 15, memPct: 40, ts: BASE });
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15]);
+
+  // 断连:旧代次迟到事件被拒
+  emit('ssh:status', { sessionId: 's-reconn', state: 'disconnected' });
+  assert.equal(state.metrics.has('s-reconn'), false);
+  emit('ssh:metrics', { sessionId: 's-reconn', connectionEpoch: 1, cpuPct: 95, ts: BASE + 3000 });
+  assert.equal(state.metrics.has('s-reconn'), false, '断开态不得接收迟到指标');
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15], '断开态迟到指标不得污染历史');
+
+  // 同 ID 重连进入 connecting(新代 connectionEpoch = 3)
+  s2.connectionEpoch = 3;
+  s2.status = 'connecting';
+  s2.manualDisconnect = false;
+  // 旧代次 connectionEpoch=1 迟到事件被拒,无代次旧事件在 connecting 态也被拒
+  emit('ssh:metrics', { sessionId: 's-reconn', connectionEpoch: 1, cpuPct: 91, ts: BASE + 6000 });
+  emit('ssh:metrics', { sessionId: 's-reconn', cpuPct: 92, ts: BASE + 6000 });
+  assert.equal(state.metrics.has('s-reconn'), false);
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15]);
+
+  // 新代首帧(connectionEpoch = 3)即使略早于 ssh:status(connected) 到达也必须接收不丢
+  const firstNewFrame = { sessionId: 's-reconn', connectionEpoch: 3, cpuPct: 28, memPct: 42, ts: BASE + 9000 };
+  emit('ssh:metrics', firstNewFrame);
+  assert.equal(state.metrics.get('s-reconn'), firstNewFrame, '新代首帧必须立即接收不丢');
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15, 28]);
+
+  // ssh:status(connected) 落地后,旧代(1)依然被拒,新代(3)继续接收
+  emit('ssh:status', { sessionId: 's-reconn', state: 'connected' });
+  emit('ssh:metrics', { sessionId: 's-reconn', connectionEpoch: 1, cpuPct: 99, ts: BASE + 12000 });
+  assert.equal(state.metrics.get('s-reconn'), firstNewFrame, 'connected 后旧代迟到事件仍被拒');
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15, 28]);
+
+  const secondNewFrame = { sessionId: 's-reconn', connectionEpoch: 3, cpuPct: 31, memPct: 43, ts: BASE + 15000 };
+  emit('ssh:metrics', secondNewFrame);
+  assert.equal(state.metrics.get('s-reconn'), secondNewFrame);
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15, 28, 31]);
+
+  // 手动断开后即使事件带当前代次也拒绝
+  s2.manualDisconnect = true;
+  s2.status = 'disconnected';
+  state.metrics.delete('s-reconn');
+  emit('ssh:metrics', { sessionId: 's-reconn', connectionEpoch: 3, cpuPct: 77, ts: BASE + 18000 });
+  assert.equal(state.metrics.has('s-reconn'), false);
+  assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15, 28, 31]);
+});

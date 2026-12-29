@@ -101,11 +101,35 @@ export function currentMonitorRange() { return monitorRangeSpec(state.monitorRan
 // 一条时序的列:值 / 时间戳 / 内存当帧读数,六列必须等长推进,否则悬停吸附
 // 会拿 A 帧的时间配 B 帧的取值。
 const SERIES_KEYS = ['cpu', 'mem', 'rx', 'tx', 'ts', 'memUsedMB'];
+// 已归一化的规范三层历史集合:避免每次读写反复整桶 slice 复制。
+const canonicalHistories = new WeakSet();
 export function emptyMetricSeries() { return { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] }; }
 function emptyHostHistory() {
-  return { memTotalMB: null, raw3s: emptyMetricSeries(), bucket30s: emptyMetricSeries(), bucket5m: emptyMetricSeries() };
+  const host = { memTotalMB: null, raw3s: emptyMetricSeries(), bucket30s: emptyMetricSeries(), bucket5m: emptyMetricSeries() };
+  canonicalHistories.add(host);
+  return host;
 }
 export function isHostHistory(v) { return !!v && !Array.isArray(v) && !!(v.raw3s || v.bucket30s || v.bucket5m); }
+
+function isCanonicalSeries(series) {
+  if (!series || typeof series !== 'object' || Array.isArray(series)) return false;
+  const cpu = series.cpu;
+  if (!Array.isArray(cpu)) return false;
+  const n = cpu.length;
+  for (let i = 1; i < SERIES_KEYS.length; i++) {
+    const col = series[SERIES_KEYS[i]];
+    if (!Array.isArray(col) || col.length !== n) return false;
+  }
+  return true;
+}
+
+function isCanonicalHostHistory(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  if (!('memTotalMB' in raw) || raw.memTotalMB === undefined) return false;
+  return isCanonicalSeries(raw.raw3s)
+    && isCanonicalSeries(raw.bucket30s)
+    && isCanonicalSeries(raw.bucket5m);
+}
 
 /// 主机级三层桶的 sessionId → hostKey 映射:会话关闭后仍要能定位它写过的那份历史。
 const sessionHostKeys = new Map();
@@ -148,12 +172,14 @@ function normalizeSeries(raw) {
 }
 function normalizeHostHistory(raw) {
   if (isHostHistory(raw)) {
-    return {
+    const host = {
       memTotalMB: raw.memTotalMB ?? null,
       raw3s: normalizeSeries(raw.raw3s),
       bucket30s: normalizeSeries(raw.bucket30s),
       bucket5m: normalizeSeries(raw.bucket5m),
     };
+    canonicalHistories.add(host);
+    return host;
   }
   // 旧值(数组 / 扁平对象)只相当于 3s 直采这一层;另两层留给后续采样补
   const host = emptyHostHistory();
@@ -161,15 +187,41 @@ function normalizeHostHistory(raw) {
   host.memTotalMB = raw && !Array.isArray(raw) ? (raw.memTotalMB ?? null) : null;
   return host;
 }
-/// 只读取该会话所属主机的三层历史(不改写 Map);没有历史时返回空壳。
-export function hostHistoryFor(sessionId) {
-  return normalizeHostHistory(state.metricHistory.get(historyKeyOf(sessionId)));
+/// 首次读取/写入旧格式(裸数组、扁平对象、列长度不齐的桶)时就地归一化并回写 Map;
+/// 已是规范三层历史的对象直接原样返回,零 slice、零整桶复制。
+function ensureCanonicalHostHistory(key, raw) {
+  if (raw === undefined) return emptyHostHistory();
+  if (raw && typeof raw === 'object' && canonicalHistories.has(raw)) return raw;
+  if (isCanonicalHostHistory(raw)) {
+    canonicalHistories.add(raw);
+    return raw;
+  }
+  const host = normalizeHostHistory(raw);
+  if (key && state.metricHistory?.has?.(key)) state.metricHistory.set(key, host);
+  return host;
 }
-/// 当前范围该画哪条时序:卡片与 L2 共用同一份取数逻辑。
+/// 只读取该会话所属主机的三层历史(键不存在时不改写 Map,返回空壳;
+/// 旧格式仅在首次使用时就地归一化一次,后续零复制只读)。
+export function hostHistoryFor(sessionId) {
+  const key = historyKeyOf(sessionId);
+  const raw = state.metricHistory.get(key);
+  if (raw === undefined) return emptyHostHistory();
+  return ensureCanonicalHostHistory(key, raw);
+}
+/// 当前范围该画哪条时序:卡片与 L2 共用同一份只读取数逻辑。
 export function seriesForRange(hist, rangeKey) {
   const spec = monitorRangeSpec(rangeKey);
   if (isHostHistory(hist)) return hist[spec.bucketKey] || emptyMetricSeries();
   return hist || emptyMetricSeries();
+}
+/// 需要快照隔离时仅浅拷贝所请求的单一展示档位(6 列),绝不跨三档复制全部 18 列。
+export function snapshotSeriesForRange(hist, rangeKey) {
+  const src = seriesForRange(hist, rangeKey);
+  const out = emptyMetricSeries();
+  for (const key of SERIES_KEYS) {
+    out[key] = Array.isArray(src[key]) ? src[key].slice() : [];
+  }
+  return out;
 }
 
 /// 把一次采样写进一层:raw3s 逐点直采(保留真实时间戳),30s / 5m 桶内按算术均值
@@ -218,25 +270,56 @@ function appendToSeries(series, sample, spec) {
 // 按对象身份去重,避免同一个采样在曲线上画成两个点。
 const lastRecordedMetric = new Map();
 
+/// 判定一条 ssh:metrics 是否归属当前存活且同代的会话:
+/// - 会话不存在(已关闭)或已手动断开 → 拒绝;
+/// - 事件带 connectionEpoch 且与会话当前 connectionEpoch 不一致 → 拒绝(同 ID 重连旧代迟到事件);
+/// - 会话已断开/报错/退出 → 拒绝;
+/// - 连接中(connecting)仅放行携带当前精确 connectionEpoch 的首帧(防新代首帧早于 ssh:status 到达被误丢)。
+export function canAcceptSessionMetrics(session, m) {
+  if (!session || !m || session.manualDisconnect) return false;
+  const expectedEpoch = session.connectionEpoch;
+  const hasEventEpoch = m.connectionEpoch != null;
+  if (hasEventEpoch && expectedEpoch != null && m.connectionEpoch !== expectedEpoch) return false;
+  if (session.status == null) return true;
+  if (session.status === 'connected') return true;
+  return session.status === 'connecting'
+    && hasEventEpoch
+    && expectedEpoch != null
+    && m.connectionEpoch === expectedEpoch;
+}
+
 /// 把一次采样并入该主机(hostKey)的三层时序(所有会话都要记,不只活动会话)。
+/// 判重前移至归一化/分配之前:重复对象零 slice、零新数组;新采样原地写规范桶。
 export function recordSessionMetrics(sessionId, m) {
   if (!sessionId || !m) return null;
-  const key = historyKeyOf(sessionId);
-  const host = normalizeHostHistory(state.metricHistory.get(key));
-  if (m.memTotalMB != null) host.memTotalMB = m.memTotalMB;
-  if (lastRecordedMetric.get(sessionId) !== m) {
-    lastRecordedMetric.set(sessionId, m);
-    const sample = {
-      ts: Number.isFinite(m.ts) ? m.ts : Date.now(),
-      cpu: m.cpuPct == null ? 0 : m.cpuPct,
-      mem: m.memPct == null ? 0 : m.memPct,
-      rx: m.rxBps == null ? 0 : m.rxBps,
-      tx: m.txBps == null ? 0 : m.txBps,
-      memUsedMB: Number.isFinite(m.memUsedMB) ? m.memUsedMB : null,
-    };
-    for (const spec of Object.values(MONITOR_RANGES)) appendToSeries(host[spec.bucketKey], sample, spec);
+  const session = state.sessions?.get?.(sessionId) || null;
+  if (session) {
+    if (!canAcceptSessionMetrics(session, m)) return null;
+  } else if (m.connectionEpoch != null) {
+    // 带连接代次的真实监控事件在会话不存在时一律拒绝,防止已关闭会话被重建。
+    return null;
   }
-  state.metricHistory.set(key, host);
+  const key = historyKeyOf(sessionId);
+  const existing = state.metricHistory.get(key);
+  if (lastRecordedMetric.get(sessionId) === m) {
+    if (existing === undefined) return emptyMetricSeries();
+    const host = ensureCanonicalHostHistory(key, existing);
+    if (m.memTotalMB != null && host.memTotalMB !== m.memTotalMB) host.memTotalMB = m.memTotalMB;
+    return host.raw3s;
+  }
+  const host = ensureCanonicalHostHistory(key, existing);
+  if (m.memTotalMB != null) host.memTotalMB = m.memTotalMB;
+  lastRecordedMetric.set(sessionId, m);
+  const sample = {
+    ts: Number.isFinite(m.ts) ? m.ts : Date.now(),
+    cpu: m.cpuPct == null ? 0 : m.cpuPct,
+    mem: m.memPct == null ? 0 : m.memPct,
+    rx: m.rxBps == null ? 0 : m.rxBps,
+    tx: m.txBps == null ? 0 : m.txBps,
+    memUsedMB: Number.isFinite(m.memUsedMB) ? m.memUsedMB : null,
+  };
+  for (const spec of Object.values(MONITOR_RANGES)) appendToSeries(host[spec.bucketKey], sample, spec);
+  if (existing !== host) state.metricHistory.set(key, host);
   // 返回值仍是「3s 直采这一条时序」:状态栏 spark 与既有调用方只读 cpu 队列
   return host.raw3s;
 }
@@ -282,11 +365,21 @@ export function monitorDotHosts() {
 export function windowMetaText(hosts, spec, now) {
   let any = false;
   let sparse = false;
+  const windowStart = now - spec.windowMs;
   for (const h of hosts) {
-    const ts = (seriesForRange(h.hist, spec.key).ts || []).filter((t) => Number.isFinite(t) && t >= now - spec.windowMs);
-    if (!ts.length) continue;
+    const ts = seriesForRange(h.hist, spec.key).ts;
+    if (!Array.isArray(ts) || !ts.length) continue;
+    let firstValid = null;
+    for (let i = 0; i < ts.length; i++) {
+      const t = ts[i];
+      if (Number.isFinite(t) && t >= windowStart) {
+        firstValid = t;
+        break;
+      }
+    }
+    if (firstValid == null) continue;
     any = true;
-    if (now - ts[0] < spec.windowMs * 0.9) sparse = true;
+    if (now - firstValid < spec.windowMs * 0.9) sparse = true;
   }
   if (!any) return `${spec.grainLabel} · 等待采样…`;
   return `${spec.grainLabel} · ${sparse ? '不足窗口真实右对齐' : '实时窗口'}`;

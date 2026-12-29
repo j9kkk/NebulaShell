@@ -32,6 +32,8 @@ struct SshConnectRequest {
     session_id: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     kind: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    connection_epoch: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +139,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 host,
                 session_id,
                 req.kind.as_deref(),
+                req.connection_epoch,
                 page,
             )
             .await

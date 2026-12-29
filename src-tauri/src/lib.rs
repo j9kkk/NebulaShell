@@ -590,10 +590,74 @@ async fn nebula_invoke(
     commands::nebula_invoke(app, state, channel, payload, page).await
 }
 
+async fn monitor_epoch_alive(
+    ssh: &ssh::SshService,
+    sid: &str,
+    expected_epoch: Option<u64>,
+) -> bool {
+    let sessions = ssh.sessions.lock().await;
+    match sessions.get(sid) {
+        Some(s) if s.is_transport_alive() => expected_epoch.is_none_or(|e| s.epoch == e),
+        _ => false,
+    }
+}
+
+fn build_metrics_payload(
+    sid: &str,
+    parsed: &serde_json::Value,
+    latency_ms: Option<u64>,
+    session_epoch: Option<u64>,
+    connection_epoch: Option<u64>,
+) -> serde_json::Value {
+    let mut payload = if parsed["supported"] == json!(false) {
+        json!({ "sessionId": sid, "supported": false, "latencyMs": latency_ms })
+    } else {
+        json!({
+            "sessionId": sid,
+            "supported": true,
+            "os": parsed["os"],
+            "cpuPct": parsed["cpuPct"],
+            "memPct": parsed["memPct"],
+            "memUsedMB": parsed["memUsedMB"],
+            "memTotalMB": parsed["memTotalMB"],
+            "rxBps": parsed["rxBps"],
+            "txBps": parsed["txBps"],
+            "diskPct": parsed["diskPct"],
+            "diskUsedGB": parsed["diskUsedGB"],
+            "diskTotalGB": parsed["diskTotalGB"],
+            "diskReadBps": parsed["diskReadBps"],
+            "diskWriteBps": parsed["diskWriteBps"],
+            "drives": parsed["drives"],
+            "latencyMs": latency_ms,
+        })
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(epoch) = session_epoch {
+            obj.insert("epoch".to_string(), json!(epoch));
+        }
+        if let Some(conn_epoch) = connection_epoch {
+            obj.insert("connectionEpoch".to_string(), json!(conn_epoch));
+        }
+    }
+    payload
+}
+
 // 监控任务管理(随连接启停,3s 采样)
 impl AppState {
     pub fn start_monitor<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, session_id: &str)
     where
+        R: 'static,
+    {
+        self.start_monitor_for_session(app, session_id, None, None);
+    }
+
+    pub fn start_monitor_for_session<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        session_id: &str,
+        session_epoch: Option<u64>,
+        connection_epoch: Option<u64>,
+    ) where
         R: 'static,
     {
         // 先回收同 sessionId 的旧任务:tokio 的 JoinHandle drop 只解绑、不取消,
@@ -615,6 +679,9 @@ impl AppState {
             let mut last_probe = std::time::Instant::now();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if !monitor_epoch_alive(&ssh, &sid, session_epoch).await {
+                    break;
+                }
                 // 连接延迟:常驻回显通道上的一次往返 —— 与用户敲命令感知到的
                 // 网络延迟同量级。不能用 exec 计时:每条 exec 都要"开通道 + 等
                 // exec 确认"两次往返,量出来正好是真实延迟的两倍。
@@ -633,10 +700,21 @@ impl AppState {
                 } else {
                     monitor::PROBE
                 };
-                let r = match ssh
-                    .exec_timeout(&sid, probe_cmd, std::time::Duration::from_secs(6))
-                    .await
-                {
+                let r = match match session_epoch {
+                    Some(epoch) => {
+                        ssh.exec_timeout_for_epoch(
+                            &sid,
+                            epoch,
+                            probe_cmd,
+                            std::time::Duration::from_secs(6),
+                        )
+                        .await
+                    }
+                    None => {
+                        ssh.exec_timeout(&sid, probe_cmd, std::time::Duration::from_secs(6))
+                            .await
+                    }
+                } {
                     Ok((_, out)) => out,
                     _ => break,
                 };
@@ -644,16 +722,37 @@ impl AppState {
                 let mut parsed = monitor::parse_proc(&r, prev.as_ref(), interval_sec);
                 if parsed["supported"] == json!(false) && !use_win_probe {
                     // POSIX 探针未识别出 Linux/Darwin，尝试 Windows PowerShell CIM 探针
-                    if let Ok((_, win_out)) = ssh
-                        .exec_timeout(&sid, monitor::WIN_PROBE, std::time::Duration::from_secs(6))
-                        .await
-                    {
+                    let win_res = match session_epoch {
+                        Some(epoch) => {
+                            ssh.exec_timeout_for_epoch(
+                                &sid,
+                                epoch,
+                                monitor::WIN_PROBE,
+                                std::time::Duration::from_secs(6),
+                            )
+                            .await
+                        }
+                        None => {
+                            ssh.exec_timeout(
+                                &sid,
+                                monitor::WIN_PROBE,
+                                std::time::Duration::from_secs(6),
+                            )
+                            .await
+                        }
+                    };
+                    if let Ok((_, win_out)) = win_res {
                         let win_parsed = monitor::parse_proc(&win_out, prev.as_ref(), interval_sec);
                         if win_parsed["supported"] == json!(true) {
                             use_win_probe = true;
                             parsed = win_parsed;
                         }
                     }
+                }
+                // 推送前再核对代次:若本轮探测在途期间会话已断开或同 ID 重连换代,
+                // 绝不把旧代采样推给前端。
+                if !monitor_epoch_alive(&ssh, &sid, session_epoch).await {
+                    break;
                 }
                 if parsed["supported"] == json!(false) {
                     // 非 Linux/Darwin/Windows 主机:资源面板切"不支持"终态,但连接是通的,
@@ -662,7 +761,13 @@ impl AppState {
                     events::emit_evt(
                         &app,
                         "ssh:metrics",
-                        json!({ "sessionId": sid, "supported": false, "latencyMs": latency_ms }),
+                        build_metrics_payload(
+                            &sid,
+                            &parsed,
+                            latency_ms,
+                            session_epoch,
+                            connection_epoch,
+                        ),
                     );
                     continue;
                 }
@@ -670,7 +775,13 @@ impl AppState {
                 events::emit_evt(
                     &app,
                     "ssh:metrics",
-                    json!({ "sessionId": sid, "supported": true, "os": parsed["os"], "cpuPct": parsed["cpuPct"], "memPct": parsed["memPct"], "memUsedMB": parsed["memUsedMB"], "memTotalMB": parsed["memTotalMB"], "rxBps": parsed["rxBps"], "txBps": parsed["txBps"], "diskPct": parsed["diskPct"], "diskUsedGB": parsed["diskUsedGB"], "diskTotalGB": parsed["diskTotalGB"], "diskReadBps": parsed["diskReadBps"], "diskWriteBps": parsed["diskWriteBps"], "drives": parsed["drives"], "latencyMs": latency_ms }),
+                    build_metrics_payload(
+                        &sid,
+                        &parsed,
+                        latency_ms,
+                        session_epoch,
+                        connection_epoch,
+                    ),
                 );
             }
         });
@@ -684,5 +795,48 @@ impl AppState {
         if let Some(h) = self.monitors.lock().unwrap().remove(session_id) {
             h.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod monitor_payload_tests {
+    use super::build_metrics_payload;
+    use serde_json::json;
+
+    #[test]
+    fn metrics_payload_tags_session_and_connection_epochs_when_present() {
+        let supported = json!({
+            "supported": true,
+            "os": "linux",
+            "cpuPct": 12.5,
+            "memPct": 45.0,
+            "memUsedMB": 2048,
+            "memTotalMB": 4096,
+            "rxBps": 1024.0,
+            "txBps": 512.0,
+            "diskPct": 50.0,
+            "diskUsedGB": 50.0,
+            "diskTotalGB": 100.0,
+            "diskReadBps": 0.0,
+            "diskWriteBps": 0.0,
+            "drives": [],
+        });
+        let tagged = build_metrics_payload("s1", &supported, Some(23), Some(101), Some(3));
+        assert_eq!(tagged["sessionId"], json!("s1"));
+        assert_eq!(tagged["supported"], json!(true));
+        assert_eq!(tagged["epoch"], json!(101));
+        assert_eq!(tagged["connectionEpoch"], json!(3));
+        assert_eq!(tagged["latencyMs"], json!(23));
+
+        let unsupported = json!({ "supported": false });
+        let tagged_unsup = build_metrics_payload("s1", &unsupported, Some(40), Some(102), Some(5));
+        assert_eq!(tagged_unsup["supported"], json!(false));
+        assert_eq!(tagged_unsup["epoch"], json!(102));
+        assert_eq!(tagged_unsup["connectionEpoch"], json!(5));
+        assert_eq!(tagged_unsup["latencyMs"], json!(40));
+
+        let untagged = build_metrics_payload("s1", &supported, None, None, None);
+        assert!(untagged.get("epoch").is_none());
+        assert!(untagged.get("connectionEpoch").is_none());
     }
 }

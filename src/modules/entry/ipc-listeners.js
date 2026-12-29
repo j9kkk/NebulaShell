@@ -196,8 +196,24 @@ function scheduleMonitorRefresh() {
     // 文件分屏联动:标签内连接态变化 → 全断灰显 / 恢复连接自动刷新
     syncFilePanesForSession(sessionId);
   });
+  const acceptsMetricsFor = (session, m) => {
+    if (!session || session.manualDisconnect) return false;
+    const expectedEpoch = session.connectionEpoch;
+    const hasEventEpoch = m.connectionEpoch != null;
+    if (hasEventEpoch && expectedEpoch != null && m.connectionEpoch !== expectedEpoch) return false;
+    if (session.status == null) return true;
+    if (session.status === 'connected') return true;
+    return session.status === 'connecting'
+      && hasEventEpoch
+      && expectedEpoch != null
+      && m.connectionEpoch === expectedEpoch;
+  };
   window.nebula.on('ssh:metrics', (m) => {
     if (!m || !m.sessionId) return;
+    // 入口拒绝已关闭/断开/旧连接代次的迟到监控事件,避免重建已清理记录或污染重连后的新代;
+    // 同代新连接的首帧携带精确 connectionEpoch 时即便略早于 ssh:status 到达也放行不丢。
+    const s = state.sessions.get(m.sessionId);
+    if (!acceptsMetricsFor(s, m)) return;
     // 后台主机的采样也要收:监控面板按主机聚合展示所有会话,不再只认活动会话。
     state.metrics.set(m.sessionId, m);
     recordSessionMetrics(m.sessionId, m);

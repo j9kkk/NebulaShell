@@ -3,7 +3,8 @@
 export { fmtPct, fmtBytes, fmtMemPair, fmtDiskPair, fmtLat, spark, fmtTimeHMS, fmtTimeHM, fmtSpanShort } from './monitor/format.js';
 export {
   MONITOR_RANGES, monitorRangeSpec, currentMonitorRange, emptyMetricSeries, isHostHistory,
-  historyKeyOf, hostHistoryFor, seriesForRange, recordSessionMetrics, dropSessionMetrics,
+  historyKeyOf, hostHistoryFor, seriesForRange, snapshotSeriesForRange,
+  canAcceptSessionMetrics, recordSessionMetrics, dropSessionMetrics,
   hostKeyOf, aggregateMonitoredHosts,
 } from './monitor/store.js';
 export {

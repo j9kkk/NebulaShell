@@ -18,6 +18,7 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
     host: Value,
     session_id: String,
     kind_override: Option<&str>,
+    connection_epoch: Option<u64>,
     page: Option<crate::ssh::PageAuth>,
 ) -> Result<Value, String> {
     let kind = match crate::ssh::SessionKind::resolve(&session_id, kind_override) {
@@ -99,9 +100,15 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
                     return err_msg(msg);
                 }
             };
-            // 监控任务随连接启动(内部会话除外:它们没有终端,不采指标)
+            // 监控任务随连接启动(内部会话除外:它们没有终端,不采指标),
+            // 绑定后端 session.epoch 与前端 connectionEpoch,避免旧代迟到事件污染新代。
             if !kind.is_internal() {
-                state.start_monitor(&app, &session_id);
+                state.start_monitor_for_session(
+                    &app,
+                    &session_id,
+                    Some(session.epoch),
+                    connection_epoch,
+                );
                 // 清理台账:该主机上可能还挂着上次传输任务的临时文件
                 state
                     .transfers
