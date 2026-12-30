@@ -1116,6 +1116,9 @@ async function aiHostToolRegressions() {
 
     // 故事 1:沿用刚在 T-TM3 中重选的主机范围。默认档已是自动执行(普通命令会直接跑),
     // 本段要断言「只读工具自动执行、exec 停在蓝卡」,先显式切回手动档再发。
+    // AiLink 无交互 PTY shell(见 probe_tests.rs B1.2),exec 必须落在登录目录 /home/user,
+    // 与交互终端目录 /home/user/data 严格区分。
+    ai.vars.expectedCwd = '/home/user';
     await openModeMenu();
     await pickMode('manual');
     await waitEval(`return document.querySelector('#ai-mode-trigger').dataset.mode`, 'manual');
@@ -1138,9 +1141,29 @@ async function aiHostToolRegressions() {
     await waitEval(lastBubble, 'STORY-DONE', 30000);
     const story = await evalJs(lastBubble);
     const summary = await evalJs(`return [...document.querySelectorAll('${view} .ai-turn-group')].pop()?.textContent || ''`);
-    check('T95b 确认后 exec 在终端当前目录执行,日志与命令输出回到模型,回合末收进折叠块可回溯',
-      story.includes('EXEC-SEEN') && story.includes('LOG-SEEN') && story.includes('CWD-SEEN') && summary.includes('echo NB-EXEC-OK'),
+    check('T95b 确认后 AiLink exec 在登录目录 /home/user 执行(跳过 PTY 探针),日志与命令输出回到模型,回合末收进折叠块可回溯',
+      story.includes('EXEC-SEEN') && story.includes('LOG-SEEN') && story.includes('CWD-SEEN')
+      && story.includes('PWD=/home/user') && !story.includes('PWD=/home/user/data')
+      && summary.includes('echo NB-EXEC-OK'),
       JSON.stringify({ story, summary }));
+
+    // T95b2 / T95b3: 独立验证交互终端会话(SessionKind::Terminal)两条 cwd 探测路径:
+    // 1) 主路径(CWD_PROBE / NB_CWD)命中终端当前目录 /home/user/data(与 AiLink 的 /home/user 严格区分);
+    // 2) 当 NB_CWD 无输出时,独立回退到 `pwd 2>/dev/null || cd` 返回登录目录 /home/user。
+    const termCwdPrimary = asObj(await evalJs(`return window.nebula.invoke('ssh:probeCwd', { sessionId: ${JSON.stringify(active.id)} }).then(JSON.stringify)`));
+    check('T95b2 交互终端会话通过生产 CWD_PROBE 探测到当前工作目录 /home/user/data',
+      termCwdPrimary.ok === true && termCwdPrimary.data?.cwd === '/home/user/data',
+      JSON.stringify(termCwdPrimary));
+    let termCwdFallback = null;
+    try {
+      sshd.setTerminalCwd(null);
+      termCwdFallback = asObj(await evalJs(`return window.nebula.invoke('ssh:probeCwd', { sessionId: ${JSON.stringify(active.id)} }).then(JSON.stringify)`));
+    } finally {
+      sshd.setTerminalCwd('/home/user/data');
+    }
+    check('T95b3 交互终端 CWD_PROBE 无结果时回退 pwd 探针返回登录目录 /home/user',
+      termCwdFallback?.ok === true && termCwdFallback?.data?.cwd === '/home/user',
+      JSON.stringify(termCwdFallback));
 
     // T95k:回合收口后中间过程收进默认收起的「执行过程」折叠块,信息流只剩结论。
     const folded = asObj(await evalJs(`const g = [...document.querySelectorAll('${view} .ai-turn-group')].pop();
@@ -1301,7 +1324,8 @@ async function aiHostToolRegressions() {
     fs.writeFileSync(sshd.toReal('/home/user/data/outside.txt'), 'keep\n');
     fs.rmSync(path.join(appDir, 'link.txt'), { force: true });
     fs.symlinkSync(sshd.toReal('/home/user/data/outside.txt'), path.join(appDir, 'link.txt'));
-    const realApp = fs.realpathSync(appDir) + '/';
+    // 确认卡和授权标签使用远端路径。先解析本机的实际目录，再按 sshd 的规则映射。
+    const realApp = sshd.toVirtual(fs.realpathSync(appDir)) + '/';
     const readText = (p) => fs.readFileSync(p, 'utf8');
     const lastTagTitle = `return [...document.querySelectorAll('${view} .ai-step .ai-step-tag')].pop()?.title || ''`;
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
@@ -1329,9 +1353,9 @@ async function aiHostToolRegressions() {
     const fileTag = await evalJs(lastTagTitle);
     const fileAudit = (fs.existsSync(auditFile) ? fs.readFileSync(auditFile, 'utf8') : '').split('\n');
     check('T-AT13 高危授权:原地修改按真实目录授权,同目录第二条免确认并标注;写穿符号链接/删除/敏感位置仍逐条确认',
-      fileCard.allow.includes('修改文件') && fileCard.allow.includes(realApp)
+      realApp === '/home/user/data/app/' && fileCard.allow.includes('修改文件') && fileCard.allow.endsWith(realApp)
       && readText(path.join(appDir, 'conf.txt')).includes('port=8080') && readText(path.join(appDir, 'other.txt')).includes('a=2')
-      && fileTag.includes('修改文件') && fileAudit.some((l) => l.includes('other.txt') && l.includes('"decision":"whitelisted"'))
+      && fileTag.includes('修改文件') && fileTag.endsWith(realApp) && fileAudit.some((l) => l.includes('other.txt') && l.includes('"decision":"whitelisted"'))
       && !linkCard.allow && linkCard.hint.includes('符号链接') && readText(sshd.toReal('/home/user/data/outside.txt')) === 'keep\n'
       && delCard.allow.includes('删除文件') && fs.existsSync(path.join(appDir, 'other.txt.bak'))
       && !sudoCard.allow && sudoCard.cmd.includes('/etc/sudoers'),
@@ -1901,12 +1925,32 @@ async function main() {
     check('T86e 再次开始:新建文件(绝不覆盖)', started2.active === true && started2.file !== logPath, JSON.stringify(started2));
     const dropped = sshd.dropClients();
     check('T86f 模拟网络中断:mock sshd 断开了客户端 TCP', dropped >= 1, `dropped=${dropped}`);
+    // dropClients() 直接销毁底层 TCP socket(不经 SSH DISCONNECT),
+    // 按 handler.rs::classify_disconnect_reason / disconnect_reason_label,
+    // 本夹具只接受三种非手动网络中断原因:eof(连接被对端关闭)、reset(连接被重置)、network(网络中断)。
+    const dropDisconnectRe = /^# \d{4}-\d\d-\d\d \d\d:\d\d:\d\d 连接已断开：(连接被对端关闭|连接被重置|网络中断)$/m;
+    const reconnectedRe = /^# \d{4}-\d\d-\d\d \d\d:\d\d:\d\d 已重新连接(?: .*)?$/m;
+    const extractCastOutput = (slice) => slice.split('\n')
+      .map((line) => {
+        if (!line.startsWith('[')) return '';
+        try {
+          const ev = JSON.parse(line);
+          return Array.isArray(ev) && ev[1] === 'o' && typeof ev[2] === 'string' ? ev[2] : '';
+        } catch { return ''; }
+      })
+      .join('');
     let content3 = '';
-    for (let i = 0; i < 40 && !(content3 = fs.readFileSync(started2.file, 'utf8')).includes('连接已断开：网络中断'); i++) await sleep(300);
-    check('T86g 网络中断:数据泵写入「连接已断开：网络中断」标记',
-      content3.includes('连接已断开：网络中断'), JSON.stringify({ tail: content3.slice(-160) }));
+    for (let i = 0; i < 40 && !dropDisconnectRe.test(content3 = fs.readFileSync(started2.file, 'utf8')); i++) await sleep(300);
+    const dropMatch = content3.match(dropDisconnectRe);
+    const dropLogStatus = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
+    check('T86g 网络中断:数据泵写入非手动断连标记(连接被对端关闭/连接被重置/网络中断)且不切换录制文件',
+      !!dropMatch
+      && !content3.includes('已手动断开')
+      && dropLogStatus.active === true
+      && dropLogStatus.file === started2.file,
+      JSON.stringify({ reason: dropMatch?.[1] || null, manual: content3.includes('已手动断开'), dropLogStatus, tail: content3.slice(-200) }));
     // 自动重连(前端定时器,hidden 下定时器仍运行只是节流):先等它自己恢复,
-    // 超时再就地回车兜底。断言目标是同一文件续录 + 「已重新连接」标记。
+    // 超时再就地回车兜底。断言目标是同一文件续录 + 断开→重连→新输出顺序。
     let reconnected = false;
     for (let i = 0; i < 24 && !reconnected; i++) {
       await sleep(500);
@@ -1920,9 +1964,33 @@ async function main() {
       await waitEval(`return window.__nbTest.workspaceState().sessions.find(s => s.id === '${target.id}').status`, 'connected', 30000);
     }
     let content4 = '';
-    for (let i = 0; i < 40 && !(content4 = fs.readFileSync(started2.file, 'utf8')).includes('已重新连接'); i++) await sleep(300);
-    check('T86h 网络中断→重连:同一文件续录,含「已重新连接」标记',
-      content4.includes('已重新连接'), JSON.stringify({ markers: { reconnected: content4.includes('已重新连接') } }));
+    for (let i = 0; i < 40; i++) {
+      content4 = fs.readFileSync(started2.file, 'utf8');
+      const mRec = content4.match(reconnectedRe);
+      if (mRec && extractCastOutput(content4.slice(mRec.index + mRec[0].length)).includes('Welcome to NebulaShell mock sshd')) break;
+      await sleep(300);
+    }
+    const afterReconnectLog = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
+    const discMatch4 = content4.match(dropDisconnectRe);
+    const recMatch4 = content4.match(reconnectedRe);
+    const postReconnectOut = recMatch4 ? extractCastOutput(content4.slice(recMatch4.index + recMatch4[0].length)) : '';
+    check('T86h 网络中断→重连:同一文件续录,无手动断开,按断开→重连→新输出顺序落盘',
+      afterReconnectLog.active === true
+      && afterReconnectLog.file === started2.file
+      && !content4.includes('已手动断开')
+      && !!discMatch4
+      && !!recMatch4
+      && recMatch4.index > discMatch4.index
+      && postReconnectOut.includes('Welcome to NebulaShell mock sshd'),
+      JSON.stringify({
+        sameFile: afterReconnectLog.file === started2.file,
+        active: afterReconnectLog.active,
+        reason: discMatch4?.[1] || null,
+        disconnectIdx: discMatch4?.index ?? -1,
+        reconnectIdx: recMatch4?.index ?? -1,
+        postReconnectOut: postReconnectOut.slice(0, 120),
+        tail: content4.slice(-240),
+      }));
     // 收尾:停掉录制,不留状态给后续用例
     await evalJs(`document.querySelector('#log-badge').click(); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'false', 10000);
@@ -2277,12 +2345,19 @@ async function main() {
     document.querySelector('#btn-ai-save').click(); return 1`);
   await waitEval(`return document.querySelector('#modal-settings').classList.contains('hidden') ? 1 : 0`, '1', 15000);
   await sendAi('慢速测试');
-  const pendingSeen = await waitEval(
+  const pendingRaw = await waitEval(
     `return JSON.stringify(window.__nbTest.aiBubbles())`, '"pending":true', 10000,
-  ).then(() => true).catch(() => false);
-  const pendingShape = asObj(await evalJs(`return JSON.stringify((window.__nbTest.aiBubbles()||[]).slice(-1)[0] || {})`));
-  check('T9p 等待响应时显示"正在思考…"气泡(含转圈)',
-    pendingSeen && pendingShape.hasSpinner === true && pendingShape.text.includes('正在思考'),
+  ).catch(() => '');
+  const pendingSeen = Boolean(pendingRaw);
+  const pendingShape = (pendingSeen ? asObj(pendingRaw) : []).slice(-1)[0] || {};
+  check('T9p 等待响应时显示"正在思考…"气泡(含像素加载器)',
+    pendingSeen
+    && pendingShape.pending === true
+    && pendingShape.hasLoader === true
+    && pendingShape.loaderKind === 'pixel'
+    && pendingShape.loaderVariant === 'drive'
+    && String(pendingShape.bodyText || '').includes('正在思考…')
+    && String(pendingShape.text || '').includes('正在思考…'),
     JSON.stringify(pendingShape));
 
   // 首个 token 到达后转入流式态(等待占位被清掉),结束后状态收敛
@@ -2753,6 +2828,14 @@ async function main() {
     return { open: items.length > 0, items, closed: document.querySelector('#ctx-menu').classList.contains('hidden') };
   })())`;
   const bmMenu = asObj(await evalJs(bookmarkMenu()));
+  // Escape 触发 closeCtxMenu 的退场动画(runExitTransition,160ms 兜底)后才加 hidden
+  if (!bmMenu.closed) {
+    bmMenu.closed = await waitEval(
+      `return String(document.querySelector('#ctx-menu').classList.contains('hidden'))`,
+      'true',
+      2000,
+    ).then(() => true).catch(() => false);
+  }
   check('T53b2 ▾ 下拉列出本主机书签(当前目录打勾)与「管理书签…」',
     bmMenu.open && bmMenu.closed && bmMenu.items.some((i) => i.label === 'user' && i.checked === 'true')
       && bmMenu.items.some((i) => i.label === '管理书签…' && !i.disabled),
@@ -3295,8 +3378,85 @@ async function main() {
     `rows=${fetchAll.rows} groups=${fetchAll.groups} cvm=${cvmRow} lh=${lhRow}`,
   );
 
-  // 关闭云导入弹窗，在设置中心进行账号编辑与行级测试
-  await evalJs(`document.querySelector('#btn-cloud-close').click(); return 1`);
+  // 批量导入选中云主机:走前端「导入选中」按钮 → hosts:bulkSave 单次事务落盘 → 刷新侧栏
+  const beforeBulkIds = asObj(await evalJs(`
+    return (async () => {
+      const r = await window.nebula.invoke('hosts:list');
+      return JSON.stringify((r.data || []).map((h) => h.id));
+    })()`));
+  await evalJs(`document.querySelector('#btn-cloud-import-selected').click(); return 1`);
+  await waitEval(`return String(document.querySelector('#modal-cloud').classList.contains('hidden'))`, 'true', 15000);
+  await waitEval(`return document.querySelector('#host-list').textContent`, 'e2e-cvm-1', 15000);
+  const bulkImported = asObj(await evalJs(`
+    return (async () => {
+      const before = new Set(${JSON.stringify(beforeBulkIds)});
+      const r = await window.nebula.invoke('hosts:list');
+      const added = (r.data || []).filter((h) => !before.has(h.id));
+      const leaked = added.some((h) => ['password', 'privateKey', 'passphrase', 'passwordEnc', 'privateKeyEnc', 'passphraseEnc'].some((k) => k in h));
+      const sidebar = document.querySelector('#host-list').textContent;
+      return JSON.stringify({
+        ids: added.map((h) => h.id),
+        count: added.length,
+        hasCvm: added.some((h) => h.host === '203.0.113.10'),
+        hasLh: added.some((h) => h.host === '203.0.113.30'),
+        leaked,
+        modalClosed: document.querySelector('#modal-cloud').classList.contains('hidden'),
+        sidebarHasCvm: sidebar.includes('e2e-cvm-1'),
+        sidebarHasLh: sidebar.includes('e2e-lh-1'),
+      });
+    })()`));
+  check(
+    'T11b 云主机批量导入选中(hosts:bulkSave 事务提交、返回脱敏并刷新侧栏)',
+    bulkImported.modalClosed && bulkImported.count >= 3 && bulkImported.hasCvm && bulkImported.hasLh
+      && !bulkImported.leaked && bulkImported.sidebarHasCvm && bulkImported.sidebarHasLh,
+    JSON.stringify(bulkImported),
+  );
+
+  // hosts:bulkSave 中途失败原子回滚:首台有效、次台空地址 → 整体拒绝且不产生半截提交
+  const bulkAtomic = asObj(await evalJs(`
+    return (async () => {
+      const res = await window.nebula.invoke('hosts:bulkSave', {
+        hosts: [
+          { name: 'e2e-bulk-rollback-probe', host: '203.0.113.99', port: 22, username: 'root' },
+          { name: 'e2e-bulk-bad', host: '   ', port: 22, username: 'root' },
+        ],
+      });
+      const after = await window.nebula.invoke('hosts:list');
+      return JSON.stringify({
+        ok: res.ok,
+        error: res.error || '',
+        leakedPartial: (after.data || []).some((h) => h.name === 'e2e-bulk-rollback-probe'),
+      });
+    })()`));
+  check(
+    'T11c hosts:bulkSave 失败原子回滚(不留半截提交)',
+    bulkAtomic.ok === false && bulkAtomic.error.includes('第 2 台主机') && bulkAtomic.leakedPartial === false,
+    JSON.stringify(bulkAtomic),
+  );
+
+  // 清理本步导入的云主机，保持后续 T16/T17 导出导入基线干净
+  if (Array.isArray(bulkImported.ids) && bulkImported.ids.length > 0) {
+    if (bulkImported.ids.length > 1) {
+      await evalJs(`return (async () => {
+        await window.nebula.invoke('hosts:bulkDelete', { ids: ${JSON.stringify(bulkImported.ids.slice(1))} });
+        return 1;
+      })()`);
+    }
+    const lastId = bulkImported.ids[0];
+    await evalJs(`
+      const it = document.querySelector('.host-item[data-id="${lastId}"]');
+      if (it) {
+        it.querySelector('.hi-menu').click();
+        [...document.querySelectorAll('#ctx-menu .ctx-item')].find((x) => x.textContent.includes('删除')).click();
+      }
+      return 1`);
+    await waitEval(`window.__nbTest.confirmOpen()`, 'true', 10000);
+    await evalJs(`window.__nbTest.confirmClickOk(); return 1`);
+    await waitEval(`return (async () => String(((await window.nebula.invoke('hosts:list')).data || []).length))()`, String(beforeBulkIds.length), 10000);
+  }
+
+  // 在设置中心进行账号编辑与行级测试（确保云导入弹窗已关）
+  await evalJs(`if (!document.querySelector('#modal-cloud').classList.contains('hidden')) document.querySelector('#btn-cloud-close').click(); return 1`);
   await evalJs(`window.__nbTest.openSettings('cloud'); return 1`);
   await waitEval(`return String(window.__nbTest.settingsOpen() && window.__nbTest.settingsSection() === 'cloud')`, 'true', 10000);
 
@@ -4451,11 +4611,11 @@ async function main() {
 
   await evalJs(`document.querySelector('#rail-ai').click(); return 1`);
 
-  // #rail-ai 是 AI 面板开关:展开时面板 onShown 会异步把 #ai-messages 滚到底,
-  // 而 core.js:1318 在捕获阶段监听 scroll —— 任何滚动都会 closeCtxMenu()。
-  // 若开完面板立刻开标签菜单,#ctx-menu 会被这次异步 scroll 关掉,下一帧读到的
-  // 是 hidden(display:none)态的 animationName='none'(假结果)。
-  // 先把面板首帧滚动等落定(连续两次采样 scrollTop 一致),再开菜单。
+  // #rail-ai 切开/关闭 AI 面板时:停靠态走 runPanelLayoutTransition(body.panel-transitioning,
+  // 上限 360ms),落定后才调用 fitAllVisible() 并触发终端/消息区 scroll;而 menu-controls.js
+  // 在捕获阶段监听 scroll,任何滞后滚动都会 closeCtxMenu() 把刚打开的菜单切入 pop-out。
+  // 无论开或关都先等面板过渡结束、再越过收口后的滚动派发窗口,再打开菜单量 pop-in。
+  await waitEval(`return String(document.body.classList.contains('panel-transitioning'))`, 'false', 2000).catch(() => {});
   await sleep(80);
   const aiPanelShown = await evalJs(`return !document.querySelector('#ai-panel').classList.contains('hidden')`);
   if (aiPanelShown) {
@@ -4468,8 +4628,8 @@ async function main() {
       if (!settled) await sleep(120);
     }
     if (!settled) throw new Error('AI 面板首帧滚动未落定(40 次采样 scrollTop 仍在变)');
-    await sleep(160); // 越过最后一次 scroll 事件的派发窗口
   }
+  await sleep(160); // 越过最后一次 fitAllVisible / scroll 事件的派发窗口
 
   // 交互动效:#ctx-menu 打开态带 pop-in 入场动效(style.css #ctx-menu:not(.hidden));
   // 会话抽屉带 drawer-in-right。两者都必须有 prefers-reduced-motion 兜底(无障碍)。
@@ -5168,6 +5328,8 @@ async function main() {
   const dropDown = await focusedKey('ArrowDown');
   const dropSecond = await evalJs(`return document.activeElement.closest('#ctx-menu') ? document.activeElement.querySelector('.ctx-label').textContent : ''`);
   await focusedKey('Escape');
+  // closeCtxMenu 走 runExitTransition(160ms 兜底)后才挂回 hidden
+  await waitEval(`return String(document.querySelector('#ctx-menu').classList.contains('hidden'))`, 'true', 2000).catch(() => {});
   const dropClosed = asObj(await evalJs(`return JSON.stringify({ hidden: document.querySelector('#ctx-menu').classList.contains('hidden'),
     focus: document.activeElement.id, expanded: document.querySelector('#btn-host-manage').getAttribute('aria-expanded') })`));
   check('T60d 下拉菜单键盘可用:↓ 打开聚焦首个可用项,Esc 关闭并归还焦点', dropOpen.expanded === 'true' && dropOpen.label === '主机管理'
@@ -5182,6 +5344,8 @@ async function main() {
     const termMenu = await ctxSnapshot();
     await focusedKey('ArrowDown');
     await focusedKey('Escape');
+    // closeCtxMenu 同步归还焦点,经 runExitTransition 后再加 hidden
+    await waitEval(`return String(document.querySelector('#ctx-menu').classList.contains('hidden'))`, 'true', 2000).catch(() => {});
     const termBack = asObj(await evalJs(`const back = document.activeElement === window.__e2eTermTa; delete window.__e2eTermTa;
       return JSON.stringify({ back, hidden: document.querySelector('#ctx-menu').classList.contains('hidden') })`));
     const ids = termMenu.items.map((i) => i.command).filter(Boolean);
@@ -5216,16 +5380,66 @@ async function main() {
       && afterDown.menuOpen && afterFocus !== gated.command, JSON.stringify({ gated, gatedState, activate, afterDown, afterFocus }));
   } else check('T60i 不可用项可被方向键经过、显示具体原因、激活不执行(当前无不可用项,跳过)', true);
 
-  // 点分隔线不挪焦点;即使焦点已掉到 body,方向键与 Esc 仍由菜单接管。
-  const headDown = await evalJs(`const sep = document.querySelector('#ctx-menu .ctx-sep');
-    if (!sep) return 'no-sep';
-    const ev = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }); sep.dispatchEvent(ev);
-    document.activeElement.blur(); return ev.defaultPrevented`);
+  // 点分隔线不挪焦点;即使焦点已掉到 body,方向键与 Esc 仍由当前顶层菜单按层级接管:
+  // 前置 T60i 打开了 #ctx-menu + #ctx-sub,焦点掉到 body 时先由 #ctx-sub 接管
+  // (ArrowDown 聚焦 #ctx-sub 可见菜单项,Esc 仅收起 #ctx-sub 并归还焦点给 #ctx-menu 父项),
+  // 二级收起后再由 #ctx-menu 接管(ArrowDown 聚焦 #ctx-menu 可见菜单项,Esc 关闭 #ctx-menu)。
+  const focusedMenuItem = async () => asObj(await evalJs(`return JSON.stringify((() => {
+    const el = document.activeElement;
+    const menu = el?.closest?.('#ctx-menu, #ctx-sub');
+    return {
+      isItem: !!el?.matches?.('.ctx-item'),
+      menuId: menu?.id || '',
+      isParent: !!el?.classList?.contains?.('ctx-parent'),
+      visible: !!el && el.getClientRects().length > 0 && !el.closest('.hidden') && getComputedStyle(el).visibility !== 'hidden',
+      command: el?.dataset?.command || '',
+      tag: el?.tagName || '',
+    };
+  })())`));
+  const headDown = asObj(await evalJs(`const sep = document.querySelector('#ctx-menu .ctx-sep');
+    if (!sep) return JSON.stringify({ error: 'no-sep' });
+    const before = document.activeElement;
+    const ev = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    sep.dispatchEvent(ev);
+    const keptFocus = document.activeElement === before;
+    document.activeElement?.blur?.();
+    const sub = document.querySelector('#ctx-sub');
+    return JSON.stringify({
+      prevented: ev.defaultPrevented,
+      keptFocus,
+      onBody: document.activeElement === document.body,
+      subOpen: !!sub && !sub.classList.contains('hidden'),
+    })`));
+  const subArrow = await focusedKey('ArrowDown');
+  const subArrowFocus = await focusedMenuItem();
+  await evalJs(`document.activeElement?.blur?.(); return 1`);
+  const subEsc = await focusedKey('Escape');
+  const subEscClosed = await waitEval(
+    `return String(!document.querySelector('#ctx-sub') || document.querySelector('#ctx-sub').classList.contains('hidden'))`,
+    'true',
+    2000,
+  ).then(() => true).catch(() => false);
+  const subEscMenuStillOpen = await evalJs(`return !document.querySelector('#ctx-menu').classList.contains('hidden')`);
+  const subEscFocus = await focusedMenuItem();
+  await evalJs(`document.activeElement?.blur?.(); return 1`);
   const bodyArrow = await focusedKey('ArrowDown');
-  await evalJs(`document.activeElement.blur(); return 1`);
+  const bodyArrowFocus = await focusedMenuItem();
+  await evalJs(`document.activeElement?.blur?.(); return 1`);
   const bodyEsc = await focusedKey('Escape');
-  check('T60j 点分隔线后方向键与 Esc 仍有效', headDown === true && bodyArrow.prevented && bodyArrow.focus !== undefined
-    && bodyEsc.prevented && !bodyEsc.menuOpen, JSON.stringify({ headDown, bodyArrow, bodyEsc }));
+  // focusedKey 同步读取的 menuOpen 落在 runExitTransition 退场动画期间,补有界等待核验最终 hidden
+  const bodyEscClosed = !bodyEsc.menuOpen || await waitEval(
+    `return String(document.querySelector('#ctx-menu').classList.contains('hidden'))`,
+    'true',
+    2000,
+  ).then(() => true).catch(() => false);
+  check('T60j 点分隔线后方向键与 Esc 按层级接管(焦点切到可见菜单项且 Esc 逐层收起)',
+    headDown.prevented === true && headDown.keptFocus === true && headDown.onBody === true && headDown.subOpen === true
+    && subArrow.prevented && subArrowFocus.isItem && subArrowFocus.menuId === 'ctx-sub' && subArrowFocus.visible
+    && subEsc.prevented && subEscClosed && subEscMenuStillOpen === true
+    && subEscFocus.isItem && subEscFocus.menuId === 'ctx-menu' && subEscFocus.isParent && subEscFocus.visible
+    && bodyArrow.prevented && bodyArrowFocus.isItem && bodyArrowFocus.menuId === 'ctx-menu' && bodyArrowFocus.visible
+    && bodyEsc.prevented && bodyEscClosed,
+    JSON.stringify({ headDown, subArrow, subArrowFocus, subEsc, subEscClosed, subEscMenuStillOpen, subEscFocus, bodyArrow, bodyArrowFocus, bodyEsc, bodyEscClosed }));
 
   // 模态作用域、队列与当前焦点语义:使用真实 ask* promise,不手改 modal class。
   // 「关于」从菜单栏打开:macOS 原生菜单不挪 DOM 焦点,打开前焦点在终端
@@ -5290,6 +5504,8 @@ async function main() {
     // 焦点回父弹窗:落在关闭钮或对话框容器上都算(容器只有在弹窗自身可聚焦时才接走焦点)。
     && (promptDone.focus === 'btn-about-close' || promptDone.focus === 'modal-about'), JSON.stringify(promptDone));
   await evalJs(`document.querySelector('#modal-about').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); return 1`);
+  // closeModal 同步解除 inert/归还焦点,经 runExitTransition(160ms 兜底)后才在 finalizeVisualClose 补回 hidden
+  await waitEval(`return String(window.__nbTest.about().open)`, 'false', 2000).catch(() => {});
   const restoredScope = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.about().open, inert: document.querySelector('#app').inert,
     focus: document.activeElement.id || (document.activeElement.classList.contains('xterm-helper-textarea') ? 'terminal' : document.activeElement.tagName),
     modalOpen: document.body.classList.contains('modal-open') })`));
@@ -5483,12 +5699,18 @@ async function main() {
   const inputBack = await focusWhere();
   await openDropdown('#btn-host-manage');
   const fromMenu = await focusedKey('P', { code: 'KeyP', shiftKey: true, metaKey: macLike, ctrlKey: !macLike });
+  // openModal -> closeCtxMenu 经 runExitTransition 后才加 hidden,有界等待确认菜单已真正收起
+  const fromMenuCtxClosed = !fromMenu.menuOpen || await waitEval(
+    `return String(document.querySelector('#ctx-menu').classList.contains('hidden'))`,
+    'true',
+    2000,
+  ).then(() => true).catch(() => false);
   const menuPalette = await palette();
   await focusedKey('Escape');
   const menuBack = await focusWhere();
   check('T90b 输入框内与下拉菜单打开时都能打开命令面板,关闭后焦点回到原处(下拉场景回到打开它的 ▾)',
-    fromInput.prevented && fromInput.open && inputBack === 'host-search' && fromMenu.prevented && menuPalette.open && !fromMenu.menuOpen && menuBack === 'btn-host-manage',
-    JSON.stringify({ fromInput, inputBack, fromMenu, menuOpen: menuPalette.open, menuBack }));
+    fromInput.prevented && fromInput.open && inputBack === 'host-search' && fromMenu.prevented && menuPalette.open && fromMenuCtxClosed && menuBack === 'btn-host-manage',
+    JSON.stringify({ fromInput, inputBack, fromMenu, fromMenuCtxClosed, menuOpen: menuPalette.open, menuBack }));
 
   // 全部注册命令都在面板里;空查询按分类分组
   await evalJs(`document.querySelector('.term-pane[data-session="' + window.__nbTest.workspaceState().activeId + '"] .xterm-helper-textarea')?.focus(); window.__nbTest.runCommand('palette.open'); return 1`);

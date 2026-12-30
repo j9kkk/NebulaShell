@@ -112,9 +112,11 @@ test('errorCode/errorText: 按码分流,中文提示去掉前缀', () => {
   assert.equal(ed.errorCode('E_BINARY: 二进制文件不支持在线编辑'), 'E_BINARY');
   assert.equal(ed.errorCode('E_TOO_LARGE: 文件 3.0 MiB 超限'), 'E_TOO_LARGE');
   assert.equal(ed.errorCode('E_NOT_FILE: 目录不支持'), 'E_NOT_FILE');
+  assert.equal(ed.errorCode('E_ATOMIC_UNSUPPORTED: 不支持 posix-rename'), 'E_ATOMIC_UNSUPPORTED');
   assert.equal(ed.errorCode('连接已断开'), '');
   assert.equal(ed.errorCode(''), '');
   assert.equal(ed.errorText('E_BINARY: 二进制文件不支持在线编辑'), '二进制文件不支持在线编辑');
+  assert.equal(ed.errorText('E_ATOMIC_UNSUPPORTED: 不支持 posix-rename'), '不支持 posix-rename');
   assert.equal(ed.errorText('连接已断开'), '连接已断开');
 });
 
@@ -161,22 +163,47 @@ function fakeEl(id = '') {
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
     removeEventListener() {},
     setSelectionRange(s, t) { el.selectionStart = s; el.selectionEnd = t; },
-    appendChild() {}, append() {}, remove() {}, isConnected: true,
+    appendChild(child) { el.children.push(child); return child; },
+    append(...children) { el.children.push(...children); },
+    remove() {
+      if (el.id) createdById.delete(el.id);
+    },
+    isConnected: true,
   };
   return el;
 }
 
 const elements = new Map();
+const createdById = new Map();
+function findButtons(root, out = []) {
+  for (const c of root?.children || []) {
+    if (c?.dataset?.policy) out.push(c);
+    findButtons(c, out);
+  }
+  return out;
+}
 const doc = {
   querySelector(sel) {
     if (!elements.has(sel)) elements.set(sel, fakeEl(String(sel).replace(/^#/, '')));
     return elements.get(sel);
   },
+  getElementById(id) {
+    return createdById.get(id) || elements.get(`#${id}`) || null;
+  },
   querySelectorAll: () => [],
-  createElement: () => fakeEl(),
+  createElement(tag = 'div') {
+    const el = fakeEl();
+    el.tagName = String(tag).toUpperCase();
+    return el;
+  },
   createTextNode: (t) => ({ nodeValue: t }),
   addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
   get activeElement() { return null; }, body: fakeEl('body'), documentElement: fakeEl('html'),
+};
+const origBodyAppend = doc.body.appendChild.bind(doc.body);
+doc.body.appendChild = (child) => {
+  if (child?.id) createdById.set(child.id, child);
+  return origBodyAppend(child);
 };
 globalThis.document = doc;
 globalThis.getComputedStyle ??= () => ({ lineHeight: '20px' });
@@ -200,6 +227,8 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 function seedDirty(local = 'local\n') {
   elements.clear();
+  createdById.clear();
+  doc.body.children.length = 0;
   writeQueue.length = 0;
   apiCalls.length = 0;
   ed.ed.sessionId = 's1';
@@ -435,6 +464,78 @@ test('保存期间切 LF/CRLF:晚于请求的换行决策同样保留为脏态',
   assert.equal(ed.ed.baselineEol, 'lf', '基线换行风格是请求快照');
   assert.equal(ed.ed.dirty, true, '切到 CRLF 后仍是脏态');
   assert.equal(ed.ed.eol, 'crlf', '用户的换行选择不能被回包改回');
+});
+
+function clickDialogPolicy(policy) {
+  const dlg = createdById.get('remote-editor-atomic-fallback-dialog');
+  assert.ok(dlg, '应弹出原子替换降级选择框');
+  const btn = findButtons(dlg).find((b) => b.dataset.policy === policy);
+  assert.ok(btn, `应存在策略按钮 ${policy}`);
+  for (const fn of btn._on.click || []) fn();
+}
+
+test('不支持原子替换(E_ATOMIC_UNSUPPORTED) → 取消:不二次写、原草稿与脏态保留', async () => {
+  seedDirty('local-atomic\n');
+  writeQueue.push({ ok: false, error: 'E_ATOMIC_UNSUPPORTED: 服务端不支持 posix-rename' });
+  const p = ed.saveRemoteEditor();
+  await tick();
+  clickDialogPolicy('cancel');
+  const r = await p;
+  assert.equal(r.saved, false);
+  assert.equal(r.atomicUnsupported, true);
+  assert.equal(writeCount(), 1, '取消不得再发写请求');
+  assert.equal(ed.ed.dirty, true);
+  assert.equal(ed.ed.baseline, 'remote\n');
+  assert.equal(bodyEl().value, 'local-atomic\n');
+});
+
+test('不支持原子替换(E_ATOMIC_UNSUPPORTED) → 显式确认原位覆盖:带 allowInPlace:true 成功保存', async () => {
+  seedDirty('local-inplace\n');
+  writeQueue.push({ ok: false, error: 'E_ATOMIC_UNSUPPORTED: 服务端不支持 posix-rename' });
+  writeQueue.push({ ok: true, data: { saved: true, conflict: false, fallbackInPlace: true, sha256: 'e'.repeat(64), size: 14, mtime: 5 } });
+  const p = ed.saveRemoteEditor();
+  await tick();
+  clickDialogPolicy('inPlace');
+  const r = await p;
+  assert.equal(r.saved, true);
+  const writes = apiCalls.filter((c) => c.channel === 'sftp:writeText');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].payload.allowInPlace, undefined);
+  assert.equal(writes[1].payload.allowInPlace, true);
+  assert.equal(ed.ed.dirty, false);
+  assert.equal(ed.ed.baseline, 'local-inplace\n');
+});
+
+test('不支持原子替换(E_ATOMIC_UNSUPPORTED) → 另存为新文件:带 saveAsPath 保存并更新路径', async () => {
+  seedDirty('local-saveas\n');
+  writeQueue.push({ ok: false, error: 'E_ATOMIC_UNSUPPORTED: 服务端不支持 posix-rename' });
+  writeQueue.push({ ok: true, data: { saved: true, conflict: false, savedAs: true, path: '/home/user/x (1).conf', sha256: 'f'.repeat(64), size: 13, mtime: 6 } });
+  const p = ed.saveRemoteEditor();
+  await tick();
+  clickDialogPolicy('saveAs');
+  await tick();
+  assert.equal(elements.get('#prompt-input').value, '/home/user/x (1).conf');
+  for (const fn of elements.get('#btn-prompt-ok')._on.click || []) fn();
+  const r = await p;
+  assert.equal(r.saved, true);
+  const writes = apiCalls.filter((c) => c.channel === 'sftp:writeText');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].payload.saveAsPath, '/home/user/x (1).conf');
+  assert.equal(ed.ed.path, '/home/user/x (1).conf');
+  assert.equal(ed.ed.dirty, false);
+});
+
+test('不支持原子替换弹窗期间切换文件(换代):选择降级不得写向新文件', async () => {
+  seedDirty('old-draft\n');
+  writeQueue.push({ ok: false, error: 'E_ATOMIC_UNSUPPORTED: 服务端不支持 posix-rename' });
+  const p = ed.saveRemoteEditor();
+  await tick();
+  ed.ed.seq += 1;
+  clickDialogPolicy('inPlace');
+  const r = await p;
+  assert.equal(r.saved, false);
+  assert.equal(r.stale, true);
+  assert.equal(writeCount(), 1, '换代后绝不能发起二次原位写入');
 });
 
 

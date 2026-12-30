@@ -471,22 +471,59 @@ fn path_error(e: PathError, verb: &str) -> Value {
     }
 }
 
-async fn sftp_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
-    let sftp = match ctx.state.ssh.open_sftp_for_epoch(&ctx.sid, ctx.epoch).await {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathAccess {
+    Read,
+    Write,
+}
+
+impl PathAccess {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Read => "读取",
+            Self::Write => "修改",
+        }
+    }
+}
+
+/// 按已校验的会话代次打开 SFTP 通道并解析目标路径，统一归类打开失败、敏感路径拒绝、
+/// 路径不存在与断连/换代导致的 `session_gone`。
+/// 绝不在失败后自动重连或重放，避免编辑/回滚等写操作被静默重放。
+pub(super) async fn open_sftp_io(
+    state: &AppState,
+    sid: &str,
+    epoch: u64,
+    raw_path: &str,
+    access: PathAccess,
+) -> Result<(Arc<russh_sftp::client::SftpSession>, String), Value> {
+    let sftp = match state.ssh.open_sftp_for_epoch(sid, epoch).await {
         Ok(s) => s,
         Err(e) => {
-            return err_or_gone(
-                ctx.state,
-                &ctx.sid,
-                ctx.epoch,
-                format!("无法打开 SFTP 通道：{e}"),
-            )
-            .await
+            return Err(err_or_gone(state, sid, epoch, format!("无法打开 SFTP 通道：{e}")).await)
         }
     };
-    let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
+    let real = match files::resolve(&sftp, raw_path).await {
         Ok(r) => r,
-        Err(e) => return path_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e, "读取").await,
+        Err(e) => return Err(path_error_or_gone(state, sid, epoch, e, access.verb()).await),
+    };
+    if !state.ssh.is_session_epoch_alive(sid, epoch).await {
+        return Err(err("session_gone", SESSION_GONE_MSG));
+    }
+    Ok((sftp, real))
+}
+
+async fn sftp_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Value {
+    let (sftp, real) = match open_sftp_io(
+        ctx.state,
+        &ctx.sid,
+        ctx.epoch,
+        args["path"].as_str().unwrap_or(""),
+        PathAccess::Read,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let res = match tool {
         "read_file" => {

@@ -51,13 +51,13 @@ class Element {
   focus() {}
 }
 
-async function fixture() {
+async function fixture({ onApi } = {}) {
   const elements = new Map();
   const $ = (selector) => {
     if (!elements.has(selector)) elements.set(selector, new Element());
     return elements.get(selector);
   };
-  const calls = [], connections = [], copies = [];
+  const calls = [], connections = [], copies = [], toasts = [], closedModals = [];
   const state = { cloudResults: [], hosts: [], sessions: new Map(), activeId: null };
   let fingerprints = [];
   // hosts.js 的 refreshHosts 会 dispatchEvent 广播变更;vm 上下文里没有 DOM 的
@@ -75,13 +75,26 @@ async function fixture() {
     $, state, PROVIDER_LABEL: { cvm: '腾讯云', lighthouse: '腾讯云轻量', aliyun: '阿里云' },
     api: async (channel, payload) => {
       calls.push({ channel, payload });
+      if (onApi) {
+        const res = await onApi(channel, payload);
+        if (res !== undefined) return res;
+      }
       if (channel === 'hosts:save') return { id: payload.cloud?.instanceId || payload.id || 'saved' };
+      if (channel === 'hosts:bulkSave') {
+        return {
+          hosts: (payload.hosts || []).map((h, i) => ({ id: h.cloud?.instanceId || h.id || `saved-${i}` })),
+          saved: (payload.hosts || []).length,
+        };
+      }
       if (channel === 'hosts:list') return [];
       if (channel === 'fingerprints:list') return fingerprints;
       return {};
     },
     askConfirm: async () => true,
-    bindMenuButton() {}, closeModal() {}, hasOpenModal: () => false, openModal() {}, showCtxMenu() {}, toast() {},
+    bindMenuButton() {},
+    closeModal(sel) { closedModals.push(sel); },
+    hasOpenModal: () => false, openModal() {}, showCtxMenu() {},
+    toast(msg, type) { toasts.push({ msg, type }); },
     copyText: async (text) => { copies.push(text); return true; },
   };
   // 拆分后 hosts.js / transfer.js 为薄门面,cloud.js 依赖的 hosts.js 由通用
@@ -96,7 +109,7 @@ async function fixture() {
   };
   const cloud = await loadModule('src/modules/cloud.js', { stubs, globals });
   const hosts = await loadModule('src/modules/hosts.js', { stubs, globals });
-  return { $, state, calls, connections, copies, cloud, hosts, setFingerprints: (list) => { fingerprints = list; } };
+  return { $, state, calls, connections, copies, toasts, closedModals, cloud, hosts, setFingerprints: (list) => { fingerprints = list; } };
 }
 const instance = (id, region, accountId = 'account') => ({
   name: id, host: `192.0.2.${id.length}`, state: 'RUNNING',
@@ -130,6 +143,30 @@ test('selected grouped cloud imports preserve scoped stable identity after resul
   assert.equal(imports.length, 1);
   assert.equal(imports[0].payload.cloud.accountId, 'account-b');
   assert.equal(imports[0].payload.cloud.instanceId, 'same');
+});
+
+test('multi-selected cloud import uses single hosts:bulkSave and separates refresh errors from commit', async () => {
+  const f = await fixture({
+    onApi: async (channel) => {
+      if (channel === 'hosts:list') throw new Error('IPC 通道未授权: hosts:list');
+      return undefined;
+    },
+  });
+  const a = instance('bulk-a', 'ap-guangzhou', 'account-a');
+  const b = instance('bulk-b', 'ap-shanghai', 'account-b');
+  f.state.cloudResults = [a, b];
+  f.cloud.renderCloudRows();
+  await f.cloud.cloudImportSelected();
+
+  const bulkCalls = f.calls.filter((call) => call.channel === 'hosts:bulkSave');
+  const singleCalls = f.calls.filter((call) => call.channel === 'hosts:save');
+  assert.equal(bulkCalls.length, 1);
+  assert.equal(singleCalls.length, 0, '刷新失败不得回退重复逐台 hosts:save');
+  assert.deepEqual(Array.from(bulkCalls[0].payload.hosts, (h) => h.cloud.instanceId), ['bulk-a', 'bulk-b']);
+  assert.deepEqual(f.closedModals, ['#modal-cloud']);
+  assert.ok(f.toasts.some((t) => t.type === 'success' && t.msg.includes('已导入 2 台主机')));
+  assert.ok(f.toasts.some((t) => t.type === 'error' && t.msg === '刷新主机列表失败：IPC 通道未授权: hosts:list'));
+  assert.equal(f.toasts.some((t) => t.msg.startsWith('导入失败：')), false);
 });
 
 test('async repeated cloud imports retain identity across cloud IP/name updates without sending secret replacements', async () => {

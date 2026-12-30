@@ -5,58 +5,17 @@
 // 平台限制同 integration.rs:仅 macOS/Linux(mock sshd 依赖 node 子进程)。
 #![cfg(not(windows))]
 
+mod common;
+
+use common::sshd::MockSshd;
 use nebulashell_lib::config::Store;
 use nebulashell_lib::sftp;
 use nebulashell_lib::ssh::SshService;
 use serde_json::json;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
-
-struct MockSshd {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
-}
-
-impl Drop for MockSshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn start_mock_sshd(password: &str) -> MockSshd {
-    let dir = std::env::temp_dir().join(format!(
-        "nb-editor-sshd-{}-{}",
-        std::process::id(),
-        password.len()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    let port_file = dir.join("port");
-    let helper =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../e2e/helpers/sshd-standalone.mjs");
-    let child = Command::new("node")
-        .arg(&helper)
-        .arg(&port_file)
-        .arg(password)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 node mock sshd 失败(需要 node)");
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(p) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = p.trim().parse::<u16>() {
-                return MockSshd { child, port, dir };
-            }
-        }
-        if start.elapsed() > Duration::from_secs(15) {
-            panic!("mock sshd 启动超时");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    MockSshd::start_default("editor", password)
 }
 
 fn tmp_store(tag: &str) -> Arc<Store> {

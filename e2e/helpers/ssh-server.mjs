@@ -7,9 +7,61 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 const { Server } = ssh2;
 const { STATUS_CODE: SFTP_STATUS_CODE, OPEN_MODE: SFTP_OPEN_MODE } = ssh2.utils.sftp;
+// 测试专用虚拟 SFTP 故障注入控制前缀:不进入内存目录树,默认关闭,只影响显式配置的范围。
+const FAULT_CONTROL_PREFIX = '/.nebula-mock-fault/';
+
+function matchesFaultScope(filePath, scopePrefix) {
+  if (!scopePrefix) return false;
+  if (scopePrefix === '/') return true;
+  const base = scopePrefix.endsWith('/') ? scopePrefix.slice(0, -1) : scopePrefix;
+  return filePath === base || filePath.startsWith(base + '/');
+}
+
+function applyFaultControl(faults, faultName, cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  if (faultName === 'fail-write') {
+    if (typeof cfg.scopePrefix !== 'string' || !cfg.scopePrefix.trim()) return false;
+    const armOnContains = typeof cfg.armOnContains === 'string' && cfg.armOnContains.length > 0
+      ? cfg.armOnContains
+      : null;
+    faults.failWrite = {
+      scopePrefix: memFsResolve('/home/user', cfg.scopePrefix),
+      armOnContains,
+      armed: !armOnContains,
+    };
+    return true;
+  }
+  if (faultName === 'rename-race') {
+    if (typeof cfg.targetPath !== 'string' || !cfg.targetPath.trim()) return false;
+    faults.renameRace = {
+      targetPath: memFsResolve('/home/user', cfg.targetPath),
+      content: Buffer.from(String(cfg.content ?? 'other writer'), 'utf8'),
+      once: cfg.once !== false,
+    };
+    return true;
+  }
+  return false;
+}
+
+function clearFaultControl(faults, faultName) {
+  if (faultName === 'fail-write' || faultName === 'all') faults.failWrite = null;
+  if (faultName === 'rename-race' || faultName === 'all') faults.renameRace = null;
+}
+
+function maybeInjectRenameRace(tree, faults, targetPath) {
+  const rule = faults.renameRace;
+  if (!rule || targetPath !== rule.targetPath) return;
+  tree.set(targetPath, {
+    type: 'file',
+    data: Buffer.from(rule.content),
+    mtime: Math.floor(Date.now() / 1000),
+  });
+  if (rule.once) faults.renameRace = null;
+}
 
 // 内存文件系统：path -> { type: 'dir'|'file'|'symlink', data: Buffer, mtime, target }
 function makeMemFs() {
@@ -73,7 +125,7 @@ function memFsStat(tree, rp) {
 // 挂载最小 SFTP 服务端：REALPATH / OPENDIR / READDIR / OPEN / READ / WRITE / CLOSE / MKDIR / RMDIR / REMOVE / STAT
 // opts.readDelayMs: 每个 READ 响应人为延迟(模拟慢网/慢盘),0 = 不延迟;仅测试床使用,默认关闭。
 // 每次 READ 现读 opts:运行中可调(setSftpReadDelay),已建立的 SFTP 会话同样生效。
-function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
+function attachMockSftp(session, tree, emit = () => {}, opts = {}, faults = { failWrite: null, renameRace: null }) {
   // 注意:ssh2 在存在 'sftp' 监听器时只发 'sftp' 事件、不发 'subsystem'
   // (见 ssh2/lib/server.js 的 case 'subsystem'),故计数必须挂在 'sftp' 上。
   session.on('subsystem', (accept) => accept && accept()); // russh 客户端需显式请求 sftp 子系统
@@ -118,10 +170,15 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
     });
     sftp.on('OPEN', (reqId, p, flags, attrs) => {
       const rp = memFsResolve('/home/user', String(p));
-      let node = tree.get(rp);
       const wantRead = (flags & SFTP_OPEN_MODE.READ) !== 0;
       const wantWrite = (flags & SFTP_OPEN_MODE.WRITE) !== 0 || (flags & SFTP_OPEN_MODE.CREAT) !== 0;
       const trunc = (flags & SFTP_OPEN_MODE.TRUNC) !== 0;
+      if (rp.startsWith(FAULT_CONTROL_PREFIX)) {
+        const faultName = rp.slice(FAULT_CONTROL_PREFIX.length);
+        if (!wantWrite || !faultName || faultName.includes('/')) return fail(reqId, { code: 2 });
+        return sftp.handle(reqId, newHandle({ type: 'fault', faultName, path: rp, buf: Buffer.alloc(0), write: true }));
+      }
+      let node = tree.get(rp);
       // EXCLUDE(独占创建):已存在即失败 —— 后端靠它做"默认不覆盖"的
       // 服务端守卫(上传冲突/复制临时文件分配)。
       if ((flags & SFTP_OPEN_MODE.EXCLUDE) !== 0 && wantWrite && node) {
@@ -157,7 +214,13 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
     });
     sftp.on('WRITE', (reqId, h, offset, data) => {
       const info = getHandle(h);
-      if (!info || info.type !== 'file' || !info.write) return fail(reqId, null);
+      if (!info || !info.write || (info.type !== 'file' && info.type !== 'fault')) return fail(reqId, null);
+      if (info.type === 'file' && faults.failWrite && matchesFaultScope(info.path, faults.failWrite.scopePrefix)) {
+        if (!faults.failWrite.armed && faults.failWrite.armOnContains && info.path.includes(faults.failWrite.armOnContains)) {
+          faults.failWrite.armed = true;
+        }
+        if (faults.failWrite.armed) return fail(reqId, null);
+      }
       if (offset + data.length > info.buf.length) {
         const bigger = Buffer.alloc(offset + data.length);
         info.buf.copy(bigger, 0);
@@ -168,6 +231,16 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
     });
     sftp.on('CLOSE', (reqId, h) => {
       const info = getHandle(h);
+      if (info && info.type === 'fault') {
+        handles.delete(h.toString());
+        try {
+          const cfg = info.buf.length ? JSON.parse(info.buf.toString('utf8')) : {};
+          if (!applyFaultControl(faults, info.faultName, cfg)) return fail(reqId, null);
+          return sftp.status(reqId, SFTP_STATUS_CODE.OK);
+        } catch {
+          return fail(reqId, null);
+        }
+      }
       if (info && info.write) {
         // 同 OPEN:保留原有 mode,写入只更新内容/时间
         const prev = tree.get(info.path) || {};
@@ -193,6 +266,11 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
     });
     sftp.on('REMOVE', (reqId, p) => {
       const rp = memFsResolve('/home/user', String(p));
+      if (rp.startsWith(FAULT_CONTROL_PREFIX)) {
+        const faultName = rp.slice(FAULT_CONTROL_PREFIX.length);
+        clearFaultControl(faults, faultName);
+        return sftp.status(reqId, SFTP_STATUS_CODE.OK);
+      }
       const node = tree.get(rp);
       if (!node || node.type !== 'file') return fail(reqId, { code: 2 });
       tree.delete(rp);
@@ -229,6 +307,7 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
       const rf = memFsResolve('/home/user', String(from));
       const rt = memFsResolve('/home/user', String(to));
       const node = tree.get(rf);
+      maybeInjectRenameRace(tree, faults, rt);
       if (!node || rf === rt) return fail(reqId, { code: 2 });
       if (tree.has(rt)) return fail(reqId, null); // EEXIST → 泛化 Failure,同真实 OpenSSH
       tree.set(rt, node);
@@ -245,6 +324,7 @@ function attachMockSftp(session, tree, emit = () => {}, opts = {}) {
       const toLen = extData.readUInt32BE(toOff);
       const rt = memFsResolve('/home/user', extData.slice(toOff + 4, toOff + 4 + toLen).toString());
       const node = tree.get(rf);
+      maybeInjectRenameRace(tree, faults, rt);
       if (!node || rf === rt) return fail(reqId, { code: 2 });
       tree.delete(rt);
       tree.set(rt, node);
@@ -261,13 +341,64 @@ export async function startMockSshd({ user = 'root', password = 'test-pass-123',
     .privateKey.export({ type: 'pkcs1', format: 'pem' });
   const tree = makeMemFs();
   const sftpOpts = { readDelayMs: sftpReadDelayMs };
+  const sftpFaults = { failWrite: null, renameRace: null };
   // 常驻延迟探测的 cat 通道计数:让"关闭开关"只作用于第一条通道。
   let catOpened = 0;
   // AI 工具 exec 走真实本地 shell(带 __NB_PGID 包装脚本的命令):远端 /home/user
-  // 映射到这个临时目录,进程组、超时、中止都是真的。
-  const realHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-mock-home-'));
+  // 映射到这个临时目录,进程组、超时、中止都是真的;输出再把 realHome 映射回 /home/user,
+  // 让真实 pwd 输出的是虚拟远端完整路径(/home/user 或 /home/user/data)而非宿主机临时路径。
+  const rawRealHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-mock-home-'));
+  const realHome = fs.realpathSync(rawRealHome);
   fs.mkdirSync(path.join(realHome, 'data'), { recursive: true });
   const toReal = (s) => String(s).split('/home/user').join(realHome);
+  const toVirtual = (s) => {
+    let out = String(s).split(realHome).join('/home/user');
+    if (rawRealHome !== realHome) out = out.split(rawRealHome).join('/home/user');
+    return out;
+  };
+  // 按行边界/尾部缓冲安全映射流式输出:遇到换行立刻刷出(__NB_PGID 不延迟),
+  // 跨 chunk 切开的 realHome 也能完整替换回 /home/user。
+  const createVirtualWriter = (writeFn) => {
+    const decoder = new StringDecoder('utf8');
+    const keepTail = Math.max(realHome.length, rawRealHome.length) - 1;
+    let carry = '';
+    const flushSafe = (final = false) => {
+      if (!carry) return;
+      if (final) {
+        writeFn(toVirtual(carry));
+        carry = '';
+        return;
+      }
+      const nl = carry.lastIndexOf('\n');
+      if (nl >= 0) {
+        writeFn(toVirtual(carry.slice(0, nl + 1)));
+        carry = carry.slice(nl + 1);
+      }
+      if (keepTail > 0 && carry.length > keepTail) {
+        carry = toVirtual(carry);
+        if (carry.length > keepTail) {
+          const cut = carry.length - keepTail;
+          writeFn(carry.slice(0, cut));
+          carry = carry.slice(cut);
+        }
+      }
+    };
+    return {
+      push(chunk) {
+        carry += decoder.write(chunk);
+        flushSafe(false);
+      },
+      end() {
+        carry += decoder.end();
+        flushSafe(true);
+      },
+    };
+  };
+  // 交互终端 cwd(供 CWD_PROBE / NB_CWD)默认 /home/user/data,与登录目录 /home/user 严格区分;
+  // 测试可通过 setTerminalCwd(null) 模拟无 PTY 探针结果,独立验证 pwd 兜底回退到 /home/user。
+  let terminalCwd = '/home/user/data';
+  const loginCwd = '/home/user';
+  const execCommands = [];
 
   const clientListenServers = [];
   const windowChanges = [];
@@ -299,7 +430,7 @@ export async function startMockSshd({ user = 'root', password = 'test-pass-123',
     client.on('ready', () => {
       client.on('session', (accept) => {
         const session = accept();
-        attachMockSftp(session, tree, emit, sftpOpts);
+        attachMockSftp(session, tree, emit, sftpOpts, sftpFaults);
         session.on('pty', (ac) => ac());
         session.on('shell', (ac) => {
           emit('shell', +1);
@@ -411,19 +542,24 @@ export async function startMockSshd({ user = 'root', password = 'test-pass-123',
         });
         session.on('exec', (ac, reject, info) => {
           emit('exec', +1);
+          execCommands.push(String(info.command));
           const stream = ac();
           if (String(info.command).includes('__NB_PGID')) {
             // detached = 新会话/进程组,与 sshd 对 exec 会话 setsid 的行为一致。
             const child = spawn('sh', ['-c', toReal(info.command)], {
               cwd: realHome, detached: true, env: { ...process.env, HOME: realHome },
             });
-            child.stdout.on('data', (d) => stream.write(d));
-            child.stderr.on('data', (d) => stream.stderr.write(d));
+            const outWriter = createVirtualWriter((text) => { try { stream.write(text); } catch { /* closed */ } });
+            const errWriter = createVirtualWriter((text) => { try { stream.stderr.write(text); } catch { /* closed */ } });
+            child.stdout.on('data', (d) => outWriter.push(d));
+            child.stderr.on('data', (d) => errWriter.push(d));
             stream.on('data', (d) => { try { child.stdin.write(d); } catch { /* ignore */ } });
             stream.on('eof', () => { try { child.stdin.end(); } catch { /* ignore */ } });
             child.stdin.on('error', () => {});
             child.on('close', (code, signal) => {
               try {
+                outWriter.end();
+                errWriter.end();
                 if (signal) stream.exit(signal.replace(/^SIG/, ''), false, ''); else stream.exit(code ?? 0);
                 stream.end();
               } catch { /* 客户端已关通道 */ }
@@ -460,11 +596,19 @@ export async function startMockSshd({ user = 'root', password = 'test-pass-123',
             stream.end();
             return;
           }
-          // 文件面板 cwd 探针(ssh::CWD_PROBE 含 NB_CWD 标记):模拟
-          // "交互 shell 已 cd 到 ~/data" —— 用于回归"文件面板首次打开
-          // 默认落在当前主机命令执行路径"。
+          // 文件面板 / 终端 cwd 探针(ssh::CWD_PROBE 含 NB_CWD 标记):模拟
+          // "交互 shell 已 cd 到 terminalCwd(默认 /home/user/data)";
+          // terminalCwd 为空时输出空串,触发生产回退路径(`pwd 2>/dev/null || cd`)。
           if (String(info.command).includes('NB_CWD')) {
-            stream.write('NB_CWD /home/user/data\n');
+            if (terminalCwd) stream.write(`NB_CWD ${terminalCwd}\n`);
+            stream.exit(0);
+            stream.end();
+            return;
+          }
+          // AiLink / Batch 与兜底 cwd 探针(src-tauri/src/ssh/probe.rs 直接执行
+          // `pwd 2>/dev/null || cd`):返回登录家目录 /home/user,与终端目录 /home/user/data 区分。
+          if (String(info.command).trim() === 'pwd 2>/dev/null || cd') {
+            stream.write(`${loginCwd}\n`);
             stream.exit(0);
             stream.end();
             return;
@@ -582,6 +726,9 @@ export async function startMockSshd({ user = 'root', password = 'test-pass-123',
     windowChanges,
     shellWrites,
     shellCommands,
+    execCommands,
+    /// 调整交互终端 cwd 探针返回值(传 null 模拟无 PTY 探针结果以测试 pwd 回退)
+    setTerminalCwd: (dir) => { terminalCwd = dir ? String(dir) : null; },
     /// 运行中调整 SFTP READ 延迟(制造可观测的在途传输),0 = 关闭
     setSftpReadDelay: (ms) => { sftpOpts.readDelayMs = ms; },
     /// 模拟网络中断:直接销毁所有客户端 TCP 连接(不经过 SSH 协议层)。
@@ -596,6 +743,7 @@ export async function startMockSshd({ user = 'root', password = 'test-pass-123',
     /// AI 工具测试:同一份文件同时放进内存 SFTP 与真实 shell 的映射目录。
     realHome,
     toReal,
+    toVirtual,
     putRealFile: (p, data) => {
       tree.set(p, { type: 'file', data: Buffer.from(data), mtime: Math.floor(Date.now() / 1000), target: null });
       fs.mkdirSync(path.dirname(toReal(p)), { recursive: true });

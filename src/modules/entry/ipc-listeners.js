@@ -13,6 +13,7 @@ import { focusedFilePane, routeProgress, selectAllEntries, syncFilePanesForSessi
 import { rightTabShown, toggleRightTab } from '../right-panel.js';
 import { appShortcutOf, digitOf, matchAction } from '../keymap.js';
 import { sessionMoreItems, confirmAppClose } from './command-registry.js';
+import { canAcceptSessionMetrics } from '../../shared/session-metrics.js';
 import { isImeKeydown } from '../../shared/ime.js';
 
 export function bindIpcListeners() {
@@ -196,24 +197,12 @@ function scheduleMonitorRefresh() {
     // 文件分屏联动:标签内连接态变化 → 全断灰显 / 恢复连接自动刷新
     syncFilePanesForSession(sessionId);
   });
-  const acceptsMetricsFor = (session, m) => {
-    if (!session || session.manualDisconnect) return false;
-    const expectedEpoch = session.connectionEpoch;
-    const hasEventEpoch = m.connectionEpoch != null;
-    if (hasEventEpoch && expectedEpoch != null && m.connectionEpoch !== expectedEpoch) return false;
-    if (session.status == null) return true;
-    if (session.status === 'connected') return true;
-    return session.status === 'connecting'
-      && hasEventEpoch
-      && expectedEpoch != null
-      && m.connectionEpoch === expectedEpoch;
-  };
   window.nebula.on('ssh:metrics', (m) => {
     if (!m || !m.sessionId) return;
     // 入口拒绝已关闭/断开/旧连接代次的迟到监控事件,避免重建已清理记录或污染重连后的新代;
     // 同代新连接的首帧携带精确 connectionEpoch 时即便略早于 ssh:status 到达也放行不丢。
     const s = state.sessions.get(m.sessionId);
-    if (!acceptsMetricsFor(s, m)) return;
+    if (!canAcceptSessionMetrics(s, m)) return;
     // 后台主机的采样也要收:监控面板按主机聚合展示所有会话,不再只认活动会话。
     state.metrics.set(m.sessionId, m);
     recordSessionMetrics(m.sessionId, m);
@@ -224,13 +213,22 @@ function scheduleMonitorRefresh() {
   // 会话录制状态:后端是唯一事实源,这里只做镜像。started/stopped 由发起方
   // (toggleSessionRecord / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。
   window.nebula.on('log:state', (st) => {
+    if (!st) return;
     const session = state.sessions.get(st.sessionId);
-    // started/auto 是该会话新一轮录制(手动重开/重连自动接续)携带的新文件名,必须放行
-    // 同步 file/format/active —— 只比 logFile 会把它们当成旧文件的迟到事件丢掉,导致
-    // 重连后仍在录而状态栏/回放弹窗读到旧态。stopped/error/dropped 继续按文件名过滤,
-    // 防止上一个文件迟到的收尾事件把新录制的状态抹掉。
+    // 后端在 state.logs 临界区内为每次状态迁移分配全局单调 seq：
+    // - 带权威 seq 时以 seq 为唯一时序依据：更小 seq（或同 seq 冲突文件）视为过时通知直接丢弃
+    //   （含旧 auto 与过时 error/dropped 提示）；更大 seq 一律生效，避免当前为 A 时 B 先到
+    //   stopped(seq3) 被按文件名丢弃、随后后到 auto(seq2) 反而把 B 误标为运行中。
+    // - 无 seq 兼容路径沿用 started/auto 放行 + stopped/error/dropped 按文件名过滤。
+    const hasSeq = typeof st.seq === 'number' && Number.isFinite(st.seq) && st.seq > 0;
+    const prevSeq = typeof session?.logSeq === 'number' && Number.isFinite(session.logSeq) ? session.logSeq : 0;
+    const fileMatches = !st.file || !session?.logFile || session.logFile === st.file;
+    const staleSeq = !!session && hasSeq && prevSeq > 0
+      && (st.seq < prevSeq || (st.seq === prevSeq && !fileMatches));
+    if (staleSeq) return;
     const newRun = st.reason === 'started' || st.reason === 'auto';
-    if (session && (newRun || !st.file || !session.logFile || session.logFile === st.file)) {
+    if (session && (hasSeq || newRun || fileMatches)) {
+      if (hasSeq && st.seq > prevSeq) session.logSeq = st.seq;
       session.logActive = !!st.active;
       if (st.file) session.logFile = st.file;
       if (st.bytes != null) session.logBytes = st.bytes;
@@ -340,10 +338,14 @@ function scheduleMonitorRefresh() {
     const s = state.sessions.get(state.activeId);
     if (!s || !s.logActive || s.logBusy) return;
     api('log:status', { sessionId: s.sessionId }).then((r) => {
-      if (s.logActive && r && r.bytes != null) {
-        s.logBytes = r.bytes;
-        if (state.activeId === s.sessionId) updateStatusbar(s);
-      }
+      if (!s.logActive || !r || r.bytes == null) return;
+      const prevSeq = typeof s.logSeq === 'number' && Number.isFinite(s.logSeq) ? s.logSeq : 0;
+      const respSeq = typeof r.seq === 'number' && Number.isFinite(r.seq) ? r.seq : 0;
+      if (respSeq > 0 && respSeq < prevSeq) return;
+      if (r.file && s.logFile && r.file !== s.logFile) return;
+      if (respSeq > prevSeq) s.logSeq = respSeq;
+      s.logBytes = r.bytes;
+      if (state.activeId === s.sessionId) updateStatusbar(s);
     }).catch(() => {});
   };
   $('#log-badge')?.addEventListener('mouseenter', refreshLogHover);

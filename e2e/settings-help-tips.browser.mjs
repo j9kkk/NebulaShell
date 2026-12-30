@@ -25,67 +25,18 @@
 // 用法:node e2e/settings-help-tips.browser.mjs          (SHOT_DIR=... 可指定截图目录)
 //      NB_THEME=light node e2e/settings-help-tips.browser.mjs
 // 依赖:playwright + 本地 chromium;缺依赖时打印 SKIP 并以退出码 2 结束(不算通过)。
-import fs from 'node:fs';
-import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dist = path.join(root, 'dist');
-const PASS = '\x1b[32m✔\x1b[0m';
-const FAIL = '\x1b[31m✗\x1b[0m';
-const SKIP = '\x1b[33m…\x1b[0m';
+import {
+  FAIL,
+  PASS,
+  SKIP,
+  resolveTheme,
+  withBrowserSession,
+} from './helpers/browser-harness.mjs';
 
 const results = [];
 const check = (name, ok, detail = '') => {
   results.push({ name, ok: !!ok, detail });
   console.log(`${ok ? PASS : FAIL} ${name}${detail ? ' — ' + detail : ''}`);
-};
-
-async function resolvePlaywright() {
-  const candidates = [];
-  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE);
-  candidates.push(path.join(root, 'node_modules/playwright/index.mjs'));
-  candidates.push(path.join(root, 'node_modules/playwright-core/index.mjs'));
-  const npx = path.join(os.homedir(), '.npm/_npx');
-  if (fs.existsSync(npx)) {
-    for (const dir of await readdir(npx)) {
-      candidates.push(path.join(npx, dir, 'node_modules/playwright/index.mjs'));
-      candidates.push(path.join(npx, dir, 'node_modules/playwright-core/index.mjs'));
-    }
-  }
-  for (const file of candidates) {
-    if (!file || !fs.existsSync(file)) continue;
-    try {
-      return await import(pathToFileURL(file).href);
-    } catch { /* 下一个候选 */ }
-  }
-  return null;
-}
-
-async function resolveChromium() {
-  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
-  const cache = path.join(os.homedir(), '.cache/ms-playwright');
-  if (!fs.existsSync(cache)) return null;
-  const dirs = (await readdir(cache)).filter((d) => d.startsWith('chromium-')).sort().reverse();
-  for (const dir of dirs) {
-    for (const rel of ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-linux/headless_shell', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium']) {
-      const file = path.join(cache, dir, rel);
-      if (fs.existsSync(file)) return file;
-    }
-  }
-  return null;
-}
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
 };
 
 /// 假后端:只返回设置默认值/空主机/空云账号;其余通道沿用 null(与 terminal-theme 测试一致)。
@@ -115,80 +66,23 @@ function mockSource(theme) {
 `;
 }
 
-async function buildSite(dir, theme) {
-  await mkdir(dir, { recursive: true });
-  for (const entry of await readdir(dist, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    await copyFile(path.join(dist, entry.name), path.join(dir, entry.name));
-  }
-  const html = await readFile(path.join(dist, 'index.html'), 'utf8');
-  const marker = '<script src="./nebula-shim.js"></script>';
-  if (!html.includes(marker)) throw new Error('dist/index.html 里找不到 nebula-shim 脚本标签,构建产物结构与预期不符');
-  await writeFile(path.join(dir, 'index.html'), html.replace(marker, `<script src="./mock.js"></script>\n  ${marker}`));
-  await writeFile(path.join(dir, 'mock.js'), mockSource(theme));
-}
-
-function serve(dir) {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = decodeURIComponent((req.url || '/').split('?')[0]);
-      if (url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-      const rel = url === '/' ? 'index.html' : url.replace(/^\/+/, '');
-      const file = path.join(dir, rel);
-      if (!file.startsWith(dir)) { res.writeHead(403); res.end('forbidden'); return; }
-      const body = await readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
-      res.end(body);
-    } catch {
-      res.writeHead(404);
-      res.end('not found');
-    }
-  });
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  });
-}
-
 const SECTIONS = ['general', 'terminal', 'ai', 'cloud', 'log', 'keys'];
 const EXPECT_TIPS = { general: 2, terminal: 3, ai: 1, cloud: 1, log: 5, keys: 1 };
 const MARGIN = 8;
 
 async function main() {
-  if (!fs.existsSync(path.join(dist, 'index.html')) || !fs.existsSync(path.join(dist, 'app.js'))) {
-    console.error('缺少 dist/ 构建产物:先跑 `npm run build:web`');
-    process.exit(1);
-  }
-  const pw = await resolvePlaywright();
-  const chrome = await resolveChromium();
-  if (!pw || !pw.chromium) { console.log(`${SKIP} SKIP playwright 不可用`); process.exit(2); }
-  if (!chrome) { console.log(`${SKIP} SKIP 本地 chromium 不可用`); process.exit(2); }
-
-  const work = await mkdtemp(path.join(os.tmpdir(), 'nb-help-tips-'));
-  const site = path.join(work, 'site');
-  const theme = process.env.NB_THEME === 'light' ? 'light' : 'nebula';
-  await buildSite(site, theme);
-  const server = await serve(site);
-  const url = `http://127.0.0.1:${server.address().port}/index.html`;
-
-  const browser = await pw.chromium.launch({ headless: true, executablePath: chrome, args: ['--no-sandbox'] });
-  const context = await browser.newContext({ viewport: { width: 980, height: 720 }, reducedMotion: 'reduce' });
-  const page = await context.newPage();
-  page.setDefaultTimeout(6000);
-  const pageErrors = [];
-  page.on('pageerror', (e) => pageErrors.push(String(e.message)));
-  page.on('console', (m) => { if (m.type() === 'error') pageErrors.push('console: ' + m.text()); });
-
-  const shotDir = process.env.SHOT_DIR ? path.resolve(process.env.SHOT_DIR) : path.join(work, 'shots');
-  await mkdir(shotDir, { recursive: true });
-  const snap = async (name) => {
-    const file = path.join(shotDir, `${name}-${theme}.png`);
-    await page.screenshot({ path: file });
-    console.log(`   [shot] ${file}`);
-    return file;
-  };
-
-  const openSection = async (section) => {
+  const theme = resolveTheme();
+  const run = await withBrowserSession(
+    {
+      prefix: 'nb-help-tips-',
+      theme,
+      buildMockScript: ({ theme: t }) => mockSource(t),
+      viewport: { width: 980, height: 720 },
+      reducedMotion: 'reduce',
+      defaultTimeout: 6000,
+    },
+    async ({ url, page, pageErrors, snap }) => {
+      const openSection = async (section) => {
     await page.evaluate((s) => window.__nbTest.openSettings(s), section);
     await page.waitForSelector(`#settings-sec-${section}:not(.hidden)`, { timeout: 5000 });
     if (section === 'cloud') {
@@ -697,9 +591,12 @@ async function main() {
   // ---- 5. 控制台干净 ----
   const realErrors = pageErrors.filter((e) => !/favicon|net::ERR_FILE/.test(e));
   check('无页面/控制台报错', realErrors.length === 0, realErrors.slice(0, 3).join(' | '));
-
-  await browser.close();
-  server.close();
+    },
+  );
+  if (run.skipped) {
+    console.log(`${SKIP} SKIP ${run.reason}`);
+    process.exit(2);
+  }
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${failed.length === 0 ? PASS : FAIL} ${results.length - failed.length}/${results.length} 项通过 (theme=${theme})`);

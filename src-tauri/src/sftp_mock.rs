@@ -8,7 +8,8 @@ use crate::ssh::SshService;
 use russh::server::{Auth, Msg as ServerMsg, Session as ServerSession};
 use russh::{Channel as ServerChannel, ChannelId, Pty};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, FileMode, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, FileMode, Handle, Name, OpenFlags, Packet, Status,
+    StatusCode,
 };
 use russh_sftp::server::{Handler as SftpHandler, StatusReply};
 use serde_json::{json, Value};
@@ -83,6 +84,14 @@ pub(crate) struct SftpObserved {
     pub(crate) write_open_attempts: StdMutex<Vec<String>>,
     /// 全部读模式 open 尝试顺序（用于 downloadTree 同代次恢复不重复下载已完成文件断言）
     pub(crate) read_open_attempts: StdMutex<Vec<String>>,
+    /// 全部写模式 open 及其 flags（用于验证是否触发 TRUNCATE）
+    pub(crate) write_open_flags: StdMutex<Vec<(String, OpenFlags)>>,
+    /// 全部 posix-rename 尝试顺序 (from, to)
+    pub(crate) posix_rename_attempts: StdMutex<Vec<(String, String)>>,
+    /// 全部 hardlink@openssh.com 尝试顺序 (from, to)
+    pub(crate) hardlink_attempts: StdMutex<Vec<(String, String)>>,
+    /// 全部 remove 尝试顺序（含失败的，用于验证绝不删除未创建临时文件）
+    pub(crate) remove_attempts: StdMutex<Vec<String>>,
     /// 首次 opendir/mkdir/rename 到达时的确定性通知（避免测试轮询）
     pub(crate) op_entered: Arc<tokio::sync::Notify>,
 }
@@ -101,6 +110,10 @@ impl Default for SftpObserved {
             rename_attempts: StdMutex::new(Vec::new()),
             write_open_attempts: StdMutex::new(Vec::new()),
             read_open_attempts: StdMutex::new(Vec::new()),
+            write_open_flags: StdMutex::new(Vec::new()),
+            posix_rename_attempts: StdMutex::new(Vec::new()),
+            hardlink_attempts: StdMutex::new(Vec::new()),
+            remove_attempts: StdMutex::new(Vec::new()),
             op_entered: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -110,8 +123,33 @@ impl Default for SftpObserved {
 pub(crate) struct MockSftpOpts {
     pub(crate) data: Arc<Vec<u8>>,
     pub(crate) observed: Arc<SftpObserved>,
+    /// 启用内存文件存储（供 editor / publish_remote_file 等真实读写与故障注入测试使用）
+    pub(crate) use_file_store: bool,
+    /// 内存文件存储：路径 -> (字节内容, 权限位)
+    pub(crate) files: Arc<StdMutex<HashMap<String, (Vec<u8>, u32)>>>,
+    /// 对 `.nebula-edit-` 临时文件的 open(CREATE|WRITE|EXCL) 返回指定错误
+    pub(crate) fail_temp_open: Option<StatusCode>,
+    /// 对 WRITE 请求返回指定错误（若为 Some，所有 WRITE 均拒绝）
+    pub(crate) fail_write: Option<StatusCode>,
+    /// 仅当某次 WRITE 落在 `.nebula-edit-` 临时文件后，持续拒绝后续全部 WRITE（复现 review_edit_write_error）
+    pub(crate) fail_writes_from_temp: bool,
+    /// 对 SETSTAT 返回指定错误
+    pub(crate) fail_setstat: Option<StatusCode>,
+    /// 是否支持 posix-rename@openssh.com（false 时返回 OpUnsupported）
+    pub(crate) support_posix_rename: bool,
+    /// 是否在 SSH_FXP_VERSION 中声明 hardlink@openssh.com v1 扩展
+    pub(crate) advertise_hardlink: bool,
+    /// 当服务端已声明 hardlink@openssh.com 时强制返回指定错误（模拟底层盘不支持硬链接/权限失败）
+    pub(crate) fail_hardlink: Option<StatusCode>,
+    /// 普通 RENAME 遇目标已存在时是否拒绝（真实 SFTP v3 语义）
+    pub(crate) rename_reject_existing: bool,
     /// 该偏移及之后的 READ 一律回 Failure（模拟远端读失败）
     pub(crate) fail_from: Option<u64>,
+    /// 覆盖下载文件 `stat`/`lstat` 上报的 `attrs.size`：
+    /// - `None`：按实际数据长度上报；
+    /// - `Some(None)`：模拟服务端省略长度（未知长度）；
+    /// - `Some(Some(n))`：模拟 `stat` 上报 `n` 字节（配合更短/更长 `data` 测截短或变长）。
+    pub(crate) stat_size_override: Option<Option<u64>>,
     /// 每次处理 READ 前 sleep（给「取消/中止在途分段」留确定性窗口）
     pub(crate) read_delay: Duration,
     /// 每次处理 RMDIR 前 sleep（给「rmdir 超时不自动重放」留确定性窗口）
@@ -149,7 +187,18 @@ impl Default for MockSftpOpts {
         Self {
             data: Arc::new(Vec::new()),
             observed: Arc::new(SftpObserved::default()),
+            use_file_store: false,
+            files: Arc::new(StdMutex::new(HashMap::new())),
+            fail_temp_open: None,
+            fail_write: None,
+            fail_writes_from_temp: false,
+            fail_setstat: None,
+            support_posix_rename: true,
+            advertise_hardlink: false,
+            fail_hardlink: None,
+            rename_reject_existing: false,
             fail_from: None,
+            stat_size_override: None,
             read_delay: Duration::ZERO,
             rmdir_delay: Duration::ZERO,
             opendir_first_delay: Duration::ZERO,
@@ -182,24 +231,56 @@ fn dir_attrs() -> FileAttributes {
     }
 }
 
-fn file_attrs(len: u64) -> FileAttributes {
+fn file_attrs_with_mode(len: u64, mode: u32) -> FileAttributes {
     FileAttributes {
         size: Some(len),
         uid: None,
         user: None,
         gid: None,
         group: None,
-        permissions: Some(FileMode::REG.bits() | 0o644),
+        permissions: Some(FileMode::REG.bits() | (mode & 0o7777)),
         atime: None,
-        mtime: None,
+        mtime: Some(1_700_000_000),
     }
+}
+
+fn file_attrs(len: u64) -> FileAttributes {
+    file_attrs_with_mode(len, 0o644)
+}
+
+fn decode_posix_rename_args(data: &[u8]) -> Option<(String, String)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let l1 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let rest = data.get(4..)?;
+    let s1 = std::str::from_utf8(rest.get(..l1)?).ok()?.to_string();
+    let rest = rest.get(l1..)?;
+    if rest.len() < 4 {
+        return None;
+    }
+    let l2 = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    let s2 = std::str::from_utf8(rest.get(4..4 + l2)?).ok()?.to_string();
+    Some((s1, s2))
 }
 
 /// 每个 sftp 子系统通道一个：支持单文件偏移读写，也支持可选的目录树遍历与删除模拟。
 struct MockSftpFs {
     data: Arc<Vec<u8>>,
     observed: Arc<SftpObserved>,
+    use_file_store: bool,
+    files: Arc<StdMutex<HashMap<String, (Vec<u8>, u32)>>>,
+    fail_temp_open: Option<StatusCode>,
+    fail_write: Option<StatusCode>,
+    fail_writes_from_temp: bool,
+    writes_latched_fail: Arc<std::sync::atomic::AtomicBool>,
+    fail_setstat: Option<StatusCode>,
+    support_posix_rename: bool,
+    advertise_hardlink: bool,
+    fail_hardlink: Option<StatusCode>,
+    rename_reject_existing: bool,
     fail_from: Option<u64>,
+    stat_size_override: Option<Option<u64>>,
     read_delay: Duration,
     rmdir_delay: Duration,
     opendir_first_delay: Duration,
@@ -228,6 +309,21 @@ impl SftpHandler for MockSftpFs {
         StatusReply::new(StatusCode::OpUnsupported)
     }
 
+    fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> impl Future<Output = Result<russh_sftp::protocol::Version, Self::Error>> + Send {
+        let mut version = russh_sftp::protocol::Version::new();
+        if self.advertise_hardlink {
+            version.extensions.insert(
+                russh_sftp::extensions::HARDLINK.to_string(),
+                "1".to_string(),
+            );
+        }
+        std::future::ready(Ok(version))
+    }
+
     fn open(
         &mut self,
         id: u32,
@@ -235,10 +331,57 @@ impl SftpHandler for MockSftpFs {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> impl Future<Output = Result<Handle, Self::Error>> + Send {
-        let handle = format!("h{}", self.next_handle);
-        self.next_handle += 1;
-        self.handles.insert(handle.clone(), filename.clone());
         let is_write = pflags.contains(OpenFlags::WRITE);
+        if is_write {
+            self.observed
+                .write_open_flags
+                .lock()
+                .unwrap()
+                .push((filename.clone(), pflags));
+        }
+        let store_err = if self.use_file_store {
+            if is_write && filename.contains(".nebula-edit-") {
+                if let Some(code) = self.fail_temp_open {
+                    Some(code)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                let mut files = self.files.lock().unwrap();
+                let exists = files.contains_key(&filename);
+                if is_write {
+                    if pflags.contains(OpenFlags::CREATE)
+                        && pflags.contains(OpenFlags::EXCLUDE)
+                        && exists
+                    {
+                        return Some(StatusCode::Failure);
+                    }
+                    if !exists {
+                        if !pflags.contains(OpenFlags::CREATE) {
+                            return Some(StatusCode::NoSuchFile);
+                        }
+                        files.insert(filename.clone(), (Vec::new(), 0o644));
+                    } else if pflags.contains(OpenFlags::TRUNCATE) {
+                        if let Some((buf, _)) = files.get_mut(&filename) {
+                            buf.clear();
+                        }
+                    }
+                } else if !exists {
+                    return Some(StatusCode::NoSuchFile);
+                }
+                None
+            })
+        } else {
+            None
+        };
+        let handle = format!("h{}", self.next_handle);
+        if store_err.is_none() {
+            self.next_handle += 1;
+            self.handles.insert(handle.clone(), filename.clone());
+        }
         let read_delay = if !is_write {
             let prior_count = {
                 let mut list = self.observed.read_open_attempts.lock().unwrap();
@@ -271,7 +414,57 @@ impl SftpHandler for MockSftpFs {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            if let Some(code) = store_err {
+                return Err(StatusReply::new(code));
+            }
             Ok(Handle { id, handle })
+        }
+    }
+
+    fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let filename = self.handles.get(&handle).cloned();
+        let use_file_store = self.use_file_store;
+        let files = self.files.clone();
+        let fail_write = self.fail_write;
+        let fail_writes_from_temp = self.fail_writes_from_temp;
+        let writes_latched_fail = self.writes_latched_fail.clone();
+        async move {
+            let Some(name) = filename else {
+                return Err(StatusReply::new(StatusCode::NoSuchFile));
+            };
+            if fail_writes_from_temp && name.contains(".nebula-edit-") {
+                writes_latched_fail.store(true, Ordering::SeqCst);
+            }
+            if writes_latched_fail.load(Ordering::SeqCst) {
+                return Err(StatusReply::new(StatusCode::Failure));
+            }
+            if let Some(code) = fail_write {
+                return Err(StatusReply::new(code));
+            }
+            if use_file_store {
+                let mut map = files.lock().unwrap();
+                let Some((buf, _)) = map.get_mut(&name) else {
+                    return Err(StatusReply::new(StatusCode::NoSuchFile));
+                };
+                let start = offset as usize;
+                let end = start + data.len();
+                if end > buf.len() {
+                    buf.resize(end, 0);
+                }
+                buf[start..end].copy_from_slice(&data);
+            }
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
         }
     }
 
@@ -283,6 +476,8 @@ impl SftpHandler for MockSftpFs {
         len: u32,
     ) -> impl Future<Output = Result<Data, Self::Error>> + Send {
         let data = self.data.clone();
+        let use_file_store = self.use_file_store;
+        let files = self.files.clone();
         let observed = self.observed.clone();
         let fail_from = self.fail_from;
         let delay = self.read_delay;
@@ -296,7 +491,7 @@ impl SftpHandler for MockSftpFs {
                 .swap(false, std::sync::atomic::Ordering::SeqCst);
         let stream_kill = self.stream_kill.clone();
         async move {
-            let Some(_name) = filename else {
+            let Some(name) = filename else {
                 return Err(StatusReply::new(StatusCode::NoSuchFile));
             };
             observed.reads.fetch_add(1, Ordering::SeqCst);
@@ -309,6 +504,21 @@ impl SftpHandler for MockSftpFs {
             }
             if fail_from.is_some_and(|from| offset >= from) {
                 return Err(StatusReply::new(StatusCode::Failure));
+            }
+            if use_file_store {
+                let map = files.lock().unwrap();
+                let Some((buf, _)) = map.get(&name) else {
+                    return Err(StatusReply::new(StatusCode::NoSuchFile));
+                };
+                let start = offset as usize;
+                if start >= buf.len() {
+                    return Err(StatusReply::new(StatusCode::Eof));
+                }
+                let end = (start + len as usize).min(buf.len());
+                return Ok(Data {
+                    id,
+                    data: buf[start..end].to_vec(),
+                });
             }
             let start = offset as usize;
             if start >= data.len() {
@@ -325,12 +535,29 @@ impl SftpHandler for MockSftpFs {
     fn stat(
         &mut self,
         id: u32,
-        _path: String,
+        path: String,
     ) -> impl Future<Output = Result<Attrs, Self::Error>> + Send {
-        std::future::ready(Ok(Attrs {
-            id,
-            attrs: file_attrs(self.data.len() as u64),
-        }))
+        if self.use_file_store {
+            if self.dirs.contains_key(&path) {
+                return std::future::ready(Ok(Attrs {
+                    id,
+                    attrs: dir_attrs(),
+                }));
+            }
+            let map = self.files.lock().unwrap();
+            return match map.get(&path) {
+                Some((buf, mode)) => std::future::ready(Ok(Attrs {
+                    id,
+                    attrs: file_attrs_with_mode(buf.len() as u64, *mode),
+                })),
+                None => std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile))),
+            };
+        }
+        let mut attrs = file_attrs(self.data.len() as u64);
+        if let Some(size_override) = self.stat_size_override {
+            attrs.size = size_override;
+        }
+        std::future::ready(Ok(Attrs { id, attrs }))
     }
 
     fn lstat(
@@ -338,13 +565,59 @@ impl SftpHandler for MockSftpFs {
         id: u32,
         path: String,
     ) -> impl Future<Output = Result<Attrs, Self::Error>> + Send {
+        if self.use_file_store {
+            if self.dirs.contains_key(&path) {
+                return std::future::ready(Ok(Attrs {
+                    id,
+                    attrs: dir_attrs(),
+                }));
+            }
+            let map = self.files.lock().unwrap();
+            return match map.get(&path) {
+                Some((buf, mode)) => std::future::ready(Ok(Attrs {
+                    id,
+                    attrs: file_attrs_with_mode(buf.len() as u64, *mode),
+                })),
+                None => std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile))),
+            };
+        }
         let is_dir = self.dirs.contains_key(&path);
         let attrs = if is_dir {
             dir_attrs()
         } else {
-            file_attrs(self.data.len() as u64)
+            let mut attrs = file_attrs(self.data.len() as u64);
+            if let Some(size_override) = self.stat_size_override {
+                attrs.size = size_override;
+            }
+            attrs
         };
         std::future::ready(Ok(Attrs { id, attrs }))
+    }
+
+    fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        if let Some(code) = self.fail_setstat {
+            return std::future::ready(Err(StatusReply::new(code)));
+        }
+        if self.use_file_store {
+            let mut map = self.files.lock().unwrap();
+            let Some((_, mode)) = map.get_mut(&path) else {
+                return std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile)));
+            };
+            if let Some(p) = attrs.permissions {
+                *mode = p & 0o7777;
+            }
+        }
+        std::future::ready(Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        }))
     }
 
     fn opendir(
@@ -422,15 +695,30 @@ impl SftpHandler for MockSftpFs {
     ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
         let observed = self.observed.clone();
         let delay = self.rename_delay;
+        let use_file_store = self.use_file_store;
+        let files = self.files.clone();
+        let reject_existing = self.rename_reject_existing;
         async move {
             observed
                 .rename_attempts
                 .lock()
                 .unwrap()
-                .push((oldpath, newpath));
+                .push((oldpath.clone(), newpath.clone()));
             observed.op_entered.notify_waiters();
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
+            }
+            if use_file_store {
+                let mut map = files.lock().unwrap();
+                if !map.contains_key(&oldpath) {
+                    return Err(StatusReply::new(StatusCode::NoSuchFile));
+                }
+                if reject_existing && map.contains_key(&newpath) {
+                    return Err(StatusReply::new(StatusCode::Failure));
+                }
+                if let Some(entry) = map.remove(&oldpath) {
+                    map.insert(newpath, entry);
+                }
             }
             Ok(Status {
                 id,
@@ -438,6 +726,77 @@ impl SftpHandler for MockSftpFs {
                 error_message: "Ok".into(),
                 language_tag: "en-US".into(),
             })
+        }
+    }
+
+    fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<Packet, Self::Error>> + Send {
+        let observed = self.observed.clone();
+        let use_file_store = self.use_file_store;
+        let files = self.files.clone();
+        let support_posix_rename = self.support_posix_rename;
+        let fail_hardlink = self.fail_hardlink;
+        async move {
+            if request == russh_sftp::extensions::HARDLINK {
+                let Some((oldpath, newpath)) = decode_posix_rename_args(&data) else {
+                    return Err(StatusReply::new(StatusCode::BadMessage));
+                };
+                observed
+                    .hardlink_attempts
+                    .lock()
+                    .unwrap()
+                    .push((oldpath.clone(), newpath.clone()));
+                if let Some(code) = fail_hardlink {
+                    return Err(StatusReply::new(code));
+                }
+                if use_file_store {
+                    let mut map = files.lock().unwrap();
+                    let Some(entry) = map.get(&oldpath).cloned() else {
+                        return Err(StatusReply::new(StatusCode::NoSuchFile));
+                    };
+                    if map.contains_key(&newpath) {
+                        return Err(StatusReply::new(StatusCode::Failure));
+                    }
+                    map.insert(newpath, entry);
+                }
+                return Ok(Packet::Status(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en-US".into(),
+                }));
+            }
+            if request != "posix-rename@openssh.com" {
+                return Err(StatusReply::new(StatusCode::OpUnsupported));
+            }
+            let Some((oldpath, newpath)) = decode_posix_rename_args(&data) else {
+                return Err(StatusReply::new(StatusCode::BadMessage));
+            };
+            observed
+                .posix_rename_attempts
+                .lock()
+                .unwrap()
+                .push((oldpath.clone(), newpath.clone()));
+            if !support_posix_rename {
+                return Err(StatusReply::new(StatusCode::OpUnsupported));
+            }
+            if use_file_store {
+                let mut map = files.lock().unwrap();
+                let Some(entry) = map.remove(&oldpath) else {
+                    return Err(StatusReply::new(StatusCode::NoSuchFile));
+                };
+                map.insert(newpath, entry);
+            }
+            Ok(Packet::Status(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            }))
         }
     }
 
@@ -468,8 +827,16 @@ impl SftpHandler for MockSftpFs {
         id: u32,
         filename: String,
     ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        self.observed
+            .remove_attempts
+            .lock()
+            .unwrap()
+            .push(filename.clone());
         if self.fail_remove.contains(&filename) {
             return std::future::ready(Err(StatusReply::new(StatusCode::PermissionDenied)));
+        }
+        if self.use_file_store && self.files.lock().unwrap().remove(&filename).is_none() {
+            return std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile)));
         }
         self.observed.removed_files.lock().unwrap().push(filename);
         std::future::ready(Ok(Status {
@@ -622,7 +989,19 @@ impl russh::server::Handler for SftpSshd {
         let fs = MockSftpFs {
             data: self.opts.data.clone(),
             observed: self.opts.observed.clone(),
+            use_file_store: self.opts.use_file_store,
+            files: self.opts.files.clone(),
+            fail_temp_open: self.opts.fail_temp_open,
+            fail_write: self.opts.fail_write,
+            fail_writes_from_temp: self.opts.fail_writes_from_temp,
+            writes_latched_fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_setstat: self.opts.fail_setstat,
+            support_posix_rename: self.opts.support_posix_rename,
+            advertise_hardlink: self.opts.advertise_hardlink,
+            fail_hardlink: self.opts.fail_hardlink,
+            rename_reject_existing: self.opts.rename_reject_existing,
             fail_from: self.opts.fail_from,
+            stat_size_override: self.opts.stat_size_override,
             read_delay: self.opts.read_delay,
             rmdir_delay: self.opts.rmdir_delay,
             opendir_first_delay: self.opts.opendir_first_delay,

@@ -26,7 +26,7 @@ pub use crate::session_meta::{host_summary_of, label_of, Endpoint};
 use crate::ssh::SshService;
 use russh_sftp::protocol::OpenFlags;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -38,8 +38,8 @@ mod task;
 #[cfg(test)]
 mod tests;
 
-use ledger::load_ledger;
-use task::Task;
+use ledger::{load_ledger, LedgerState};
+use task::{FinalOutcome, StopReason, Task};
 
 const MAX_DEPTH: usize = 128;
 const MAX_ENTRIES: usize = 100_000;
@@ -48,8 +48,16 @@ const ENDPOINT_CONCURRENCY: usize = 1;
 const ENDPOINT_SEM_SWEEP_INTERVAL: u64 = 64;
 const ENDPOINT_MAP_SHRINK_THRESHOLD: usize = 64;
 const RENAME_ATTEMPTS: usize = 1000;
-/// 注册表里的终态任务上限:超出后先淘汰最早的终态任务(UI 自己留快照)
+/// 注册表里的终态历史上限:超出后按 FIFO 淘汰最早的终态任务,绝不淘汰活跃任务
 const MAX_RETAINED: usize = 100;
+/// 活跃(排队/传输中/待冲突/取消中)任务上限:满时在接收新任务前明确拒绝
+const MAX_ACTIVE_TASKS: usize = 256;
+
+#[derive(Default)]
+struct TaskRegistry {
+    active: Vec<Arc<Task>>,
+    history: VecDeque<Arc<Task>>,
+}
 
 type EndpointSemMap = Arc<Mutex<HashMap<String, Weak<Semaphore>>>>;
 
@@ -109,18 +117,71 @@ impl EndpointPermit {
 
 pub struct TransferManager {
     pub(super) ssh: Arc<SshService>,
-    tasks: Mutex<Vec<Arc<Task>>>,
+    tasks: Mutex<TaskRegistry>,
+    max_active_tasks: usize,
     schedule: Arc<Semaphore>,
     endpoint_sems: EndpointSemMap,
     /// 端点信号量获取计数:周期性清扫可能残留的失效 Weak 项
     endpoint_sem_ops: AtomicU64,
     ledger_path: PathBuf,
-    /// 主机摘要 → 待清理的远端临时文件路径(跨重启持久化)
-    ledger: Mutex<HashMap<String, Vec<String>>>,
+    /// 主机摘要 → 活跃/清理中/可回收的远端临时文件路径(跨重启持久化)
+    ledger: Mutex<LedgerState>,
     /// 台账落盘临时文件唯一序号(防并发写覆盖同一个 .tmp)
     ledger_seq: AtomicU64,
     /// 台账落盘串行闸:快照与 rename 在锁内推进,避免旧快照覆盖新快照
     ledger_io: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SftpErrKind {
+    NotFound,
+    PermissionDenied,
+    Disconnected,
+    Other,
+}
+
+pub(super) fn classify_sftp_error(err: &russh_sftp::client::error::Error) -> SftpErrKind {
+    use russh_sftp::client::error::Error as SftpError;
+    use russh_sftp::protocol::StatusCode;
+    match err {
+        SftpError::Status(s) => match s.status_code {
+            StatusCode::NoSuchFile => SftpErrKind::NotFound,
+            StatusCode::PermissionDenied => SftpErrKind::PermissionDenied,
+            StatusCode::NoConnection | StatusCode::ConnectionLost => SftpErrKind::Disconnected,
+            _ => SftpErrKind::Other,
+        },
+        SftpError::Timeout | SftpError::IO(_) => SftpErrKind::Disconnected,
+        other => {
+            if crate::sftp::is_channel_dead_error(&other.to_string()) {
+                SftpErrKind::Disconnected
+            } else {
+                SftpErrKind::Other
+            }
+        }
+    }
+}
+
+pub(super) enum ProbeOutcome {
+    Exists(russh_sftp::protocol::FileAttributes),
+    NotFound,
+    PermissionDenied(String),
+    Disconnected(String),
+    Other(String),
+}
+
+pub(super) async fn probe_path(sftp: &russh_sftp::client::SftpSession, path: &str) -> ProbeOutcome {
+    match sftp.symlink_metadata(path).await {
+        Ok(meta) => ProbeOutcome::Exists(meta),
+        Err(err) => {
+            let msg = err.to_string();
+            match classify_sftp_error(&err) {
+                SftpErrKind::NotFound => ProbeOutcome::NotFound,
+                SftpErrKind::PermissionDenied => ProbeOutcome::PermissionDenied(msg),
+                SftpErrKind::Disconnected => ProbeOutcome::Disconnected(msg),
+                SftpErrKind::Other => ProbeOutcome::Other(msg),
+            }
+        }
+    }
 }
 
 pub(super) enum Kind {
@@ -166,28 +227,39 @@ pub(super) fn join_base(display: &str) -> String {
     display.rsplit('/').next().unwrap_or(display).to_string()
 }
 
-/// 在 parent 下为 base 找一个不存在的名字:base → "base (1)" → "base (2)"…
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FreeNameOutcome {
+    Found(String),
+    Exhausted,
+    PermissionDenied(String),
+    Disconnected(String),
+    Other(String),
+}
+
+/// 在 parent 下从 `*next_index` 起为 base 找一个明确不存在(NotFound)的名字:
+/// base → "base (1)" → "base (2)"… 并推进游标避免重选时从 0 重复探测。
+/// 权限拒绝、断链与其他探测错误直接回传,绝不把出错误判为不存在。
 /// 与上传自动重命名同规则(扩展名保留、点文件整体加后缀)。
 pub(super) async fn free_name(
     sftp: &Arc<russh_sftp::client::SftpSession>,
     parent: &str,
     base: &str,
-) -> Option<String> {
-    for i in 0..RENAME_ATTEMPTS {
-        let candidate = if i == 0 {
-            base.to_string()
-        } else {
-            match base.rfind('.').filter(|i| *i > 0) {
-                Some(dot) => format!("{} ({}){}", &base[..dot], i, &base[dot..]),
-                None => format!("{} ({})", base, i),
-            }
-        };
-        let full = format!("{parent}/{candidate}");
-        if sftp.symlink_metadata(&full).await.is_err() {
-            return Some(candidate);
+    next_index: &mut usize,
+) -> FreeNameOutcome {
+    while *next_index < RENAME_ATTEMPTS {
+        let i = *next_index;
+        *next_index += 1;
+        let candidate = crate::session_meta::numbered_name(base, i);
+        let full = join_remote(parent, &candidate);
+        match probe_path(sftp, &full).await {
+            ProbeOutcome::NotFound => return FreeNameOutcome::Found(candidate),
+            ProbeOutcome::Exists(_) => continue,
+            ProbeOutcome::PermissionDenied(e) => return FreeNameOutcome::PermissionDenied(e),
+            ProbeOutcome::Disconnected(e) => return FreeNameOutcome::Disconnected(e),
+            ProbeOutcome::Other(e) => return FreeNameOutcome::Other(e),
         }
     }
-    None
+    FreeNameOutcome::Exhausted
 }
 
 /// 在目标目录下以独占创建分配任务私有的 .part 临时文件
@@ -211,11 +283,20 @@ pub(super) async fn alloc_part(
 
 impl TransferManager {
     pub fn new(ssh: Arc<SshService>, ledger_dir: PathBuf) -> Self {
+        Self::new_with_limits(ssh, ledger_dir, MAX_ACTIVE_TASKS)
+    }
+
+    pub(super) fn new_with_limits(
+        ssh: Arc<SshService>,
+        ledger_dir: PathBuf,
+        max_active_tasks: usize,
+    ) -> Self {
         let ledger_path = ledger_dir.join("transfer-cleanup.json");
         let ledger = load_ledger(&ledger_path);
         TransferManager {
             ssh,
-            tasks: Mutex::new(Vec::new()),
+            tasks: Mutex::new(TaskRegistry::default()),
+            max_active_tasks: max_active_tasks.max(1),
             schedule: Arc::new(Semaphore::new(GLOBAL_CONCURRENCY)),
             endpoint_sems: Arc::new(Mutex::new(HashMap::new())),
             endpoint_sem_ops: AtomicU64::new(0),
@@ -322,6 +403,12 @@ impl TransferManager {
                 return Err(format!("无效的条目名称: {name:?}"));
             }
         }
+        if self.tasks.lock().unwrap().active.len() >= self.max_active_tasks {
+            return Err(format!(
+                "传输队列已满(最多 {} 个活跃任务),请等待或取消部分任务后重试",
+                self.max_active_tasks
+            ));
+        }
         let (src, dst) = tokio::join!(
             self.ssh.session_endpoint(src_session),
             self.ssh.session_endpoint(dst_session)
@@ -342,7 +429,17 @@ impl TransferManager {
         // 自动重命名);目录复制进自身子树一律拒绝。
         // 规范化路径后按 '/' 边界比较,不用字符串前缀。
         if src.session_id == dst.session_id {
-            let sftp = self.ssh.open_sftp(&src.session_id).await?;
+            let sftp = self
+                .ssh
+                .open_sftp_for_epoch(&src.session_id, src.epoch)
+                .await
+                .map_err(|e| {
+                    if e.contains("换代") {
+                        "源连接已变化,请重新操作".to_string()
+                    } else {
+                        e
+                    }
+                })?;
             let cwd = sftp
                 .canonicalize(src_dir)
                 .await
@@ -376,16 +473,14 @@ impl TransferManager {
             emitter,
         ));
         {
-            let mut tasks = self.tasks.lock().unwrap();
-            tasks.push(task.clone());
-            while tasks.len() > MAX_RETAINED {
-                // 先淘汰最早的终态任务;全是活跃任务时按 FIFO 兜底
-                if let Some(idx) = tasks.iter().position(|t| t.is_terminal()) {
-                    tasks.remove(idx);
-                } else {
-                    tasks.remove(0);
-                }
+            let mut reg = self.tasks.lock().unwrap();
+            if reg.active.len() >= self.max_active_tasks {
+                return Err(format!(
+                    "传输队列已满(最多 {} 个活跃任务),请等待或取消部分任务后重试",
+                    self.max_active_tasks
+                ));
             }
+            reg.active.push(task.clone());
         }
         task.emit_task();
         let manager = self.clone();
@@ -397,9 +492,10 @@ impl TransferManager {
 
     pub fn cancel(&self, task_id: &str) -> Result<Value, String> {
         let task = self.find(task_id).ok_or("任务不存在")?;
-        task.cancel.store(true, Ordering::SeqCst);
+        task.request_cancel();
         // 冲突等待中以"取消剩余"结算,执行循环尽快退出
-        if let Ok(mut slot) = task.conflict_slot.try_lock() {
+        {
+            let mut slot = task.conflict_slot.lock().unwrap();
             if let Some((_, sender)) = slot.take() {
                 let _ = sender.send(json!({ "policy": "cancelRest" }));
             }
@@ -417,7 +513,10 @@ impl TransferManager {
         decision: Value,
     ) -> Result<Value, String> {
         let task = self.find(task_id).ok_or("任务不存在")?;
-        let mut slot = task.conflict_slot.lock().await;
+        if task.is_terminal() {
+            return Err("冲突已失效或已被处理".into());
+        }
+        let mut slot = task.conflict_slot.lock().unwrap();
         match slot.take() {
             Some((pending_id, sender)) if pending_id == conflict_id => {
                 let _ = sender.send(decision);
@@ -433,10 +532,10 @@ impl TransferManager {
     }
 
     pub fn list(&self) -> Vec<Value> {
-        self.tasks
-            .lock()
-            .unwrap()
+        let reg = self.tasks.lock().unwrap();
+        reg.history
             .iter()
+            .chain(reg.active.iter())
             .map(|t| t.snapshot())
             .collect()
     }
@@ -446,6 +545,7 @@ impl TransferManager {
         self.tasks
             .lock()
             .unwrap()
+            .active
             .iter()
             .filter(|t| {
                 !t.is_terminal()
@@ -457,48 +557,191 @@ impl TransferManager {
     }
 
     fn find(&self, task_id: &str) -> Option<Arc<Task>> {
-        self.tasks
-            .lock()
-            .unwrap()
+        let reg = self.tasks.lock().unwrap();
+        reg.active
             .iter()
             .find(|t| t.id == task_id)
+            .or_else(|| reg.history.iter().find(|t| t.id == task_id))
             .cloned()
     }
 
+    fn archive_in_reg(reg: &mut TaskRegistry, task_id: &str) {
+        if let Some(idx) = reg.active.iter().position(|t| t.id == task_id) {
+            let done = reg.active.remove(idx);
+            reg.history.push_back(done);
+            while reg.history.len() > MAX_RETAINED {
+                reg.history.pop_front();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn archive_task(&self, task: &Arc<Task>) {
+        if !task.is_terminal() {
+            return;
+        }
+        let mut reg = self.tasks.lock().unwrap();
+        Self::archive_in_reg(&mut reg, &task.id);
+    }
+
+    fn settle_and_archive(&self, task: &Arc<Task>, settle: impl FnOnce() -> bool) {
+        let changed = {
+            let mut reg = self.tasks.lock().unwrap();
+            let changed = settle();
+            Self::archive_in_reg(&mut reg, &task.id);
+            changed
+        };
+        if changed {
+            task.emit_task();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_active_for_test(&self, task: Arc<Task>) -> Result<(), String> {
+        let mut reg = self.tasks.lock().unwrap();
+        if reg.active.len() >= self.max_active_tasks {
+            return Err(format!(
+                "传输队列已满(最多 {} 个活跃任务),请等待或取消部分任务后重试",
+                self.max_active_tasks
+            ));
+        }
+        reg.active.push(task);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn archive_for_test(&self, task: &Arc<Task>) {
+        self.archive_task(task);
+    }
+
+    #[cfg(test)]
+    pub(super) fn registry_counts(&self) -> (usize, usize) {
+        let reg = self.tasks.lock().unwrap();
+        (reg.active.len(), reg.history.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn schedule_available_permits(&self) -> usize {
+        self.schedule.available_permits()
+    }
+
     async fn run(self: Arc<Self>, task: Arc<Task>) {
-        let _global = self
-            .schedule
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("semaphore closed");
+        if task.cancelled() {
+            return self.finish(&task, FinalOutcome::Cancelled).await;
+        }
+        let global_permit = tokio::select! {
+            biased;
+            _ = task.wait_cancelled() => {
+                return self.finish(&task, FinalOutcome::Cancelled).await;
+            }
+            permit = self.schedule.clone().acquire_owned() => {
+                permit.expect("semaphore closed")
+            }
+        };
+        if task.cancelled() {
+            drop(global_permit);
+            return self.finish(&task, FinalOutcome::Cancelled).await;
+        }
         // 每连接同时只跑 1 个数据传输;按 sessionId 排序顺序获取防死锁。
         // 同端点复制(src/dst 同 sessionId)只 acquire 一次,避免同一容量 1 信号量自锁。
-        let (permits, sf, df) = tokio::join!(
-            self.acquire_endpoint_permits(&task.src.session_id, &task.dst.session_id),
-            self.ssh.open_sftp(&task.src.session_id),
-            self.ssh.open_sftp(&task.dst.session_id)
-        );
-        let _endpoint_permits = match permits {
-            Ok(p) => p,
-            Err(_) => return self.fail(&task, "传输调度失败".into()).await,
+        let endpoint_permits = tokio::select! {
+            biased;
+            _ = task.wait_cancelled() => {
+                drop(global_permit);
+                return self.finish(&task, FinalOutcome::Cancelled).await;
+            }
+            permits = self.acquire_endpoint_permits(&task.src.session_id, &task.dst.session_id) => {
+                match permits {
+                    Ok(p) => p,
+                    Err(_) => {
+                        drop(global_permit);
+                        return self.fail(&task, "传输调度失败".into()).await;
+                    }
+                }
+            }
         };
-        let (sf, df) = match (sf, df) {
-            (Ok(s), Ok(d)) => (s, d),
-            (Err(e), _) => return self.fail(&task, format!("源连接不可用: {e}")).await,
-            (_, Err(e)) => return self.fail(&task, format!("目标连接不可用: {e}")).await,
+        if task.cancelled() {
+            drop(endpoint_permits);
+            drop(global_permit);
+            return self.finish(&task, FinalOutcome::Cancelled).await;
+        }
+        // 已拿到调度许可并进入 SFTP 协商:禁止用 select! 丢弃 open_sftp_for_epoch future,
+        // 否则其内部 UnpublishedSftp 析构会强杀整条 SSH 传输、连带断开终端会话。
+        // 改在协商前后与源/目标之间及时检查取消,既不伤终端又不开启多余协商。
+        let sf = match self
+            .ssh
+            .open_sftp_for_epoch(&task.src.session_id, task.src.epoch)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                drop(endpoint_permits);
+                drop(global_permit);
+                if task.cancelled() {
+                    return self.finish(&task, FinalOutcome::Cancelled).await;
+                }
+                if !self.endpoints_valid(&task).await {
+                    return self
+                        .interrupt(&task, "连接已断开或已重连,任务中断".into())
+                        .await;
+                }
+                return self.fail(&task, format!("源连接不可用: {e}")).await;
+            }
         };
+        if task.cancelled() {
+            drop(endpoint_permits);
+            drop(global_permit);
+            return self.finish(&task, FinalOutcome::Cancelled).await;
+        }
+        let df = if task.dst.session_id == task.src.session_id && task.dst.epoch == task.src.epoch {
+            sf.clone()
+        } else {
+            match self
+                .ssh
+                .open_sftp_for_epoch(&task.dst.session_id, task.dst.epoch)
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    drop(endpoint_permits);
+                    drop(global_permit);
+                    if task.cancelled() {
+                        return self.finish(&task, FinalOutcome::Cancelled).await;
+                    }
+                    if !self.endpoints_valid(&task).await {
+                        return self
+                            .interrupt(&task, "连接已断开或已重连,任务中断".into())
+                            .await;
+                    }
+                    return self.fail(&task, format!("目标连接不可用: {e}")).await;
+                }
+            }
+        };
+        if task.cancelled() {
+            drop(endpoint_permits);
+            drop(global_permit);
+            return self.finish(&task, FinalOutcome::Cancelled).await;
+        }
         if !self.endpoints_valid(&task).await {
+            drop(endpoint_permits);
+            drop(global_permit);
             return self
                 .interrupt(&task, "连接已断开或已重连,任务中断".into())
                 .await;
         }
+        if task.cancelled() {
+            drop(endpoint_permits);
+            drop(global_permit);
+            return self.finish(&task, FinalOutcome::Cancelled).await;
+        }
         task.set_stage("transferring");
+        let mut outcome = FinalOutcome::Completed;
         for name in task.items.clone() {
-            if task.cancel.load(Ordering::SeqCst) {
+            if task.cancelled() {
+                outcome = FinalOutcome::Cancelled;
                 break;
             }
-            let r = self
+            match self
                 .copy_top(
                     &task,
                     &sf,
@@ -508,22 +751,34 @@ impl TransferManager {
                     &name,
                     0,
                 )
-                .await;
-            if let Err(e) = r {
-                if e == "__cancelled__" {
+                .await
+            {
+                Ok(()) => {}
+                Err(StopReason::Cancelled) => {
+                    outcome = FinalOutcome::Cancelled;
                     break;
                 }
-                if e == "__interrupted__" {
+                Err(StopReason::Interrupted(msg)) => {
                     return self
-                        .interrupt(&task, "连接已断开或已重连,任务中断".into())
+                        .interrupt_with_permits(
+                            &task,
+                            msg,
+                            Some(global_permit),
+                            Some(endpoint_permits),
+                        )
                         .await;
                 }
-                if e == "__truncated__" {
+                Err(StopReason::Truncated) => {
+                    outcome = FinalOutcome::Truncated;
                     break;
                 }
             }
         }
-        self.finish(&task).await;
+        if outcome == FinalOutcome::Completed && task.cancelled() {
+            outcome = FinalOutcome::Cancelled;
+        }
+        self.finish_with_permits(&task, outcome, Some(global_permit), Some(endpoint_permits))
+            .await;
     }
 
     pub(super) async fn endpoints_valid(&self, task: &Arc<Task>) -> bool {
@@ -536,17 +791,40 @@ impl TransferManager {
 
     async fn fail(&self, task: &Arc<Task>, error: String) {
         self.cleanup_temps(task).await;
-        task.settle("failed", Some(error));
+        self.settle_and_archive(task, || task.settle_state("failed", Some(error)));
+    }
+
+    async fn interrupt_with_permits(
+        &self,
+        task: &Arc<Task>,
+        msg: String,
+        global: Option<OwnedSemaphorePermit>,
+        endpoints: Option<Vec<EndpointPermit>>,
+    ) {
+        self.cleanup_temps(task).await;
+        drop(endpoints);
+        drop(global);
+        self.settle_and_archive(task, || task.settle_state("interrupted", Some(msg)));
     }
 
     async fn interrupt(&self, task: &Arc<Task>, msg: String) {
-        self.cleanup_temps(task).await;
-        task.settle("interrupted", Some(msg));
+        self.interrupt_with_permits(task, msg, None, None).await;
     }
 
-    async fn finish(&self, task: &Arc<Task>) {
+    async fn finish_with_permits(
+        &self,
+        task: &Arc<Task>,
+        outcome: FinalOutcome,
+        global: Option<OwnedSemaphorePermit>,
+        endpoints: Option<Vec<EndpointPermit>>,
+    ) {
         self.cleanup_temps(task).await;
-        let cancelled = task.cancel.load(Ordering::SeqCst);
-        task.settle_final(cancelled);
+        drop(endpoints);
+        drop(global);
+        self.settle_and_archive(task, || task.settle_final_state(outcome));
+    }
+
+    async fn finish(&self, task: &Arc<Task>, outcome: FinalOutcome) {
+        self.finish_with_permits(task, outcome, None, None).await;
     }
 }

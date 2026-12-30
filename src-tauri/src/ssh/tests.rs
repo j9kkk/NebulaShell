@@ -200,6 +200,20 @@ mod lifecycle_tests {
         let mut empty = BoundedOutput::new(0);
         empty.push(b"stderr");
         assert_eq!(empty.finish(), ("".into(), true, 6));
+
+        // 无效 UTF-8 单字节经 lossy 解码会膨胀为 3 字节 U+FFFD：必须按解码后字节硬封顶并标记 truncated
+        let mut invalid = BoundedOutput::new(10);
+        invalid.push(&[0xFF; 10]);
+        let (text, truncated, original) = invalid.finish();
+        assert_eq!(text, "\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(text.len(), 9);
+        assert!(text.len() <= 10);
+        assert!(truncated);
+        assert_eq!(original, 10);
+
+        let mut tiny_invalid = BoundedOutput::new(2);
+        tiny_invalid.push(&[0xFF]);
+        assert_eq!(tiny_invalid.finish(), ("".into(), true, 1));
     }
 
     #[tokio::test]

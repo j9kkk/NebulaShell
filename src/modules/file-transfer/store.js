@@ -42,6 +42,8 @@ export const STAGE_ICON = {
 };
 
 const TERMINAL_STAGES = ['done', 'done-partial', 'partial', 'failed', 'cancelled', 'interrupted'];
+const MAX_TERMINAL_HISTORY = 100;
+const MAX_RECENT_TERMINAL_IDS = 512;
 
 /// 事件先于提交方建条时,合并只取提交方的静态信息,这些字段以事件为准。
 const LIVE_FIELDS = ['stage', 'bytes', 'total', 'current', 'error', 'truncated', 'files', 'dirs', 'conflict', 'samples', 'createdAt', 'finishedAt'];
@@ -51,8 +53,44 @@ export const VERB = { download: '下载', upload: '上传', copy: '复制' };
 export const tasks = [];
 export const pendingConflicts = [];
 export let conflictOpen = false;
+/// 记录任务首次进入终态的严格递增序号,裁剪终态历史时按进入终态顺序(FIFO)淘汰。
+let nextTerminalSeq = 0;
+const terminalOrder = new WeakMap();
+/// 在途 transfer:copy 提交请求(batchId -> { terminal }):按并发在途请求数自然有界,
+/// 即使提交返回前任务已终态并被任意数量(>100)终态历史淘汰,也能阻止迟到回包重插 queued 僵尸。
+const inFlightCopySubmits = new Map();
+/// 有界最近终态 taskId 集合(FIFO 上限 MAX_RECENT_TERMINAL_IDS):兼容未携带 batchId 的事件,
+/// 同时防止已淘汰/已清除的终态任务被迟到回包或重复事件复活。
+const recentTerminalTaskIds = new Set();
 /// 最近一次写出了内容的下载:{ path, isDir }。「在文件夹中显示最近下载」用,清除任务记录不影响它。
 let lastDownload = null;
+
+function rememberTerminalTaskId(taskId) {
+  if (!taskId || recentTerminalTaskIds.has(taskId)) return;
+  recentTerminalTaskIds.add(taskId);
+  if (recentTerminalTaskIds.size > MAX_RECENT_TERMINAL_IDS) {
+    const oldest = recentTerminalTaskIds.values().next().value;
+    recentTerminalTaskIds.delete(oldest);
+  }
+}
+
+function remoteParentDir(path) {
+  if (typeof path !== 'string' || !path) return '';
+  const trimmed = path.replace(/\/+$/, '');
+  if (!trimmed) return '/';
+  const idx = trimmed.lastIndexOf('/');
+  if (idx < 0) return '';
+  if (idx === 0) return '/';
+  return trimmed.slice(0, idx);
+}
+
+function remoteBaseName(path) {
+  if (typeof path !== 'string' || !path) return '';
+  const trimmed = path.replace(/\/+$/, '');
+  if (!trimmed) return '/';
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
 
 function sessionLabel(sessionId) {
   const s = state.sessions.get(sessionId);
@@ -74,6 +112,62 @@ function newTask(fields) {
   };
 }
 
+function markTerminal(t) {
+  if (!isTerminal(t)) return;
+  if (!t.finishedAt) t.finishedAt = Date.now();
+  if (!terminalOrder.has(t)) terminalOrder.set(t, ++nextTerminalSeq);
+  rememberTerminalTaskId(t.taskId);
+  if (t.batchId) {
+    const pending = inFlightCopySubmits.get(t.batchId);
+    if (pending) pending.terminal = true;
+  }
+}
+
+function trimTerminalHistory() {
+  const terminalTasks = [];
+  for (let i = tasks.length - 1; i >= 0; i--) {
+    const t = tasks[i];
+    if (!isTerminal(t)) continue;
+    markTerminal(t);
+    terminalTasks.push(t);
+  }
+  const excess = terminalTasks.length - MAX_TERMINAL_HISTORY;
+  if (excess <= 0) return;
+  terminalTasks.sort((a, b) => terminalOrder.get(a) - terminalOrder.get(b));
+  const evict = new Set(terminalTasks.slice(0, excess));
+  for (let i = tasks.length - 1; i >= 0; i--) {
+    if (evict.has(tasks[i])) tasks.splice(i, 1);
+  }
+}
+
+function findPendingConflictIndex(taskId, conflictId) {
+  return pendingConflicts.findIndex(
+    (c) => (c.task?.taskId || c.conflict?.taskId) === taskId && c.conflict?.conflictId === conflictId,
+  );
+}
+
+function removePendingConflictsForTask(taskId) {
+  for (let i = pendingConflicts.length - 1; i >= 0; i--) {
+    const entry = pendingConflicts[i];
+    if ((entry.task?.taskId || entry.conflict?.taskId) === taskId) {
+      pendingConflicts.splice(i, 1);
+    }
+  }
+}
+
+function clearPendingConflictsForTask(taskId) {
+  removePendingConflictsForTask(taskId);
+  const t = findTask(taskId);
+  if (t) t.conflict = null;
+}
+
+function isCurrentConflict(task, conflict) {
+  return !!task
+    && !isTerminal(task)
+    && findTask(task.taskId) === task
+    && task.conflict?.conflictId === conflict?.conflictId;
+}
+
 /// 同 taskId 合并并保持对象身份(句柄、冲突队列都持有任务对象):submit_copy 在返回
 /// taskId 前就会 emit 首个任务事件,事件先建条、invoke 返回后再 addTask。
 function addTask(t) {
@@ -81,11 +175,20 @@ function addTask(t) {
   if (existing) {
     const live = existing.fromEvent ? Object.fromEntries(LIVE_FIELDS.map((k) => [k, existing[k]])) : {};
     Object.assign(existing, t, live, { fromEvent: false });
+    if (isTerminal(existing)) {
+      markTerminal(existing);
+      clearPendingConflictsForTask(existing.taskId);
+    }
+    trimTerminalHistory();
     renderNow();
     return existing;
   }
   tasks.unshift(t);
-  if (tasks.length > 100) tasks.length = 100;
+  if (isTerminal(t)) {
+    markTerminal(t);
+    clearPendingConflictsForTask(t.taskId);
+  }
+  trimTerminalHistory();
   renderNow();
   return t;
 }
@@ -99,8 +202,13 @@ export function isTerminal(t) {
 }
 
 function settle(t, stage) {
+  if (isTerminal(t)) return;
   t.stage = stage;
-  if (isTerminal(t) && !t.finishedAt) t.finishedAt = Date.now();
+  if (isTerminal(t)) {
+    markTerminal(t);
+    clearPendingConflictsForTask(t.taskId);
+    trimTerminalHistory();
+  }
 }
 
 export function activeCount() {
@@ -161,6 +269,8 @@ export async function submitCopyTask({ srcSessionId, srcDir, srcPaneId, dstSessi
   if (!srcEp) return toast('源连接不可用', 'error');
   if (!dstEp) return toast('目标连接不可用', 'error');
   const batchId = 'b-' + crypto.randomUUID().slice(0, 8);
+  const pending = { terminal: false };
+  inFlightCopySubmits.set(batchId, pending);
   let r;
   try {
     r = await api('transfer:copy', {
@@ -172,6 +282,12 @@ export async function submitCopyTask({ srcSessionId, srcDir, srcPaneId, dstSessi
     });
   } catch (e) {
     return toast('复制失败:' + e.message, 'error');
+  } finally {
+    inFlightCopySubmits.delete(batchId);
+  }
+  const existing = findTask(r.taskId);
+  if (!existing && (pending.terminal || recentTerminalTaskIds.has(r.taskId))) {
+    return r;
   }
   addTask(newTask({
     taskId: r.taskId,
@@ -339,6 +455,9 @@ export function onTransferEvent(payload) {
   const v = payload.task;
   const t = findTask(v.taskId);
   if (!t) {
+    // 已经进入终态并被历史裁剪/手动清除的任务不得被迟到或重复事件复活
+    if (recentTerminalTaskIds.has(v.taskId)) return;
+    if (v.batchId && inFlightCopySubmits.get(v.batchId)?.terminal) return;
     // 事件先于 transfer:copy 的返回到达,或应用重启后收到的任务事件:补记一条
     // (fromEvent:随后的 addTask 只补静态信息,进度以事件为准)
     addTask(newTask({
@@ -357,6 +476,7 @@ export function onTransferEvent(payload) {
   }
   // 终态单向推进:迟到事件不能把终态改回传输中
   if (isTerminal(t)) return;
+  if (v.batchId && !t.batchId) t.batchId = v.batchId;
   t.bytes = v.bytes ?? t.bytes;
   t.total = v.total ?? t.total;
   t.current = v.current ?? t.current;
@@ -377,11 +497,24 @@ export function onTransferEvent(payload) {
 
 function onConflictEvent(evt) {
   const t = findTask(evt.taskId);
-  if (!t) return;
+  if (!t || isTerminal(t)) return;
   const conflict = { ...evt };
   t.conflict = conflict;
   t.stage = 'waiting';
-  pendingConflicts.push({ task: t, conflict });
+  const existingIdx = findPendingConflictIndex(t.taskId, conflict.conflictId);
+  if (existingIdx >= 0) {
+    pendingConflicts[existingIdx] = { task: t, conflict };
+    for (let i = pendingConflicts.length - 1; i >= 0; i--) {
+      if (i === existingIdx) continue;
+      const entry = pendingConflicts[i];
+      if ((entry.task?.taskId || entry.conflict?.taskId) === t.taskId) {
+        pendingConflicts.splice(i, 1);
+      }
+    }
+  } else {
+    removePendingConflictsForTask(t.taskId);
+    pendingConflicts.push({ task: t, conflict });
+  }
   renderNow();
   showNextConflict();
 }
@@ -396,49 +529,113 @@ function showNextConflict() {
 }
 
 export async function openConflictDialog(task, conflict) {
+  if (isTerminal(task)) {
+    clearPendingConflictsForTask(task.taskId);
+    renderNow();
+    setTimeout(showNextConflict, 0);
+    return;
+  }
+  if (!isCurrentConflict(task, conflict)) {
+    const staleIdx = findPendingConflictIndex(task.taskId, conflict.conflictId);
+    if (staleIdx >= 0) pendingConflicts.splice(staleIdx, 1);
+    renderNow();
+    setTimeout(showNextConflict, 0);
+    return;
+  }
   conflictOpen = true;
-  const kindScope = conflict.kindScope || (conflict.srcKind === 'dir' ? 'dirs' : 'files');
-  const mismatch = conflict.srcKind !== conflict.dstKind;
-  const message =
-    `目标 ${conflict.dstLabel || task.dstLabel} 的 ${task.dstDir} 中已存在「${conflict.name}」` +
-    (mismatch ? `(类型不一致:源${conflict.srcKind === 'dir' ? '目录' : '文件'}/目标${conflict.dstKind === 'dir' ? '目录' : '文件'})` : '') +
-    '。';
-  const buttons = mismatch
-    ? [
-      { policy: 'skip', label: '跳过(默认)' },
-      { policy: 'rename', label: '重命名' },
-      { policy: 'cancelRest', label: '取消剩余' },
-    ]
-    : kindScope === 'dirs'
+  let shouldAdvance = false;
+  try {
+    const kindScope = conflict.kindScope || (conflict.srcKind === 'dir' ? 'dirs' : 'files');
+    const mismatch = conflict.srcKind !== conflict.dstKind;
+    const dstDir = conflict.dstPath
+      ? (remoteParentDir(conflict.dstPath) || conflict.dstDir || task.dstDir)
+      : (conflict.dstDir || task.dstDir);
+    const conflictName = (conflict.dstPath && (!conflict.name || conflict.name.includes('/')))
+      ? (remoteBaseName(conflict.dstPath) || conflict.name)
+      : conflict.name;
+    const message =
+      `目标 ${conflict.dstLabel || task.dstLabel} 的 ${dstDir} 中已存在「${conflictName}」` +
+      (mismatch ? `(类型不一致:源${conflict.srcKind === 'dir' ? '目录' : '文件'}/目标${conflict.dstKind === 'dir' ? '目录' : '文件'})` : '') +
+      '。';
+    const buttons = mismatch
       ? [
-        { policy: 'merge', label: '合并' },
-        { policy: 'skip', label: '跳过整个目录' },
-        { policy: 'rename', label: '整体重命名' },
+        { policy: 'skip', label: '跳过(默认)' },
+        { policy: 'rename', label: '重命名' },
         { policy: 'cancelRest', label: '取消剩余' },
       ]
-      : [
-        { policy: 'skip', label: '跳过(默认)' },
-        { policy: 'overwrite', label: '覆盖', danger: true },
-        { policy: 'rename', label: '自动重命名' },
-        { policy: 'cancelRest', label: '取消剩余队列' },
-      ];
-  const { policy, applyToAll } = await askConflict({
-    id: 'copy-conflict-dialog',
-    title: '复制冲突',
-    message,
-    checkboxLabel: '对此任务的后续同类冲突使用相同策略',
-    checkboxChecked: true,
-    cancelPolicy: 'cancelRest',
-    buttons,
-  });
-  conflictOpen = false;
-  task.conflict = null;
-  const idx = pendingConflicts.findIndex((c) => c.conflict.conflictId === conflict.conflictId);
-  if (idx >= 0) pendingConflicts.splice(idx, 1);
-  api('transfer:resolve', { taskId: task.taskId, conflictId: conflict.conflictId, decision: { policy, applyToAll } })
-    .catch((e) => toast('冲突决策失败:' + e.message, 'error'));
-  renderNow();
-  setTimeout(showNextConflict, 0);
+      : kindScope === 'dirs'
+        ? [
+          { policy: 'merge', label: '合并' },
+          { policy: 'skip', label: '跳过整个目录' },
+          { policy: 'rename', label: '整体重命名' },
+          { policy: 'cancelRest', label: '取消剩余' },
+        ]
+        : [
+          { policy: 'skip', label: '跳过(默认)' },
+          { policy: 'overwrite', label: '覆盖', danger: true },
+          { policy: 'rename', label: '自动重命名' },
+          { policy: 'cancelRest', label: '取消剩余队列' },
+        ];
+    const { policy, applyToAll } = await askConflict({
+      id: 'copy-conflict-dialog',
+      title: '复制冲突',
+      message,
+      checkboxLabel: '对此任务的后续同类冲突使用相同策略',
+      checkboxChecked: true,
+      cancelPolicy: 'cancelRest',
+      buttons,
+    });
+    if (isTerminal(task)) {
+      clearPendingConflictsForTask(task.taskId);
+      shouldAdvance = true;
+      return;
+    }
+    if (!isCurrentConflict(task, conflict)) {
+      const staleIdx = findPendingConflictIndex(task.taskId, conflict.conflictId);
+      if (staleIdx >= 0) pendingConflicts.splice(staleIdx, 1);
+      shouldAdvance = true;
+      return;
+    }
+    try {
+      await api('transfer:resolve', {
+        taskId: task.taskId,
+        conflictId: conflict.conflictId,
+        decision: { policy, applyToAll },
+      });
+      if (isTerminal(task)) {
+        clearPendingConflictsForTask(task.taskId);
+      } else {
+        const idx = findPendingConflictIndex(task.taskId, conflict.conflictId);
+        if (idx >= 0) pendingConflicts.splice(idx, 1);
+        if (task.conflict?.conflictId === conflict.conflictId) {
+          const nextForTask = pendingConflicts.find(
+            (c) => (c.task?.taskId || c.conflict?.taskId) === task.taskId,
+          );
+          task.conflict = nextForTask ? nextForTask.conflict : null;
+        }
+      }
+      shouldAdvance = true;
+    } catch (e) {
+      if (isTerminal(task)) {
+        clearPendingConflictsForTask(task.taskId);
+        shouldAdvance = true;
+      } else if (isCurrentConflict(task, conflict)) {
+        task.conflict = task.conflict || conflict;
+        if (findPendingConflictIndex(task.taskId, conflict.conflictId) < 0) {
+          pendingConflicts.push({ task, conflict });
+        }
+      } else {
+        const staleIdx = findPendingConflictIndex(task.taskId, conflict.conflictId);
+        if (staleIdx >= 0) pendingConflicts.splice(staleIdx, 1);
+        shouldAdvance = true;
+      }
+      toast('冲突决策失败:' + (e?.message || String(e)), 'error');
+    }
+  } finally {
+    conflictOpen = false;
+    renderNow();
+    if (shouldAdvance) setTimeout(showNextConflict, 0);
+  }
 }
 
 /* ---------------- 任务中心 UI ---------------- */

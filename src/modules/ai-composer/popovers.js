@@ -1,6 +1,7 @@
 // 主机 / 路径 / 斜杠三大候选浮层渲染（共用 #ai-mention-pop 与 overlay manager）。
 import { $ } from '../core.js';
 import { bindGlideHighlight } from '../core/glide.js';
+import { formatBytes as formatChipSize } from '../../shared/ai-thread-store.js';
 import { matchSlashCommands } from '../../shared/ai-slash.js';
 import { composerEl, insertComposerChip, insertComposerText, syncComposerState } from './draft.js';
 import { mentionState, closeMentionPop, showMentionPop, replaceTriggerWithText } from './model.js';
@@ -363,13 +364,4 @@ export function renderSlashPop({ query = '', onPick = null, hit = null } = {}) {
 
   showMentionPop(pop);
   syncMentionGlide(pop, list.length > 0);
-}
-
-function formatChipSize(size) {
-  const n = Number(size);
-  if (!Number.isFinite(n) || n < 0) return '';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }

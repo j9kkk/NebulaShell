@@ -40,12 +40,13 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
     let lifecycle = state.connection_lifecycle(&session_id);
     let token = lifecycle.begin();
     let host_meta = host_meta_of(&host);
-    let auto_log_error = if should_auto_log(&state.store, &host, &session_id)
-        && !state.logs.lock().unwrap().contains_key(&session_id)
-    {
-        start_auto_log(state, &app, &session_id, &host).await.err()
+    let (owned_auto_log, auto_log_error) = if should_auto_log(&state.store, &host, &session_id) {
+        match start_auto_log(state, &app, &session_id, &host, &token).await {
+            Ok(handle) => (handle, None),
+            Err(err) => (None, Some(err)),
+        }
     } else {
-        None
+        (None, None)
     };
     let result = tokio::select! {
         biased;
@@ -72,7 +73,7 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
     // Cancellation is not a connection failure. A stale invoke error must not
     // make the frontend overwrite the status of a newer connection generation.
     if token.load(Ordering::Acquire) {
-        stop_auto_log_on_failure(state, &app, &session_id).await;
+        stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
         let stale = matches!(&result, Err(e) if e == crate::ssh::PAGE_STALE_MSG)
             || page.as_ref().is_some_and(|p| p.check_current().is_err());
         let body = if stale {
@@ -86,7 +87,7 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
         Ok(_) => {
             let found = state.ssh.sessions.lock().await.get(&session_id).cloned();
             if token.load(Ordering::Acquire) {
-                stop_auto_log_on_failure(state, &app, &session_id).await;
+                stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
                 return ok(json!({ "sessionId": session_id, "cancelled": true }));
             }
             let session = match found {
@@ -96,7 +97,7 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
                         .as_ref()
                         .map(|s| s.post_connect_drop_message())
                         .unwrap_or_else(|| crate::ssh::post_connect_drop_message(None));
-                    stop_auto_log_on_failure(state, &app, &session_id).await;
+                    stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
                     return err_msg(msg);
                 }
             };
@@ -149,12 +150,15 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
                     state
                         .forwards
                         .stop_by_session(&app, state.ssh.clone(), &session_id);
-                    stop_auto_log_on_failure(state, &app, &session_id).await;
+                    stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
                     if token.load(Ordering::Acquire) {
                         return ok(json!({ "sessionId": session_id, "cancelled": true }));
                     }
                     return err_msg(session.post_connect_drop_message());
                 }
+            }
+            if let Some(handle) = owned_auto_log {
+                handle.commit();
             }
             // AI 链接是临时会话:不拥有终端录制元数据(AiLink 成功不得写
             // 终端 log_hosts;终端与 batch 行为不变)。
@@ -168,11 +172,11 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
             ok(json!({ "sessionId": session_id, "logError": auto_log_error }))
         }
         Err(e) if e == "连接已取消" => {
-            stop_auto_log_on_failure(state, &app, &session_id).await;
+            stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
             ok(json!({ "sessionId": session_id, "cancelled": true }))
         }
         Err(e) => {
-            stop_auto_log_on_failure(state, &app, &session_id).await;
+            stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
             err_msg(e)
         }
     }

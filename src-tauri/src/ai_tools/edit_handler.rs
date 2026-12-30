@@ -2,9 +2,8 @@
 
 use super::audit::audit;
 use super::edit::{self, EditError, EditSpec};
-use super::files;
 use super::{
-    err, err_or_gone, now_ms, path_error_or_gone, validate_tool_session, Ctx, ValidatedToolSession,
+    err, now_ms, open_sftp_io, validate_tool_session, Ctx, PathAccess, ValidatedToolSession,
     SESSION_GONE_MSG,
 };
 use crate::state::AppState;
@@ -95,18 +94,6 @@ async fn edit_error_or_gone(state: &AppState, sid: &str, epoch: u64, e: EditErro
     edit_error_value(e)
 }
 
-async fn open_sftp_io(ctx: &Ctx<'_>) -> Result<std::sync::Arc<SftpSession>, Value> {
-    match ctx.state.ssh.open_sftp_for_epoch(&ctx.sid, ctx.epoch).await {
-        Ok(s) => Ok(s),
-        Err(e) => Err(err_or_gone(
-            ctx.state,
-            &ctx.sid,
-            ctx.epoch,
-            format!("无法打开 SFTP 通道：{e}"),
-        )
-        .await),
-    }
-}
 /// `edit_file` 的 stage 只认请求顶层字段。`args` 里出现 stage 说明前后端协议错位
 /// （前端曾把 stage 塞进 args，后端只读顶层 → 点「确认写入」永远落回 preview），
 /// 这里直接报协议错误，不再静默降级成 preview。
@@ -131,13 +118,17 @@ pub(super) async fn edit_file_tool(ctx: &Ctx<'_>, p: &Value, args: &Value) -> Va
         Ok(s) => s,
         Err(e) => return e,
     };
-    let sftp = match open_sftp_io(ctx).await {
-        Ok(s) => s,
+    let (sftp, real) = match open_sftp_io(
+        ctx.state,
+        &ctx.sid,
+        ctx.epoch,
+        args["path"].as_str().unwrap_or(""),
+        PathAccess::Write,
+    )
+    .await
+    {
+        Ok(v) => v,
         Err(e) => return e,
-    };
-    let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
-        Ok(r) => r,
-        Err(e) => return path_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e, "修改").await,
     };
     let spec = match EditSpec::from_args(args) {
         Ok(s) => s,
@@ -245,13 +236,17 @@ pub async fn rollback_edit(state: &AppState, p: &Value) -> Value {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let sftp = match state.ssh.open_sftp_for_epoch(&sid, epoch).await {
-        Ok(s) => s,
-        Err(e) => return err_or_gone(state, &sid, epoch, format!("无法打开 SFTP 通道：{e}")).await,
-    };
-    let real = match files::resolve(&sftp, p["path"].as_str().unwrap_or("")).await {
-        Ok(r) => r,
-        Err(e) => return path_error_or_gone(state, &sid, epoch, e, "修改").await,
+    let (sftp, real) = match open_sftp_io(
+        state,
+        &sid,
+        epoch,
+        p["path"].as_str().unwrap_or(""),
+        PathAccess::Write,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let written_sha = p["writtenSha"].as_str().unwrap_or("");
     let io = SftpIo(sftp.as_ref());

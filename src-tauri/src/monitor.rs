@@ -1,6 +1,33 @@
 // 服务器资源监控:/proc (Linux)、Darwin (macOS) 与 Windows (CIM/WMI) 探测解析
 use serde_json::{json, Value};
 
+const BYTES_PER_SECTOR: f64 = 512.0;
+
+/// 按前后两次累计计数计算一对吞吐速率（字节/秒）。
+/// 缺样（本次未采集、首帧或上帧主计数缺失）时返回 `(None, None)`；
+/// 次计数在上帧缺失时沿用既有 0 基线语义，计数回退或重置时经 `saturating_sub` 归零。
+fn counter_pair_rates(
+    has_sample: bool,
+    curr_a: u64,
+    curr_b: u64,
+    prev: Option<&Value>,
+    prev_key_a: &str,
+    prev_key_b: &str,
+    unit_bytes: f64,
+    interval_sec: f64,
+) -> (Option<f64>, Option<f64>) {
+    match (has_sample, prev.and_then(|p| p[prev_key_a].as_u64())) {
+        (true, Some(prev_a)) => {
+            let prev_b = prev.and_then(|p| p[prev_key_b].as_u64()).unwrap_or(0);
+            (
+                Some(curr_a.saturating_sub(prev_a) as f64 * unit_bytes / interval_sec),
+                Some(curr_b.saturating_sub(prev_b) as f64 * unit_bytes / interval_sec),
+            )
+        }
+        _ => (None, None),
+    }
+}
+
 pub const PROBE: &str = "case $(uname -s 2>/dev/null) in \
 Darwin) \
 echo __NB_OS_DARWIN__; \
@@ -121,16 +148,7 @@ pub fn parse_proc(text: &str, prev: Option<&Value>, interval_sec: f64) -> Value 
             }
         }
     }
-    let (rx_bps, tx_bps) = match (has_net, prev.and_then(|p| p["rx"].as_u64())) {
-        (true, Some(prev_rx)) => (
-            Some(rx.saturating_sub(prev_rx) as f64 / interval_sec),
-            Some(
-                tx.saturating_sub(prev.and_then(|p| p["tx"].as_u64()).unwrap_or(0)) as f64
-                    / interval_sec,
-            ),
-        ),
-        _ => (None, None),
-    };
+    let (rx_bps, tx_bps) = counter_pair_rates(has_net, rx, tx, prev, "rx", "tx", 1.0, interval_sec);
 
     // 磁盘:df 根分区 + diskstats 扇区差分
     let mut disk_pct = None;
@@ -172,19 +190,16 @@ pub fn parse_proc(text: &str, prev: Option<&Value>, interval_sec: f64) -> Value 
             }
         }
     }
-    let (disk_read_bps, disk_write_bps) =
-        match (has_disk, prev.and_then(|p| p["sectorsR"].as_u64())) {
-            (true, Some(pr)) => (
-                Some(sectors_r.saturating_sub(pr) as f64 * 512.0 / interval_sec),
-                Some(
-                    sectors_w.saturating_sub(prev.and_then(|p| p["sectorsW"].as_u64()).unwrap_or(0))
-                        as f64
-                        * 512.0
-                        / interval_sec,
-                ),
-            ),
-            _ => (None, None),
-        };
+    let (disk_read_bps, disk_write_bps) = counter_pair_rates(
+        has_disk,
+        sectors_r,
+        sectors_w,
+        prev,
+        "sectorsR",
+        "sectorsW",
+        BYTES_PER_SECTOR,
+        interval_sec,
+    );
 
     json!({
         "supported": true,
@@ -350,16 +365,7 @@ fn parse_darwin(body: &str, prev: Option<&Value>, interval_sec: f64) -> Value {
             }
         }
     }
-    let (rx_bps, tx_bps) = match (has_net, prev.and_then(|p| p["rx"].as_u64())) {
-        (true, Some(prev_rx)) => (
-            Some(rx.saturating_sub(prev_rx) as f64 / interval_sec),
-            Some(
-                tx.saturating_sub(prev.and_then(|p| p["tx"].as_u64()).unwrap_or(0)) as f64
-                    / interval_sec,
-            ),
-        ),
-        _ => (None, None),
-    };
+    let (rx_bps, tx_bps) = counter_pair_rates(has_net, rx, tx, prev, "rx", "tx", 1.0, interval_sec);
 
     // 6. 磁盘 IO 速率: ioreg IOBlockStorageDriver Statistics Bytes (Read)/(Write)
     let mut disk_r_bytes: u64 = 0;
@@ -376,19 +382,16 @@ fn parse_darwin(body: &str, prev: Option<&Value>, interval_sec: f64) -> Value {
             }
         }
     }
-    let (disk_read_bps, disk_write_bps) =
-        match (has_disk, prev.and_then(|p| p["diskRBytes"].as_u64())) {
-            (true, Some(pr)) => (
-                Some(disk_r_bytes.saturating_sub(pr) as f64 / interval_sec),
-                Some(
-                    disk_w_bytes
-                        .saturating_sub(prev.and_then(|p| p["diskWBytes"].as_u64()).unwrap_or(0))
-                        as f64
-                        / interval_sec,
-                ),
-            ),
-            _ => (None, None),
-        };
+    let (disk_read_bps, disk_write_bps) = counter_pair_rates(
+        has_disk,
+        disk_r_bytes,
+        disk_w_bytes,
+        prev,
+        "diskRBytes",
+        "diskWBytes",
+        1.0,
+        interval_sec,
+    );
 
     json!({
         "supported": true,
@@ -530,16 +533,7 @@ fn parse_windows(body: &str, prev: Option<&Value>, interval_sec: f64) -> Value {
             }
         }
     }
-    let (rx_bps, tx_bps) = match (has_net, prev.and_then(|p| p["rx"].as_u64())) {
-        (true, Some(prev_rx)) => (
-            Some(rx.saturating_sub(prev_rx) as f64 / interval_sec),
-            Some(
-                tx.saturating_sub(prev.and_then(|p| p["tx"].as_u64()).unwrap_or(0)) as f64
-                    / interval_sec,
-            ),
-        ),
-        _ => (None, None),
-    };
+    let (rx_bps, tx_bps) = counter_pair_rates(has_net, rx, tx, prev, "rx", "tx", 1.0, interval_sec);
 
     // 4. 磁盘 IO 差分
     let mut disk_r_bytes = 0u64;
@@ -560,19 +554,16 @@ fn parse_windows(body: &str, prev: Option<&Value>, interval_sec: f64) -> Value {
             }
         }
     }
-    let (disk_read_bps, disk_write_bps) =
-        match (has_disk, prev.and_then(|p| p["diskRBytes"].as_u64())) {
-            (true, Some(pr)) => (
-                Some(disk_r_bytes.saturating_sub(pr) as f64 / interval_sec),
-                Some(
-                    disk_w_bytes
-                        .saturating_sub(prev.and_then(|p| p["diskWBytes"].as_u64()).unwrap_or(0))
-                        as f64
-                        / interval_sec,
-                ),
-            ),
-            _ => (None, None),
-        };
+    let (disk_read_bps, disk_write_bps) = counter_pair_rates(
+        has_disk,
+        disk_r_bytes,
+        disk_w_bytes,
+        prev,
+        "diskRBytes",
+        "diskWBytes",
+        1.0,
+        interval_sec,
+    );
 
     json!({
         "supported": true,

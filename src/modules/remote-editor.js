@@ -2,7 +2,7 @@
 // CM6 引擎在 remote-editor/cm-setup.js,底栏渲染在 remote-editor/view.js。
 
 import { LANGUAGES, detectLanguage, formatDocument, languageMeta, offsetOfLineCol, validateDocument } from '../shared/editor-format.js';
-import { $, api, askConfirm, closeModal, openModal, setModalDismissHandler, setModalEscapeHandler, toast } from './core.js';
+import { $, api, askConfirm, askConflict, askPrompt, closeModal, openModal, setModalDismissHandler, setModalEscapeHandler, toast } from './core.js';
 import { CONFLICT_ID, MAX_CHECK_CHARS, MODAL_ID, ed, isDirty } from './remote-editor/state.js';
 import { cursorAt, errorCode, errorText, findAll, fmtBytes, hitOrdinal, lineCount, normalizeForSave, stepHit } from '../shared/remote-editor-text.js';
 import { isUncertainSftpError } from '../shared/sftp-error.js';
@@ -342,8 +342,18 @@ export async function openRemoteEditor({ sessionId, remotePath, name } = {}, { m
   }
 }
 
+function suggestSaveAsPath(remotePath) {
+  const idx = remotePath.lastIndexOf('/');
+  const dir = idx >= 0 ? remotePath.slice(0, idx + 1) : '/';
+  const name = idx >= 0 ? remotePath.slice(idx + 1) : remotePath;
+  const dot = name.lastIndexOf('.');
+  const next = dot > 0 ? `${name.slice(0, dot)} (1)${name.slice(dot)}` : `${name} (1)`;
+  return `${dir}${next}`;
+}
+
 /// 保存。conflict 由后端按原始字节 SHA256 判定;冲突时弹「强制覆盖/重新加载」。
-export async function saveRemoteEditor({ force = false } = {}) {
+/// 服务端不支持原子替换时返回 E_ATOMIC_UNSUPPORTED，绝不静默截断，由用户选择另存或显式确认原位覆盖。
+export async function saveRemoteEditor({ force = false, allowInPlace = false, saveAsPath = '' } = {}) {
   if (ed.saving || ed.loading || !ed.path) return { saved: false, conflict: false };
   // 快照:这次请求**实际写出去的**正文与换行风格。编辑器在 await 期间仍可
   // 编辑,所以成功回包只能把基线推进到这份快照 —— 直接覆盖正文
@@ -355,14 +365,17 @@ export async function saveRemoteEditor({ force = false } = {}) {
   renderMeta();
   setStatus('保存中…');
   try {
-    const r = await api('sftp:writeText', {
+    const payload = {
       sessionId: ed.sessionId,
       remotePath: ed.path,
       content: snapshot,
       expectedSha256: ed.sha256,
       eol: snapshotEol,
       force: !!force,
-    });
+    };
+    if (allowInPlace) payload.allowInPlace = true;
+    if (saveAsPath) payload.saveAsPath = saveAsPath;
+    const r = await api('sftp:writeText', payload);
     if (seq !== ed.seq || !isEditorOpen()) {
       if (seq === ed.seq) ed.saving = false;
       return { saved: false, stale: true };
@@ -372,6 +385,7 @@ export async function saveRemoteEditor({ force = false } = {}) {
       renderMeta();
       setStatus('远端文件已被修改,未保存', 'error');
       const choice = await askConflictChoice();
+      if (seq !== ed.seq || !isEditorOpen()) return { saved: false, stale: true };
       if (choice === 'force') return saveRemoteEditor({ force: true });
       if (choice === 'reload') return reloadRemoteEditor();
       setStatus('已取消保存(远端内容未变)');
@@ -380,6 +394,7 @@ export async function saveRemoteEditor({ force = false } = {}) {
     if (!r || r.saved !== true) {
       throw new Error(r?.message || '远端未确认写入成功');
     }
+    if (r.path) ed.path = r.path;
     ed.baseline = snapshot;
     ed.baselineEol = snapshotEol;
     ed.sha256 = r.sha256 || '';
@@ -407,6 +422,50 @@ export async function saveRemoteEditor({ force = false } = {}) {
     // 确保未保存草稿不会误标已保存。
     ed.dirty = isDirty(docText());
     renderMeta();
+    const code = errorCode(rawMsg);
+    if (code === 'E_ATOMIC_UNSUPPORTED' && !allowInPlace && !saveAsPath) {
+      const detail = errorText(rawMsg);
+      setStatus(`服务端不支持原子保存，原文件未修改:${detail}`, 'error');
+      const choice = await askConflict({
+        id: 'remote-editor-atomic-fallback-dialog',
+        title: '无法原子替换远端文件',
+        message: `${detail}\n\n原文件保持不变。你可以另存为新文件，或显式确认原位覆盖（写入中断时原文件可能被截断）。`,
+        checkboxLabel: '',
+        cancelPolicy: 'cancel',
+        buttons: [
+          { policy: 'saveAs', label: '另存为新文件', primary: true },
+          { policy: 'inPlace', label: '原位覆盖', danger: true },
+          { policy: 'cancel', label: '取消' },
+        ],
+      });
+      if (seq !== ed.seq || !isEditorOpen()) {
+        return { saved: false, stale: true, error: rawMsg };
+      }
+      if (choice?.policy === 'inPlace') {
+        return saveRemoteEditor({ force, allowInPlace: true });
+      }
+      if (choice?.policy === 'saveAs') {
+        const nextPath = await askPrompt('输入新的远端绝对路径（不会覆盖已存在文件）：', {
+          title: '另存为新文件',
+          okText: '另存',
+          value: suggestSaveAsPath(ed.path),
+          validate: (v) => {
+            const p = String(v || '').trim();
+            if (!p.startsWith('/')) return '必须是绝对路径';
+            if (p === ed.path) return '另存路径不能与原路径相同';
+            return null;
+          },
+        });
+        if (seq !== ed.seq || !isEditorOpen()) {
+          return { saved: false, stale: true, error: rawMsg };
+        }
+        if (nextPath) {
+          return saveRemoteEditor({ force, saveAsPath: nextPath.trim() });
+        }
+      }
+      setStatus('已取消保存(远端原文件未修改)');
+      return { saved: false, atomicUnsupported: true, error: rawMsg };
+    }
     const uncertain = isUncertainSftpError(rawMsg);
     const detail = errorText(rawMsg);
     const msg = uncertain

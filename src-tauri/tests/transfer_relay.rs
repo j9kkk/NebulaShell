@@ -5,65 +5,24 @@
 //! 端口全部动态绑定(ssh mock 的 `port: 0` 与 `bindPort: 0`),无固定端口冲突。
 #![cfg(not(windows))]
 
+mod common;
+
+use common::sshd::MockSshd;
 use nebulashell_lib::config::Store;
 use nebulashell_lib::ssh::SshService;
 use nebulashell_lib::transfer::TransferManager;
 use russh_sftp::protocol::OpenFlags;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// mock sshd(node 进程,RSA 密钥生成)并发拉起会互相争抢资源,用例串行化消除床自身 flake。
-static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct MockSshd {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
-}
-
-impl Drop for MockSshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+// mock sshd(node 进程,RSA 密钥生成)并发拉起会互相争抢资源,用例串行化避免测试相互干扰。
+static TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn start_mock_sshd(tag: &str, password: &str, read_delay_ms: u32) -> MockSshd {
-    let dir = std::env::temp_dir().join(format!(
-        "nb-trelay-sshd-{tag}-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let port_file = dir.join("port");
-    let helper =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../e2e/helpers/sshd-standalone.mjs");
-    let child = Command::new("node")
-        .arg(&helper)
-        .arg(&port_file)
-        .arg(password)
-        .arg(read_delay_ms.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 node mock sshd 失败(需要 node)");
-    let start = Instant::now();
-    loop {
-        if let Ok(p) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = p.trim().parse::<u16>() {
-                return MockSshd { child, port, dir };
-            }
-        }
-        if start.elapsed() > Duration::from_secs(20) {
-            panic!("mock sshd 启动超时");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    MockSshd::start_with_delay(&format!("trelay-{tag}"), password, read_delay_ms)
 }
 
 fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
@@ -259,7 +218,7 @@ async fn submit(fx: &Fixture, items: Vec<&str>, dst_dir: &str, batch_id: &str) -
 
 #[tokio::test]
 async fn relays_file_and_nested_dir_between_hosts_with_byte_parity() {
-    let _guard = TEST_MUTEX.lock().unwrap();
+    let _guard = TEST_MUTEX.lock().await;
     let fx = fixture("parity", 0).await;
     mkdir_remote(&fx.ssh, "dst-sess", "/home/user/dst").await;
 
@@ -331,7 +290,7 @@ async fn relays_file_and_nested_dir_between_hosts_with_byte_parity() {
 
 #[tokio::test]
 async fn conflict_policies_skip_rename_overwrite_and_dir_merge() {
-    let _guard = TEST_MUTEX.lock().unwrap();
+    let _guard = TEST_MUTEX.lock().await;
     let fx = fixture("conflict", 0).await;
 
     // ---- 文件冲突:skip ----
@@ -499,7 +458,7 @@ async fn conflict_policies_skip_rename_overwrite_and_dir_merge() {
 
 #[tokio::test]
 async fn cancel_mid_transfer_cleans_nbpart_and_stale_epoch_is_rejected() {
-    let _guard = TEST_MUTEX.lock().unwrap();
+    let _guard = TEST_MUTEX.lock().await;
     // 源端每个 SFTP READ 延迟 120ms:大文件必然有可观测的在途窗口
     let fx = fixture("cancel", 120).await;
     let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
@@ -594,3 +553,6 @@ async fn cancel_mid_transfer_cleans_nbpart_and_stale_epoch_is_rejected() {
         .unwrap_err();
     assert_eq!(bad_dir, "复制源与目标必须是绝对目录");
 }
+
+#[path = "transfer_relay/regressions.rs"]
+mod regressions;

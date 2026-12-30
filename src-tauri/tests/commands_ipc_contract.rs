@@ -26,12 +26,7 @@ fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
         .clone()
 }
 
-fn mock_state(tag: &str) -> (AppState, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "nb-ipc-{tag}-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
+fn mock_state_in_dir(dir: PathBuf) -> AppState {
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(Store::load_plain(dir.clone()));
     let remote_targets = nebulashell_lib::ssh::RemoteTargets::default();
@@ -39,7 +34,7 @@ fn mock_state(tag: &str) -> (AppState, PathBuf) {
         store.clone(),
         remote_targets.clone(),
     ));
-    let state = AppState {
+    AppState {
         store: store.clone(),
         ssh: ssh.clone(),
         rdp: nebulashell_lib::rdp::RdpService::new(store.clone(), ssh.clone()),
@@ -62,7 +57,16 @@ fn mock_state(tag: &str) -> (AppState, PathBuf) {
             dir.join("threads"),
         )),
         updater: Default::default(),
-    };
+    }
+}
+
+fn mock_state(tag: &str) -> (AppState, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "nb-ipc-{tag}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let state = mock_state_in_dir(dir.clone());
     (state, dir)
 }
 
@@ -2686,5 +2690,402 @@ async fn live_mock_session_loose_compat_for_resize_chmod_and_stat_meta() {
     assert_eq!(entries[0]["btime"], json!(1700000000000u64));
 
     state.ssh.disconnect(&sid).await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// review.md #10: 手动开始录制后，同一会话重连失败(即使关闭自动录制)不得移除或停止手动录制，
+/// 且后续再次成功重连应继续复用同一录制句柄与同一录像文件。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_failed_reconnect_keeps_manual_recording() {
+    let app = mock_app();
+    let (mut state, dir) = mock_state("review-failed-reconnect");
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    pin_log_dir(&mut state, &logs);
+
+    let sid = "record-me";
+    let start = invoke(&app, &state, "log:start", json!({ "sessionId": sid })).await;
+    assert_eq!(start["ok"], json!(true), "{start}");
+    let log_file = start["data"]["file"]
+        .as_str()
+        .expect("log:start 应返回录制文件路径")
+        .to_string();
+    let original = state
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid)
+        .cloned()
+        .expect("state.logs 应登记手动录制句柄");
+
+    // 绑定临时端口后立即释放，确保本次 connectQuick 触发确定性的本地连接拒绝
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let reconnect = invoke(
+        &app,
+        &state,
+        "ssh:connectQuick",
+        json!({
+            "sessionId": sid,
+            "host": {
+                "host": "127.0.0.1",
+                "port": closed_port,
+                "username": "test",
+                "sessionLog": "never"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reconnect["ok"], json!(false), "{reconnect}");
+    assert!(
+        state
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|e| Arc::ptr_eq(e, &original)),
+        "recording gone after {reconnect}"
+    );
+    assert!(original.active(), "失败重连后手动录制必须保持活跃");
+    assert!(
+        Path::new(&log_file).exists(),
+        "失败重连不得删除已有手动录制文件: {log_file}"
+    );
+
+    let status_after_fail = invoke(&app, &state, "log:status", json!({ "sessionId": sid })).await;
+    assert_eq!(status_after_fail["ok"], json!(true), "{status_after_fail}");
+    assert_eq!(status_after_fail["data"]["active"], json!(true));
+    assert_eq!(status_after_fail["data"]["file"], json!(log_file));
+
+    // 失败后再次成功重连到可达 SSH 服务，应继续持有并续写同一个录制文件
+    let live_port = start_meta_exec_sshd().await;
+    let reconnected = invoke(
+        &app,
+        &state,
+        "ssh:connectQuick",
+        json!({
+            "sessionId": sid,
+            "host": {
+                "host": "127.0.0.1",
+                "port": live_port,
+                "username": "test",
+                "password": "***",
+                "authType": "password",
+                "sessionLog": "never"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reconnected["ok"], json!(true), "{reconnected}");
+    assert!(
+        state
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|e| Arc::ptr_eq(e, &original)),
+        "成功重连后应继续复用原手动录制句柄"
+    );
+    assert!(original.active(), "成功重连后手动录制仍应保持活跃");
+
+    let stopped = invoke(&app, &state, "log:stop", json!({ "sessionId": sid })).await;
+    assert_eq!(stopped["ok"], json!(true), "{stopped}");
+    assert_eq!(stopped["data"]["file"], json!(log_file));
+    let cast = invoke(
+        &app,
+        &state,
+        "sessionLog:readCast",
+        json!({ "path": log_file }),
+    )
+    .await;
+    assert_eq!(
+        cast["ok"],
+        json!(true),
+        "重连续写后的录像文件应可正常回放: {cast}"
+    );
+
+    state.ssh.disconnect(sid).await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// review.md 后续优化 #1：`hosts:bulkSave` 真实 IPC 信封契约回归，覆盖参数校验、
+/// 成功响应脱敏、原子失败（校验/悬空云账号/真实写盘失败）零半提交及重启读取恢复。
+#[tokio::test]
+async fn hosts_bulk_save_ipc_envelope_sanitization_atomicity_and_restart_read() {
+    let app = mock_app();
+    let (state, dir) = mock_state("hosts-bulk-save");
+
+    // 1. 参数校验失败信封
+    for bad_payload in [json!({}), json!({ "hosts": "not-an-array" })] {
+        let bad = invoke(&app, &state, "hosts:bulkSave", bad_payload).await;
+        assert_eq!(bad["ok"], json!(false), "非法 hosts 载荷应失败: {bad}");
+        assert_eq!(bad["error"], json!("hosts 必须是主机对象数组"));
+        assert!(bad.get("data").is_none(), "失败信封不得带 data");
+    }
+    let empty = invoke(&app, &state, "hosts:bulkSave", json!({ "hosts": [] })).await;
+    assert_eq!(empty["ok"], json!(false));
+    assert_eq!(empty["error"], json!("请先选择主机"));
+    assert!(empty.get("data").is_none(), "失败信封不得带 data");
+
+    // 2. 创建有效云账号并批量导入带凭据主机：成功信封必须脱敏
+    let acc = invoke(
+        &app,
+        &state,
+        "cloud:saveAccount",
+        json!({
+            "label": "主账号",
+            "vendor": "tencent",
+            "keyId": "AKIDBULKTEST",
+            "secret": "cloud-secret-never-leak"
+        }),
+    )
+    .await;
+    assert_eq!(acc["ok"], json!(true), "cloud:saveAccount: {acc}");
+    let acc_id = acc["data"]["id"].as_str().unwrap().to_string();
+
+    let pw = "BulkP@ss-秘密-123";
+    let pem =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nBULK-SECRET-KEY\n-----END OPENSSH PRIVATE KEY-----";
+    let pp = "BulkPhrase-口令";
+
+    let ok_res = invoke(
+        &app,
+        &state,
+        "hosts:bulkSave",
+        json!({
+            "hosts": [
+                {
+                    "name": "cloud-web-1",
+                    "host": "10.30.0.1",
+                    "port": 2222,
+                    "username": "ops",
+                    "authType": "key",
+                    "password": pw,
+                    "privateKey": pem,
+                    "passphrase": pp,
+                    "group": "腾讯云",
+                    "tags": ["腾讯云", "ap-shanghai"],
+                    "cloud": {
+                        "accountId": acc_id,
+                        "provider": "cvm",
+                        "region": "ap-shanghai",
+                        "instanceId": "ins-bulk-1"
+                    }
+                },
+                {
+                    "name": "cloud-web-2",
+                    "host": "10.30.0.2",
+                    "port": 22,
+                    "username": "root",
+                    "authType": "password",
+                    "group": "腾讯云",
+                    "tags": ["腾讯云", "ap-guangzhou"],
+                    "cloud": {
+                        "accountId": acc_id,
+                        "provider": "lighthouse",
+                        "region": "ap-guangzhou",
+                        "instanceId": "lhins-bulk-2"
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ok_res["ok"], json!(true), "hosts:bulkSave 应成功: {ok_res}");
+    assert_eq!(ok_res["data"]["saved"], json!(2));
+    let saved_hosts = ok_res["data"]["hosts"]
+        .as_array()
+        .expect("data.hosts 应为数组");
+    assert_eq!(saved_hosts.len(), 2);
+
+    // 脱敏校验：响应体绝不含明文或密文字段
+    let serialized = serde_json::to_string(&ok_res).unwrap();
+    for secret in [pw, pem, pp] {
+        assert!(
+            !serialized.contains(secret),
+            "hosts:bulkSave 响应不得泄露凭据明文"
+        );
+    }
+    for h in saved_hosts {
+        for forbidden in [
+            "password",
+            "privateKey",
+            "passphrase",
+            "passwordEnc",
+            "privateKeyEnc",
+            "passphraseEnc",
+        ] {
+            assert!(
+                h.get(forbidden).is_none(),
+                "hosts:bulkSave 返回主机不得含敏感键 {forbidden}: {h}"
+            );
+        }
+    }
+    assert_eq!(saved_hosts[0]["hasPassword"], json!(true));
+    assert_eq!(saved_hosts[0]["passwordLen"], json!(pw.chars().count()));
+    assert_eq!(saved_hosts[0]["hasKey"], json!(true));
+    assert_eq!(saved_hosts[0]["hasPassphrase"], json!(true));
+    assert_eq!(saved_hosts[0]["passphraseLen"], json!(pp.chars().count()));
+    assert_eq!(saved_hosts[1]["hasPassword"], json!(false));
+    assert_eq!(saved_hosts[1]["hasKey"], json!(false));
+    let id1 = saved_hosts[0]["id"].as_str().unwrap().to_string();
+    let id2 = saved_hosts[1]["id"].as_str().unwrap().to_string();
+
+    // 3. 失败原子性：中途引用已删账号 / 空地址 / 真实写盘失败均不得产生半截提交
+    let fail_deleted_acc = invoke(
+        &app,
+        &state,
+        "hosts:bulkSave",
+        json!({
+            "hosts": [
+                {
+                    "name": "partial-should-rollback-1",
+                    "host": "10.30.1.1",
+                    "cloud": {
+                        "accountId": acc_id,
+                        "provider": "cvm",
+                        "region": "ap-shanghai",
+                        "instanceId": "ins-rollback-1"
+                    }
+                },
+                {
+                    "name": "bad-deleted-acc",
+                    "host": "10.30.1.2",
+                    "cloud": {
+                        "accountId": "deleted-account-id",
+                        "provider": "cvm",
+                        "region": "ap-shanghai",
+                        "instanceId": "ins-rollback-2"
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(fail_deleted_acc["ok"], json!(false));
+    assert!(fail_deleted_acc.get("data").is_none());
+    let err_acc = fail_deleted_acc["error"].as_str().unwrap();
+    assert!(err_acc.contains("第 2 台主机"), "{err_acc}");
+    assert!(err_acc.contains("云账号已删除"), "{err_acc}");
+
+    let fail_blank_host = invoke(
+        &app,
+        &state,
+        "hosts:bulkSave",
+        json!({
+            "hosts": [
+                { "name": "partial-should-rollback-2", "host": "10.30.2.1" },
+                { "name": "blank-ip", "host": "   " }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(fail_blank_host["ok"], json!(false));
+    assert!(fail_blank_host.get("data").is_none());
+    let err_blank = fail_blank_host["error"].as_str().unwrap();
+    assert!(err_blank.contains("第 2 台主机"), "{err_blank}");
+    assert!(err_blank.contains("主机地址不能为空"), "{err_blank}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let fail_disk = invoke(
+            &app,
+            &state,
+            "hosts:bulkSave",
+            json!({
+                "hosts": [
+                    { "name": "disk-fail-1", "host": "10.30.3.1" },
+                    { "name": "disk-fail-2", "host": "10.30.3.2" }
+                ]
+            }),
+        )
+        .await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fail_disk["ok"],
+            json!(false),
+            "只读目录写盘失败应返回失败信封: {fail_disk}"
+        );
+        assert!(fail_disk.get("data").is_none());
+    }
+
+    let list_before_restart = invoke(&app, &state, "hosts:list", json!({})).await;
+    assert_eq!(list_before_restart["ok"], json!(true));
+    let ids_before: Vec<String> = list_before_restart["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids_before,
+        vec![id1.clone(), id2.clone()],
+        "任何失败批量提交都不得留下半截记录"
+    );
+
+    // 4. 模拟应用重启：在同一数据目录重建全新 AppState/Store，经真实 IPC 验证读取与凭据恢复
+    drop(state);
+    let raw_disk = std::fs::read_to_string(dir.join("nebulashell-config.json")).unwrap();
+    for secret in [pw, pem, pp] {
+        assert!(!raw_disk.contains(secret), "磁盘配置文件不得包含明文凭据");
+    }
+
+    let restarted = mock_state_in_dir(dir.clone());
+    let listed = invoke(&app, &restarted, "hosts:list", json!({})).await;
+    assert_eq!(listed["ok"], json!(true), "重启后 hosts:list: {listed}");
+    let after_hosts = listed["data"].as_array().unwrap();
+    assert_eq!(after_hosts.len(), 2, "重启后主机数量必须保持 2 台");
+    assert_eq!(after_hosts[0]["id"], json!(id1));
+    assert_eq!(after_hosts[0]["host"], json!("10.30.0.1"));
+    assert_eq!(after_hosts[0]["hasPassword"], json!(true));
+    assert_eq!(after_hosts[0]["passwordLen"], json!(pw.chars().count()));
+    assert_eq!(after_hosts[0]["hasKey"], json!(true));
+    assert_eq!(after_hosts[0]["hasPassphrase"], json!(true));
+    assert_eq!(after_hosts[1]["id"], json!(id2));
+    assert_eq!(after_hosts[1]["host"], json!("10.30.0.2"));
+    for h in after_hosts {
+        for forbidden in [
+            "password",
+            "privateKey",
+            "passphrase",
+            "passwordEnc",
+            "privateKeyEnc",
+            "passphraseEnc",
+        ] {
+            assert!(
+                h.get(forbidden).is_none(),
+                "重启后 hosts:list 不得泄露敏感键 {forbidden}: {h}"
+            );
+        }
+    }
+
+    let revealed_pw = invoke(
+        &app,
+        &restarted,
+        "hosts:revealSecret",
+        json!({ "id": id1, "field": "password" }),
+    )
+    .await;
+    assert_eq!(revealed_pw["ok"], json!(true));
+    assert_eq!(revealed_pw["data"]["value"], json!(pw));
+
+    let revealed_pp = invoke(
+        &app,
+        &restarted,
+        "hosts:revealSecret",
+        json!({ "id": id1, "field": "passphrase" }),
+    )
+    .await;
+    assert_eq!(revealed_pp["ok"], json!(true));
+    assert_eq!(revealed_pp["data"]["value"], json!(pp));
+
+    let full = restarted.store.host_full(&id1).unwrap();
+    assert_eq!(full["password"], json!(pw));
+    assert_eq!(full["privateKey"], json!(pem));
+    assert_eq!(full["passphrase"], json!(pp));
+
     std::fs::remove_dir_all(&dir).ok();
 }

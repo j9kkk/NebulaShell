@@ -72,24 +72,14 @@ export function addFilePane(tabId, anchorPaneId) {
   pane.el = hub.makePaneEl(paneId, tab.id, 'file', pane);
   tab.panes.set(paneId, pane);
   syncFilePaneTerminalEntry(pane);
-  if (!tab.layout) {
-    tab.layout = hub.leaf(paneId);
-  } else {
-    // 落点:焦点窗格 > 标签主会话窗格 > 首个窗格;在锚点右侧一刀切出
-    const anchor = (anchorPaneId && tab.panes.has(anchorPaneId)) ? anchorPaneId
-      : (tab.activePaneId && tab.panes.get(tab.activePaneId)) ? tab.activePaneId
-      : state.sessions.get(tab.sessionId)?.paneId
-      || state.sessions.get(state.activeId)?.paneId
-      || hub.firstLeafPaneId(tab.layout);
-    const path = hub.findLeafPath(tab.layout, anchor) || [];
-    const split = (node) => ({ type: 'h', ratio: 0.62, a: node, b: hub.leaf(paneId) });
-    if (!path.length) tab.layout = split(tab.layout);
-    else {
-      const parent = hub.nodeAt(tab.layout, path.slice(0, -1));
-      const key = path.at(-1);
-      parent[key] = split(parent[key]);
-    }
-  }
+  // 落点:焦点窗格 > 标签主会话窗格 > 首个窗格;在锚点右侧一刀切出
+  const anchor = !tab.layout ? null
+    : (anchorPaneId && tab.panes.has(anchorPaneId)) ? anchorPaneId
+    : (tab.activePaneId && tab.panes.get(tab.activePaneId)) ? tab.activePaneId
+    : state.sessions.get(tab.sessionId)?.paneId
+    || state.sessions.get(state.activeId)?.paneId
+    || hub.firstLeafPaneId(tab.layout);
+  tab.layout = hub.insertPaneIntoLayout(tab.layout, paneId, { anchorPaneId: anchor, ratio: 0.62 });
   // 与终端分屏一致:新增后重排为均衡网格(内部已 renderLayout)
   if (tab.panes.size > 1) reflowIfSplitting(undefined, tab);
   else hub.renderLayout();
@@ -114,21 +104,11 @@ export function addDesktopPane(kind, host, tabId, anchorPaneId) {
   pane.onClose = () => closeActivePane(paneId, tab.id);
   pane.el = hub.makePaneEl(paneId, tab.id, kind, pane);
   tab.panes.set(paneId, pane);
-  if (!tab.layout) {
-    tab.layout = hub.leaf(paneId);
-  } else {
-    const anchor = (anchorPaneId && tab.panes.has(anchorPaneId)) ? anchorPaneId
-      : tab.activePaneId && tab.panes.has(tab.activePaneId) ? tab.activePaneId
-      : hub.firstLeafPaneId(tab.layout);
-    const path = hub.findLeafPath(tab.layout, anchor) || [];
-    const split = (node) => ({ type: 'h', ratio: 0.62, a: node, b: hub.leaf(paneId) });
-    if (!path.length) tab.layout = split(tab.layout);
-    else {
-      const parent = hub.nodeAt(tab.layout, path.slice(0, -1));
-      const key = path.at(-1);
-      parent[key] = split(parent[key]);
-    }
-  }
+  const anchor = !tab.layout ? null
+    : (anchorPaneId && tab.panes.has(anchorPaneId)) ? anchorPaneId
+    : tab.activePaneId && tab.panes.has(tab.activePaneId) ? tab.activePaneId
+    : hub.firstLeafPaneId(tab.layout);
+  tab.layout = hub.insertPaneIntoLayout(tab.layout, paneId, { anchorPaneId: anchor, ratio: 0.62 });
   if (tab.panes.size > 1) reflowIfSplitting(undefined, tab);
   else hub.renderLayout();
   hub.activatePane(tab.id, paneId, true);

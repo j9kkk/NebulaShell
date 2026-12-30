@@ -1,9 +1,10 @@
 // 端口转发:本地(L)/远程(R)/动态 SOCKS5(D)
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -176,9 +177,19 @@ impl Drop for StartingGuard<'_> {
     }
 }
 
+thread_local! {
+    /// 当前线程正在执行业务 future 首次 poll 的 `ConnTracker` 地址栈，
+    /// 供 `cancel_all()` 在首次 poll 内重入调用时仅标记关闭与 abort、跳过同步排空等待，
+    /// 避免单线程自等或双线程各自首次 poll 同时重入 `cancel_all()` 互锁。
+    static ACTIVE_FIRST_POLL_TRACKERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// 单条转发规则（单一代次）下所有活跃连接的任务句柄表、取消信号与并发限流器。
 /// - `closed` 与 `handles` 同锁：`cancel_all` 置位后拒绝任何新连接，
 ///   且 `insert` 严格先于连接任务内 `ConnGuard::drop` 的 `remove`，杜绝孤儿句柄泄漏。
+/// - `first_poll` / `first_poll_drained` 仅同步关闭与业务 future 的首次 poll：
+///   不与 `state` 嵌套持锁，也不在 `fut.poll()` 或跨 `.await` 期间持有任何互斥锁；
+///   `cancel_all()` 返回前确保既无新的首次 poll 能进入，也无其他线程的首次 poll 仍在途。
 /// - `permits` 覆盖建连（TCP/SOCKS5 握手/SSH 开通道）到双向转发结束的完整生命周期；
 ///   `ConnGuard::drop` 释放许可并扣减 `live_tasks`。
 pub(crate) struct ConnTracker {
@@ -191,6 +202,10 @@ pub(crate) struct ConnTracker {
     cancelled: Notify,
     permits: Arc<Semaphore>,
     state: Mutex<ConnState>,
+    first_poll: Mutex<FirstPollState>,
+    first_poll_drained: Condvar,
+    #[cfg(test)]
+    before_first_poll_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for ConnTracker {
@@ -203,6 +218,69 @@ impl Default for ConnTracker {
 struct ConnState {
     closed: bool,
     handles: HashMap<u64, tokio::task::AbortHandle>,
+}
+
+#[derive(Default)]
+struct FirstPollState {
+    closed: bool,
+    in_flight: usize,
+}
+
+struct FirstPollGuard<'a> {
+    tracker: &'a ConnTracker,
+    key: usize,
+    tracked: bool,
+}
+
+impl Drop for FirstPollGuard<'_> {
+    fn drop(&mut self) {
+        if self.tracked {
+            let _ = ACTIVE_FIRST_POLL_TRACKERS.try_with(|active| {
+                let mut active = active.borrow_mut();
+                if let Some(pos) = active.iter().rposition(|&k| k == self.key) {
+                    active.swap_remove(pos);
+                }
+            });
+        }
+        let mut fp = self
+            .tracker
+            .first_poll
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        fp.in_flight -= 1;
+        if fp.in_flight == 0 {
+            self.tracker.first_poll_drained.notify_all();
+        }
+    }
+}
+
+/// 仅对业务 future 的首次 poll 施加关闭同步闸门；后续 poll 零额外开销。
+/// `fut` 在本函数退出、取消或 panic 时先于外层 `ConnGuard` 析构，且全程不持互斥锁运行业务或跨 `.await`。
+async fn run_with_first_poll_gate<Fut>(tracker: Arc<ConnTracker>, fut: Fut)
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::pin!(fut);
+    let mut started = false;
+    std::future::poll_fn(|cx| {
+        if !started {
+            #[cfg(test)]
+            tracker.run_before_first_poll_hook();
+            let Some(gate) = tracker.try_enter_first_poll() else {
+                return std::task::Poll::Ready(());
+            };
+            if tracker.is_closed() {
+                drop(gate);
+                return std::task::Poll::Ready(());
+            }
+            started = true;
+            let res = fut.as_mut().poll(cx);
+            drop(gate);
+            return res;
+        }
+        fut.as_mut().poll(cx)
+    })
+    .await;
 }
 
 struct ConnGuard {
@@ -237,6 +315,10 @@ impl ConnTracker {
             cancelled: Notify::new(),
             permits: Arc::new(Semaphore::new(cap)),
             state: Mutex::new(ConnState::default()),
+            first_poll: Mutex::new(FirstPollState::default()),
+            first_poll_drained: Condvar::new(),
+            #[cfg(test)]
+            before_first_poll_hook: Mutex::new(None),
         }
     }
 
@@ -246,6 +328,69 @@ impl ConnTracker {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::Acquire)
+    }
+
+    fn try_enter_first_poll(&self) -> Option<FirstPollGuard<'_>> {
+        let mut fp = self.first_poll.lock().unwrap_or_else(|e| e.into_inner());
+        if fp.closed || self.is_closed() {
+            return None;
+        }
+        fp.in_flight += 1;
+        drop(fp);
+        let key = self as *const Self as usize;
+        let mut guard = FirstPollGuard {
+            tracker: self,
+            key,
+            tracked: false,
+        };
+        if ACTIVE_FIRST_POLL_TRACKERS
+            .try_with(|active| active.borrow_mut().push(key))
+            .is_ok()
+        {
+            guard.tracked = true;
+        }
+        Some(guard)
+    }
+
+    fn wait_first_polls_drained(&self) {
+        let key = self as *const Self as usize;
+        let in_self_first_poll = ACTIVE_FIRST_POLL_TRACKERS
+            .try_with(|active| active.borrow().iter().any(|&k| k == key))
+            .unwrap_or(false);
+        let mut fp = self.first_poll.lock().unwrap_or_else(|e| e.into_inner());
+        fp.closed = true;
+        if in_self_first_poll {
+            return;
+        }
+        while fp.in_flight > 0 {
+            fp = self
+                .first_poll_drained
+                .wait(fp)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_first_poll_hook<F>(&self, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self
+            .before_first_poll_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_first_poll_hook(&self) {
+        let hook = self
+            .before_first_poll_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -276,6 +421,51 @@ impl ConnTracker {
         }
     }
 
+    /// 在已持 `state` 锁且确认未关闭的前提下登记并启动受跟踪任务。
+    /// 调用方须在同一临界区内先校验 `state.closed` 并已持有 `permit`：
+    /// 1. 持锁期间仅 spawn 轻量启动闸门（只持有 `oneshot::Receiver`，不持有 `ConnGuard`，
+    ///    即便 runtime 关闭/panic 同步 Drop 也绝不重入 `state` 锁），并原子完成 `live_tasks`
+    ///    递增与 `AbortHandle` 登记；
+    /// 2. 释放 `state` 锁后再构造 `ConnGuard` 与业务 future，并通过 `oneshot` 投递 `(fut, guard)`：
+    ///    - 启动闸门在 `run_with_first_poll_gate` 内通过 `try_enter_first_poll` 与 `cancel_all` 的
+    ///      `wait_first_polls_drained` 同步：关闭返回后绝不会再进入业务 future 的首次 poll；
+    ///    - 无论投递失败、关闭跳过还是任务在首次 poll 前被取消，均先析构 `fut` 再由
+    ///      `ConnGuard::drop` 回收 `handles` / `live_tasks` / `permit`，零泄漏。
+    fn spawn_registered_locked<F, Fut>(
+        self: &Arc<Self>,
+        mut state: std::sync::MutexGuard<'_, ConnState>,
+        permit: OwnedSemaphorePermit,
+        make_fut: F,
+    ) where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<(Fut, ConnGuard)>();
+        let tracker_for_gate = self.clone();
+        let handle = tokio::spawn(async move {
+            let Ok((fut, guard)) = start_rx.await else {
+                return;
+            };
+            run_with_first_poll_gate(tracker_for_gate, fut).await;
+            drop(guard);
+        });
+        self.live_tasks.fetch_add(1, Ordering::AcqRel);
+        state.handles.insert(id, handle.abort_handle());
+        drop(state);
+
+        let guard = ConnGuard {
+            tracker: self.clone(),
+            id,
+            _permit: Some(permit),
+        };
+        let fut = make_fut();
+        if let Err((fut, guard)) = start_tx.send((fut, guard)) {
+            drop(fut);
+            drop(guard);
+        }
+    }
+
     /// 持已有并发许可启动受跟踪任务；若 tracker 已关闭则丢弃任务与许可并返回 `false`。
     pub(crate) fn spawn_tracked_with_permit<F>(
         self: &Arc<Self>,
@@ -285,23 +475,14 @@ impl ConnTracker {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
+            drop(state);
+            drop(fut);
             drop(permit);
             return false;
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let tracker = self.clone();
-        self.live_tasks.fetch_add(1, Ordering::AcqRel);
-        let handle = tokio::spawn(async move {
-            let _guard = ConnGuard {
-                tracker: tracker.clone(),
-                id,
-                _permit: Some(permit),
-            };
-            fut.await;
-        });
-        state.handles.insert(id, handle.abort_handle());
+        self.spawn_registered_locked(state, permit, move || fut);
         true
     }
 
@@ -313,26 +494,14 @@ impl ConnTracker {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return false;
         }
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             return false;
         };
-        let fut = make_fut();
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let tracker = self.clone();
-        self.live_tasks.fetch_add(1, Ordering::AcqRel);
-        let handle = tokio::spawn(async move {
-            let _guard = ConnGuard {
-                tracker: tracker.clone(),
-                id,
-                _permit: Some(permit),
-            };
-            fut.await;
-        });
-        state.handles.insert(id, handle.abort_handle());
+        self.spawn_registered_locked(state, permit, make_fut);
         true
     }
 
@@ -345,10 +514,10 @@ impl ConnTracker {
     }
 
     pub(crate) fn cancel_all(&self) {
-        self.closed_flag.store(true, Ordering::Release);
         let handles: Vec<tokio::task::AbortHandle> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
+            self.closed_flag.store(true, Ordering::Release);
             state.handles.drain().map(|(_, h)| h).collect()
         };
         self.permits.close();
@@ -356,6 +525,7 @@ impl ConnTracker {
         for h in handles {
             h.abort();
         }
+        self.wait_first_polls_drained();
     }
 
     pub(crate) fn active(&self) -> usize {
@@ -395,9 +565,11 @@ pub(crate) fn spawn_remote_forward_channel(
     let dest_host = target.dest_host.clone();
     let dest_port = target.dest_port;
     target.tracker.try_spawn_with(|| {
-        let ch = channel_opt.take().expect("channel present");
+        // 必须在 `async move` 之前构造 `AutoCloseChannel` 并移入 future，
+        // 保证任务在首次 poll 前就被取消时仍会触发 Drop 发送 `SSH_MSG_CHANNEL_CLOSE`；
+        // 若 `try_spawn_with` 拒绝登记，则闭包不执行，保留调用方 `session.close(channel_id)` 路径。
+        let auto_ch = AutoCloseChannel::new(channel_opt.take().expect("channel present"));
         async move {
-            let auto_ch = AutoCloseChannel::new(ch);
             let Ok(Ok(sock)) = tokio::time::timeout(
                 REMOTE_CONNECT_TIMEOUT,
                 tokio::net::TcpStream::connect((dest_host.as_str(), dest_port as u16)),
@@ -2461,4 +2633,79 @@ mod phase1_forward_tests {
 
         h.teardown().await;
     }
+
+    /// 回归：在 `current_thread` 运行时下，`spawn_remote_forward_channel` 在任务首次 poll 前
+    /// 即被 `cancel_all()` 取消时，`AutoCloseChannel` 必须在未 poll 的 Drop 路径上发送
+    /// `SSH_MSG_CHANNEL_CLOSE`，同时 `live_tasks` 与并发许可全部归零；
+    /// 而当 tracker 已关闭或满载拒绝时，不构造 `AutoCloseChannel`（保留调用方原关闭路径）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn remote_forward_channel_cancelled_before_first_poll_closes_ssh_channel_and_reclaims_counts(
+    ) {
+        let h = ForwardHarness::new("r-unpolled").await;
+
+        // 1. 获取真实 russh::Channel 并登记到独立 RemoteTarget（指向不可达端口无需实际建连）
+        let ch = h
+            .ssh
+            .direct_tcpip_channel(&h.sid, "ok.test", 8080, "127.0.0.1", 0)
+            .await
+            .expect("打开测试 SSH 通道");
+        let tracker = Arc::new(ConnTracker::new(next_rule_generation(), 2));
+        let target = RemoteTarget {
+            dest_host: "127.0.0.1".into(),
+            dest_port: 1,
+            rule_id: "rule-r-unpolled".into(),
+            generation: tracker.generation(),
+            tracker: tracker.clone(),
+        };
+
+        assert!(h.ctrl.closed_channels.lock().unwrap().is_empty());
+
+        // current_thread 下连续调用 spawn 与 cancel_all，不经过任何 .await，
+        // 确定性保证被 spawn 的任务在首次 poll 之前就被取消。
+        assert!(spawn_remote_forward_channel(&target, ch));
+        assert_eq!(tracker.active(), 1);
+        assert_eq!(tracker.live_tasks(), 1);
+        assert_eq!(tracker.available_permits(), 1);
+
+        tracker.cancel_all();
+        assert_eq!(tracker.active(), 0);
+
+        let reclaimed = wait_for(Duration::from_secs(2), || {
+            tracker.live_tasks() == 0
+                && tracker.available_permits() == 2
+                && !h.ctrl.closed_channels.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(
+            reclaimed,
+            "未 poll 即取消时必须关闭 SSH 通道并回收计数与许可: live={} permits={} closed={}",
+            tracker.live_tasks(),
+            tracker.available_permits(),
+            h.ctrl.closed_channels.lock().unwrap().len()
+        );
+
+        // 2. 已关闭 tracker 拒绝登记时，不构造 AutoCloseChannel（不自行发送 SSH_MSG_CHANNEL_CLOSE），
+        //    由调用方（handler.rs）按原路径 session.close(channel_id) 处理。
+        let closed_before = h.ctrl.closed_channels.lock().unwrap().len();
+        let ch_rejected = h
+            .ssh
+            .direct_tcpip_channel(&h.sid, "ok.test", 8080, "127.0.0.1", 0)
+            .await
+            .expect("打开拒绝路径测试 SSH 通道");
+        assert!(!spawn_remote_forward_channel(&target, ch_rejected));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            h.ctrl.closed_channels.lock().unwrap().len(),
+            closed_before,
+            "拒绝登记时不得构造 AutoCloseChannel 触发重复关闭"
+        );
+        assert_eq!(tracker.live_tasks(), 0);
+        assert_eq!(tracker.available_permits(), 2);
+
+        h.teardown().await;
+    }
 }
+
+#[cfg(test)]
+#[path = "forward_test.rs"]
+mod forward_test;

@@ -1,7 +1,7 @@
 //! tail/search/journal 命令构造与只读命令工具执行。
 
 use super::run::{self, RunEnd, RunSpec};
-use super::{err, err_or_gone, files, hostinfo, path_error_or_gone, Ctx, SESSION_GONE_MSG};
+use super::{err, err_or_gone, hostinfo, open_sftp_io, Ctx, PathAccess, SESSION_GONE_MSG};
 use crate::state::AppState;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -126,21 +126,17 @@ pub(super) async fn command_tool(ctx: &Ctx<'_>, tool: &str, args: &Value) -> Val
         }
         journal_cmd(args)
     } else {
-        let sftp = match ctx.state.ssh.open_sftp_for_epoch(&ctx.sid, ctx.epoch).await {
-            Ok(s) => s,
-            Err(e) => {
-                return err_or_gone(
-                    ctx.state,
-                    &ctx.sid,
-                    ctx.epoch,
-                    format!("无法打开 SFTP 通道：{e}"),
-                )
-                .await
-            }
-        };
-        let real = match files::resolve(&sftp, args["path"].as_str().unwrap_or("")).await {
-            Ok(r) => r,
-            Err(e) => return path_error_or_gone(ctx.state, &ctx.sid, ctx.epoch, e, "读取").await,
+        let (_sftp, real) = match open_sftp_io(
+            ctx.state,
+            &ctx.sid,
+            ctx.epoch,
+            args["path"].as_str().unwrap_or(""),
+            PathAccess::Read,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return e,
         };
         let gz = args["gz"] == true || real.ends_with(".gz");
         if tool == "tail_file" {

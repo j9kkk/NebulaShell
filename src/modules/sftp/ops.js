@@ -175,15 +175,32 @@ export async function downloadEntry(en, paneArg, groupOverride = null) {
     setFilePaneStatus(target, `下载 ${single.name}…`);
     const task = registerDownloadTask({ paneId: target.paneId, sessionId: target.sessionId, name: single.name, remotePath, localPath });
     try {
-      const r = await api('sftp:download', { sessionId: target.sessionId, remotePath, localPath, taskId: task.taskId });
+      // 用户已通过系统另存对话框确认目标路径；后端仍先写独占临时文件并 flush 成功后才替换，
+      // 取消或失败绝不破坏目标位置原有文件。
+      const r = await api('sftp:download', {
+        sessionId: target.sessionId,
+        remotePath,
+        localPath,
+        conflictPolicy: 'overwrite',
+        taskId: task.taskId,
+      });
       if (r?.cancelled) {
         task.cancelled();
         setFilePaneStatus(target, `已取消下载 ${single.name}`);
         return;
       }
+      if (r?.conflict) {
+        throw new Error('目标文件已存在，未覆盖');
+      }
+      if (r?.skipped) {
+        task.done(0);
+        setFilePaneStatus(target, `已跳过下载 ${single.name}`);
+        return;
+      }
+      const savedPath = r?.localPath || localPath;
       task.done(r?.bytes);
-      setFilePaneStatus(target, `已保存到 ${localPath}`);
-      toast(`已下载 ${single.name}`, 'success', { action: { label: '在文件夹中显示', run: () => revealLocalPath(localPath) } });
+      setFilePaneStatus(target, `已保存到 ${savedPath}`);
+      toast(`已下载 ${single.name}`, 'success', { action: { label: '在文件夹中显示', run: () => revealLocalPath(savedPath) } });
     } catch (e) {
       task.failed(e.message);
       setFilePaneStatus(target, '下载失败:' + e.message);

@@ -11,6 +11,8 @@
 // 子模块仅向下依赖 ssh / session_meta / events，彼此无循环依赖。
 mod download_tree;
 mod editor;
+#[cfg(test)]
+mod editor_test;
 mod local_open;
 mod meta;
 #[cfg(test)]
@@ -20,11 +22,14 @@ mod transfer;
 pub(crate) use crate::session_meta::normalize_abs;
 pub use crate::session_meta::{is_windows_drive_path, normalize_sftp_path};
 
+pub(crate) use download_tree::download_tree_with_state_and_gate;
 pub use download_tree::{download_tree, download_tree_with_state, DownloadTreeState};
+#[cfg(test)]
+pub(crate) use download_tree::{download_tree_for_test, DownloadTreeTestHooks};
 pub use editor::{
     detect_eol, editor_err, editor_error_code, looks_binary, normalize_newlines, read_text,
-    restore_newlines, sha256_of, write_text, EDIT_MAX_BYTES, EDIT_MAX_LIMIT_BYTES, E_BINARY,
-    E_NOT_FILE, E_TOO_LARGE,
+    restore_newlines, sha256_of, write_text, write_text_with_options, WriteTextOptions,
+    EDIT_MAX_BYTES, EDIT_MAX_LIMIT_BYTES, E_ATOMIC_UNSUPPORTED, E_BINARY, E_NOT_FILE, E_TOO_LARGE,
 };
 pub use local_open::{open_remote, open_with_default_app, reveal_in_file_manager};
 pub use meta::{
@@ -32,7 +37,14 @@ pub use meta::{
     parse_stat_meta, parse_windows_drives, stat_meta, stat_meta_bsd_cmd, stat_meta_gnu_cmd,
     DRIVES_PROBE_CMD,
 };
-pub use transfer::{download, upload, upload_with_policy};
+pub use transfer::{download, download_with_policy, upload, upload_with_policy};
+pub(crate) use transfer::{
+    download_with_policy_and_gate, upload_with_policy_and_gate, PublishGate,
+};
+#[cfg(test)]
+pub(crate) use transfer::{
+    download_with_policy_for_test, download_with_policy_inject_flush_error, DownloadTestHooks,
+};
 
 use serde_json::{json, Value};
 
@@ -289,6 +301,64 @@ pub async fn rename(
     to: &str,
 ) -> Result<(), String> {
     sftp.rename(from, to).await.map_err(|e| e.to_string())
+}
+
+/// `publish_remote_file` 的发布结果：
+/// - `Clean`：正式文件已发布且临时路径已移走或清理完毕；
+/// - `TempLeftover`：正式文件已由 `hardlink@openssh.com` 原子发布成功（绝不可重试发布），
+///   但清理临时链接失败，调用方应将临时路径保留至回收台账以便后续清理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishRemoteOutcome {
+    Clean,
+    TempLeftover,
+}
+
+/// 远端文件发布（上传、另存与跨主机复制共用）：
+/// - `overwrite = true`：`posix-rename@openssh.com` 原子替换；服务端不支持该扩展时
+///   `russh-sftp` 仅回退普通 `RENAME`，不删除目标，并保留底层错误类型供调用方区分。
+/// - `overwrite = false`：
+///   1. 优先调用 `hardlink@openssh.com`（`sftp.hardlink(part, target)`）：
+///      - 返回 `Ok(true)`：内核 `link(2)` 已将 `part` 原子发布到 `target`（目标已存在时
+///        由内核原子拒绝，避免 OpenSSH 普通 `RENAME` 在不支持硬链接的磁盘上退化为
+///        `stat + rename` 覆盖并发写入）。随后仅尽力清理临时链接 `part`，清理失败绝不
+///        伪装成发布失败或触发上层重试，而是返回 `Ok(PublishRemoteOutcome::TempLeftover)`
+///        指示存在残留以便跨机复制保留到台账回收。
+///      - 返回 `Err(err)`：服务端已声明支持 `hardlink@openssh.com` 但本次调用失败（如目标
+///        已存在冲突、底层文件系统不支持硬链接、权限不足或通道异常）。严禁回退普通
+///        `RENAME`，直接向上返回原错误。
+///      - 返回 `Ok(false)`：服务端在 `SSH_FXP_VERSION` 中未声明 `hardlink@openssh.com`
+///        扩展。对这类标准 SFTP v3 服务仍按协议原约定走普通 `RENAME` 拒绝已存在目标以保持
+///        兼容；该分支防覆盖语义依赖于服务端严格遵守 SFTP v3 协议边界。
+pub(crate) async fn publish_remote_file(
+    sftp: &russh_sftp::client::SftpSession,
+    part: &str,
+    target: &str,
+    overwrite: bool,
+) -> Result<PublishRemoteOutcome, russh_sftp::client::error::Error> {
+    if overwrite {
+        return sftp
+            .posix_rename(part, target)
+            .await
+            .map(|()| PublishRemoteOutcome::Clean);
+    }
+    match sftp.hardlink(part, target).await {
+        Ok(true) => {
+            // 正式目标已由 hardlink 原子发布，只清理临时链接；清理失败不可假装发布失败或重试，
+            // 通过 TempLeftover 明确指示存在残留，供跨机复制保留至回收台账。
+            if let Err(err) = sftp.remove_file(part).await {
+                eprintln!(
+                    "[sftp] hardlink 发布 {target} 成功，但清理临时链接 {part} 失败（保留残留标记）: {err}"
+                );
+                return Ok(PublishRemoteOutcome::TempLeftover);
+            }
+            Ok(PublishRemoteOutcome::Clean)
+        }
+        Err(err) => Err(err),
+        Ok(false) => sftp
+            .rename(part, target)
+            .await
+            .map(|()| PublishRemoteOutcome::Clean),
+    }
 }
 
 pub async fn chmod(

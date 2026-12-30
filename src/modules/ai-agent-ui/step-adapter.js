@@ -3,7 +3,7 @@ import { icon } from '../../shared/icons.js';
 import { summarizeEditDiff } from '../ai/diff-chips.js';
 import { $, api, copyText } from '../core.js';
 import { setFoldOpen } from '../core/motion.js';
-import { el, btn, TOOL_ICONS, PATH_TOOLS, stepTitle, splitPath, fmtSecs, grantItems, grantText, aiPanelFocused } from './dom.js';
+import { el, btn, PATH_TOOLS, toolIconName, stepTitle, splitPath, fmtSecs, grantItems, grantText, aiPanelFocused } from './dom.js';
 import { createConfirmCards } from './confirm-cards.js';
 
 const LOG_MAX = 200_000;
@@ -333,7 +333,7 @@ export function createAgentAdapter({ mount, onGrow, isActive, setPending, onRunA
       head.setAttribute('aria-expanded', 'false');
       const ic = el('span', 'ai-step-icon');
       const icoTool = el('span', 'ai-step-ico-tool');
-      icoTool.innerHTML = icon(TOOL_ICONS[step.tool] || 'file', { size: 16 });
+      icoTool.innerHTML = icon(toolIconName(step.tool), { size: 16 });
       const icoChev = el('span', 'ai-step-ico-chev');
       icoChev.innerHTML = icon('chevronDown', { size: 12 });
       ic.append(icoTool, icoChev);

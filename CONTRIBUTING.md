@@ -49,10 +49,23 @@ npm run dev          # 开发模式(前端 + Tauri 热重载)
 
 ## 测试
 
+**无 GUI 统一验证入口（本地与 CI 共用口径）**
+
 ```bash
-npm test              # 全部
-npm run test:rust     # Rust 单元 + 集成(含真实 SSH 协议测试)
-npm run test:web      # UI e2e(驱动真实窗口)
+npm test                                    # 等同于 npm run test:headless（全部无 GUI 检查）
+npm run test:headless                       # check:frontend + build:web + test:rust:all
+npm run check:frontend                      # 前端单测 + 架构门禁 + 严格 CSS 检查 + 主题对比度（CI 复用）
+npm run test:unit                           # 仅前端单元测试（Node vm，无需浏览器）
+npm run check:arch                          # 仅架构健康门禁（循环依赖 / 探针剔除 / 文件行数）
+npm run test:rust                           # 仅 Rust 单元 + 集成测试（默认目标）
+npm run test:rust:all                       # Rust 全部目标测试（含真实 SSH 协议测试，CI 复用）
+python3 -m unittest tests/release_scripts.test.py  # 发布脚本 Python 单测（CI 独立执行）
+```
+
+**真实窗口测试（单列，需本地桌面 GUI 环境）**
+
+```bash
+npm run test:web                            # UI e2e（驱动真实 Tauri 窗口，CI 仅手动触发）
 ```
 
 **测试要求**
@@ -87,11 +100,11 @@ test(store): 补凭据重启持久化回归
 ## 提交流程
 
 1. Fork 仓库并创建特性分支：`git checkout -b feat/your-feature`
-2. 开发 + 补测试，确保 `npm test` 全绿
+2. 开发 + 补测试，确保 `npm test`（无 GUI 全套检查）全绿；涉及交互/窗口改动时本地再跑 `npm run test:web`
 3. 提交（信息遵循上述规范）
 4. 发起 PR，描述中说明：改动目的、实现方式、测试覆盖
 
-PR 需通过 CI（Rust 测试 + UI e2e + 构建检查）方可合并。
+PR 需通过 CI（前端无 GUI 统一检查 + 发布脚本单测 + Rust 全目标测试 + 构建检查）方可合并。真实窗口 `npm run test:web` 作为手动触发项单列。
 
 ## 平台差异注意
 

@@ -8,7 +8,7 @@ export { THEMES, termTheme, applyTheme, v } from './theme.js';
 export { readClipboardText } from './terminal/clipboard.js';
 
 
-export { paneOwner, leafCount, rebalanceRatios, leaf, isLeaf, findLeafPath, nodeAt, replaceAt, firstEmptyLeaf, paneIdsInOrder, buildGrid, activeLeafPaneId, focusedPaneId, pickPaneToClose, firstLeafPaneId, removePaneFromTab } from './terminal/layout.js';
+export { paneOwner, leafCount, rebalanceRatios, leaf, isLeaf, findLeafPath, nodeAt, replaceAt, insertPaneIntoLayout, firstEmptyLeaf, paneIdsInOrder, buildGrid, activeLeafPaneId, focusedPaneId, pickPaneToClose, firstLeafPaneId, removePaneFromTab } from './terminal/layout.js';
 export { newTabId, makeTab, createTab, newTabWithPicker, openTabCtxMenu, renameTab, setActiveTabId, syncTabPill, tabListItems, openTabList, reorderTabs, bindTabStrip, disposeTabStripObservers, notifyTerminalStateChange, syncTabChrome } from './terminal/tabs.js';
 export { activateTab, activatePane, closeTab } from './terminal/activate.js';
 export { newPaneId, appendPaneButtons, syncPaneButtons, bindPaneToolbars, makePaneEl, togglePaneZoom, updateMonitorAutoHide, toggleTabTiling, scheduleWorkspaceLayout, bindWorkspaceResizeObserver, renderTabLayout, renderLayout, visibleSessions, attachDivider, layoutDimensions, maxPaneCapacity, fitAllVisible, resizeSyncTimer, scheduleResizeSync, resizeResizeSync } from './terminal/panes.js';

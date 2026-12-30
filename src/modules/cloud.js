@@ -34,7 +34,7 @@ export async function refreshCloudAccounts() {
   const gen = ++accountsGen;
   const r = await api('cloud:accounts');
   if (gen !== accountsGen) return;
-  state.cloudAccounts = r.accounts || [];
+  state.cloudAccounts = r?.accounts || [];
   pruneCloudResultsByAccounts(new Set(state.cloudAccounts.map((a) => a.id)));
   renderCloudAccounts();
   renderCloudImportStrip();
@@ -264,7 +264,12 @@ export function renderCloudImportStrip() {
 
 /// 已存密钥的编辑态:默认只显示实际长度的 • 掩码(与主机弹窗密钥规范一致),
 /// 明文在用户点眼睛时经 cloud:revealSecret 按需取回;掩码原样提交 = 保持不变。
-let cloudSecret = { len: 0, mask: '', revealed: false };
+/// 表单代次、揭示序号与输入版本号联合隔离异步响应,防止切换/关闭/重开/重输后串号或回填明文。
+let cloudFormGen = 0;
+let cloudFormOpen = false;
+let cloudRevealSeq = 0;
+let cloudSecretInputVer = 0;
+let cloudSecret = { len: 0, mask: '', revealed: false, fetched: false, dirty: false };
 
 function setRevealBtn(btn, shown) {
   if (!btn) return;
@@ -272,6 +277,33 @@ function setRevealBtn(btn, shown) {
   btn.title = label;
   btn.setAttribute('aria-label', label);
   btn.innerHTML = icon(shown ? 'eye' : 'eyeOff');
+}
+
+function invalidateCloudSecretReveal() {
+  cloudRevealSeq += 1;
+  const btn = $('#btn-reveal-cloud-secret');
+  if (btn) btn.disabled = false;
+}
+
+function markCloudSecretEdited() {
+  cloudSecretInputVer += 1;
+  cloudSecret.dirty = true;
+  invalidateCloudSecretReveal();
+}
+
+function clearCloudSecretField() {
+  cloudSecret = { len: 0, mask: '', revealed: false, fetched: false, dirty: false };
+  const secInput = $('#cloud-form-secret');
+  if (secInput) {
+    secInput.value = '';
+    secInput.type = 'password';
+  }
+  const revBtn = $('#btn-reveal-cloud-secret');
+  if (revBtn) {
+    revBtn.disabled = false;
+    revBtn.classList.add('hidden');
+    setRevealBtn(revBtn, false);
+  }
 }
 
 /// 伸缩折叠编辑器:点「编辑」在对应账号卡片内部展开(与信息区融为一体)、
@@ -283,6 +315,10 @@ export function editCloudAccount(existing) {
     ? state.cloudEditing.id === existing.id
     : state.cloudEditing === existing;
   if (form && !form.classList.contains('hidden') && sameTarget) { closeCloudForm(); return; }
+  cloudFormGen += 1;
+  cloudFormOpen = true;
+  cloudSecretInputVer += 1;
+  invalidateCloudSecretReveal();
   state.cloudEditing = existing || null;
   const vendor = existing ? existing.vendor : 'tencent';
   $('#cloud-form-vendor').value = vendor;
@@ -291,14 +327,15 @@ export function editCloudAccount(existing) {
   const secInput = $('#cloud-form-secret');
   secInput.type = 'password';
   const revBtn = $('#btn-reveal-cloud-secret');
+  if (revBtn) revBtn.disabled = false;
   if (existing?.secretSet) {
-    cloudSecret = { len: existing.secretLen || 8, mask: secretMask(existing.secretLen), revealed: false };
+    cloudSecret = { len: existing.secretLen || 8, mask: secretMask(existing.secretLen), revealed: false, fetched: false, dirty: false };
     secInput.value = cloudSecret.mask;
     if (revBtn) { revBtn.classList.remove('hidden'); setRevealBtn(revBtn, false); }
   } else {
-    cloudSecret = { len: 0, mask: '', revealed: false };
+    cloudSecret = { len: 0, mask: '', revealed: false, fetched: false, dirty: false };
     secInput.value = '';
-    revBtn?.classList.add('hidden');
+    if (revBtn) { revBtn.classList.add('hidden'); setRevealBtn(revBtn, false); }
   }
   $('#cloud-form-endpoint').value = existing ? existing.endpoint || '' : '';
   const titleEl = $('#cloud-form-title');
@@ -340,17 +377,48 @@ export async function toggleCloudSecretVisibility() {
   const btn = $('#btn-reveal-cloud-secret');
   if (!input || !btn) return;
   if (input.type === 'password') {
-    // 首次揭示:值仍是掩码时才向后端按需取明文(掩码本身不含密钥)
-    if (state.cloudEditing && cloudSecret.mask && input.value === cloudSecret.mask) {
+    // 首次揭示:值仍是未改动的掩码时才向后端按需取明文(掩码本身不含密钥)
+    const shouldFetch = state.cloudEditing
+      && !cloudSecret.fetched
+      && !cloudSecret.dirty
+      && cloudSecret.mask
+      && input.value === cloudSecret.mask;
+    if (shouldFetch) {
+      const reqFormGen = cloudFormGen;
+      const reqAccountId = state.cloudEditing.id;
+      const reqVendor = $('#cloud-form-vendor')?.value || '';
+      const reqInputVer = cloudSecretInputVer;
+      const reqMask = cloudSecret.mask;
+      const reqRevealSeq = ++cloudRevealSeq;
+      const isCurrent = () => (
+        cloudFormOpen
+        && cloudFormGen === reqFormGen
+        && cloudRevealSeq === reqRevealSeq
+        && cloudSecretInputVer === reqInputVer
+        && state.cloudEditing?.id === reqAccountId
+        && ($('#cloud-form-vendor')?.value || '') === reqVendor
+        && $('#cloud-form-secret') === input
+        && input.type === 'password'
+        && input.value === reqMask
+      );
+      btn.disabled = true;
       try {
-        const r = await api('cloud:revealSecret', { id: state.cloudEditing.id });
+        const r = await api('cloud:revealSecret', { id: reqAccountId });
+        if (!isCurrent()) return;
+        const plain = r?.value || '';
         cloudSecret.revealed = true;
-        cloudSecret.len = (r?.value || '').length;
+        cloudSecret.fetched = true;
+        cloudSecret.len = plain.length;
         cloudSecret.mask = secretMask(cloudSecret.len);
-        input.value = r?.value || '';
+        input.value = plain;
       } catch (e) {
-        toast('获取明文失败：' + e.message, 'error');
+        if (!isCurrent()) return;
+        toast('获取明文失败：' + (e?.message || '未知错误'), 'error');
         return;
+      } finally {
+        if (cloudFormGen === reqFormGen && cloudRevealSeq === reqRevealSeq) {
+          btn.disabled = false;
+        }
       }
     } else {
       cloudSecret.revealed = true;
@@ -358,6 +426,7 @@ export async function toggleCloudSecretVisibility() {
     input.type = 'text';
     setRevealBtn(btn, true);
   } else {
+    invalidateCloudSecretReveal();
     input.type = 'password';
     cloudSecret.revealed = false;
     setRevealBtn(btn, false);
@@ -365,6 +434,7 @@ export async function toggleCloudSecretVisibility() {
 }
 
 export function onCloudSecretInput() {
+  markCloudSecretEdited();
   const input = $('#cloud-form-secret');
   const btn = $('#btn-reveal-cloud-secret');
   if (!input) return;
@@ -384,6 +454,8 @@ export function keyIdFieldName(vendor) {
 }
 
 export function syncCloudFormLabels() {
+  cloudSecretInputVer += 1;
+  invalidateCloudSecretReveal();
   const vendor = $('#cloud-form-vendor').value;
   $('#cloud-form-keyid-label').textContent = keyIdFieldName(vendor);
   $('#cloud-form-keyid').placeholder = vendor === 'aliyun' ? 'LTAI…' : 'AKID…';
@@ -393,10 +465,7 @@ export function syncCloudFormLabels() {
   const keepExisting = prev && prev.secretSet && prev.vendor === vendor;
   const secInput = $('#cloud-form-secret');
   if (prev && prev.secretSet && prev.vendor !== vendor) {
-    cloudSecret = { len: 0, mask: '', revealed: false };
-    secInput.value = '';
-    secInput.type = 'password';
-    $('#btn-reveal-cloud-secret')?.classList.add('hidden');
+    clearCloudSecretField();
   }
   secInput.placeholder = keepExisting
     ? '已保存，留空保持不变'
@@ -432,7 +501,10 @@ export function bindCloudCredentialPaste() {
   for (const [field, el] of [['keyId', $('#cloud-form-keyid')], ['secret', $('#cloud-form-secret')]]) {
     if (!el || boundCloudPasteInputs.has(el)) continue;
     boundCloudPasteInputs.add(el);
-    el.addEventListener('input', () => { if (!cloudPasteApplying) setCloudPasteNote(''); });
+    el.addEventListener('input', () => {
+      if (field === 'secret') markCloudSecretEdited();
+      if (!cloudPasteApplying) setCloudPasteNote('');
+    });
     el.addEventListener('paste', (e) => {
       const raw = e.clipboardData?.getData?.('text/plain') || e.clipboardData?.getData?.('text') || '';
       const res = classifyCloudCredential(raw, field, $('#cloud-form-vendor')?.value || 'tencent');
@@ -459,7 +531,12 @@ export function bindCloudCredentialPaste() {
 }
 
 export function closeCloudForm() {
+  cloudFormGen += 1;
+  cloudFormOpen = false;
+  cloudSecretInputVer += 1;
+  invalidateCloudSecretReveal();
   state.cloudEditing = null;
+  clearCloudSecretField();
   setCloudPasteNote('');
   const form = $('#cloud-account-form');
   cancelParkForm();
@@ -480,8 +557,7 @@ export function cloudFormPayload() {
   // 掩码原样(未被改动)提交 = 保持已存密钥不变;清空同理。明文只在
   // 用户揭示或重新输入后才随表单发送。
   const secretUnchanged = state.cloudEditing
-    && cloudSecret.mask
-    && (raw === cloudSecret.mask || raw.trim() === '');
+    && ((!cloudSecret.dirty && cloudSecret.mask && raw === cloudSecret.mask) || raw.trim() === '');
   return {
     id: state.cloudEditing ? state.cloudEditing.id : '',
     vendor: $('#cloud-form-vendor').value,
@@ -509,11 +585,13 @@ export async function saveCloudAccountFromForm() {
   const p = cloudFormPayload();
   const err = validateCloudForm(p);
   if (err) return toast(err, 'error');
+  const formGen = cloudFormGen;
+  const isEditing = !!state.cloudEditing;
   try {
     await api('cloud:saveAccount', p);
     accountsGen += 1;
-    toast(state.cloudEditing ? '云账号已更新' : '云账号已添加', 'success');
-    closeCloudForm();
+    toast(isEditing ? '云账号已更新' : '云账号已添加', 'success');
+    if (cloudFormGen === formGen) closeCloudForm();
     await refreshCloudAccounts();
   } catch (e) {
     toast('保存失败：' + (e?.message || '未知错误'), 'error');
@@ -603,12 +681,17 @@ export function renderCloudRows() {
       if (!it) return toast('实例列表已变化，请重新拉取', 'error');
       btn.disabled = true;
       try {
-        const saved = await importInstance(it);
+        let saved;
+        try {
+          saved = await importInstance(it);
+        } catch (e) {
+          toast('导入失败：' + (e?.message || '未知错误'), 'error');
+          return;
+        }
         closeModal('#modal-cloud');
-        await refreshHosts();
-        connectHost(saved.id);
-      } catch (e) {
-        toast('导入失败：' + e.message, 'error');
+        if (await refreshHostsAfterImport()) {
+          connectHost(saved.id);
+        }
       } finally {
         btn.disabled = false;
       }
@@ -669,16 +752,121 @@ export async function importInstance(it) {
   }
 }
 
+let cloudImporting = false;
+
+function validateCloudImportList(checked) {
+  const missingAccountIds = new Set();
+  const hasAccounts = Array.isArray(state.cloudAccounts);
+  const validIds = hasAccounts ? new Set(state.cloudAccounts.map((a) => a.id)) : null;
+  for (let i = 0; i < checked.length; i += 1) {
+    const it = checked[i];
+    const accountId = it?.cloud?.accountId;
+    if (accountId && validIds && !validIds.has(accountId)) {
+      missingAccountIds.add(accountId);
+    }
+    if (!String(it?.host || '').trim()) {
+      throw new Error(`第 ${i + 1} 台主机（${it?.name || '未命名'}）：主机地址不能为空`);
+    }
+  }
+  if (missingAccountIds.size > 0) {
+    for (const id of missingAccountIds) pruneDeletedAccountResults(id);
+    throw new Error('关联的云账号已删除，请刷新云主机列表');
+  }
+}
+
+const BULK_SAVE_UNSUPPORTED_ERROR = 'IPC 通道未授权: hosts:bulkSave';
+
+export function isBulkSaveUnsupportedError(err) {
+  return String(err?.message || '').trim() === BULK_SAVE_UNSUPPORTED_ERROR;
+}
+
+async function syncDeletedAccountsAfterImportError(msg) {
+  if (!/云账号已删除/.test(msg)) return;
+  await refreshCloudAccounts().catch(() => {});
+}
+
+async function refreshHostsAfterImport() {
+  try {
+    await refreshHosts();
+    return true;
+  } catch (e) {
+    toast('刷新主机列表失败：' + (e?.message || '未知错误'), 'error');
+    return false;
+  }
+}
+
+async function importCloudInstancesSequentially(checked) {
+  const saved = [];
+  const failed = [];
+  for (const it of checked) {
+    try {
+      const host = await importInstance(it);
+      saved.push({ instance: it, host });
+    } catch (e) {
+      failed.push({ name: it?.name || it?.host || '未命名', reason: e?.message || '未知错误' });
+    }
+  }
+  return { saved, failed };
+}
+
 export async function cloudImportSelected() {
+  if (cloudImporting) return;
   const checks = document.querySelectorAll('#cloud-tbody .cloud-check:checked');
   if (!checks.length) return toast('请先勾选要导入的实例', 'error');
+  const btn = $('#btn-cloud-import-selected');
+  cloudImporting = true;
+  if (btn) btn.disabled = true;
   try {
-    const checked = selectedCloudInstances(state.cloudResults, checks);
-    for (const it of checked) await importInstance(it);
-    toast(`已导入 ${checked.length} 台主机，请编辑主机补全登录凭据`, 'success');
-    closeModal('#modal-cloud');
-    await refreshHosts();
-  } catch (e) {
-    toast('导入失败：' + e.message, 'error');
+    let checked;
+    try {
+      checked = selectedCloudInstances(state.cloudResults, checks);
+      validateCloudImportList(checked);
+    } catch (e) {
+      toast('导入失败：' + (e?.message || '未知错误'), 'error');
+      return;
+    }
+
+    let savedCount = 0;
+    let failed = [];
+    if (checked.length === 1) {
+      try {
+        await importInstance(checked[0]);
+        savedCount = 1;
+      } catch (e) {
+        toast('导入失败：' + (e?.message || '未知错误'), 'error');
+        return;
+      }
+    } else {
+      const payloads = checked.map((it) => instancePayload(it, providerLabel(it.cloud.provider)));
+      try {
+        await api('hosts:bulkSave', { hosts: payloads });
+        savedCount = checked.length;
+      } catch (e) {
+        if (isBulkSaveUnsupportedError(e)) {
+          const res = await importCloudInstancesSequentially(checked);
+          savedCount = res.saved.length;
+          failed = res.failed;
+        } else {
+          const msg = String(e?.message || '未知错误');
+          await syncDeletedAccountsAfterImportError(msg);
+          toast('导入失败：' + msg, 'error');
+          return;
+        }
+      }
+    }
+
+    if (!failed.length) {
+      closeModal('#modal-cloud');
+      toast(`已导入 ${savedCount} 台主机，请编辑主机补全登录凭据`, 'success');
+      await refreshHostsAfterImport();
+    } else if (savedCount > 0) {
+      toast(`部分导入完成：成功 ${savedCount} 台，失败 ${failed.length} 台（${failed[0].name}：${failed[0].reason}）`, 'error');
+      await refreshHostsAfterImport();
+    } else {
+      toast('导入失败：' + failed[0].reason, 'error');
+    }
+  } finally {
+    cloudImporting = false;
+    if (btn) btn.disabled = false;
   }
 }

@@ -201,6 +201,18 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             Ok(h) => ok(h),
             Err(e) => err_msg(e),
         },
+        "hosts:bulkSave" => {
+            let Some(hosts) = payload["hosts"].as_array() else {
+                return err_msg("hosts 必须是主机对象数组");
+            };
+            if hosts.is_empty() {
+                return err_msg("请先选择主机");
+            }
+            match state.store.save_hosts(hosts) {
+                Ok(saved) => ok(json!({ "hosts": saved, "saved": saved.len() })),
+                Err(e) => err_msg(e),
+            }
+        }
         "hosts:delete" => match state
             .store
             .delete_host(payload["id"].as_str().unwrap_or(""))

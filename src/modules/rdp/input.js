@@ -1,7 +1,7 @@
 // RDP 输入:XT Set 1 扫描码映射、鼠标/滚轮与窗格键鼠事件转发。
 
 import { api } from '../core.js';
-import { bindDesktopPointer, fitRect } from '../desktop-pipeline.js';
+import { bindDesktopPointer, desktopPoint } from '../desktop-pipeline.js';
 
 const SCANCODES = {
   Escape: 0x01,
@@ -57,60 +57,69 @@ export function wheelSteps(acc) {
 /* ---------------- 窗格状态 ---------------- */
 
 function rdpInput(pane, input) {
-  if (!pane.sessionId || pane.readOnly) return;
+  if (!pane?.sessionId || pane.readOnly) return false;
   api('rdp:input', { sessionId: pane.sessionId, input }).catch(() => {});
+  return true;
 }
 
-/// 把视口坐标换算成远端桌面坐标(clamp 到桌面范围)。
-function desktopPoint(pane, event) {
-  const rect = pane.canvas?.getBoundingClientRect?.();
-  const dw = pane.desktop.width, dh = pane.desktop.height;
-  if (!rect || !dw || !dh) return { x: 0, y: 0 };
-  // 先换到画布内部坐标,再按等比适应(P4 留边)反算回远端像素,否则点得越靠右偏得越多
-  const canvasX = (event.clientX - rect.left) * (pane.canvas.width / Math.max(1, rect.width));
-  const canvasY = (event.clientY - rect.top) * (pane.canvas.height / Math.max(1, rect.height));
-  const { scale, ox, oy } = fitRect(pane);
-  const x = Math.min(dw - 1, Math.max(0, Math.floor((canvasX - ox) / scale)));
-  const y = Math.min(dh - 1, Math.max(0, Math.floor((canvasY - oy) / scale)));
-  return { x, y };
+function pressedButtonsOf(pane) {
+  if (!(pane.pressedButtons instanceof Set)) pane.pressedButtons = new Set();
+  return pane.pressedButtons;
 }
 
 export function bindRdpInput(pane) {
   const surface = pane.surface;
   if (!surface) return;
-  let frame = 0;
-  const flushMove = () => {
-    frame = 0;
-    rdpInput(pane, { kind: 'mouse_move', x: pane.lastPos.x, y: pane.lastPos.y });
-  };
-  surface.addEventListener('mousedown', (event) => {
-    event.preventDefault();
-    surface.focus();
-    const point = desktopPoint(pane, event);
-    pane.lastPos = point;
-    if (surface.setPointerCapture) {
-      try { surface.setPointerCapture(event.pointerId ?? 0); } catch { /* 合成事件没有 pointerId */ }
-    }
-    rdpInput(pane, { kind: 'mouse_button', button: rdpMouseButton(event.button), pressed: true, x: point.x, y: point.y });
+  bindDesktopPointer(pane, {
+    onDown: (event) => {
+      const point = desktopPoint(pane, event);
+      if (!point) return;
+      pane.lastPos = point;
+      const button = rdpMouseButton(event.button);
+      if (surface.setPointerCapture) {
+        try { surface.setPointerCapture(event.pointerId ?? 0); } catch { /* 合成事件没有 pointerId */ }
+      }
+      if (rdpInput(pane, { kind: 'mouse_button', button, pressed: true, x: point.x, y: point.y })) {
+        pressedButtonsOf(pane).add(button);
+      }
+    },
+    onUp: (event) => {
+      const button = rdpMouseButton(event.button);
+      const buttons = pressedButtonsOf(pane);
+      const point = desktopPoint(pane, event);
+      if (!point) {
+        if (!buttons.has(button)) return;
+        buttons.delete(button);
+        const last = pane.lastPos;
+        if (!last) return;
+        rdpInput(pane, { kind: 'mouse_button', button, pressed: false, x: last.x, y: last.y });
+        return;
+      }
+      pane.lastPos = point;
+      buttons.delete(button);
+      rdpInput(pane, { kind: 'mouse_button', button, pressed: false, x: point.x, y: point.y });
+    },
+    onMove: (event) => {
+      const point = desktopPoint(pane, event);
+      if (!point) return false;
+      pane.lastPos = point;
+      return true;
+    },
+    flushMove: () => {
+      if (!pane.lastPos) return;
+      rdpInput(pane, { kind: 'mouse_move', x: pane.lastPos.x, y: pane.lastPos.y });
+    },
+    onWheel: (event) => {
+      const point = desktopPoint(pane, event);
+      if (!point) return;
+      pane.lastPos = point;
+      pane.wheelAcc += event.deltaY;
+      const steps = wheelSteps(pane.wheelAcc);
+      if (!steps) return;
+      pane.wheelAcc = 0;
+      rdpInput(pane, { kind: 'wheel', vertical: true, delta: steps });
+    },
   });
-  surface.addEventListener('mouseup', (event) => {
-    const point = desktopPoint(pane, event);
-    pane.lastPos = point;
-    rdpInput(pane, { kind: 'mouse_button', button: rdpMouseButton(event.button), pressed: false, x: point.x, y: point.y });
-  });
-  surface.addEventListener('mousemove', (event) => {
-    pane.lastPos = desktopPoint(pane, event);
-    if (!frame) frame = requestAnimationFrame(flushMove);
-  });
-  surface.addEventListener('contextmenu', (event) => event.preventDefault());
-  surface.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    pane.wheelAcc += event.deltaY;
-    const steps = wheelSteps(pane.wheelAcc);
-    if (!steps) return;
-    pane.wheelAcc = 0;
-    rdpInput(pane, { kind: 'wheel', vertical: true, delta: steps });
-  }, { passive: false });
 
   surface.addEventListener('keydown', (event) => {
     if (event.metaKey && event.key === 'Tab') return; // ⌘Tab 留给系统
@@ -140,6 +149,7 @@ export function bindRdpInput(pane) {
   });
   surface.addEventListener('blur', () => {
     // 失焦释放所有按键:否则远端 Ctrl/Alt 会卡住(macOS 切窗口尤其明显)
+    pane.pressedButtons?.clear?.();
     if (pane.sessionId && !pane.readOnly) api('rdp:input', { sessionId: pane.sessionId, input: { kind: 'release_all' } }).catch(() => {});
   });
 }

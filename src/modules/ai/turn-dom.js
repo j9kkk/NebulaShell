@@ -1,3 +1,4 @@
+import { PATH_TOOLS as STEP_PATH_TOOLS, toolIconName } from '../../shared/ai-tool-presentation.js';
 import { aiBridge } from './bridge.js';
 import { renderTurnDiffChips } from './diff-chips.js';
 import { $, copyText, state, toast } from '../core.js';
@@ -46,27 +47,9 @@ export function markTurnNode(thread, el) {
 // 唯一 DOM 工厂：流式收口（endAiTurn，拿现成的节点）与磁盘历史回放
 // （renderThreadEntries，拿 entries 数据）都只走 buildTurnFoldFragment /
 // createTurnFold，杜绝「实时一套、回放另一套」的 DOM 分叉。
-const STEP_ICON_OF = {
-  thinking: 'brain',
-  exec: 'terminal',
-  read_terminal: 'terminal',
-  read_file: 'file',
-  tail_file: 'file',
-  edit_file: 'file',
-  search_file: 'search',
-  list_dir: 'folder',
-  file_size: 'info',
-  read_journal: 'listChecks',
-  host_info: 'info',
-};
-
-
-/// 中间省略的路径渲染：目录可省略、文件名完整。步骤行的文件类工具都走这条。
-const STEP_PATH_TOOLS = new Set(['read_file', 'tail_file', 'search_file', 'list_dir', 'file_size', 'edit_file']);
-
 
 export function stepIconName(tool) {
-  return STEP_ICON_OF[String(tool || '')] || 'file';
+  return tool === 'thinking' ? 'brain' : toolIconName(tool);
 }
 
 

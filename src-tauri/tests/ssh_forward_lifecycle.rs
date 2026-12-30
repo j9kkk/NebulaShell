@@ -5,6 +5,9 @@
 //! 所有监听端口走 `127.0.0.1:0` 动态分配,无固定端口冲突。
 #![cfg(not(windows))]
 
+mod common;
+
+use common::sshd::MockSshd;
 use nebulashell_lib::commands::{nebula_invoke_generic, AppState};
 use nebulashell_lib::config::Store;
 use nebulashell_lib::forward::ForwardService;
@@ -12,58 +15,15 @@ use nebulashell_lib::ssh::{RemoteTargets, SshService};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct MockSshd {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
-}
-
-impl Drop for MockSshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn start_mock_sshd(tag: &str, password: &str) -> MockSshd {
-    let dir = std::env::temp_dir().join(format!(
-        "nb-fwd-sshd-{tag}-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let port_file = dir.join("port");
-    let helper =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../e2e/helpers/sshd-standalone.mjs");
-    let child = Command::new("node")
-        .arg(&helper)
-        .arg(&port_file)
-        .arg(password)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 node mock sshd 失败(需要 node)");
-    let start = Instant::now();
-    loop {
-        if let Ok(p) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = p.trim().parse::<u16>() {
-                return MockSshd { child, port, dir };
-            }
-        }
-        if start.elapsed() > Duration::from_secs(20) {
-            panic!("mock sshd 启动超时");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    MockSshd::start_default(&format!("fwd-{tag}"), password)
 }
 
 fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {

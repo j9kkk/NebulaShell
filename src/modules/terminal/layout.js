@@ -64,6 +64,20 @@ export function replaceAt(path, fn) {
   parent[key] = fn(parent[key]);
 }
 
+/// 在指定锚点叶子右侧插入新窗格叶子(水平切分);无布局时作为根叶子返回,
+/// 锚点缺失或不在当前树中时退回包裹根节点,由调用方自行决定锚点回退顺序与比例。
+export function insertPaneIntoLayout(layout, paneId, { anchorPaneId = null, ratio = 0.5, type = 'h' } = {}) {
+  const newLeaf = leaf(paneId);
+  if (!layout) return newLeaf;
+  const path = anchorPaneId ? findLeafPath(layout, anchorPaneId) : null;
+  const split = (node) => ({ type, ratio, a: node, b: newLeaf });
+  if (!path || !path.length) return split(layout);
+  const parent = nodeAt(layout, path.slice(0, -1));
+  const key = path.at(-1);
+  parent[key] = split(parent[key]);
+  return layout;
+}
+
 // 空窗格判定必须看窗格对象上的 sessionId —— 布局叶节点不持有该字段
 // (此前读 node.sessionId 恒为 undefined,导致"永远存在空窗格",
 //  新会话复用首个窗格并把已有会话的终端 DOM 清掉)。
@@ -169,6 +183,7 @@ Object.assign(hub, {
   firstEmptyLeaf,
   firstLeafPaneId,
   focusedPaneId,
+  insertPaneIntoLayout,
   isDesktopKind,
   isLeaf,
   leaf,

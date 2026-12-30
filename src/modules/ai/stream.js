@@ -452,19 +452,8 @@ function freezeThinking(box) {
 /// 正文首 delta 到达:思考阶段结束,头部从"思考中"换成完成态,
 /// 并撤掉流式动效。保持收起,展开阅读由用户点击决定。
 export function aiSealThinking(bubble) {
-  const box = bubble && bubble.querySelector('.ai-thinking');
-  if (!box) return;
-  freezeThinking(box);
-  box.classList.remove('streaming');
-  // 正文开始:撤掉纯思考标记,恢复正文光标 —— 此时它后面终于是有内容的字
-  bubble.classList.remove('thinking-only');
-  const label = box.querySelector('.ai-thinking-label');
-  if (label) label.textContent = thinkingLabel(box);
-  // 正文开始后摘要让位:折叠头只剩"已深度思考 · Ns",宽度交还给标题
-  const summary = box.querySelector('.ai-thinking-summary');
-  if (summary) { summary.textContent = ''; summary.removeAttribute?.('title'); }
+  finalizeThinking(bubble);
 }
-
 
 /// 回合收尾:思考块收敛成默认折叠的胶囊并**保留**在气泡里。
 /// 旧实现在这里 removeThinking,历史里就再也看不到思考过程了。

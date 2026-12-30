@@ -53,6 +53,28 @@ function collectScreenLines(s) {
   return lines.slice(-5000);
 }
 
+function seqOf(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+/// 判断 log:start / log:stop / log:status 回包是否已过时:
+/// - 带权威 seq 时以 seq 为准(更小 seq 或同 seq 不同文件视为过时);
+/// - 无 seq 兼容路径下,若在途期间推进了权威 seq 或当前已切到另一份录制文件,则不得覆盖新录制。
+function isStaleLogReply(s, r, reqSeq, reqFile, { matchFile = false } = {}) {
+  const prevSeq = seqOf(s.logSeq);
+  const respSeq = seqOf(r?.seq);
+  const respFile = r?.file || null;
+  if (respSeq > 0) {
+    if (respSeq < prevSeq) return true;
+    if (respSeq === prevSeq && respFile && s.logFile && respFile !== s.logFile) return true;
+    return false;
+  }
+  if (prevSeq > reqSeq) return true;
+  if (matchFile && respFile && s.logFile && respFile !== s.logFile) return true;
+  if (s.logFile && s.logFile !== reqFile && s.logFile !== respFile) return true;
+  return false;
+}
+
 /// 开始一次「会话录制」。格式不再由调用方指定:一律沿用设置页当前的
 /// settings.sessionLog.format(默认 cast 录像),后端是最终事实源并把结果回填。
 async function startLogFor(s) {
@@ -68,23 +90,37 @@ async function startLogFor(s) {
     rows: s.term?.rows || 24,
     preamble: !inAlt && includeScreen ? collectScreenLines(s) : [],
   };
+  const reqSeq = seqOf(s.logSeq);
+  const reqFile = s.logFile || null;
   const r = await api('log:start', payload);
-  s.logActive = true;
-  s.logFile = r.file;
-  s.logFormat = (r && r.format) || 'cast';
+  const format = (r && r.format) || 'cast';
+  if (!isStaleLogReply(s, r, reqSeq, reqFile)) {
+    const respSeq = seqOf(r?.seq);
+    if (respSeq > seqOf(s.logSeq)) s.logSeq = respSeq;
+    s.logActive = true;
+    s.logFile = r.file;
+    s.logFormat = format;
+  }
   toast(`开始录制会话：${r.name || r.file || ''}`, 'success', {
     action: { label: '在文件夹中显示', run: () => revealLocalPath(r.file) },
   });
-  return { file: r.file, name: r.name || '', format: s.logFormat };
+  return { file: r.file, name: r.name || '', format };
 }
 
 /// 停止该会话的录制并给出收尾提示。录像(.cast)单独给「立即回放」入口,
 /// 不进汇总队列 —— 否则关标签时会被合并成「已保存 N 份」而丢掉回放入口。
 async function stopLogFor(s, reason) {
+  const reqSeq = seqOf(s.logSeq);
+  const reqFile = s.logFile || null;
+  const reqFormat = s.logFormat;
   const r = await api('log:stop', { sessionId: s.sessionId, reason });
-  const format = (r && r.format) || s.logFormat || 'cast';
-  s.logActive = false;
-  s.logFormat = format;
+  const format = (r && r.format) || reqFormat || 'cast';
+  if (!isStaleLogReply(s, r, reqSeq, reqFile, { matchFile: true })) {
+    const respSeq = seqOf(r?.seq);
+    if (respSeq > seqOf(s.logSeq)) s.logSeq = respSeq;
+    s.logActive = false;
+    s.logFormat = format;
+  }
   const file = (r && r.file) || null;
   if (!file) return { file: null, name: '', format };
   if (format === 'cast') {
@@ -126,10 +162,16 @@ export async function toggleSessionRecord(sessionId = state.activeId) {
 export async function stopSessionLog(sessionId) {
   const s = state.sessions.get(sessionId);
   if (!s || !s.logActive) return;
+  const reqSeq = seqOf(s.logSeq);
+  const reqFile = s.logFile || null;
   s.logActive = false;
   try {
     const r = await api('log:stop', { sessionId, reason: 'closed' });
-    if (r && r.format) s.logFormat = r.format;
+    if (!isStaleLogReply(s, r, reqSeq, reqFile, { matchFile: true })) {
+      const respSeq = seqOf(r?.seq);
+      if (respSeq > seqOf(s.logSeq)) s.logSeq = respSeq;
+      if (r && r.format) s.logFormat = r.format;
+    }
     if (r && r.file) {
       pendingLogSaves.push(r);
       if (!logSaveFlushTimer) logSaveFlushTimer = setTimeout(flushLogSaves, 400);
@@ -138,7 +180,13 @@ export async function stopSessionLog(sessionId) {
 }
 
 export function loadSessionLogState(s) {
+  const reqSeq = seqOf(s.logSeq);
+  const reqFile = s.logFile || null;
   api('log:status', { sessionId: s.sessionId }).then((r) => {
+    if (!r) return;
+    if (isStaleLogReply(s, r, reqSeq, reqFile)) return;
+    const respSeq = seqOf(r.seq);
+    if (respSeq > seqOf(s.logSeq)) s.logSeq = respSeq;
     s.logActive = !!r.active;
     if (r.file) s.logFile = r.file;
     // 后端是格式的唯一事实源(cast 录像 / text / raw),徽标文案不随格式分叉

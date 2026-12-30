@@ -1,7 +1,7 @@
 // 主机编辑弹窗保存:载荷收集、RDP 字段回填与校验后落盘。
 import { $, api, closeModal, state, toast } from '../core.js';
 import { refreshHosts } from './refresh.js';
-import { MASKED_SECRET, addHostTag } from './modal-form.js';
+import * as modalForm from './modal-form.js';
 import { HOST_PROTOCOLS, RDP_FRAME_RATES, normalizeProtocol } from './protocols.js';
 import { hostForm } from './modal-state.js';
 import { clearHostFormErrors, showHostFormErrors, showHostSaveError, vncArdCredentialErrors } from './modal-errors.js';
@@ -101,8 +101,27 @@ function collectRdpNetwork() {
   };
 }
 
+/// 收集单个密钥字段（密码 / 私钥口令）：
+/// 仅当字段状态与当前表单代次、主机标识一致时才采信掩码/原明文判定，防止串号覆盖。
+function collectHostSecretUpdate(field, rawVal, hostId, payload, clearSecrets) {
+  const val = String(rawVal ?? '');
+  const st = hostForm.secrets?.[field];
+  const hasGen = typeof hostForm.gen === 'number';
+  const sameHost = !st || st.hostId === undefined || st.hostId === hostId;
+  const sameGen = !st || st.formGen === undefined || !hasGen || st.formGen === hostForm.gen;
+  const trusted = !!st && sameHost && sameGen;
+  const hasExisting = trusted && !!st.has;
+  const isMask = hasExisting && !st.dirty && (val === st.mask || val === modalForm.MASKED_SECRET);
+  const isPlain = hasExisting && st.plain !== null && val === st.plain;
+  if (hasExisting && val === '') {
+    clearSecrets.push(field);
+  } else if (val !== '' && !isMask && !isPlain) {
+    payload[field] = val;
+  }
+}
+
 export async function saveHostModal() {
-  const id = $('#host-id').value;
+  const id = String($('#host-id').value || '');
   const protocol = normalizeProtocol($('#host-protocol')?.value);
   const vnc = collectVncPayload(protocol);
   const vncPasswordMode = vnc?.vncAuth === 'vnc-password';
@@ -135,27 +154,9 @@ export async function saveHostModal() {
 
   const clearSecrets = [];
 
-  // 密码处理: 手动清空已有密码视为删除; 非空且非占位掩码且非原明文视为新密码; 占位掩码保持不变
-  const pwVal = $('#host-password').value;
-  const pwSt = hostForm.secrets.password;
-  const pwIsMask = pwVal === pwSt.mask || pwVal === MASKED_SECRET;
-  const pwIsPlain = pwSt.plain !== null && pwVal === pwSt.plain;
-  if (pwSt.has && pwVal === '') {
-    clearSecrets.push('password');
-  } else if (pwVal !== '' && !pwIsMask && !pwIsPlain) {
-    payload.password = pwVal;
-  }
-
-  // 私钥口令处理
-  const ppVal = $('#host-passphrase').value;
-  const ppSt = hostForm.secrets.passphrase;
-  const ppIsMask = ppVal === ppSt.mask || ppVal === MASKED_SECRET;
-  const ppIsPlain = ppSt.plain !== null && ppVal === ppSt.plain;
-  if (ppSt.has && ppVal === '') {
-    clearSecrets.push('passphrase');
-  } else if (ppVal !== '' && !ppIsMask && !ppIsPlain) {
-    payload.passphrase = ppVal;
-  }
+  // 密码与私钥口令共用代次/主机标识/脏标记判定：清空已有值视为删除；非空且非占位掩码/原明文视为新值
+  collectHostSecretUpdate('password', $('#host-password')?.value, id || '', payload, clearSecrets);
+  collectHostSecretUpdate('passphrase', $('#host-passphrase')?.value, id || '', payload, clearSecrets);
 
   // 私钥文件清除
   if (hostForm.secrets.clearPrivateKey) {
@@ -169,7 +170,7 @@ export async function saveHostModal() {
   // 标签保存前处理:若行内输入框中尚有未按回车提交的非空文字,先自动追加
   const pendingTag = $('#host-tag-input')?.value.trim();
   if (pendingTag) {
-    addHostTag(pendingTag);
+    modalForm.addHostTag(pendingTag);
     if ($('#host-tag-input')) $('#host-tag-input').value = '';
   }
   if ($('#host-tags')) {
@@ -215,15 +216,22 @@ export async function saveHostModal() {
   }
   clearHostFormErrors();
 
+  const saveGen = hostForm.gen;
+  modalForm.invalidateHostSecretReveal?.();
   try {
     await api('hosts:save', payload);
   } catch (e) {
     const msg = e?.message || '未知错误';
-    showHostSaveError(msg);
+    if (hostForm.gen === saveGen) showHostSaveError(msg);
     toast('保存失败：' + msg, 'error');
     return;
   }
-  closeModal('#modal-host');
+  if (hostForm.gen === saveGen) {
+    closeModal('#modal-host');
+    if (hostForm.gen === saveGen && hostForm.open) {
+      modalForm.resetHostModalSecrets?.();
+    }
+  }
   toast('已保存主机', 'success');
   try {
     await refreshHosts();

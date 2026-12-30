@@ -5,7 +5,7 @@ import { bindSmoothDetails, cancelExitTransition, runExitTransition } from '../c
 import { closeOverlay, openOverlay } from '../overlay-manager.js';
 import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
-import { hostForm } from './modal-state.js';
+import { HOST_SECRET_FIELDS, createSecretFieldState, hostForm } from './modal-state.js';
 import { HOST_PROTOCOLS, normalizeProtocol } from './protocols.js';
 import { syncHostAccordionBadges } from './modal-badges.js';
 import { clearHostFormErrors } from './modal-errors.js';
@@ -350,55 +350,202 @@ export function updateSessionLogHint() {
   }
 }
 
-export async function toggleHostSecret(field) {
-  const st = hostForm.secrets[field];
-  if (!st) return;
-  const input = $(`#host-${field}`);
-  const btn = $(`#btn-reveal-host-${field}`);
-  const hostId = $('#host-id').value;
-  if (!st.revealed) {
-    if (st.has && st.plain === null && (input.value === st.mask || input.value === MASKED_SECRET) && hostId) {
-      try {
-        const res = await api('hosts:revealSecret', { id: hostId, field });
-        st.plain = res?.value || '';
-        st.len = st.plain.length;
-        st.mask = secretMask(st.len);
-        input.value = st.plain;
-      } catch (e) {
-        toast('获取明文失败：' + e.message, 'error');
-        return;
-      }
+function secretFieldLabel(field) {
+  return field === 'password' ? '密码' : '口令';
+}
+
+function setHostSecretRevealBtn(btn, field, shown) {
+  if (!btn) return;
+  const label = (shown ? '隐藏' : '显示') + secretFieldLabel(field);
+  btn.title = label;
+  btn.setAttribute?.('aria-label', label);
+  btn.innerHTML = icon(shown ? 'eye' : 'eyeOff');
+}
+
+function isHostModalVisible(modal) {
+  if (!modal) return true;
+  return !modal.classList?.contains('hidden')
+    && !modal.classList?.contains('is-closing')
+    && !modal._closing;
+}
+
+export function invalidateHostSecretReveal(field) {
+  const fields = field ? [field] : HOST_SECRET_FIELDS;
+  for (const key of fields) {
+    if (!HOST_SECRET_FIELDS.includes(key)) continue;
+    hostForm.secretSeq[key] = (hostForm.secretSeq[key] || 0) + 1;
+    const st = hostForm.secrets?.[key];
+    if (st) st.loading = false;
+    const btn = $(`#btn-reveal-host-${key}`);
+    if (btn) btn.disabled = false;
+  }
+}
+
+export function initHostModalSecrets(host) {
+  hostForm.gen += 1;
+  hostForm.open = true;
+  const hostId = host?.id ? String(host.id) : '';
+  hostForm.hostId = hostId;
+  for (const field of HOST_SECRET_FIELDS) {
+    hostForm.secretSeq[field] = (hostForm.secretSeq[field] || 0) + 1;
+    hostForm.secretInputVer[field] = (hostForm.secretInputVer[field] || 0) + 1;
+  }
+
+  const pwHas = !!(host && host.hasPassword);
+  const pwLen = (host && host.passwordLen) || 8;
+  const pwMask = pwHas ? secretMask(pwLen) : '';
+
+  const ppHas = !!(host && host.hasPassphrase);
+  const ppLen = (host && host.passphraseLen) || 8;
+  const ppMask = ppHas ? secretMask(ppLen) : '';
+
+  hostForm.secrets = {
+    password: createSecretFieldState({ has: pwHas, len: pwLen, mask: pwMask, hostId, formGen: hostForm.gen }),
+    passphrase: createSecretFieldState({ has: ppHas, len: ppLen, mask: ppMask, hostId, formGen: hostForm.gen }),
+    clearPrivateKey: false,
+  };
+
+  for (const field of HOST_SECRET_FIELDS) {
+    const st = hostForm.secrets[field];
+    const input = $(`#host-${field}`);
+    const btn = $(`#btn-reveal-host-${field}`);
+    if (input) {
+      input.type = 'password';
+      input.value = st.has ? st.mask : '';
     }
-    input.type = 'text';
-    st.revealed = true;
     if (btn) {
-      btn.title = '隐藏' + (field === 'password' ? '密码' : '口令');
-      btn.innerHTML = icon('eye');
-    }
-  } else {
-    input.type = 'password';
-    st.revealed = false;
-    if (btn) {
-      btn.title = '显示' + (field === 'password' ? '密码' : '口令');
-      btn.innerHTML = icon('eyeOff');
+      btn.disabled = false;
+      btn.classList.toggle('hidden', !st.has);
+      setHostSecretRevealBtn(btn, field, false);
     }
   }
 }
 
+export function resetHostModalSecrets() {
+  hostForm.gen += 1;
+  hostForm.open = false;
+  hostForm.hostId = '';
+  state.pickedKey = null;
+  for (const field of HOST_SECRET_FIELDS) {
+    hostForm.secretSeq[field] = (hostForm.secretSeq[field] || 0) + 1;
+    hostForm.secretInputVer[field] = (hostForm.secretInputVer[field] || 0) + 1;
+    const input = $(`#host-${field}`);
+    if (input) {
+      input.value = '';
+      input.type = 'password';
+    }
+    const btn = $(`#btn-reveal-host-${field}`);
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.add('hidden');
+      setHostSecretRevealBtn(btn, field, false);
+    }
+  }
+  hostForm.secrets = {
+    password: createSecretFieldState({ formGen: hostForm.gen }),
+    passphrase: createSecretFieldState({ formGen: hostForm.gen }),
+    clearPrivateKey: false,
+  };
+}
+
+export function dismissHostModal() {
+  resetHostModalSecrets();
+  return true;
+}
+
+export async function toggleHostSecret(field) {
+  if (!HOST_SECRET_FIELDS.includes(field)) return;
+  const st = hostForm.secrets?.[field];
+  const input = $(`#host-${field}`);
+  const btn = $(`#btn-reveal-host-${field}`);
+  if (!st || !input) return;
+  const modal = $('#modal-host');
+  if (!hostForm.open || (modal && (modal.classList?.contains('is-closing') || modal._closing))) return;
+  const hostId = String($('#host-id')?.value || '');
+  if (!st.revealed && input.type === 'password') {
+    if (st.loading) return;
+    const isUntouchedMask = st.has
+      && !st.fetched
+      && !st.dirty
+      && st.plain === null
+      && (input.value === st.mask || input.value === MASKED_SECRET);
+    if (isUntouchedMask) {
+      if (!hostId || hostId !== hostForm.hostId || st.hostId !== hostId || st.formGen !== hostForm.gen) return;
+      const reqFormGen = hostForm.gen;
+      const reqHostId = hostId;
+      const reqInputVer = hostForm.secretInputVer[field] || 0;
+      const reqMask = input.value;
+      const reqRevealSeq = ++hostForm.secretSeq[field];
+      const startedVisible = !!modal && isHostModalVisible(modal);
+      const isCurrent = () => (
+        hostForm.open
+        && hostForm.gen === reqFormGen
+        && hostForm.hostId === reqHostId
+        && String($('#host-id')?.value || '') === reqHostId
+        && hostForm.secretSeq[field] === reqRevealSeq
+        && hostForm.secretInputVer[field] === reqInputVer
+        && hostForm.secrets?.[field] === st
+        && !st.dirty
+        && !st.fetched
+        && $(`#host-${field}`) === input
+        && input.type === 'password'
+        && input.value === reqMask
+        && (!startedVisible || isHostModalVisible(modal))
+      );
+      st.loading = true;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('hosts:revealSecret', { id: reqHostId, field });
+        if (!isCurrent()) return;
+        const plain = typeof res?.value === 'string' ? res.value : '';
+        st.plain = plain;
+        st.fetched = true;
+        st.len = plain.length;
+        st.mask = secretMask(st.len);
+        input.value = plain;
+      } catch (e) {
+        if (!isCurrent()) return;
+        toast('获取明文失败：' + (e?.message || '未知错误'), 'error');
+        return;
+      } finally {
+        if (
+          hostForm.open
+          && hostForm.gen === reqFormGen
+          && hostForm.hostId === reqHostId
+          && hostForm.secretSeq[field] === reqRevealSeq
+          && (!startedVisible || isHostModalVisible(modal))
+        ) {
+          st.loading = false;
+          if (btn) btn.disabled = false;
+        }
+      }
+    }
+    input.type = 'text';
+    st.revealed = true;
+    setHostSecretRevealBtn(btn, field, true);
+  } else {
+    invalidateHostSecretReveal(field);
+    input.type = 'password';
+    st.revealed = false;
+    setHostSecretRevealBtn(btn, field, false);
+  }
+}
+
 export function onHostSecretInput(field) {
+  if (!HOST_SECRET_FIELDS.includes(field)) return;
   const input = $(`#host-${field}`);
   const btn = $(`#btn-reveal-host-${field}`);
   if (!input) return;
+  hostForm.secretInputVer[field] = (hostForm.secretInputVer[field] || 0) + 1;
+  const st = hostForm.secrets?.[field];
+  if (st) st.dirty = true;
+  invalidateHostSecretReveal(field);
   const val = input.value;
-  const st = hostForm.secrets[field];
   if (btn) btn.classList.toggle('hidden', val.length === 0);
   if (val.length === 0 && st && st.revealed) {
     input.type = 'password';
     st.revealed = false;
-    if (btn) {
-      btn.title = '显示' + (field === 'password' ? '密码' : '口令');
-      btn.innerHTML = icon('eyeOff');
-    }
+    setHostSecretRevealBtn(btn, field, false);
   }
 }
 
@@ -534,5 +681,6 @@ export function toggleAuthRows() {
   const showKey = isSsh && isKey;
   $('#row-password')?.classList.toggle('hidden', showKey);
   $('#row-key')?.classList.toggle('hidden', !showKey);
+  invalidateHostSecretReveal(showKey ? 'password' : 'passphrase');
   syncAuthSliderUI(current);
 }

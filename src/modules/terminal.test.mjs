@@ -1489,6 +1489,171 @@ test('session log: includeScreen=false skips preamble', async () => {
   assert.equal(JSON.stringify(start.payload.preamble), '[]');
 });
 
+test('session log: log:start/stop tracks seq and loadSessionLogState ignores stale status replies', async () => {
+  const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+  s.status = 'connected';
+  let releaseStaleStatus;
+  const staleStatusGate = new Promise((r) => { releaseStaleStatus = r; });
+  h.setAPI(async (name) => {
+    if (name === 'log:status') {
+      await staleStatusGate;
+      return { active: true, file: '/l/stale_a.cast', format: 'text', seq: 1 };
+    }
+    if (name === 'log:start') {
+      return { file: '/l/manual_b.cast', name: 'manual_b.cast', format: 'cast', seq: 5 };
+    }
+    if (name === 'log:stop') {
+      return { active: false, file: '/l/manual_b.cast', name: 'manual_b.cast', format: 'cast', bytes: 32, seq: 6 };
+    }
+    return {};
+  });
+
+  // 发起一个慢响应的 log:status，同时手工开始新录制（seq=5）
+  h.loadSessionLogState(s);
+  await h.toggleSessionRecord(s.sessionId);
+  assert.equal(s.logActive, true);
+  assert.equal(s.logFile, '/l/manual_b.cast');
+  assert.equal(s.logFormat, 'cast');
+  assert.equal(s.logSeq, 5);
+
+  // 迟到的旧 log:status（seq=1）返回后绝不得覆写手工录制 B
+  releaseStaleStatus();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.logActive, true);
+  assert.equal(s.logFile, '/l/manual_b.cast');
+  assert.equal(s.logFormat, 'cast');
+  assert.equal(s.logSeq, 5);
+
+  // 停止录制推进 seq=6
+  await h.toggleSessionRecord(s.sessionId);
+  assert.equal(s.logActive, false);
+  assert.equal(s.logSeq, 6);
+});
+
+test('session log: late log:stop and log:start IPC replies (with or without seq) never clobber newer B auto recording', async () => {
+  // 1) A stop 迟到（带更小 seq）：期间 B auto(seq=3) 已生效，A stop(seq=2) 返回不得把 B 置为停录或改写格式
+  {
+    const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+    s.status = 'connected';
+    s.logActive = true;
+    s.logFile = '/l/a.log';
+    s.logFormat = 'text';
+    s.logSeq = 1;
+    let releaseStop;
+    const stopGate = new Promise((r) => { releaseStop = r; });
+    h.setAPI(async (name) => {
+      if (name === 'log:stop') {
+        await stopGate;
+        return { active: false, file: '/l/a.log', name: 'a.log', format: 'text', bytes: 12, seq: 2 };
+      }
+      return {};
+    });
+
+    const stopRun = h.toggleSessionRecord(s.sessionId);
+    // 在途期间 B auto(seq=3) 已通过 log:state 生效
+    s.logSeq = 3;
+    s.logActive = true;
+    s.logFile = '/l/b_auto.cast';
+    s.logFormat = 'cast';
+
+    releaseStop();
+    await stopRun;
+    assert.equal(s.logActive, true, '迟到的 A stop(seq=2) 不得把 B auto 置为 false');
+    assert.equal(s.logFile, '/l/b_auto.cast');
+    assert.equal(s.logFormat, 'cast');
+    assert.equal(s.logSeq, 3);
+  }
+
+  // 2) A stop 迟到（无 seq 兼容路径：既覆盖 B 带 seq，也覆盖双方均无 seq 但文件已切到 B）
+  for (const bHasSeq of [true, false]) {
+    const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+    s.status = 'connected';
+    s.logActive = true;
+    s.logFile = '/l/a.log';
+    s.logFormat = 'text';
+    s.logSeq = 0;
+    let releaseStop;
+    const stopGate = new Promise((r) => { releaseStop = r; });
+    h.setAPI(async (name) => {
+      if (name === 'log:stop') {
+        await stopGate;
+        return { active: false, file: '/l/a.log', name: 'a.log', format: 'text', bytes: 12 };
+      }
+      return {};
+    });
+
+    const stopRun = h.toggleSessionRecord(s.sessionId);
+    if (bHasSeq) s.logSeq = 4;
+    s.logActive = true;
+    s.logFile = '/l/b_auto.cast';
+    s.logFormat = 'cast';
+
+    releaseStop();
+    await stopRun;
+    assert.equal(s.logActive, true, `bHasSeq=${bHasSeq}: 无 seq 的 A stop 迟到不得关闭 B auto`);
+    assert.equal(s.logFile, '/l/b_auto.cast');
+    assert.equal(s.logFormat, 'cast');
+    assert.equal(s.logSeq, bHasSeq ? 4 : 0);
+  }
+
+  // 3) A start 迟到（带更小 seq）：期间 B auto(seq=5) 已生效，A start(seq=2) 回包不得覆写 B 的 file/format/active
+  {
+    const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+    s.status = 'connected';
+    let releaseStart;
+    const startGate = new Promise((r) => { releaseStart = r; });
+    h.setAPI(async (name) => {
+      if (name === 'log:start') {
+        await startGate;
+        return { file: '/l/a_manual.log', name: 'a_manual.log', format: 'text', seq: 2 };
+      }
+      return {};
+    });
+
+    const startRun = h.toggleSessionRecord(s.sessionId);
+    s.logSeq = 5;
+    s.logActive = true;
+    s.logFile = '/l/b_auto.cast';
+    s.logFormat = 'cast';
+
+    releaseStart();
+    await startRun;
+    assert.equal(s.logActive, true);
+    assert.equal(s.logFile, '/l/b_auto.cast', '迟到的 A start(seq=2) 不得覆写 B auto 文件');
+    assert.equal(s.logFormat, 'cast', '迟到的 A start(seq=2) 不得覆写 B auto 格式');
+    assert.equal(s.logSeq, 5);
+  }
+
+  // 4) A start 迟到（无 seq 兼容路径：既覆盖 B 带 seq，也覆盖双方均无 seq 但文件已切到 B）
+  for (const bHasSeq of [true, false]) {
+    const h = await harness({ stubLog: false, renderStatusbar: true }), s = h.addSession();
+    s.status = 'connected';
+    s.logSeq = 0;
+    let releaseStart;
+    const startGate = new Promise((r) => { releaseStart = r; });
+    h.setAPI(async (name) => {
+      if (name === 'log:start') {
+        await startGate;
+        return { file: '/l/a_manual.log', name: 'a_manual.log', format: 'text' };
+      }
+      return {};
+    });
+
+    const startRun = h.toggleSessionRecord(s.sessionId);
+    if (bHasSeq) s.logSeq = 6;
+    s.logActive = true;
+    s.logFile = '/l/b_auto.cast';
+    s.logFormat = 'cast';
+
+    releaseStart();
+    await startRun;
+    assert.equal(s.logActive, true);
+    assert.equal(s.logFile, '/l/b_auto.cast', `bHasSeq=${bHasSeq}: 无 seq 的 A start 迟到不得覆写 B auto`);
+    assert.equal(s.logFormat, 'cast');
+    assert.equal(s.logSeq, bHasSeq ? 6 : 0);
+  }
+});
+
 /* ---------------- 行内 Ghost Text(补全提示) ----------------
    定位的真相来自 xterm buffer 光标,绘制层用替身给出固定几何:
    窗格 (100,100)、.xterm-screen 起点 (108,106)、80×24 格、每格 10×17 ——

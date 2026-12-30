@@ -2,7 +2,12 @@
 
 export function errorCode(message) {
   const head = String(message || '').split(':')[0].trim();
-  return head === 'E_BINARY' || head === 'E_TOO_LARGE' || head === 'E_NOT_FILE' ? head : '';
+  return head === 'E_BINARY'
+    || head === 'E_TOO_LARGE'
+    || head === 'E_NOT_FILE'
+    || head === 'E_ATOMIC_UNSUPPORTED'
+    ? head
+    : '';
 }
 
 export function errorText(message) {

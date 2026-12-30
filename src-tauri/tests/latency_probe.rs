@@ -15,10 +15,12 @@
 // "每个读块各睡一个时延"的写法会让回程多付一个时延,把单次往返量成 3 倍。
 #![cfg(not(windows))]
 
+mod common;
+
+use common::sshd::{MockSshd, MockSshdOptions};
 use nebulashell_lib::config::Store;
 use nebulashell_lib::ssh::SshService;
 use serde_json::json;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,53 +29,15 @@ use tokio::net::{TcpListener, TcpStream};
 /// 单向延迟。真实 RTT = 2 × ONE_WAY_MS。
 const ONE_WAY_MS: u64 = 40;
 
-struct MockSshd {
-    child: Child,
-    port: u16,
-    dir: std::path::PathBuf,
-}
-
-impl Drop for MockSshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn start_mock_sshd(tag: &str, password: &str) -> MockSshd {
     start_mock_sshd_opts(tag, password, 0)
 }
 
 /// cat_close_after > 0:mock 的回显通道在回显 N 条后自行关闭(用于自愈用例)。
 fn start_mock_sshd_opts(tag: &str, password: &str, cat_close_after: u32) -> MockSshd {
-    let dir = std::env::temp_dir().join(format!("nb-lat-{}-{}", tag, std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let port_file = dir.join("port");
-    let helper = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../e2e/helpers/sshd-standalone.mjs");
-    let child = Command::new("node")
-        .arg(&helper)
-        .arg(&port_file)
-        .arg(password)
-        .arg("0")
-        .arg(cat_close_after.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 node mock sshd 失败(需要 node)");
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(p) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = p.trim().parse::<u16>() {
-                return MockSshd { child, port, dir };
-            }
-        }
-        if start.elapsed() > Duration::from_secs(15) {
-            panic!("mock sshd 启动超时");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    MockSshd::start(
+        MockSshdOptions::new(format!("lat-{tag}"), password).with_cat_close_after(cat_close_after),
+    )
 }
 
 /// 双向各延迟 ONE_WAY_MS 的 TCP 代理,把上游端口包一层"长链路"。

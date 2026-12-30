@@ -253,6 +253,20 @@ impl SftpSession {
         }
     }
 
+    /// `posix-rename@openssh.com` without falling back to plain RENAME.
+    /// Preserves `StatusCode::OpUnsupported` so callers can distinguish missing
+    /// server capability from generic rename failures.
+    pub async fn posix_rename_strict<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<()>
+    where
+        O: Into<String>,
+        N: Into<String>,
+    {
+        self.session
+            .posix_rename(oldpath, newpath)
+            .await
+            .map(|_| ())
+    }
+
     /// Creates a symlink of the specified target.
     pub async fn symlink<P, T>(&self, path: P, target: T) -> SftpResult<()>
     where

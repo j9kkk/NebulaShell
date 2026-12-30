@@ -15,6 +15,9 @@ const isSurfaceOpen = (el) => {
 export let batchChecked = new Set();
 export let batchResults = new Map();
 let activeBatch = null;
+// 批量结果的权威阶段: 'idle' | 'running' | 'complete' | 'failed'
+let batchPhase = 'idle';
+let batchOrder = [];
 // 本批目标的冻结身份(名称 + 用户名@地址[:端口]):展示一律优先用这份快照。
 let batchIdentity = new Map();
 let batchDetailHostId = null;
@@ -109,11 +112,21 @@ function updateBatchUi() {
   $('#btn-batch-run').disabled = running || !cmd || !batchChecked.size || Object.keys(errors).length > 0;
   $('#btn-batch-cancel').disabled = !running || batch.cancelling;
   const hasResults = batchResults.size > 0;
-  const partial = running && hasResults && batchResults.size < batch.hostIds.size;
+  const mode = batchExportMode();
   $('#btn-batch-copy').disabled = !hasResults;
-  $('#btn-batch-copy').textContent = partial ? `复制当前结果(${batchResults.size}/${batch.hostIds.size})` : '复制全部结果';
+  $('#btn-batch-copy').textContent = !hasResults || mode === 'authoritative'
+    ? '复制全部结果'
+    : mode === 'failed-snapshot'
+      ? '复制失败快照'
+      : running
+        ? `复制当前快照(${batchResults.size}/${batch.hostIds.size})`
+        : '复制当前快照';
   $('#btn-batch-export').disabled = !hasResults || batchExporting;
-  $('#btn-batch-export').textContent = partial ? '导出当前快照' : '导出 JSON';
+  $('#btn-batch-export').textContent = !hasResults || mode === 'authoritative'
+    ? '导出 JSON'
+    : mode === 'failed-snapshot'
+      ? '导出失败快照'
+      : '导出当前快照';
   // 执行中锁定任务意图相关控件;搜索保持可用(只影响显示,不影响本次快照)。
   $('#batch-cmd').disabled = running;
   $('#batch-parallel').disabled = running;
@@ -147,41 +160,119 @@ function buildPendingRows(batch, order) {
   }
 }
 
+function isProgressSummary(result) {
+  return !!(result && result.summaryOnly && result.output == null);
+}
+
+function isAuthoritativeResult(result) {
+  if (!result) return false;
+  if (result.authoritative === false || result.finalResponseFailed) return false;
+  if (isProgressSummary(result)) return false;
+  return true;
+}
+
+function batchExportMode() {
+  if (activeBatch) return 'running-snapshot';
+  if (batchPhase === 'failed') return 'failed-snapshot';
+  for (const r of batchResults.values()) {
+    if (r.finalResponseFailed) return 'failed-snapshot';
+    if (!isAuthoritativeResult(r)) return 'running-snapshot';
+  }
+  return 'authoritative';
+}
+
+function orderedBatchResults() {
+  if (!batchOrder.length) return [...batchResults.values()];
+  const seen = new Set();
+  const out = [];
+  for (const hostId of batchOrder) {
+    if (batchResults.has(hostId)) {
+      out.push(batchResults.get(hostId));
+      seen.add(hostId);
+    }
+  }
+  for (const [hostId, result] of batchResults.entries()) {
+    if (!seen.has(hostId)) out.push(result);
+  }
+  return out;
+}
+
 function updateResultRow(result) {
   const tr = batchRow(result.hostId);
   if (!tr) return;
-  tr.querySelector('.st').innerHTML = `<span class="tag ${result.ok ? 'ok' : 'p1'}">${escapeHtml(batchStatusText(result))}</span>` + (result.truncated ? '<span class="tag p1">输出已截断</span>' : '');
+  const snapshotTag = result.finalResponseFailed && isProgressSummary(result)
+    ? '<span class="tag p1">仅快照</span>'
+    : '';
+  tr.querySelector('.st').innerHTML = `<span class="tag ${result.ok ? 'ok' : 'p1'}">${escapeHtml(batchStatusText(result))}</span>`
+    + (result.truncated ? '<span class="tag p1">输出已截断</span>' : '')
+    + snapshotTag;
   tr.querySelector('.ms').textContent = `${Number(result.ms) || 0}ms`;
   const text = batchResultText(result);
-  tr.querySelector('.out span').textContent = text.slice(0, 120) + (text.length > 120 ? '…(预览截断)' : '');
+  const previewTruncated = text.length > 120 || (isProgressSummary(result) && !!result.previewTruncated);
+  tr.querySelector('.out span').textContent = text.slice(0, 120) + (previewTruncated ? '…(预览截断)' : '');
   tr.querySelector('.op button').disabled = false;
 }
 
 export function batchResultText(result) {
-  const output = String(result.output ?? '');
+  const summaryOnly = isProgressSummary(result);
+  const output = String(summaryOnly ? (result.outputPreview ?? '') : (result.output ?? ''));
   const error = stripFpMark(result.error || '');
+  const finalFailed = !!result?.finalResponseFailed;
+  const finalError = stripFpMark(result?.finalResponseError || '');
+  const retainedChars = result.retainedChars != null ? result.retainedChars : [...output].length;
   const extent = result.originalBytes != null
     ? ` / 原始 ${result.originalBytes} 字节${result.retainedBytes != null ? `,保留 ${result.retainedBytes} 字节` : ''}`
     : result.originalChars != null ? ` / 原始 ${result.originalChars} 字符` : '';
   const notice = result.truncated
-    ? `[输出已截断:保留 ${[...output].length} 字符${extent}${result.outputLimitBytes ? `,上限 ${result.outputLimitBytes} 字节` : ''}]\n`
+    ? `[输出已截断:保留 ${retainedChars} 字符${extent}${result.outputLimitBytes ? `,上限 ${result.outputLimitBytes} 字节` : ''}]\n`
     : '';
-  return notice + output + (error ? `${output ? '\n' : ''}[错误] ${error}` : '');
+  let summarySuffix = '';
+  if (finalFailed && (summaryOnly || !error)) {
+    summarySuffix = summaryOnly && result.previewTruncated
+      ? `${output ? '\n' : ''}[最终响应失败:仅保留前 ${[...output].length} 字符进度摘要快照,未获取完整结果${finalError ? `(${finalError})` : ''}]`
+      : `${output ? '\n' : ''}[最终响应失败:当前仅为进度快照,未获最终确认${finalError ? `(${finalError})` : ''}]`;
+  } else if (summaryOnly && result.previewTruncated) {
+    summarySuffix = `${output ? '\n' : ''}[执行中摘要预览:仅显示前 ${[...output].length} 字符,完整结果将在整批完成后返回]`;
+  }
+  const body = output + summarySuffix;
+  return notice + body + (error ? `${body ? '\n' : ''}[错误] ${error}` : '');
 }
 
-export function serializeBatchResults(results = [...batchResults.values()]) {
-  return JSON.stringify(results.map((r) => ({ ...r, error: stripFpMark(r.error || ''), detail: batchResultText(r) })), null, 2);
+export function serializeBatchResults(results = orderedBatchResults()) {
+  return JSON.stringify(results.map((r) => {
+    const authoritative = isAuthoritativeResult(r);
+    const resultState = r.finalResponseFailed
+      ? 'failed-snapshot'
+      : authoritative
+        ? 'authoritative'
+        : 'progress-snapshot';
+    return {
+      ...r,
+      authoritative,
+      resultState,
+      error: stripFpMark(r.error || ''),
+      detail: batchResultText(r),
+    };
+  }), null, 2);
 }
 
 async function exportBatchResults() {
   if (batchExporting || !batchResults.size) return;
+  const mode = batchExportMode();
   batchExporting = true;
   updateBatchUi();
   try {
     // Freeze retained results before the native dialog; progress may keep arriving.
     const json = serializeBatchResults();
     const saved = await api('batch:exportResults', { json });
-    if (saved) toast(`已导出批量结果:${saved.path}`, 'success');
+    if (saved) {
+      const label = mode === 'failed-snapshot'
+        ? '批量失败快照'
+        : mode === 'running-snapshot'
+          ? '批量结果快照'
+          : '批量结果';
+      toast(`已导出${label}:${saved.path}`, 'success');
+    }
   } catch (e) {
     toast('导出失败:' + e.message, 'error');
   } finally {
@@ -199,13 +290,26 @@ function renderBatchDetail(force = false) {
     return;
   }
   const text = batchResultText(result);
+  let note;
+  if (result.finalResponseFailed) {
+    note = isProgressSummary(result)
+      ? '最终响应失败,当前仅保留进度摘要快照,未获取完整结果。'
+      : '最终响应失败,当前未获取权威完整结果。';
+  } else if (isProgressSummary(result) && result.previewTruncated) {
+    note = '执行进行中,当前仅显示进度摘要预览;整批完成后自动更新为完整结果。';
+  } else if (!isAuthoritativeResult(result)) {
+    note = '执行进行中,当前为进度快照;整批完成后将确认最终权威结果。';
+  } else if (result.truncated) {
+    note = '后端输出达到上限,以下是保留部分(复制/导出同样包含截断标记)。';
+  } else {
+    note = '完整后端保留结果;表格仅显示前 120 字符。';
+  }
   const ta = $('#batch-detail-output');
-  // 内容没变就不重写:避免最终结果覆盖进度时重置滚动位置与文本选区。
-  if (!force && ta.value === text) return;
+  const noteEl = $('#batch-detail-note');
+  // 内容与说明均未变时不重写:避免最终结果覆盖进度时重置滚动位置与文本选区。
+  if (!force && ta.value === text && noteEl.textContent === note) return;
   $('#batch-detail-title').textContent = `${batchIdentity.get(result.hostId) || result.host || result.hostId} · ${batchStatusText(result)}`;
-  $('#batch-detail-note').textContent = result.truncated
-    ? '后端输出达到上限,以下是保留部分(复制/导出同样包含截断标记)。'
-    : '完整后端保留结果;表格仅显示前 120 字符。';
+  noteEl.textContent = note;
   ta.value = text;
   // 先显形再量高(display:none 下 scrollHeight 恒 0),短输出按内容收缩,长输出封顶 40vh。
   detail.classList.remove('hidden');
@@ -264,8 +368,14 @@ export function bindBatchUi() {
   $('#btn-batch-cancel').addEventListener('click', cancelBatch);
   $('#btn-batch-close').addEventListener('click', () => closeModal('#modal-batch'));
   $('#btn-batch-copy').addEventListener('click', async () => {
+    const mode = batchExportMode();
     const ok = await copyText(serializeBatchResults());
-    toast(ok ? '已复制结果' : '复制失败', ok ? 'success' : 'error');
+    const label = mode === 'failed-snapshot'
+      ? '失败快照'
+      : mode === 'running-snapshot'
+        ? '当前快照'
+        : '结果';
+    toast(ok ? `已复制${label}` : '复制失败', ok ? 'success' : 'error');
   });
   $('#btn-batch-export').addEventListener('click', exportBatchResults);
   $('#btn-batch-select-matched').addEventListener('click', () => {
@@ -322,10 +432,12 @@ export async function runBatch() {
   }
   // Freeze every mutable form value before starting async work.
   const hostIds = [...batchChecked];
+  batchOrder = [...hostIds];
   batchIdentity = new Map(state.hosts.map((h) => [h.id, batchHostLabel(h)]));
   const requestId = `batch-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const batch = { requestId, hostIds: new Set(hostIds), cancelling: false };
+  const batch = { requestId, hostIds: new Set(hostIds), cancelling: false, settled: false };
   activeBatch = batch;
+  batchPhase = 'running';
   batchResults = new Map();
   batchDetailHostId = null;
   $('#batch-summary').textContent = `命令:${cmd} · ${hostIds.length} 台 · 并行 ${parallel} · 超时 ${timeout}s`;
@@ -335,21 +447,46 @@ export async function runBatch() {
   buildPendingRows(batch, hostIds);
   $('#batch-status').textContent = `执行中(0/${hostIds.length})…`;
   updateBatchUi();
-  const accept = (result) => {
+  const accept = (result, { authoritative = false, finalFailed = false, finalError = '' } = {}) => {
     if (activeBatch !== batch || !batch.hostIds.has(result.hostId) || (result.requestId && result.requestId !== requestId)) return;
-    batchResults.set(result.hostId, { ...result });
-    updateResultRow(result);
-    if (batchDetailHostId === result.hostId) renderBatchDetail();
-    $('#batch-status').textContent = `${batch.cancelling ? '正在取消' : '执行中'}(${batchResults.size}/${hostIds.length})…`;
+    if (!authoritative && !finalFailed && batch.settled) return;
+    const prev = batchResults.get(result.hostId);
+    // 最终权威结果绝不被迟到的非权威进度覆盖；非摘要进度亦不被迟到摘要覆盖。
+    if (!authoritative && !finalFailed && prev) {
+      if (prev.authoritative === true) return;
+      if (!isProgressSummary(prev) && isProgressSummary(result)) return;
+    }
+    const next = { ...result, authoritative: Boolean(authoritative) };
+    if (finalFailed) {
+      next.authoritative = false;
+      next.finalResponseFailed = true;
+      next.finalResponseError = finalError;
+    } else {
+      delete next.finalResponseFailed;
+      delete next.finalResponseError;
+    }
+    batchResults.set(result.hostId, next);
+    updateResultRow(next);
+    if (batchDetailHostId === result.hostId) renderBatchDetail(finalFailed);
+    if (!batch.settled) {
+      $('#batch-status').textContent = `${batch.cancelling ? '正在取消' : '执行中'}(${batchResults.size}/${hostIds.length})…`;
+    }
     updateBatchUi();
   };
-  const off = window.nebula.on('batch:progress', accept);
+  const off = window.nebula.on('batch:progress', (result) => accept(result));
   try {
     const results = await api('batch:exec', { requestId, hostIds, command: cmd, timeoutMs: timeout * 1000, maxParallel: parallel });
-    // The final response is authoritative; do not depend on delivery of progress.
-    for (const result of results) accept(result);
+    batch.settled = true;
+    batchPhase = 'complete';
+    // The final response is authoritative; reconcile in frozen host order regardless of out-of-order progress.
+    const byHost = new Map();
+    for (const result of results) {
+      if (result && batch.hostIds.has(result.hostId)) byHost.set(result.hostId, result);
+    }
+    batchResults = new Map();
     for (const hostId of hostIds) {
-      if (!batchResults.has(hostId)) accept({ hostId, ok: false, error: '后端未返回此主机的执行结果' });
+      const result = byHost.get(hostId) || { hostId, ok: false, error: '后端未返回此主机的执行结果' };
+      accept(result, { authoritative: true });
     }
     const all = [...batchResults.values()];
     const okCount = all.filter((r) => r.ok).length;
@@ -361,8 +498,17 @@ export async function runBatch() {
     else if (cancelledCount > 0) toast('批量执行已结束(含主动取消)', '');
     else toast(`批量执行完成(${okCount}/${hostIds.length} 成功)`, 'success');
   } catch (e) {
+    batch.settled = true;
+    batchPhase = 'failed';
+    const prevResults = batchResults;
+    batchResults = new Map();
     for (const hostId of hostIds) {
-      if (!batchResults.has(hostId)) accept({ hostId, ok: false, error: '执行请求失败:' + e.message });
+      const existing = prevResults.get(hostId);
+      if (existing) {
+        accept(existing, { finalFailed: true, finalError: e.message });
+      } else {
+        accept({ hostId, ok: false, output: '', error: '执行请求失败:' + e.message }, { finalFailed: true, finalError: e.message });
+      }
     }
     $('#batch-status').textContent = '执行失败:' + e.message;
   } finally {

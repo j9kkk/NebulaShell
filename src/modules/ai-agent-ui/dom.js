@@ -2,10 +2,7 @@
 import { icon } from '../../shared/icons.js';
 import { $ } from '../core.js';
 
-export const TOOL_ICONS = {
-  exec: 'terminal', read_terminal: 'terminal', read_file: 'file', tail_file: 'file', search_file: 'search',
-  list_dir: 'folder', file_size: 'info', read_journal: 'listChecks', host_info: 'info', edit_file: 'file',
-};
+export { TOOL_ICONS, PATH_TOOLS, toolIconName } from '../../shared/ai-tool-presentation.js';
 
 export function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -36,8 +33,6 @@ export function stepTitle(step) {
     default: return [step.tool, ''];
   }
 }
-
-export const PATH_TOOLS = new Set(['read_file', 'tail_file', 'search_file', 'list_dir', 'file_size', 'edit_file']);
 
 export function splitPath(path) {
   const s = String(path || '');

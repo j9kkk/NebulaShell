@@ -6,58 +6,31 @@
 //! 超过 10s,下载中途必报 Timeout。
 #![cfg(not(windows))]
 
+mod common;
+
+use common::sshd::MockSshd;
 use nebulashell_lib::config::Store;
 use nebulashell_lib::ssh::SshService;
 use serde_json::json;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-struct MockSshd {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
-}
-
-impl Drop for MockSshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn start_mock_sshd(password: &str, read_delay_ms: u32) -> MockSshd {
-    let dir = std::env::temp_dir().join(format!(
-        "nb-slow-sshd-{}-{}",
-        std::process::id(),
-        read_delay_ms
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    let port_file = dir.join("port");
-    let helper =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../e2e/helpers/sshd-standalone.mjs");
-    let child = Command::new("node")
-        .arg(&helper)
-        .arg(&port_file)
-        .arg(password)
-        .arg(read_delay_ms.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 node mock sshd 失败(需要 node)");
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(p) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = p.trim().parse::<u16>() {
-                return MockSshd { child, port, dir };
-            }
-        }
-        if start.elapsed() > Duration::from_secs(15) {
-            panic!("mock sshd 启动超时");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    MockSshd::start_with_delay("slow", password, read_delay_ms)
+}
+
+/// 按偏移生成非周期字节序列:任意两个 64 KiB 块与任意两个并发分段(2 MiB)均不同,
+/// 若实现未正确 seek 或重复读取首段,逐字节比对必败。
+fn offset_pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            let x = (i as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(17)
+                ^ ((i as u64) >> 12).wrapping_mul(0x517c_c1b7_2722_0a95);
+            ((x ^ (x >> 32)) & 0xff) as u8
+        })
+        .collect()
 }
 
 fn tmp_store(tag: &str) -> Arc<Store> {
@@ -123,20 +96,17 @@ async fn slow_download_serial_reads_measure() {
     let ssh = connect(&handle, &store, &mock, "slow-dl").await;
     let sftp = ssh.open_sftp("slow-dl").await.expect("sftp 通道");
 
-    // 预置 8MB 文件
-    let payload = vec![0x5au8; 8 * 1024 * 1024];
-    let remote = nebulashell_lib::sftp::upload(
+    // 预置 8MB 随偏移变化的数据
+    let payload = offset_pattern(8 * 1024 * 1024);
+    let up_dir = std::env::temp_dir().join(format!("nb-slow-up-{}", std::process::id()));
+    std::fs::create_dir_all(&up_dir).unwrap();
+    let up = up_dir.join("big.bin");
+    std::fs::write(&up, &payload).unwrap();
+    let _remote = nebulashell_lib::sftp::upload(
         &sftp,
         handle.clone(),
         "slow-dl".into(),
-        {
-            let dir = std::env::temp_dir().join(format!("nb-slow-up-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let p = dir.join("big.bin");
-            std::fs::write(&p, &payload).unwrap();
-            p.to_str().unwrap().to_string()
-        }
-        .as_str(),
+        up.to_str().unwrap(),
         "/home/user",
     )
     .await
@@ -167,7 +137,12 @@ async fn slow_download_serial_reads_measure() {
     // 并发化若回退成串行(约 90s)或中途 Timeout 都发现不了。
     // 并发路径 4 段并行 ≈ 90s/4 ≈ 23s,给到 60s 上限防 CI 抖动误报。
     r.expect("串行基线下载应成功(现走 4 路并发路径,8MB ≥ PARALLEL_MIN)");
-    assert_eq!(std::fs::read(&dl).unwrap().len(), payload.len());
+    let got = std::fs::read(&dl).unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert!(
+        got == payload,
+        "8MB 下载内容必须与按偏移生成的源数据逐字节一致"
+    );
     assert!(
         elapsed < Duration::from_secs(60),
         "8MB @700ms/READ 应走并发分段(预期 ~23s),耗时 {elapsed:?} 异常 —— 可能回退到串行"
@@ -175,6 +150,7 @@ async fn slow_download_serial_reads_measure() {
 
     let _ = nebulashell_lib::sftp::remove(&sftp, "/home/user/big.bin", false, false).await;
     let _ = std::fs::remove_dir_all(&dl_dir);
+    let _ = std::fs::remove_dir_all(&up_dir);
     ssh.disconnect("slow-dl").await;
 }
 
@@ -190,7 +166,7 @@ async fn slow_download_hits_request_timeout() {
     let ssh = connect(&handle, &store, &mock, "slow-to").await;
     let sftp = ssh.open_sftp("slow-to").await.expect("sftp 通道");
 
-    let payload = vec![0x42u8; 256 * 1024];
+    let payload = offset_pattern(256 * 1024);
     let up_dir = std::env::temp_dir().join(format!("nb-slowto-up-{}", std::process::id()));
     std::fs::create_dir_all(&up_dir).unwrap();
     let up = up_dir.join("mid.bin");
@@ -228,7 +204,9 @@ async fn slow_download_hits_request_timeout() {
         r.is_ok()
     );
     assert!(r.is_ok(), "set_timeout(30) 后 11s/READ 下载应成功");
-    assert_eq!(std::fs::read(&dl).unwrap().len(), payload.len());
+    let got = std::fs::read(&dl).unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert!(got == payload, "慢链路下载内容必须逐字节一致");
 
     let _ = nebulashell_lib::sftp::remove(&sftp, "/home/user/mid.bin", false, false).await;
     let _ = std::fs::remove_dir_all(&dl_dir);
@@ -322,7 +300,7 @@ async fn fix_set_timeout_allows_slow_reads() {
     let sftp = ssh.open_sftp("slow-fix").await.expect("sftp 通道");
     sftp.set_timeout(30);
 
-    let payload = vec![0x42u8; 256 * 1024];
+    let payload = offset_pattern(256 * 1024);
     let up_dir = std::env::temp_dir().join(format!("nb-slowfix-up-{}", std::process::id()));
     std::fs::create_dir_all(&up_dir).unwrap();
     let up = up_dir.join("mid.bin");
@@ -352,7 +330,9 @@ async fn fix_set_timeout_allows_slow_reads() {
     )
     .await;
     assert!(r.is_ok(), "set_timeout(30) 后 11s/READ 下载应成功");
-    assert_eq!(std::fs::read(&dl).unwrap().len(), payload.len());
+    let got = std::fs::read(&dl).unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert!(got == payload, "set_timeout(30) 下载内容必须逐字节一致");
 
     let _ = nebulashell_lib::sftp::remove(&sftp, "/home/user/mid.bin", false, false).await;
     let _ = std::fs::remove_dir_all(&dl_dir);
@@ -360,8 +340,9 @@ async fn fix_set_timeout_allows_slow_reads() {
     ssh.disconnect("slow-fix").await;
 }
 
-/// 修复验证 B:4 个独立 handle 并发分段读同一文件(共享一条 SFTP 通道)。
-/// 期望:8MB @700ms/READ 从 91s(串行)降到 ~23s(4 段并行),且内容一致。
+/// 修复验证 B:直接调用生产 `sftp::download` 下载 ≥8 MiB 随偏移变化的数据(非 64 KiB 对齐尾块)。
+/// 期望:8 MiB + 777B @700ms/READ 由生产 4 路分段并行在 ~23s 内完成(串行基线 ~90s),
+/// 且本地落盘字节按偏移逐字节 100% 一致(若某段未 seek 必败)。
 #[tokio::test(flavor = "multi_thread")]
 async fn fix_concurrent_range_reads_speedup() {
     let handle = mock_app();
@@ -372,10 +353,10 @@ async fn fix_concurrent_range_reads_speedup() {
     let ssh = connect(&handle, &store, &mock, "slow-par").await;
     let sftp = ssh.open_sftp("slow-par").await.expect("sftp 通道");
 
-    let payload = vec![0x5au8; 8 * 1024 * 1024];
+    let payload = offset_pattern(8 * 1024 * 1024 + 777);
     let up_dir = std::env::temp_dir().join(format!("nb-slowpar-up-{}", std::process::id()));
     std::fs::create_dir_all(&up_dir).unwrap();
-    let up = up_dir.join("big.bin");
+    let up = up_dir.join("big-offset.bin");
     std::fs::write(&up, &payload).unwrap();
     nebulashell_lib::sftp::upload(
         &sftp,
@@ -387,49 +368,50 @@ async fn fix_concurrent_range_reads_speedup() {
     .await
     .expect("上传");
 
-    // 4 路并发分段读:每路自己的 handle + 顺序 seek
-    const K: u64 = 4;
-    let meta = sftp.metadata("/home/user/big.bin").await.unwrap();
-    let total = meta.size.unwrap();
-    let chunk = total.div_ceil(K);
-    let mut tasks = Vec::new();
-    for i in 0..K {
-        let sftp = sftp.clone();
-        let start = i * chunk;
-        let end = total.min(start + chunk);
-        tasks.push(tokio::spawn(async move {
-            let mut f = sftp.open("/home/user/big.bin").await.unwrap();
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut pos = start;
-            let mut out = Vec::with_capacity((end - start) as usize);
-            while pos < end {
-                let want = usize::try_from(end - pos).unwrap().min(buf.len());
-                let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf[..want])
-                    .await
-                    .unwrap();
-                if n == 0 {
-                    break;
-                }
-                out.extend_from_slice(&buf[..n]);
-                pos += n as u64;
-            }
-            out
-        }));
-    }
+    let dl_dir = std::env::temp_dir().join(format!("nb-slowpar-dl-{}", std::process::id()));
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let dl = dl_dir.join("big-offset.bin");
+
     let started = std::time::Instant::now();
-    let mut merged = Vec::with_capacity(total as usize);
-    for t in tasks {
-        merged.extend_from_slice(&t.await.unwrap());
-    }
+    let res = nebulashell_lib::sftp::download(
+        sftp.clone(),
+        handle.clone(),
+        "slow-par".into(),
+        "/home/user/big-offset.bin",
+        dl.to_str().unwrap(),
+        "download",
+        None,
+        None,
+    )
+    .await
+    .expect("生产并发分段下载应成功");
     let elapsed = started.elapsed();
     println!(
-        "4 路并发读 8MB @700ms/READ 耗时: {:?}(串行基线 91s)",
+        "生产 download 并发读 {}B @700ms/READ 耗时: {:?}(串行基线 ~90s)",
+        payload.len(),
         elapsed
     );
-    assert_eq!(merged.len(), payload.len());
-    assert_eq!(merged, payload, "并发分段读内容必须与串行一致");
 
-    let _ = nebulashell_lib::sftp::remove(&sftp, "/home/user/big.bin", false, false).await;
+    assert_eq!(res["bytes"], json!(payload.len() as u64));
+    let downloaded = std::fs::read(&dl).expect("读取下载后的本地文件");
+    assert_eq!(downloaded.len(), payload.len(), "下载长度必须一致");
+    assert!(
+        downloaded == payload,
+        "生产并发分段下载内容必须按偏移逐字节 100% 一致"
+    );
+    // 33 READ/段 × 700ms ≈ 23.1s(并行),129 READ × 700ms ≈ 90.3s(串行)。
+    // 下限 15s 确认慢延迟真实生效,上限 60s 锁住 4 路并发加速未退回串行。
+    assert!(
+        elapsed >= Duration::from_secs(15),
+        "耗时 {elapsed:?} 过短,说明 700ms READ 延迟未生效"
+    );
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "生产 download 耗时 {elapsed:?} 超过 60s 上限(预期 ~23s,串行 ~90s),疑似退回串行读"
+    );
+
+    let _ = nebulashell_lib::sftp::remove(&sftp, "/home/user/big-offset.bin", false, false).await;
+    let _ = std::fs::remove_dir_all(&dl_dir);
     let _ = std::fs::remove_dir_all(&up_dir);
     ssh.disconnect("slow-par").await;
 }

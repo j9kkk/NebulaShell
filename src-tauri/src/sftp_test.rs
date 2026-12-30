@@ -1337,3 +1337,857 @@ async fn sftp_download_tree_cleans_nbpart_and_recovers_on_read_phase_channel_clo
         "已完成的 a.txt 不得重复下载"
     );
 }
+
+// ───────────────────────── Review 01：单文件下载取消/失败/写盘保护 ─────────────────────────
+
+fn list_dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_cancel_preserves_existing_small_file_and_cleans_only_temp() {
+    let orig = b"pre-existing small local contents\n".to_vec();
+    let fx = Fixture::start(MockSftpOpts {
+        data: Arc::new(pattern(256 * 1024)),
+        read_delay: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    let sub = fx.local("dl-small");
+    std::fs::create_dir_all(&sub).unwrap();
+    let local = sub.join("existing.txt");
+    std::fs::write(&local, &orig).unwrap();
+
+    // 1) 启动前即处于取消状态：不触碰原文件，也不残留临时文件
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let r = crate::sftp::download(
+        sftp.clone(),
+        fx.app.clone(),
+        fx.sid.clone(),
+        "/remote/small.bin",
+        local.to_str().unwrap(),
+        "download",
+        None,
+        Some(pre_cancel),
+    )
+    .await
+    .expect("预取消应返回 cancelled 回包");
+    assert_eq!(r["cancelled"], json!(true));
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        orig,
+        "预取消绝不能破坏原文件"
+    );
+    assert_eq!(list_dir_names(&sub), vec!["existing.txt".to_string()]);
+
+    // 2) 下载中途取消：原文件逐字节不变，且临时 .nbpart-* 彻底清理
+    let mid_cancel = Arc::new(AtomicBool::new(false));
+    let flag = mid_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        flag.store(true, Ordering::Release);
+    });
+    let r2 = crate::sftp::download(
+        sftp,
+        fx.app.clone(),
+        fx.sid.clone(),
+        "/remote/small.bin",
+        local.to_str().unwrap(),
+        "download",
+        None,
+        Some(mid_cancel),
+    )
+    .await
+    .expect("中途取消应返回 cancelled 回包");
+    assert_eq!(r2["cancelled"], json!(true));
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        orig,
+        "中途取消绝不能破坏原文件"
+    );
+    assert_eq!(
+        list_dir_names(&sub),
+        vec!["existing.txt".to_string()],
+        "取消后不得残留本次私有临时文件"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_cancel_and_failure_preserve_existing_parallel_file() {
+    let orig = b"pre-existing large local target bytes".to_vec();
+    let len = 8 * MIB;
+
+    // 1) 分段下载中途取消：原文件逐字节不变，无临时文件残留
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            data: Arc::new(pattern(len)),
+            read_delay: Duration::from_millis(10),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+        let sub = fx.local("dl-par-cancel");
+        std::fs::create_dir_all(&sub).unwrap();
+        let local = sub.join("existing-big.bin");
+        std::fs::write(&local, &orig).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            flag.store(true, Ordering::Release);
+        });
+        let r = crate::sftp::download(
+            sftp,
+            fx.app.clone(),
+            fx.sid.clone(),
+            "/remote/big.bin",
+            local.to_str().unwrap(),
+            "download",
+            None,
+            Some(cancel),
+        )
+        .await
+        .expect("分段取消应返回 cancelled");
+        assert_eq!(r["cancelled"], json!(true));
+        assert_eq!(std::fs::read(&local).unwrap(), orig);
+        assert_eq!(list_dir_names(&sub), vec!["existing-big.bin".to_string()]);
+    }
+
+    // 2) 分段下载读失败：原文件逐字节不变，无临时文件残留
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            data: Arc::new(pattern(len)),
+            fail_from: Some(6 * MIB),
+            read_delay: Duration::from_millis(5),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+        let sub = fx.local("dl-par-fail");
+        std::fs::create_dir_all(&sub).unwrap();
+        let local = sub.join("existing-big.bin");
+        std::fs::write(&local, &orig).unwrap();
+
+        let r = crate::sftp::download(
+            sftp,
+            fx.app.clone(),
+            fx.sid.clone(),
+            "/remote/big.bin",
+            local.to_str().unwrap(),
+            "download",
+            None,
+            None,
+        )
+        .await;
+        assert!(r.is_err(), "分段读失败应返回 Err");
+        assert_eq!(std::fs::read(&local).unwrap(), orig);
+        assert_eq!(list_dir_names(&sub), vec!["existing-big.bin".to_string()]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_flush_failure_preserves_existing_file_on_serial_and_parallel() {
+    let orig = b"untouched original bytes before flush failure".to_vec();
+
+    // 1) 串行路径 flush 失败：必须返回 Err，不覆盖原文件，清理私有临时文件
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            data: Arc::new(pattern(128 * 1024)),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+        let sub = fx.local("dl-flush-serial");
+        std::fs::create_dir_all(&sub).unwrap();
+        let local = sub.join("keep.dat");
+        std::fs::write(&local, &orig).unwrap();
+
+        let err = crate::sftp::download_with_policy_inject_flush_error(
+            sftp,
+            fx.app.clone(),
+            fx.sid.clone(),
+            "/remote/small.dat",
+            local.to_str().unwrap(),
+            "download",
+            "overwrite",
+            None,
+            None,
+        )
+        .await
+        .expect_err("串行路径 flush 失败绝不能被静默吞掉");
+        assert!(err.contains("刷新本地临时文件失败"), "{err}");
+        assert_eq!(std::fs::read(&local).unwrap(), orig);
+        assert_eq!(list_dir_names(&sub), vec!["keep.dat".to_string()]);
+    }
+
+    // 2) 分段路径 flush 失败：必须返回 Err，不覆盖原文件，清理私有临时文件
+    {
+        let fx = Fixture::start(MockSftpOpts {
+            data: Arc::new(pattern(8 * MIB)),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+        let sub = fx.local("dl-flush-parallel");
+        std::fs::create_dir_all(&sub).unwrap();
+        let local = sub.join("keep-big.dat");
+        std::fs::write(&local, &orig).unwrap();
+
+        let err = crate::sftp::download_with_policy_inject_flush_error(
+            sftp,
+            fx.app.clone(),
+            fx.sid.clone(),
+            "/remote/big.dat",
+            local.to_str().unwrap(),
+            "download",
+            "overwrite",
+            None,
+            None,
+        )
+        .await
+        .expect_err("分段路径 flush 失败绝不能被静默吞掉");
+        assert!(err.contains("刷新本地临时文件失败"), "{err}");
+        assert_eq!(std::fs::read(&local).unwrap(), orig);
+        assert_eq!(list_dir_names(&sub), vec!["keep-big.dat".to_string()]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_policies_enforce_error_skip_rename_overwrite_and_reject_dir() {
+    let remote_data = b"fresh remote payload".to_vec();
+    let orig = b"local old bytes".to_vec();
+    let fx = Fixture::start(MockSftpOpts {
+        data: Arc::new(remote_data.clone()),
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    let state = app_state_for_sftp_fx(&fx);
+    let sub = fx.local("dl-policies");
+    std::fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("note.txt");
+    std::fs::write(&target, &orig).unwrap();
+
+    // IPC 默认策略为 error：不传 conflictPolicy 时遇到已有文件返回 conflict 且保留原件
+    let ipc_conflict = crate::commands::nebula_invoke_generic(
+        fx.app.clone(),
+        &state,
+        "sftp:download".to_string(),
+        json!({
+            "sessionId": fx.sid,
+            "remotePath": "/remote/note.txt",
+            "localPath": target.to_string_lossy(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ipc_conflict["ok"], json!(true));
+    assert_eq!(ipc_conflict["data"]["conflict"], json!(true));
+    assert_eq!(std::fs::read(&target).unwrap(), orig);
+
+    // skip：跳过并保留原件
+    let skipped = crate::sftp::download_with_policy(
+        sftp.clone(),
+        fx.app.clone(),
+        fx.sid.clone(),
+        "/remote/note.txt",
+        target.to_str().unwrap(),
+        "download",
+        "skip",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(skipped["skipped"], json!(true));
+    assert_eq!(std::fs::read(&target).unwrap(), orig);
+
+    // rename：保留原件，生成 note (1).txt
+    let renamed = crate::sftp::download_with_policy(
+        sftp.clone(),
+        fx.app.clone(),
+        fx.sid.clone(),
+        "/remote/note.txt",
+        target.to_str().unwrap(),
+        "download",
+        "rename",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed["renamed"], json!(true));
+    assert_eq!(std::fs::read(&target).unwrap(), orig);
+    let renamed_path = sub.join("note (1).txt");
+    assert_eq!(renamed["localPath"], json!(renamed_path.to_string_lossy()));
+    assert_eq!(std::fs::read(&renamed_path).unwrap(), remote_data);
+
+    // overwrite：全部写入和 flush 成功后才原子替换
+    let overwritten = crate::sftp::download_with_policy(
+        sftp.clone(),
+        fx.app.clone(),
+        fx.sid.clone(),
+        "/remote/note.txt",
+        target.to_str().unwrap(),
+        "download",
+        "overwrite",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(overwritten["bytes"], json!(remote_data.len()));
+    assert_eq!(std::fs::read(&target).unwrap(), remote_data);
+
+    // 目标是已存在目录：即使 overwrite 也必须拒绝
+    let existing_dir = sub.join("adir");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let dir_err = crate::sftp::download_with_policy(
+        sftp,
+        fx.app.clone(),
+        fx.sid.clone(),
+        "/remote/note.txt",
+        existing_dir.to_str().unwrap(),
+        "download",
+        "overwrite",
+        None,
+        None,
+    )
+    .await
+    .expect_err("目标为目录时必须拒绝覆盖");
+    assert!(dir_err.contains("目录"), "{dir_err}");
+    assert!(existing_dir.is_dir());
+}
+
+// ───────────────────────── Review 02：远程编辑保存保护 ─────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_text_write_failure_never_truncates_original_and_cleans_only_created_temp() {
+    use russh_sftp::protocol::OpenFlags;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    let path = "/home/user/edit-review.txt";
+    let mut initial = HashMap::new();
+    initial.insert(path.to_string(), (b"original".to_vec(), 0o600));
+    let files = Arc::new(StdMutex::new(initial));
+
+    let fx = Fixture::start(MockSftpOpts {
+        use_file_store: true,
+        files: files.clone(),
+        fail_writes_from_temp: true,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    let read = crate::sftp::read_text(&sftp, path, None).await.unwrap();
+    let sha = read["sha256"].as_str();
+
+    // 即使显式传 allow_in_place_fallback=true，写入失败(WriteFailure)也绝不允许回退 TRUNCATE
+    let err = crate::sftp::write_text_with_options(
+        &sftp,
+        path,
+        "new",
+        sha,
+        None,
+        false,
+        crate::sftp::WriteTextOptions {
+            allow_in_place_fallback: true,
+            save_as_path: None,
+        },
+    )
+    .await
+    .expect_err("服务端拒绝 WRITE 必须返回保存失败");
+    assert_ne!(
+        crate::sftp::editor_error_code(&err),
+        Some(crate::sftp::E_ATOMIC_UNSUPPORTED),
+        "写入失败不得误分类为能力不支持: {err}"
+    );
+
+    let map = files.lock().unwrap();
+    assert_eq!(
+        map.get(path).map(|(b, m)| (b.as_slice(), *m)),
+        Some((b"original".as_slice(), 0o600)),
+        "写入失败后原文件必须保持 8 字节与原权限不变"
+    );
+    assert_eq!(map.len(), 1, "本次创建的临时文件必须已清理，不得残留");
+
+    let trunc_opens: Vec<_> = fx
+        .observed
+        .write_open_flags
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, f)| p == path && f.contains(OpenFlags::TRUNCATE))
+        .cloned()
+        .collect();
+    assert!(
+        trunc_opens.is_empty(),
+        "写入失败绝不能对原文件发起 TRUNCATE: {trunc_opens:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_text_temp_open_failure_does_not_remove_uncreated_temp() {
+    use russh_sftp::protocol::StatusCode;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    let path = "/etc/app.conf";
+    let mut initial = HashMap::new();
+    initial.insert(path.to_string(), (b"keep=1\n".to_vec(), 0o644));
+    let files = Arc::new(StdMutex::new(initial));
+
+    let fx = Fixture::start(MockSftpOpts {
+        use_file_store: true,
+        files: files.clone(),
+        fail_temp_open: Some(StatusCode::PermissionDenied),
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    let read = crate::sftp::read_text(&sftp, path, None).await.unwrap();
+
+    let err = crate::sftp::write_text(
+        &sftp,
+        path,
+        "keep=2\n",
+        read["sha256"].as_str(),
+        None,
+        false,
+    )
+    .await
+    .expect_err("同目录无权建临时文件时不得静默截断原件");
+    assert_eq!(
+        crate::sftp::editor_error_code(&err),
+        Some(crate::sftp::E_ATOMIC_UNSUPPORTED),
+        "{err}"
+    );
+    assert!(
+        fx.observed.remove_attempts.lock().unwrap().is_empty(),
+        "临时文件创建未成功时绝不得调用 remove_file 清理未创建路径"
+    );
+    assert_eq!(files.lock().unwrap()[path].0, b"keep=1\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_text_atomic_unsupported_requires_explicit_fallback_or_save_as() {
+    use russh_sftp::protocol::StatusCode;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    let path = "/home/user/no-posix-rename.conf";
+    let mut initial = HashMap::new();
+    initial.insert(path.to_string(), (b"v1\n".to_vec(), 0o600));
+    initial.insert(
+        "/home/user/occupied.conf".to_string(),
+        (b"busy\n".to_vec(), 0o644),
+    );
+    let files = Arc::new(StdMutex::new(initial));
+
+    // 1) 服务端不支持 posix-rename，普通 RENAME 遇目标存在返回 Failure
+    let fx = Fixture::start(MockSftpOpts {
+        use_file_store: true,
+        files: files.clone(),
+        support_posix_rename: false,
+        rename_reject_existing: true,
+        ..Default::default()
+    })
+    .await;
+    let sftp = fx.open_sftp().await;
+    let read = crate::sftp::read_text(&sftp, path, None).await.unwrap();
+    let sha = read["sha256"].as_str();
+
+    // 默认保存：返回 E_ATOMIC_UNSUPPORTED，清理本次临时文件，原文件不变
+    let err = crate::sftp::write_text(&sftp, path, "v2\n", sha, None, false)
+        .await
+        .expect_err("不支持 posix-rename 时默认不得静默截断");
+    assert_eq!(
+        crate::sftp::editor_error_code(&err),
+        Some(crate::sftp::E_ATOMIC_UNSUPPORTED),
+        "{err}"
+    );
+    assert_eq!(files.lock().unwrap()[path].0, b"v1\n");
+    assert!(
+        !files
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.contains(".nebula-edit-")),
+        "失败后本次创建的临时文件必须已清理"
+    );
+
+    // 另存为已存在路径：拒绝覆盖且不删除已存在文件
+    let collide_err = crate::sftp::write_text_with_options(
+        &sftp,
+        path,
+        "v2\n",
+        sha,
+        None,
+        false,
+        crate::sftp::WriteTextOptions {
+            allow_in_place_fallback: false,
+            save_as_path: Some("/home/user/occupied.conf".to_string()),
+        },
+    )
+    .await
+    .expect_err("另存目标已存在必须拒绝");
+    assert!(collide_err.contains("已存在"), "{collide_err}");
+    assert_eq!(
+        files.lock().unwrap()["/home/user/occupied.conf"].0,
+        b"busy\n"
+    );
+
+    // 另存为全新路径：成功写入且原文件保持不变
+    let saved_as = crate::sftp::write_text_with_options(
+        &sftp,
+        path,
+        "v2-copy\n",
+        sha,
+        None,
+        false,
+        crate::sftp::WriteTextOptions {
+            allow_in_place_fallback: false,
+            save_as_path: Some("/home/user/copy.conf".to_string()),
+        },
+    )
+    .await
+    .expect("另存为新路径应成功");
+    assert_eq!(saved_as["saved"], json!(true));
+    assert_eq!(saved_as["savedAs"], json!(true));
+    assert_eq!(saved_as["path"], json!("/home/user/copy.conf"));
+    assert_eq!(
+        files.lock().unwrap()["/home/user/copy.conf"].0,
+        b"v2-copy\n"
+    );
+    assert_eq!(files.lock().unwrap()[path].0, b"v1\n");
+
+    // 显式确认降级(allow_in_place_fallback=true)：通过原位覆写成功保存，并保留原权限
+    let in_place = crate::sftp::write_text_with_options(
+        &sftp,
+        path,
+        "v2-inplace\n",
+        sha,
+        None,
+        false,
+        crate::sftp::WriteTextOptions {
+            allow_in_place_fallback: true,
+            save_as_path: None,
+        },
+    )
+    .await
+    .expect("显式确认降级应成功");
+    assert_eq!(in_place["saved"], json!(true));
+    assert_eq!(in_place["fallbackInPlace"], json!(true));
+    assert_eq!(
+        files
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|(b, m)| (b.as_slice(), *m)),
+        Some((b"v2-inplace\n".as_slice(), 0o600))
+    );
+
+    // 2) setstat 不支持同样归类为 E_ATOMIC_UNSUPPORTED，绝不静默截断
+    let mut initial2 = HashMap::new();
+    initial2.insert(path.to_string(), (b"secret\n".to_vec(), 0o600));
+    let files2 = Arc::new(StdMutex::new(initial2));
+    let fx2 = Fixture::start(MockSftpOpts {
+        use_file_store: true,
+        files: files2.clone(),
+        fail_setstat: Some(StatusCode::OpUnsupported),
+        ..Default::default()
+    })
+    .await;
+    let sftp2 = fx2.open_sftp().await;
+    let read2 = crate::sftp::read_text(&sftp2, path, None).await.unwrap();
+    let err2 =
+        crate::sftp::write_text(&sftp2, path, "new\n", read2["sha256"].as_str(), None, false)
+            .await
+            .expect_err("setstat 不支持时不得静默截断");
+    assert_eq!(
+        crate::sftp::editor_error_code(&err2),
+        Some(crate::sftp::E_ATOMIC_UNSUPPORTED),
+        "{err2}"
+    );
+    assert_eq!(files2.lock().unwrap()[path].0, b"secret\n");
+}
+
+// ───────────────────────── Review 03 共用发布函数 ─────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_remote_file_respects_overwrite_flag_and_preserves_error_type() {
+    use russh_sftp::client::error::Error as SftpErr;
+    use russh_sftp::protocol::StatusCode;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    // 1) 支持 posix-rename：overwrite=false 拒绝覆盖已有目标，overwrite=true 原子替换
+    {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.a.nbpart".to_string(), (b"new".to_vec(), 0o644));
+        initial.insert("/dir/a.txt".to_string(), (b"existing".to_vec(), 0o644));
+        let files = Arc::new(StdMutex::new(initial));
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            support_posix_rename: true,
+            rename_reject_existing: true,
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        let err = crate::sftp::publish_remote_file(&sftp, "/dir/.a.nbpart", "/dir/a.txt", false)
+            .await
+            .expect_err("overwrite=false 遇已存在目标必须失败");
+        assert!(matches!(
+            err,
+            SftpErr::Status(ref s) if s.status_code == StatusCode::Failure
+        ));
+        assert_eq!(files.lock().unwrap()["/dir/a.txt"].0, b"existing");
+        assert!(fx.observed.posix_rename_attempts.lock().unwrap().is_empty());
+
+        crate::sftp::publish_remote_file(&sftp, "/dir/.a.nbpart", "/dir/a.txt", true)
+            .await
+            .expect("overwrite=true 应通过 posix-rename 替换");
+        assert_eq!(files.lock().unwrap()["/dir/a.txt"].0, b"new");
+        assert_eq!(fx.observed.posix_rename_attempts.lock().unwrap().len(), 1);
+    }
+
+    // 2) 不支持 posix-rename：overwrite=true 仅回退普通 RENAME，不会删除既有目标并保留底层错误
+    {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.b.nbpart".to_string(), (b"new".to_vec(), 0o644));
+        initial.insert("/dir/b.txt".to_string(), (b"keep".to_vec(), 0o644));
+        let files = Arc::new(StdMutex::new(initial));
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            support_posix_rename: false,
+            rename_reject_existing: true,
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        let err = crate::sftp::publish_remote_file(&sftp, "/dir/.b.nbpart", "/dir/b.txt", true)
+            .await
+            .expect_err("不支持 posix-rename 且目标存在时应报错");
+        assert!(matches!(
+            err,
+            SftpErr::Status(ref s) if s.status_code == StatusCode::Failure
+        ));
+        assert_eq!(
+            files.lock().unwrap()["/dir/b.txt"].0,
+            b"keep",
+            "不支持 posix-rename 时不得删除原目标"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_remote_file_prefers_hardlink_when_advertised_and_never_falls_back_on_error() {
+    use russh_sftp::client::error::Error as SftpErr;
+    use russh_sftp::protocol::StatusCode;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex as StdMutex;
+
+    // 1) 服务端声明 hardlink@openssh.com 且目标不存在：
+    //    走 hardlink 成功 -> 仅清理临时链接 part，绝不调用 rename / posix-rename。
+    {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.a.nbpart".to_string(), (b"fresh".to_vec(), 0o600));
+        let files = Arc::new(StdMutex::new(initial));
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            advertise_hardlink: true,
+            rename_reject_existing: false,
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        let outcome =
+            crate::sftp::publish_remote_file(&sftp, "/dir/.a.nbpart", "/dir/a.txt", false)
+                .await
+                .expect("声明 hardlink 且目标不存在应发布成功");
+        assert_eq!(outcome, crate::sftp::PublishRemoteOutcome::Clean);
+
+        assert_eq!(
+            fx.observed.hardlink_attempts.lock().unwrap().as_slice(),
+            &[("/dir/.a.nbpart".to_string(), "/dir/a.txt".to_string())]
+        );
+        assert!(fx.observed.rename_attempts.lock().unwrap().is_empty());
+        assert!(fx.observed.posix_rename_attempts.lock().unwrap().is_empty());
+        assert_eq!(
+            fx.observed.remove_attempts.lock().unwrap().as_slice(),
+            &["/dir/.a.nbpart".to_string()],
+            "发布成功后只能清理临时链接，绝不能触碰正式目标"
+        );
+        let map = files.lock().unwrap();
+        assert_eq!(map["/dir/a.txt"], (b"fresh".to_vec(), 0o600));
+        assert!(!map.contains_key("/dir/.a.nbpart"));
+    }
+
+    // 2) hardlink Ok(true) 后清理临时链接失败：
+    //    仍必须返回 Ok(())（不可假装发布失败或触发重试），且只尝试清理临时链接。
+    {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.b.nbpart".to_string(), (b"published".to_vec(), 0o600));
+        let files = Arc::new(StdMutex::new(initial));
+        let mut fail_remove = HashSet::new();
+        fail_remove.insert("/dir/.b.nbpart".to_string());
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            advertise_hardlink: true,
+            fail_remove,
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        let outcome =
+            crate::sftp::publish_remote_file(&sftp, "/dir/.b.nbpart", "/dir/b.txt", false)
+                .await
+                .expect("hardlink 已发布成功时临时链接清理失败绝不能假装发布失败");
+        assert_eq!(
+            outcome,
+            crate::sftp::PublishRemoteOutcome::TempLeftover,
+            "临时链接清理失败必须通过返回值明确指示存在残留"
+        );
+
+        assert_eq!(
+            fx.observed.hardlink_attempts.lock().unwrap().len(),
+            1,
+            "不得重试 hardlink"
+        );
+        assert!(fx.observed.rename_attempts.lock().unwrap().is_empty());
+        assert_eq!(
+            fx.observed.remove_attempts.lock().unwrap().as_slice(),
+            &["/dir/.b.nbpart".to_string()]
+        );
+        assert_eq!(files.lock().unwrap()["/dir/b.txt"].0, b"published");
+    }
+
+    // 3) 服务端声明 hardlink 且目标已存在（冲突）：
+    //    即使模拟普通 RENAME 会覆盖（rename_reject_existing=false），也绝不退回 rename，
+    //    保留既有目标并透传底层错误。
+    {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.c.nbpart".to_string(), (b"loser".to_vec(), 0o600));
+        initial.insert(
+            "/dir/c.txt".to_string(),
+            (b"concurrent-winner".to_vec(), 0o644),
+        );
+        let files = Arc::new(StdMutex::new(initial));
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            advertise_hardlink: true,
+            rename_reject_existing: false,
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        let err = crate::sftp::publish_remote_file(&sftp, "/dir/.c.nbpart", "/dir/c.txt", false)
+            .await
+            .expect_err("目标已存在时 hardlink 必须拒绝覆盖");
+        assert!(matches!(
+            err,
+            SftpErr::Status(ref s) if s.status_code == StatusCode::Failure
+        ));
+        assert_eq!(fx.observed.hardlink_attempts.lock().unwrap().len(), 1);
+        assert!(
+            fx.observed.rename_attempts.lock().unwrap().is_empty(),
+            "已声明 hardlink 冲突失败时严禁退回普通 RENAME"
+        );
+        assert!(fx.observed.remove_attempts.lock().unwrap().is_empty());
+        assert_eq!(
+            files.lock().unwrap()["/dir/c.txt"],
+            (b"concurrent-winner".to_vec(), 0o644)
+        );
+    }
+
+    // 4) 服务端声明 hardlink 但底层盘不支持/权限失败/泛化失败（目标不存在）：
+    //    严禁退回普通 RENAME（避免 OpenSSH 退化为 stat+rename 竞态覆盖）。
+    for code in [
+        StatusCode::OpUnsupported,
+        StatusCode::PermissionDenied,
+        StatusCode::Failure,
+    ] {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.d.nbpart".to_string(), (b"data".to_vec(), 0o600));
+        let files = Arc::new(StdMutex::new(initial));
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            advertise_hardlink: true,
+            fail_hardlink: Some(code),
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        let err = crate::sftp::publish_remote_file(&sftp, "/dir/.d.nbpart", "/dir/d.txt", false)
+            .await
+            .expect_err("已声明 hardlink 调用失败必须报错");
+        assert!(
+            matches!(err, SftpErr::Status(ref s) if s.status_code == code),
+            "应原样保留状态码 {code:?}，实际: {err:?}"
+        );
+        assert_eq!(fx.observed.hardlink_attempts.lock().unwrap().len(), 1);
+        assert!(
+            fx.observed.rename_attempts.lock().unwrap().is_empty(),
+            "已声明 hardlink 失败({code:?})严禁回退普通 RENAME"
+        );
+        assert!(!files.lock().unwrap().contains_key("/dir/d.txt"));
+        assert!(files.lock().unwrap().contains_key("/dir/.d.nbpart"));
+    }
+
+    // 5) 未声明 hardlink 扩展的标准 SFTP v3 服务（Ok(false)）：
+    //    保持兼容走普通 RENAME，空闲目标成功、已存在目标按协议拒绝。
+    {
+        let mut initial = HashMap::new();
+        initial.insert("/dir/.e.nbpart".to_string(), (b"v3-new".to_vec(), 0o644));
+        initial.insert("/dir/.f.nbpart".to_string(), (b"v3-clash".to_vec(), 0o644));
+        initial.insert("/dir/f.txt".to_string(), (b"v3-existing".to_vec(), 0o644));
+        let files = Arc::new(StdMutex::new(initial));
+        let fx = Fixture::start(MockSftpOpts {
+            use_file_store: true,
+            files: files.clone(),
+            advertise_hardlink: false,
+            rename_reject_existing: true,
+            ..Default::default()
+        })
+        .await;
+        let sftp = fx.open_sftp().await;
+
+        crate::sftp::publish_remote_file(&sftp, "/dir/.e.nbpart", "/dir/e.txt", false)
+            .await
+            .expect("未声明 hardlink 的标准 SFTP v3 空闲目标应走普通 RENAME 成功");
+        assert!(fx.observed.hardlink_attempts.lock().unwrap().is_empty());
+        assert_eq!(files.lock().unwrap()["/dir/e.txt"].0, b"v3-new");
+
+        let clash = crate::sftp::publish_remote_file(&sftp, "/dir/.f.nbpart", "/dir/f.txt", false)
+            .await
+            .expect_err("未声明 hardlink 的标准 SFTP v3 已存在目标应由普通 RENAME 拒绝");
+        assert!(matches!(
+            clash,
+            SftpErr::Status(ref s) if s.status_code == StatusCode::Failure
+        ));
+        assert!(fx.observed.hardlink_attempts.lock().unwrap().is_empty());
+        assert_eq!(files.lock().unwrap()["/dir/f.txt"].0, b"v3-existing");
+    }
+}

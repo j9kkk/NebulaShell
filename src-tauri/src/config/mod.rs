@@ -14,6 +14,7 @@
 // - import_match.rs 导入匹配索引 MatchIndex;
 // - settings.rs     设置、云账号、终端主题、快捷键清洗与钳制校验;
 // - tests.rs        原尾部内联单元测试。
+mod batch_projection;
 mod bookmarks;
 mod crypto;
 mod domain;
@@ -27,6 +28,10 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
+pub use batch_projection::{
+    extract_host_connection_identity, extract_jump_ids, BatchTargetProjection,
+    HostConnectionIdentity, JumpHopProjection,
+};
 pub use crypto::encrypt_with_passphrase;
 pub use history::{clean_command, clean_history, HISTORY_PER_HOST_CAP, HISTORY_TOTAL_CAP};
 

@@ -291,6 +291,236 @@ test('entry.ipc: ssh:data/ssh:status/ssh:metrics 分发到终端、状态栏与�
   assert.deepEqual(calls.aiTouchRequest.at(-1), ['r1']);
 });
 
+test('entry.ipc: log:state 按单调 seq 丢弃乱序迟到的旧 auto/stopped 事件，不回退到旧文件', async () => {
+  const env = await makeEntryEnv();
+  const { calls, state } = env;
+  const session = {
+    sessionId: 's-log',
+    tabId: 't1',
+    paneId: 'p1',
+    status: 'connected',
+    logActive: false,
+    logFile: null,
+    logFormat: null,
+    logBytes: 0,
+  };
+  state.sessions.set('s-log', session);
+  state.activeId = 's-log';
+
+  // 1. 新代 B 的 auto 事件（seq=3）先到达
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: true,
+    file: '/logs/conn_b.cast',
+    format: 'cast',
+    name: 'conn_b.cast',
+    bytes: 0,
+    seq: 3,
+    reason: 'auto',
+    message: '',
+  });
+  assert.equal(session.logActive, true);
+  assert.equal(session.logFile, '/logs/conn_b.cast');
+  assert.equal(session.logFormat, 'cast');
+  assert.equal(session.logSeq, 3);
+  const tabCountAfterB = calls.updateTab.length;
+  const statusCountAfterB = calls.updateStatusbar.length;
+
+  // 2. 旧代 A 的 auto 事件（seq=1）在 B 之后迟到 → 必须被严格丢弃，界面仍显示 B 的文件
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: true,
+    file: '/logs/conn_a.log',
+    format: 'text',
+    name: 'conn_a.log',
+    bytes: 0,
+    seq: 1,
+    reason: 'auto',
+    message: '',
+  });
+  assert.equal(session.logActive, true);
+  assert.equal(session.logFile, '/logs/conn_b.cast', '旧 auto 事件绝不得把界面回退到 A 的文件');
+  assert.equal(session.logFormat, 'cast');
+  assert.equal(session.logSeq, 3);
+  assert.equal(calls.updateTab.length, tabCountAfterB);
+  assert.equal(calls.updateStatusbar.length, statusCountAfterB);
+
+  // 3. B 停止（seq=4）后，旧 auto A（seq=1）仍不得把已停止状态拉回录制中
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: false,
+    file: '/logs/conn_b.cast',
+    format: 'cast',
+    bytes: 128,
+    seq: 4,
+    reason: 'stopped',
+    message: '',
+  });
+  assert.equal(session.logActive, false);
+  assert.equal(session.logSeq, 4);
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: true,
+    file: '/logs/conn_a.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 1,
+    reason: 'auto',
+    message: '',
+  });
+  assert.equal(session.logActive, false, '旧 auto 不得复活已停止的录制状态');
+  assert.equal(session.logFile, '/logs/conn_b.cast');
+
+  // 4. 手工开始 C（seq=5）生效；同 seq 冲突文件与更低 seq 的旧 stopped/auto 一律丢弃
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: true,
+    file: '/logs/manual_c.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 5,
+    reason: 'started',
+    message: '',
+  });
+  assert.equal(session.logActive, true);
+  assert.equal(session.logFile, '/logs/manual_c.cast');
+  assert.equal(session.logSeq, 5);
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: true,
+    file: '/logs/conflict.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 5,
+    reason: 'auto',
+    message: '',
+  });
+  assert.equal(session.logFile, '/logs/manual_c.cast', '同 seq 不同文件不得覆盖当前录制');
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: false,
+    file: '/logs/conn_b.cast',
+    format: 'cast',
+    bytes: 128,
+    seq: 4,
+    reason: 'stopped',
+    message: '',
+  });
+  assert.equal(session.logActive, true, '旧文件迟到 stopped 不得影响手工录制 C');
+  assert.equal(session.logFile, '/logs/manual_c.cast');
+
+  // 5. 当前为 A(seq=1) 时，新代 B 先到 stopped(seq=3) 后到 auto(seq=2)：
+  //    带权威 seq 的 stopped(seq=3) 不应被 fileMatches 丢弃，随后迟到的 auto(seq=2) 被 seq 拒绝，
+  //    绝不得把已停止的 B 误标为运行中；同样覆盖 error(seq=11) 先于 auto(seq=10) 到达与过时通知丢弃。
+  const session2 = {
+    sessionId: 's-log-oob',
+    tabId: 't1',
+    paneId: 'p2',
+    status: 'connected',
+    logActive: true,
+    logFile: '/logs/old_a.cast',
+    logFormat: 'cast',
+    logBytes: 10,
+    logSeq: 1,
+  };
+  state.sessions.set('s-log-oob', session2);
+  env.emit('log:state', {
+    sessionId: 's-log-oob',
+    active: false,
+    file: '/logs/new_b.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 3,
+    reason: 'stopped',
+    message: '',
+  });
+  assert.equal(session2.logActive, false, '权威 seq=3 的 B stopped 必须生效');
+  assert.equal(session2.logFile, '/logs/new_b.cast');
+  assert.equal(session2.logSeq, 3);
+  env.emit('log:state', {
+    sessionId: 's-log-oob',
+    active: true,
+    file: '/logs/new_b.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 2,
+    reason: 'auto',
+    message: '',
+  });
+  assert.equal(session2.logActive, false, '迟到的 B auto(seq=2) 不得把已停录的 B 误标为运行中');
+  assert.equal(session2.logSeq, 3);
+
+  // error(seq=11) 先于 auto(seq=10) 到达：生效并弹一次错；随后迟到的 auto(seq=10) 与过时 error(seq=4) 均丢弃且不再弹错
+  const toastsBeforeErr = calls.toast.length;
+  env.emit('log:state', {
+    sessionId: 's-log-oob',
+    active: false,
+    file: '/logs/new_c.cast',
+    format: 'cast',
+    name: 'new_c.cast',
+    bytes: 0,
+    seq: 11,
+    reason: 'error',
+    message: '磁盘已满',
+  });
+  assert.equal(session2.logActive, false);
+  assert.equal(session2.logFile, '/logs/new_c.cast');
+  assert.equal(session2.logSeq, 11);
+  assert.equal(calls.toast.length, toastsBeforeErr + 1);
+  env.emit('log:state', {
+    sessionId: 's-log-oob',
+    active: true,
+    file: '/logs/new_c.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 10,
+    reason: 'auto',
+    message: '',
+  });
+  env.emit('log:state', {
+    sessionId: 's-log-oob',
+    active: false,
+    file: '/logs/old_a.cast',
+    format: 'cast',
+    name: 'old_a.cast',
+    bytes: 0,
+    seq: 4,
+    reason: 'error',
+    message: '旧错误',
+  });
+  assert.equal(session2.logActive, false);
+  assert.equal(session2.logFile, '/logs/new_c.cast');
+  assert.equal(session2.logSeq, 11);
+  assert.equal(calls.toast.length, toastsBeforeErr + 1, '过时 seq 的 error 通知必须丢弃，不再弹 toast');
+
+  // 6. 后续新一轮自动录制 D（seq=7 > 5）正常切换；兼容无 seq 的旧格式事件
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: true,
+    file: '/logs/reconnect_d.cast',
+    format: 'cast',
+    bytes: 0,
+    seq: 7,
+    reason: 'auto',
+    message: '',
+  });
+  assert.equal(session.logActive, true);
+  assert.equal(session.logFile, '/logs/reconnect_d.cast');
+  assert.equal(session.logSeq, 7);
+
+  // 无 seq 兼容：旧文件 stopped 按文件名过滤，不影响 D
+  env.emit('log:state', {
+    sessionId: 's-log',
+    active: false,
+    file: '/logs/conn_a.cast',
+    format: 'cast',
+    reason: 'stopped',
+    message: '',
+  });
+  assert.equal(session.logActive, true);
+  assert.equal(session.logFile, '/logs/reconnect_d.cast');
+});
+
 test('entry.ipc: ai:delta/thinking/done/error/tool 事件走 holder + rAF 合帧', async () => {
   const env = await makeEntryEnv();
   const { calls, control, state, flushRaf } = env;

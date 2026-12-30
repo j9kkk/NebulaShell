@@ -6,57 +6,17 @@
 // Windows CI 环境不可用。Windows 的正确性由单元测试(20 项)与真实构建验证覆盖。
 #![cfg(not(windows))]
 
+mod common;
+
+use common::sshd::MockSshd;
 use nebulashell_lib::config::Store;
 use nebulashell_lib::ssh::SshService;
 use serde_json::json;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-struct MockSshd {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
-}
-
-impl Drop for MockSshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn start_mock_sshd(password: &str) -> MockSshd {
-    let dir = std::env::temp_dir().join(format!(
-        "nb-it-sshd-{}-{}",
-        std::process::id(),
-        password.len()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    let port_file = dir.join("port");
-    let helper =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../e2e/helpers/sshd-standalone.mjs");
-    let child = Command::new("node")
-        .arg(&helper)
-        .arg(&port_file)
-        .arg(password)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 node mock sshd 失败(需要 node)");
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(p) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = p.trim().parse::<u16>() {
-                return MockSshd { child, port, dir };
-            }
-        }
-        if start.elapsed() > Duration::from_secs(15) {
-            panic!("mock sshd 启动超时");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    MockSshd::start_default("it", password)
 }
 
 fn store2_host(store: &Arc<Store>, port: u16) -> serde_json::Value {
@@ -264,4 +224,166 @@ async fn ssh_connect_exec_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
     ssh.disconnect(sid).await;
+}
+
+fn count_temp_dirs_with_prefix(prefix: &str) -> usize {
+    std::fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+        .count()
+}
+
+fn assert_port_released(port: u16) {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+        "Drop 后端口 {port} 应已关闭且不可再连接"
+    );
+}
+
+#[test]
+fn mock_sshd_parallel_instances_and_reclaim_on_drop() {
+    let t1 = std::thread::spawn(|| MockSshd::start_default("parallel", "itest-pass"));
+    let t2 = std::thread::spawn(|| MockSshd::start_default("parallel", "itest-pass"));
+    let m1 = t1.join().expect("并发实例 1 启动应成功");
+    let m2 = t2.join().expect("并发实例 2 启动应成功");
+
+    let p1 = m1.port;
+    let p2 = m2.port;
+    let d1 = m1.dir().to_path_buf();
+    let d2 = m2.dir().to_path_buf();
+
+    assert_ne!(p1, p2, "并行启动的两个 mock sshd 必须分配不同端口");
+    assert_ne!(d1, d2, "并行启动的两个 mock sshd 必须使用隔离的临时目录");
+    assert!(d1.exists() && d2.exists(), "运行中临时目录应存在");
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], p1)),
+            Duration::from_millis(500)
+        )
+        .is_ok(),
+        "实例 1 端口应可连接"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], p2)),
+            Duration::from_millis(500)
+        )
+        .is_ok(),
+        "实例 2 端口应可连接"
+    );
+
+    drop(m1);
+    drop(m2);
+
+    assert!(
+        !d1.exists(),
+        "实例 1 Drop 后临时目录应已回收: {}",
+        d1.display()
+    );
+    assert!(
+        !d2.exists(),
+        "实例 2 Drop 后临时目录应已回收: {}",
+        d2.display()
+    );
+    assert_port_released(p1);
+    assert_port_released(p2);
+}
+
+#[test]
+fn mock_sshd_startup_failure_and_timeout_cleanup_dir() {
+    use common::sshd::MockSshdOptions;
+
+    // 1) 不存在的 node 可执行文件:立即返回 Err 且不遗留临时目录
+    let bad_bin_tag = format!("badbin-{}", uuid::Uuid::new_v4());
+    let bad_bin_prefix = format!("nb-mock-sshd-{bad_bin_tag}-");
+    let err = MockSshd::try_start(
+        MockSshdOptions::new(&bad_bin_tag, "itest-pass")
+            .with_node_bin("/nonexistent-nebula-node-bin"),
+    )
+    .err()
+    .expect("无效可执行文件必须失败");
+    assert!(err.contains("拉起 mock sshd"), "错误信息: {err}");
+    assert_eq!(
+        count_temp_dirs_with_prefix(&bad_bin_prefix),
+        0,
+        "spawn 失败后不得残留临时目录"
+    );
+
+    // 2) 不存在的脚本导致子进程立即退出:应快速返回(不傻等超时)并清理目录
+    let fast_exit_tag = format!("fastexit-{}", uuid::Uuid::new_v4());
+    let fast_exit_prefix = format!("nb-mock-sshd-{fast_exit_tag}-");
+    let started = std::time::Instant::now();
+    let err = MockSshd::try_start(
+        MockSshdOptions::new(&fast_exit_tag, "itest-pass")
+            .with_helper_script("/nonexistent-nebula-sshd-script.mjs")
+            .with_startup_timeout(Duration::from_secs(10)),
+    )
+    .err()
+    .expect("缺失脚本必须失败");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "子进程提前退出应立即失败,实际耗时 {:?}",
+        started.elapsed()
+    );
+    assert!(err.contains("提前退出"), "错误信息: {err}");
+    assert_eq!(
+        count_temp_dirs_with_prefix(&fast_exit_prefix),
+        0,
+        "提前退出后不得残留临时目录"
+    );
+
+    // 3) 脚本阻塞不写端口文件:超时后应 kill + wait 并清理目录
+    let hang_tag = format!("hang-{}", uuid::Uuid::new_v4());
+    let hang_prefix = format!("nb-mock-sshd-{hang_tag}-");
+    let script_dir =
+        std::env::temp_dir().join(format!("nb-mock-hang-script-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&script_dir).unwrap();
+    let hang_script = script_dir.join("hang.mjs");
+    std::fs::write(&hang_script, "setInterval(() => {}, 10000);\n").unwrap();
+    let err = MockSshd::try_start(
+        MockSshdOptions::new(&hang_tag, "itest-pass")
+            .with_helper_script(&hang_script)
+            .with_startup_timeout(Duration::from_millis(250)),
+    )
+    .err()
+    .expect("超时启动必须返回 Err");
+    let _ = std::fs::remove_dir_all(&script_dir);
+    assert!(err.contains("启动超时"), "错误信息: {err}");
+    assert_eq!(
+        count_temp_dirs_with_prefix(&hang_prefix),
+        0,
+        "启动超时后不得残留临时目录"
+    );
+}
+
+#[test]
+fn mock_sshd_early_exit_panic_reclaims_port_and_dir() {
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(None::<(u16, std::path::PathBuf)>));
+    let recorded_inner = recorded.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mock = MockSshd::start_default("panic-cleanup", "itest-pass");
+        *recorded_inner.lock().unwrap() = Some((mock.port, mock.dir().to_path_buf()));
+        assert!(mock.dir().exists());
+        panic!("simulated early test failure");
+    }));
+    assert!(result.is_err(), "应捕获模拟的提前退出 panic");
+    let (port, dir) = recorded
+        .lock()
+        .unwrap()
+        .take()
+        .expect("panic 前应已记录端口与目录");
+    assert!(
+        !dir.exists(),
+        "用例提前退出后临时目录应已回收: {}",
+        dir.display()
+    );
+    assert_port_released(port);
 }

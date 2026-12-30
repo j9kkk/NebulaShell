@@ -439,6 +439,7 @@ impl SshService {
         self: &Arc<Self>,
         app: tauri::AppHandle<R>,
         host_full: Value,
+        resolved_jumps: Option<Vec<Value>>,
         session_id: String,
         token: Arc<PendingConnection>,
         kind: SessionKind,
@@ -456,20 +457,38 @@ impl SshService {
             })
             .unwrap_or_default();
 
+        if let Some(jumps) = resolved_jumps.as_ref() {
+            if jumps.len() != jump_ids.len()
+                || jumps
+                    .iter()
+                    .zip(jump_ids.iter())
+                    .any(|(j, jid)| j["id"].as_str() != Some(jid.as_str()))
+            {
+                return Err("目标主机跳板链快照不一致，已拒绝连接".to_string());
+            }
+        }
+
         // 跳板链:逐级 forwardOut 直通流到最终目标
         let mut setup = SetupHandles::default();
         let mut prev_sock: Option<BoxStream> = None;
         let chain_len = jump_ids.len();
         for (i, jid) in jump_ids.iter().enumerate() {
-            let jump = self
-                .store
-                .host_full(jid)
-                .map_err(|e| format!("跳板: {}", e))?;
+            let jump = match resolved_jumps.as_ref() {
+                Some(jumps) => jumps[i].clone(),
+                None => self
+                    .store
+                    .host_full(jid)
+                    .map_err(|e| format!("跳板: {}", e))?,
+            };
             let jhost = jump["host"].as_str().unwrap_or("").to_string();
             let target = if i + 1 < jump_ids.len() {
-                self.store
-                    .host_full(&jump_ids[i + 1])
-                    .map_err(|e| format!("跳板: {}", e))?
+                match resolved_jumps.as_ref() {
+                    Some(jumps) => jumps[i + 1].clone(),
+                    None => self
+                        .store
+                        .host_full(&jump_ids[i + 1])
+                        .map_err(|e| format!("跳板: {}", e))?,
+                }
             } else {
                 host_full.clone()
             };

@@ -12,6 +12,7 @@ export { MASKED_SECRET, secretMask, syncProtocolCards, toggleProtocolRows,
   setHostProtocol, setVncAuthMode, syncAuthSliderUI, setHostAuthMode, toggleAuthRows,
   getAllHostTags, renderHostTagChips, addHostTag, removeHostTag, renderTagMenu, toggleTagMenu,
   updateSessionLogHint, toggleHostSecret, onHostSecretInput, clearHostPrivateKey,
+  invalidateHostSecretReveal, resetHostModalSecrets, dismissHostModal,
   renderJumpChips, toggleJumpMenu,
 } from './hosts/modal-form.js';
 export { HOST_PROTOCOLS, normalizeProtocol } from './hosts/protocols.js';

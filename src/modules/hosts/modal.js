@@ -1,9 +1,8 @@
 // 主机编辑弹窗:打开/回填与一次性事件绑定。
-import { $, state, openModal } from '../core.js';
+import * as core from '../core.js';
 import { groupOf } from '../../shared/host-util.js';
-import { icon } from '../../shared/icons.js';
 import {
-  MASKED_SECRET, renderHostTagChips, renderJumpChips, secretMask,
+  dismissHostModal, initHostModalSecrets, renderHostTagChips, renderJumpChips,
   setHostProtocol, setVncAuthMode, syncAuthSliderUI, toggleAuthRows, toggleJumpMenu,
   toggleProtocolRows, toggleTagMenu, updateSessionLogHint,
 } from './modal-form.js';
@@ -13,21 +12,12 @@ import { fillRdpAdvanced } from './modal-save.js';
 import { syncHostAccordionBadges } from './modal-badges.js';
 import { hostForm } from './modal-state.js';
 
+const { $, state, openModal } = core;
+
 export function openHostModal(host) {
   state.pickedKey = null;
-  const pwHas = !!(host && host.hasPassword);
-  const pwLen = (host && host.passwordLen) || 8;
-  const pwMask = secretMask(pwLen);
-
-  const ppHas = !!(host && host.hasPassphrase);
-  const ppLen = (host && host.passphraseLen) || 8;
-  const ppMask = secretMask(ppLen);
-
-  hostForm.secrets = {
-    password: { has: pwHas, len: pwLen, mask: pwMask, plain: null, revealed: false },
-    passphrase: { has: ppHas, len: ppLen, mask: ppMask, plain: null, revealed: false },
-    clearPrivateKey: false,
-  };
+  $('#host-id').value = host?.id ? String(host.id) : '';
+  initHostModalSecrets(host);
 
   $('#host-modal-title').textContent = host ? '编辑主机' : '新建主机';
   const modeChip = $('#host-modal-mode-chip');
@@ -35,7 +25,6 @@ export function openHostModal(host) {
     modeChip.textContent = host ? '编辑中' : '';
     modeChip.classList.toggle('hidden', !host);
   }
-  $('#host-id').value = host ? host.id : '';
   $('#host-name').value = host ? host.name : '';
   $('#host-host').value = host ? host.host : '';
   // 协议与域:老配置没有 protocol 字段,按 SSH 兜底(config.rs 同样处理)
@@ -67,38 +56,6 @@ export function openHostModal(host) {
   syncAuthSliderUI(authMode);
   // 同步 VNC 认证滑块视觉(否则仅改 hidden select,重开时滑块停在旧态)
   setVncAuthMode(vncAuthVal);
-
-  // 密码初始化
-  const pwInput = $('#host-password');
-  const pwRevealBtn = $('#btn-reveal-host-password');
-  pwInput.type = 'password';
-  if (pwHas) {
-    pwInput.value = pwMask;
-    if (pwRevealBtn) {
-      pwRevealBtn.classList.remove('hidden');
-      pwRevealBtn.title = '显示密码';
-      pwRevealBtn.innerHTML = icon('eyeOff');
-    }
-  } else {
-    pwInput.value = '';
-    if (pwRevealBtn) pwRevealBtn.classList.add('hidden');
-  }
-
-  // 私钥口令初始化
-  const ppInput = $('#host-passphrase');
-  const ppRevealBtn = $('#btn-reveal-host-passphrase');
-  ppInput.type = 'password';
-  if (ppHas) {
-    ppInput.value = ppMask;
-    if (ppRevealBtn) {
-      ppRevealBtn.classList.remove('hidden');
-      ppRevealBtn.title = '显示口令';
-      ppRevealBtn.innerHTML = icon('eyeOff');
-    }
-  } else {
-    ppInput.value = '';
-    if (ppRevealBtn) ppRevealBtn.classList.add('hidden');
-  }
 
   // 私钥文件路径与清除按钮
   $('#key-path').textContent = host && host.keyPath ? host.keyPath : '未选择';
@@ -133,6 +90,7 @@ export function openHostModal(host) {
     if (box) box.open = false;
   }
   bindHostModalExtras();
+  core.setModalDismissHandler?.('#modal-host', dismissHostModal);
   clearHostFormErrors();
   toggleAuthRows();
   toggleProtocolRows();

@@ -32,23 +32,12 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
   let addedPane = false;
   if (!targetPaneId) {
     addedPane = true;
-    if (!tab.layout) {
-      targetPaneId = hub.newPaneId();
-      tab.layout = hub.leaf(targetPaneId);
-      tab.panes.set(targetPaneId, { id: targetPaneId, el: hub.makePaneEl(targetPaneId, tab.id), sessionId: null });
-    } else {
-      const anchor = tab.activePaneId || state.sessions.get(tab.sessionId)?.paneId || hub.firstLeafPaneId(tab.layout);
-      const path = hub.findLeafPath(tab.layout, anchor) || [];
-      targetPaneId = hub.newPaneId();
-      const split = (node) => ({ type: 'h', ratio: 0.5, a: node, b: hub.leaf(targetPaneId) });
-      if (!path.length) tab.layout = split(tab.layout);
-      else {
-        const parent = hub.nodeAt(tab.layout, path.slice(0, -1));
-        const key = path.at(-1);
-        parent[key] = split(parent[key]);
-      }
-      tab.panes.set(targetPaneId, { id: targetPaneId, el: hub.makePaneEl(targetPaneId, tab.id), sessionId: null });
-    }
+    const anchor = tab.layout
+      ? (tab.activePaneId || state.sessions.get(tab.sessionId)?.paneId || hub.firstLeafPaneId(tab.layout))
+      : null;
+    targetPaneId = hub.newPaneId();
+    tab.layout = hub.insertPaneIntoLayout(tab.layout, targetPaneId, { anchorPaneId: anchor, ratio: 0.5 });
+    tab.panes.set(targetPaneId, { id: targetPaneId, el: hub.makePaneEl(targetPaneId, tab.id), sessionId: null });
   }
   tab.panes.get(targetPaneId).sessionId = sessionId;
   // 标签从纯文件分屏恢复出终端窗格:收起文件工具栏的「打开终端」入口。

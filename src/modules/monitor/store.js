@@ -1,5 +1,6 @@
 // 监控数据层:三层时序桶、多主机聚合、告警点轻量聚合。
 import { state } from '../core.js';
+import { canAcceptSessionMetrics } from '../../shared/session-metrics.js';
 
 /* ---------------- 多主机监控:L1 总览 / L2 单机详情 ---------------- */
 
@@ -270,23 +271,7 @@ function appendToSeries(series, sample, spec) {
 // 按对象身份去重,避免同一个采样在曲线上画成两个点。
 const lastRecordedMetric = new Map();
 
-/// 判定一条 ssh:metrics 是否归属当前存活且同代的会话:
-/// - 会话不存在(已关闭)或已手动断开 → 拒绝;
-/// - 事件带 connectionEpoch 且与会话当前 connectionEpoch 不一致 → 拒绝(同 ID 重连旧代迟到事件);
-/// - 会话已断开/报错/退出 → 拒绝;
-/// - 连接中(connecting)仅放行携带当前精确 connectionEpoch 的首帧(防新代首帧早于 ssh:status 到达被误丢)。
-export function canAcceptSessionMetrics(session, m) {
-  if (!session || !m || session.manualDisconnect) return false;
-  const expectedEpoch = session.connectionEpoch;
-  const hasEventEpoch = m.connectionEpoch != null;
-  if (hasEventEpoch && expectedEpoch != null && m.connectionEpoch !== expectedEpoch) return false;
-  if (session.status == null) return true;
-  if (session.status === 'connected') return true;
-  return session.status === 'connecting'
-    && hasEventEpoch
-    && expectedEpoch != null
-    && m.connectionEpoch === expectedEpoch;
-}
+export { canAcceptSessionMetrics };
 
 /// 把一次采样并入该主机(hostKey)的三层时序(所有会话都要记,不只活动会话)。
 /// 判重前移至归一化/分配之前:重复对象零 slice、零新数组;新采样原地写规范桶。

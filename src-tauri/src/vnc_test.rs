@@ -265,47 +265,45 @@ enum ClientMsg {
     CutText(String),
 }
 
-/// 读取客户端下一条消息，跳过周期性 FramebufferUpdateRequest。
+/// 读取客户端下一条消息（周期性 `FramebufferUpdateRequest` 返回为 `ClientMsg::Refresh`，由调用方按需跳过）。
 async fn read_client_msg<S>(io: &mut S) -> ClientMsg
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    loop {
-        let mut kind = [0u8; 1];
-        io.read_exact(&mut kind).await.unwrap();
-        match kind[0] {
-            3 => {
-                let mut rest = [0u8; 9];
-                io.read_exact(&mut rest).await.unwrap();
-                return ClientMsg::Refresh;
-            }
-            4 => {
-                let mut rest = [0u8; 7];
-                io.read_exact(&mut rest).await.unwrap();
-                // rest 布局：down(1) padding(2) keysym(4)
-                let down = rest[0] != 0;
-                let keysym = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
-                return ClientMsg::Key { keysym, down };
-            }
-            5 => {
-                let mut rest = [0u8; 5];
-                io.read_exact(&mut rest).await.unwrap();
-                return ClientMsg::Pointer {
-                    mask: rest[0],
-                    x: u16::from_be_bytes([rest[1], rest[2]]),
-                    y: u16::from_be_bytes([rest[3], rest[4]]),
-                };
-            }
-            6 => {
-                let mut rest = [0u8; 7];
-                io.read_exact(&mut rest).await.unwrap();
-                let len = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]) as usize;
-                let mut text = vec![0u8; len];
-                io.read_exact(&mut text).await.unwrap();
-                return ClientMsg::CutText(String::from_utf8(text).unwrap());
-            }
-            other => panic!("意外的客户端消息类型: {other}"),
+    let mut kind = [0u8; 1];
+    io.read_exact(&mut kind).await.unwrap();
+    match kind[0] {
+        3 => {
+            let mut rest = [0u8; 9];
+            io.read_exact(&mut rest).await.unwrap();
+            ClientMsg::Refresh
         }
+        4 => {
+            let mut rest = [0u8; 7];
+            io.read_exact(&mut rest).await.unwrap();
+            // rest 布局：down(1) padding(2) keysym(4)
+            let down = rest[0] != 0;
+            let keysym = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
+            ClientMsg::Key { keysym, down }
+        }
+        5 => {
+            let mut rest = [0u8; 5];
+            io.read_exact(&mut rest).await.unwrap();
+            ClientMsg::Pointer {
+                mask: rest[0],
+                x: u16::from_be_bytes([rest[1], rest[2]]),
+                y: u16::from_be_bytes([rest[3], rest[4]]),
+            }
+        }
+        6 => {
+            let mut rest = [0u8; 7];
+            io.read_exact(&mut rest).await.unwrap();
+            let len = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]) as usize;
+            let mut text = vec![0u8; len];
+            io.read_exact(&mut text).await.unwrap();
+            ClientMsg::CutText(String::from_utf8(text).unwrap())
+        }
+        other => panic!("意外的客户端消息类型: {other}"),
     }
 }
 

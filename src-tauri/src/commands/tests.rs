@@ -7,7 +7,10 @@ use super::logs::{
 use super::remote_desktop::build_frame_channel;
 use super::sftp::register_transfer_abort;
 use super::ssh::{
-    batch_output_result, batch_test_export_path, export_batch_results, wait_for_cancel,
+    batch_output_result, batch_output_result_with_limit, batch_per_host_output_limit,
+    batch_progress_summary, batch_test_export_path, export_batch_results, load_target_host,
+    run_batch_pool, snapshot_batch_targets, wait_for_cancel, BATCH_PROGRESS_PREVIEW_CHARS,
+    BATCH_TOTAL_OUTPUT_BUDGET_BYTES,
 };
 use super::*;
 use crate::session_log::LogEntry;
@@ -942,6 +945,916 @@ async fn forwards_ipc_preserves_explicit_nulls_legacy_autostart_and_mixed_state_
     assert_eq!(states["data"]["fw-active"]["running"], json!(true));
     assert_eq!(states["data"]["fw-active"]["port"], json!(18080));
     assert_eq!(states["data"]["fw-stopped"]["running"], json!(false));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- 批量 SSH 固定并发消费、输出预算、摘要事件、按需配置与取消延迟（审查后续优化 #2 / #12）----
+
+#[test]
+fn batch_output_budget_scales_with_target_count_and_preserves_small_batch_limit() {
+    for count in [1usize, 2, 5, 16] {
+        assert_eq!(
+            batch_per_host_output_limit(count),
+            1_048_576,
+            "16 台以内保持单机 1 MiB 上限: count={count}"
+        );
+    }
+    for count in [32usize, 100, 500, 2048, 20_000, 50_000] {
+        let per_host = batch_per_host_output_limit(count);
+        assert!(
+            per_host * count <= BATCH_TOTAL_OUTPUT_BUDGET_BYTES,
+            "大批量总输出预算不得超过 16 MiB: count={count}, per_host={per_host}"
+        );
+    }
+    assert_eq!(
+        batch_per_host_output_limit(20_000),
+        BATCH_TOTAL_OUTPUT_BUDGET_BYTES / 20_000
+    );
+    assert_eq!(
+        batch_per_host_output_limit(50_000),
+        BATCH_TOTAL_OUTPUT_BUDGET_BYTES / 50_000
+    );
+}
+
+#[tokio::test]
+async fn batch_output_budget_enforces_16_mib_hard_cap_for_invalid_utf8_and_20k_hosts() {
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. 16 台每台输出 1 MiB 无效 UTF-8（0xFF）：若按原始字节截断后再 lossy 解码，会膨胀到 48 MiB；
+    //    必须按解码后 UTF-8 字节硬封顶 <= 16 MiB 并每台标注 truncated=true。
+    let targets_16: Vec<super::ssh::BatchTarget> = (0..16)
+        .map(|index| super::ssh::BatchTarget {
+            index,
+            host_id: format!("inv-{index}"),
+            label: format!("root@10.0.0.{index}"),
+            projection: None,
+        })
+        .collect();
+    let limit_16 = batch_per_host_output_limit(targets_16.len());
+    assert_eq!(limit_16, 1_048_576);
+
+    let results_16 = run_batch_pool(
+        targets_16.clone(),
+        4,
+        "req-invalid-utf8".into(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+        limit_16,
+        |_| {},
+        |target, _cancelled, _notify, output_limit| async move {
+            let mut bounded = crate::ssh::BoundedOutput::new(output_limit);
+            bounded.push(&vec![0xFFu8; output_limit]);
+            let (text, truncated, original_bytes) = bounded.finish();
+            let mut out =
+                batch_output_result_with_limit(0, text, truncated, original_bytes, output_limit);
+            out["requestId"] = json!("req-invalid-utf8");
+            out["hostId"] = json!(target.host_id);
+            out["host"] = json!(target.label);
+            out["ms"] = json!(1);
+            out
+        },
+    )
+    .await;
+
+    assert_eq!(results_16.len(), 16);
+    let mut total_decoded_16 = 0usize;
+    for row in &results_16 {
+        let output = row["output"].as_str().unwrap();
+        assert!(
+            output.len() <= limit_16,
+            "单机解码后字节超限: {} > {}",
+            output.len(),
+            limit_16
+        );
+        assert_eq!(row["retainedBytes"], json!(output.len()));
+        assert_eq!(
+            row["truncated"],
+            json!(true),
+            "UTF-8 膨胀截断必须标 truncated"
+        );
+        assert_eq!(row["originalBytes"], json!(limit_16));
+        total_decoded_16 += output.len();
+    }
+    assert!(
+        total_decoded_16 <= BATCH_TOTAL_OUTPUT_BUDGET_BYTES,
+        "16 台无效 UTF-8 总保留解码字节超 16 MiB: {total_decoded_16}"
+    );
+
+    // 兜底验证：即便单机执行体绕过 BoundedOutput 直接返回超额解码字符串，pool 仍按解码字节硬封顶 <= 16 MiB
+    let results_16_raw = run_batch_pool(
+        targets_16,
+        4,
+        "req-invalid-raw".into(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+        limit_16,
+        |_| {},
+        |target, _cancelled, _notify, output_limit| async move {
+            let expanded = "\u{FFFD}".repeat(output_limit); // 3 MiB decoded
+            json!({
+                "requestId": "req-invalid-raw",
+                "hostId": target.host_id,
+                "host": target.label,
+                "ms": 1,
+                "ok": true,
+                "code": 0,
+                "output": expanded,
+                "retainedChars": output_limit,
+                "originalBytes": output_limit,
+                "outputLimitBytes": output_limit,
+                "truncated": false,
+                "cancelled": false,
+                "error": null,
+            })
+        },
+    )
+    .await;
+    let total_raw: usize = results_16_raw
+        .iter()
+        .map(|row| {
+            assert_eq!(row["truncated"], json!(true));
+            row["output"].as_str().unwrap().len()
+        })
+        .sum();
+    assert!(
+        total_raw <= BATCH_TOTAL_OUTPUT_BUDGET_BYTES,
+        "pool 兜底总解码字节超 16 MiB: {total_raw}"
+    );
+
+    // 2. 2 万台每台产生 2 KiB 输出：不得被 1 KiB 下限绕过（20000 * 1024 = 20 MiB > 16 MiB）
+    const HOST_COUNT_20K: usize = 20_000;
+    let targets_20k: Vec<super::ssh::BatchTarget> = (0..HOST_COUNT_20K)
+        .map(|index| super::ssh::BatchTarget {
+            index,
+            host_id: format!("m-{index}"),
+            label: format!("root@10.2.{}.{}", index / 256, index % 256),
+            projection: None,
+        })
+        .collect();
+    let limit_20k = batch_per_host_output_limit(targets_20k.len());
+    assert_eq!(limit_20k, BATCH_TOTAL_OUTPUT_BUDGET_BYTES / HOST_COUNT_20K);
+    assert!(limit_20k < 1024);
+
+    let progress_count = Arc::new(AtomicUsize::new(0));
+    let progress_sink = progress_count.clone();
+    let results_20k = run_batch_pool(
+        targets_20k,
+        10,
+        "req-20k".into(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+        limit_20k,
+        move |_| {
+            progress_sink.fetch_add(1, Ordering::Relaxed);
+        },
+        |target, _cancelled, _notify, output_limit| async move {
+            let mut bounded = crate::ssh::BoundedOutput::new(output_limit);
+            bounded.push(&[b'X'; 2048]);
+            let (text, truncated, original_bytes) = bounded.finish();
+            let mut out =
+                batch_output_result_with_limit(0, text, truncated, original_bytes, output_limit);
+            out["requestId"] = json!("req-20k");
+            out["hostId"] = json!(target.host_id);
+            out["host"] = json!(target.label);
+            out["ms"] = json!(1);
+            out
+        },
+    )
+    .await;
+
+    assert_eq!(results_20k.len(), HOST_COUNT_20K);
+    assert_eq!(progress_count.load(Ordering::Relaxed), HOST_COUNT_20K);
+    let mut total_decoded_20k = 0usize;
+    for row in &results_20k {
+        let output = row["output"].as_str().unwrap();
+        assert!(output.len() <= limit_20k);
+        assert_eq!(row["truncated"], json!(true));
+        assert_eq!(row["originalBytes"], json!(2048));
+        total_decoded_20k += output.len();
+    }
+    assert!(
+        total_decoded_20k <= BATCH_TOTAL_OUTPUT_BUDGET_BYTES,
+        "2 万台总保留解码字节超 16 MiB: {total_decoded_20k}"
+    );
+}
+
+#[test]
+fn batch_progress_summary_strips_full_output_and_preserves_utf8_preview() {
+    let huge = "中🙂".repeat(50_000);
+    let mut full = batch_output_result_with_limit(0, huge.clone(), true, 900_000, 167_772);
+    full["requestId"] = json!("req-sum");
+    full["hostId"] = json!("h1");
+    full["host"] = json!("root@10.0.0.1");
+    full["ms"] = json!(42);
+
+    let summary = batch_progress_summary(&full);
+    assert!(
+        summary.get("output").is_none(),
+        "batch:progress 摘要不得携带完整 output: {summary}"
+    );
+    assert_eq!(summary["summaryOnly"], json!(true));
+    assert_eq!(summary["previewTruncated"], json!(true));
+    assert_eq!(
+        summary["outputPreview"].as_str().unwrap().chars().count(),
+        BATCH_PROGRESS_PREVIEW_CHARS
+    );
+    assert_eq!(summary["requestId"], json!("req-sum"));
+    assert_eq!(summary["hostId"], json!("h1"));
+    assert_eq!(summary["host"], json!("root@10.0.0.1"));
+    assert_eq!(summary["ms"], json!(42));
+    assert_eq!(summary["retainedChars"], json!(full["retainedChars"]));
+    assert!(
+        full["output"].as_str().unwrap().len() <= 167_772,
+        "超过 output_limit_bytes 的解码文本必须被裁剪到上限内"
+    );
+    assert_eq!(
+        summary["retainedBytes"],
+        json!(full["output"].as_str().unwrap().len())
+    );
+    assert_eq!(summary["originalBytes"], json!(900_000));
+    assert_eq!(summary["outputLimitBytes"], json!(167_772));
+    assert_eq!(summary["truncated"], json!(true));
+
+    // 短输出不标 previewTruncated
+    let mut short = batch_output_result(0, "ok\n".into(), false, 3);
+    short["requestId"] = json!("req-sum");
+    short["hostId"] = json!("h2");
+    short["host"] = json!("root@10.0.0.2");
+    short["ms"] = json!(5);
+    let short_summary = batch_progress_summary(&short);
+    assert!(short_summary.get("output").is_none());
+    assert_eq!(short_summary["summaryOnly"], json!(true));
+    assert_eq!(short_summary["previewTruncated"], json!(false));
+    assert_eq!(short_summary["outputPreview"], json!("ok\n"));
+}
+
+#[tokio::test]
+async fn batch_pool_uses_fixed_concurrency_preserves_order_and_emits_summary_only() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!("nb-batch-pool-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+    let mut host_ids = Vec::new();
+    for i in 0..48 {
+        let saved = state
+            .store
+            .save_host(&json!({
+                "name": format!("n-{i}"),
+                "host": format!("10.0.0.{i}"),
+                "port": 22,
+                "username": "ops",
+            }))
+            .unwrap();
+        host_ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+
+    let targets = snapshot_batch_targets(&state.store, &host_ids);
+    let limit = batch_per_host_output_limit(targets.len());
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let progress_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let progress_sink = progress_events.clone();
+    let active_w = active.clone();
+    let peak_w = peak.clone();
+
+    let results = run_batch_pool(
+        targets,
+        4,
+        "req-pool".into(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+        limit,
+        move |summary| {
+            progress_sink.lock().unwrap().push(summary);
+        },
+        move |target, _cancelled, _notify, output_limit| {
+            let active = active_w.clone();
+            let peak = peak_w.clone();
+            async move {
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+                let body = format!("{}:{}", target.host_id, "A".repeat(2048));
+                let mut out = batch_output_result_with_limit(
+                    0,
+                    body.clone(),
+                    false,
+                    body.len(),
+                    output_limit,
+                );
+                out["requestId"] = json!("req-pool");
+                out["hostId"] = json!(target.host_id);
+                out["host"] = json!(target.label);
+                out["ms"] = json!(5);
+                out
+            }
+        },
+    )
+    .await;
+
+    let observed_peak = peak.load(Ordering::Acquire);
+    assert!(
+        (2..=4).contains(&observed_peak),
+        "固定并发度应受 maxParallel=4 约束且真实并发: peak={observed_peak}"
+    );
+    assert_eq!(results.len(), 48);
+    for (i, row) in results.iter().enumerate() {
+        assert_eq!(row["hostId"], json!(host_ids[i]), "最终结果必须保序");
+        assert_eq!(row["host"], json!(format!("ops@10.0.0.{i}")));
+        assert!(row.get("summaryOnly").is_none(), "最终结果是权威完整体");
+        assert!(row["output"].as_str().unwrap().len() > 2048);
+    }
+
+    let summaries = progress_events.lock().unwrap();
+    assert_eq!(summaries.len(), 48);
+    for ev in summaries.iter() {
+        assert_eq!(ev["summaryOnly"], json!(true));
+        assert_eq!(ev["previewTruncated"], json!(true));
+        assert!(ev.get("output").is_none());
+        assert_eq!(
+            ev["outputPreview"].as_str().unwrap().chars().count(),
+            BATCH_PROGRESS_PREVIEW_CHARS
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn batch_pool_cancellation_is_prompt_and_skips_unstarted_targets() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!("nb-batch-cancel-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+    let mut host_ids = Vec::new();
+    for i in 0..120 {
+        let saved = state
+            .store
+            .save_host(&json!({
+                "name": format!("c-{i}"),
+                "host": format!("10.1.0.{}", i % 250),
+                "port": 22,
+                "username": "admin",
+            }))
+            .unwrap();
+        host_ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+
+    let targets = snapshot_batch_targets(&state.store, &host_ids);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let started_count = Arc::new(AtomicUsize::new(0));
+    let all_workers_busy = Arc::new(tokio::sync::Notify::new());
+    let summaries = Arc::new(Mutex::new(Vec::<Value>::new()));
+
+    let started_w = started_count.clone();
+    let busy_w = all_workers_busy.clone();
+    let summaries_sink = summaries.clone();
+    let limit = batch_per_host_output_limit(targets.len());
+
+    let pool_task = tokio::spawn(run_batch_pool(
+        targets,
+        3,
+        "req-cancel".into(),
+        cancelled.clone(),
+        cancel_notify.clone(),
+        limit,
+        move |summary| {
+            summaries_sink.lock().unwrap().push(summary);
+        },
+        move |target, cancelled, notify, output_limit| {
+            let started = started_w.clone();
+            let busy = busy_w.clone();
+            async move {
+                if started.fetch_add(1, Ordering::AcqRel) + 1 >= 3 {
+                    busy.notify_waiters();
+                }
+                while !cancelled.load(Ordering::Acquire) {
+                    notify.notified().await;
+                }
+                json!({
+                    "requestId": "req-cancel",
+                    "hostId": target.host_id,
+                    "host": target.label,
+                    "ms": 1,
+                    "ok": false,
+                    "code": null,
+                    "output": "",
+                    "retainedChars": 0,
+                    "originalBytes": null,
+                    "outputLimitBytes": output_limit,
+                    "truncated": false,
+                    "cancelled": true,
+                    "error": "已取消",
+                })
+            }
+        },
+    ));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        all_workers_busy.notified(),
+    )
+    .await
+    .expect("3 个 worker 应迅速启动");
+
+    let cancel_started = std::time::Instant::now();
+    cancelled.store(true, Ordering::Release);
+    cancel_notify.notify_waiters();
+    let results = tokio::time::timeout(std::time::Duration::from_secs(2), pool_task)
+        .await
+        .expect("取消后必须迅速收敛")
+        .unwrap();
+    let cancel_elapsed = cancel_started.elapsed();
+
+    assert!(
+        cancel_elapsed < std::time::Duration::from_millis(250),
+        "取消延迟过高: {cancel_elapsed:?}"
+    );
+    let started = started_count.load(Ordering::Acquire);
+    assert!(
+        started <= 3,
+        "未启动目标不得进入执行或按需解密: started={started}"
+    );
+    assert_eq!(results.len(), 120);
+    for (i, row) in results.iter().enumerate() {
+        assert_eq!(row["hostId"], json!(host_ids[i]));
+        assert_eq!(row["host"], json!(format!("admin@10.1.0.{}", i % 250)));
+        assert_eq!(row["cancelled"], json!(true));
+        assert_eq!(row["error"], json!("已取消"));
+    }
+    assert_eq!(summaries.lock().unwrap().len(), 120);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn batch_target_snapshot_loads_config_on_demand_and_detects_identity_drift() {
+    let dir = std::env::temp_dir().join(format!("nb-batch-id-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+
+    let h1 = state
+        .store
+        .save_host(&json!({
+            "name": "web-1", "host": "10.0.0.1", "port": 22, "username": "u1", "password": "pw1"
+        }))
+        .unwrap();
+    let h2 = state
+        .store
+        .save_host(&json!({
+            "name": "web-2", "host": "10.0.0.2", "port": 22, "username": "u2", "password": "pw2"
+        }))
+        .unwrap();
+    let h3 = state
+        .store
+        .save_host(&json!({
+            "name": "web-3", "host": "10.0.0.3", "port": 2222, "username": "u3", "password": "pw3"
+        }))
+        .unwrap();
+
+    let id1 = h1["id"].as_str().unwrap().to_string();
+    let id2 = h2["id"].as_str().unwrap().to_string();
+    let id3 = h3["id"].as_str().unwrap().to_string();
+    let targets = snapshot_batch_targets(
+        &state.store,
+        &[id1.clone(), id2.clone(), id3.clone(), "missing-id".into()],
+    );
+    assert_eq!(targets[0].label, "u1@10.0.0.1");
+    assert_eq!(targets[1].label, "u2@10.0.0.2");
+    assert_eq!(targets[2].label, "u3@10.0.0.3");
+    assert_eq!(targets[3].label, "missing-id");
+
+    // 仅改非身份展示名（h1）仍放行；改地址（h2）必须拒绝防误打错主机；删除（h3）保留快照标签但报不存在。
+    state
+        .store
+        .save_host(&json!({
+            "id": id1, "name": "web-1-renamed", "host": "10.0.0.1", "port": 22, "username": "u1"
+        }))
+        .unwrap();
+    state
+        .store
+        .save_host(&json!({
+            "id": id2, "name": "web-2", "host": "10.0.0.99", "port": 22, "username": "u2"
+        }))
+        .unwrap();
+    state.store.delete_host(&id3).unwrap();
+
+    let loaded1 = load_target_host(&state.store, &targets[0]).expect("未改连接身份应按需读取成功");
+    assert_eq!(loaded1.host["password"], json!("pw1"));
+    assert!(loaded1.jumps.is_empty());
+
+    let err2 = load_target_host(&state.store, &targets[1]).unwrap_err();
+    assert!(err2.contains("配置已变更"), "身份漂移应拒绝执行: {err2}");
+
+    let err3 = load_target_host(&state.store, &targets[2]).unwrap_err();
+    assert!(err3.contains("主机不存在"), "已删除目标应报不存在: {err3}");
+    assert_eq!(targets[2].label, "u3@10.0.0.3", "快照展示身份保持不变");
+
+    let err4 = load_target_host(&state.store, &targets[3]).unwrap_err();
+    assert!(err4.contains("主机不存在"), "不存在目标应报不存在: {err4}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn batch_jump_chain_freezes_all_hops_rejects_drift_and_avoids_connect_time_reread() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!("nb-batch-jump-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::for_test(dir.clone());
+
+    // 启动两个本地监听端口：frozen_listener 代表批量启动时冻结的跳板，drifted_listener 代表后续被篡改的跳板。
+    let frozen_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let frozen_port = frozen_listener.local_addr().unwrap().port();
+    let drifted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drifted_port = drifted_listener.local_addr().unwrap().port();
+
+    let frozen_hits = Arc::new(AtomicUsize::new(0));
+    let drifted_hits = Arc::new(AtomicUsize::new(0));
+    let fh = frozen_hits.clone();
+    let frozen_accept = tokio::spawn(async move {
+        while let Ok((sock, _)) = frozen_listener.accept().await {
+            fh.fetch_add(1, Ordering::SeqCst);
+            drop(sock); // 立即断开，让 connect_one 快速失败返回
+        }
+    });
+    let dh = drifted_hits.clone();
+    let drifted_accept = tokio::spawn(async move {
+        while let Ok((sock, _)) = drifted_listener.accept().await {
+            dh.fetch_add(1, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+
+    let j1 = state
+        .store
+        .save_host(&json!({
+            "name": "bastion-a",
+            "host": "127.0.0.1",
+            "port": frozen_port,
+            "username": "jump1",
+            "password": "jpw1",
+        }))
+        .unwrap();
+    let j2 = state
+        .store
+        .save_host(&json!({
+            "name": "bastion-b",
+            "host": "10.10.0.2",
+            "port": 2202,
+            "username": "jump2",
+            "password": "jpw2",
+        }))
+        .unwrap();
+    let j3 = state
+        .store
+        .save_host(&json!({
+            "name": "bastion-c",
+            "host": "10.10.0.3",
+            "port": 2203,
+            "username": "jump3",
+            "password": "jpw3",
+        }))
+        .unwrap();
+    let j1_id = j1["id"].as_str().unwrap().to_string();
+    let j2_id = j2["id"].as_str().unwrap().to_string();
+    let j3_id = j3["id"].as_str().unwrap().to_string();
+
+    // 目标私网 IP 相同，经两跳跳板链访问
+    let target = state
+        .store
+        .save_host(&json!({
+            "name": "priv-app",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "app",
+            "password": "tpw",
+            "jumpIds": [j1_id, j2_id],
+        }))
+        .unwrap();
+    let target_id = target["id"].as_str().unwrap().to_string();
+
+    // 1. 投影冻结整条跳板链（只投影选中目标及跳板字段）
+    let snapshot = snapshot_batch_targets(&state.store, &[target_id.clone()]);
+    let proj = snapshot[0].projection.as_ref().expect("应成功投影目标");
+    assert_eq!(proj.jump_chain.len(), 2);
+    assert_eq!(proj.jump_chain[0].host_id, j1_id);
+    assert_eq!(
+        proj.jump_chain[0].identity.as_ref().unwrap().port,
+        i64::from(frozen_port)
+    );
+    assert_eq!(proj.jump_chain[1].host_id, j2_id);
+    assert_eq!(
+        proj.jump_chain[1].identity.as_ref().unwrap().host,
+        "10.10.0.2"
+    );
+
+    // 2. 仅改跳板展示名不改变身份：仍允许按需加载并解密目标与两跳跳板
+    state
+        .store
+        .save_host(&json!({
+            "id": j2_id,
+            "name": "bastion-b-renamed",
+            "host": "10.10.0.2",
+            "port": 2202,
+            "username": "jump2",
+        }))
+        .unwrap();
+    let loaded_ok = load_target_host(&state.store, &snapshot[0]).expect("仅重命名跳板应放行");
+    assert_eq!(loaded_ok.host["password"], json!("tpw"));
+    assert_eq!(loaded_ok.jumps.len(), 2);
+    assert_eq!(loaded_ok.jumps[0]["password"], json!("jpw1"));
+    assert_eq!(loaded_ok.jumps[1]["password"], json!("jpw2"));
+
+    // 3. 排队期间修改跳板链第 2 跳身份（地址/端口/用户任一变更）：目标自身私网 IP 未变也必须拒绝
+    state
+        .store
+        .save_host(&json!({
+            "id": j2_id,
+            "name": "bastion-b-renamed",
+            "host": "10.20.0.2",
+            "port": 2202,
+            "username": "jump2",
+        }))
+        .unwrap();
+    let err_hop2 = load_target_host(&state.store, &snapshot[0]).unwrap_err();
+    assert!(
+        err_hop2.contains("配置已变更"),
+        "跳板链任意一环漂移必须拒绝: {err_hop2}"
+    );
+    // 恢复 j2 后改用户名/端口同样拒绝
+    state
+        .store
+        .save_host(&json!({
+            "id": j2_id,
+            "name": "bastion-b-renamed",
+            "host": "10.10.0.2",
+            "port": 2202,
+            "username": "other-user",
+        }))
+        .unwrap();
+    assert!(load_target_host(&state.store, &snapshot[0])
+        .unwrap_err()
+        .contains("配置已变更"));
+    state
+        .store
+        .save_host(&json!({
+            "id": j2_id,
+            "name": "bastion-b-renamed",
+            "host": "10.10.0.2",
+            "port": 2202,
+            "username": "jump2",
+        }))
+        .unwrap();
+
+    // 4. 排队期间修改目标的 jumpIds（重排 / 替换 / 清空）：必须拒绝
+    state
+        .store
+        .save_host(&json!({
+            "id": target_id,
+            "name": "priv-app",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "app",
+            "jumpIds": [j2_id, j1_id],
+        }))
+        .unwrap();
+    assert!(load_target_host(&state.store, &snapshot[0])
+        .unwrap_err()
+        .contains("配置已变更"));
+    state
+        .store
+        .save_host(&json!({
+            "id": target_id,
+            "name": "priv-app",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "app",
+            "jumpIds": [j1_id, j3_id],
+        }))
+        .unwrap();
+    assert!(load_target_host(&state.store, &snapshot[0])
+        .unwrap_err()
+        .contains("配置已变更"));
+    state
+        .store
+        .save_host(&json!({
+            "id": target_id,
+            "name": "priv-app",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "app",
+            "jumpIds": [],
+        }))
+        .unwrap();
+    assert!(load_target_host(&state.store, &snapshot[0])
+        .unwrap_err()
+        .contains("配置已变更"));
+
+    // 恢复目标 jumpIds=[j1_id, j2_id]
+    state
+        .store
+        .save_host(&json!({
+            "id": target_id,
+            "name": "priv-app",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "app",
+            "jumpIds": [j1_id, j2_id],
+        }))
+        .unwrap();
+
+    // 5. 检查 ssh/connect.rs:448 的真正取值时机：
+    //    在 load_target_host 读取并核验完后、真正 connect_with_jumps 之前篡改 store 里的 j1 端口，
+    //    connect_with_jumps 必须使用冻结的跳板（连 frozen_port），绝不再从 store 重读漂移后的 drifted_port。
+    let loaded_before_drift = load_target_host(&state.store, &snapshot[0]).unwrap();
+    state
+        .store
+        .save_host(&json!({
+            "id": j1_id,
+            "name": "bastion-a",
+            "host": "127.0.0.1",
+            "port": drifted_port,
+            "username": "jump1",
+        }))
+        .unwrap();
+    // 若此时再次按需读取，必须拒绝漂移
+    assert!(load_target_host(&state.store, &snapshot[0])
+        .unwrap_err()
+        .contains("配置已变更"));
+
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+        .handle()
+        .clone();
+    let _ = state
+        .ssh
+        .connect_with_jumps(
+            app.clone(),
+            loaded_before_drift.host.clone(),
+            loaded_before_drift.jumps.clone(),
+            "batch-freeze-connect".into(),
+        )
+        .await;
+    // 稍微让 accept 任务记账
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        frozen_hits.load(Ordering::SeqCst) >= 1,
+        "connect_with_jumps 必须连接已核验冻结的跳板端口"
+    );
+    assert_eq!(
+        drifted_hits.load(Ordering::SeqCst),
+        0,
+        "connect_with_jumps 绝不得在 connect.rs 重读 store 中被篡改的跳板端口"
+    );
+
+    // 6. connect_with_jumps 对与 host.jumpIds 不匹配的跳板快照直接拒绝
+    let mismatch_err = state
+        .ssh
+        .connect_with_jumps(
+            app,
+            loaded_before_drift.host,
+            vec![],
+            "batch-freeze-mismatch".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        mismatch_err.contains("跳板链快照不一致"),
+        "不匹配的跳板链快照必须被拒绝: {mismatch_err}"
+    );
+
+    frozen_accept.abort();
+    drifted_accept.abort();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn batch_exec_ipc_emits_summaries_and_cancels_promptly() {
+    use tauri::Listener;
+
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+        .handle()
+        .clone();
+    let dir = std::env::temp_dir().join(format!("nb-batch-ipc-{}", uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = Arc::new(AppState::for_test(dir.clone()));
+
+    // 启动一个 accept 后静默挂起的本地监听端口，模拟慢建连以验证真实 IPC 取消延迟与摘要事件。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+
+    let mut host_ids = Vec::new();
+    for i in 0..24 {
+        let saved = state
+            .store
+            .save_host(&json!({
+                "name": format!("slow-{i}"),
+                "host": "127.0.0.1",
+                "port": blackhole_port,
+                "username": "root",
+                "password": "secret",
+            }))
+            .unwrap();
+        host_ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    app.listen("batch__progress", move |ev| {
+        if let Ok(v) = serde_json::from_str::<Value>(ev.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+
+    let exec_app = app.clone();
+    let exec_state = state.clone();
+    let exec_ids = host_ids.clone();
+    let exec_task = tokio::spawn(async move {
+        nebula_invoke_generic(
+            exec_app,
+            &exec_state,
+            "batch:exec".into(),
+            json!({
+                "requestId": "req-ipc-cancel",
+                "hostIds": exec_ids,
+                "command": "uname -a",
+                "timeoutMs": 30000,
+                "maxParallel": 2,
+            }),
+        )
+        .await
+    });
+
+    // 等 batch:exec 完成注册后再通过真实 batch:cancel IPC 取消。
+    for _ in 0..100 {
+        if state
+            .batch_aborts
+            .lock()
+            .unwrap()
+            .contains_key("req-ipc-cancel")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let cancel_started = std::time::Instant::now();
+    let cancel_res = nebula_invoke_generic(
+        app.clone(),
+        &state,
+        "batch:cancel".into(),
+        json!({ "requestId": "req-ipc-cancel" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancel_res["ok"], json!(true));
+
+    let exec_res = tokio::time::timeout(std::time::Duration::from_secs(3), exec_task)
+        .await
+        .expect("batch:cancel 后 batch:exec 必须快速返回")
+        .unwrap()
+        .unwrap();
+    let cancel_elapsed = cancel_started.elapsed();
+    accept_task.abort();
+
+    assert!(
+        cancel_elapsed < std::time::Duration::from_secs(1),
+        "IPC 取消收敛过慢: {cancel_elapsed:?}"
+    );
+    assert_eq!(exec_res["ok"], json!(true));
+    let rows = exec_res["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 24);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["hostId"], json!(host_ids[i]));
+        assert_eq!(row["host"], json!("root@127.0.0.1"));
+        assert_eq!(row["cancelled"], json!(true));
+        assert_eq!(
+            row["outputLimitBytes"],
+            json!(batch_per_host_output_limit(24))
+        );
+    }
+
+    let progress = events.lock().unwrap();
+    assert_eq!(progress.len(), 24);
+    for ev in progress.iter() {
+        assert_eq!(ev["summaryOnly"], json!(true));
+        assert!(ev.get("output").is_none());
+        assert_eq!(ev["cancelled"], json!(true));
+    }
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -103,13 +103,14 @@ async fn cancellation_polling_keeps_one_future_alive() {
 async fn trickling_stream_is_not_cut_by_the_total_elapsed_time() {
     // 空闲超时不是整请求上限:每 200ms 吐一帧、总共 1.2s(远大于 500ms 空闲阈值),
     // 只要间隔不超过阈值就必须正常收尾。
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let _ = socket.read(&mut request).await;
+        if read_http_request(&mut socket).await.is_err() {
+            return;
+        }
         socket
             .write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -201,13 +202,11 @@ fn idle_timeout_reads_saved_settings_and_never_the_draft_override() {
 #[tokio::test]
 async fn silent_upstream_uses_the_configured_timeout_not_a_constant() {
     // 服务端接住连接后一个字节都不发:必须按传入的超时失败,而不是某个写死的常量。
-    use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let _ = socket.read(&mut request).await;
+        let _ = read_http_request(&mut socket).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
     let app = mock_app();
@@ -337,6 +336,131 @@ fn resolve_request_config_extracts_max_tokens_and_reasoning_params() {
     );
 }
 
+const MOCK_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MOCK_HTTP_MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+fn chunked_body_complete(body: &[u8]) -> Result<bool, String> {
+    let mut cursor = 0;
+    loop {
+        let Some(rel_end) = body[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(false);
+        };
+        let size_line = std::str::from_utf8(&body[cursor..cursor + rel_end])
+            .map_err(|e| format!("invalid chunk size line: {e}"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| format!("invalid chunk size {size_hex:?}: {e}"))?;
+        cursor += rel_end + 2;
+        if size == 0 {
+            let rest = &body[cursor..];
+            return Ok(rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n"));
+        }
+        let next = cursor
+            .checked_add(size)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        if body.len() < next {
+            return Ok(false);
+        }
+        if &body[cursor + size..next] != b"\r\n" {
+            return Err("missing CRLF after chunk data".to_string());
+        }
+        cursor = next;
+    }
+}
+
+/// 读取单条完整的 HTTP/1.1 请求（请求头 + 按 `Content-Length` / `chunked` 界定的请求体）。
+/// 正确处理 TCP 短读与提前 EOF，并以超时和字节上限避免无界等待。
+async fn read_http_request<S>(socket: &mut S) -> Result<Vec<u8>, String>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    read_http_request_with_timeout(socket, MOCK_HTTP_READ_TIMEOUT).await
+}
+
+async fn read_http_request_with_timeout<S>(
+    socket: &mut S,
+    timeout: Duration,
+) -> Result<Vec<u8>, String>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(timeout, async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut head_end: Option<usize> = None;
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+
+        loop {
+            let n = socket
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("read http request failed: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF after {} bytes before complete HTTP request",
+                    buf.len()
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > MOCK_HTTP_MAX_REQUEST_BYTES {
+                return Err(format!(
+                    "HTTP request exceeded {MOCK_HTTP_MAX_REQUEST_BYTES} bytes"
+                ));
+            }
+
+            let start = if let Some(start) = head_end {
+                start
+            } else {
+                let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            let cl = value
+                                .trim()
+                                .parse::<usize>()
+                                .map_err(|e| format!("invalid content-length: {e}"))?;
+                            if cl > MOCK_HTTP_MAX_REQUEST_BYTES {
+                                return Err(format!(
+                                    "HTTP Content-Length {cl} exceeded {MOCK_HTTP_MAX_REQUEST_BYTES} bytes"
+                                ));
+                            }
+                            content_length = Some(cl);
+                        } else if name.eq_ignore_ascii_case("transfer-encoding")
+                            && value.to_ascii_lowercase().contains("chunked")
+                        {
+                            chunked = true;
+                        }
+                    }
+                }
+                let start = pos + 4;
+                head_end = Some(start);
+                start
+            };
+
+            let body = &buf[start..];
+            let complete = if chunked {
+                chunked_body_complete(body)?
+            } else if let Some(cl) = content_length {
+                body.len() >= cl
+            } else {
+                true
+            };
+            if complete {
+                return Ok(buf);
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("timed out waiting for HTTP request after {timeout:?}"))?
+}
+
 fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
     tauri::test::mock_builder()
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -346,8 +470,65 @@ fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
 }
 
 #[tokio::test]
+async fn read_http_request_handles_short_reads_eof_and_timeout() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. 分片短读（头与体跨多次写入，且写端保持打开等待响应，不应阻塞到 EOF）
+    let (mut client, mut server) = tokio::io::duplex(256);
+    let writer = tokio::spawn(async move {
+        for part in [
+            &b"POST /v1/chat/completions HTTP/1.1\r\n"[..],
+            &b"Content-Length: 11\r\n\r\n"[..],
+            &b"{\"ok\":"[..],
+            &b"true}"[..],
+        ] {
+            client.write_all(part).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        client
+    });
+    let req = read_http_request(&mut server).await.unwrap();
+    assert!(req.ends_with(b"\r\n\r\n{\"ok\":true}"));
+    let _keep_open = writer.await.unwrap();
+
+    // 2. chunked 请求分片到达，收到终结块即返回
+    let (mut client, mut server) = tokio::io::duplex(256);
+    let writer = tokio::spawn(async move {
+        for part in [
+            &b"POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"5\r\nhe"[..],
+            &b"llo\r\n0\r\n\r\n"[..],
+        ] {
+            client.write_all(part).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        client
+    });
+    let req = read_http_request(&mut server).await.unwrap();
+    assert!(req.ends_with(b"5\r\nhello\r\n0\r\n\r\n"));
+    let _keep_open = writer.await.unwrap();
+
+    // 3. 对端提前 EOF（请求体未发齐）返回明确错误而非死循环
+    let (mut client, mut server) = tokio::io::duplex(256);
+    client
+        .write_all(b"POST /v1 HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
+        .await
+        .unwrap();
+    drop(client);
+    let err = read_http_request(&mut server).await.unwrap_err();
+    assert!(err.contains("EOF"), "{err}");
+
+    // 4. 对端静默不补齐数据时按上限超时，不引入无界等待
+    let (_client, mut server) = tokio::io::duplex(256);
+    let err = read_http_request_with_timeout(&mut server, Duration::from_millis(30))
+        .await
+        .unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+}
+
+#[tokio::test]
 async fn local_sse_preserves_split_utf8_usage_and_finish_events() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     for protocol in ["openai", "anthropic"] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -358,8 +539,7 @@ async fn local_sse_preserves_split_utf8_usage_and_finish_events() {
         };
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            socket.read(&mut request).await.unwrap();
+            read_http_request(&mut socket).await.unwrap();
             let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             socket.write_all(headers.as_bytes()).await.unwrap();
             let split = body.find('中').unwrap() + 1;
@@ -410,7 +590,7 @@ async fn reasoning_only_stream_emits_progress_and_thinking_not_idle_timeout() {
     // 回归:思考型模型纯推理期不产出正文,曾经一个事件都不转发,
     // 前端空闲计时误判超时并 abort(服务端侧表现为 HTTP 499)。
     // 现在思考增量走 ai:thinking、role/usage/finish 帧走 ai:progress。
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"我想想\"}}]}\n\n\
@@ -420,8 +600,7 @@ async fn reasoning_only_stream_emits_progress_and_thinking_not_idle_timeout() {
                 data: [DONE]\n\n";
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        socket.read(&mut request).await.unwrap();
+        read_http_request(&mut socket).await.unwrap();
         let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
         socket.write_all(headers.as_bytes()).await.unwrap();
         socket.write_all(body.as_bytes()).await.unwrap();
@@ -469,7 +648,7 @@ async fn reasoning_only_stream_emits_progress_and_thinking_not_idle_timeout() {
 
 #[tokio::test]
 async fn anthropic_thinking_blocks_forward_as_thinking_events() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let body = "data: {\"type\":\"content_block_delta\",\"delta\":{\"thinking\":\"推演中\"}}\n\n\
@@ -477,8 +656,7 @@ async fn anthropic_thinking_blocks_forward_as_thinking_events() {
                 data: {\"type\":\"message_stop\"}\n\n";
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        socket.read(&mut request).await.unwrap();
+        read_http_request(&mut socket).await.unwrap();
         let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
         socket.write_all(headers.as_bytes()).await.unwrap();
         socket.write_all(body.as_bytes()).await.unwrap();
@@ -525,11 +703,15 @@ async fn abort_before_headers_emits_done_without_waiting_for_server() {
     let server_flag = flag.clone();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        socket.read(&mut request).await.unwrap();
+        read_http_request(&mut socket).await.unwrap();
         server_flag.store(true, Ordering::Relaxed);
         // Keep socket open without headers until chat cancels it.
-        let _ = socket.read(&mut request).await;
+        let mut eof = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut eof))
+            .await
+            .expect("client should close socket after cancel")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
     });
     let app = mock_app();
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));

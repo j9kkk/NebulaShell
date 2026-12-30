@@ -80,7 +80,64 @@ fn cloud_match(hosts: &[Value], cloud: &Value) -> Result<Option<usize>, String> 
     }
 }
 
+fn host_error_label(input: &Value) -> String {
+    for key in ["name", "host"] {
+        if let Some(s) = input[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+    }
+    "未命名".to_string()
+}
+
 impl Store {
+    fn apply_host_to_candidate(
+        &self,
+        input: &Value,
+        cloud_accounts: Option<&Vec<Value>>,
+        candidate: &mut Vec<Value>,
+    ) -> Result<String, String> {
+        if !input.is_object() {
+            return Err("主机参数必须是对象".into());
+        }
+        let host_field = input["host"].as_str().unwrap_or("");
+        if host_field.trim().is_empty() {
+            return Err("主机地址不能为空".into());
+        }
+        // 若本次保存显式携带非空云账号引用，必须在事务内复核该账号仍存在于 cloudAccounts，
+        // 防止云账号刚被删除后旧发现列表把悬空 accountId 重新写回主机库。
+        if let Some(account_id) = input
+            .get("cloud")
+            .and_then(|c| c.get("accountId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let exists = cloud_accounts
+                .is_some_and(|list| list.iter().any(|a| a["id"].as_str() == Some(account_id)));
+            if !exists {
+                return Err("关联的云账号已删除，请刷新云主机列表".into());
+            }
+        }
+        let by_id = input["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| candidate.iter().position(|h| h["id"] == *id));
+        let idx = if by_id.is_some() {
+            by_id
+        } else {
+            cloud_match(candidate, &input["cloud"])?
+        };
+        // A cloud refresh owns IP/cloud metadata, not the user's login/preferences.
+        let preserve = idx.is_some() && by_id.is_none() && !input["cloud"].is_null();
+        let host = self.merge_host(input, idx.map(|i| &candidate[i]), preserve)?;
+        let id = host["id"].as_str().unwrap_or("").to_string();
+        match idx {
+            Some(i) => candidate[i] = host,
+            None => candidate.push(host),
+        }
+        Ok(id)
+    }
+
     /// 运行时解密后的主机完整对象(含 password/privateKey/passphrase 明文)
     pub fn host_full(&self, id: &str) -> Result<Value, String> {
         let data = self.data.lock().unwrap();
@@ -132,51 +189,62 @@ impl Store {
     /// 保存主机:敏感字段仅在显式提供非空值时更新(编辑留空保持不变,与 Electron 版一致)
     pub fn save_host(&self, input: &Value) -> Result<Value, String> {
         let host_field = input["host"].as_str().unwrap_or("");
-        if host_field.is_empty() {
+        if host_field.trim().is_empty() {
             return Err("主机地址不能为空".into());
         }
         let host_id = self.commit(|data| {
-            // 若本次保存显式携带非空云账号引用，必须在事务内复核该账号仍存在于 cloudAccounts，
-            // 防止云账号刚被删除后旧发现列表把悬空 accountId 重新写回主机库。
-            if let Some(account_id) = input
-                .get("cloud")
-                .and_then(|c| c.get("accountId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let exists = data["settings"]["cloudAccounts"]
-                    .as_array()
-                    .is_some_and(|list| list.iter().any(|a| a["id"].as_str() == Some(account_id)));
-                if !exists {
-                    return Err("关联的云账号已删除，请刷新云主机列表".into());
-                }
-            }
+            let cloud_accounts = data["settings"]["cloudAccounts"].as_array().cloned();
             let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
-            let by_id = input["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .and_then(|id| hosts.iter().position(|h| h["id"] == *id));
-            let idx = if by_id.is_some() {
-                by_id
-            } else {
-                cloud_match(hosts, &input["cloud"])?
-            };
-            // A cloud refresh owns IP/cloud metadata, not the user's login/preferences.
-            let preserve = idx.is_some() && by_id.is_none() && !input["cloud"].is_null();
-            let host = self.merge_host(input, idx.map(|i| &hosts[i]), preserve)?;
             let mut candidate = hosts.clone();
-            match idx {
-                Some(i) => candidate[i] = host.clone(),
-                None => candidate.push(host.clone()),
-            }
+            let id =
+                self.apply_host_to_candidate(input, cloud_accounts.as_ref(), &mut candidate)?;
             validate_jump_graph(&candidate)?;
-            let id = host["id"].as_str().unwrap_or("").to_string();
             *hosts = candidate;
             Ok((id, true))
         })?;
         self.public_host(&host_id)
             .ok_or_else(|| "保存后读取失败".into())
+    }
+
+    /// 批量保存主机:全部校验合并通过后一次加锁、一次原子落盘(100 台 = 1 次写盘而非 100 次)。
+    /// 任一台校验、云账号核验、云实例匹配、凭据加密、跳板图校验或写盘失败时整批回滚,不留半截提交。
+    pub fn save_hosts(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let saved_raw = self.commit(|data| {
+            let cloud_accounts = data["settings"]["cloudAccounts"].as_array().cloned();
+            let hosts = data["hosts"].as_array_mut().ok_or("主机列表损坏")?;
+            let mut candidate = hosts.clone();
+            let mut saved_ids = Vec::with_capacity(inputs.len());
+            for (i, input) in inputs.iter().enumerate() {
+                let id = self
+                    .apply_host_to_candidate(input, cloud_accounts.as_ref(), &mut candidate)
+                    .map_err(|e| {
+                        format!("第 {} 台主机（{}）：{}", i + 1, host_error_label(input), e)
+                    })?;
+                saved_ids.push(id);
+            }
+            validate_jump_graph(&candidate)?;
+            let index_by_id: std::collections::HashMap<&str, usize> = candidate
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, h)| h["id"].as_str().map(|id| (id, idx)))
+                .collect();
+            let mut committed = Vec::with_capacity(saved_ids.len());
+            for id in &saved_ids {
+                let &idx = index_by_id
+                    .get(id.as_str())
+                    .ok_or_else(|| "保存后读取失败".to_string())?;
+                committed.push(candidate[idx].clone());
+            }
+            *hosts = candidate;
+            Ok((committed, true))
+        })?;
+        Ok(saved_raw
+            .iter()
+            .map(|h| self.public_host_value(h))
+            .collect())
     }
 
     pub(super) fn merge_host(
@@ -364,14 +432,7 @@ impl Store {
         Ok(host)
     }
 
-    /// 公开形态(不含明文凭据,带 hasPassword/passwordLen 等)
-    pub fn public_host(&self, id: &str) -> Option<Value> {
-        let data = self.data.lock().unwrap();
-        let h = data["hosts"]
-            .as_array()?
-            .iter()
-            .find(|h| h["id"] == *id)?
-            .clone();
+    fn public_host_value(&self, h: &Value) -> Value {
         let dec_stat = |f: &str| {
             let s = self.dec(h[format!("{}Enc", f)].as_str().unwrap_or(""));
             (!s.is_empty(), s.chars().count())
@@ -402,7 +463,20 @@ impl Store {
         ] {
             out.as_object_mut().unwrap().remove(f);
         }
-        Some(out)
+        out
+    }
+
+    /// 公开形态(不含明文凭据,带 hasPassword/passwordLen 等)
+    pub fn public_host(&self, id: &str) -> Option<Value> {
+        let h = {
+            let data = self.data.lock().unwrap();
+            data["hosts"]
+                .as_array()?
+                .iter()
+                .find(|h| h["id"] == *id)?
+                .clone()
+        };
+        Some(self.public_host_value(&h))
     }
 
     pub fn list_hosts(&self) -> Vec<Value> {

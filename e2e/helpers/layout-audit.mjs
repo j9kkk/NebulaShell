@@ -20,15 +20,28 @@ export async function auditNarrowPanels() {
     requestAnimationFrame(() => requestAnimationFrame(finish));
     setTimeout(finish, 120);
   });
-  const audit = (root, width) => {
+  const audit = (root, width, { collapsedSidePanel = null } = {}) => {
     const box = root.getBoundingClientRect();
     const children = root.querySelectorAll('button, input, textarea, select, .ai-title, .file-toolbar-hint');
     // 高度压缩按「相对最宽档的基线」判:控件刻度本身就是分层的(18–36px),绝对阈值
     // 会把有意的紧凑小件(如 22px 会话小件)误报成被挤扁;真正该抓的是**变窄时被压**。
     for (const el of children) {
       if (!el.getClientRects().length || el.closest('#host-list, #file-list, #ai-messages')) continue;
-      const rect = el.getBoundingClientRect();
       const where = el.id || el.className;
+      if (getComputedStyle(el).visibility === 'hidden') {
+        // 隐藏豁免严格限定在已确认收起的 #sidebar.collapsed .side-panel 内部;
+        // 展开侧栏、折叠态左轨(.side-rail)与 AI 面板不得借此跳过异常隐藏检查。
+        if (collapsedSidePanel && collapsedSidePanel.contains(el)) continue;
+        // AI 面板内两处按设计使用 visibility:hidden 的控件:
+        // 1) 贴底时的「回到底部」浮钮(#ai-scroll-bottom:not(.show));
+        // 2) 非当前页签(.rp-page:not(.active),如监控页)。
+        const intentionalHidden = root.id === 'ai-panel'
+          && (el.matches('#ai-scroll-bottom:not(.show)') || !!el.closest('.rp-page:not(.active)'));
+        if (!intentionalHidden) {
+          issues.push({ width, where, kind: 'unexpected-hidden' });
+        }
+      }
+      const rect = el.getBoundingClientRect();
       if (rect.left < box.left - 1 || rect.right > box.right + 1) issues.push({ width, where, kind: 'outside-panel', left: Math.round(rect.left), right: Math.round(rect.right), boxL: Math.round(box.left), boxR: Math.round(box.right) });
       if (el.matches('button')) {
         // 控件自己声明了省略号裁切(overflow:hidden + text-overflow:ellipsis,含子元素)
@@ -88,9 +101,36 @@ export async function auditNarrowPanels() {
     if (Math.abs(tabbar.bottom - aiHeader.bottom) > 1) issues.push({ kind: 'tabbar-aiheader-misaligned', tabbar: tabbar.bottom, aiHeader: aiHeader.bottom });
     // (常用命令与命令历史已迁出右侧栏为独立弹窗:原页内添加行/工具行的齐平与等高
     //  断言改由 e2e T45b/T46e 在弹窗上量,这里不再查已移除的 #rp-snippets。)
-    document.querySelector('#sidebar').classList.add('collapsed');
+    const sidebar = document.querySelector('#sidebar');
+    sidebar.classList.add('collapsed');
+    // #sidebar.collapsed .side-panel 经 --dur-3(220ms) 过渡后切为 visibility:hidden + 0 宽;
+    // 有界等待其收敛并显式核验确实收起,再审计折叠后仍可见的左轨控件。
+    const sidePanel = sidebar.querySelector('.side-panel');
+    const collapseDeadline = Date.now() + 600;
+    while (sidePanel && Date.now() < collapseDeadline) {
+      const spCs = getComputedStyle(sidePanel);
+      if (spCs.visibility === 'hidden' && sidePanel.getBoundingClientRect().width <= 1) break;
+      await frame();
+    }
+    let collapsedSidePanel = null;
+    if (sidePanel) {
+      const spCs = getComputedStyle(sidePanel);
+      const spRect = sidePanel.getBoundingClientRect();
+      if (spCs.visibility !== 'hidden' || spCs.overflowX !== 'hidden' || spRect.width > 1) {
+        issues.push({
+          width: 40,
+          where: 'side-panel',
+          kind: 'collapsed-panel-visible',
+          visibility: spCs.visibility,
+          overflowX: spCs.overflowX,
+          panelW: Math.round(spRect.width),
+        });
+      } else {
+        collapsedSidePanel = sidePanel;
+      }
+    }
     await frame();
-    audit(document.querySelector('#sidebar'), 40);
+    audit(sidebar, 40, { collapsedSidePanel });
     return { samples, issues };
   } finally {
     if (modelName) modelName.textContent = options;

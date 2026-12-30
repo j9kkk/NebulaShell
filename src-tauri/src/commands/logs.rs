@@ -2,6 +2,7 @@
 use super::{emit_log_state, err_msg, host_meta_of, ok, resolve_log_dir, AppState, HostMeta};
 use crate::config::Store;
 use crate::session_log::LogEntry;
+use crate::state::next_log_state_seq;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,28 +137,112 @@ pub(super) fn log_error_callback<R: tauri::Runtime>(
     log_format: &'static str,
 ) -> impl Fn(String) + Send + 'static {
     move |message| {
-        let current = app.try_state::<AppState>().is_some_and(|state| {
-            state
-                .logs
-                .lock()
-                .unwrap()
-                .get(&sid)
-                .is_some_and(|entry| entry.file == log_file)
+        let current = app.try_state::<AppState>().and_then(|state| {
+            let logs = state.logs.lock().unwrap();
+            let entry = logs.get(&sid)?;
+            if entry.file == log_file {
+                let seq = next_log_state_seq();
+                entry.set_seq(seq);
+                Some((entry.bytes(), seq))
+            } else {
+                None
+            }
         });
-        if current {
-            emit_log_state(&app, &sid, &log_file, log_format, false, "error", &message);
+        if let Some((bytes, seq)) = current {
+            emit_log_state(
+                &app, &sid, &log_file, log_format, bytes, seq, false, "error", &message,
+            );
+        }
+    }
+}
+
+fn next_auto_log_owner_id() -> u64 {
+    static NEXT_OWNER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    loop {
+        let id = NEXT_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// 在 `state.logs` 临界区内判定并复用已有录制条目：
+/// - 手动录制、已建连提交过的自动录制，以及已有已落盘或已入队内容的待决自动录制都必须保留；
+/// - 若复用的是仍处于待决态的自动录制，在当前同一临界区内完成所有权移交（清除旧建连待决归属），
+///   确保旧建连取消/失败收尾时绝不会再按同一条目摘除或停掉新连接复用的录制；
+/// - 仅失活残留或尚未建连且既无已写内容也无已入队内容的待决自动录制返回 `false`，交由新代建连替换。
+fn try_reuse_existing_log(existing: &Arc<LogEntry>) -> bool {
+    if !existing.active() {
+        return false;
+    }
+    if !existing.is_pending_auto() {
+        return true;
+    }
+    if existing.has_content_or_queued() {
+        existing.clear_pending_owner();
+        return true;
+    }
+    false
+}
+
+/// 本次建连尝试创建的自动录制所有权句柄：
+/// - 建连成功时调用 `commit()`，释放待决归属并保留条目供断开重连续写；
+/// - 建连失败/取消时交由 `stop_auto_log_on_failure` 在 `state.logs` 临界区内按
+///   条目同一性与归属令牌精确匹配后条件清理，绝不误删复用的手动录制、已被新代接管的录制
+///   或其他连接代次的录制；
+/// - 句柄通过 `Option<Arc<LogEntry>>` 一次性消费，避免重复释放。
+pub(super) struct AutoLogHandle {
+    entry: Option<Arc<LogEntry>>,
+    owner_id: u64,
+}
+
+impl AutoLogHandle {
+    fn new(entry: Arc<LogEntry>, owner_id: u64) -> Self {
+        entry.set_pending_owner(owner_id);
+        Self {
+            entry: Some(entry),
+            owner_id,
+        }
+    }
+
+    pub(super) fn commit(mut self) {
+        if let Some(entry) = self.entry.take() {
+            entry.release_pending_owner(self.owner_id);
+        }
+    }
+
+    fn into_owned(mut self) -> Option<(Arc<LogEntry>, u64)> {
+        self.entry.take().map(|entry| (entry, self.owner_id))
+    }
+}
+
+impl Drop for AutoLogHandle {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            entry.release_pending_owner(self.owner_id);
         }
     }
 }
 
 /// 连接即录(J1"自动记录"):在连接之前建好日志文件,欢迎信息也能录到。
-/// 目录/文件建不了只记错误,不影响连接本身。返回日志文件路径。
+/// 目录/文件建不了只记错误,不影响连接本身。
+/// 返回 `Ok(Some(handle))` 表示由本次尝试新建；返回 `Ok(None)` 表示复用已有录制或本次已取消。
 pub(super) async fn start_auto_log<R: tauri::Runtime>(
     state: &AppState,
     app: &tauri::AppHandle<R>,
     sid: &str,
     host: &serde_json::Value,
-) -> Result<String, String> {
+    cancel_token: &std::sync::atomic::AtomicBool,
+) -> Result<Option<AutoLogHandle>, String> {
+    {
+        let logs = state.logs.lock().unwrap();
+        if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        if logs.get(sid).is_some_and(try_reuse_existing_log) {
+            return Ok(None);
+        }
+    }
     let meta = host_meta_of(host);
     let (format, timestamps) = {
         let sl = state.store.session_log_settings();
@@ -186,63 +271,165 @@ pub(super) async fn start_auto_log<R: tauri::Runtime>(
         on_error,
     )?;
     entry.push_header(&meta.name, &meta.userhost, 80, 24);
-    let previous = state.logs.lock().unwrap().insert(sid.to_string(), entry);
-    if let Some(previous) = previous {
+    let (owned_handle, superseded, superseded_seq, run_seq) = {
+        let mut logs = state.logs.lock().unwrap();
+        if cancel_token.load(std::sync::atomic::Ordering::Acquire)
+            || logs.get(sid).is_some_and(try_reuse_existing_log)
+        {
+            (None, Some(entry), 0, 0)
+        } else {
+            let superseded_seq = if logs.contains_key(sid) {
+                next_log_state_seq()
+            } else {
+                0
+            };
+            let run_seq = next_log_state_seq();
+            entry.set_seq(run_seq);
+            let owned = AutoLogHandle::new(entry.clone(), next_auto_log_owner_id());
+            let previous = logs.insert(sid.to_string(), entry);
+            (Some(owned), previous, superseded_seq, run_seq)
+        }
+    };
+    let Some(owned_handle) = owned_handle else {
+        if let Some(unused) = superseded {
+            let unused_file = unused.file.clone();
+            let _ = tokio::task::spawn_blocking(move || unused.stop("连接未完成")).await;
+            std::fs::remove_file(&unused_file).ok();
+        }
+        return Ok(None);
+    };
+    if let Some(previous) = superseded {
         let previous_file = previous.file.clone();
         let previous_format = previous.format.as_str();
-        let failure: Option<String> =
-            match tokio::task::spawn_blocking(move || previous.stop("手动停止")).await {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(error) => Some(error.to_string()),
-            };
+        // 必须等写线程彻底排空后再判定 has_content，避免欢迎输出已排队但未消费时误删刚落盘的录像。
+        let stop_outcome = tokio::task::spawn_blocking(move || {
+            let result = previous.stop("连接未完成");
+            (result, previous.has_content(), previous.bytes())
+        })
+        .await;
+        let (failure, remove_empty, previous_bytes) = match stop_outcome {
+            Ok((Ok(()), has_content, bytes)) => (None, !has_content, bytes),
+            Ok((Err(error), _, bytes)) => (Some(error), false, bytes),
+            Err(error) => (Some(error.to_string()), false, 0),
+        };
+        if remove_empty {
+            std::fs::remove_file(&previous_file).ok();
+        }
         if let Some(message) = failure {
             emit_log_state(
                 app,
                 sid,
                 &previous_file,
                 previous_format,
+                previous_bytes,
+                superseded_seq,
                 false,
                 "error",
                 &message,
             );
         }
     }
-    state
-        .log_hosts
-        .lock()
-        .unwrap()
-        .insert(sid.to_string(), meta);
-    emit_log_state(
-        app,
-        sid,
-        std::path::Path::new(&file_str),
-        log_format_str,
-        true,
-        "auto",
-        "",
-    );
-    Ok(file_str)
+    let emit_bytes = owned_handle.entry.as_ref().and_then(|current_entry| {
+        let logs = state.logs.lock().unwrap();
+        let is_current = logs
+            .get(sid)
+            .is_some_and(|entry| Arc::ptr_eq(entry, current_entry));
+        if is_current {
+            state
+                .log_hosts
+                .lock()
+                .unwrap()
+                .insert(sid.to_string(), meta);
+            Some(current_entry.bytes())
+        } else {
+            None
+        }
+    });
+    // 事件发射放在锁外避免重入死锁；携带临界区内分配的单调 run_seq，即便旧 auto 晚于新录制到达，
+    // 前端也会按 seq 严格丢弃旧事件，不会把界面回退到 A 的文件。
+    if let Some(bytes) = emit_bytes {
+        emit_log_state(
+            app,
+            sid,
+            std::path::Path::new(&file_str),
+            log_format_str,
+            bytes,
+            run_seq,
+            true,
+            "auto",
+            "",
+        );
+    }
+    Ok(Some(owned_handle))
 }
 
-/// 连接失败/取消时收尾自动日志:无内容则删掉空文件,有内容(重连场景)则保留。
+/// 连接失败/取消时按句柄条件收尾自动日志：
+/// 仅当 `state.logs[sid]` 仍指向本次建连创建的条目且待决归属尚未被移交/提交时才移除并停录；
+/// 复用的手动录制、已提交或已被新代接管的录制及其他连接代次的录制一律原样保留。
 pub(super) async fn stop_auto_log_on_failure<R: tauri::Runtime>(
     state: &AppState,
     app: &tauri::AppHandle<R>,
     sid: &str,
+    owned: Option<AutoLogHandle>,
 ) {
-    let entry = state.logs.lock().unwrap().remove(sid);
-    let Some(entry) = entry else { return };
+    let Some((expected, owner_id)) = owned.and_then(AutoLogHandle::into_owned) else {
+        return;
+    };
+    let removed = {
+        let mut logs = state.logs.lock().unwrap();
+        let owns_current = logs.get(sid).is_some_and(|current| {
+            Arc::ptr_eq(current, &expected) && current.release_pending_owner(owner_id)
+        });
+        if owns_current {
+            logs.remove(sid).map(|entry| (entry, next_log_state_seq()))
+        } else {
+            None
+        }
+    };
+    let Some((entry, stop_seq)) = removed else {
+        return;
+    };
     let file = entry.file.clone();
     let format_str = entry.format.as_str();
-    let had_content = entry.has_content();
     let closer: Arc<LogEntry> = entry;
-    let result = tokio::task::spawn_blocking(move || closer.stop("连接未完成")).await;
-    if !had_content {
+    // 写线程排空后再判定是否为空文件，避免已排队输出被排空写入后遭到误删。
+    let stop_outcome = tokio::task::spawn_blocking(move || {
+        let result = closer.stop("连接未完成");
+        (result, closer.has_content(), closer.bytes())
+    })
+    .await;
+    let (result, remove_empty, bytes) = match stop_outcome {
+        Ok((Ok(()), has_content, bytes)) => (Ok(Ok(())), !has_content, bytes),
+        Ok((Err(message), _, bytes)) => (Ok(Err(message)), false, bytes),
+        Err(error) => (Err(error), false, 0),
+    };
+    if remove_empty {
         std::fs::remove_file(&file).ok();
     }
-    if let Ok(Err(message)) = result {
-        emit_log_state(app, sid, &file, format_str, false, "error", &message);
+    match result {
+        Ok(Ok(())) => {
+            emit_log_state(
+                app, sid, &file, format_str, bytes, stop_seq, false, "stopped", "",
+            );
+        }
+        Ok(Err(message)) => {
+            emit_log_state(
+                app, sid, &file, format_str, bytes, stop_seq, false, "error", &message,
+            );
+        }
+        Err(error) => {
+            emit_log_state(
+                app,
+                sid,
+                &file,
+                format_str,
+                bytes,
+                stop_seq,
+                false,
+                "error",
+                &error.to_string(),
+            );
+        }
     }
 }
 
@@ -336,19 +523,24 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                     .unwrap_or_default();
                 entry.set_preamble(lines);
             }
+            let run_seq = next_log_state_seq();
+            entry.set_seq(run_seq);
+            let bytes = entry.bytes();
             logs.insert(sid.clone(), entry);
-            drop(logs);
             state
                 .log_hosts
                 .lock()
                 .unwrap()
                 .entry(sid.clone())
                 .or_insert(meta);
+            drop(logs);
             emit_log_state(
                 &app,
                 &sid,
                 std::path::Path::new(&file_str),
                 log_format_str,
+                bytes,
+                run_seq,
                 true,
                 "started",
                 "",
@@ -357,6 +549,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 "file": file_str,
                 "name": file_name_of(&file_str),
                 "format": log_format_str,
+                "seq": run_seq,
             }))
         }
         "log:stop" => {
@@ -365,9 +558,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Some("closed") => "会话已关闭",
                 _ => "手动停止",
             };
-            let entry = state.logs.lock().unwrap().remove(&sid);
-            match entry {
-                Some(entry) => {
+            let removed = {
+                let mut logs = state.logs.lock().unwrap();
+                logs.remove(&sid).map(|entry| (entry, next_log_state_seq()))
+            };
+            match removed {
+                Some((entry, stop_seq)) => {
                     let file = entry.file.to_string_lossy().to_string();
                     let name = entry.name();
                     let bytes = entry.bytes();
@@ -384,11 +580,15 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                                 &sid,
                                 std::path::Path::new(&file),
                                 format.as_str(),
+                                bytes,
+                                stop_seq,
                                 false,
                                 "stopped",
                                 "",
                             );
-                            ok(log_state_body(format, false, Some(&file), &name, bytes))
+                            let mut body = log_state_body(format, false, Some(&file), &name, bytes);
+                            body["seq"] = json!(stop_seq);
+                            ok(body)
                         }
                         Err(error) => {
                             emit_log_state(
@@ -396,6 +596,8 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                                 &sid,
                                 std::path::Path::new(&file),
                                 format.as_str(),
+                                bytes,
+                                stop_seq,
                                 false,
                                 "error",
                                 &error,
@@ -412,13 +614,20 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
             let logs = state.logs.lock().unwrap();
             match logs.get(&sid) {
-                Some(e) => ok(log_state_body(
-                    e.format,
-                    e.active(),
-                    Some(&e.file.to_string_lossy()),
-                    &e.name(),
-                    e.bytes(),
-                )),
+                Some(e) => {
+                    let mut body = log_state_body(
+                        e.format,
+                        e.active(),
+                        Some(&e.file.to_string_lossy()),
+                        &e.name(),
+                        e.bytes(),
+                    );
+                    let seq = e.seq();
+                    if seq > 0 {
+                        body["seq"] = json!(seq);
+                    }
+                    ok(body)
+                }
                 None => ok(json!({ "active": false, "file": null, "format": null })),
             }
         }

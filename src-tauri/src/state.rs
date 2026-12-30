@@ -114,20 +114,30 @@ pub(crate) fn resolve_log_dir(state: &AppState) -> PathBuf {
     log_dir_from_setting(&dir, state.test_mode)
 }
 
+/// 会话录制状态事件全局单调序号：在 `state.logs` 临界区内分配，事件发射在锁外执行，
+/// 避免持锁重入，同时供前端丢弃乱序迟到的旧 `auto`/`started`/`stopped` 事件。
+pub(crate) fn next_log_state_seq() -> u64 {
+    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    loop {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        if seq != 0 {
+            return seq;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_log_state<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     sid: &str,
     file: &Path,
     format: &str,
+    bytes: u64,
+    seq: u64,
     active: bool,
     reason: &str,
     message: &str,
 ) {
-    let bytes = app
-        .try_state::<AppState>()
-        .and_then(|state| state.logs.lock().unwrap().get(sid).cloned())
-        .map(|entry| entry.bytes())
-        .unwrap_or(0);
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -142,6 +152,7 @@ pub(crate) fn emit_log_state<R: tauri::Runtime>(
             "format": format,
             "name": name,
             "bytes": bytes,
+            "seq": seq,
             "reason": reason,
             "message": message,
         }),
@@ -152,49 +163,51 @@ pub fn record_session_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &st
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let entry = state.logs.lock().unwrap().get(sid).cloned();
-    if let Some(entry) = entry {
-        let result = entry.record(chrono::Local::now(), data);
-        match result {
-            Ok(()) => {}
-            // 积压超限被丢弃:提示一次(日志仍在录,追上后文件里也会标注)
-            Err(crate::session_log::RecordError::Dropped) => {
-                let current = state
-                    .logs
-                    .lock()
-                    .unwrap()
-                    .get(sid)
-                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
-                if current {
-                    emit_log_state(
-                        app,
-                        sid,
-                        &entry.file,
-                        entry.format.as_str(),
-                        true,
-                        "dropped",
-                        "磁盘写入跟不上，部分输出被丢弃",
-                    );
-                }
+    // 在 state.logs 锁内取条目并完成非阻塞 try_send 入队（锁序 logs -> sender -> error，无死锁），
+    // 防止已取到旧 entry 但尚未置位 content_enqueued 时重连接管把它当空录制替换拆文件；
+    // 事件发射严格留在锁外，避免同步监听器重入死锁。
+    let outcome = {
+        let logs = state.logs.lock().unwrap();
+        let Some(entry) = logs.get(sid) else {
+            return;
+        };
+        match entry.record(chrono::Local::now(), data) {
+            Ok(()) => None,
+            Err(err) => {
+                let seq = next_log_state_seq();
+                entry.set_seq(seq);
+                Some((entry.file.clone(), entry.format, entry.bytes(), seq, err))
             }
-            Err(crate::session_log::RecordError::Fatal(message)) => {
-                let current = state
-                    .logs
-                    .lock()
-                    .unwrap()
-                    .get(sid)
-                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
-                if current {
-                    emit_log_state(
-                        app,
-                        sid,
-                        &entry.file,
-                        entry.format.as_str(),
-                        false,
-                        "error",
-                        &message,
-                    );
-                }
+        }
+    };
+    if let Some((file, format, bytes, seq, err)) = outcome {
+        match err {
+            // 积压超限被丢弃:提示一次(日志仍在录,追上后文件里也会标注)
+            crate::session_log::RecordError::Dropped => {
+                emit_log_state(
+                    app,
+                    sid,
+                    &file,
+                    format.as_str(),
+                    bytes,
+                    seq,
+                    true,
+                    "dropped",
+                    "磁盘写入跟不上，部分输出被丢弃",
+                );
+            }
+            crate::session_log::RecordError::Fatal(message) => {
+                emit_log_state(
+                    app,
+                    sid,
+                    &file,
+                    format.as_str(),
+                    bytes,
+                    seq,
+                    false,
+                    "error",
+                    &message,
+                );
             }
         }
     }
@@ -225,18 +238,24 @@ pub fn record_session_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &
     let entry = state.logs.lock().unwrap().get(sid).cloned();
     let Some(entry) = entry else { return };
     if let Err(crate::session_log::RecordError::Fatal(message)) = entry.event_marker(text) {
-        let current = state
-            .logs
-            .lock()
-            .unwrap()
-            .get(sid)
-            .is_some_and(|current| Arc::ptr_eq(current, &entry));
-        if current {
+        let current = {
+            let logs = state.logs.lock().unwrap();
+            logs.get(sid)
+                .filter(|current| Arc::ptr_eq(current, &entry))
+                .map(|current| {
+                    let seq = next_log_state_seq();
+                    current.set_seq(seq);
+                    (current.bytes(), seq)
+                })
+        };
+        if let Some((bytes, seq)) = current {
             emit_log_state(
                 app,
                 sid,
                 &entry.file,
                 entry.format.as_str(),
+                bytes,
+                seq,
                 false,
                 "error",
                 &message,

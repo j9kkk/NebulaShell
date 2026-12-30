@@ -43,19 +43,17 @@ pub fn encode_frame_packet(
     desktop_height: u16,
     pixels: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + pixels.len());
-    out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&x.to_le_bytes());
-    out.extend_from_slice(&y.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&desktop_width.to_le_bytes());
-    out.extend_from_slice(&desktop_height.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(pixels);
-    out
+    build_packet(
+        FRAME_VERSION_RAW,
+        kind,
+        x,
+        y,
+        width,
+        height,
+        desktop_width,
+        desktop_height,
+        pixels,
+    )
 }
 
 /// 帧包版本：1 = 像素原样（RGBA），2 = 像素用 zlib(deflate) 压缩过。
@@ -86,25 +84,9 @@ pub fn encode_frame_packet_rgb24(
     desktop_height: u16,
     pixels: &[u8],
 ) -> Vec<u8> {
-    if pixels.len() >= FRAME_COMPRESS_MIN {
-        if let Some(body) = deflate(pixels) {
-            if body.len() < pixels.len() {
-                return build_packet(
-                    FRAME_VERSION_RGB24_DEFLATE,
-                    kind,
-                    x,
-                    y,
-                    width,
-                    height,
-                    desktop_width,
-                    desktop_height,
-                    &body,
-                );
-            }
-        }
-    }
-    build_packet(
+    build_maybe_deflated_packet(
         FRAME_VERSION_RGB24,
+        FRAME_VERSION_RGB24_DEFLATE,
         kind,
         x,
         y,
@@ -169,11 +151,38 @@ pub fn encode_frame_packet_deflate(
     desktop_height: u16,
     pixels: &[u8],
 ) -> Vec<u8> {
+    build_maybe_deflated_packet(
+        FRAME_VERSION_RAW,
+        FRAME_VERSION_DEFLATE,
+        kind,
+        x,
+        y,
+        width,
+        height,
+        desktop_width,
+        desktop_height,
+        pixels,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_maybe_deflated_packet(
+    raw_version: u16,
+    deflate_version: u16,
+    kind: u16,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    desktop_width: u16,
+    desktop_height: u16,
+    pixels: &[u8],
+) -> Vec<u8> {
     if pixels.len() >= FRAME_COMPRESS_MIN {
         if let Some(body) = deflate(pixels) {
             if body.len() < pixels.len() {
                 return build_packet(
-                    FRAME_VERSION_DEFLATE,
+                    deflate_version,
                     kind,
                     x,
                     y,
@@ -186,7 +195,8 @@ pub fn encode_frame_packet_deflate(
             }
         }
     }
-    encode_frame_packet(
+    build_packet(
+        raw_version,
         kind,
         x,
         y,
@@ -289,3 +299,7 @@ pub fn force_opaque_rgba(pixels: &mut [u8]) {
         px[3] = 0xFF;
     }
 }
+
+#[cfg(test)]
+#[path = "remote_frame_test.rs"]
+mod remote_frame_test;

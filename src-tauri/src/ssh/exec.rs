@@ -44,32 +44,42 @@ pub(crate) fn take_utf8(pending: &mut Vec<u8>) -> String {
     String::from_utf8(head).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string())
 }
 
-pub(super) struct BoundedOutput {
+pub(crate) struct BoundedOutput {
     prefix: Vec<u8>,
     limit: usize,
     original_bytes: usize,
 }
 impl BoundedOutput {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             prefix: Vec::new(),
             limit,
             original_bytes: 0,
         }
     }
-    pub(super) fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.original_bytes = self.original_bytes.saturating_add(bytes.len());
         let take = bytes
             .len()
             .min(self.limit.saturating_sub(self.prefix.len()));
         self.prefix.extend_from_slice(&bytes[..take]);
     }
-    pub(super) fn finish(mut self) -> (String, bool, usize) {
-        let truncated = self.original_bytes > self.limit;
+    pub(crate) fn finish(mut self) -> (String, bool, usize) {
+        let mut truncated = self.original_bytes > self.limit;
         let mut text = take_utf8(&mut self.prefix);
         // A truncation boundary may split a character: drop its incomplete tail.
         if !truncated {
             text.push_str(&String::from_utf8_lossy(&self.prefix));
+        }
+        // 无效 UTF-8 单字节经 lossy 解码会膨胀为 3 字节 U+FFFD，按解码后字节执行硬上限并回收多余容量。
+        if text.len() > self.limit {
+            let mut cut = self.limit;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.shrink_to_fit();
+            truncated = true;
         }
         (text, truncated, self.original_bytes)
     }

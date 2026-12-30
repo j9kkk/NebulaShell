@@ -1,7 +1,7 @@
 import { $, api, PLATFORM, state, toast } from '../core.js';
 import { icon } from '../../shared/icons.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../../shared/format.js';
-import { fileActions, fileParent, paneSnapshot, q, remoteEntryPath } from './state.js';
+import { fileActions, fileParent, formatModeOctal, paneSnapshot, q, remoteEntryPath } from './state.js';
 import { renderFileBookmarks } from './bookmarks.js';
 
 export function renderFilePane(pane) {
@@ -147,10 +147,6 @@ const DIR_SIZE_PENDING = '计算中…';
 /// 目录大小缓存键:严格按 `cwd + name`(目录改名/换目录后自然失效)。
 function dirSizeKey(cwd, name) {
   return `${cwd}\u0000${name}`;
-}
-
-function formatModeOctal(mode) {
-  return (mode & 0o7777).toString(8).padStart(4, '0');
 }
 
 /// 行 tooltip:完整权限(含八进制)/属主/大小/创建时间/修改时间。

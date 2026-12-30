@@ -561,3 +561,952 @@ fn log_error_callback_emits_only_for_matching_active_file() {
     let _ = entry_b.stop("test cleanup");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// 录制归属回归（审查 #10）：
+/// 手动开始录制后，同一会话重连失败（无论自动录制关或开）都不得移除手动录制条目，
+/// 后续真正重连成功时仍能续写同一个录像文件。
+#[tokio::test]
+async fn failed_reconnect_keeps_manual_recording_and_continues_same_file() {
+    use crate::commands::{record_session_connected, record_session_log};
+    use tauri::Manager;
+
+    let root = std::env::temp_dir().join(format!(
+        "nb-log-ownership-manual-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let mut state = AppState::for_test(root.clone());
+    state.test_mode = false;
+    state
+        .store
+        .save_settings(&json!({ "sessionLog": { "dir": log_dir.to_string_lossy() } }))
+        .unwrap();
+
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+        .handle()
+        .clone();
+    let state_ref = app.state::<AppState>();
+    let sid = "term-manual-reconnect";
+
+    let started = invoke(
+        &app,
+        state_ref.inner(),
+        "log:start",
+        json!({ "sessionId": sid, "hostLabel": "web-01", "format": "cast" }),
+    )
+    .await;
+    assert_eq!(started["ok"], json!(true), "手动录制应启动成功: {started}");
+    let cast_file = started["data"]["file"].as_str().unwrap().to_string();
+    let original = state_ref.logs.lock().unwrap().get(sid).cloned().unwrap();
+    assert!(original.active());
+
+    // 绑定临时端口并立即释放，保证本地连接被立即拒绝。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    // 1. 自动录制关闭时重连失败：手动录制必须原样保留。
+    let fail_never = invoke(
+        &app,
+        state_ref.inner(),
+        "ssh:connectQuick",
+        json!({
+            "sessionId": sid,
+            "host": { "host": "127.0.0.1", "port": closed_port, "username": "test", "sessionLog": "never" }
+        }),
+    )
+    .await;
+    assert_eq!(fail_never["ok"], json!(false), "预期连接失败: {fail_never}");
+    assert!(
+        state_ref
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|e| Arc::ptr_eq(e, &original) && e.active()),
+        "自动录制关闭时连接失败不得移除手动录制"
+    );
+
+    // 2. 自动录制开启时重连失败：应复用手动录制且不新建文件、失败也不移除。
+    let fail_always = invoke(
+        &app,
+        state_ref.inner(),
+        "ssh:connectQuick",
+        json!({
+            "sessionId": sid,
+            "host": { "host": "127.0.0.1", "port": closed_port, "username": "test", "sessionLog": "always" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        fail_always["ok"],
+        json!(false),
+        "预期连接失败: {fail_always}"
+    );
+    assert!(
+        state_ref
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|e| Arc::ptr_eq(e, &original) && e.active()),
+        "自动录制开启时重连失败同样不得移除复用的手动录制"
+    );
+    let cast_count = std::fs::read_dir(&log_dir).unwrap().count();
+    assert_eq!(cast_count, 1, "复用手动录制期间不得额外新建第二个录像文件");
+
+    // 3. 后续真正重连成功并产生输出：仍续写同一个文件。
+    record_session_connected(&app, sid, "127.0.0.1:22");
+    record_session_log(&app, sid, "continued-after-failed-reconnect\r\n");
+
+    let stopped = invoke(
+        &app,
+        state_ref.inner(),
+        "log:stop",
+        json!({ "sessionId": sid }),
+    )
+    .await;
+    assert_eq!(stopped["ok"], json!(true), "停止录制应成功: {stopped}");
+    assert_eq!(stopped["data"]["file"], json!(cast_file));
+
+    let content = std::fs::read_to_string(&cast_file).unwrap();
+    assert!(
+        content.contains("已重新连接"),
+        "同一录制文件应包含重连标记: {content}"
+    );
+    assert!(
+        content.contains("continued-after-failed-reconnect"),
+        "同一录制文件应包含重连后的续写输出: {content}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 录制归属回归（审查 #10 补充）：
+/// 1) 首次自动建连失败会清理本次新建的空自动录制；
+/// 2) 旧代建连失败的条件清理绝不误删新代建连或已提交的录制条目。
+#[tokio::test]
+async fn auto_log_conditional_cleanup_only_removes_owned_pending_handle() {
+    use super::{start_auto_log, stop_auto_log_on_failure};
+    use std::sync::atomic::AtomicBool;
+
+    let app = mock_app();
+    let h = Harness::new("auto-ownership");
+
+    // 1. 首次自动录制连接失败 → 移除本次新建条目并删除空文件
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let sid_initial = "term-initial-auto-fail";
+    let fail = invoke(
+        &app,
+        &h.state,
+        "ssh:connectQuick",
+        json!({
+            "sessionId": sid_initial,
+            "host": { "host": "127.0.0.1", "port": closed_port, "username": "test", "sessionLog": "always" }
+        }),
+    )
+    .await;
+    assert_eq!(fail["ok"], json!(false));
+    assert!(
+        !h.state.logs.lock().unwrap().contains_key(sid_initial),
+        "本次尝试新建且失败的自动录制应被清理"
+    );
+    assert!(
+        h.log_files().is_empty(),
+        "无内容的失败自动录制空文件应被删除"
+    );
+
+    // 2. 两代建连交替：新代替换未提交空句柄后，旧代迟到的失败清理不得伤及新代
+    let sid_gen = "term-gen-race";
+    let host = json!({ "name": "gen-host", "host": "10.0.0.1", "port": 22, "username": "root", "sessionLog": "always" });
+    let token1 = AtomicBool::new(false);
+    let token2 = AtomicBool::new(false);
+    let handle1 = start_auto_log(&h.state, &app, sid_gen, &host, &token1)
+        .await
+        .unwrap()
+        .expect("第 1 代应新建自动录制");
+    let entry1 = h.state.logs.lock().unwrap().get(sid_gen).cloned().unwrap();
+
+    let handle2 = start_auto_log(&h.state, &app, sid_gen, &host, &token2)
+        .await
+        .unwrap()
+        .expect("第 2 代应替换尚未建连的空待决自动录制");
+    let entry2 = h.state.logs.lock().unwrap().get(sid_gen).cloned().unwrap();
+    assert!(!Arc::ptr_eq(&entry1, &entry2));
+
+    // 第 1 代迟到失败收尾：不得移除第 2 代
+    stop_auto_log_on_failure(&h.state, &app, sid_gen, Some(handle1)).await;
+    assert!(
+        h.state
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid_gen)
+            .is_some_and(|e| Arc::ptr_eq(e, &entry2) && e.active()),
+        "旧代失败清理不得移除新代录制"
+    );
+
+    // 第 2 代建连成功提交后，第 3 代重连复用（返回 None），即使第 3 代失败也保留第 2 代录制
+    handle2.commit();
+    let token3 = AtomicBool::new(false);
+    let handle3 = start_auto_log(&h.state, &app, sid_gen, &host, &token3)
+        .await
+        .unwrap();
+    assert!(handle3.is_none(), "已提交的活跃自动录制应被重连复用");
+    stop_auto_log_on_failure(&h.state, &app, sid_gen, handle3).await;
+    assert!(
+        h.state
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid_gen)
+            .is_some_and(|e| Arc::ptr_eq(e, &entry2) && e.active()),
+        "复用的已提交录制在重连失败后必须保留"
+    );
+}
+
+/// 时序回归 1（Sol review #10）：
+/// 会话 A 已收到欢迎输出、但仍停留在自动端口转发激活前（自动录制尚未 commit），
+/// 此时新连接 B 复用该已有内容的待决录制，复用与所有权移交在同一临界区完成；
+/// 随后 A 的取消清理绝不得再按同一条目摘除或停掉 B 正在复用的录制。
+#[tokio::test]
+async fn reused_pending_auto_log_with_content_survives_old_connection_cancel() {
+    use super::{start_auto_log, stop_auto_log_on_failure};
+    use crate::commands::{record_session_connected, record_session_log};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::Manager;
+
+    let root = std::env::temp_dir().join(format!(
+        "nb-log-reuse-pending-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let mut state = AppState::for_test(root.clone());
+    state.test_mode = false;
+    state
+        .store
+        .save_settings(&json!({ "sessionLog": { "dir": log_dir.to_string_lossy() } }))
+        .unwrap();
+
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+        .handle()
+        .clone();
+    let events = log_state_events(&app);
+    let state_ref = app.state::<AppState>();
+
+    let sid = "term-pending-reuse-race";
+    let host = json!({
+        "name": "reuse-host",
+        "host": "10.0.0.9",
+        "port": 22,
+        "username": "root",
+        "sessionLog": "always"
+    });
+
+    // 1. 连接 A 创建待决自动录制，收到欢迎输出但尚未 commit（模拟卡在自动转发激活前）。
+    let token_a = AtomicBool::new(false);
+    let handle_a = start_auto_log(state_ref.inner(), &app, sid, &host, &token_a)
+        .await
+        .unwrap()
+        .expect("连接 A 应新建待决自动录制");
+    let entry_a = state_ref.logs.lock().unwrap().get(sid).cloned().unwrap();
+    let file_a = entry_a.file.clone();
+    assert!(entry_a.is_pending_auto(), "建连未完成前条目应处于待决态");
+
+    record_session_connected(&app, sid, "root@10.0.0.9");
+    record_session_log(&app, sid, "welcome-from-conn-a\r\n");
+    for _ in 0..200 {
+        if entry_a.has_content() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(entry_a.has_content(), "欢迎输出应已被写线程落盘");
+    assert!(entry_a.is_pending_auto(), "自动转发激活完成前仍应为待决态");
+
+    // 已取消的候选建连不得误清 A 的待决归属。
+    let cancelled_token = AtomicBool::new(true);
+    let cancelled_handle = start_auto_log(state_ref.inner(), &app, sid, &host, &cancelled_token)
+        .await
+        .unwrap();
+    assert!(cancelled_handle.is_none());
+    assert!(
+        entry_a.is_pending_auto(),
+        "已取消的建连尝试不得提前清掉在途连接 A 的待决归属"
+    );
+
+    // 2. 新连接 B 到达，取消 A 并复用已有内容的待决录制（临界区内完成归属移交）。
+    token_a.store(true, Ordering::Release);
+    let token_b = AtomicBool::new(false);
+    let handle_b = start_auto_log(state_ref.inner(), &app, sid, &host, &token_b)
+        .await
+        .unwrap();
+    assert!(handle_b.is_none(), "B 应复用 A 已有内容的待决录制");
+    assert!(
+        !entry_a.is_pending_auto(),
+        "B 复用后必须在同一临界区移交/清除 A 的待决归属"
+    );
+    assert_eq!(
+        std::fs::read_dir(&log_dir).unwrap().count(),
+        1,
+        "复用待决录制期间不得新建第二个文件"
+    );
+
+    // 3. A 随后执行取消清理：不得摘除或停掉 B 正在复用的录制，也不得发 stopped/error 事件。
+    events.lock().unwrap().clear();
+    stop_auto_log_on_failure(state_ref.inner(), &app, sid, Some(handle_a)).await;
+    assert!(
+        state_ref
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &entry_a) && cur.active()),
+        "A 的取消清理绝不得停掉或摘除 B 复用的自动录制"
+    );
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "归属已移交后 A 的取消清理不得发射 log:state 事件: {:?}",
+        events.lock().unwrap()
+    );
+
+    // 4. 即便 B 之后失败，复用来的已有内容录制仍保留；后续连接成功继续写入同一录像文件。
+    stop_auto_log_on_failure(state_ref.inner(), &app, sid, handle_b).await;
+    assert!(
+        state_ref
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &entry_a) && cur.active()),
+        "复用的已有内容录制在重连失败后仍须保留"
+    );
+
+    record_session_connected(&app, sid, "root@10.0.0.9");
+    record_session_log(&app, sid, "continued-from-conn-b\r\n");
+
+    let stopped = invoke(
+        &app,
+        state_ref.inner(),
+        "log:stop",
+        json!({ "sessionId": sid }),
+    )
+    .await;
+    assert_eq!(stopped["ok"], json!(true), "最终手动停录应成功: {stopped}");
+    assert!(file_a.exists(), "录像文件应保留在磁盘");
+    let content = std::fs::read_to_string(&file_a).unwrap();
+    assert!(
+        content.contains("welcome-from-conn-a"),
+        "同一录像应保留 A 的欢迎输出: {content}"
+    );
+    assert!(
+        content.contains("已重新连接"),
+        "同一录像应包含重连标记: {content}"
+    );
+    assert!(
+        content.contains("continued-from-conn-b"),
+        "同一录像应包含 B 续写的输出: {content}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 时序回归 2（Sol review #10）：
+/// 欢迎输出已排队进入日志通道但写线程尚未消费时：
+/// 1) 新连接 B 重连必须按已入队内容严格复用原待决条目、续写同一个录像文件，绝不得拆成两份，
+///    且放行写线程并停止后验证排空落盘；
+/// 2) 失败清理路径 `stop_auto_log_on_failure` 同样在排空后判定，保留已排队输出；
+/// 3) 真正无内容（既无已落盘也无已入队）的待决空录制被替换时，排空后仍会被正常清理删除。
+#[tokio::test]
+async fn queued_welcome_output_not_deleted_when_replaced_or_stopped_before_worker_consumes() {
+    use super::{start_auto_log, stop_auto_log_on_failure};
+    use crate::commands::{record_session_connected, record_session_log};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tauri::Manager;
+
+    let root = std::env::temp_dir().join(format!(
+        "nb-log-queued-drain-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let mut state = AppState::for_test(root.clone());
+    state.test_mode = false;
+    state
+        .store
+        .save_settings(&json!({ "sessionLog": { "dir": log_dir.to_string_lossy() } }))
+        .unwrap();
+
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+        .handle()
+        .clone();
+    let events = log_state_events(&app);
+    let state_ref = app.state::<AppState>();
+    let host = json!({
+        "name": "drain-host",
+        "host": "10.0.0.10",
+        "port": 22,
+        "username": "root",
+        "sessionLog": "always"
+    });
+
+    // === 场景 2A：欢迎输出已入队但写线程未消费 → 重连严格复用同一文件续写，并验证排空 ===
+    let sid_reuse = "term-queued-reuse";
+    let token_a = AtomicBool::new(false);
+    let handle_a = start_auto_log(state_ref.inner(), &app, sid_reuse, &host, &token_a)
+        .await
+        .unwrap()
+        .expect("A 应创建待决自动录制");
+    let entry_a = state_ref
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid_reuse)
+        .cloned()
+        .unwrap();
+    let file_a = entry_a.file.clone();
+    record_session_connected(&app, sid_reuse, "root@10.0.0.10");
+
+    // 确定性暂停 A 的写线程，再把欢迎输出入队，保证写线程尚未消费。
+    let (worker_paused, release_worker) = entry_a.pause_worker();
+    worker_paused
+        .recv_timeout(Duration::from_secs(2))
+        .expect("写线程应停在测试屏障点");
+    record_session_log(&app, sid_reuse, "queued-welcome-before-worker\r\n");
+    assert!(
+        !entry_a.has_content(),
+        "写线程被暂停未消费前，has_content 必须仍为 false"
+    );
+    assert!(
+        entry_a.has_content_or_queued(),
+        "欢迎输出成功入队后，has_content_or_queued 必须立即为 true"
+    );
+
+    // 新连接 B 重连到达：即使 A 的写线程仍被暂停未消费，也必须严格复用同一条目，绝不得拆成两份录制。
+    events.lock().unwrap().clear();
+    let token_b = AtomicBool::new(false);
+    let handle_b = start_auto_log(state_ref.inner(), &app, sid_reuse, &host, &token_b)
+        .await
+        .unwrap();
+    assert!(
+        handle_b.is_none(),
+        "欢迎输出已入队时重连 B 必须复用原录制而非新建第二份"
+    );
+    assert!(
+        !entry_a.is_pending_auto(),
+        "复用后必须在同一临界区内清除 A 的待决归属"
+    );
+    assert!(
+        state_ref
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid_reuse)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &entry_a) && cur.active()),
+        "state.logs 必须继续指向原录制条目 A"
+    );
+    assert!(
+        !entry_a.has_content(),
+        "复用决策应早于写线程消费完成（写线程此时仍停在屏障点）"
+    );
+    assert_eq!(
+        std::fs::read_dir(&log_dir).unwrap().count(),
+        1,
+        "严格同一文件续写：目录内绝不得创建第二个录像文件"
+    );
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "复用已有录制不应发射重复的 auto 事件: {:?}",
+        events.lock().unwrap()
+    );
+
+    // A 迟到的取消/失败清理不得摘除或停掉 B 复用的录制，也不得发事件。
+    stop_auto_log_on_failure(state_ref.inner(), &app, sid_reuse, Some(handle_a)).await;
+    assert!(
+        state_ref
+            .logs
+            .lock()
+            .unwrap()
+            .get(sid_reuse)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &entry_a) && cur.active()),
+        "A 迟到清理不得停掉或摘除 B 复用的录制"
+    );
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "归属已移交后 A 的清理不得发射 log:state 事件"
+    );
+
+    // B 建连并产生续写输出（仍在写线程排空前入队），随后放行写线程并通过 log:stop 彻底排空。
+    record_session_connected(&app, sid_reuse, "root@10.0.0.10");
+    record_session_log(&app, sid_reuse, "continued-from-conn-b\r\n");
+    drop(release_worker);
+
+    let stopped = invoke(
+        &app,
+        state_ref.inner(),
+        "log:stop",
+        json!({ "sessionId": sid_reuse }),
+    )
+    .await;
+    assert_eq!(stopped["ok"], json!(true), "停录排空应成功: {stopped}");
+    assert_eq!(
+        stopped["data"]["file"],
+        json!(file_a.to_string_lossy()),
+        "停录返回文件必须仍是同一份录像"
+    );
+    assert!(
+        entry_a.has_content(),
+        "写线程排空完成后，has_content 必须为 true"
+    );
+    assert_eq!(
+        std::fs::read_dir(&log_dir).unwrap().count(),
+        1,
+        "排空结束后目录内仍必须只有同一份录像文件"
+    );
+    let content_a = std::fs::read_to_string(&file_a).unwrap();
+    assert!(
+        content_a.contains("queued-welcome-before-worker"),
+        "同一份录像必须包含排空落盘的 A 欢迎输出: {content_a}"
+    );
+    assert!(
+        content_a.contains("已重新连接"),
+        "同一份录像必须包含重连标记: {content_a}"
+    );
+    assert!(
+        content_a.contains("continued-from-conn-b"),
+        "同一份录像必须包含 B 的续写输出: {content_a}"
+    );
+
+    // === 场景 2B：失败清理路径同样在排空后判定，避免误删已排队输出 ===
+    let sid_cancel = "term-queued-cancel";
+    let token_c = AtomicBool::new(false);
+    let handle_c = start_auto_log(state_ref.inner(), &app, sid_cancel, &host, &token_c)
+        .await
+        .unwrap()
+        .expect("C 应创建待决自动录制");
+    let entry_c = state_ref
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid_cancel)
+        .cloned()
+        .unwrap();
+    let file_c = entry_c.file.clone();
+
+    let (paused_c, release_c) = entry_c.pause_worker();
+    paused_c
+        .recv_timeout(Duration::from_secs(2))
+        .expect("写线程应停在测试屏障点");
+    entry_c
+        .record(chrono::Local::now(), "queued-welcome-on-cancel\r\n")
+        .unwrap();
+    assert!(!entry_c.has_content());
+
+    let app_c = app.clone();
+    let cancel_task = tokio::spawn(async move {
+        let state_c = app_c.state::<AppState>();
+        stop_auto_log_on_failure(state_c.inner(), &app_c, sid_cancel, Some(handle_c)).await;
+    });
+    for _ in 0..400 {
+        if !state_ref.logs.lock().unwrap().contains_key(sid_cancel) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !state_ref.logs.lock().unwrap().contains_key(sid_cancel),
+        "取消清理应已摘表并等待写线程排空"
+    );
+    drop(release_c);
+    cancel_task.await.unwrap();
+
+    assert!(entry_c.has_content(), "排空后 has_content 应为 true");
+    assert!(
+        file_c.exists(),
+        "排空落盘后取消清理不得删除含欢迎输出的录像"
+    );
+    let content_c = std::fs::read_to_string(&file_c).unwrap();
+    assert!(
+        content_c.contains("queued-welcome-on-cancel"),
+        "取消清理保留的文件必须包含排空落盘的欢迎输出: {content_c}"
+    );
+
+    // === 场景 2C：真正无内容的待决录制被替换时，排空后仍应删除空文件 ===
+    let sid_empty = "term-empty-replace";
+    let token_e1 = AtomicBool::new(false);
+    let handle_e1 = start_auto_log(state_ref.inner(), &app, sid_empty, &host, &token_e1)
+        .await
+        .unwrap()
+        .expect("E1 应创建空待决录制");
+    let file_e1 = state_ref
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid_empty)
+        .unwrap()
+        .file
+        .clone();
+
+    let token_e2 = AtomicBool::new(false);
+    let handle_e2 = start_auto_log(state_ref.inner(), &app, sid_empty, &host, &token_e2)
+        .await
+        .unwrap()
+        .expect("E2 应替换无内容的待决录制");
+    assert!(
+        !file_e1.exists(),
+        "真正无内容的被替换待决录制在排空后应删除空文件"
+    );
+
+    drop(handle_e1);
+    stop_auto_log_on_failure(state_ref.inner(), &app, sid_empty, Some(handle_e2)).await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 时序回归 3（Sol review #10）：
+/// 1) 每次状态迁移在 `state.logs` 临界区内分配严格单调的 `seq`（auto A < auto B < stopped < manual started），
+///    且 IPC 响应与 `log:state` 事件携带同一 `seq`，供前端丢弃乱序迟到的旧 `auto` 事件；
+/// 2) 当 A 在排空前一代空录制期间已被 B 替换，A 恢复后不得补发旧 `auto` 事件，也不得覆写 B 的 `log_hosts`。
+#[tokio::test]
+async fn auto_log_state_seq_is_monotonic_and_superseded_auto_skips_stale_emit() {
+    use super::{start_auto_log, stop_auto_log_on_failure};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tauri::Manager;
+
+    let root = std::env::temp_dir().join(format!(
+        "nb-log-seq-order-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let mut state = AppState::for_test(root.clone());
+    state.test_mode = false;
+    state
+        .store
+        .save_settings(&json!({ "sessionLog": { "dir": log_dir.to_string_lossy() } }))
+        .unwrap();
+
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+        .handle()
+        .clone();
+    let events = log_state_events(&app);
+    let state_ref = app.state::<AppState>();
+
+    // --- Part 1: 单调 seq 覆盖 auto A -> auto B -> log:stop -> manual log:start -> log:status ---
+    let sid_seq = "term-seq-order";
+    let host_a = json!({
+        "name": "host-a",
+        "host": "10.0.0.21",
+        "port": 22,
+        "username": "root",
+        "sessionLog": "always"
+    });
+    let host_b = json!({
+        "name": "host-b",
+        "host": "10.0.0.22",
+        "port": 22,
+        "username": "root",
+        "sessionLog": "always"
+    });
+
+    let tok_a = AtomicBool::new(false);
+    let handle_a = start_auto_log(state_ref.inner(), &app, sid_seq, &host_a, &tok_a)
+        .await
+        .unwrap()
+        .expect("A 应新建自动录制");
+    let tok_b = AtomicBool::new(false);
+    let handle_b = start_auto_log(state_ref.inner(), &app, sid_seq, &host_b, &tok_b)
+        .await
+        .unwrap()
+        .expect("B 应替换空待决录制 A");
+    let file_b = state_ref
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid_seq)
+        .unwrap()
+        .file
+        .clone();
+
+    let stopped_b = invoke(
+        &app,
+        state_ref.inner(),
+        "log:stop",
+        json!({ "sessionId": sid_seq }),
+    )
+    .await;
+    assert_eq!(stopped_b["ok"], json!(true));
+    let started_c = invoke(
+        &app,
+        state_ref.inner(),
+        "log:start",
+        json!({ "sessionId": sid_seq, "hostLabel": "host-c", "format": "cast" }),
+    )
+    .await;
+    assert_eq!(started_c["ok"], json!(true));
+    let status_c = invoke(
+        &app,
+        state_ref.inner(),
+        "log:status",
+        json!({ "sessionId": sid_seq }),
+    )
+    .await;
+    assert_eq!(status_c["ok"], json!(true));
+
+    let evs: Vec<Value> = events.lock().unwrap().clone();
+    assert_eq!(
+        evs.len(),
+        4,
+        "预期 4 条状态事件(auto A/B, stopped B, started C): {evs:?}"
+    );
+    let seq_a = evs[0]["seq"].as_u64().expect("auto A 应携带 seq");
+    let seq_b = evs[1]["seq"].as_u64().expect("auto B 应携带 seq");
+    let seq_stop_b = evs[2]["seq"].as_u64().expect("stopped B 应携带 seq");
+    let seq_start_c = evs[3]["seq"].as_u64().expect("started C 应携带 seq");
+    assert_eq!(evs[0]["reason"], json!("auto"));
+    assert_eq!(evs[1]["reason"], json!("auto"));
+    assert_eq!(evs[1]["file"], json!(file_b.to_string_lossy()));
+    assert_eq!(evs[2]["reason"], json!("stopped"));
+    assert_eq!(evs[3]["reason"], json!("started"));
+    assert!(
+        seq_a < seq_b,
+        "B 的 auto seq 必须严格大于 A: {seq_a} vs {seq_b}"
+    );
+    assert!(seq_b < seq_stop_b, "stopped B 的 seq 必须严格大于 auto B");
+    assert!(
+        seq_stop_b < seq_start_c,
+        "manual started C 的 seq 必须严格大于 stopped B"
+    );
+    assert_eq!(stopped_b["data"]["seq"], json!(seq_stop_b));
+    assert_eq!(started_c["data"]["seq"], json!(seq_start_c));
+    assert_eq!(status_c["data"]["seq"], json!(seq_start_c));
+
+    drop(handle_a);
+    drop(handle_b);
+    let _ = invoke(
+        &app,
+        state_ref.inner(),
+        "log:stop",
+        json!({ "sessionId": sid_seq }),
+    )
+    .await;
+
+    // --- Part 2: A 停在排空前代空录制时已被 B 替换 → A 不得再发旧 auto 事件或覆写 log_hosts ---
+    let sid_race = "term-superseded-before-emit";
+    let tok_0 = AtomicBool::new(false);
+    let handle_0 = start_auto_log(state_ref.inner(), &app, sid_race, &host_a, &tok_0)
+        .await
+        .unwrap()
+        .expect("第 0 代应创建空待决录制");
+    let entry_0 = state_ref
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid_race)
+        .cloned()
+        .unwrap();
+    let (paused_0, release_0) = entry_0.pause_worker();
+    paused_0
+        .recv_timeout(Duration::from_secs(2))
+        .expect("第 0 代写线程应停在测试屏障点");
+
+    events.lock().unwrap().clear();
+    let app_a = app.clone();
+    let host_a_clone = host_a.clone();
+    let task_a = tokio::spawn(async move {
+        let st = app_a.state::<AppState>();
+        let tok = AtomicBool::new(false);
+        start_auto_log(st.inner(), &app_a, sid_race, &host_a_clone, &tok).await
+    });
+
+    // 等 A 把 entry_0 替换成 entry_A 并阻塞在 entry_0.stop() 排空处。
+    let mut entry_a_opt = None;
+    for _ in 0..400 {
+        let cur = state_ref.logs.lock().unwrap().get(sid_race).cloned();
+        if let Some(cur) = cur {
+            if !Arc::ptr_eq(&cur, &entry_0) {
+                entry_a_opt = Some(cur);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let entry_a = entry_a_opt.expect("A 应已入表并等待排空第 0 代");
+    let file_a = entry_a.file.clone();
+
+    // 在 A 尚未发射 auto 事件前，B 抢先替换空待决 A 并发射 B 的 auto 事件。
+    let tok_b2 = AtomicBool::new(false);
+    let handle_b2 = start_auto_log(state_ref.inner(), &app, sid_race, &host_b, &tok_b2)
+        .await
+        .unwrap()
+        .expect("B 应替换空待决录制 A");
+    let file_b2 = state_ref
+        .logs
+        .lock()
+        .unwrap()
+        .get(sid_race)
+        .unwrap()
+        .file
+        .clone();
+
+    // 放行第 0 代写线程，让 A 收尾返回。
+    drop(release_0);
+    let handle_a2 = task_a
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("A 替换第 0 代后应返回自身句柄");
+
+    let race_evs: Vec<Value> = events.lock().unwrap().clone();
+    assert_eq!(
+        race_evs.len(),
+        1,
+        "A 已被 B 替换，不得在 B 之后再补发旧 auto 事件: {race_evs:?}"
+    );
+    assert_eq!(race_evs[0]["reason"], json!("auto"));
+    assert_eq!(race_evs[0]["file"], json!(file_b2.to_string_lossy()));
+    assert_ne!(race_evs[0]["file"], json!(file_a.to_string_lossy()));
+    assert_eq!(
+        state_ref
+            .log_hosts
+            .lock()
+            .unwrap()
+            .get(sid_race)
+            .map(|m| m.name.as_str()),
+        Some("host-b"),
+        "过期 A 收尾不得覆写新代 B 的 log_hosts"
+    );
+
+    drop(handle_0);
+    stop_auto_log_on_failure(state_ref.inner(), &app, sid_race, Some(handle_a2)).await;
+    stop_auto_log_on_failure(state_ref.inner(), &app, sid_race, Some(handle_b2)).await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 锁重入回归（Sol review #10）：
+/// `log:state` 事件必须在释放 `state.logs` / `state.log_hosts` 之后发射；
+/// 同步事件监听器在回调内立即重入读取 `state.logs` 与 `state.log_hosts` 绝不得死锁。
+#[tokio::test]
+async fn emit_log_state_allows_reentrant_state_access_without_deadlock() {
+    use super::{log_error_callback, start_auto_log, stop_auto_log_on_failure};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tauri::Manager;
+
+    let root = std::env::temp_dir().join(format!(
+        "nb-log-no-reentrant-lock-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let mut state = AppState::for_test(root.clone());
+    state.test_mode = false;
+    state
+        .store
+        .save_settings(&json!({ "sessionLog": { "dir": log_dir.to_string_lossy() } }))
+        .unwrap();
+
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+        .handle()
+        .clone();
+
+    // 注册同步重入监听器：每次收到 log:state 都立刻尝试获取 state.logs 与 state.log_hosts 锁。
+    let observed_seqs: Arc<StdMutex<Vec<(String, u64)>>> = Default::default();
+    let seqs_sink = observed_seqs.clone();
+    let listener_app = app.clone();
+    app.listen("log__state", move |ev| {
+        let state = listener_app.state::<AppState>();
+        let _logs = state.logs.lock().unwrap();
+        let _hosts = state.log_hosts.lock().unwrap();
+        if let Ok(payload) = serde_json::from_str::<Value>(ev.payload()) {
+            let reason = payload["reason"].as_str().unwrap_or("").to_string();
+            let seq = payload["seq"].as_u64().unwrap_or(0);
+            seqs_sink.lock().unwrap().push((reason, seq));
+        }
+    });
+
+    let run = async {
+        let state_ref = app.state::<AppState>();
+        let sid = "term-reentrant-lock-check";
+        let host = json!({
+            "name": "reentrant-host",
+            "host": "10.0.0.30",
+            "port": 22,
+            "username": "root",
+            "sessionLog": "always"
+        });
+
+        let tok = AtomicBool::new(false);
+        let handle = start_auto_log(state_ref.inner(), &app, sid, &host, &tok)
+            .await
+            .unwrap()
+            .expect("自动录制应创建");
+        stop_auto_log_on_failure(state_ref.inner(), &app, sid, Some(handle)).await;
+
+        let started = invoke(
+            &app,
+            state_ref.inner(),
+            "log:start",
+            json!({ "sessionId": sid, "hostLabel": "manual-host", "format": "cast" }),
+        )
+        .await;
+        assert_eq!(started["ok"], json!(true));
+        let manual_file = PathBuf::from(started["data"]["file"].as_str().unwrap());
+
+        let cb = log_error_callback(app.clone(), sid.to_string(), manual_file, "cast");
+        cb("模拟写入错误".to_string());
+
+        let stopped = invoke(
+            &app,
+            state_ref.inner(),
+            "log:stop",
+            json!({ "sessionId": sid }),
+        )
+        .await;
+        assert_eq!(stopped["ok"], json!(true));
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("log:state 同步重入监听器绝不得因持锁发射而死锁");
+
+    let seqs = observed_seqs.lock().unwrap().clone();
+    let reasons: Vec<&str> = seqs.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        reasons,
+        vec!["auto", "stopped", "started", "error", "stopped"],
+        "应依次观测到所有事件: {seqs:?}"
+    );
+    for pair in seqs.windows(2) {
+        assert!(
+            pair[0].1 > 0 && pair[0].1 < pair[1].1,
+            "重入监听器观测到的事件 seq 必须严格递增: {seqs:?}"
+        );
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}

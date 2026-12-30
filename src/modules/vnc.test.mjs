@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { createDeferred } from '../../tests/helpers/deferred.mjs';
 
 class FakeCtx {
   constructor(canvas) {
@@ -110,9 +111,11 @@ async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
     ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
     ['./vnc.js', new vm.SourceTextModule(await readFile(new URL('./vnc.js', import.meta.url), 'utf8'), { context })],
+    ['./desktop-geometry.js', new vm.SourceTextModule(await readFile(new URL('./desktop-geometry.js', import.meta.url), 'utf8'), { context })],
+    ['./desktop-resize.js', new vm.SourceTextModule(await readFile(new URL('./desktop-resize.js', import.meta.url), 'utf8'), { context })],
     ['./desktop-pipeline.js', new vm.SourceTextModule(await readFile(new URL('./desktop-pipeline.js', import.meta.url), 'utf8'), { context })],
   ]);
-  for (const spec of ['./desktop-pipeline.js', './vnc.js']) {
+  for (const spec of ['./desktop-pipeline.js', './desktop-resize.js', './vnc.js']) {
     const mod = modules.get(spec);
     await mod.link((specifier) => modules.get(specifier));
     await mod.evaluate();
@@ -520,7 +523,7 @@ test('VNC 帧管线生命周期:溢出触发 vnc:resync,断开与销毁取消挂
 });
 
 test('VNC 建连完成前发生帧溢流:sessionId 落地后立刻补发 vnc:resync 且节流过期后可重试', async () => {
-  const connectDeferred = Promise.withResolvers();
+  const connectDeferred = createDeferred();
   const { vnc, rdp, calls } = await fixture({
     apiImpl: (channel) => (channel === 'vnc:connect' ? connectDeferred.promise : Promise.resolve({})),
   });

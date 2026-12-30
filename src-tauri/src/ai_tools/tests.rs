@@ -801,3 +801,606 @@ async fn validate_tool_session_binds_host_key_and_epoch_across_multi_host_and_re
     hostinfo::clear_session_cache(sid2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod open_sftp_io_behavior_tests {
+    use super::*;
+    use russh::server::{Auth, Msg as ServerMsg, Session as ServerSession};
+    use russh::{Channel as ServerChannel, ChannelId};
+    use russh_sftp::protocol::{File, FileAttributes, Handle, Name, OpenFlags, StatusCode};
+    use russh_sftp::server::{Handler as SftpHandler, StatusReply};
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct MockSftpCtrl {
+        subsystems: AtomicUsize,
+        realpath_calls: AtomicUsize,
+        write_opens: AtomicUsize,
+        stat_calls: AtomicUsize,
+        realpath_entered: tokio::sync::Notify,
+        realpath_release: tokio::sync::Notify,
+    }
+
+    #[derive(Clone)]
+    struct AiSftpFs {
+        ctrl: Arc<MockSftpCtrl>,
+        session_handle: russh::server::Handle,
+        kill_stream: Arc<tokio::sync::Notify>,
+    }
+
+    impl SftpHandler for AiSftpFs {
+        type Error = StatusReply;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusReply::new(StatusCode::OpUnsupported)
+        }
+
+        fn realpath(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> impl Future<Output = Result<Name, Self::Error>> + Send {
+            self.ctrl.realpath_calls.fetch_add(1, Ordering::SeqCst);
+            let ctrl = self.ctrl.clone();
+            let session_handle = self.session_handle.clone();
+            let kill_stream = self.kill_stream.clone();
+            async move {
+                match path.as_str() {
+                    "/srv/drop-on-resolve" => {
+                        let _ = session_handle
+                            .disconnect(
+                                russh::Disconnect::ByApplication,
+                                "dropped during resolve".into(),
+                                "en".into(),
+                            )
+                            .await;
+                        kill_stream.notify_one();
+                        // 有界兜底等待：外层 select! 收到通知后会立刻取消本 future 并丢弃通道流，
+                        // 避免 std::future::pending() 永久挂起，也防止在断连生效前回发响应包。
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Err(StatusReply::new(StatusCode::ConnectionLost))
+                    }
+                    "/srv/pause-on-resolve" => {
+                        let release = ctrl.realpath_release.notified();
+                        tokio::pin!(release);
+                        release.as_mut().enable();
+                        ctrl.realpath_entered.notify_waiters();
+                        release.await;
+                        Ok(Name {
+                            id,
+                            files: vec![File {
+                                filename: "/srv/pause-on-resolve".to_string(),
+                                longname: "/srv/pause-on-resolve".to_string(),
+                                attrs: FileAttributes::default(),
+                            }],
+                        })
+                    }
+                    "/srv/missing" => Err(StatusReply::new(StatusCode::NoSuchFile)),
+                    "/tmp/link-to-secret" => Ok(Name {
+                        id,
+                        files: vec![File {
+                            filename: "/root/.ssh/id_rsa".to_string(),
+                            longname: "/root/.ssh/id_rsa".to_string(),
+                            attrs: FileAttributes::default(),
+                        }],
+                    }),
+                    other => Ok(Name {
+                        id,
+                        files: vec![File {
+                            filename: other.to_string(),
+                            longname: other.to_string(),
+                            attrs: FileAttributes::default(),
+                        }],
+                    }),
+                }
+            }
+        }
+
+        fn stat(
+            &mut self,
+            _id: u32,
+            _path: String,
+        ) -> impl Future<Output = Result<russh_sftp::protocol::Attrs, Self::Error>> + Send {
+            self.ctrl.stat_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile)))
+        }
+
+        fn open(
+            &mut self,
+            _id: u32,
+            _filename: String,
+            pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> impl Future<Output = Result<Handle, Self::Error>> + Send {
+            if pflags.contains(OpenFlags::WRITE) {
+                self.ctrl.write_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            std::future::ready(Err(StatusReply::new(StatusCode::Failure)))
+        }
+    }
+
+    struct AiSftpSshd {
+        ctrl: Arc<MockSftpCtrl>,
+        channels: StdMutex<HashMap<ChannelId, ServerChannel<ServerMsg>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl russh::server::Handler for AiSftpSshd {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: ServerChannel<ServerMsg>,
+            _session: &mut ServerSession,
+        ) -> Result<bool, Self::Error> {
+            self.channels.lock().unwrap().insert(channel.id(), channel);
+            Ok(true)
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel);
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel: ChannelId,
+            name: &str,
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let Some(chan) = self.channels.lock().unwrap().remove(&channel) else {
+                session.channel_failure(channel);
+                return Ok(());
+            };
+            if name != "sftp" {
+                session.channel_failure(channel);
+                return Ok(());
+            }
+            self.ctrl.subsystems.fetch_add(1, Ordering::SeqCst);
+            session.channel_success(channel);
+            let kill_stream = Arc::new(tokio::sync::Notify::new());
+            let fs = AiSftpFs {
+                ctrl: self.ctrl.clone(),
+                session_handle: session.handle(),
+                kill_stream: kill_stream.clone(),
+            };
+            tokio::spawn(async move {
+                let kill_wait = kill_stream.notified();
+                tokio::pin!(kill_wait);
+                kill_wait.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = kill_wait => {}
+                    _ = russh_sftp::server::run(chan.into_stream(), fs) => {}
+                }
+            });
+            Ok(())
+        }
+    }
+
+    async fn start_ai_sftp_sshd() -> (u16, Arc<MockSftpCtrl>) {
+        let ctrl = Arc::new(MockSftpCtrl::default());
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::key::KeyPair::generate_ed25519()],
+            auth_rejection_time: Duration::from_millis(0),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctrl_bg = ctrl.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = AiSftpSshd {
+                    ctrl: ctrl_bg.clone(),
+                    channels: StdMutex::new(HashMap::new()),
+                };
+                tokio::spawn(russh::server::run_stream(config.clone(), socket, handler));
+            }
+        });
+        (port, ctrl)
+    }
+
+    fn mock_app() -> tauri::AppHandle<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap()
+            .handle()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn open_sftp_io_classifies_open_failure_and_path_access_intent() {
+        // 1. 存活会话上 SFTP 通道初始化失败：归类为 failed 且保留「无法打开 SFTP 通道：」前缀，
+        //    不会误报 session_gone，也不会触发写操作重试。
+        let (fail_port, _fail_mock) = crate::ssh::tests_probe::fixtures::start_mock_sshd_opts(
+            crate::ssh::tests_probe::fixtures::MockOpts {
+                fail_sftp_init: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!("nb-ai-sftp-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::for_test(dir.clone());
+        let app = mock_app();
+
+        let fail_sid = "ailink-open-fail";
+        state
+            .ssh
+            .connect(
+                app.clone(),
+                crate::ssh::tests_probe::fixtures::host_json(fail_port, "h-fail"),
+                fail_sid.into(),
+            )
+            .await
+            .expect("建连失败");
+        let fail_epoch = state.ssh.sessions.lock().await.get(fail_sid).unwrap().epoch;
+
+        let open_err = open_sftp_io(&state, fail_sid, fail_epoch, "/etc/hosts", PathAccess::Read)
+            .await
+            .err()
+            .expect("SFTP 禁开时应返回错误");
+        assert_eq!(open_err["code"], json!("failed"));
+        assert!(
+            open_err["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("无法打开 SFTP 通道："),
+            "应保留打开通道失败前缀: {open_err}"
+        );
+
+        let rb_open_err = rollback_edit(
+            &state,
+            &json!({
+                "sessionId": fail_sid,
+                "hostKey": "h-fail",
+                "runScope": ["h-fail"],
+                "linkedSessions": [fail_sid],
+                "path": "/etc/hosts",
+                "writtenSha": "deadbeef",
+            }),
+        )
+        .await;
+        assert_eq!(rb_open_err["code"], json!("failed"));
+        assert!(rb_open_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("无法打开 SFTP 通道："));
+
+        // 2. 正常 SFTP 会话：解析路径成功、读写意图敏感路径报错文案隔离、缺路径与空路径分类一致。
+        let (ok_port, ctrl) = start_ai_sftp_sshd().await;
+        let ok_sid = "ailink-sftp-ok";
+        state
+            .ssh
+            .connect(
+                app,
+                crate::ssh::tests_probe::fixtures::host_json(ok_port, "h-ok"),
+                ok_sid.into(),
+            )
+            .await
+            .expect("建连失败");
+        let ok_epoch = state.ssh.sessions.lock().await.get(ok_sid).unwrap().epoch;
+
+        let (_sftp, real) =
+            open_sftp_io(&state, ok_sid, ok_epoch, "/srv/app.conf", PathAccess::Read)
+                .await
+                .expect("合法路径应解析成功");
+        assert_eq!(real, "/srv/app.conf");
+
+        let read_denied = open_sftp_io(
+            &state,
+            ok_sid,
+            ok_epoch,
+            "/tmp/link-to-secret",
+            PathAccess::Read,
+        )
+        .await
+        .err()
+        .expect("指向敏感文件的软链必须被拒");
+        assert_eq!(read_denied["code"], json!("path_denied"));
+        assert!(read_denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("不允许读取"));
+        assert!(!read_denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("不允许修改"));
+
+        let write_denied = open_sftp_io(
+            &state,
+            ok_sid,
+            ok_epoch,
+            "/tmp/link-to-secret",
+            PathAccess::Write,
+        )
+        .await
+        .err()
+        .expect("写意图拒绝应带修改文案");
+        assert_eq!(write_denied["code"], json!("path_denied"));
+        assert!(write_denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("不允许修改"));
+        assert!(!write_denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("不允许读取"));
+
+        // rollback_edit 顶层 path 走同一套 Write 意图路径解析与敏感拦截
+        let rb_denied = rollback_edit(
+            &state,
+            &json!({
+                "sessionId": ok_sid,
+                "hostKey": "h-ok",
+                "runScope": ["h-ok"],
+                "linkedSessions": [ok_sid],
+                "path": "/tmp/link-to-secret",
+                "writtenSha": "deadbeef",
+            }),
+        )
+        .await;
+        assert_eq!(rb_denied["code"], json!("path_denied"));
+        assert!(rb_denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("不允许修改"));
+
+        let missing = open_sftp_io(&state, ok_sid, ok_epoch, "/srv/missing", PathAccess::Read)
+            .await
+            .err()
+            .expect("不存在路径应返回 not_found");
+        assert_eq!(missing["code"], json!("not_found"));
+
+        let empty = open_sftp_io(&state, ok_sid, ok_epoch, "   ", PathAccess::Write)
+            .await
+            .err()
+            .expect("空路径应返回 failed");
+        assert_eq!(empty["code"], json!("failed"));
+        assert_eq!(empty["message"], json!("缺少路径"));
+        assert_eq!(ctrl.write_opens.load(Ordering::SeqCst), 0);
+
+        state.ssh.disconnect(fail_sid).await;
+        state.ssh.disconnect(ok_sid).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_sftp_io_and_rollback_return_session_gone_on_resolve_disconnect_and_reconnect_without_replay(
+    ) {
+        let (port, ctrl) = start_ai_sftp_sshd().await;
+        let dir = std::env::temp_dir().join(format!("nb-ai-sftp-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::for_test(dir.clone());
+        let app = mock_app();
+
+        // 1. 解析路径期间底层 SSH 传输断开 → 归类为 session_gone，且绝不自动重试或重放写操作
+        let sid_drop = "ailink-sftp-drop";
+        state
+            .ssh
+            .connect(
+                app.clone(),
+                crate::ssh::tests_probe::fixtures::host_json(port, "h-drop"),
+                sid_drop.into(),
+            )
+            .await
+            .expect("建连失败");
+        let drop_epoch = state.ssh.sessions.lock().await.get(sid_drop).unwrap().epoch;
+        // 预开同代 SFTP 并在该测试连接上收紧单请求超时，避免远端真实断连后等满生产 30s 超时
+        let drop_sftp = state
+            .ssh
+            .open_sftp_for_epoch(sid_drop, drop_epoch)
+            .await
+            .expect("预开同代 SFTP 通道失败");
+        drop_sftp.set_timeout(1);
+        drop(drop_sftp);
+        let sub_before_drop = ctrl.subsystems.load(Ordering::SeqCst);
+        let rp_before = ctrl.realpath_calls.load(Ordering::SeqCst);
+
+        let drop_err = open_sftp_io(
+            &state,
+            sid_drop,
+            drop_epoch,
+            "/srv/drop-on-resolve",
+            PathAccess::Read,
+        )
+        .await
+        .err()
+        .expect("解析路径时断开必须报错");
+        assert_eq!(
+            drop_err["code"],
+            json!("session_gone"),
+            "解析路径期间断连必须返回 session_gone: {drop_err}"
+        );
+        assert!(
+            !state.ssh.is_session_epoch_alive(sid_drop, drop_epoch).await,
+            "远端真实断连后同代会话必须已失活"
+        );
+        assert_eq!(
+            ctrl.subsystems.load(Ordering::SeqCst),
+            sub_before_drop,
+            "断连失败后绝不能重开 SFTP 通道"
+        );
+        assert_eq!(
+            ctrl.realpath_calls.load(Ordering::SeqCst) - rp_before,
+            1,
+            "断连失败后绝不能自动重放 realpath"
+        );
+
+        // 同理覆盖写/回滚路径：rollback_edit 在解析路径时断开也返回 session_gone 且零写操作
+        let sid_rb_drop = "ailink-rb-drop";
+        state
+            .ssh
+            .connect(
+                app.clone(),
+                crate::ssh::tests_probe::fixtures::host_json(port, "h-rb-drop"),
+                sid_rb_drop.into(),
+            )
+            .await
+            .expect("建连失败");
+        let rb_drop_epoch = state
+            .ssh
+            .sessions
+            .lock()
+            .await
+            .get(sid_rb_drop)
+            .unwrap()
+            .epoch;
+        let rb_drop_sftp = state
+            .ssh
+            .open_sftp_for_epoch(sid_rb_drop, rb_drop_epoch)
+            .await
+            .expect("预开同代 SFTP 通道失败");
+        rb_drop_sftp.set_timeout(1);
+        drop(rb_drop_sftp);
+        let sub_before_rb = ctrl.subsystems.load(Ordering::SeqCst);
+        let rp_before_rb = ctrl.realpath_calls.load(Ordering::SeqCst);
+        let rb_drop_err = rollback_edit(
+            &state,
+            &json!({
+                "sessionId": sid_rb_drop,
+                "hostKey": "h-rb-drop",
+                "runScope": ["h-rb-drop"],
+                "linkedSessions": [sid_rb_drop],
+                "path": "/srv/drop-on-resolve",
+                "writtenSha": "abc123",
+            }),
+        )
+        .await;
+        assert_eq!(rb_drop_err["code"], json!("session_gone"));
+        assert!(
+            !state
+                .ssh
+                .is_session_epoch_alive(sid_rb_drop, rb_drop_epoch)
+                .await,
+            "回滚解析路径断连后同代会话必须已失活"
+        );
+        assert_eq!(
+            ctrl.subsystems.load(Ordering::SeqCst),
+            sub_before_rb,
+            "回滚断连后绝不能重开 SFTP 通道"
+        );
+        assert_eq!(ctrl.realpath_calls.load(Ordering::SeqCst) - rp_before_rb, 1);
+        assert_eq!(ctrl.stat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ctrl.write_opens.load(Ordering::SeqCst), 0);
+
+        // 2. 重连换代后旧代次请求：直接返回 session_gone，绝不向新连接发起任何 SFTP 请求或写重放
+        let sid_reconn = "ailink-sftp-reconn";
+        state
+            .ssh
+            .connect(
+                app.clone(),
+                crate::ssh::tests_probe::fixtures::host_json(port, "h-reconn"),
+                sid_reconn.into(),
+            )
+            .await
+            .expect("首连失败");
+        let old_epoch = state
+            .ssh
+            .sessions
+            .lock()
+            .await
+            .get(sid_reconn)
+            .unwrap()
+            .epoch;
+        // 同 sid 重连生成新代次
+        state
+            .ssh
+            .connect(
+                app.clone(),
+                crate::ssh::tests_probe::fixtures::host_json(port, "h-reconn"),
+                sid_reconn.into(),
+            )
+            .await
+            .expect("重连失败");
+        let new_epoch = state
+            .ssh
+            .sessions
+            .lock()
+            .await
+            .get(sid_reconn)
+            .unwrap()
+            .epoch;
+        assert_ne!(old_epoch, new_epoch, "重连必须产生新代次");
+
+        let sub_before = ctrl.subsystems.load(Ordering::SeqCst);
+        let rp_before = ctrl.realpath_calls.load(Ordering::SeqCst);
+        for access in [PathAccess::Read, PathAccess::Write] {
+            let stale = open_sftp_io(&state, sid_reconn, old_epoch, "/srv/app.conf", access)
+                .await
+                .err()
+                .expect("重连后旧代次请求必须被拒");
+            assert_eq!(stale["code"], json!("session_gone"));
+        }
+        assert_eq!(
+            ctrl.subsystems.load(Ordering::SeqCst),
+            sub_before,
+            "旧代次被拒时不得在新连接上打开 SFTP 通道"
+        );
+        assert_eq!(ctrl.realpath_calls.load(Ordering::SeqCst), rp_before);
+
+        // 3. 解析路径在途期间发生换代（即便旧传输仍返回 Ok）：复核 epoch 失效，拒绝继续写操作
+        let sid_race = "ailink-sftp-race";
+        state
+            .ssh
+            .connect(
+                app,
+                crate::ssh::tests_probe::fixtures::host_json(port, "h-race"),
+                sid_race.into(),
+            )
+            .await
+            .expect("建连失败");
+        let race_epoch = state.ssh.sessions.lock().await.get(sid_race).unwrap().epoch;
+        let entered = ctrl.realpath_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let state_ref = &state;
+        let race_fut = open_sftp_io(
+            state_ref,
+            sid_race,
+            race_epoch,
+            "/srv/pause-on-resolve",
+            PathAccess::Write,
+        );
+        let (race_res, _) = tokio::join!(race_fut, async {
+            tokio::time::timeout(Duration::from_secs(3), entered)
+                .await
+                .expect("应进入 realpath");
+            state_ref
+                .ssh
+                .replace_session_epoch_for_test(sid_race, race_epoch + 10)
+                .await
+                .expect("换代应成功");
+            ctrl.realpath_release.notify_waiters();
+        });
+        let race_err = race_res.err().expect("解析在途换代后必须拒绝返回通道");
+        assert_eq!(race_err["code"], json!("session_gone"));
+        assert_eq!(ctrl.write_opens.load(Ordering::SeqCst), 0);
+
+        state.ssh.disconnect(sid_drop).await;
+        state.ssh.disconnect(sid_rb_drop).await;
+        state.ssh.disconnect(sid_reconn).await;
+        state.ssh.disconnect(sid_race).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

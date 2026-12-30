@@ -4,7 +4,7 @@ import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { closeAllOverlays } from '../overlay-manager.js';
 import { refreshCommandStates } from '../commands.js';
 import { bindWorkspaceResizeObserver, closeTermSearch, doTermSearch } from '../terminal.js';
-import { addHostTag, clearHostPrivateKey, onHostSecretInput, removeHostTag, renderHosts, renderTagMenu, saveHostModal, setHostAuthMode, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, updateSessionLogHint } from '../hosts.js';
+import { addHostTag, clearHostPrivateKey, dismissHostModal, onHostSecretInput, removeHostTag, renderHosts, renderTagMenu, saveHostModal, setHostAuthMode, toggleAuthRows, toggleHostSecret, toggleJumpMenu, toggleProtocolRows, toggleTagMenu, updateSessionLogHint } from '../hosts.js';
 import { bindHostLibrary } from '../host-library.js';
 import { setupTransfer } from '../transfer.js';
 import { bindRailCards } from '../rail-cards.js';
@@ -117,6 +117,7 @@ export function bindDomEvents() {
 
   $('#btn-host-save').addEventListener('click', saveHostModal);
   $('#btn-host-cancel').addEventListener('click', () => closeModal('#modal-host'));
+  setModalDismissHandler('#modal-host', dismissHostModal);
   $('#btn-reveal-host-password')?.addEventListener('click', () => toggleHostSecret('password'));
   $('#host-password')?.addEventListener('input', () => onHostSecretInput('password'));
   $('#btn-reveal-host-passphrase')?.addEventListener('click', () => toggleHostSecret('passphrase'));

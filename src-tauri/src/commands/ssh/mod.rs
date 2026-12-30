@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 
 #[cfg(test)]
 pub(in crate::commands) use batch::{
-    batch_output_result, batch_test_export_path, export_batch_results,
+    batch_output_result, batch_output_result_with_limit, batch_per_host_output_limit,
+    batch_progress_summary, batch_test_export_path, export_batch_results, load_target_host,
+    run_batch_pool, snapshot_batch_targets, BatchTarget, BATCH_PROGRESS_PREVIEW_CHARS,
+    BATCH_TOTAL_OUTPUT_BUDGET_BYTES,
 };
 #[cfg(test)]
 pub(in crate::commands) use session_lifecycle::wait_for_cancel;

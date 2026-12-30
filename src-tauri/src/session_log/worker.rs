@@ -97,6 +97,11 @@ impl Worker {
             LogMsg::Data { at, text } => self.data(*at, text),
             LogMsg::Resize { at, cols, rows } => self.resize(*at, *cols, *rows),
             LogMsg::Event { at, event } => self.event(*at, event),
+            #[cfg(test)]
+            LogMsg::Pause { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
         }
         self.queued.fetch_sub(len as u64, Ordering::Relaxed);
         self.note_dropped();
@@ -175,7 +180,7 @@ impl Worker {
             }
             self.write_str(&out);
             self.flush();
-            self.has_content.store(true, Ordering::Relaxed);
+            self.has_content.store(true, Ordering::Release);
             return;
         }
         self.write_str(&format!(
@@ -188,7 +193,7 @@ impl Worker {
         }
         self.write_str("----- 以下为实时记录 -----\n");
         self.flush();
-        self.has_content.store(true, Ordering::Relaxed);
+        self.has_content.store(true, Ordering::Release);
     }
 
     fn resize(&mut self, at: DateTime<Local>, cols: u32, rows: u32) {
@@ -219,7 +224,7 @@ impl Worker {
                 self.write_str(&out);
             }
         }
-        self.has_content.store(true, Ordering::Relaxed);
+        self.has_content.store(true, Ordering::Release);
     }
 
     fn event(&mut self, at: DateTime<Local>, event: &LogEvent) {

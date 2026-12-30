@@ -1,11 +1,11 @@
 // RDP 窗格模型/渲染/状态栏/尺寸与重采样调度。
 
 import { $, api, parseFpError, showCtxMenu, state, stripFpMark, toast } from '../core.js';
-import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
+import { bindDesktopResize } from '../desktop-resize.js';
 import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
 import {
-  REMOTE_PIXEL_BUDGET, beginDesktopOverlay, deviceScale, sizeVisibleCanvas, fitRect,
+  REMOTE_PIXEL_BUDGET, beginDesktopOverlay, deviceScale, sizeVisibleCanvas, createFrameState,
   updateDesktopStatusbar,
 } from '../desktop-pipeline.js';
 import { bindRdpInput } from './input.js';
@@ -41,29 +41,11 @@ export function createRdpPaneState(host) {
     fb: null,
     fbCtx: null,
     lastPos: { x: 0, y: 0 },
+    pressedButtons: new Set(),
     wheelAcc: 0,
     connecting: false,
     wantSize: { width: 0, height: 0 },
-    frameChannel: null,
-    frameQueue: [],
-    frameQueueBytes: 0,
-    framePendingDirty: null,
-    frameInflateQueue: [],
-    frameInflateQueueBytes: 0,
-    frameInflatingBytes: 0,
-    frameInflating: false,
-    frameGeneration: 0,
-    frameResyncEpoch: 0,
-    frameNeedsResync: false,
-    frameResyncPending: false,
-    lastFrameResyncAt: 0,
-    frameResyncCount: 0,
-    frameCoalescedCount: 0,
-    onFrameResync: null,
-    frameRaf: 0,
-    frameRafKind: null,
-    frameChain: Promise.resolve(),
-    resizeTimer: 0,
+    ...createFrameState(),
   };
 }
 
@@ -343,23 +325,10 @@ export function fingerprintRows(fpText) {
 /* ---------------- 尺寸 ---------------- */
 
 export function bindRdpResize(pane) {
-  if (typeof ResizeObserver !== 'function') return;
-  const flush = () => {
-    clearTimeout(pane.resizeTimer);
-    pane.resizeTimer = setTimeout(() => {
-      pane.resizeTimer = 0;
-      if (pane.disposed) return;
-      sizeVisibleCanvas(pane);
-      scheduleRemoteResize(pane);
-    }, 180);
-  };
-  const observer = new ResizeObserver(() => {
-    if (pane.disposed) return;
-    if (isLayoutResizing()) { scheduleAfterResize(flush); return; }
-    flush();
+  return bindDesktopResize(pane, () => {
+    sizeVisibleCanvas(pane);
+    scheduleRemoteResize(pane);
   });
-  observer.observe(pane.surface);
-  pane.resizeObserver = observer;
 }
 
 /// 可见尺寸变化后把远端桌面分辨率推过去。整两个偶数像素(后端还会再规整)。

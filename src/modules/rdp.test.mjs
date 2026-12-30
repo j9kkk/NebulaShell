@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { createDeferred } from '../../tests/helpers/deferred.mjs';
 import {
   FRAME_HEADER_LEN, FRAME_KIND_DIRTY, FRAME_KIND_FULL, FRAME_MAGIC, FRAME_VERSION_DEFLATE,
   FRAME_VERSION_RGB24, MAX_FRAME_QUEUE_BYTES, MAX_PRE_INFLATE_BYTES, REMOTE_PIXEL_BUDGET,
@@ -485,6 +486,10 @@ async function rdpSessionFixture({ apiImpl = null } = {}) {
     await readFile(new URL('./desktop-pipeline.js', import.meta.url), 'utf8'),
     { context },
   );
+  const resizeMod = new vm.SourceTextModule(
+    await readFile(new URL('./desktop-resize.js', import.meta.url), 'utf8'),
+    { context },
+  );
   const paneMod = new vm.SourceTextModule(
     await readFile(new URL('./rdp/pane.js', import.meta.url), 'utf8'),
     { context },
@@ -493,17 +498,21 @@ async function rdpSessionFixture({ apiImpl = null } = {}) {
     await readFile(new URL('./rdp/session.js', import.meta.url), 'utf8'),
     { context },
   );
+  const resizeGateMod = synthetic({ isLayoutResizing: () => false, scheduleAfterResize: (fn) => fn?.() });
   const map = new Map([
     ['../core.js', synthetic(core)],
-    ['../core/resize-gate.js', synthetic({ isLayoutResizing: () => false, scheduleAfterResize: (fn) => fn?.() })],
+    ['./core/resize-gate.js', resizeGateMod],
+    ['../core/resize-gate.js', resizeGateMod],
     ['../../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../../shared/host-util.js', synthetic({ escapeHtml: (s) => String(s) })],
     ['./input.js', synthetic({ bindRdpInput() {} })],
+    ['./desktop-geometry.js', new vm.SourceTextModule(await readFile(new URL('./desktop-geometry.js', import.meta.url), 'utf8'), { context })],
     ['../desktop-pipeline.js', pipelineMod],
+    ['../desktop-resize.js', resizeMod],
     ['./pane.js', paneMod],
     ['./session.js', sessionMod],
   ]);
-  for (const mod of [pipelineMod, paneMod, sessionMod]) {
+  for (const mod of [pipelineMod, resizeMod, paneMod, sessionMod]) {
     await mod.link((spec) => map.get(spec));
     await mod.evaluate();
   }
@@ -533,7 +542,7 @@ async function rdpSessionFixture({ apiImpl = null } = {}) {
 }
 
 test('RDP 握手中销毁窗格:预生成 sessionId 立即断开,迟到成功仅发补偿断开且绝不重启统计', async () => {
-  const pending = Promise.withResolvers();
+  const pending = createDeferred();
   const { pane: paneNs, session, calls } = await rdpSessionFixture({
     apiImpl: (channel) => (channel === 'rdp:connect' ? pending.promise : Promise.resolve({})),
   });
@@ -569,7 +578,7 @@ test('RDP 握手中销毁窗格:预生成 sessionId 立即断开,迟到成功仅
 });
 
 test('RDP 证书等待期间取消:立即按预生成 sessionId 断开,迟到拒绝或成功均不覆盖状态', async () => {
-  const pending = Promise.withResolvers();
+  const pending = createDeferred();
   const { pane: paneNs, session, calls, state, emit } = await rdpSessionFixture({
     apiImpl: (channel) => (channel === 'rdp:connect' ? pending.promise : Promise.resolve({})),
   });
@@ -604,7 +613,7 @@ test('RDP 同窗格快速重连:旧代延迟拒绝与延迟成功均不破坏新
   const { pane: paneNs, session, calls, rafQueue, cancelledRafs } = await rdpSessionFixture({
     apiImpl: (channel) => {
       if (channel === 'rdp:connect') {
-        const d = Promise.withResolvers();
+        const d = createDeferred();
         deferreds.push(d);
         return d.promise;
       }
@@ -861,7 +870,7 @@ test('慢解压链容量边界与代次守卫:超出解压前上限触发全帧�
       generation: gen1,
       maxPreInflateBytes: 300,
       inflate: () => {
-        const d = Promise.withResolvers();
+        const d = createDeferred();
         inflateQueue.push(d);
         return d.promise;
       },
@@ -952,7 +961,7 @@ test('大压缩整帧解压期间脏帧超限:保留并绘出在途整帧,同时
       generation: gen,
       maxPreInflateBytes: 300,
       inflate: () => {
-        const d = Promise.withResolvers();
+        const d = createDeferred();
         inflates.push(d);
         return d.promise;
       },
@@ -999,7 +1008,7 @@ test('大压缩整帧解压期间脏帧超限:保留并绘出在途整帧,同时
 });
 
 test('RDP 建连完成前发生溢流或早期 resync 失败:connect 落地后立即补发 rdp:resync 且节流过期可重试', async () => {
-  const connectDeferred = Promise.withResolvers();
+  const connectDeferred = createDeferred();
   let failFirstResync = true;
   const { pane: paneNs, session, pipeline, calls } = await rdpSessionFixture({
     apiImpl: (channel) => {
@@ -1047,12 +1056,12 @@ test('RDP 建连完成前发生溢流或早期 resync 失败:connect 落地后�
 
 test('RDP 证书浮层点击取消后立即重连:未决 IPC 落地绝不覆盖新一代连接状态', async () => {
   const connectDeferreds = [];
-  const disconnectDeferred = Promise.withResolvers();
-  const certReplyDeferred = Promise.withResolvers();
+  const disconnectDeferred = createDeferred();
+  const certReplyDeferred = createDeferred();
   const { pane: paneNs, session, state, emit } = await rdpSessionFixture({
     apiImpl: (channel) => {
       if (channel === 'rdp:connect') {
-        const d = Promise.withResolvers();
+        const d = createDeferred();
         connectDeferreds.push(d);
         return d.promise;
       }

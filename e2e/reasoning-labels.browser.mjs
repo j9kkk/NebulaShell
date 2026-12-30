@@ -19,19 +19,12 @@
 // 用法:node e2e/reasoning-labels.browser.mjs
 // 依赖:playwright + 本地 chromium(见下方 resolvePlaywright / resolveChromium 的探测顺序);
 //      缺依赖时打印 SKIP 并以退出码 2 结束 —— 那不是"通过"。
-import fs from 'node:fs';
-import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
-import { createRequire } from 'node:module';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dist = path.join(root, 'dist');
-const PASS = '\x1b[32m✔\x1b[0m';
-const FAIL = '\x1b[31m✗\x1b[0m';
-const SKIP = '\x1b[33m…\x1b[0m';
+import {
+  FAIL,
+  PASS,
+  SKIP,
+  withBrowserSession,
+} from './helpers/browser-harness.mjs';
 
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -43,41 +36,6 @@ const skip = (name, detail = '') => {
 };
 const near = (a, b, tol = 0.5) => Math.abs(a - b) <= tol;
 const now = () => new Date().toISOString();
-
-async function resolvePlaywright() {
-  const candidates = [];
-  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE);
-  candidates.push(path.join(root, 'node_modules/playwright/index.mjs'));
-  candidates.push(path.join(root, 'node_modules/playwright-core/index.mjs'));
-  const npx = path.join(os.homedir(), '.npm/_npx');
-  if (fs.existsSync(npx)) {
-    for (const dir of await readdir(npx)) {
-      candidates.push(path.join(npx, dir, 'node_modules/playwright/index.mjs'));
-      candidates.push(path.join(npx, dir, 'node_modules/playwright-core/index.mjs'));
-    }
-  }
-  for (const file of candidates) {
-    if (!file || !fs.existsSync(file)) continue;
-    try {
-      return await import(pathToFileURL(file).href);
-    } catch { /* 下一个候选 */ }
-  }
-  return null;
-}
-
-async function resolveChromium() {
-  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
-  const cache = path.join(os.homedir(), '.cache/ms-playwright');
-  if (!fs.existsSync(cache)) return null;
-  const dirs = (await readdir(cache)).filter((d) => d.startsWith('chromium-')).sort().reverse();
-  for (const dir of dirs) {
-    for (const rel of ['chrome-linux/chrome', 'chrome-linux/headless_shell', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium']) {
-      const file = path.join(cache, dir, rel);
-      if (fs.existsSync(file)) return file;
-    }
-  }
-  return null;
-}
 
 /// 假后端:只实现启动与 AI 模型配置相关的通道;其余返回空数据。
 /// 主题走 settings.terminal.theme(与真实启动一致),NB_THEME=light 可跑亮色。
@@ -190,53 +148,6 @@ const FIXTURE = {
   ],
 };
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-};
-
-async function buildSite(dir, theme) {
-  await mkdir(dir, { recursive: true });
-  for (const entry of await readdir(dist, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    await copyFile(path.join(dist, entry.name), path.join(dir, entry.name));
-  }
-  const html = await readFile(path.join(dist, 'index.html'), 'utf8');
-  const marker = '<script src="./nebula-shim.js"></script>';
-  if (!html.includes(marker)) throw new Error('dist/index.html 里找不到 nebula-shim 脚本标签,构建产物结构与预期不符');
-  await writeFile(
-    path.join(dir, 'index.html'),
-    html.replace(marker, `<script src="./mock.js"></script>\n  ${marker}`),
-  );
-  await writeFile(path.join(dir, 'mock.js'), mockSource(FIXTURE, theme));
-}
-
-function serve(dir) {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const url = decodeURIComponent((req.url || '/').split('?')[0]);
-      if (url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-      const rel = url === '/' ? 'index.html' : url.replace(/^\/+/, '');
-      const file = path.join(dir, rel);
-      if (!file.startsWith(dir)) { res.writeHead(403); res.end('forbidden'); return; }
-      const body = await readFile(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
-      res.end(body);
-    } catch {
-      res.writeHead(404);
-      res.end('not found');
-    }
-  });
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  });
-}
-
 /// 一次采样:菜单/滑轨/刻度的矩形 + 档位显示面状态
 const GEO = () => {
   const box = (sel) => {
@@ -325,59 +236,30 @@ function geometryDrift(samples) {
 }
 
 async function main() {
-  if (!fs.existsSync(path.join(dist, 'index.html')) || !fs.existsSync(path.join(dist, 'app.js'))) {
-    console.error('缺少 dist/ 构建产物:先跑 `npm run build:web`');
-    process.exit(1);
-  }
-  const pw = await resolvePlaywright();
-  const chrome = await resolveChromium();
-  if (!pw || !pw.chromium) {
-    skip('playwright 不可用(设 PLAYWRIGHT_MODULE 或 npm i -D playwright)');
-    process.exit(2);
-  }
-  if (!chrome) {
-    skip('本地 chromium 不可用(设 CHROME_PATH 或 npx playwright install chromium)');
-    process.exit(2);
-  }
-
-  const work = await mkdtemp(path.join(os.tmpdir(), 'nb-reasoning-'));
-  const site = path.join(work, 'site');
-  // NB_THEME=light 跑亮色:配色走 token,几何断言与主题无关,两种主题都要过
-  const theme = process.env.NB_THEME === 'light' ? 'light' : 'nebula';
-  await buildSite(site, theme);
-  const server = await serve(site);
-  const url = `http://127.0.0.1:${server.address().port}/index.html`;
-
-  const browser = await pw.chromium.launch({ headless: true, executablePath: chrome, args: ['--no-sandbox'] });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce' });
-  const page = await context.newPage();
-  const pageErrors = [];
-  page.on('pageerror', (e) => pageErrors.push(String(e.message)));
-  page.on('console', (m) => { if (m.type() === 'error') pageErrors.push('console: ' + m.text()); });
-
-  const waitHidden = (sel) => page.locator(sel).waitFor({ state: 'hidden' });
-  const shotDir = process.env.SHOT_DIR ? path.resolve(process.env.SHOT_DIR) : path.join(work, 'shots');
-  await mkdir(shotDir, { recursive: true });
-  const snap = async (name) => {
-    const file = path.join(shotDir, `${name}-${theme}.png`);
-    await page.screenshot({ path: file });
-    console.log(`   [shot] ${file}`);
-    return file;
-  };
-  const openMenu = async () => {
-    if (await page.locator('#ai-model-menu').isHidden()) await page.locator('#ai-model-trigger').click();
-    await page.waitForSelector('#ai-model-menu:not(.hidden)');
-    await page.waitForFunction(() => {
-      const el = document.querySelector('#ai-model-reasoning');
-      return el && !el.classList.contains('hidden');
-    });
-    await page.waitForTimeout(60);
-  };
-  const closeMenu = async () => {
-    if (await page.locator('#ai-model-menu').isVisible()) {
-      await page.keyboard.press('Escape');
-      await waitHidden('#ai-model-menu');
-    }
+  const run = await withBrowserSession(
+    {
+      prefix: 'nb-reasoning-',
+      mockData: FIXTURE,
+      buildMockScript: ({ theme, mockData }) => mockSource(mockData, theme),
+      viewport: { width: 1280, height: 820 },
+      reducedMotion: 'reduce',
+    },
+    async ({ url, browser, page, pageErrors, snap }) => {
+      const waitHidden = (sel) => page.locator(sel).waitFor({ state: 'hidden' });
+      const openMenu = async () => {
+        if (await page.locator('#ai-model-menu').isHidden()) await page.locator('#ai-model-trigger').click();
+        await page.waitForSelector('#ai-model-menu:not(.hidden)');
+        await page.waitForFunction(() => {
+          const el = document.querySelector('#ai-model-reasoning');
+          return el && !el.classList.contains('hidden');
+        });
+        await page.waitForTimeout(60);
+      };
+      const closeMenu = async () => {
+        if (await page.locator('#ai-model-menu').isVisible()) {
+          await page.keyboard.press('Escape');
+          await waitHidden('#ai-model-menu');
+        }
   };
   const stepSlider = async (key) => {
     // 真实键盘路径:聚焦原生 range 后按方向键,验证不只鼠标能用
@@ -429,8 +311,7 @@ async function main() {
   };
   const readLevels = readLevelsOn(page);
 
-  try {
-    await page.goto(url, { waitUntil: 'load' });
+  await page.goto(url, { waitUntil: 'load' });
     await page.waitForFunction(() => !!window.__nbTest && document.querySelector('#ai-model-trigger'));
     // 右侧 AI 面板默认收起:点侧栏「AI 助手」按钮打开(真实入口,不是直接改 class)
     await page.locator('#rail-ai').click();
@@ -1009,12 +890,12 @@ async function main() {
 
     check('全程无脚本异常(结束)', pageErrors.length === 0, pageErrors.join(' | '));
 
-    await page.screenshot({ path: path.join(work, 'reasoning-labels.png') });
-  } finally {
-    await context.close().catch(() => {});
-    await browser.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (!process.env.KEEP_BROWSER_WORK) await rm(work, { recursive: true, force: true });
+    await snap('reasoning-labels');
+    },
+  );
+  if (run.skipped) {
+    skip(run.reason);
+    process.exit(2);
   }
 
   const failed = results.filter((r) => !r.ok);

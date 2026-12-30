@@ -223,6 +223,11 @@ pub enum LogMsg {
         at: DateTime<Local>,
         event: LogEvent,
     },
+    #[cfg(test)]
+    Pause {
+        entered: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
 }
 
 impl LogMsg {
@@ -236,6 +241,8 @@ impl LogMsg {
                 LogEvent::Marker { text } => text.len() + 40,
                 LogEvent::Stopped { reason } => reason.len() + 80,
             },
+            #[cfg(test)]
+            LogMsg::Pause { .. } => 0,
         }
     }
 }
@@ -257,8 +264,15 @@ pub struct LogEntry {
     bytes: Arc<AtomicU64>,
     /// 见 mark_connected:初值 = 日志是否开在已连接的会话上
     ever_connected: AtomicBool,
-    /// 连接即录:连接失败/取消时据此判断是否删除空文件
+    /// 连接即录:连接失败/取消时据此判断是否删除空文件（仅在写线程真正处理后置位）
     has_content: Arc<AtomicBool>,
+    /// 已有正文/前置屏幕内容成功入队（早于写线程消费），供重连复用判定避免拆分录制
+    content_enqueued: AtomicBool,
+    /// 自动录制的待决归属令牌：0 表示非待决（手动/已提交/已被新代接管），
+    /// 非 0 表示仍由对应建连尝试独占，用于在 `state.logs` 临界区内精确核验归属。
+    pending_owner: AtomicU64,
+    /// 本条录制最近一次状态迁移的单调序号（在 `state.logs` 临界区内分配）
+    state_seq: AtomicU64,
     queued: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     drop_notified: AtomicBool,
@@ -305,6 +319,9 @@ impl LogEntry {
             bytes,
             ever_connected: AtomicBool::new(connected_at_start),
             has_content,
+            content_enqueued: AtomicBool::new(false),
+            pending_owner: AtomicU64::new(0),
+            state_seq: AtomicU64::new(0),
             queued,
             dropped,
             drop_notified: AtomicBool::new(false),
@@ -333,7 +350,59 @@ impl LogEntry {
     }
 
     pub fn has_content(&self) -> bool {
-        self.has_content.load(Ordering::Relaxed)
+        self.has_content.load(Ordering::Acquire)
+    }
+
+    /// 是否已有内容被写线程处理或已成功入队等待写线程排空。
+    pub fn has_content_or_queued(&self) -> bool {
+        self.has_content.load(Ordering::Acquire) || self.content_enqueued.load(Ordering::Acquire)
+    }
+
+    /// 记录最近一次在 `state.logs` 临界区内分配的状态事件序号。
+    pub fn set_seq(&self, seq: u64) {
+        self.state_seq.store(seq, Ordering::Release);
+    }
+
+    /// 读取当前条目的最新状态事件序号。
+    pub fn seq(&self) -> u64 {
+        self.state_seq.load(Ordering::Acquire)
+    }
+
+    /// 登记自动录制的待决归属令牌（非 0）。
+    pub fn set_pending_owner(&self, owner: u64) {
+        self.pending_owner.store(owner, Ordering::Release);
+    }
+
+    /// 是否仍为尚未提交/未被接管的待决自动录制。
+    pub fn is_pending_auto(&self) -> bool {
+        self.pending_owner.load(Ordering::Acquire) != 0
+    }
+
+    /// 仅当当前待决归属仍等于 `owner` 时才清零，避免误清已移交的归属或重复释放。
+    pub fn release_pending_owner(&self, owner: u64) -> bool {
+        if owner == 0 {
+            return false;
+        }
+        self.pending_owner
+            .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// 复用已有待决录制时在临界区内清除旧归属，使旧建连的失败/取消清理立即失效。
+    pub fn clear_pending_owner(&self) {
+        self.pending_owner.store(0, Ordering::Release);
+    }
+
+    /// 仅测试用：把写线程确定性地暂停在队列当前点，用于复现「输出已排队但写线程尚未消费」时序。
+    #[cfg(test)]
+    pub(crate) fn pause_worker(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let _ = self.send(LogMsg::Pause {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
     }
 
     fn send(&self, msg: LogMsg) -> Result<(), RecordError> {
@@ -342,6 +411,7 @@ impl LogEntry {
             self.sender.lock().unwrap().take();
             return Ok(());
         }
+        let is_content = matches!(msg, LogMsg::Data { .. } | LogMsg::Preamble { .. });
         let len = msg.wire_len();
         if self.queued.load(Ordering::Relaxed) + len as u64 > MAX_QUEUED_BYTES as u64 {
             return self.note_drop(len);
@@ -352,6 +422,9 @@ impl LogEntry {
         };
         match sender.try_send(msg) {
             Ok(()) => {
+                if is_content {
+                    self.content_enqueued.store(true, Ordering::Release);
+                }
                 self.queued.fetch_add(len as u64, Ordering::Relaxed);
                 Ok(())
             }

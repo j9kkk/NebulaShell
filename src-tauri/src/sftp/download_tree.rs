@@ -30,7 +30,7 @@ pub struct DownloadTreeState {
 /// - local_root 必须已存在:多选/目录下载共用,逐项写入其下;
 /// - 单文件/空目录逐项执行,普通单文件业务错误不中断其它项;
 /// - 遇通道死亡/超时错误立即中止并向上返回 Err,由外层按同 epoch 自愈恢复;
-/// - 每文件先写 <name>.nbpart-<tag> 再 rename,取消/失败不留半成品;
+/// - 每文件先写 .<name>.nbpart-<tag> 再原子非覆盖发布(已有文件按共享规则避让重命名),取消/失败不留半成品;
 /// - 符号链接与特殊文件(lstat 类型位)按策略跳过并上报 skip;
 /// - cancel 检查在枚举与逐文件边界,取消返回 cancelled 计数。
 pub async fn download_tree<
@@ -73,6 +73,143 @@ pub async fn download_tree_with_state<
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     state: &mut DownloadTreeState,
 ) -> Result<Value, String> {
+    download_tree_with_state_and_gate(
+        sftp,
+        app,
+        session_id,
+        remote_root,
+        local_root,
+        task_id,
+        cancel,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_tree_with_state_and_gate<
+    R: tauri::Runtime,
+    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
+>(
+    sftp: &russh_sftp::client::SftpSession,
+    app: E,
+    session_id: String,
+    remote_root: &str,
+    local_root: &str,
+    task_id: Option<&str>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    finish_gate: Option<super::PublishGate>,
+    state: &mut DownloadTreeState,
+) -> Result<Value, String> {
+    download_tree_with_state_and_mode(
+        sftp,
+        app,
+        session_id,
+        remote_root,
+        local_root,
+        task_id,
+        cancel,
+        finish_gate,
+        state,
+        super::transfer::PublishNoReplaceMode::Native,
+        #[cfg(test)]
+        DownloadTreeTestHooks::default(),
+    )
+    .await
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DownloadTreeTestHooks {
+    /// 每个文件在每次同步 hard_link 尝试前调用（参数为当前文件名与 attempt 序号）
+    pub(crate) before_hard_link: Option<std::sync::Arc<dyn Fn(&str, usize) + Send + Sync>>,
+    /// 每个文件同步 hard_link 提交成功后调用（参数为当前文件名与 attempt 序号）
+    pub(crate) after_hard_link_commit: Option<std::sync::Arc<dyn Fn(&str, usize) + Send + Sync>>,
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_tree_for_test<
+    R: tauri::Runtime,
+    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
+>(
+    sftp: &russh_sftp::client::SftpSession,
+    app: E,
+    session_id: String,
+    remote_root: &str,
+    local_root: &str,
+    task_id: Option<&str>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    finish_gate: Option<super::PublishGate>,
+    hooks: DownloadTreeTestHooks,
+) -> Result<Value, String> {
+    let mut state = DownloadTreeState::default();
+    download_tree_with_state_and_mode(
+        sftp,
+        app,
+        session_id,
+        remote_root,
+        local_root,
+        task_id,
+        cancel,
+        finish_gate,
+        &mut state,
+        super::transfer::PublishNoReplaceMode::Native,
+        hooks,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn download_tree_with_publish_mode<
+    R: tauri::Runtime,
+    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
+>(
+    sftp: &russh_sftp::client::SftpSession,
+    app: E,
+    session_id: String,
+    remote_root: &str,
+    local_root: &str,
+    task_id: Option<&str>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    publish_mode: super::transfer::PublishNoReplaceMode,
+) -> Result<Value, String> {
+    let mut state = DownloadTreeState::default();
+    download_tree_with_state_and_mode(
+        sftp,
+        app,
+        session_id,
+        remote_root,
+        local_root,
+        task_id,
+        cancel,
+        None,
+        &mut state,
+        publish_mode,
+        DownloadTreeTestHooks::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_tree_with_state_and_mode<
+    R: tauri::Runtime,
+    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
+>(
+    sftp: &russh_sftp::client::SftpSession,
+    app: E,
+    session_id: String,
+    remote_root: &str,
+    local_root: &str,
+    task_id: Option<&str>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    finish_gate: Option<super::PublishGate>,
+    state: &mut DownloadTreeState,
+    publish_mode: super::transfer::PublishNoReplaceMode,
+    #[cfg(test)] test_hooks: DownloadTreeTestHooks,
+) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
     if !valid_local_root(local_root) {
         return Err("本地目标必须是绝对路径".into());
@@ -83,6 +220,16 @@ pub async fn download_tree_with_state<
             .map(|c| c.load(Ordering::Acquire))
             .unwrap_or(false)
     };
+    let finish_cancelled = || match &finish_gate {
+        Some(gate) => !gate(),
+        None => cancelled(),
+    };
+    if cancelled() {
+        return Ok(json!({
+            "cancelled": true, "done": state.done, "skipped": state.skipped,
+            "failed": state.failed, "bytes": state.task_bytes, "lastError": state.last_error
+        }));
+    }
     // (remote_dir, local_dir, display) 栈式遍历,避免 async 递归装箱
     // 顶层项先 lstat 分型:单文件直接 download_one,目录才入栈遍历
     // (copy 一个文件时 remote_root 本身是文件,readdir 必然失败)
@@ -99,14 +246,14 @@ pub async fn download_tree_with_state<
         .unwrap_or(&root_path)
         .to_string();
     if root_is_symlink {
-        return Ok(
-            json!({ "cancelled": false, "done": 0, "skipped": 1, "failed": 0, "lastError": None::<String> }),
-        );
+        return Ok(json!({
+            "cancelled": finish_cancelled(), "done": 0, "skipped": 1, "failed": 0, "lastError": None::<String>
+        }));
     }
     if !root_meta.is_dir() {
         if state.completed_remote.contains(&root_path) {
             return Ok(json!({
-                "cancelled": false, "done": state.done, "skipped": state.skipped,
+                "cancelled": finish_cancelled(), "done": state.done, "skipped": state.skipped,
                 "failed": state.failed, "bytes": state.task_bytes, "lastError": None::<String>
             }));
         }
@@ -124,6 +271,9 @@ pub async fn download_tree_with_state<
             task_id,
             (state.task_bytes, state.done),
             cancel.as_ref(),
+            publish_mode,
+            #[cfg(test)]
+            &test_hooks,
         )
         .await
         {
@@ -131,17 +281,18 @@ pub async fn download_tree_with_state<
                 state.completed_remote.insert(root_path);
                 state.done += 1;
                 state.task_bytes += bytes;
+                // 最后一项提交后仍复查取消：已提交文件不回滚，若取消已到达则返回 cancelled: true。
                 Ok(json!({
-                    "cancelled": false, "done": state.done, "skipped": 0,
+                    "cancelled": finish_cancelled(), "done": state.done, "skipped": 0,
                     "failed": 0, "bytes": state.task_bytes, "lastError": None::<String>
                 }))
             }
             Err(e) if e == "__cancelled__" => Ok(
-                json!({ "cancelled": true, "done": 0, "skipped": 0, "failed": 0, "lastError": None::<String> }),
+                json!({ "cancelled": true, "done": state.done, "skipped": state.skipped, "failed": state.failed, "bytes": state.task_bytes, "lastError": None::<String> }),
             ),
             Err(e) if super::is_channel_dead_error(&e) => Err(e),
             Err(e) => Ok(
-                json!({ "cancelled": false, "done": 0, "skipped": 0, "failed": 1, "lastError": Some(format!("{root_name}: {e}")) }),
+                json!({ "cancelled": finish_cancelled(), "done": 0, "skipped": 0, "failed": 1, "lastError": Some(format!("{root_name}: {e}")) }),
             ),
         };
     }
@@ -257,6 +408,9 @@ pub async fn download_tree_with_state<
                 task_id,
                 (state.task_bytes, state.done),
                 cancel.as_ref(),
+                publish_mode,
+                #[cfg(test)]
+                &test_hooks,
             )
             .await
             {
@@ -291,14 +445,23 @@ pub async fn download_tree_with_state<
             }
         }
     }
+    // 整批最后一项结束后复查取消（并经 finish_gate 原子收口）：已提交文件不回滚，
+    // 若最后一项提交期间或之后已触发取消，必须返回 cancelled: true。
     Ok(json!({
-        "cancelled": false, "done": state.done, "skipped": state.skipped,
+        "cancelled": finish_cancelled(), "done": state.done, "skipped": state.skipped,
         "failed": state.failed, "bytes": state.task_bytes, "lastError": state.last_error
     }))
 }
 
-/// 单文件下载(带 .part 原子发布):download 的原子化变体,进度事件带 display。
+enum TreePublishOutcome {
+    Published,
+    Cancelled,
+    Err(String),
+}
+
+/// 单文件下载(带 .part 原子非覆盖发布):download 的原子化变体,进度事件带 display。
 /// 事件补 remoteDir(源文件父目录),前端按 (sessionId, cwd) 归属,不再串台。
+#[allow(clippy::too_many_arguments)]
 async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + Sync + 'static>(
     sftp: &russh_sftp::client::SftpSession,
     app: &E,
@@ -309,6 +472,8 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     task_id: Option<&str>,
     progress_base: (u64, u64),
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    publish_mode: super::transfer::PublishNoReplaceMode,
+    #[cfg(test)] test_hooks: &DownloadTreeTestHooks,
 ) -> Result<u64, String> {
     use std::sync::atomic::Ordering;
     const CHUNK: usize = 64 * 1024;
@@ -320,35 +485,19 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file.bin".into());
-    // 已存在的本地文件加 (1) 后缀,不静默覆盖用户文件
-    let mut final_path = local_path.to_path_buf();
-    let mut attempt = 0;
-    while final_path.exists() {
-        attempt += 1;
-        if attempt > 1000 {
-            return Err("找不到可用的本地文件名(已尝试 1000 个)".into());
-        }
-        final_path = match name.rfind('.').filter(|i| *i > 0) {
-            Some(i) => {
-                local_path.with_file_name(format!("{} ({}){}", &name[..i], attempt, &name[i..]))
-            }
-            None => local_path.with_file_name(format!("{name} ({attempt})")),
-        };
-    }
-    let part_path = final_path.with_file_name(format!(
-        ".{}.nbpart-{}",
-        name,
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let parent_dir = match local_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
     let meta = sftp
         .metadata(remote_path)
         .await
         .map_err(|e| e.to_string())?;
-    let total = meta.size.unwrap_or(0);
+    let expected_len = meta.size;
+    let total = expected_len.unwrap_or(0);
     let mut remote = sftp.open(remote_path).await.map_err(|e| e.to_string())?;
-    let mut local = tokio::fs::File::create(&part_path)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (part_path, mut local) =
+        super::transfer::create_exclusive_local_temp(parent_dir, &name).await?;
     let mut buf = vec![0u8; CHUNK];
     let mut got: u64 = 0;
     let mut throttle = ProgressThrottle::new();
@@ -356,26 +505,35 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     loop {
         if cancelled() {
             drop(local);
-            let _ = tokio::fs::remove_file(&part_path).await;
+            super::transfer::remove_temp_file(&part_path).await;
             return Err("__cancelled__".into());
         }
         let n = match remote.read(&mut buf).await {
             Ok(n) => n,
             Err(e) => {
                 drop(local);
-                let _ = tokio::fs::remove_file(&part_path).await;
+                super::transfer::remove_temp_file(&part_path).await;
                 return Err(e.to_string());
             }
         };
         if n == 0 {
             break;
         }
+        got += n as u64;
+        if let Some(exp) = expected_len {
+            if got > exp {
+                drop(local);
+                super::transfer::remove_temp_file(&part_path).await;
+                return Err(format!(
+                    "远端文件长度在传输中发生变化（预期 {exp} 字节，实际已超过）"
+                ));
+            }
+        }
         if let Err(e) = local.write_all(&buf[..n]).await {
             drop(local);
-            let _ = tokio::fs::remove_file(&part_path).await;
+            super::transfer::remove_temp_file(&part_path).await;
             return Err(e.to_string());
         }
-        got += n as u64;
         if let Some(pct) = throttle.tick(got, total) {
             emit_evt(
                 app,
@@ -389,15 +547,107 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
             );
         }
     }
+    if let Err(e) = super::transfer::verify_downloaded_len(expected_len, got) {
+        drop(local);
+        super::transfer::remove_temp_file(&part_path).await;
+        return Err(e);
+    }
     if let Err(e) = local.flush().await {
         drop(local);
-        let _ = tokio::fs::remove_file(&part_path).await;
+        super::transfer::remove_temp_file(&part_path).await;
         return Err(e.to_string());
     }
     drop(local);
-    if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(e.to_string());
+    if cancelled() {
+        super::transfer::remove_temp_file(&part_path).await;
+        return Err("__cancelled__".into());
     }
-    Ok(got)
+    // 已存在的本地文件按共享命名规则加 (n) 后缀,绝不静默覆盖用户文件。
+    // 将同步 hard_link 与取消复查放在同一次 spawn_blocking 内（不跨 await 持锁、不阻塞全局注册表）：
+    // 每次提交与重命名避让重试前都紧挨同步 hard_link 复查取消，避免异步窗口内误发布；
+    // 一旦 hard_link 成功即已提交，不回滚已落盘文件，仅清理本次临时链接。
+    let part_for_publish = part_path.clone();
+    let base_target = local_path.to_path_buf();
+    let file_name = name.clone();
+    let cancel_for_publish = cancel.cloned();
+    #[cfg(test)]
+    let before_hook = test_hooks.before_hard_link.clone();
+    #[cfg(test)]
+    let after_hook = test_hooks.after_hard_link_commit.clone();
+    let publish_outcome = tokio::task::spawn_blocking(move || {
+        let is_cancelled = || {
+            cancel_for_publish
+                .as_ref()
+                .map(|c| c.load(Ordering::Acquire))
+                .unwrap_or(false)
+        };
+        for attempt in 0..=1000 {
+            if is_cancelled() {
+                return TreePublishOutcome::Cancelled;
+            }
+            let candidate = base_target
+                .with_file_name(crate::session_meta::numbered_name(&file_name, attempt));
+            #[cfg(test)]
+            if let Some(ref hook) = before_hook {
+                hook(&file_name, attempt);
+            }
+            // 不可撤销点：此处 `cancel.load(Ordering::Acquire)` 通过即视为该单文件确定进入
+            // 同步 `std::fs::hard_link` 系统调用提交（attempt=0 为原名，冲突后逐次递增编号并
+            // 在每次重试前复查）。一旦越过此检查进入内核系统调用，不再承诺撤销该单文件本身；
+            // 此后到达的取消仅阻止后续文件提交，并确保整批返回值（含最后一项后）上报 `cancelled: true`，
+            // 已提交落盘的文件不回滚。
+            if is_cancelled() {
+                return TreePublishOutcome::Cancelled;
+            }
+            let link_res = match publish_mode {
+                super::transfer::PublishNoReplaceMode::Native => {
+                    std::fs::hard_link(&part_for_publish, &candidate)
+                }
+                #[cfg(test)]
+                super::transfer::PublishNoReplaceMode::SimulateUnsupported => {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "simulated hard_link unsupported",
+                    ))
+                }
+            };
+            match link_res {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if let Some(ref hook) = after_hook {
+                        hook(&file_name, attempt);
+                    }
+                    return TreePublishOutcome::Published;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::CrossesDevices
+                            | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    return TreePublishOutcome::Err(format!(
+                        "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
+                    ));
+                }
+                Err(e) => {
+                    return TreePublishOutcome::Err(format!(
+                        "发布下载文件失败: 原子非覆盖发布失败（硬链接失败且未回退普通重命名，未修改或删除目标文件）: {e}"
+                    ));
+                }
+            }
+        }
+        TreePublishOutcome::Err("找不到可用的本地文件名(已尝试 1000 个)".into())
+    })
+    .await
+    .map_err(|e| format!("发布下载文件失败: {e}"))?;
+
+    super::transfer::remove_temp_file(&part_path).await;
+    match publish_outcome {
+        TreePublishOutcome::Published => Ok(got),
+        TreePublishOutcome::Cancelled => Err("__cancelled__".into()),
+        TreePublishOutcome::Err(e) => Err(e),
+    }
 }

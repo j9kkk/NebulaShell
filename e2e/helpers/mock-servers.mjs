@@ -11,6 +11,14 @@ function readBody(req) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 从 `echo <marker> && pwd` 的工具输出中提取 marker 紧随其后的真实 pwd 完整路径行。
+export function extractExecPwd(toolText, marker = 'NB-EXEC-OK') {
+  const lines = String(toolText || '').split(/\r?\n/).map((line) => line.trim());
+  const idx = lines.indexOf(marker);
+  if (idx < 0 || idx + 1 >= lines.length) return '';
+  return lines[idx + 1];
+}
+
 // AI 主机工具场景:无状态,按请求里的对话进度决定这一轮返回什么(轮次 = 最后一条
 // 用户消息之后的 assistant 条数)。工具调用与结果不配对时像真实服务端一样返回 400,
 // 用来验证中止/清理后历史依然合法。
@@ -28,7 +36,7 @@ function toolScenario(name, body, vars = {}) {
   const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
   const call = (id, name, args) => ({ id, name, args });
   switch (name) {
-    case 'story':
+    case 'story': {
       if (!hasTools) return { text: 'NO-TOOLS' };
       if (round === 0) {
         return { text: '先看看主机和日志。', calls: [
@@ -38,7 +46,13 @@ function toolScenario(name, body, vars = {}) {
         ] };
       }
       if (round === 1) return { calls: [call('c_exec', 'exec', { cmd: 'echo NB-EXEC-OK && pwd' })] };
-      return { text: `STORY-DONE ${lastTool.includes('NB-EXEC-OK') ? 'EXEC-SEEN' : 'EXEC-MISSING'} ${anyTool('upstream timed out') ? 'LOG-SEEN' : 'LOG-MISSING'} ${lastTool.includes('/data') ? 'CWD-SEEN' : 'CWD-MISSING'}` };
+      const actualPwd = extractExecPwd(lastTool, 'NB-EXEC-OK');
+      const expectedCwd = typeof vars.expectedCwd === 'string' && vars.expectedCwd ? vars.expectedCwd : '/home/user';
+      const cwdOk = actualPwd === expectedCwd;
+      return {
+        text: `STORY-DONE ${lastTool.includes('NB-EXEC-OK') ? 'EXEC-SEEN' : 'EXEC-MISSING'} ${anyTool('upstream timed out') ? 'LOG-SEEN' : 'LOG-MISSING'} ${cwdOk ? 'CWD-SEEN' : 'CWD-MISSING'} PWD=${actualPwd || '(empty)'}`,
+      };
+    }
     case 'danger':
       if (round === 0) return { calls: [call('d1', 'exec', { cmd: 'rm -rf /home/user/data/victim' })] };
       return { text: 'DANGER-DONE ' + lastTool.split('\n')[0] };

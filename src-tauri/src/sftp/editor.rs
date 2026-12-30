@@ -16,9 +16,11 @@ pub const EDIT_MAX_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 pub const E_NOT_FILE: &str = "E_NOT_FILE";
 pub const E_TOO_LARGE: &str = "E_TOO_LARGE";
 pub const E_BINARY: &str = "E_BINARY";
+pub const E_ATOMIC_UNSUPPORTED: &str = "E_ATOMIC_UNSUPPORTED";
 
 /// 错误串统一是 `<CODE>: <中文提示>` 的单行信封:前端按前缀分流(二进制/
-/// 超大要改问「用系统程序打开」),用户看到的是冒号后的中文。
+/// 超大要改问「用系统程序打开」，不支持原子替换要问另存或显式确认原位覆盖),
+/// 用户看到的是冒号后的中文。
 pub fn editor_err(code: &str, msg: impl AsRef<str>) -> String {
     format!("{code}: {}", msg.as_ref())
 }
@@ -26,7 +28,11 @@ pub fn editor_err(code: &str, msg: impl AsRef<str>) -> String {
 /// 从错误串里取机读码(E_*),供前端/测试判定;非编辑器错误返回 None。
 pub fn editor_error_code(msg: &str) -> Option<&str> {
     let head = msg.split(':').next().unwrap_or("").trim();
-    matches!(head, E_NOT_FILE | E_TOO_LARGE | E_BINARY).then_some(head)
+    matches!(
+        head,
+        E_NOT_FILE | E_TOO_LARGE | E_BINARY | E_ATOMIC_UNSUPPORTED
+    )
+    .then_some(head)
 }
 
 fn fmt_mib(bytes: u64) -> String {
@@ -103,7 +109,11 @@ pub async fn read_text(
             ),
         ));
     }
-    let mode = meta.permissions.unwrap_or(0o644) & 0o7777;
+    // 远端 STAT 未返回权限位时按最小权限 0600 展示，避免前端误判为全局可读 0644。
+    let mode = meta
+        .permissions
+        .map(|p| p & 0o7777)
+        .unwrap_or(TEMP_FILE_RESTRICTED_MODE);
     let mtime = meta.mtime.unwrap_or(0) as u64 * 1000;
     let mut file = sftp
         .open(remote_path)
@@ -147,43 +157,439 @@ pub async fn read_text(
     }))
 }
 
-/// 写入临时文件后原子替换。返回 Err 时临时文件已由调用方清理,调用方应回退
-/// 原位截断(保留 inode 的权限)。
+/// 远程编辑写回的显式降级/另存选项。
+#[derive(Debug, Clone, Default)]
+pub struct WriteTextOptions {
+    /// 仅当服务端明确不支持原子替换(`AtomicUnsupported`)且用户显式确认时，
+    /// 才允许走原位截断覆写(保留原 inode 权限)。写入失败(`WriteFailure`)与
+    /// 结果未知(`Uncertain`)即使该项为 true 也绝不降级。
+    pub allow_in_place_fallback: bool,
+    /// 另存为新的远端绝对路径（独占创建，不覆盖已存在文件）。
+    pub save_as_path: Option<String>,
+}
+
+/// 临时文件原子替换的强类型失败分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TempReplaceError {
+    /// 写入、关闭或常规失败：绝不得回退原位截断，必须保留原件。
+    WriteFailure {
+        stage: &'static str,
+        message: String,
+        created_tmp: Option<String>,
+    },
+    /// 服务端能力或目录权限不支持原子替换（不可建同目录临时文件 / 不支持 setstat /
+    /// 不支持 posix-rename 覆盖已有文件）：不得静默截断，应引导用户另存或显式确认。
+    AtomicUnsupported {
+        stage: &'static str,
+        message: String,
+        created_tmp: Option<String>,
+    },
+    /// 通道死亡 / 超时 / 断连：远端结果未知，绝不得回退或重放。
+    Uncertain {
+        stage: &'static str,
+        message: String,
+        created_tmp: Option<String>,
+    },
+}
+
+fn is_sftp_error_uncertain(err: &russh_sftp::client::error::Error) -> bool {
+    use russh_sftp::client::error::Error;
+    !matches!(err, Error::Status(_) | Error::Limited(_))
+}
+
+const TEMP_FILE_RESTRICTED_MODE: u32 = 0o600;
+
+fn attrs_with_permissions(mode: u32) -> russh_sftp::protocol::FileAttributes {
+    let mut attrs = russh_sftp::protocol::FileAttributes::default();
+    attrs.permissions = Some(mode & 0o7777);
+    attrs
+}
+
+enum TempOpenError {
+    Uncertain(String),
+    AtomicUnsupported(String),
+    Failure(String),
+}
+
+/// 在目标同目录独占创建权限受限(0600)的临时文件。
+async fn create_exclusive_temp_file(
+    sftp: &russh_sftp::client::SftpSession,
+    sibling_path: &str,
+) -> Result<(String, russh_sftp::client::fs::File), TempOpenError> {
+    use russh_sftp::client::error::Error as SftpErr;
+    use russh_sftp::protocol::{OpenFlags, StatusCode};
+
+    let dir = remote_dir_of(sibling_path);
+    let dir_prefix = dir.trim_end_matches('/');
+    for _ in 0..8 {
+        let candidate = format!(
+            "{}/.nebula-edit-{}.tmp",
+            dir_prefix,
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
+        match sftp
+            .open_with_flags_and_attributes(
+                &candidate,
+                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+                attrs_with_permissions(TEMP_FILE_RESTRICTED_MODE),
+            )
+            .await
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) => {
+                if is_sftp_error_uncertain(&e) {
+                    return Err(TempOpenError::Uncertain(e.to_string()));
+                }
+                if matches!(
+                    e,
+                    SftpErr::Status(ref s)
+                        if matches!(
+                            s.status_code,
+                            StatusCode::OpUnsupported | StatusCode::PermissionDenied
+                        )
+                ) {
+                    return Err(TempOpenError::AtomicUnsupported(e.to_string()));
+                }
+                // SFTP v3 对 EEXIST 常报泛化 Failure：用 lstat 区分名字撞车与真实写错误
+                if matches!(e, SftpErr::Status(ref s) if s.status_code == StatusCode::Failure) {
+                    match sftp.symlink_metadata(&candidate).await {
+                        Ok(_) => continue,
+                        Err(e2) if is_sftp_error_uncertain(&e2) => {
+                            return Err(TempOpenError::Uncertain(e2.to_string()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                return Err(TempOpenError::Failure(e.to_string()));
+            }
+        }
+    }
+    Err(TempOpenError::Failure("无法分配唯一的远端临时文件".into()))
+}
+
+/// 写入临时文件后原子替换。按阶段精确区分写入失败、能力不支持与结果未知，
+/// 并精确携带本次是否成功创建临时文件，确保调用方只清理本次私有临时文件。
 async fn temp_replace(
     sftp: &russh_sftp::client::SftpSession,
-    tmp_path: &str,
     final_path: &str,
     bytes: &[u8],
     mode: u32,
-) -> Result<(), String> {
-    use russh_sftp::protocol::OpenFlags;
-    let mut tmp = sftp
-        .open_with_flags(
-            tmp_path,
-            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
-        )
+) -> Result<(), TempReplaceError> {
+    use russh_sftp::client::error::Error as SftpErr;
+    use russh_sftp::protocol::StatusCode;
+
+    let (tmp_path, mut tmp) = match create_exclusive_temp_file(sftp, final_path).await {
+        Ok(pair) => pair,
+        Err(TempOpenError::Uncertain(message)) => {
+            return Err(TempReplaceError::Uncertain {
+                stage: "open",
+                message,
+                created_tmp: None,
+            });
+        }
+        Err(TempOpenError::AtomicUnsupported(message)) => {
+            return Err(TempReplaceError::AtomicUnsupported {
+                stage: "open",
+                message,
+                created_tmp: None,
+            });
+        }
+        Err(TempOpenError::Failure(message)) => {
+            return Err(TempReplaceError::WriteFailure {
+                stage: "open",
+                message,
+                created_tmp: None,
+            });
+        }
+    };
+
+    // 写入正文前先确保临时文件为受限权限(0600)，防止服务端忽略 OPEN 属性或放宽 umask
+    // 导致敏感内容在写入期间暴露；改不动权限就整条临时路径作废。
+    if let Err(e) = sftp
+        .set_metadata(&tmp_path, attrs_with_permissions(TEMP_FILE_RESTRICTED_MODE))
         .await
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = tmp.write_all(bytes).await {
-        return Err(e.to_string());
+    {
+        if is_sftp_error_uncertain(&e) {
+            drop(tmp);
+            return Err(TempReplaceError::Uncertain {
+                stage: "chmod",
+                message: e.to_string(),
+                created_tmp: Some(tmp_path),
+            });
+        }
+        let _ = tmp.shutdown().await;
+        if matches!(
+            e,
+            SftpErr::Status(ref s)
+                if matches!(
+                    s.status_code,
+                    StatusCode::OpUnsupported | StatusCode::PermissionDenied
+                )
+        ) {
+            return Err(TempReplaceError::AtomicUnsupported {
+                stage: "chmod",
+                message: e.to_string(),
+                created_tmp: Some(tmp_path),
+            });
+        }
+        return Err(TempReplaceError::WriteFailure {
+            stage: "chmod",
+            message: e.to_string(),
+            created_tmp: Some(tmp_path),
+        });
+    }
+
+    let write_res = match tmp.write_all(bytes).await {
+        Ok(()) => tmp.flush().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = write_res {
+        let msg = e.to_string();
+        if super::is_channel_dead_error(&msg) {
+            drop(tmp);
+            return Err(TempReplaceError::Uncertain {
+                stage: "write",
+                message: msg,
+                created_tmp: Some(tmp_path),
+            });
+        }
+        // 先关闭远端句柄再清理临时文件(Windows SFTP 服务端打开中的句柄可能阻止删除)
+        let _ = tmp.shutdown().await;
+        drop(tmp);
+        return Err(TempReplaceError::WriteFailure {
+            stage: "write",
+            message: msg,
+            created_tmp: Some(tmp_path),
+        });
     }
     if let Err(e) = tmp.shutdown().await {
-        return Err(e.to_string());
+        let msg = e.to_string();
+        drop(tmp);
+        if super::is_channel_dead_error(&msg) {
+            return Err(TempReplaceError::Uncertain {
+                stage: "close",
+                message: msg,
+                created_tmp: Some(tmp_path),
+            });
+        }
+        return Err(TempReplaceError::WriteFailure {
+            stage: "close",
+            message: msg,
+            created_tmp: Some(tmp_path),
+        });
     }
-    // 权限必须在 rename 之前同步:rename 落地的新文件带的是服务端 umask(通常
-    // 644),改不动权限就整条临时路径作废 —— 否则 0600 的配置会被静默放宽。
-    let mut attrs = russh_sftp::protocol::FileAttributes::default();
-    attrs.permissions = Some(mode);
-    sftp.set_metadata(tmp_path, attrs)
-        .await
-        .map_err(|e| e.to_string())?;
-    // 目标存在时普通 RENAME 在 OpenSSH 上必失败,原子替换只能走 posix-rename
-    sftp.posix_rename(tmp_path, final_path)
-        .await
-        .map_err(|e| e.to_string())
+
+    // 权限必须在 rename 之前同步成原文件模式(若原文件不是 0600)。
+    let target_mode = mode & 0o7777;
+    if target_mode != TEMP_FILE_RESTRICTED_MODE {
+        if let Err(e) = sftp
+            .set_metadata(&tmp_path, attrs_with_permissions(target_mode))
+            .await
+        {
+            if is_sftp_error_uncertain(&e) {
+                return Err(TempReplaceError::Uncertain {
+                    stage: "chmod",
+                    message: e.to_string(),
+                    created_tmp: Some(tmp_path),
+                });
+            }
+            if matches!(
+                e,
+                SftpErr::Status(ref s)
+                    if matches!(
+                        s.status_code,
+                        StatusCode::OpUnsupported | StatusCode::PermissionDenied
+                    )
+            ) {
+                return Err(TempReplaceError::AtomicUnsupported {
+                    stage: "chmod",
+                    message: e.to_string(),
+                    created_tmp: Some(tmp_path),
+                });
+            }
+            return Err(TempReplaceError::WriteFailure {
+                stage: "chmod",
+                message: e.to_string(),
+                created_tmp: Some(tmp_path),
+            });
+        }
+    }
+
+    // 目标存在时普通 RENAME 在 SFTP v3 上必失败,原子替换只能走 posix-rename@openssh.com。
+    // 使用 posix_rename_strict 保留服务端显式 OpUnsupported 信号，绝不把泛化 Failure 误判为能力不支持。
+    if let Err(e) = sftp.posix_rename_strict(&tmp_path, final_path).await {
+        if is_sftp_error_uncertain(&e) {
+            return Err(TempReplaceError::Uncertain {
+                stage: "rename",
+                message: e.to_string(),
+                created_tmp: Some(tmp_path),
+            });
+        }
+        if matches!(
+            e,
+            SftpErr::Status(ref s) if s.status_code == StatusCode::OpUnsupported
+        ) {
+            return Err(TempReplaceError::AtomicUnsupported {
+                stage: "rename",
+                message: e.to_string(),
+                created_tmp: Some(tmp_path),
+            });
+        }
+        return Err(TempReplaceError::WriteFailure {
+            stage: "rename",
+            message: e.to_string(),
+            created_tmp: Some(tmp_path),
+        });
+    }
+    Ok(())
 }
 
-/// 原位截断覆写(临时文件路径不可用时的回退):保留 inode,权限随之不变。
+/// 另存为新远端文件（同目录独占创建受限权限临时文件，写入前保证具备合适权限，
+/// 最终以禁止覆盖的方式发布；任何失败仅移除本次临时文件，绝不删除目标路径）。
+async fn save_as_new_file(
+    sftp: &russh_sftp::client::SftpSession,
+    target_path: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    use russh_sftp::client::error::Error as SftpErr;
+    use russh_sftp::protocol::StatusCode;
+
+    if !target_path.starts_with('/') || target_path.contains('\0') || target_path.ends_with('/') {
+        return Err("另存目标必须是绝对路径".into());
+    }
+
+    // 预检目标是否已存在（快速失败；并发新建仍由最终禁止覆盖的 RENAME 兜底）
+    match sftp.symlink_metadata(target_path).await {
+        Ok(_) => return Err(format!("另存目标已存在，未覆盖: {target_path}")),
+        Err(e) if is_sftp_error_uncertain(&e) => {
+            return Err(format!("另存检查目标失败: {e}"));
+        }
+        Err(SftpErr::Status(ref s)) if s.status_code == StatusCode::NoSuchFile => {}
+        Err(e) => {
+            return Err(format!("另存检查目标失败: {e}"));
+        }
+    }
+
+    let (tmp_path, mut tmp) = match create_exclusive_temp_file(sftp, target_path).await {
+        Ok(pair) => pair,
+        Err(
+            TempOpenError::Uncertain(msg)
+            | TempOpenError::AtomicUnsupported(msg)
+            | TempOpenError::Failure(msg),
+        ) => {
+            return Err(format!("另存失败(open): {msg}"));
+        }
+    };
+
+    let target_mode = mode & 0o7777;
+    // 写入前确保临时文件具备合适权限：
+    // 1) 优先用 SETSTAT 显式收紧为 0600，避免服务端忽略 OPEN 属性导致敏感内容写入时以 0644 暴露；
+    // 2) 若服务端明确不支持 SETSTAT(OpUnsupported)，通过 lstat 核验 OPEN 实际生效的权限：
+    //    仅当实际权限不宽于原文件权限 `(actual & !target_mode) == 0` 时才允许继续写入；
+    //    否则立刻中止并清理临时文件，绝不把 0600 静默放宽成 0644。
+    let setstat_supported = match sftp
+        .set_metadata(&tmp_path, attrs_with_permissions(TEMP_FILE_RESTRICTED_MODE))
+        .await
+    {
+        Ok(()) => true,
+        Err(e) if is_sftp_error_uncertain(&e) => {
+            drop(tmp);
+            return Err(format!("另存失败(chmod): {e}"));
+        }
+        Err(SftpErr::Status(ref s)) if s.status_code == StatusCode::OpUnsupported => {
+            match sftp.symlink_metadata(&tmp_path).await {
+                Ok(meta) => match meta.permissions.map(|p| p & 0o7777) {
+                    Some(actual) if (actual & !target_mode) == 0 => false,
+                    Some(actual) => {
+                        let _ = tmp.shutdown().await;
+                        let _ = sftp.remove_file(&tmp_path).await;
+                        return Err(format!(
+                            "另存失败(chmod): 服务端不支持设置权限，且临时文件权限({actual:04o})宽于原文件({target_mode:04o})"
+                        ));
+                    }
+                    None => {
+                        let _ = tmp.shutdown().await;
+                        let _ = sftp.remove_file(&tmp_path).await;
+                        return Err(
+                            "另存失败(chmod): 服务端不支持设置权限且未返回临时文件权限".into()
+                        );
+                    }
+                },
+                Err(e2) => {
+                    if is_sftp_error_uncertain(&e2) {
+                        drop(tmp);
+                    } else {
+                        let _ = tmp.shutdown().await;
+                        let _ = sftp.remove_file(&tmp_path).await;
+                    }
+                    return Err(format!(
+                        "另存失败(chmod): 服务端不支持设置权限且无法核验权限: {e2}"
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            let _ = tmp.shutdown().await;
+            let _ = sftp.remove_file(&tmp_path).await;
+            return Err(format!("另存失败(chmod): {e}"));
+        }
+    };
+
+    let write_res = match tmp.write_all(bytes).await {
+        Ok(()) => tmp.flush().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = write_res {
+        let msg = e.to_string();
+        if super::is_channel_dead_error(&msg) {
+            drop(tmp);
+            return Err(format!("另存失败(write): {msg}"));
+        }
+        let _ = tmp.shutdown().await;
+        drop(tmp);
+        let _ = sftp.remove_file(&tmp_path).await;
+        return Err(format!("另存失败(write): {msg}"));
+    }
+
+    if let Err(e) = tmp.shutdown().await {
+        let msg = e.to_string();
+        drop(tmp);
+        if !super::is_channel_dead_error(&msg) {
+            let _ = sftp.remove_file(&tmp_path).await;
+        }
+        return Err(format!("另存失败(close): {msg}"));
+    }
+
+    if setstat_supported && target_mode != TEMP_FILE_RESTRICTED_MODE {
+        if let Err(e) = sftp
+            .set_metadata(&tmp_path, attrs_with_permissions(target_mode))
+            .await
+        {
+            if !is_sftp_error_uncertain(&e) {
+                let _ = sftp.remove_file(&tmp_path).await;
+            }
+            return Err(format!("另存失败(chmod): {e}"));
+        }
+    }
+
+    // 以禁止覆盖的方式发布（普通 SFTP RENAME，绝不调用 posix-rename）；
+    // 失败时仅移除本次临时文件，保护并发新建的他人文件。
+    if let Err(e) = super::publish_remote_file(sftp, &tmp_path, target_path, false).await {
+        if is_sftp_error_uncertain(&e) {
+            return Err(format!("另存发布结果不确定: {e}"));
+        }
+        let _ = sftp.remove_file(&tmp_path).await;
+        if sftp.symlink_metadata(target_path).await.is_ok() {
+            return Err(format!("另存目标已存在，未覆盖: {target_path}"));
+        }
+        return Err(format!("另存失败(rename): {e}"));
+    }
+
+    Ok(())
+}
+
+/// 原位截断覆写(仅在服务端不支持原子替换且用户显式确认时触发):保留 inode,权限随之不变。
 async fn overwrite_in_place(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
@@ -200,6 +606,7 @@ async fn overwrite_in_place(
 
 /// 回写远端文本。expected_sha256 是读出时的原始字节哈希;远端当前哈希不一致
 /// 时(非 force)返回 `{ saved:false, conflict:true, currentSha256 }`,绝不覆盖。
+/// 写入失败或服务端不支持原子替换时绝不静默回退原位截断。
 pub async fn write_text(
     sftp: &russh_sftp::client::SftpSession,
     remote_path: &str,
@@ -207,6 +614,27 @@ pub async fn write_text(
     expected_sha256: Option<&str>,
     eol: Option<&str>,
     force: bool,
+) -> Result<Value, String> {
+    write_text_with_options(
+        sftp,
+        remote_path,
+        content,
+        expected_sha256,
+        eol,
+        force,
+        WriteTextOptions::default(),
+    )
+    .await
+}
+
+pub async fn write_text_with_options(
+    sftp: &russh_sftp::client::SftpSession,
+    remote_path: &str,
+    content: &str,
+    expected_sha256: Option<&str>,
+    eol: Option<&str>,
+    force: bool,
+    options: WriteTextOptions,
 ) -> Result<Value, String> {
     if remote_path.trim().is_empty() {
         return Err(editor_err(E_NOT_FILE, "缺少远端路径"));
@@ -219,7 +647,40 @@ pub async fn write_text(
     if meta.is_dir() {
         return Err(editor_err(E_NOT_FILE, "目录不支持在线编辑"));
     }
-    let mode = meta.permissions.unwrap_or(0o644) & 0o7777;
+    // 远端源 STAT 未提供权限位时绝不能默认 0644（否则会悄悄把原本受限的私密文件放宽成
+    // 全局可读）；按最小权限 0600 处理，若服务端既不支持 SETSTAT 又未在 OPEN 生效 0600，
+    // 后续核验会明确拒绝发布。
+    let mode = meta
+        .permissions
+        .map(|p| p & 0o7777)
+        .unwrap_or(TEMP_FILE_RESTRICTED_MODE);
+    // 前端内容恒为 \n;先规范化再还原,粘贴进别的换行风格也不会叠成 \r\r\n
+    let payload = restore_newlines(&normalize_newlines(content), eol.unwrap_or("lf"));
+    let bytes = payload.as_bytes();
+
+    // 另存为新路径：不触碰原文件，独占创建目标路径
+    if let Some(save_as) = options
+        .save_as_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if super::normalize_abs(save_as) == super::normalize_abs(remote_path) {
+            return Err("另存路径不能与原文件路径相同".into());
+        }
+        save_as_new_file(sftp, save_as, bytes, mode).await?;
+        let after = sftp.metadata(save_as).await.ok();
+        return Ok(json!({
+            "saved": true,
+            "conflict": false,
+            "savedAs": true,
+            "path": save_as,
+            "sha256": sha256_of(bytes),
+            "size": bytes.len(),
+            "mtime": after.and_then(|m| m.mtime).unwrap_or(0) as u64 * 1000,
+        }));
+    }
+
     // 并发校验用原始字节哈希(与 readText 返回的 sha256 同源)。force 直接跳过
     // 这次读取:远端可能已被别人扩成 >硬上限,读全量既白花内存,又会把「强制
     // 覆盖」拦成 E_TOO_LARGE —— 而 force 的语义本来就不需要比对当前内容。
@@ -258,29 +719,52 @@ pub async fn write_text(
             }));
         }
     }
-    // 前端内容恒为 \n;先规范化再还原,粘贴进别的换行风格也不会叠成 \r\r\n
-    let payload = restore_newlines(&normalize_newlines(content), eol.unwrap_or("lf"));
-    let bytes = payload.as_bytes();
-    let dir = remote_dir_of(remote_path);
-    let tmp_path = format!(
-        "{}/.nebula-edit-{}.tmp",
-        dir.trim_end_matches('/'),
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
-    if let Err(temp_err) = temp_replace(sftp, &tmp_path, remote_path, bytes, mode).await {
-        // 若临时替换因通道死亡/超时失败，远端结果不确定，不得再重放原位覆写。
-        if super::is_channel_dead_error(&temp_err) {
-            return Err(format!("保存失败: {temp_err}"));
+
+    let mut fallback_in_place = false;
+    if let Err(temp_err) = temp_replace(sftp, remote_path, bytes, mode).await {
+        match temp_err {
+            TempReplaceError::Uncertain { stage, message, .. } => {
+                // 通道死亡/超时：远端状态不确定，绝不清理猜测路径也不得回退原位覆写。
+                return Err(format!("保存失败({stage}): {message}"));
+            }
+            TempReplaceError::WriteFailure {
+                stage,
+                message,
+                created_tmp,
+            } => {
+                if let Some(tmp_path) = created_tmp {
+                    let _ = sftp.remove_file(&tmp_path).await;
+                }
+                return Err(format!("保存失败({stage}): {message}"));
+            }
+            TempReplaceError::AtomicUnsupported {
+                stage,
+                message,
+                created_tmp,
+            } => {
+                if let Some(tmp_path) = created_tmp {
+                    let _ = sftp.remove_file(&tmp_path).await;
+                }
+                if !options.allow_in_place_fallback {
+                    return Err(editor_err(
+                        E_ATOMIC_UNSUPPORTED,
+                        format!(
+                            "服务端不支持原子替换({stage}: {message})，原文件未修改；可选择另存为新文件或确认原位覆盖"
+                        ),
+                    ));
+                }
+                overwrite_in_place(sftp, remote_path, bytes)
+                    .await
+                    .map_err(|e| format!("原位覆盖保存失败: {e}(原子替换不支持: {message})"))?;
+                fallback_in_place = true;
+            }
         }
-        let _ = sftp.remove_file(&tmp_path).await;
-        overwrite_in_place(sftp, remote_path, bytes)
-            .await
-            .map_err(|e| format!("保存失败: {e}(临时文件写入失败: {temp_err})"))?;
     }
     let after = sftp.metadata(remote_path).await.ok();
     Ok(json!({
         "saved": true,
         "conflict": false,
+        "fallbackInPlace": fallback_in_place,
         "sha256": sha256_of(bytes),
         "size": bytes.len(),
         "mtime": after.and_then(|m| m.mtime).unwrap_or(0) as u64 * 1000,

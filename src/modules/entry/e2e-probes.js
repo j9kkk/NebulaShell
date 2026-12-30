@@ -150,13 +150,23 @@ export function installE2EProbes() {
       modelSwitchOptions: () => [...document.querySelectorAll('#ai-model-menu-list .ai-model-menu-item')].map((b) => b.dataset.model),
       modelSwitchValue: () => savedAiModelId(),
       // 对话气泡的状态类与文本:等待态/流式态渲染的观测点
-      aiBubbles: () => [...((document.querySelector('#ai-messages .ai-thread-view.active') || document.querySelector('#ai-messages') || document).querySelectorAll('.ai-msg'))].map((b) => ({
-        role: b.className.replace(/ai-msg\s*/, '').trim(),
-        text: b.textContent,
-        pending: b.classList.contains('pending'),
-        streaming: b.classList.contains('streaming'),
-        hasSpinner: !!b.querySelector('.ai-spinner'),
-      })),
+      aiBubbles: () => [...((document.querySelector('#ai-messages .ai-thread-view.active') || document.querySelector('#ai-messages') || document).querySelectorAll('.ai-msg'))].map((b) => {
+        const pixelLoader = b.querySelector('.nb-pixel-loader');
+        const spinner = b.querySelector('.ai-spinner');
+        const loader = pixelLoader || spinner;
+        const body = b.querySelector('.ai-body');
+        return {
+          role: b.className.replace(/ai-msg\s*/, '').trim(),
+          text: b.textContent,
+          bodyText: body ? body.textContent : '',
+          pending: b.classList.contains('pending'),
+          streaming: b.classList.contains('streaming'),
+          hasLoader: !!loader,
+          loaderKind: pixelLoader ? 'pixel' : (spinner ? 'spinner' : null),
+          loaderVariant: pixelLoader ? (pixelLoader.dataset?.variant || pixelLoader.getAttribute?.('data-variant') || null) : null,
+          hasSpinner: !!loader,
+        };
+      }),
       // 设置窗口的 AI 分区是否还开着(验证 Esc 只关最上层)
       aiSettingsOpen: () => settingsOpen() && settingsSection() === 'ai',
       settingsOpen: () => settingsOpen(),
@@ -254,6 +264,14 @@ export function installE2EProbes() {
           return -1;
         };
         const bubbleShown = () => !!document.querySelector('#ai-explain-bubble')?.classList.contains('show');
+        // hideExplainBubble 走 runExit 退场动画(160ms 兜底)后才移除 show;
+        // scrollAway 后做有界等待:若正常退场则及时返回,若始终未隐藏则超时后 bubbleAfter 仍为 true 判失败。
+        const waitBubbleHidden = async (timeoutMs = 600) => {
+          const deadline = Date.now() + timeoutMs;
+          while (bubbleShown() && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+        };
         const probe = async (prefix, scrollAway) => {
           const row = rowOf(prefix);
           if (row < 0) return { row };
@@ -264,6 +282,7 @@ export function installE2EProbes() {
           const bubbleBefore = bubbleShown();
           scrollAway();
           await settle();
+          await waitBubbleHidden();
           return { row, visible, offscreen: blocks(), bubbleBefore, bubbleAfter: bubbleShown(), selected: t.getSelection().length };
         };
         // 与滚轮/拖滚动条同一条路径:改 viewport 的 scrollTop,由 xterm 的 scroll 处理换算成行

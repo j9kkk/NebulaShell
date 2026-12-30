@@ -158,6 +158,7 @@ function summaryText(t) {
 function infoTitle(t, text) {
   const lines = [text];
   if (t.kind === 'download' && (t.localPath || t.localRoot)) lines.push('本地:' + (t.localPath || t.localRoot));
+  else if (t.stage === 'waiting' && t.conflict?.dstPath) lines.push('目标:' + t.conflict.dstPath);
   else if (t.dstDir) lines.push('目标:' + t.dstDir);
   return lines.join('\n');
 }
@@ -182,6 +183,7 @@ async function runTaskAction(taskId, action) {
   const t = findTask(taskId);
   if (!t) return;
   if (action === 'clear') {
+    if (!isTerminal(t)) return;
     const idx = tasks.indexOf(t);
     if (idx >= 0) tasks.splice(idx, 1);
     renderTaskCenter();
@@ -334,7 +336,9 @@ function createTaskRow(taskId) {
   // 整行点击只用于打开待处理的冲突;取消只走 ⏹
   row.addEventListener('click', () => {
     const t = findTask(taskId);
-    const pending = t && pendingConflicts.find((c) => c.task === t);
+    const pending = t && pendingConflicts.find(
+      (c) => c.task === t || c.task?.taskId === taskId || c.conflict?.taskId === taskId,
+    );
     if (pending && !conflictOpen) openConflictDialog(pending.task, pending.conflict);
   });
   return rec;
@@ -357,7 +361,9 @@ function updateTaskRow(r, t) {
   }
   setText(r.label, t.label);
   r.label.title = t.label;
-  const conflict = t.stage === 'waiting' && pendingConflicts.some((c) => c.task === t);
+  const conflict = t.stage === 'waiting' && pendingConflicts.some(
+    (c) => c.task === t || c.task?.taskId === t.taskId || c.conflict?.taskId === t.taskId,
+  );
   r.row.classList.toggle('has-conflict', conflict);
   r.row.classList.toggle('active', !isTerminal(t));
   const pct = barPercent(t);
@@ -428,9 +434,10 @@ export function renderTaskCenter() {
   const pop = $('#file-task-popover');
   if (pop) pop.classList.toggle('hidden', !taskPopoverOpen || !tasks.length);
   if (!taskPopoverOpen || !tasks.length) cancelPositionRaf();
-  // 右下角「清除所有任务」:有任务才出现(清除 = 移除全部任务记录,不影响在途传输本身)
+  // 右下角「清除所有任务」:仅清除终态历史记录,保留活跃任务与待决冲突
   const clearAll = $('#btn-file-tasks-clear-all');
-  if (clearAll) clearAll.classList.toggle('hidden', !tasks.length);
+  const hasTerminal = tasks.some((t) => isTerminal(t));
+  if (clearAll) clearAll.classList.toggle('hidden', !hasTerminal);
   syncTicker();
   const list = $('#file-task-list');
   if (!list) return;
@@ -521,11 +528,18 @@ export function bindTaskPopoverUi() {
   const clearAll = $('#btn-file-tasks-clear-all');
   if (clearAll) {
     clearAll.addEventListener('click', () => {
-      // 只清任务记录:在途传输不因此中断(用户可继续看 toast 反馈),
-      // 需要中断在途任务时逐条点 ⏹。
-      tasks.length = 0;
-      pendingConflicts.length = 0;
-      closeOverlay('file-task-popover');
+      // 只清已结束的历史记录:保留活跃任务与待决冲突,不让后端任务失去取消/决策入口。
+      for (let i = tasks.length - 1; i >= 0; i--) {
+        if (isTerminal(tasks[i])) tasks.splice(i, 1);
+      }
+      for (let i = pendingConflicts.length - 1; i >= 0; i--) {
+        const entry = pendingConflicts[i];
+        const entryTask = entry?.task || (entry?.conflict?.taskId ? findTask(entry.conflict.taskId) : null);
+        if (!entryTask || isTerminal(entryTask) || !tasks.includes(entryTask)) {
+          pendingConflicts.splice(i, 1);
+        }
+      }
+      if (!tasks.length) closeOverlay('file-task-popover');
       renderTaskCenter();
     });
   }

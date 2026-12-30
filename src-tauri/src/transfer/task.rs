@@ -4,10 +4,27 @@
 use crate::events::EventSink;
 use crate::session_meta::Endpoint;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 use super::TransferManager;
+
+/// 执行循环提前停止的结构化原因:避免以魔术字符串退出再从其他状态猜测原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StopReason {
+    Cancelled,
+    Interrupted(String),
+    Truncated,
+}
+
+/// 任务收尾进入终态推导的统一结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FinalOutcome {
+    Completed,
+    Cancelled,
+    Truncated,
+}
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -61,12 +78,12 @@ pub struct Task {
     /// "应用到同类冲突"记忆:files→skip/overwrite/rename;dirs→merge/skip/rename
     pub(super) rest_files: Mutex<Option<String>>,
     pub(super) rest_dirs: Mutex<Option<String>>,
-    /// 一次只挂起一个冲突;决策经 oneshot 送达执行循环
-    pub(super) conflict_slot:
-        tokio::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<Value>)>>,
+    /// 一次只挂起一个冲突;决策经 oneshot 送达执行循环(从不跨 await 持锁)
+    pub(super) conflict_slot: Mutex<Option<(String, tokio::sync::oneshot::Sender<Value>)>>,
     pub(super) conflict_seq: AtomicU64,
     pub(super) state: Mutex<TaskState>,
     pub(super) cancel: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
     /// 目标端本任务拥有的远端临时文件;发布/清理成功即移出
     pub(super) temps: Mutex<Vec<String>>,
     pub(super) emitter: EventSink,
@@ -90,6 +107,7 @@ impl Task {
         } else {
             None
         };
+        let (cancel_tx, _) = watch::channel(false);
         Task {
             id,
             batch_id,
@@ -100,13 +118,31 @@ impl Task {
             items,
             rest_files: Mutex::new(rest.clone()),
             rest_dirs: Mutex::new(rest),
-            conflict_slot: tokio::sync::Mutex::new(None),
+            conflict_slot: Mutex::new(None),
             conflict_seq: AtomicU64::new(0),
             state: Mutex::new(TaskState::new()),
             cancel: AtomicBool::new(false),
+            cancel_tx,
             temps: Mutex::new(Vec::new()),
             emitter,
         }
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
+    }
+
+    pub(super) async fn wait_cancelled(&self) {
+        let mut rx = self.cancel_tx.subscribe();
+        if self.cancelled() || *rx.borrow_and_update() {
+            return;
+        }
+        let _ = rx.wait_for(|&cancelled| cancelled).await;
     }
 
     pub(super) fn snapshot(&self) -> Value {
@@ -141,52 +177,92 @@ impl Task {
         );
     }
 
-    /// 状态跃迁:已处于终态时拒绝任何后续改写(终态不可逆守卫)。
+    /// 状态跃迁:已处于终态时拒绝任何后续改写(终态不可逆守卫);已进入 cancelling
+    /// 后也不回退到非终态活跃阶段(waiting/transferring/queued)。
     pub(super) fn set_stage(&self, stage: &'static str) {
         {
             let mut st = self.state.lock().unwrap();
             if is_terminal_stage(st.stage) {
                 return;
             }
+            if st.stage == "cancelling" && stage != "cancelling" {
+                return;
+            }
             st.stage = stage;
         }
         self.emit_task();
     }
 
+    /// 仅更新终态与错误文案(不发事件),供外层在任务注册表锁内与归档原子完成。
+    pub(super) fn settle_state(&self, stage: &'static str, error: Option<String>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if is_terminal_stage(st.stage) {
+            return false;
+        }
+        st.stage = stage;
+        if let Some(e) = error {
+            st.error = Some(e);
+        }
+        true
+    }
+
     /// 落定终态并附错误文案;已终态则不再覆盖,返回是否真的发生了跃迁。
+    #[cfg(test)]
     pub(super) fn settle(&self, stage: &'static str, error: Option<String>) -> bool {
-        {
-            let mut st = self.state.lock().unwrap();
-            if is_terminal_stage(st.stage) {
-                return false;
-            }
-            st.stage = stage;
-            if let Some(e) = error {
-                st.error = Some(e);
-            }
+        if !self.settle_state(stage, error) {
+            return false;
         }
         self.emit_task();
         true
     }
 
-    /// 按取消标志与计数推导并落定终态(done/done-partial/partial/cancelled)。
-    pub(super) fn settle_final(&self, cancelled: bool) {
-        {
-            let mut st = self.state.lock().unwrap();
-            if is_terminal_stage(st.stage) {
-                return;
+    /// 追加或记录任务级错误文案,避免收尾清理覆盖先前的失败/中断原因。
+    pub(super) fn append_error(&self, msg: String) {
+        let mut st = self.state.lock().unwrap();
+        match &mut st.error {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str("; ");
+                existing.push_str(&msg);
             }
-            st.stage = if cancelled {
-                "cancelled"
-            } else if st.files.failed + st.dirs.failed > 0 {
-                "partial"
-            } else if st.files.skipped + st.dirs.skipped > 0 {
-                "done-partial"
-            } else {
-                "done"
-            };
+            slot => *slot = Some(msg),
         }
-        self.emit_task();
+    }
+
+    /// 按执行循环结束原因与计数推导终态(不发事件),供外层与归档原子完成。
+    pub(super) fn settle_final_state(&self, outcome: FinalOutcome) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if is_terminal_stage(st.stage) {
+            return false;
+        }
+        st.stage = match outcome {
+            FinalOutcome::Cancelled => "cancelled",
+            FinalOutcome::Truncated => {
+                st.truncated = true;
+                if st.files.failed + st.dirs.failed > 0 {
+                    "partial"
+                } else {
+                    "done-partial"
+                }
+            }
+            FinalOutcome::Completed => {
+                if st.files.failed + st.dirs.failed > 0 {
+                    "partial"
+                } else if st.truncated || st.files.skipped + st.dirs.skipped > 0 {
+                    "done-partial"
+                } else {
+                    "done"
+                }
+            }
+        };
+        true
+    }
+
+    /// 按执行循环结束原因与计数统一推导并落定终态(done/done-partial/partial/cancelled)。
+    #[cfg(test)]
+    pub(super) fn settle_final(&self, outcome: FinalOutcome) {
+        if self.settle_final_state(outcome) {
+            self.emit_task();
+        }
     }
 
     pub(super) fn is_terminal(&self) -> bool {
@@ -201,6 +277,7 @@ impl Task {
             label: "test-host".into(),
             summary: "tester@127.0.0.1:22".into(),
         };
+        let (cancel_tx, _) = watch::channel(false);
         Task {
             id: id.to_string(),
             batch_id: "test-batch".into(),
@@ -211,10 +288,11 @@ impl Task {
             items: Vec::new(),
             rest_files: Mutex::new(None),
             rest_dirs: Mutex::new(None),
-            conflict_slot: tokio::sync::Mutex::new(None),
+            conflict_slot: Mutex::new(None),
             conflict_seq: AtomicU64::new(0),
             state: Mutex::new(TaskState::new()),
             cancel: AtomicBool::new(false),
+            cancel_tx,
             temps: Mutex::new(Vec::new()),
             emitter: Arc::new(|_, _| {}),
         }

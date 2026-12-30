@@ -24,7 +24,7 @@ mod tests;
 pub(crate) mod tests_probe;
 
 #[cfg(test)]
-pub(crate) use exec::take_utf8;
+pub(crate) use exec::{take_utf8, BoundedOutput};
 pub use exec::{ExecChannel, ExecEvent};
 pub(crate) use handler::post_connect_drop_message;
 #[cfg(test)]
@@ -399,7 +399,20 @@ impl SshService {
         host_full: Value,
         session_id: String,
     ) -> Result<usize, String> {
-        self.connect_inner(app, host_full, session_id, None, None)
+        self.connect_inner(app, host_full, None, session_id, None, None)
+            .await
+    }
+
+    /// 使用调用方已按需读取并核验过的有序跳板配置建连（批量执行使用），
+    /// 避免建连阶段再次从 `Store` 读取跳板配置导致跳板链 TOCTOU 漂移。
+    pub async fn connect_with_jumps<R: tauri::Runtime>(
+        self: &Arc<Self>,
+        app: tauri::AppHandle<R>,
+        host_full: Value,
+        resolved_jumps: Vec<Value>,
+        session_id: String,
+    ) -> Result<usize, String> {
+        self.connect_inner(app, host_full, Some(resolved_jumps), session_id, None, None)
             .await
     }
 
@@ -416,7 +429,7 @@ impl SshService {
         if SessionKind::from_session_id(&session_id) != SessionKind::AiLink {
             return Err("只有 AI 临时会话需要主文档租约".to_string());
         }
-        self.connect_inner(app, host_full, session_id, Some(auth), lifecycle)
+        self.connect_inner(app, host_full, None, session_id, Some(auth), lifecycle)
             .await
     }
 
@@ -424,6 +437,7 @@ impl SshService {
         self: &Arc<Self>,
         app: tauri::AppHandle<R>,
         host_full: Value,
+        resolved_jumps: Option<Vec<Value>>,
         session_id: String,
         page: Option<PageAuth>,
         lifecycle: Option<Arc<AtomicBool>>,
@@ -485,6 +499,7 @@ impl SshService {
                 self.connect_pending(
                     app,
                     host_full,
+                    resolved_jumps,
                     session_id.clone(),
                     token.clone(),
                     kind,

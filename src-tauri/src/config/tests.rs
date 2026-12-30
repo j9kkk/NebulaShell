@@ -987,3 +987,264 @@ fn import_key_install_rejects_directory_target_and_preserves_directory() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn bulk_cloud_payload(idx: usize, account_id: &str, ip: &str) -> serde_json::Value {
+    json!({
+        "name": format!("cvm-{idx}"),
+        "host": ip,
+        "port": 22,
+        "username": "root",
+        "authType": "password",
+        "group": "腾讯云",
+        "tags": ["腾讯云", "ap-shanghai"],
+        "cloud": {
+            "accountId": account_id,
+            "provider": "cvm",
+            "region": "ap-shanghai",
+            "instanceId": format!("ins-{idx:03}")
+        }
+    })
+}
+
+#[test]
+fn save_hosts_commits_100_cloud_hosts_in_single_disk_write_and_preserves_on_reimport() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let dir = tmp_dir("bulk-save-100-hosts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::load_plain(dir.clone());
+    let acc = store
+        .save_cloud_account("", "主账号", "tencent", "AKIDTEST", "mock-secret", "")
+        .unwrap();
+    let acc_id = acc["id"].as_str().unwrap().to_string();
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_hook = writes.clone();
+    store.set_before_disk_write_hook_for_test(Some(Arc::new(move || {
+        writes_hook.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    let batch: Vec<serde_json::Value> = (0..100)
+        .map(|i| bulk_cloud_payload(i, &acc_id, &format!("10.0.1.{}", i + 1)))
+        .collect();
+    let saved = store.save_hosts(&batch).unwrap();
+    assert_eq!(saved.len(), 100);
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "100 台批量导入必须只写盘 1 次"
+    );
+    assert_eq!(store.list_hosts().len(), 100);
+
+    // 重载磁盘确认全部 100 台已落盘
+    let reloaded = Store::load_plain(dir.clone());
+    assert_eq!(reloaded.list_hosts().len(), 100);
+
+    // 给第 1 台补密码后，批量重新拉取更新全部 100 台 IP：仍为 1 次写盘且保留密码与数量
+    let first_id = saved[0]["id"].as_str().unwrap().to_string();
+    store
+        .save_host(&json!({
+            "id": first_id,
+            "name": "custom-web-0",
+            "host": "10.0.1.1",
+            "password": "keep-my-password"
+        }))
+        .unwrap();
+    writes.store(0, Ordering::SeqCst);
+
+    let refreshed: Vec<serde_json::Value> = (0..100)
+        .map(|i| bulk_cloud_payload(i, &acc_id, &format!("10.0.2.{}", i + 1)))
+        .collect();
+    let updated = store.save_hosts(&refreshed).unwrap();
+    assert_eq!(updated.len(), 100);
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "100 台批量刷新同样必须只写盘 1 次"
+    );
+    assert_eq!(store.list_hosts().len(), 100);
+    let full0 = store.host_full(&first_id).unwrap();
+    assert_eq!(full0["host"], "10.0.2.1");
+    assert_eq!(full0["name"], "custom-web-0");
+    assert_eq!(full0["password"], "keep-my-password");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_hosts_mid_batch_failure_is_atomic_with_zero_disk_writes() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let dir = tmp_dir("bulk-save-mid-fail");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::load_plain(dir.clone());
+    let acc = store
+        .save_cloud_account("", "有效账号", "tencent", "AKIDTEST", "mock-secret", "")
+        .unwrap();
+    let acc_id = acc["id"].as_str().unwrap().to_string();
+    let existing = store
+        .save_host(&json!({ "name": "keep-existing", "host": "192.0.2.1" }))
+        .unwrap();
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_hook = writes.clone();
+    store.set_before_disk_write_hook_for_test(Some(Arc::new(move || {
+        writes_hook.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    // 第 50 台引用已删除账号
+    let mut batch: Vec<serde_json::Value> = (0..100)
+        .map(|i| bulk_cloud_payload(i, &acc_id, &format!("10.1.0.{}", i + 1)))
+        .collect();
+    batch[49]["cloud"]["accountId"] = json!("deleted-account-id");
+
+    let err = store.save_hosts(&batch).unwrap_err();
+    assert!(err.contains("第 50 台主机"), "应指出失败序号: {err}");
+    assert!(err.contains("云账号已删除"), "应透出根因: {err}");
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "校验失败不得写盘");
+    assert_eq!(store.list_hosts().len(), 1, "内存不得留下前 49 台半截提交");
+    assert_eq!(store.list_hosts()[0]["id"], existing["id"]);
+
+    // 第 30 台缺少 host 地址
+    let mut batch2: Vec<serde_json::Value> = (0..60)
+        .map(|i| bulk_cloud_payload(i, &acc_id, &format!("10.2.0.{}", i + 1)))
+        .collect();
+    batch2[29]["host"] = json!("   ");
+
+    let err2 = store.save_hosts(&batch2).unwrap_err();
+    assert!(err2.contains("第 30 台主机"), "应指出失败序号: {err2}");
+    assert!(err2.contains("主机地址不能为空"), "应透出根因: {err2}");
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "校验失败不得写盘");
+    assert_eq!(store.list_hosts().len(), 1);
+
+    // 重载磁盘确认文件同样只有原主机
+    let reloaded = Store::load_plain(dir.clone());
+    assert_eq!(reloaded.list_hosts().len(), 1);
+    assert_eq!(reloaded.list_hosts()[0]["id"], existing["id"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_hosts_encrypt_failure_leaves_store_unchanged() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let dir = tmp_dir("bulk-save-enc-fail");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::load_plain(dir.clone());
+    store.set_fail_encrypt_for_test(true);
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_hook = writes.clone();
+    store.set_before_disk_write_hook_for_test(Some(Arc::new(move || {
+        writes_hook.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    let batch = vec![
+        json!({ "name": "h1", "host": "10.0.0.1" }),
+        json!({ "name": "h2", "host": "10.0.0.2", "password": "secret" }),
+    ];
+    let err = store.save_hosts(&batch).unwrap_err();
+    assert!(err.contains("第 2 台主机"), "{err}");
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert!(store.list_hosts().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_hosts_disk_write_failure_keeps_memory_and_reload_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let dir = tmp_dir("bulk-save-disk-fail");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::load_plain(dir.clone());
+    let acc = store
+        .save_cloud_account("", "主账号", "tencent", "AKIDTEST", "mock-secret", "")
+        .unwrap();
+    let acc_id = acc["id"].as_str().unwrap().to_string();
+    let existing = store
+        .save_host(&json!({
+            "name": "keep-before-disk-fail",
+            "host": "192.0.2.10",
+            "password": "orig-password"
+        }))
+        .unwrap();
+    let existing_id = existing["id"].as_str().unwrap().to_string();
+    let cfg_path = dir.join("nebulashell-config.json");
+    let before_raw = std::fs::read_to_string(&cfg_path).unwrap();
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_hook = writes.clone();
+    store.set_before_disk_write_hook_for_test(Some(Arc::new(move || {
+        writes_hook.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    // 真实文件系统不可写：校验/加密全部通过并进入写盘，落盘因权限拒绝失败
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let batch = vec![
+        bulk_cloud_payload(1, &acc_id, "10.9.0.1"),
+        bulk_cloud_payload(2, &acc_id, "10.9.0.2"),
+    ];
+    let res = store.save_hosts(&batch);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(res.is_err(), "只读目录写盘失败时 save_hosts 必须返回 Err");
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "应确实进入真实写盘阶段而非提前校验失败"
+    );
+
+    // 内存中主机列表、原主机凭据必须保持原样
+    let mem_hosts = store.list_hosts();
+    assert_eq!(mem_hosts.len(), 1, "真实写盘失败不得污染内存主机列表");
+    assert_eq!(mem_hosts[0]["id"], json!(existing_id));
+    assert_eq!(mem_hosts[0]["host"], json!("192.0.2.10"));
+    assert_eq!(
+        store.host_full(&existing_id).unwrap()["password"],
+        json!("orig-password")
+    );
+
+    // 磁盘原文件字节完全不变且无 .tmp 残留，重载后也保持原样
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        before_raw,
+        "写盘失败后配置文件内容必须原样保留"
+    );
+    let tmp_leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(
+        tmp_leftovers.is_empty(),
+        "写盘失败后不得残留 .tmp 文件: {tmp_leftovers:?}"
+    );
+
+    let reloaded = Store::load_plain(dir.clone());
+    let reloaded_hosts = reloaded.list_hosts();
+    assert_eq!(reloaded_hosts.len(), 1, "重启重载后只能看到原有主机");
+    assert_eq!(reloaded_hosts[0]["id"], json!(existing_id));
+    assert_eq!(
+        reloaded.host_full(&existing_id).unwrap()["password"],
+        json!("orig-password")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

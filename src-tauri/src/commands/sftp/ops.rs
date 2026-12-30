@@ -1,7 +1,7 @@
 //! SFTP 通道自愈执行器（只读同代次重试 / 非幂等禁止重放）与传输取消登记辅助。
 use super::super::{err_msg, ok, AppState, RequestRegistration};
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// SFTP 通道死亡特征:缓存通道挂在已死/半死的子通道上时,russh-sftp 的
@@ -108,19 +108,37 @@ pub(in crate::commands) fn register_transfer_abort(
     register_transfer_abort_id(state, payload["taskId"].as_str())
 }
 
-/// 在单次 SFTP 传输生命周期内持有取消登记，确保完成后自动注销且向执行体提供取消标志。
-pub(super) async fn with_transfer_abort<F, Fut>(
+/// 在单次 SFTP 传输生命周期内持有取消登记，并额外提供与 `sftp:cancel` 共享同一把锁的
+/// 发布提交门闩（`PublishGate`）：
+/// - 若 `sftp:cancel` 先拿到锁，会置位取消标志并返回 `ok:true`，门闩随后返回 `false` 阻止发布；
+/// - 若发布门闩先拿到锁且未取消，会原子摘除取消登记并返回 `true`，此后 `sftp:cancel` 返回 `gone:true`。
+pub(crate) async fn with_transfer_abort_gate<F, Fut>(
     state: &AppState,
     task_id: Option<&str>,
     f: F,
 ) -> Result<Value, String>
 where
-    F: FnOnce(Option<Arc<AtomicBool>>) -> Fut,
+    F: FnOnce(Option<Arc<AtomicBool>>, Option<crate::sftp::PublishGate>) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
     let reg = register_transfer_abort_id(state, task_id)?;
     let cancel = reg.as_ref().map(|r| r.flag.clone());
-    let res = f(cancel).await;
+    let gate = reg.as_ref().zip(task_id).map(|(r, id)| {
+        let registry = state.transfer_aborts.clone();
+        let id = id.to_string();
+        let flag = r.flag.clone();
+        Arc::new(move || -> bool {
+            let mut aborts = registry.lock().unwrap();
+            if flag.load(Ordering::Acquire) {
+                return false;
+            }
+            if aborts.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &flag)) {
+                aborts.remove(&id);
+            }
+            true
+        }) as crate::sftp::PublishGate
+    });
+    let res = f(cancel, gate).await;
     drop(reg);
     res
 }

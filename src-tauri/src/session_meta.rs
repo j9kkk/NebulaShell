@@ -111,3 +111,15 @@ pub(crate) fn normalize_abs(p: &str) -> String {
     }
     out
 }
+
+/// 生成冲突避让候选名：`index == 0` 返回原名；`index > 0` 在最后一个扩展名前插入 ` (index)`，
+/// 点文件（如 `.env`）与无扩展名文件在末尾追加 ` (index)`。
+pub(crate) fn numbered_name(name: &str, index: usize) -> String {
+    if index == 0 {
+        return name.to_string();
+    }
+    match name.rfind('.').filter(|i| *i > 0) {
+        Some(dot) => format!("{} ({}){}", &name[..dot], index, &name[dot..]),
+        None => format!("{name} ({index})"),
+    }
+}

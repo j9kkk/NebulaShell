@@ -273,3 +273,260 @@ fn windows_cim_probe_first_and_second_sample_with_drives_and_rates() {
     assert_eq!(r2["diskReadBps"], serde_json::json!(1000000.0));
     assert_eq!(r2["diskWriteBps"], serde_json::json!(500000.0));
 }
+
+#[test]
+fn table_driven_net_and_disk_rates_across_all_platforms() {
+    use serde_json::{json, Value};
+
+    struct RateCase {
+        name: &'static str,
+        sample: String,
+        prev: Option<Value>,
+        interval_sec: f64,
+        expected_rx: Option<f64>,
+        expected_tx: Option<f64>,
+        expected_disk_r: Option<f64>,
+        expected_disk_w: Option<f64>,
+    }
+
+    let linux_sample = |net: Option<(u64, u64)>, disk_sectors: Option<(u64, u64)>| {
+        let mut s = String::from(
+            "cpu  1500 0 700 9000 250 0 100 0 0 0\n\
+             MemTotal:        4000000 kB\n\
+             MemAvailable:    2000000 kB\n",
+        );
+        if let Some((rx, tx)) = net {
+            s.push_str(&format!("eth0: {rx} 10 0 0 0 0 0 0 {tx} 10 0 0 0 0 0 0\n"));
+        }
+        if let Some((sr, sw)) = disk_sectors {
+            s.push_str(&format!(
+                "   8       0 sda 100 0 {sr} 10 200 0 {sw} 20 0 0 0\n"
+            ));
+        }
+        s.push_str("__NB_DONE__\n");
+        s
+    };
+
+    let darwin_sample = |net: Option<(u64, u64)>, disk_bytes: Option<(u64, u64)>| {
+        let net_sec = match net {
+            Some((rx, tx)) => format!(
+                "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\n\
+                 en0 1500 <Link#14> 02:00:00:00:00:00 100 0 {rx} 100 0 {tx} 0\n"
+            ),
+            None => String::new(),
+        };
+        let disk_sec = match disk_bytes {
+            Some((r, w)) => {
+                format!("  |   \"Statistics\" = {{\"Bytes (Read)\"={r},\"Bytes (Write)\"={w}}}\n")
+            }
+            None => String::new(),
+        };
+        format!(
+            "__NB_OS_DARWIN__\n\
+             4\n\
+             8589934592\n\
+             __NB_SEC__\n\
+             %CPU\n\
+             40.0\n\
+             __NB_SEC__\n\
+             Mach Virtual Memory Statistics: (page size of 4096 bytes)\n\
+             Anonymous pages: 100000.\n\
+             Pages wired down: 100000.\n\
+             __NB_SEC__\n\
+             __NB_SEC__\n\
+             {net_sec}\
+             __NB_SEC__\n\
+             {disk_sec}\
+             __NB_DONE__\n"
+        )
+    };
+
+    let windows_sample = |net: Option<(u64, u64)>, disk_bytes: Option<(u64, u64)>| {
+        let net_sec = match net {
+            Some((rx, tx)) => format!("NET={rx}|{tx}\r\n"),
+            None => String::new(),
+        };
+        let disk_sec = match disk_bytes {
+            Some((r, w)) => format!("DISKIO={r}|{w}\r\n"),
+            None => String::new(),
+        };
+        format!(
+            "__NB_OS_WINDOWS__\r\n\
+             CPU=25.0\r\n\
+             MEM=16777216|8388608\r\n\
+             __NB_SEC__\r\n\
+             __NB_SEC__\r\n\
+             {net_sec}\
+             __NB_SEC__\r\n\
+             {disk_sec}\
+             __NB_DONE__\r\n"
+        )
+    };
+
+    let cases = vec![
+        // 首帧（无 prev）：三平台速率均为空
+        RateCase {
+            name: "linux first frame",
+            sample: linux_sample(Some((2000, 1000)), Some((100, 50))),
+            prev: None,
+            interval_sec: 2.0,
+            expected_rx: None,
+            expected_tx: None,
+            expected_disk_r: None,
+            expected_disk_w: None,
+        },
+        RateCase {
+            name: "darwin first frame",
+            sample: darwin_sample(Some((2000, 1000)), Some((8192, 4096))),
+            prev: None,
+            interval_sec: 2.0,
+            expected_rx: None,
+            expected_tx: None,
+            expected_disk_r: None,
+            expected_disk_w: None,
+        },
+        RateCase {
+            name: "windows first frame",
+            sample: windows_sample(Some((2000, 1000)), Some((8192, 4096))),
+            prev: None,
+            interval_sec: 2.0,
+            expected_rx: None,
+            expected_tx: None,
+            expected_disk_r: None,
+            expected_disk_w: None,
+        },
+        // 正常差分与间隔变化：Linux 磁盘扇区显式乘 512，Darwin/Windows 按字节 1:1 换算
+        RateCase {
+            name: "linux interval 2.5s sectors*512",
+            sample: linux_sample(Some((6000, 3500)), Some((120, 60))),
+            prev: Some(json!({ "rx": 1000, "tx": 1000, "sectorsR": 100, "sectorsW": 50 })),
+            interval_sec: 2.5,
+            expected_rx: Some(2000.0),     // 5000 / 2.5
+            expected_tx: Some(1000.0),     // 2500 / 2.5
+            expected_disk_r: Some(4096.0), // 20 * 512 / 2.5
+            expected_disk_w: Some(2048.0), // 10 * 512 / 2.5
+        },
+        RateCase {
+            name: "darwin interval 0.5s bytes*1",
+            sample: darwin_sample(Some((2500, 1750)), Some((5000, 3000))),
+            prev: Some(json!({ "rx": 2000, "tx": 1500, "diskRBytes": 4000, "diskWBytes": 2500 })),
+            interval_sec: 0.5,
+            expected_rx: Some(1000.0),     // 500 / 0.5
+            expected_tx: Some(500.0),      // 250 / 0.5
+            expected_disk_r: Some(2000.0), // 1000 / 0.5
+            expected_disk_w: Some(1000.0), // 500 / 0.5
+        },
+        RateCase {
+            name: "windows interval 4.0s bytes*1",
+            sample: windows_sample(Some((9000, 5000)), Some((20000, 12000))),
+            prev: Some(json!({ "rx": 1000, "tx": 1000, "diskRBytes": 4000, "diskWBytes": 4000 })),
+            interval_sec: 4.0,
+            expected_rx: Some(2000.0),     // 8000 / 4.0
+            expected_tx: Some(1000.0),     // 4000 / 4.0
+            expected_disk_r: Some(4000.0), // 16000 / 4.0
+            expected_disk_w: Some(2000.0), // 8000 / 4.0
+        },
+        // 计数器回退/重置：saturating_sub 归零，不产生负速率
+        RateCase {
+            name: "linux counter rollback",
+            sample: linux_sample(Some((500, 2000)), Some((10, 5))),
+            prev: Some(json!({ "rx": 1000, "tx": 3000, "sectorsR": 100, "sectorsW": 50 })),
+            interval_sec: 2.0,
+            expected_rx: Some(0.0),
+            expected_tx: Some(0.0),
+            expected_disk_r: Some(0.0),
+            expected_disk_w: Some(0.0),
+        },
+        RateCase {
+            name: "darwin partial counter rollback",
+            sample: darwin_sample(Some((500, 1400)), Some((8000, 1000))),
+            prev: Some(json!({ "rx": 1000, "tx": 1000, "diskRBytes": 4000, "diskWBytes": 5000 })),
+            interval_sec: 2.0,
+            expected_rx: Some(0.0),
+            expected_tx: Some(200.0),
+            expected_disk_r: Some(2000.0),
+            expected_disk_w: Some(0.0),
+        },
+        RateCase {
+            name: "windows counter rollback",
+            sample: windows_sample(Some((100, 100)), Some((100, 100))),
+            prev: Some(json!({ "rx": 5000, "tx": 5000, "diskRBytes": 5000, "diskWBytes": 5000 })),
+            interval_sec: 1.0,
+            expected_rx: Some(0.0),
+            expected_tx: Some(0.0),
+            expected_disk_r: Some(0.0),
+            expected_disk_w: Some(0.0),
+        },
+        // 缺字段：当前采样缺网卡/磁盘、或 prev 主字段缺失/为 null → 返回 None
+        RateCase {
+            name: "linux missing current net and disk",
+            sample: linux_sample(None, None),
+            prev: Some(json!({ "rx": 1000, "tx": 1000, "sectorsR": 10, "sectorsW": 10 })),
+            interval_sec: 1.0,
+            expected_rx: None,
+            expected_tx: None,
+            expected_disk_r: None,
+            expected_disk_w: None,
+        },
+        RateCase {
+            name: "darwin prev primary keys missing or null",
+            sample: darwin_sample(Some((2000, 1000)), Some((5000, 3000))),
+            prev: Some(json!({ "rx": null, "tx": 500, "diskWBytes": 1000 })),
+            interval_sec: 1.0,
+            expected_rx: None,
+            expected_tx: None,
+            expected_disk_r: None,
+            expected_disk_w: None,
+        },
+        // 保留既有缺值语义：prev 主字段存在但次字段缺失时，次字段按 0 基线换算
+        RateCase {
+            name: "windows prev secondary keys missing fall back to 0",
+            sample: windows_sample(Some((3000, 1200)), Some((6000, 2400))),
+            prev: Some(json!({ "rx": 1000, "diskRBytes": 2000 })),
+            interval_sec: 2.0,
+            expected_rx: Some(1000.0),     // (3000 - 1000) / 2
+            expected_tx: Some(600.0),      // (1200 - 0) / 2
+            expected_disk_r: Some(2000.0), // (6000 - 2000) / 2
+            expected_disk_w: Some(1200.0), // (2400 - 0) / 2
+        },
+        RateCase {
+            name: "linux prev secondary keys missing fall back to 0 with sector*512",
+            sample: linux_sample(Some((2000, 800)), Some((20, 4))),
+            prev: Some(json!({ "rx": 1000, "sectorsR": 10 })),
+            interval_sec: 2.0,
+            expected_rx: Some(500.0),
+            expected_tx: Some(400.0),
+            expected_disk_r: Some(2560.0), // (20 - 10) * 512 / 2
+            expected_disk_w: Some(1024.0), // (4 - 0) * 512 / 2
+        },
+    ];
+
+    for tc in &cases {
+        let out = parse_proc(&tc.sample, tc.prev.as_ref(), tc.interval_sec);
+        assert_eq!(out["supported"], json!(true), "case={}", tc.name);
+        assert_eq!(
+            out["rxBps"].as_f64(),
+            tc.expected_rx,
+            "rxBps case={}",
+            tc.name
+        );
+        assert_eq!(
+            out["txBps"].as_f64(),
+            tc.expected_tx,
+            "txBps case={}",
+            tc.name
+        );
+        assert_eq!(
+            out["diskReadBps"].as_f64(),
+            tc.expected_disk_r,
+            "diskReadBps case={}",
+            tc.name
+        );
+        assert_eq!(
+            out["diskWriteBps"].as_f64(),
+            tc.expected_disk_w,
+            "diskWriteBps case={}",
+            tc.name
+        );
+    }
+}

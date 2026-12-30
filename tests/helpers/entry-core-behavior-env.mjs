@@ -442,7 +442,7 @@ async function makeEntryEnv() {
   const { document, window } = dom;
   const timers = fakeTimers();
   const calls = {
-    api: [], askConfirm: [], toast: [], handleSessionStatus: [], updateTab: [], syncFilePanesForSession: [],
+    api: [], askConfirm: [], toast: [], handleSessionStatus: [], updateTab: [], updateStatusbar: [], syncFilePanesForSession: [],
     firstPaint: [], enqueueSshData: [], flushSshData: [], renderMonitorBar: [], renderMonitorDrawer: [], recordSessionMetrics: [], routeProgress: [],
     aiTouchRequest: [], findRequestHolder: [], aiFinishHolder: [], clearBubbleState: [], setAiBody: [],
     aiShowThinking: [], aiSealThinking: [], aiMarkNewContent: [], aiStickScroll: [], flushThinking: [],

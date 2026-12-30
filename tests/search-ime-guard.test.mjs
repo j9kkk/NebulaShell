@@ -240,6 +240,8 @@ test('remote-editor.js: #remote-editor-find-input 在 IME 态按 Enter 不跳转
         $: (sel) => getEl(sel),
         api: async () => ({}),
         askConfirm: async () => true,
+        askConflict: async () => ({ policy: 'cancel', applyToAll: false }),
+        askPrompt: async () => null,
         closeModal: noop,
         openModal: noop,
         setModalDismissHandler: noop,

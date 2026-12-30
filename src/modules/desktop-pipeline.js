@@ -2,6 +2,9 @@
 // 网络采样、状态栏、键位/快捷键换算与 VNC 剪贴板。DOM/IPC 依赖集中注入,
 // 本文件无顶层副作用,单测可直接 import 纯函数。
 
+import { fitRect } from './desktop-geometry.js';
+export { fitRect, desktopPoint } from './desktop-geometry.js';
+
 /* ---------------- NBFR 帧包 ---------------- */
 
 export const FRAME_MAGIC = 0x5246424e;
@@ -239,6 +242,32 @@ export async function syncVncClipboardFromLocal(pane) {
 
 /* ---------------- 窗格状态 ---------------- */
 
+// 每个窗格独占队列和异步链，避免跨会话共享可变状态。
+export function createFrameState() {
+  return {
+    frameChannel: null,
+    frameQueue: [],
+    frameQueueBytes: 0,
+    framePendingDirty: null,
+    frameInflateQueue: [],
+    frameInflateQueueBytes: 0,
+    frameInflatingBytes: 0,
+    frameInflating: false,
+    frameGeneration: 0,
+    frameResyncEpoch: 0,
+    frameNeedsResync: false,
+    frameResyncPending: false,
+    lastFrameResyncAt: 0,
+    frameResyncCount: 0,
+    frameCoalescedCount: 0,
+    onFrameResync: null,
+    frameRaf: 0,
+    frameRafKind: null,
+    frameChain: Promise.resolve(),
+    resizeTimer: 0,
+  };
+}
+
 export function createVncPaneState(host) {
   return {
     kind: 'vnc',
@@ -265,26 +294,7 @@ export function createVncPaneState(host) {
     pendingPaste: null,
     connectToken: 0,
     connecting: false,
-    frameChannel: null,
-    frameQueue: [],
-    frameQueueBytes: 0,
-    framePendingDirty: null,
-    frameInflateQueue: [],
-    frameInflateQueueBytes: 0,
-    frameInflatingBytes: 0,
-    frameInflating: false,
-    frameGeneration: 0,
-    frameResyncEpoch: 0,
-    frameNeedsResync: false,
-    frameResyncPending: false,
-    lastFrameResyncAt: 0,
-    frameResyncCount: 0,
-    frameCoalescedCount: 0,
-    onFrameResync: null,
-    frameRaf: 0,
-    frameRafKind: null,
-    frameChain: Promise.resolve(),
-    resizeTimer: 0,
+    ...createFrameState(),
     disposed: false,
     frames: 0,
     badFrames: 0,
@@ -393,22 +403,6 @@ export function sizeVisibleCanvas(pane) {
   pane.ctx.imageSmoothingEnabled = true;
   pane.ctx.imageSmoothingQuality = 'high';
   blitFull(pane);
-}
-
-/// 画面按「等比适应」画进可见画布:远端分辨率与窗格比例不一致时(分屏、后端还没
-/// 跟上 resize)在两侧留背景色,绝不横向/纵向拉伸 —— 拉伸会让窗口与文字比例失真,
-/// 用户看到的桌面就是错的比例。返回 {scale, ox, oy} 供脏矩形复用同一套变换。
-/// pane.view.scaleFit === false 时改为 1:1(native):画布已按桌面尺寸撑开,不缩放不留边。
-export function fitRect(pane) {
-  const dw = Math.max(1, pane.desktop?.width || 0);
-  const dh = Math.max(1, pane.desktop?.height || 0);
-  const cw = Math.max(1, pane.canvas?.width || 1);
-  const ch = Math.max(1, pane.canvas?.height || 1);
-  if (pane.view?.scaleFit === false) {
-    return { scale: Math.max(cw / dw, ch / dh), ox: 0, oy: 0 };
-  }
-  const scale = Math.min(cw / dw, ch / dh);
-  return { scale, ox: (cw - dw * scale) / 2, oy: (ch - dh * scale) / 2 };
 }
 
 function blitFull(pane) {
@@ -961,7 +955,7 @@ export function bindDesktopPointer(pane, { onDown, onUp, onMove, flushMove, onWh
   });
   surface.addEventListener('mouseup', (event) => onUp?.(event));
   surface.addEventListener('mousemove', (event) => {
-    onMove?.(event);
+    if (onMove?.(event) === false) return;
     if (frame) return;
     if (typeof requestAnimationFrame !== 'function') {
       if (fallbackImmediate) flush();

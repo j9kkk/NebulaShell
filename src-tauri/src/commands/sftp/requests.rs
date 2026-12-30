@@ -100,6 +100,8 @@ pub(super) struct SftpDownloadRequest {
     #[serde(default, deserialize_with = "de_string_default")]
     pub(super) local_path: String,
     #[serde(default, deserialize_with = "de_opt_string")]
+    pub(super) conflict_policy: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
     pub(super) task_id: Option<String>,
 }
 
@@ -138,6 +140,10 @@ pub(super) struct SftpWriteTextRequest {
     pub(super) eol: Option<String>,
     #[serde(default, deserialize_with = "de_bool_default")]
     pub(super) force: bool,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub(super) allow_in_place: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub(super) save_as_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

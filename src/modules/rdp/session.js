@@ -1,6 +1,7 @@
 // RDP 会话生命周期、后端事件、光标/证书恢复与组合键。
 
 import { api, parseFpError, state, stripFpMark, toast } from '../core.js';
+import { disposeDesktopResize } from '../desktop-resize.js';
 import {
   canInflateFrames, disposeFramePipeline, makeFrameChannel, requestFrameResync,
   resetFramePipeline, startNetStat, stopNetStat,
@@ -26,19 +27,13 @@ function teardownRdpPane(pane, { phase = 'idle', reason = '', dispose = false } 
   pane.connectToken = (pane.connectToken || 0) + 1;
   stopNetStat(pane);
   disposeFramePipeline(pane, { releaseFramebuffer: true });
-  if (dispose) {
-    if (pane.resizeTimer) {
-      clearTimeout(pane.resizeTimer);
-      pane.resizeTimer = 0;
-    }
-    try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
-    pane.resizeObserver = null;
-  }
+  if (dispose) disposeDesktopResize(pane);
   const sessionId = pane.sessionId || pane.pendingSessionId || null;
   pane.sessionId = null;
   pane.pendingSessionId = null;
   pane.cert = null;
   pane.connecting = false;
+  pane.pressedButtons?.clear?.();
   pane.phase = phase;
   if (reason !== undefined) pane.reason = reason;
   return sessionId;
@@ -76,6 +71,7 @@ export async function connectRdpPane(pane) {
   pane.frames = 0;
   pane.badFrames = 0;
   pane.bytesIn = 0;
+  pane.pressedButtons?.clear?.();
   pane.wantSize = { width: size.width, height: size.height };
   renderRdpOverlay(pane);
   const channel = makeFrameChannel(pane, { generation: frameGen });
@@ -326,5 +322,8 @@ export function sendRdpCombo(pane, combo) {
 export function setRdpReadOnly(pane, value) {
   if (!pane || pane.kind !== 'rdp') return;
   pane.readOnly = !!value;
-  if (pane.readOnly && pane.sessionId) api('rdp:input', { sessionId: pane.sessionId, input: { kind: 'release_all' } }).catch(() => {});
+  if (pane.readOnly) {
+    pane.pressedButtons?.clear?.();
+    if (pane.sessionId) api('rdp:input', { sessionId: pane.sessionId, input: { kind: 'release_all' } }).catch(() => {});
+  }
 }

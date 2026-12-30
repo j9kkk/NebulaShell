@@ -8,13 +8,13 @@
 // - 只读(vncViewOnly 或状态栏切换)在输入出口拦截,不向后端发任何键鼠事件
 
 import { $, api, copyText, showCtxMenu, state, toast } from './core.js';
-import { isLayoutResizing, scheduleAfterResize } from './core/resize-gate.js';
+import { bindDesktopResize, disposeDesktopResize } from './desktop-resize.js';
 import { icon } from '../shared/icons.js';
 import { escapeHtml } from '../shared/host-util.js';
 import {
   KEYSYMS, MAC_VNC_SHORTCUTS, VNC_WHEEL_UP, VNC_WHEEL_DOWN, bindDesktopPointer, canInflateFrames,
   beginDesktopOverlay, compositePackets, createVncPaneState, disposeFramePipeline, findVncShortcut,
-  fitRect, hasNonLatin1, initDesktopPipeline, keysymForCode, keysymForEvent, makeFrameChannel,
+  desktopPoint as vncDesktopPoint, hasNonLatin1, initDesktopPipeline, keysymForCode, keysymForEvent, makeFrameChannel,
   requestFrameResync, resetFramePipeline, sendVncClipboard, shortcutKeyEvents, sizeVisibleCanvas,
   updateDesktopStatusbar, vncButtonBit, vncClipboardEnabled, vncWheelBit, applyVncClipboardText,
   syncVncClipboardFromLocal,
@@ -233,18 +233,7 @@ export function vncInput(pane, input) {
   return true;
 }
 
-/// 视口坐标 → 远端桌面像素(clamp 到桌面范围),坐标换算与 fitRect 共用同一套变换。
-export function vncDesktopPoint(pane, event) {
-  const rect = pane.canvas?.getBoundingClientRect?.();
-  const dw = pane.desktop.width, dh = pane.desktop.height;
-  if (!rect || !dw || !dh) return { x: 0, y: 0 };
-  const canvasX = (event.clientX - rect.left) * (pane.canvas.width / Math.max(1, rect.width));
-  const canvasY = (event.clientY - rect.top) * (pane.canvas.height / Math.max(1, rect.height));
-  const { scale, ox, oy } = fitRect(pane);
-  const x = Math.min(dw - 1, Math.max(0, Math.floor((canvasX - ox) / scale)));
-  const y = Math.min(dh - 1, Math.max(0, Math.floor((canvasY - oy) / scale)));
-  return { x, y };
-}
+export { vncDesktopPoint };
 
 /// 绕开只读拦截的原始按键发送:只用于「释放已按下的键」——切只读时如果连 key-up 都拦掉,
 /// 远端收不到抬起事件,⌘/⌃ 会永久卡住。
@@ -280,29 +269,50 @@ function bindVncInput(pane) {
   bindDesktopPointer(pane, {
     fallbackImmediate: true,
     onDown: (event) => {
-      pane.lastPos = vncDesktopPoint(pane, event);
+      const point = vncDesktopPoint(pane, event);
+      if (!point) return;
+      pane.lastPos = point;
       const bit = vncButtonBit(event.button);
       if (!bit) return;
-      pane.buttonMask |= bit;
-      vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: pane.buttonMask });
+      const nextMask = pane.buttonMask | bit;
+      if (vncInput(pane, { kind: 'pointer', x: point.x, y: point.y, buttonMask: nextMask })) {
+        pane.buttonMask = nextMask;
+      }
     },
     onUp: (event) => {
-      pane.lastPos = vncDesktopPoint(pane, event);
       const bit = vncButtonBit(event.button);
+      const point = vncDesktopPoint(pane, event);
+      if (!point) {
+        if (!bit || !(pane.buttonMask & bit)) return;
+        pane.buttonMask &= ~bit;
+        const last = pane.lastPos;
+        if (!last) return;
+        vncInput(pane, { kind: 'pointer', x: last.x, y: last.y, buttonMask: pane.buttonMask });
+        return;
+      }
+      pane.lastPos = point;
       if (bit) pane.buttonMask &= ~bit;
-      vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: pane.buttonMask });
+      vncInput(pane, { kind: 'pointer', x: point.x, y: point.y, buttonMask: pane.buttonMask });
     },
-    onMove: (event) => { pane.lastPos = vncDesktopPoint(pane, event); },
+    onMove: (event) => {
+      const point = vncDesktopPoint(pane, event);
+      if (!point) return false;
+      pane.lastPos = point;
+      return true;
+    },
     flushMove: () => {
+      if (!pane.lastPos) return;
       vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: pane.buttonMask });
     },
     onWheel: (event) => {
       const bit = vncWheelBit(event.deltaY);
       if (!bit) return;
-      pane.lastPos = vncDesktopPoint(pane, event);
+      const point = vncDesktopPoint(pane, event);
+      if (!point) return;
+      pane.lastPos = point;
       const base = pane.buttonMask;
-      vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: base | bit });
-      vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: base });
+      vncInput(pane, { kind: 'pointer', x: point.x, y: point.y, buttonMask: base | bit });
+      vncInput(pane, { kind: 'pointer', x: point.x, y: point.y, buttonMask: base });
     },
   });
 
@@ -383,22 +393,9 @@ export function dispatchVncKeyUp(pane, event) {
 /* ---------------- 帧绘制 ---------------- */
 
 function bindVncResize(pane) {
-  if (typeof ResizeObserver !== 'function') return;
-  const flush = () => {
-    clearTimeout(pane.resizeTimer);
-    pane.resizeTimer = setTimeout(() => {
-      pane.resizeTimer = 0;
-      if (pane.disposed) return;
-      sizeVisibleCanvas(pane);
-    }, 180);
-  };
-  const observer = new ResizeObserver(() => {
-    if (pane.disposed) return;
-    if (isLayoutResizing()) { scheduleAfterResize(flush); return; }
-    flush();
+  return bindDesktopResize(pane, () => {
+    sizeVisibleCanvas(pane);
   });
-  observer.observe(pane.surface);
-  pane.resizeObserver = observer;
 }
 
 /* ---------------- 连接 / 断开 ---------------- */
@@ -471,14 +468,7 @@ function teardownVncPane(pane, { phase = 'idle', reason = '', dispose = false } 
   if (dispose) pane.disposed = true;
   pane.connectToken = (pane.connectToken || 0) + 1;
   disposeFramePipeline(pane, { releaseFramebuffer: true });
-  if (dispose) {
-    if (pane.resizeTimer) {
-      clearTimeout(pane.resizeTimer);
-      pane.resizeTimer = 0;
-    }
-    try { pane.resizeObserver?.disconnect?.(); } catch { /* ignore */ }
-    pane.resizeObserver = null;
-  }
+  if (dispose) disposeDesktopResize(pane);
   const sessionId = pane.sessionId;
   pane.sessionId = null;
   pane.phase = phase;
