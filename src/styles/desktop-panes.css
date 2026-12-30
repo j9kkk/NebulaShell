@@ -118,11 +118,11 @@
 .rdp-fp-row .rdp-fp { flex: 1 1 auto; min-width: 0; }
 .rdp-fp-row .rdp-fp-copy {
   --ctl-h: 28px; color: var(--muted);
-  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .rdp-fp-row .rdp-fp-copy:hover {
   color: var(--text);
-  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .rdp-fp {
   font-size: var(--fs-xs);
@@ -174,10 +174,10 @@
   border: 1px solid var(--accent);
   border-radius: 50%;
   opacity: 0;
-  animation: rdp-radar 2.1s ease-out infinite;
+  animation: rdp-radar var(--dur-ambient) var(--ease-out-expo) infinite;
 }
-:is(.rdp-radar, .vnc-radar) > span:nth-child(2) { animation-delay: 0.7s; }
-:is(.rdp-radar, .vnc-radar) > span:nth-child(3) { animation-delay: 1.4s; }
+:is(.rdp-radar, .vnc-radar) > span:nth-child(2) { animation-delay: calc(var(--dur-ambient) / 3); }
+:is(.rdp-radar, .vnc-radar) > span:nth-child(3) { animation-delay: calc(var(--dur-ambient) * 2 / 3); }
 @keyframes rdp-radar {
   0% { transform: scale(0.28); opacity: 0.85; }
   100% { transform: scale(1); opacity: 0; }
@@ -210,10 +210,10 @@
 .vnc-surface.is-native .vnc-canvas { margin: 0 auto; }
 .vnc-shortcut-btn {
   flex: none;
-  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .vnc-shortcut-btn:hover {
-  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 
 /* 协议分段控件的滑块位移:与认证方式(第二档 = key)同一套机制 */
@@ -257,11 +257,11 @@
      保持"继承父级色"的既有行为,不钉死具体 token —— 字体/字色统一留到 B3。 */
   cursor: pointer;
   border-radius: var(--radius-xs);
-  transition: color var(--dur-2) var(--ease-in-out);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 .rdp-chk:hover {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover);
 }
 .rdp-chk input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
 .rdp-chk span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

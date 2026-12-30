@@ -119,7 +119,8 @@ export function applyAccelTitles(root = document) {
 const TOAST_ICONS = { success: 'checkCircle', error: 'xCircle', warn: 'alert', info: 'info' };
 
 /// opts.action = { label, run }:提示里带一个按钮(如「在文件夹中显示」),点了即关闭提示;
-/// 带按钮的提示默认停留 10 秒,opts.duration 可改。
+/// 默认停留按严重度分级:带按钮 10s、error 7s、warn 5.5s、其余(info/success) 4s,opts.duration 可改。
+/// 悬停或键盘聚焦期间暂停自动关闭与倒计时,移开后按剩余时间(至少 800ms 宽容)续跑。
 /// opts.countdown = true:同时渲染「10s」倒计时,让撤销窗口的剩余时间可见(仅 action 场景用)。
 export function toast(msg, type = '', opts = {}) {
   const el = document.createElement('div');
@@ -132,30 +133,63 @@ export function toast(msg, type = '', opts = {}) {
   body.textContent = msg;
   el.appendChild(iconEl); el.appendChild(body);
   const action = opts?.action;
-  const total = opts?.duration ?? (action ? 10000 : 6000);
+  const defaultDuration = action ? 10000 : (type === 'error' ? 7000 : type === 'warn' ? 5500 : 4000);
+  const total = opts?.duration ?? defaultDuration;
+  const RESUME_MIN_MS = 800;
   let timer = null;
   let autoTimer = null;
   let closed = false;
+  let paused = false;
+  let remaining = total;
+  let startedAt = Date.now();
+  let countEl = null;
+  let leftSecs = Math.round(total / 1000);
+
+  const clearTimers = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+  };
   const close = () => {
     if (closed) return;
     closed = true;
-    if (timer) { clearInterval(timer); timer = null; }
-    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+    clearTimers();
     runExitTransition(el, 'is-closing', () => {
       el.remove();
     });
   };
-  if (opts?.countdown && total >= 1000) {
-    const count = document.createElement('span');
-    count.className = 'toast-count';
-    count.textContent = `${Math.round(total / 1000)}s`;
-    el.appendChild(count);
-    let left = Math.round(total / 1000);
+  const startCountdown = () => {
+    if (!countEl || timer) return;
     timer = setInterval(() => {
-      left -= 1;
-      if (left <= 0) { close(); return; }
-      count.textContent = `${left}s`;
+      leftSecs -= 1;
+      if (leftSecs <= 0) { close(); return; }
+      countEl.textContent = `${leftSecs}s`;
     }, 1000);
+  };
+  const scheduleAuto = (ms) => {
+    startedAt = Date.now();
+    remaining = ms;
+    autoTimer = setTimeout(close, ms);
+    startCountdown();
+  };
+  const pause = () => {
+    if (closed || paused) return;
+    paused = true;
+    remaining = Math.max(0, remaining - Math.max(0, Date.now() - startedAt));
+    clearTimers();
+    if (el.dataset) el.dataset.paused = 'true';
+  };
+  const resume = () => {
+    if (closed || !paused) return;
+    paused = false;
+    if (el.dataset) delete el.dataset.paused;
+    scheduleAuto(Math.max(remaining, RESUME_MIN_MS));
+  };
+
+  if (opts?.countdown && total >= 1000) {
+    countEl = document.createElement('span');
+    countEl.className = 'toast-count';
+    countEl.textContent = `${leftSecs}s`;
+    el.appendChild(countEl);
   }
   if (action?.label && typeof action.run === 'function') {
     const button = document.createElement('button');
@@ -168,8 +202,15 @@ export function toast(msg, type = '', opts = {}) {
     });
     el.appendChild(button);
   }
+  el.addEventListener?.('pointerenter', pause);
+  el.addEventListener?.('pointerleave', resume);
+  el.addEventListener?.('focusin', pause);
+  el.addEventListener?.('focusout', (ev) => {
+    if (ev?.relatedTarget && el.contains?.(ev.relatedTarget)) return;
+    resume();
+  });
   $('#toasts').appendChild(el);
-  autoTimer = setTimeout(close, total);
+  scheduleAuto(total);
 }
 
 /// 复制文本到剪贴板:优先 async Clipboard API,被拒时退回 execCommand('copy')。

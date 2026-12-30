@@ -275,7 +275,11 @@ function renderProgress(progressView) {
   show('#about-update-progress', progressView.visible);
   if (!progressView.visible) return;
   const fill = $('#about-update-fill');
-  if (fill) fill.style.width = `${progressView.percent}%`;
+  if (fill) {
+    const ratio = String(Math.max(0, Math.min(100, Number(progressView.percent) || 0)) / 100);
+    if (typeof fill.style?.setProperty === 'function') fill.style.setProperty('--pct', ratio);
+    else if (fill.style) fill.style['--pct'] = ratio;
+  }
   const track = $('#about-update-track');
   if (track) track.setAttribute('aria-valuenow', String(progressView.percent));
   const telemetry = $('#about-update-telemetry');

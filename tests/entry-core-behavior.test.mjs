@@ -59,11 +59,11 @@ test('core.api: IPC 信封解包、错误归一、只读会话写拦截与指纹
   await assert.rejects(() => mod.api('app:info'), /IPC 断开/);
 });
 
-test('core.toast: 默认类型图标/6s 生命周期/action 10s 与倒计时/失败回显', async () => {
+test('core.toast: 分级生命周期(success 4s / warn 5.5s / error 7s / action 10s)/悬停暂停/倒计时/失败回显', async () => {
   const env = await makeCoreEnv();
   const { mod, timers, toasts, document } = env;
 
-  // 基础生命周期
+  // 基础生命周期（success 默认 4s）
   mod.toast('已保存', 'success');
   assert.equal(toasts.children.length, 1);
   const first = toasts.children[0];
@@ -72,10 +72,25 @@ test('core.toast: 默认类型图标/6s 生命周期/action 10s 与倒计时/失
   assert.match(first.children[0].innerHTML, /data-icon="checkCircle"/);
   assert.equal(first.children[1].textContent, '已保存');
   assert.equal(first.children[1].className, 'toast-body');
-  timers.advance(5999);
+  timers.advance(3999);
   assert.equal(toasts.children.length, 1);
   timers.advance(1);
   assert.equal(toasts.children.length, 0);
+
+  // error 默认 7s，且 pointerenter 暂停自动关闭、pointerleave 续跑
+  mod.toast('连接失败', 'error');
+  const errEl = toasts.children.at(-1);
+  timers.advance(3000);
+  errEl.dispatchEvent(new env.window.Event('pointerenter'));
+  assert.equal(errEl.dataset.paused, 'true');
+  timers.advance(10000);
+  assert.ok(toasts.children.includes(errEl), '悬停期间 Toast 不得自动关闭');
+  errEl.dispatchEvent(new env.window.Event('pointerleave'));
+  assert.equal(errEl.dataset.paused, undefined);
+  timers.advance(799);
+  assert.ok(toasts.children.includes(errEl), '移开后至少保留 800ms 宽容');
+  timers.run();
+  assert.equal(toasts.children.includes(errEl), false);
 
   // 未知类型回落到 info 图标；error/warn 各自图标
   for (const [type, ic] of [['error', 'xCircle'], ['warn', 'alert'], ['', 'info'], ['wat', 'info']]) {
@@ -140,9 +155,9 @@ test('core.toast: 默认类型图标/6s 生命周期/action 10s 与倒计时/失
   assert.equal(document.querySelector('#toasts'), toasts);
 });
 
-test('core.bindHelpTips: 悬停/聚焦展示、视口翻转夹取、移出/遮挡/裁剪/Esc 收起', async () => {
+test('core.bindHelpTips: 悬停意图停顿(320ms)/热态即时/聚焦展示/视口翻转夹取/移出遮挡裁剪Esc收起', async () => {
   const env = await makeCoreEnv();
-  const { mod, document, window } = env;
+  const { mod, timers, document, window } = env;
   mod.bindHelpTips();
   // 幂等：重复调用不重复建节点/重复绑监听
   mod.bindHelpTips();
@@ -169,8 +184,16 @@ test('core.bindHelpTips: 悬停/聚焦展示、视口翻转夹取、移出/遮�
   const child = appendEl(trigger, 'span', { text: '子节点' });
   window.dispatchEvent(new window.Event('resize'));
 
-  // 悬停展示：下方居中 (100 + 60 - 90 = 70, top 124+6=130)
+  // 首次悬停：未满 320ms 离开不闪烁；满 320ms 展示于下方居中 (100 + 60 - 90 = 70, top 124+6=130)
   fire('pointerover', trigger);
+  timers.advance(200);
+  assert.equal(tip.classList.contains('show'), false, '未满 320ms 意图停顿前不误弹');
+  fire('pointerout', trigger, { relatedTarget: document.body });
+  timers.advance(200);
+  assert.equal(tip.classList.contains('show'), false, '提前移出后已取消挂起定时器');
+
+  fire('pointerover', trigger);
+  timers.advance(320);
   assert.equal(tip.textContent, '说明文本');
   assert.equal(tip.classList.contains('show'), true);
   assert.equal(tip.style.left, '70px');
@@ -181,11 +204,11 @@ test('core.bindHelpTips: 悬停/聚焦展示、视口翻转夹取、移出/遮�
   assert.equal(tip.classList.contains('show'), true);
   fire('pointerover', child, { relatedTarget: trigger });
   assert.equal(tip.classList.contains('show'), true);
-  // 移出触发器 → 隐藏
+  // 移出触发器 → 隐藏（进入 500ms 热态窗口，随后立即悬停相邻提示无需再等 320ms）
   fire('pointerout', trigger, { relatedTarget: document.body });
   assert.equal(tip.classList.contains('show'), false);
 
-  // 聚焦展示 / 失焦隐藏
+  // 聚焦展示 / 失焦隐藏（键盘聚焦恒为 0ms 即时响应）
   fire('focusin', trigger);
   assert.equal(tip.classList.contains('show'), true);
   fire('focusout', trigger);

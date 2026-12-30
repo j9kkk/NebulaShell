@@ -13,8 +13,20 @@ const cancelExit = (el) => {
   fn(el, 'is-closing');
 };
 
-const COPY_FEEDBACK_MS = 900, PAD = 8;
-const MORPH_OPTS = { duration: 240, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' };
+const COPY_FEEDBACK_MS = 750, PAD = 8;
+const MORPH_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const DEFAULT_MORPH_MS = 180;
+function readMorphOpts() {
+  let duration = DEFAULT_MORPH_MS;
+  try {
+    if (typeof getComputedStyle === 'function' && typeof document !== 'undefined' && document.documentElement) {
+      const raw = String(getComputedStyle(document.documentElement).getPropertyValue('--dur-morph') || '').trim();
+      const n = parseFloat(raw);
+      if (Number.isFinite(n) && n > 0) duration = raw.endsWith('s') && !raw.endsWith('ms') ? n * 1000 : n;
+    }
+  } catch { /* ignore */ }
+  return { duration, easing: MORPH_EASING };
+}
 let explainBubble = null, explainBubbleFor = null, copyBtn = null, copyHideTimer = null, morphAnim = null;
 const explainReleases = new WeakMap(); // session -> 解绑函数（closeSession 显式清理）
 const safeSelection = (s) => { try { return s?.term?.getSelection?.() || ''; } catch { return ''; } };
@@ -41,7 +53,7 @@ function runWidthMorph(bubble, prevW, nextW) {
   cancelMorph();
   if (isReducedMotion() || typeof bubble.animate !== 'function') return;
   if (!(prevW > 0 && nextW > 0 && Math.abs(nextW - prevW) > 1)) return;
-  const anim = bubble.animate([{ width: `${prevW}px` }, { width: `${nextW}px` }], MORPH_OPTS);
+  const anim = bubble.animate([{ width: `${prevW}px` }, { width: `${nextW}px` }], readMorphOpts());
   morphAnim = anim || null;
   const clear = () => { if (morphAnim === anim) morphAnim = null; };
   if (typeof anim?.addEventListener === 'function') {
@@ -176,7 +188,10 @@ export function bindSelectionExplain(session) {
     cancelExit(bubble);
     bubble._closing = false;
     if (!fromScroll || explainBubbleFor !== session) clearCopyState();
-    explainBubbleFor = session; bubble.classList.add('show');
+    explainBubbleFor = session;
+    positionBubble(bubble, x, y, cellH);
+    bubble.classList.add('show');
+    // 首次显示后若实际渲染尺寸与预设值不同，再就地校正一次边界位置
     positionBubble(bubble, x, y, cellH);
   };
   let selDisp = null, scrollDisp = null, scrollFrame = 0;

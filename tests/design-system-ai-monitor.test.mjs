@@ -311,7 +311,8 @@ test('#ai-diff-preview-pop: 按 placement 同步 data-motion 并使用 runExitTr
   });
   const chip = bar.querySelector('.ai-diff-chip');
   chip._rect = { left: 100, top: 80, right: 220, bottom: 102, width: 120, height: 22 };
-  chip.dispatchEvent(new FakeMouseEvent('mouseenter'));
+  // 键盘 focus 0ms 即时打开；后续热态窗口内 mouseenter 同样立即切换
+  chip.dispatchEvent(new FakeMouseEvent('focus'));
 
   const pop = document.getElementById('ai-diff-preview-pop');
   assert.ok(pop);

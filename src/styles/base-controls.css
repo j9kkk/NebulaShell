@@ -18,19 +18,23 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .btn:hover {
   border-color: var(--accent);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .btn.primary {
   background: var(--btn-primary-bg);
   color: var(--btn-primary-text);
   border-color: transparent;
+  transition: filter var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.btn.primary:hover { filter: brightness(1.1); }
+.btn.primary:hover {
+  filter: brightness(1.1);
+  transition: filter var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
+}
 /* 小号:侧边栏/状态栏/表格内操作 */
 .btn.small, .btn.sm { --ctl-h: 26px; padding: 0 10px; font-size: var(--fs-sm); }
 /* 同排的文本输入框跟随所在行的按钮档位:显式取当前作用域 --ctl-h,

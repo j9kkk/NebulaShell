@@ -213,7 +213,9 @@ export function renderTrendCharts(host) {
   const diskFill = $('#rp-mon-disk-fill');
   if (diskFill) {
     const pct = diskPct == null ? 0 : Math.max(0, Math.min(100, diskPct));
-    diskFill.style.width = `${pct}%`;
+    const ratio = String(pct / 100);
+    if (typeof diskFill.style?.setProperty === 'function') diskFill.style.setProperty('--pct', ratio);
+    else if (diskFill.style) diskFill.style['--pct'] = ratio;
     diskFill.classList.toggle('warn', pct >= 70 && pct < 90);
     diskFill.classList.toggle('hot', pct >= 90);
   }

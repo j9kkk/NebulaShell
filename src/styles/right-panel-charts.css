@@ -180,12 +180,12 @@
   list-style: none; display: flex; align-items: center; justify-content: space-between;
   font-size: var(--fs-xs); font-weight: 500; color: var(--muted); cursor: pointer;
   padding: 1px 0; user-select: none;
-  transition: color var(--dur-2) var(--ease-in-out);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 .diag-summary-toggle::-webkit-details-marker { display: none; }
 .diag-summary-toggle:hover {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover);
 }
 .diag-chev { display: inline-flex; transition: transform var(--dur-2) var(--ease-out-expo); }
 .diag-chev svg { width: 13px; height: 13px; }
@@ -209,11 +209,11 @@
 .btn.small.diag-copy-btn {
   height: 20px; padding: 0 6px; font-size: var(--fs-2xs); gap: 4px;
   background: transparent; border-color: var(--border-subtle); color: var(--muted);
-  transition: color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .btn.small.diag-copy-btn:hover {
   color: var(--text); border-color: var(--border); background: var(--hover-bg);
-  transition: color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .btn.small.diag-copy-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .diag-raw {
@@ -310,7 +310,7 @@
   transform: translate3d(var(--hx, 0px), var(--hy, 0px), 0) translate(-50%, -50%) scale(0.6);
   opacity: 0; pointer-events: none;
   z-index: var(--z-indicator);
-  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-2) var(--ease-spring);
+  transition: opacity var(--dur-1) var(--ease-exit), transform var(--dur-1) var(--ease-exit);
 }
 .rp-mon-chart-wrap[data-hover="true"] .rp-mon-hover-dot[data-visible="true"] {
   opacity: 1;
@@ -322,7 +322,7 @@
 .rp-mon-chart-wrap[data-hover="true"][data-hover-ready="true"] .rp-mon-hover-dot {
   transition:
     opacity var(--dur-1) var(--ease-out-expo),
-    transform var(--dur-1) var(--ease-out-expo);
+    transform var(--dur-1) var(--ease-glide);
 }
 .rp-mon-hover-dot.is-cpu { background: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent), 0 0 0 3px var(--chart-hover-ring); }
 .rp-mon-hover-dot.is-mem { background: var(--mem-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--mem-color) 48%, transparent), 0 0 0 3px var(--chart-hover-ring); }
@@ -339,14 +339,15 @@
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xs);
   box-shadow: var(--shadow-pop); color: var(--text);
   font-variant-numeric: tabular-nums;
-  opacity: 0; pointer-events: none;
+  opacity: 0; visibility: hidden; pointer-events: none;
   transform: translateY(3px);
   z-index: var(--z-local);
-  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-1) var(--ease-exit), transform var(--dur-1) var(--ease-exit), visibility 0s linear var(--dur-1);
 }
 .rp-mon-chart-wrap[data-hover="true"] .rp-mon-tooltip {
-  opacity: 1;
+  opacity: 1; visibility: visible;
   transform: translateY(0);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo), visibility 0s linear 0s;
 }
 
 /* L1 迷你波形悬停打磨(紧随 right-panel-monitor.css 级联升级为纯合成层位移) */
@@ -368,7 +369,7 @@
   border-color: var(--chart-hover-ring);
   transform: translate3d(var(--hx, 0px), var(--hy, 0px), 0) translate(-50%, -50%) scale(0.6);
   box-shadow: 0 0 0 1px var(--chart-hover-ring);
-  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-2) var(--ease-spring);
+  transition: opacity var(--dur-1) var(--ease-exit), transform var(--dur-1) var(--ease-exit);
 }
 .mon-mini-chart-wrap[data-hover="true"] .mon-mini-hdot[data-visible="true"] {
   opacity: 1;
@@ -380,16 +381,18 @@
 .mon-mini-chart-wrap[data-hover="true"][data-hover-ready="true"] .mon-mini-hdot {
   transition:
     opacity var(--dur-1) var(--ease-out-expo),
-    transform var(--dur-1) var(--ease-out-expo);
+    transform var(--dur-1) var(--ease-glide);
 }
 .mon-mini-tt {
   box-shadow: var(--shadow-pop);
+  visibility: hidden;
   transform: translateY(3px);
-  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-1) var(--ease-exit), transform var(--dur-1) var(--ease-exit), visibility 0s linear var(--dur-1);
 }
 .mon-mini-chart-wrap[data-hover="true"] .mon-mini-tt {
-  opacity: 1;
+  opacity: 1; visibility: visible;
   transform: translateY(0);
+  transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo), visibility 0s linear 0s;
 }
 .rp-mon-tt-time {
   font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
@@ -444,9 +447,12 @@
   background: var(--progress-track); overflow: hidden;
 }
 .rp-mon-bar-fill {
-  height: 100%; width: 0%; border-radius: var(--radius-pill);
+  height: 100%; width: 100%; border-radius: var(--radius-pill);
   background: var(--accent);
-  transition: width var(--dur-3) var(--ease-out-expo), background var(--dur-2) var(--ease-out-expo);
+  transform-origin: left center;
+  transform: scaleX(var(--pct, 0));
+  transition: transform var(--dur-3) var(--ease-panel), background-color var(--dur-2) var(--ease-in-out);
+  will-change: transform;
 }
 .rp-mon-bar-fill.warn { background: var(--warn); }
 .rp-mon-bar-fill.hot { background: var(--danger); }

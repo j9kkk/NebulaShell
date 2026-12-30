@@ -938,14 +938,23 @@ test('popover auto-sets data-motion and runExit targets, and closing nested moda
 });
 
 test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
-  const [tokensCss, animCss, baseCtlCss, rmCss] = await Promise.all([
+  const [tokensCss, animCss, baseCtlCss, rmCss, entryCss] = await Promise.all([
     readFile(new URL('../src/styles/tokens.css', import.meta.url), 'utf8'),
     readFile(new URL('../src/styles/animations.css', import.meta.url), 'utf8'),
     readFile(new URL('../src/styles/base-controls.css', import.meta.url), 'utf8'),
-    readFile(new URL('../src/styles/modals-model-config.css', import.meta.url), 'utf8'),
+    readFile(new URL('../src/styles/reduced-motion.css', import.meta.url), 'utf8'),
+    readFile(new URL('../src/style.css', import.meta.url), 'utf8'),
   ]);
 
   assert.match(tokensCss, /--press-scale-card:\s*0\.985;/);
+  assert.match(tokensCss, /--ease-exit:\s*cubic-bezier\(/);
+  assert.match(tokensCss, /--ease-panel:\s*cubic-bezier\(/);
+  assert.match(tokensCss, /--dur-hover-in:\s*95ms;/);
+  assert.match(tokensCss, /--dur-hover-out:\s*135ms;/);
+  assert.match(tokensCss, /--dur-spin:\s*850ms;/);
+  assert.match(tokensCss, /--dur-pulse:\s*1200ms;/);
+  assert.match(tokensCss, /--dur-ambient:\s*2200ms;/);
+  assert.equal(/--stagger-[23]\s*:/.test(tokensCss), false, '死 token --stagger-2 / --stagger-3 必须已清理');
   assert.equal((tokensCss.match(/--hover-surface:\s*var\(--surface-hover\);/g) || []).length, 2);
   assert.equal((tokensCss.match(/--glide-bg:\s*var\(--hover-surface\);/g) || []).length, 2);
 
@@ -953,6 +962,8 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
     '@keyframes nb-spin',
     '@keyframes nb-pulse',
     '@keyframes nb-fold-in',
+    '@keyframes nb-bar-sheen',
+    '@keyframes settle-pop',
     '[data-motion="pop-down"]:not(.hidden):not(.is-closing)',
     '[data-motion="pop-up"].is-closing',
     '[data-motion="pop-right"].is-closing',
@@ -960,7 +971,13 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
     '[data-motion="fade"].is-closing',
     '#ai-scope-menu',
     '.nb-icon-act',
+    '.nb-control-act',
     '.nb-row-interactive',
+    '.nb-chev',
+    '.nb-spinner',
+    '.nb-dot-pulse',
+    '.nb-progress-track',
+    '.nb-progress-fill',
     '.nb-kbd',
     '.nb-fold-details',
     '.nb-fold.nb-fold-entering > .nb-fold-inner',
@@ -970,6 +987,10 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
   }
   assert.match(baseCtlCss, /\.btn\.icon:active:not\(:disabled\)\s*\{\s*transform:\s*scale\(var\(--press-scale-sm\)\);\s*\}/);
 
+  assert.ok(
+    entryCss.indexOf('reduced-motion.css') > entryCss.indexOf('desktop-panes.css'),
+    'reduced-motion.css 必须在 desktop-panes.css 之后导入，确保静态兜底不被覆写',
+  );
   const rmBlock = rmCss.slice(rmCss.indexOf('@media (prefers-reduced-motion: reduce)'));
   assert.ok(!rmBlock.includes('.ai-thread-trigger.has-busy .ai-thread-dot'));
   assert.ok(!rmBlock.includes('.side-panel .host-group-strip-wrap'));

@@ -18,17 +18,17 @@
   border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent;
   color: var(--muted); font: inherit; font-size: var(--fs-xs); cursor: pointer; white-space: nowrap;
   transition:
-    border-color var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
-    background var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-step-copy-btn:hover {
   border-color: var(--accent); color: var(--text);
   transition:
-    border-color var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
-    background var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    background var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-step-copy-btn.copied { border-color: var(--ok-color); color: var(--ok-color); }
@@ -49,7 +49,7 @@
   content: ''; position: absolute; top: 0; right: 0; bottom: 0; width: 18px;
   border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
   background: linear-gradient(to right, transparent, var(--code-bg));
-  opacity: 0; pointer-events: none; transition: opacity var(--dur-fast) var(--ease);
+  opacity: 0; pointer-events: none; transition: opacity var(--dur-2) var(--ease-out-expo);
 }
 .ai-step-detail-code[data-scrollable="1"]::after { opacity: 1; }
 .ai-step-detail-pre {
@@ -89,11 +89,11 @@
 textarea.ai-confirm-cmd {
   display: block; box-sizing: border-box; width: 100%; min-height: 34px;
   border: 1px solid transparent; resize: none;
-  transition: border-color var(--dur-2) var(--ease-in-out);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out);
 }
 textarea.ai-confirm-cmd:hover {
   border-color: var(--border);
-  transition: border-color var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover);
 }
 /* 批量确认卡的命令框只读（同一命令多机执行）：不给悬停描边，光标也说明不可编辑。 */
 textarea.ai-confirm-cmd[readonly] { cursor: default; }
@@ -107,17 +107,17 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
 .btn.ghost {
   background: transparent; border-color: transparent; color: var(--muted);
   transition:
-    color var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
-    background var(--dur-2) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .btn.ghost:hover {
   color: var(--text); border-color: var(--border);
   transition:
-    color var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
-    background var(--dur-1) var(--ease-out-expo),
+    color var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    background var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-confirm-input {
@@ -282,17 +282,17 @@ textarea.ai-confirm-cmd[readonly]:hover { border-color: transparent; }
   background: transparent; border: 0; border-radius: var(--radius-xs);
   color: var(--muted); font: inherit; font-size: var(--fs-sm); font-weight: 400; line-height: 1.4;
   cursor: pointer; user-select: none; white-space: nowrap;
-  transition: color var(--dur-2) var(--ease-in-out);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 .ai-turn-fold-head:hover {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover);
 }
 .ai-turn-fold-label { flex: none; white-space: nowrap; }
 .ai-turn-fold-fail { flex: none; color: var(--danger); font-weight: 500; white-space: nowrap; }
 .ai-turn-fold-chev {
   flex: none; width: 12px; height: 12px; display: inline-flex; align-items: center; justify-content: center;
-  color: var(--muted); opacity: .78; transition: transform var(--dur-fast) var(--ease);
+  color: var(--muted); opacity: .78; transition: transform var(--dur-2) var(--ease-panel);
 }
 .ai-turn-fold-chev svg { width: 12px; height: 12px; }
 .ai-turn-fold-head[aria-expanded="true"] .ai-turn-fold-chev { transform: rotate(90deg); }

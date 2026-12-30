@@ -434,7 +434,7 @@ test('renderMonitorDrawer 在已连接采样下渲染四张指标卡、磁盘可
   assert.equal(getEl('rp-mon-mem-avail').textContent, '6.7GB');
   assert.equal(getEl('rp-mon-disk-val').textContent, '68.4%');
   assert.equal(getEl('rp-mon-disk-avail').textContent, '63.2GB');
-  assert.equal(getEl('rp-mon-disk-fill').style.width, '68.4%');
+  assert.equal(getEl('rp-mon-disk-fill').style['--pct'], '0.684');
   assert.equal(getEl('rp-mon-net-scale').textContent, '标尺 500KB/s');
   assert.ok(getEl('rp-mon-cpu-line').getAttribute('d').startsWith('M '));
   const cpuDotX = Number(getEl('rp-mon-cpu-pt').getAttribute('cx'));

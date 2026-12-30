@@ -1,0 +1,78 @@
+/* 系统开启"减弱动态效果"时全站统一收拢(无障碍要求,不是可选项;位于 style.css 最末行导入,
+   确保任何域样式表均无法在同权重下反向覆盖静态兜底规则)。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* 呼吸/雷达/按压形变类状态元素的静态可见兜底 */
+  .nb-anim-infinite { animation: none; }
+  .ai-scroll-dot { animation: none; }
+  .switch:active .switch-slider::after,
+  .switch:active input[type="checkbox"]:checked + .switch-slider::after,
+  .switch input[type="checkbox"]:checked:active + .switch-slider::after { width: 16px; }
+  .switch:active input[type="checkbox"]:checked + .switch-slider::after,
+  .switch input[type="checkbox"]:checked:active + .switch-slider::after { transform: translateX(16px); }
+  .ai-reasoning-slider-wrap.dragging .ai-reasoning-thumb,
+  .ai-reasoning-slider-wrap:hover .ai-reasoning-thumb { scale: 1; }
+  .term-pane.pane-rec::after,
+  .term-pane.pane-rec .pane-rec-badge { animation: none; opacity: 0.85; }
+  .fp-task-bar.is-running::after,
+  .nb-progress-track.is-running::after { animation: none; opacity: 0; }
+  .rdp-radar > span,
+  .vnc-radar > span { animation: none; opacity: 0.5; }
+  .nb-fold,
+  .nb-glide-layer,
+  .nb-seg-thumb,
+  #nb-tooltip,
+  .side-rail [data-tip]::after,
+  .side-panel,
+  .side-panel .side-header,
+  .side-panel .side-body,
+  .mon-mini-crosshair,
+  .mon-mini-hdot,
+  .mon-mini-tt,
+  .rp-mon-crosshair,
+  .rp-mon-hover-dot,
+  .rp-mon-tooltip {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+  #nb-tooltip,
+  .side-panel .side-header,
+  .side-panel .side-body,
+  .mon-mini-tt,
+  .rp-mon-tooltip {
+    transform: none !important;
+  }
+  [data-motion],
+  [data-motion].is-closing,
+  .is-closing,
+  .is-closing .modal-card,
+  .is-closing .palette-card {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+  }
+  .nb-pixel-loader > span {
+    animation: none;
+    opacity: 0.55;
+  }
+  .nb-shimmer-text {
+    color: var(--muted);
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+  .ai-step-enter,
+  .nb-settled-pill-ico,
+  .fp-task-dot.is-settled {
+    animation: none;
+    transform: none;
+  }
+  .nb-fold.nb-fold-entering > .nb-fold-inner {
+    animation: none;
+    transform: none;
+  }
+}

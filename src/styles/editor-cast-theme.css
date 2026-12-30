@@ -133,9 +133,9 @@
   cursor: pointer;
   text-decoration: underline dotted;
   text-underline-offset: 3px;
-  transition: opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
-.re-lint.is-error:hover { opacity: 0.85; transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo); }
+.re-lint.is-error:hover { opacity: 0.85; transition: opacity var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo); }
 .re-lint.is-error:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .re-lint:disabled { opacity: 1; }
 .re-foot { flex: none; display: flex; align-items: center; gap: 10px; }
@@ -222,7 +222,7 @@
   border-radius: var(--radius-xs);
   cursor: pointer;
   user-select: none;
-  transition: background-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .cast-item-main {
   flex: 1;
@@ -233,7 +233,7 @@
 }
 .cast-item:hover {
   background: var(--row-hover);
-  transition: background-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .cast-item:active {
   transform: scale(var(--press-scale-card));
@@ -268,9 +268,9 @@
   color: var(--muted);
   cursor: pointer;
   opacity: 0;
-  transition: opacity var(--dur-2) var(--ease-in-out),
-    background-color var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
+  transition: opacity var(--dur-hover-out) var(--ease-in-out),
+    background-color var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .cast-item:hover .cast-item-more,
@@ -281,9 +281,9 @@
 .cast-item-more:hover {
   color: var(--text);
   background: var(--row-active);
-  transition: opacity var(--dur-1) var(--ease-out-expo),
-    background-color var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
+  transition: opacity var(--dur-hover-in) var(--ease-hover),
+    background-color var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .cast-item-more:active:not(:disabled) {

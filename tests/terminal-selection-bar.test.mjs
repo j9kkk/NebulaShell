@@ -224,14 +224,14 @@ test('selection-bar: 复制按钮切换「已复制」并触发 WAAPI 宽度形�
   assert.equal(copyBtn.querySelector('span')?.textContent, '已复制');
   assert.equal(animCalls.length, 1, '应触发一次 WAAPI animate');
   assert.deepEqual(JSON.parse(JSON.stringify(animCalls[0].keyframes)), [{ width: '162px' }, { width: '186px' }]);
-  assert.equal(animCalls[0].opts.duration, 240);
-  assert.equal(animCalls[0].opts.easing, 'cubic-bezier(0.16, 1, 0.3, 1)');
+  assert.equal(animCalls[0].opts.duration, 180);
+  assert.equal(animCalls[0].opts.easing, 'cubic-bezier(0.22, 1, 0.36, 1)');
   assert.equal(bubble.classList.contains('show'), true);
 
-  timers.advance(899);
-  assert.equal(bubble.classList.contains('show'), true, '900ms 前应保持展示');
+  timers.advance(749);
+  assert.equal(bubble.classList.contains('show'), true, '750ms 前应保持展示');
   timers.advance(1);
-  assert.equal(bubble.classList.contains('show'), false, '900ms 到期后应自动隐藏');
+  assert.equal(bubble.classList.contains('show'), false, '750ms 到期后应自动隐藏');
   assert.equal(copyBtn.classList.contains('copied'), false, '隐藏后应复原复制按钮态');
   assert.equal(copyBtn.querySelector('span')?.textContent, '复制');
   assert.ok(cancelled >= 0);

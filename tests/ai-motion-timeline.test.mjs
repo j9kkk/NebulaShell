@@ -698,9 +698,12 @@ test('diff-chips 聚合多文件 edit_file、渲染芯片并管理全局单例�
   assert.equal(chipBtns[1].querySelector('.ai-diff-chip-name').textContent, 'redis.conf');
   assert.equal(chipBtns[1].style.getPropertyValue('--i'), '1');
 
-  // 2) 靠近视口右缘/底缘时打开 Portal，验证钳制与上翻面
+  // 2) 靠近视口右缘/底缘时悬停：先经过 180ms 意图停顿防划过误弹，满 180ms 后打开 Portal 并校验钳制与上翻面
   chipBtns[0]._rect = { left: 300, top: 260, right: 410, bottom: 282, width: 110, height: 22 };
   chipBtns[0].dispatchEvent({ type: 'mouseenter' });
+  clock.advance(100);
+  assert.equal(doc.getElementById('ai-diff-preview-pop'), null, '未满 180ms 意图停顿前不误弹预览');
+  clock.advance(80);
   const pop = doc.getElementById('ai-diff-preview-pop');
   assert.ok(pop && pop.parentNode === doc.body, '预览 Portal 挂载在 document.body');
   assert.equal(pop.classList.contains('hidden'), false);

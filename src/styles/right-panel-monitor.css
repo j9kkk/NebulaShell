@@ -126,17 +126,17 @@
   background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
   padding: 10px 12px;
   transition:
-    border-color var(--dur-2) var(--ease-in-out),
-    background var(--dur-2) var(--ease-in-out),
-    opacity var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
+    opacity var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-host-card:hover {
   border-color: var(--border-hover);
   transition:
-    border-color var(--dur-1) var(--ease-out-expo),
-    background var(--dur-1) var(--ease-out-expo),
-    opacity var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    background var(--dur-hover-in) var(--ease-hover),
+    opacity var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-host-card:has(> .mon-host-hit:active:not(:disabled)) { transform: scale(var(--press-scale-card)); }
@@ -153,7 +153,7 @@
   position: absolute; inset: 0; width: 100%; height: 100%; padding: 0;
   border: 0; background: transparent; border-radius: inherit; cursor: pointer;
   z-index: var(--z-base);
-  transition: background var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out);
 }
 /* 内容层不吃指针事件,点击穿透到整卡热区;行内按钮各自开着 auto 并压在更上层 */
 .mon-host-body { position: relative; z-index: var(--z-raised); pointer-events: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -185,18 +185,18 @@
   border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);
   background: var(--panel); color: var(--muted); cursor: pointer;
   transition:
-    border-color var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
-    background var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-act-icon svg { width: 12px; height: 12px; }
 .mon-act-icon:hover {
   border-color: var(--accent); color: var(--text); background: var(--hover-bg);
   transition:
-    border-color var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
-    background var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    background var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-act-icon:active:not(:disabled):not([data-active-term="true"]) { transform: scale(var(--press-scale-sm)); }
@@ -210,18 +210,18 @@
   background: var(--bg2); color: var(--text); font-size: var(--fs-2xs); font-weight: 600; line-height: 1;
   cursor: pointer; white-space: nowrap;
   transition:
-    border-color var(--dur-2) var(--ease-in-out),
-    background var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-act-reconn svg { width: 11px; height: 11px; }
 .mon-act-reconn:hover {
   border-color: var(--accent); background: var(--hover-bg);
   transition:
-    border-color var(--dur-1) var(--ease-out-expo),
-    background var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    background var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-act-reconn:active:not(:disabled) { transform: scale(var(--press-scale)); }
@@ -357,22 +357,22 @@
   background: var(--surface-inset-dim); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
   color: var(--muted); font-size: var(--fs-xs); font-weight: 500; cursor: pointer;
   transition:
-    background var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-manual-toggle svg { width: 13px; height: 13px; }
 .mon-manual-toggle:hover {
   background: var(--surface-hover); border-color: var(--border-hover); color: var(--text);
   transition:
-    background var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .mon-manual-toggle:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .mon-manual-toggle-left { display: inline-flex; align-items: center; gap: 6px; }
-.mon-manual-toggle .chev { display: inline-flex; transition: transform var(--dur-fold) var(--ease-out-expo); }
+.mon-manual-toggle .chev { display: inline-flex; transition: transform var(--dur-2) var(--ease-panel); }
 .mon-manual-toggle[aria-expanded="true"] .chev { transform: rotate(180deg); }
 

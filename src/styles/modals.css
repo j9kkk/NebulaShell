@@ -56,12 +56,12 @@
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .search-clear-btn:hover {
   background: var(--accent);
   color: var(--text-on-accent);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .search-clear-btn:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .search-clear-btn .mi {
@@ -149,7 +149,7 @@
   width: 18px; height: 18px; padding: 0;
   border: 0; border-radius: var(--radius-xs); background: transparent;
   color: var(--muted); cursor: help;
-  transition: color var(--dur-2) var(--ease);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 .modal-snippets-card .nb-help-tip .mi,
 .modal-snippets-card .nb-help-tip .mi svg { width: 14px; height: 14px; }
@@ -173,10 +173,10 @@
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
-  transition: color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .modal-snippet-add .snippet-param-toggle:hover,
-.snippet-row.editing .s-param-toggle:hover { color: var(--text); transition: color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo); }
+.snippet-row.editing .s-param-toggle:hover { color: var(--text); transition: color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo); }
 .modal-snippet-add .snippet-param-toggle:active,
 .snippet-row.editing .s-param-toggle:active { transform: scale(var(--press-scale)); }
 .modal-snippet-add .snippet-param-toggle:has(input:checked),
@@ -255,13 +255,13 @@
 .settings-tab {
   display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
   border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font-size: var(--fs-md); text-align: left; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .settings-tab .mi { display: inline-flex; width: 15px; }
 .settings-tab svg { width: 15px; height: 15px; }
 .settings-tab:hover {
   color: var(--text); background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .settings-tab:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .settings-tab[aria-selected="true"] { color: var(--text); background: var(--active-bg); font-weight: 600; }
@@ -289,7 +289,7 @@
   width: 18px; height: 18px; padding: 0;
   border: 0; border-radius: var(--radius-xs); background: transparent;
   color: var(--muted); cursor: help;
-  transition: color var(--dur-2) var(--ease);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 .nb-help-tip .mi, .nb-help-tip .mi svg { width: 14px; height: 14px; }
 .nb-help-tip:hover, .nb-help-tip:focus-visible { color: var(--text); }
@@ -349,11 +349,11 @@
 .keys-table tr.keys-hidden { display: none; }
 .keys-table td.keys-accel {
   cursor: pointer; border-radius: var(--radius-xs);
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .keys-table td.keys-accel:hover {
   background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .keys-table td.keys-accel.keys-recording { color: var(--accent); font-style: italic; }
 .keys-table td.keys-accel.keys-conflict-cell { color: var(--danger); }
@@ -365,11 +365,11 @@
 .keys-row-reset {
   width: 26px; height: 26px; padding: 0; font-size: var(--fs-sm); line-height: 1;
   background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .keys-row-reset:hover:not(:disabled) {
   color: var(--text); border-color: var(--border); background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .keys-row-reset:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .keys-row-reset:disabled { opacity: 0.3; cursor: default; }
@@ -403,7 +403,7 @@
   display: inline-flex; align-items: center; justify-content: center;
   /* 密码框内的显隐按钮也是控件:跟全局控件同一档圆角(8),不做 6px 变体 */
   border-radius: var(--radius-sm);
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .secret-input-wrap .btn-reveal-secret:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 

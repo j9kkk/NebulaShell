@@ -24,38 +24,35 @@ let lastL1Wrap = null;
 let lastL1RatioU = null;
 // 首次入图先定位再置 data-hover-ready="true"，防止准星从 left:0 飞入；离图/清场即撤销
 const hoverReadyRafs = new WeakMap();
+const ttResetTimers = new WeakMap();
+const TT_RESET_DELAY_MS = 100;
+const cancelTooltipReset = (tt) => { const tid = tt && ttResetTimers.get(tt); if (tid) { clearTimeout(tid); ttResetTimers.delete(tt); } };
+function resetTooltipOrigin(tt, wrap) {
+  if (!tt) return;
+  cancelTooltipReset(tt);
+  const apply = () => { ttResetTimers.delete(tt); if (wrap?.dataset?.hover !== 'true') { tt.style.left = '0px'; tt.style.top = '0px'; } };
+  if (isBrowserDomEl(tt) && typeof setTimeout === 'function') ttResetTimers.set(tt, setTimeout(apply, TT_RESET_DELAY_MS));
+  else apply();
+}
 
 function isBrowserDomEl(el) {
-  const StyleCtor = typeof globalThis !== 'undefined' ? globalThis.CSSStyleDeclaration : undefined;
-  return Boolean(
-    (typeof StyleCtor === 'function' && el?.style instanceof StyleCtor)
-    || typeof el?.getAnimations === 'function',
-  );
+  const S = typeof globalThis !== 'undefined' ? globalThis.CSSStyleDeclaration : undefined;
+  return Boolean((typeof S === 'function' && el?.style instanceof S) || typeof el?.getAnimations === 'function');
 }
 
-function setHoverVar(el, name, value) {
+const setHoverVar = (el, name, value) => {
   if (!el?.style) return;
-  if (typeof el.style.setProperty === 'function') el.style.setProperty(name, value);
-  else el.style[name] = value;
-}
-
+  if (typeof el.style.setProperty === 'function') el.style.setProperty(name, value); else el.style[name] = value;
+};
 function setCrosshairPos(el, hxPx, vmLegacyLeft) {
   if (!el?.style) return;
-  setHoverVar(el, '--hx', hxPx);
-  setHoverVar(el, '--hy', '0px');
-  // 真实浏览器仅写 --hx/--hy 走合成层 translate3d（零 inline left/top、零重排）；
-  // 轻量 Node VM 假 DOM 同步镜像旧 style.left 以兼容未修改的存量单测断言。
+  setHoverVar(el, '--hx', hxPx); setHoverVar(el, '--hy', '0px');
   if (!isBrowserDomEl(el)) el.style.left = vmLegacyLeft;
 }
-
 function setHoverDotPos(el, hxPx, hyPx, vmLegacyLeft, vmLegacyTop) {
   if (!el?.style) return;
-  setHoverVar(el, '--hx', hxPx);
-  setHoverVar(el, '--hy', hyPx);
-  if (!isBrowserDomEl(el)) {
-    el.style.left = vmLegacyLeft;
-    el.style.top = vmLegacyTop;
-  }
+  setHoverVar(el, '--hx', hxPx); setHoverVar(el, '--hy', hyPx);
+  if (!isBrowserDomEl(el)) { el.style.left = vmLegacyLeft; el.style.top = vmLegacyTop; }
 }
 
 function resetHoverReady(wrap) {
@@ -131,6 +128,7 @@ function applyL1Hover(wrap, ratioU) {
     }
   }
   if (tt) {
+    cancelTooltipReset(tt);
     tt.textContent = formatL1HoverText(snap.metricKey, best, txPt);
     tt.setAttribute('aria-hidden', 'false');
     const pos = computeL1TooltipPos(px, wrapW, wrapH, tt.offsetWidth);
@@ -153,9 +151,8 @@ function hideL1Hover(wrap) {
   for (const el of wrap.querySelectorAll?.('[data-visible]') || []) el.dataset.visible = 'false';
   const tt = wrap.querySelector('.mon-mini-tt');
   if (tt) {
-    tt.style.left = '0px';
-    tt.style.top = '0px';
     tt.setAttribute('aria-hidden', 'true');
+    resetTooltipOrigin(tt, wrap);
   }
 }
 
@@ -257,11 +254,9 @@ export function hideChartHover(key) {
   }
   const tt = $(dom.tt);
   if (tt) {
-    // 归位到图区左上角：防止隐藏态浮层在窄面板下撑大 scrollWidth
-    tt.style.left = '0px';
-    tt.style.top = '0px';
     if (tt.dataset) tt.dataset.side = '';
     tt.setAttribute('aria-hidden', 'true');
+    resetTooltipOrigin(tt, wrap);
   }
 }
 
@@ -344,6 +339,7 @@ export function applyChartHover(key) {
 
   const tt = $(dom.tt);
   if (!tt) return;
+  cancelTooltipReset(tt);
   tt.innerHTML = buildL2TooltipHtml(key, snap, idx);
   tt.setAttribute('aria-hidden', 'false');
   wrap.dataset.hover = 'true';

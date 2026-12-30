@@ -172,10 +172,11 @@ function reasoningMotionSpec() {
     let ease = (t) => 1 - (1 - t) ** 3;
     if (typeof getComputedStyle === 'function' && typeof document !== 'undefined') {
       const cs = getComputedStyle(document.documentElement);
-      const rawDur = String(cs.getPropertyValue('--dur') || '').trim();
+      const rawDur = String(cs.getPropertyValue('--dur-3') || cs.getPropertyValue('--dur') || '').trim();
       const num = parseFloat(rawDur);
       if (Number.isFinite(num) && num > 0) duration = /^[-\d.]+s$/.test(rawDur) && !rawDur.endsWith('ms') ? num * 1000 : num;
-      ease = cubicBezierEase(String(cs.getPropertyValue('--ease') || '').trim()) || ease;
+      const rawEase = String(cs.getPropertyValue('--ease-panel') || cs.getPropertyValue('--ease-out-expo') || cs.getPropertyValue('--ease') || '').trim();
+      ease = cubicBezierEase(rawEase) || ease;
     }
     reasoningMotionTokens = { duration, ease };
   }

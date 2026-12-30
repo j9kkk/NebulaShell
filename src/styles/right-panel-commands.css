@@ -4,11 +4,11 @@
    跑命令),行只是悬停容器。 */
 .snippet-row {
   display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: var(--radius-sm);
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .snippet-row:hover {
   background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .nb-glide-host .snippet-row { position: relative; z-index: var(--z-base); }
 .nb-glide-host .snippet-row:hover { background: transparent; }
@@ -16,25 +16,25 @@
 .snippet-row .s-cmd { color: var(--muted); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-family: var(--font-mono); }
 .snippet-row .s-edit, .snippet-row .s-del {
   flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row .s-edit { color: var(--muted); }
 .snippet-row .s-del { color: var(--danger); }
 .snippet-row .s-del:hover {
   background: var(--danger-hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row .s-edit:hover {
   background: var(--muted-hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row .s-exec {
   flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent); cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row .s-exec:hover {
   background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row :is(.s-exec, .s-edit, .s-del):active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 含 {{变量}} 的常用命令:行尾只挂一枚轻量角标(参数个数,参数名进 title),
@@ -47,17 +47,17 @@
 .snippet-row.editing .s-edit-cmd { flex: 1; min-width: 0; height: 26px; padding: 0 8px; font-size: var(--fs-sm); box-sizing: border-box; font-family: var(--font-mono); }
 .snippet-row.editing .s-save, .snippet-row.editing .s-cancel {
   flex: none; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row.editing .s-save { color: var(--accent); }
 .snippet-row.editing .s-cancel { color: var(--muted); }
 .snippet-row.editing .s-save:hover {
   background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row.editing .s-cancel:hover {
   background: var(--muted-hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .snippet-row.editing :is(.s-save, .s-cancel):active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 添加行锁 --footer-h(含上边框):上边框与左侧状态栏上边框横向齐平 */
@@ -65,11 +65,11 @@
 .snippet-add input { flex: 1; min-width: 0; font-size: var(--fs-sm); }
 .hist-row {
   display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: var(--fs-sm); color: var(--text);
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .hist-row:hover {
   background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .nb-glide-host .hist-row { position: relative; z-index: var(--z-base); }
 .nb-glide-host .hist-row:hover { background: transparent; }
@@ -77,11 +77,11 @@
 .hist-row .h-meta { color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
 .hist-row .h-fav {
   visibility: hidden; flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--muted); cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .hist-row .h-fav:hover {
   background: var(--muted-hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .hist-row .h-fav:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .hist-row .h-fav.active { color: var(--warn); }

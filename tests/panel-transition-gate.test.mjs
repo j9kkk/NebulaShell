@@ -269,7 +269,7 @@ test('setRightPanel: 停靠态过滤子节点冒泡与非 width 过渡、360ms �
   assert.equal(document.body.classList.contains('panel-transitioning'), true);
   assert.equal(document.body.classList.contains('resizing'), false);
   assert.equal(sched.timers.size, 1);
-  assert.equal([...sched.timers.values()][0].delay, 360);
+  assert.equal([...sched.timers.values()][0].delay, 280);
 
   // 子节点 .ai-header 冒泡 transitionend（即使 propertyName 碰巧为 width 或 transform）均须忽略
   header.dispatchEvent(new FakeEvent('transitionend', { bubbles: true, propertyName: 'transform' }));
@@ -301,7 +301,7 @@ test('setRightPanel: 停靠态过滤子节点冒泡与非 width 过渡、360ms �
   rp.setRightPanel(false);
   assert.equal(fitCalls, 0);
   assert.equal(gate.isLayoutResizing(), true);
-  sched.flushTimers(360);
+  sched.flushTimers(280);
   assert.equal(fitCalls, 1, '360ms 兜底精确触发 1 次 fitAllVisible');
   assert.equal(syncCalls, 1);
   assert.equal(gate.isLayoutResizing(), false);
@@ -437,7 +437,7 @@ test('toggleSidebar: 真实浏览器模式过滤 .side-panel 冒泡、360ms 兜�
   assert.equal(sidebar.classList.contains('collapsed'), false);
   assert.equal(sidebar.style.width, '288px');
   assert.equal(fitCalls, 0);
-  sched.flushTimers(360);
+  sched.flushTimers(280);
   assert.equal(fitCalls, 1);
   assert.equal(gate.isLayoutResizing(), false);
   assert.equal(resizeEnds.length, 1);

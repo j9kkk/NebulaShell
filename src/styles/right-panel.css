@@ -9,12 +9,12 @@
   display: flex; flex-direction: column;
   overflow: hidden;
   position: relative;
-  transition: width var(--dur-4) var(--ease-out-expo), min-width var(--dur-4) var(--ease-out-expo), visibility var(--dur-4) var(--ease-out-expo);
+  transition: width var(--dur-panel-open) var(--ease-panel), min-width var(--dur-panel-open) var(--ease-panel), visibility var(--dur-panel-open) var(--ease-panel);
 }
 /* 展开时内部区块方向性滑入 + 轻量交错(24ms);收起时快退且零延迟,拖拽调宽时禁用过渡 */
 #ai-panel > .ai-header,
 #ai-panel > .rp-pages {
-  transition: transform var(--dur-4) var(--ease-out-expo), opacity var(--dur-3) var(--ease-out-expo);
+  transition: transform var(--dur-panel-open) var(--ease-panel), opacity var(--dur-sidebar-copy) var(--ease-panel);
 }
 #ai-panel > .rp-pages { transition-delay: var(--stagger-1); }
 /* 收起态仍留在布局里(宽度压到 0 + visibility:hidden),宽度过渡才能双向生效,
@@ -24,13 +24,13 @@
   width: 0 !important; min-width: 0 !important;
   box-shadow: none;
   visibility: hidden;
-  transition: width var(--dur-3) var(--ease-in-out), min-width var(--dur-3) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
+  transition: width var(--dur-panel-close) var(--ease-glide), min-width var(--dur-panel-close) var(--ease-glide), visibility var(--dur-panel-close) var(--ease-glide);
 }
 #ai-panel.hidden > .ai-header,
 #ai-panel.hidden > .rp-pages {
   transform: translateX(14px);
   opacity: 0;
-  transition: transform var(--dur-2) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out);
+  transition: transform var(--dur-exit) var(--ease-exit), opacity var(--dur-exit) var(--ease-exit);
   transition-delay: 0s;
 }
 /* 980px 窄宽覆盖模式(E3):由 right-panel.js matchMedia('(max-width: 1100px)') 切换,
@@ -42,13 +42,13 @@ body.rp-overlay #ai-panel {
   border: 1px solid var(--border);
   box-shadow: var(--shadow-panel);
   transform: none; opacity: 1;
-  transition: transform var(--dur-4) var(--ease-out-expo), opacity var(--dur-3) var(--ease-out-expo), visibility var(--dur-4) var(--ease-out-expo);
+  transition: transform var(--dur-panel-open) var(--ease-panel), opacity var(--dur-sidebar-copy) var(--ease-panel), visibility var(--dur-panel-open) var(--ease-panel);
 }
 body.rp-overlay #ai-panel.hidden {
   width: 340px !important; min-width: 280px !important;
   transform: translateX(calc(100% + 16px));
   opacity: 0; pointer-events: none; visibility: hidden;
-  transition: transform var(--dur-3) var(--ease-in-out), opacity var(--dur-2) var(--ease-in-out), visibility var(--dur-3) var(--ease-in-out);
+  transition: transform var(--dur-panel-close) var(--ease-exit), opacity var(--dur-exit) var(--ease-exit), visibility var(--dur-panel-close) var(--ease-exit);
 }
 body.rp-overlay #ai-panel.hidden > .ai-header,
 body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
@@ -65,11 +65,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
    .rp-head-acts / .rp-head-sep 已随旧 4 钮顶栏一起删除，不再保留占位样式。 */
 .rp-close-btn {
   color: var(--muted);
-  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .rp-close-btn:hover {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 /* 28px 轻次级会话标题条(AI 页内,顶栏不再挂业务钮):
    左=当前会话标题(点开历史抽屉) + 轻计数 + 后台生成/未读点;右=新建。
@@ -87,11 +87,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--text); cursor: pointer;
   font-family: inherit; font-size: var(--fs-xs); font-weight: 600;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-subbar-toggle:hover {
   background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-subbar-toggle.active { background: var(--active-bg); color: var(--accent); }
 .ai-subbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -101,11 +101,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 22px; height: 22px; padding: 0; border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-subbar-new:hover {
   background: var(--hover-bg); color: var(--accent);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-subbar-new svg { width: 14px; height: 14px; }
 /* 标题条里的计数与圆点走行内排布(不是按钮角标):优先级高于 .ai-drawer-toggle 的绝对定位规则 */
@@ -113,7 +113,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   position: static; display: none; flex: none;
   width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
 }
-.ai-thread-subbar .ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: nb-pulse 1s infinite; }
+.ai-thread-subbar .ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: nb-pulse var(--dur-pulse) var(--ease-in-out) infinite; }
 .ai-thread-subbar .ai-drawer-toggle.has-unread .ai-thread-dot { display: block; }
 .ai-thread-subbar .ai-drawer-toggle .ai-thread-count-badge {
   position: static; display: none; flex: none;
@@ -135,7 +135,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: none; position: absolute; top: 2px; left: 2px; width: 6px; height: 6px; border-radius: 50%;
   background: var(--accent); pointer-events: none;
 }
-.ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: nb-pulse 1s infinite; }
+.ai-drawer-toggle.has-busy .ai-thread-dot { display: block; animation: nb-pulse var(--dur-pulse) var(--ease-in-out) infinite; }
 .ai-drawer-toggle.has-unread .ai-thread-dot { display: block; }
 .ai-thread-count-badge {
   display: none; position: absolute; top: 0; right: 0;
@@ -156,7 +156,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   animation: drawer-in-right var(--dur-3) var(--ease-out-expo) both;
 }
 .ai-drawer.is-closing {
-  animation: drawer-out-right var(--dur-exit) var(--ease-in-out) forwards;
+  animation: drawer-out-right var(--dur-exit) var(--ease-exit) forwards;
   pointer-events: none;
 }
 .ai-drawer.hidden { display: none !important; }
@@ -189,11 +189,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   position: relative; display: flex; align-items: flex-start; gap: 7px;
   padding: 7px 8px; border-radius: var(--radius-sm); cursor: pointer;
   border-left: 2px solid transparent;
-  transition: background var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out);
 }
 .ai-drawer-row:hover {
   background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover);
 }
 .ai-drawer-list.nb-glide-host .ai-drawer-group-title,
 .ai-drawer-list.nb-glide-host .ai-drawer-row { position: relative; z-index: var(--z-base); }
@@ -229,10 +229,10 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: transparent; color: var(--muted); cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
   transition:
-    opacity var(--dur-2) var(--ease-in-out),
-    visibility var(--dur-2) var(--ease-in-out),
-    background var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
+    opacity var(--dur-hover-out) var(--ease-in-out),
+    visibility var(--dur-hover-out) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-row:hover .ai-drawer-row-more,
@@ -243,10 +243,10 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .ai-drawer-row-more:hover, .ai-drawer-row.menu-open .ai-drawer-row-more {
   background: var(--hover-bg); color: var(--text);
   transition:
-    opacity var(--dur-1) var(--ease-out-expo),
-    visibility var(--dur-1) var(--ease-out-expo),
-    background var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
+    opacity var(--dur-hover-in) var(--ease-hover),
+    visibility var(--dur-hover-in) var(--ease-hover),
+    background var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-row-more:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
@@ -258,11 +258,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 }
 .ai-drawer-back {
   color: var(--muted);
-  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-back:hover {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-more.active { background: var(--active-bg); color: var(--accent); }
 /* ── P1 历史抽屉：单行搜索 + 内嵌漏斗 + 行内重命名 + 批量管理 ───────────── */
@@ -278,12 +278,12 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid transparent; border-radius: var(--radius-xs);
   background: transparent; color: var(--muted); cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-filter svg { width: 13px; height: 13px; }
 .ai-drawer-filter:hover {
   background: var(--hover-bg); color: var(--text);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-filter:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 漏斗激活（非「全部」）：图标转 --accent，与过滤标签同色呼应 */
@@ -297,11 +297,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: var(--surface-hover); color: var(--accent);
   font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
   cursor: pointer;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-filter-tag:hover {
   border-color: var(--accent); background: var(--hover-bg);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-drawer-filter-tag:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-drawer-filter-tag svg { width: 11px; height: 11px; }
@@ -337,11 +337,11 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   background: transparent; color: var(--text);
   font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 500; line-height: 1;
   cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-batch-act:hover:not(:disabled) {
   background: var(--hover-bg); border-color: var(--border-hover);
-  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-batch-act:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-batch-act.danger { color: var(--danger); }
@@ -360,9 +360,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   height: 26px; padding: 0 9px; border: 1px solid transparent; border-radius: var(--radius-sm);
   background: none; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; cursor: pointer;
   transition:
-    background var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .rp-tab .mi { display: inline-flex; width: 13px; }
@@ -370,9 +370,9 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
 .rp-tab:hover {
   color: var(--text); background: var(--hover-bg);
   transition:
-    background var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .rp-tab[aria-selected="true"] {

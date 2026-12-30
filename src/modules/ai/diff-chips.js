@@ -4,11 +4,15 @@ import { icon } from '../../shared/icons.js';
 import { cancelExitTransition, runExitTransition } from '../core/motion.js';
 
 const PREVIEW_MAX_LINES = 12;
+const HOVER_OPEN_DELAY_MS = 180;
+const HOVER_WARM_WINDOW_MS = 450;
 const HOVER_CLOSE_DELAY_MS = 140;
 const POP_ID = 'ai-diff-preview-pop';
 
 let activeChip = null;
+let openTimer = null;
 let closeTimer = null;
+let lastCloseAt = 0;
 let docEscBound = false;
 
 const mk = (tag, cls, text) => {
@@ -83,6 +87,10 @@ export function collectDiffSummaries({ steps = null, nodes = null } = {}) {
   return [...byPath.values()];
 }
 
+const cancelOpen = () => {
+  if (openTimer != null) { clearTimeout(openTimer); openTimer = null; }
+};
+
 const cancelClose = () => {
   if (closeTimer != null) { clearTimeout(closeTimer); closeTimer = null; }
 };
@@ -99,10 +107,12 @@ const setPopMotion = (pop, placement) => {
 };
 
 export function closeDiffPreview() {
+  cancelOpen();
   cancelClose();
   if (activeChip) {
     activeChip.setAttribute?.('aria-expanded', 'false');
     activeChip = null;
+    lastCloseAt = Date.now();
   }
   const pop = findPreviewPop();
   if (!pop || pop.classList?.contains('hidden')) return;
@@ -111,7 +121,21 @@ export function closeDiffPreview() {
   }, { targets: [pop] });
 }
 
+function scheduleOpenPreview(chip, item) {
+  cancelClose();
+  if (activeChip || (lastCloseAt && Date.now() - lastCloseAt <= HOVER_WARM_WINDOW_MS)) {
+    openDiffPreview(chip, item);
+    return;
+  }
+  cancelOpen();
+  openTimer = setTimeout(() => {
+    openTimer = null;
+    openDiffPreview(chip, item);
+  }, HOVER_OPEN_DELAY_MS);
+}
+
 function scheduleClosePreview(chip, immediate = false) {
+  cancelOpen();
   cancelClose();
   if (immediate) {
     if (!chip || activeChip === chip) closeDiffPreview();
@@ -159,6 +183,7 @@ function positionPreviewPop(pop, chip) {
 }
 
 export function openDiffPreview(chip, item) {
+  cancelOpen();
   cancelClose();
   const pop = ensurePreviewPop();
   if (!pop || !item) return null;
@@ -222,7 +247,7 @@ export function renderTurnDiffChips(host, { steps = null, nodes = null, summarie
     const ico = mk('span', 'ai-diff-chip-ico');
     ico.innerHTML = icon('file', { size: 11 });
     chip.append(ico, mk('span', 'ai-diff-chip-name', item.file), makeStatEl('ai-diff-chip-stat', item));
-    chip.addEventListener?.('mouseenter', () => openDiffPreview(chip, item));
+    chip.addEventListener?.('mouseenter', () => scheduleOpenPreview(chip, item));
     chip.addEventListener?.('mouseleave', () => scheduleClosePreview(chip));
     chip.addEventListener?.('focus', () => openDiffPreview(chip, item));
     chip.addEventListener?.('blur', () => scheduleClosePreview(chip, true));

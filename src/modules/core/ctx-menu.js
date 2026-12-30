@@ -212,7 +212,38 @@ function ctxSubEl() {
   return sub;
 }
 
+const SUBMENU_CLOSE_DELAY_MS = 180;
+
+function clearSubmenuCloseTimer(menu) {
+  if (menu?._subCloseTimer) {
+    clearTimeout(menu._subCloseTimer);
+    menu._subCloseTimer = null;
+  }
+}
+
+/// 简易安全三角判定：当前指针从 (px, py) 朝向子菜单 #ctx-sub 侧边移动且落在
+/// 起点到子菜单上下内角构成的三角形内时，判定用户正在斜向移入子菜单，暂缓关闭。
+function isMovingTowardSubmenu(prevX, prevY, currX, currY, sub) {
+  if (!Number.isFinite(prevX) || !Number.isFinite(prevY)) return false;
+  if (!Number.isFinite(currX) || !Number.isFinite(currY)) return false;
+  const r = sub?.getBoundingClientRect?.();
+  if (!r || !(r.width > 0 && r.height > 0)) return false;
+  const subOnRight = r.left >= prevX;
+  if (subOnRight ? currX <= prevX : currX >= prevX) return false;
+  const edgeX = subOnRight ? r.left : r.right;
+  const topY = r.top - 6;
+  const botY = r.bottom + 6;
+  const dx = edgeX - prevX;
+  if (Math.abs(dx) < 1) return false;
+  const t = (currX - prevX) / dx;
+  if (t <= 0 || t > 1.05) return false;
+  const minY = prevY + (topY - prevY) * t;
+  const maxY = prevY + (botY - prevY) * t;
+  return currY >= Math.min(minY, maxY) && currY <= Math.max(minY, maxY);
+}
+
 export function closeCtxSubmenu(restore = true, immediate = false) {
+  clearSubmenuCloseTimer($('#ctx-menu'));
   const sub = $('#ctx-sub');
   if (!isSurfaceOpen(sub)) {
     if (immediate && sub?._closing) { cancelExitTransition(sub); sub._closing = false; sub.classList.add('hidden'); }
@@ -229,7 +260,12 @@ export function closeCtxSubmenu(restore = true, immediate = false) {
 }
 
 function openCtxSubmenu(parent, items, { focus = true } = {}) {
+  clearSubmenuCloseTimer($('#ctx-menu'));
   const sub = ctxSubEl();
+  if (!sub._enterGuardBound) {
+    sub._enterGuardBound = true;
+    sub.addEventListener('mouseenter', () => clearSubmenuCloseTimer($('#ctx-menu')));
+  }
   cancelExitTransition(sub);
   sub._closing = false;
   if (sub._parent && sub._parent !== parent) sub._parent.setAttribute('aria-expanded', 'false');
@@ -583,15 +619,42 @@ export function showCtxMenu(x, y, items, opts = {}) {
   menu.appendChild(menu._rowsHost);
   menu._glide = bindMenuGlide(menu._rowsHost);
   renderMenuRows(menu);
-  // 悬停到非父项上就收起二级(父项之间切换由各自的 mouseenter 重开)；
+  // 悬停到非父项上时：若指针正沿安全三角斜向移入二级菜单，暂缓 180ms 关闭防误断；
   // 若二级菜单正在使用中（焦点在二级内或已有搜索词），不因指针轻扫而关闭，避免打字搜索时丢词与失焦。
   if (!menu._subHoverBound) {
     menu._subHoverBound = true;
+    menu._subPrevX = NaN;
+    menu._subPrevY = NaN;
+    menu.addEventListener('mousemove', (event) => {
+      if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+        menu._subPrevX = event.clientX;
+        menu._subPrevY = event.clientY;
+      }
+    });
+    menu.addEventListener('mouseleave', () => {
+      menu._subPrevX = NaN;
+      menu._subPrevY = NaN;
+    });
     menu.addEventListener('mouseover', (event) => {
       const item = event.target.closest?.('.ctx-item');
-      if (!item || item.classList.contains('ctx-parent')) return;
+      if (!item || item.classList.contains('ctx-parent')) {
+        if (item?.classList.contains('ctx-parent')) clearSubmenuCloseTimer(menu);
+        return;
+      }
       const sub = $('#ctx-sub');
-      if (isSurfaceOpen(sub) && (sub.contains(document.activeElement) || sub._filterQuery)) return;
+      if (!isSurfaceOpen(sub)) return;
+      if (sub.contains(document.activeElement) || sub._filterQuery) return;
+      if (isMovingTowardSubmenu(menu._subPrevX, menu._subPrevY, event.clientX, event.clientY, sub)) {
+        clearSubmenuCloseTimer(menu);
+        menu._subCloseTimer = setTimeout(() => {
+          menu._subCloseTimer = null;
+          const curSub = $('#ctx-sub');
+          if (!isSurfaceOpen(curSub)) return;
+          if (curSub.contains(document.activeElement) || curSub._filterQuery) return;
+          closeCtxSubmenu(false);
+        }, SUBMENU_CLOSE_DELAY_MS);
+        return;
+      }
       closeCtxSubmenu(false);
     });
   }

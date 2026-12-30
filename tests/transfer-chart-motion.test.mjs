@@ -629,7 +629,7 @@ test('L1 迷你波形悬停 data-hover-ready 生命周期与 clearMonitorHover �
 
 test('CSS 动效契约：sftp-transfers 与 right-panel-charts 包含 C3 落定/展开/悬停规则', async () => {
   const sftpCss = await readFile(new URL('../src/styles/sftp-transfers.css', import.meta.url), 'utf8');
-  assert.match(sftpCss, /\.fp-task-dot\.is-settled\s*\{[^}]*animation:\s*pop-in\s+var\(--dur-3\)\s+var\(--ease-spring\)\s+both/);
+  assert.match(sftpCss, /\.fp-task-dot\.is-settled\s*\{[^}]*animation:\s*settle-pop\s+var\(--dur-2\)\s+var\(--ease-spring\)\s+both/);
   assert.match(sftpCss, /\.fp-task-expand\[aria-expanded="true"\]\s+svg\s*\{[^}]*rotate\(180deg\)/);
   assert.match(sftpCss, /\.fp-task-kv\s*\{[^}]*font-family:\s*var\(--font-mono\)/);
 
@@ -638,8 +638,8 @@ test('CSS 动效契约：sftp-transfers 与 right-panel-charts 包含 C3 落定/
   assert.match(chartsCss, /\.rp-mon-chart-wrap\[data-hover="true"\]\[data-hover-ready="true"\]\s+\.rp-mon-crosshair\s*\{[^}]*transform\s+var\(--dur-1\)/);
   assert.match(chartsCss, /\.mon-mini-crosshair\s*\{[^}]*background:\s*var\(--chart-crosshair\)/);
   assert.match(chartsCss, /\.mon-mini-chart-wrap\[data-hover="true"\]\[data-hover-ready="true"\]\s+\.mon-mini-crosshair\s*\{[^}]*transform\s+var\(--dur-1\)/);
-  assert.match(chartsCss, /\.rp-mon-hover-dot\s*\{[^}]*scale\(0\.6\)[^}]*var\(--ease-spring\)/);
-  assert.match(chartsCss, /\.mon-mini-hdot\s*\{[^}]*scale\(0\.6\)[^}]*var\(--ease-spring\)/);
+  assert.match(chartsCss, /\.rp-mon-hover-dot\s*\{[^}]*scale\(0\.6\)[^}]*var\(--ease-exit\)/);
+  assert.match(chartsCss, /\.mon-mini-hdot\s*\{[^}]*scale\(0\.6\)[^}]*var\(--ease-exit\)/);
   assert.match(chartsCss, /\.rp-mon-tooltip\s*\{[^}]*box-shadow:\s*var\(--shadow-pop\)[^}]*translateY\(3px\)/);
   assert.match(chartsCss, /\.mon-mini-tt\s*\{[^}]*box-shadow:\s*var\(--shadow-pop\)[^}]*translateY\(3px\)/);
 });

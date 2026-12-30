@@ -12,7 +12,7 @@ export { clickFromMenu, positionScopeMenu, updateTargetBar };
 let targetHandlers = {};
 let scopeListGlide = null;
 let searchDebounceTimer = null;
-const ROW_CLICK_DELAY_MS = 180;
+const ROW_CLICK_DELAY_MS = 120;
 let pendingRowClick = null;
 
 function cancelPendingRowClick() {
@@ -254,7 +254,9 @@ function createHostRow(h, { isSearch = false } = {}) {
       cancelPendingRowClick();
       return;
     }
-    if (detail === 1 && typeof setTimeout === 'function') {
+    // 仅对「已连接且在范围内」执行双击防误断保护（120ms 阈值），
+    // 未连接/断链/失败行的连接与重连操作 0ms 即时响应，消除主动作停顿感。
+    if (detail === 1 && state === 'connected' && inScope && typeof setTimeout === 'function') {
       cancelPendingRowClick();
       pendingRowClick = setTimeout(() => {
         pendingRowClick = null;

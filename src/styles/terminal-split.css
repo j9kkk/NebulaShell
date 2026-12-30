@@ -89,11 +89,11 @@
   background: var(--bg2); color: var(--text);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   cursor: pointer; font-size: var(--fs-md); line-height: 1.35;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-2) var(--ease-in-out);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-2) var(--ease-in-out);
 }
 .pp-item:hover {
   border-color: var(--accent); background: var(--hover-bg); transform: translateY(-1px);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .pp-item:active:not(:disabled) { transform: scale(var(--press-scale-card)); transition-duration: var(--dur-1); }
 /* ↑↓ 选中态:与悬停同款外观,但位移归零(避免移动中的高亮) */
@@ -110,7 +110,7 @@
   font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.pp-go { flex: none; display: inline-flex; color: var(--muted); opacity: 0; transform: translateX(-3px); transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease); }
+.pp-go { flex: none; display: inline-flex; color: var(--muted); opacity: 0; transform: translateX(-3px); transition: opacity var(--dur-2) var(--ease-out-expo), transform var(--dur-2) var(--ease-out-expo), color var(--dur-2) var(--ease-out-expo); }
 .pp-item:hover .pp-go, .pp-item:focus-visible .pp-go { opacity: 1; transform: none; color: var(--accent); }
 .pp-quick { flex: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--border); }
 .pp-quick .inp { width: 100%; box-sizing: border-box; height: var(--ctl-h); padding: 0 10px; font-size: var(--fs-sm); font-family: var(--font-mono); }
@@ -121,11 +121,11 @@
   background: transparent; color: var(--muted);
   border: 1px dashed var(--border-hover); border-radius: var(--radius-sm);
   cursor: pointer; font-size: var(--fs-sm);
-  transition: border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .pp-add:hover {
   border-color: var(--accent); color: var(--accent); background: var(--hover-bg);
-  transition: border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .pp-add:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .pp-add svg { display: block; flex: none; }

@@ -79,7 +79,7 @@
   font-size: var(--fs-md);
   /* 行高与 xterm 默认 cell 高度(1.2)对齐,预览与真实终端行距一致 */
   line-height: 1.2;
-  transition: background var(--dur-2) var(--ease), color var(--dur-2) var(--ease);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .tp-line {
   white-space: pre-wrap;
@@ -187,11 +187,11 @@
   color: var(--text);
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-follow-card:hover {
   border-color: var(--border-hover); background: var(--surface-hover-weak);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-follow-card:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .term-follow-card.active { background: var(--active-bg); border-color: var(--accent); }
@@ -253,11 +253,11 @@
   color: var(--text);
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-preset-card:hover {
   border-color: var(--border-hover); background: var(--surface-hover-weak);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-preset-card:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .term-preset-card.active {
@@ -350,12 +350,12 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   min-width: 0;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out);
 }
 .term-custom-card:hover {
   border-color: var(--border-hover);
   background: var(--surface-hover-weak);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover);
 }
 .term-custom-card .term-preset-name {
   white-space: normal;
@@ -377,7 +377,7 @@
   cursor: pointer;
   text-align: left;
   padding: 0;
-  transition: opacity var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-custom-select:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .term-custom-card-actions {
@@ -397,13 +397,13 @@
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  transition: color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-mini-btn:hover {
   color: var(--text);
   background: var(--surface-hover);
   border-color: var(--border);
-  transition: color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .term-mini-btn.danger:hover {
   color: var(--danger);

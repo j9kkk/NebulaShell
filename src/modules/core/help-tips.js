@@ -16,11 +16,23 @@ export function bindHelpTips() {
     document.body.appendChild(tip);
   }
   let active = null;
+  let pendingTrigger = null;
+  let showTimer = null;
+  let lastHideAt = 0;
   const MARGIN = 8;
   const GAP = 6;
+  const TIP_SHOW_DELAY_MS = 320;
+  const TIP_WARM_WINDOW_MS = 500;
+  const cancelShowTimer = () => {
+    if (showTimer != null) { clearTimeout(showTimer); showTimer = null; }
+    pendingTrigger = null;
+  };
   const triggerOf = (target) => (target instanceof Element ? target.closest('.nb-help-tip[data-help-tip]') : null);
   const hide = (trigger) => {
+    if (trigger && trigger === pendingTrigger) cancelShowTimer();
     if (trigger && trigger !== active) return;
+    cancelShowTimer();
+    if (active) lastHideAt = Date.now();
     active = null;
     tip.classList.remove('show');
   };
@@ -92,6 +104,7 @@ export function bindHelpTips() {
     return true;
   };
   const show = (trigger) => {
+    cancelShowTimer();
     if (!trigger || !trigger.isConnected) return;
     const text = trigger.dataset.helpTip || '';
     if (!text) return;
@@ -104,10 +117,25 @@ export function bindHelpTips() {
     if (!place(trigger)) return;
     tip.classList.add('show');
   };
+  const scheduleShow = (trigger) => {
+    if (!trigger || !trigger.isConnected) return;
+    if (active || (lastHideAt && Date.now() - lastHideAt <= TIP_WARM_WINDOW_MS)) {
+      show(trigger);
+      return;
+    }
+    cancelShowTimer();
+    pendingTrigger = trigger;
+    showTimer = setTimeout(() => {
+      showTimer = null;
+      const target = pendingTrigger;
+      pendingTrigger = null;
+      if (target) show(target);
+    }, TIP_SHOW_DELAY_MS);
+  };
   document.addEventListener('pointerover', (event) => {
     const trigger = triggerOf(event.target);
     if (!trigger || trigger.contains(event.relatedTarget)) return;
-    show(trigger);
+    scheduleShow(trigger);
   });
   document.addEventListener('pointerout', (event) => {
     const trigger = triggerOf(event.target);

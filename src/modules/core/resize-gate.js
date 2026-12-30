@@ -2,7 +2,7 @@
 // （transitionDepth / body.panel-transitioning），在任一布局动画期间延迟
 // ResizeObserver 回调，并在全部布局变动落定后单次批处理收口与派发 nebula:resize-end。
 
-const PANEL_TRANSITION_TIMEOUT_MS = 360;
+const PANEL_TRANSITION_TIMEOUT_MS = 280;
 
 let dragDepth = 0;
 let transitionDepth = 0;
@@ -128,7 +128,7 @@ export function cancelPanelLayoutTransition(panelEl) {
 
 /// 停靠态面板宽度过渡闸门：
 /// - 减弱动态或无 getAnimations 的 Node VM 环境同步执行 onSettled（零定时器残留）；
-/// - 真实浏览器下取消同面板旧句柄（无计数泄漏），等待自身 width transitionend + 360ms 超时兜底后单次收口。
+/// - 真实浏览器下取消同面板旧句柄（无计数泄漏），等待自身 width transitionend + 280ms 超时兜底后单次收口。
 export function runPanelLayoutTransition(panelEl, onSettled, opts = {}) {
   const reduced = opts.reducedMotion !== undefined ? Boolean(opts.reducedMotion) : defaultReducedMotion();
   const canAnimate = Boolean(panelEl && !reduced && typeof panelEl.getAnimations === 'function');

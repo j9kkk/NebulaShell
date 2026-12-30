@@ -162,7 +162,7 @@
 .io-note.warn { color: var(--warn-text); }
 .io-preview { display: flex; flex-direction: column; gap: 8px; }
 /* 读取中:保留上一份预览并降透明度(§9.5),不把内容闪没 */
-.io-preview.is-loading { opacity: 0.55; transition: opacity var(--dur-fast) var(--ease); }
+.io-preview.is-loading { opacity: 0.55; transition: opacity var(--dur-2) var(--ease-out-expo); }
 .io-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--fs-xs); color: var(--muted); padding: 2px 0; }
 .io-sum-item b { color: var(--text); font-family: var(--font-mono); font-weight: 600; }
 .io-sum-item.bad { color: var(--danger); }
@@ -245,12 +245,12 @@
   font: inherit;
   font-size: var(--fs-xs);
   cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-seg:hover:not(.on) {
   background: var(--hover-surface);
   color: var(--text);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-seg:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .io-seg.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); font-weight: 600; }

@@ -18,14 +18,14 @@
   border: 1px solid var(--border); box-sizing: border-box;
   transition: background-color var(--dur-3) var(--ease-out-expo), border-color var(--dur-3) var(--ease-out-expo);
 }
-/* 果冻位移:先冲过头约 6%,再回弹到位 */
+/* 果冻位移:先轻冲过头约 4.5%,再回弹到位 */
 .switch-slider::after {
   content: ''; position: absolute; top: 2px; left: 2px;
   width: 16px; height: 16px; border-radius: 50%; background: var(--knob-bg);
   box-shadow: var(--shadow-xs);
   transition:
-    transform var(--dur-4) var(--ease-spring),
-    width var(--dur-2) var(--ease-out-expo);
+    transform var(--dur-3) var(--ease-spring),
+    width var(--dur-1) var(--ease-glide);
   will-change: transform;
 }
 .switch input[type="checkbox"]:checked + .switch-slider {
@@ -34,9 +34,14 @@
 .switch input[type="checkbox"]:checked + .switch-slider::after {
   transform: translateX(16px);
 }
-/* 按下瞬间把滑块压扁一点(果冻的"被挤"感),松手由上面的回弹曲线复位 */
+/* 按下瞬间把滑块压扁一点(果冻的"被挤"感):开启态向左内收 3px(translateX 13px),
+   确保右缘始终贴合 2px 轨道留白、绝不顶穿右边框;松手由回弹曲线复位 */
 .switch:active .switch-slider::after { width: 19px; }
-.switch input[type="checkbox"]:checked:active + .switch-slider::after { width: 19px; }
+.switch:active input[type="checkbox"]:checked + .switch-slider::after,
+.switch input[type="checkbox"]:checked:active + .switch-slider::after {
+  width: 19px;
+  transform: translateX(13px);
+}
 .switch input[type="checkbox"]:focus-visible + .switch-slider {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
@@ -55,11 +60,11 @@
   background: transparent; color: var(--muted); cursor: pointer; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--radius-sm);
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .dir-field .dir-pick:hover {
   color: var(--text); background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .dir-field .dir-pick:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 18px; align-items: center; }
@@ -113,7 +118,7 @@
   background: transparent; border: 1px solid var(--border);
   border-radius: var(--radius-pill); padding: 0 5px 0 9px;
   cursor: pointer; max-width: 100%;
-  transition: color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .model-chip-name {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -121,7 +126,7 @@
 }
 .model-chip:hover {
   color: var(--text); border-color: var(--accent);
-  transition: color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .model-chip:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .model-chip-del {
@@ -133,12 +138,12 @@
   width: 16px; height: 16px; min-width: 16px; min-height: 16px;
   display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; opacity: 0.35;
-  transition: opacity var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .model-chip:hover .model-chip-del, .model-chip:focus-within .model-chip-del, .model-chip-del:focus-visible { opacity: 1; }
 .model-chip-del:hover {
   background: var(--danger-hover-bg); color: var(--danger);
-  transition: opacity var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .model-chip-del:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 /* 当前默认模型:实心高亮 + "默认"小徽标,一眼看出下次请求会用谁 */
@@ -198,11 +203,11 @@
   display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border: none; padding: 0; margin-left: 2px;
   color: var(--muted); cursor: pointer; border-radius: var(--radius-xs); width: 14px; height: 14px;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .jump-chip-remove:hover {
   color: var(--danger); background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .jump-chip-remove:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .jump-arrow { color: var(--muted); font-size: var(--fs-xs); margin: 0 -2px; }
@@ -218,11 +223,11 @@
   display: flex; align-items: center; justify-content: space-between;
   padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-md); color: var(--text);
   cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .jump-menu-item:hover {
   background: var(--hover-surface); color: var(--accent);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .jump-menu.nb-glide-host .jump-menu-item { position: relative; z-index: var(--z-base); }
 .jump-menu.nb-glide-host .jump-menu-item:hover { background: transparent; }
@@ -275,13 +280,13 @@
   color: var(--muted);
   cursor: pointer;
   padding: 0;
-  transition: color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
   border-radius: var(--radius-sm);
   outline: none;
 }
 .segmented-item:hover:not(.active) {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .segmented-item:active:not(:disabled) {
   transform: scale(var(--press-scale));
@@ -322,11 +327,11 @@
   display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border: none; padding: 0; margin-left: 2px;
   color: var(--muted); cursor: pointer; border-radius: var(--radius-xs); width: 14px; height: 14px;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .tag-chip-remove:hover {
   color: var(--danger); background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .tag-chip-remove:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .tag-inner-input {
@@ -351,11 +356,11 @@
   display: flex; align-items: center; justify-content: space-between;
   padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-md); color: var(--text);
   cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .tag-menu-item:hover {
   background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .tag-menu-item.selected { color: var(--accent); background: var(--active-bg); font-weight: 600; }
 .tag-menu-item .tag-check { font-size: var(--fs-sm); font-weight: bold; margin-left: auto; }
@@ -363,11 +368,11 @@
   padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--accent);
   background: var(--hover-bg); cursor: pointer; border-top: 1px solid var(--border);
   margin-top: 2px;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .tag-menu-add-new:hover {
   background: var(--active-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .tag-menu.nb-glide-host .tag-menu-item,
 .tag-menu.nb-glide-host .tag-menu-add-new { position: relative; z-index: var(--z-base); }

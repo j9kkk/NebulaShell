@@ -61,7 +61,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: color var(--dur-fast) var(--ease);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 /* 底栏左侧是唯一的问题提示位(口令位数不足等),危险态用危险色,不另起 toast;
    warn 只用于「会导出未加密的密码」这种不致命但要说清的状态 */
@@ -206,12 +206,12 @@
   border-radius: var(--radius);
   text-align: center;
   cursor: pointer;
-  transition: border-color var(--dur-2) var(--ease-in-out), background-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-drop:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
   background: color-mix(in srgb, var(--accent) 4%, transparent);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-drop:active { transform: scale(var(--press-scale-card)); }
 .io-drop.io-drop-slim { margin: 12px 0 10px; padding: 14px 16px; gap: 0; }
@@ -280,11 +280,11 @@
   color: var(--accent);
   text-align: center;
   cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-list-more:hover {
   background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-list-more:active:not(:disabled) { transform: scale(var(--press-scale)); }
 
@@ -326,7 +326,7 @@
   height: 100%;
   border-radius: var(--radius-xs);
   background: var(--accent);
-  animation: io-slide 1.15s ease-in-out infinite;
+  animation: io-slide var(--dur-shimmer) var(--ease-in-out) infinite;
 }
 @keyframes io-slide {
   from { transform: translateX(-105%); }

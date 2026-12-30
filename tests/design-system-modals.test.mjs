@@ -477,10 +477,10 @@ test('cloud.js: .cloud-tabs 存在时接线 syncSegmentedThumb，不存在时静
 
 test('13 份自有 CSS 静态门禁：零硬切 :hover、零 :active 裸 scale(0.9x)、keyframes/kbd 统一', () => {
   const allRules = [];
+  assert.ok(read('src/styles/reduced-motion.css').includes('@media (prefers-reduced-motion: reduce)'), '不得删除 reduced-motion 块');
   for (const rel of OWNED_CSS_FILES) {
     let css = read(rel);
-    if (rel.endsWith('modals-model-config.css')) {
-      assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), '不得删除 reduced-motion 块');
+    if (css.includes('@media (prefers-reduced-motion')) {
       css = css.split('@media (prefers-reduced-motion')[0];
     }
     const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');

@@ -21,26 +21,26 @@
   cursor: pointer;
   opacity: 0; visibility: hidden; pointer-events: none;
   transition:
-    opacity var(--dur-2) var(--ease-in-out),
-    visibility var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
+    opacity var(--dur-hover-out) var(--ease-in-out),
+    visibility var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-scroll-bottom.show { opacity: 1; visibility: visible; pointer-events: auto; }
 .ai-scroll-bottom:hover {
   color: var(--accent); border-color: var(--accent);
   transition:
-    opacity var(--dur-1) var(--ease-out-expo),
-    visibility var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
+    opacity var(--dur-hover-in) var(--ease-hover),
+    visibility var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-scroll-bottom:active:not(:disabled) { transform: scale(var(--press-scale)); }
 /* 「有新内容」态:未贴底且下方还在生成时展开成胶囊,呼吸点来自 --accent */
 .ai-scroll-bottom[data-has-new="true"] { padding: 0 10px; border-color: var(--accent); color: var(--accent); }
-.ai-scroll-dot { display: none; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: ai-breathe 1.6s ease-in-out infinite; }
+.ai-scroll-dot { display: none; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: ai-breathe var(--dur-ambient) var(--ease-in-out) infinite; }
 .ai-scroll-bottom[data-has-new="true"] .ai-scroll-dot { display: inline-block; }
 .ai-scroll-lbl { display: none; white-space: nowrap; font-weight: 500; font-size: var(--fs-xs); }
 .ai-scroll-bottom[data-has-new="true"] .ai-scroll-lbl { display: inline; }
@@ -108,7 +108,7 @@
   border: 2px solid var(--border);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: nb-spin 0.7s linear infinite;
+  animation: nb-spin var(--dur-spin) linear infinite;
 }
 /* 流式输出中:气泡末尾跟一个闪烁光标,表示"还在继续写"(光标随气泡本体 .ai-col 走) */
 .ai-msg.streaming .ai-col { border-color: var(--accent); }
@@ -139,11 +139,11 @@
   font-family: inherit; font-size: var(--fs-sm); line-height: 1.4;
   color: var(--accent); background: none; border: none;
   padding: 5px 8px; cursor: pointer; user-select: none;
-  transition: color var(--dur-2) var(--ease-in-out);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 .ai-thinking-head:hover {
   color: var(--text);
-  transition: color var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-in) var(--ease-hover);
 }
 .ai-thinking-label { flex: none; }
 /* 流中摘要:最新一句思考,单行省略 —— 头部高度恒定,不随 token 抖动 */
@@ -151,7 +151,7 @@
   flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: var(--muted); font-weight: 400;
 }
-.ai-thinking .ai-chev { flex: none; display: inline-flex; margin-left: auto; transition: transform var(--dur-fast) var(--ease); }
+.ai-thinking .ai-chev { flex: none; display: inline-flex; margin-left: auto; transition: transform var(--dur-2) var(--ease-panel); }
 .ai-thinking.open .ai-chev { transform: rotate(90deg); }
 .ai-thinking.open .ai-thinking-summary { display: none; }
 /* 封存态:正文开始后思考过程退成背景,导引条与文字一起降饱和 */
@@ -194,15 +194,15 @@
   background: var(--bg2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
   color: var(--text); cursor: pointer;
   transition:
-    background var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
+    background var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-empty-card:hover {
   background: var(--hover-bg); border-color: var(--accent);
   transition:
-    background var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
+    background var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-empty-card:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
@@ -253,9 +253,9 @@
   padding: 3px 6px; cursor: pointer;
   opacity: 0;
   transition:
-    opacity var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
+    opacity var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-copy svg { width: 12px; height: 12px; }
@@ -263,9 +263,9 @@
 .ai-copy:hover {
   color: var(--text); border-color: var(--accent);
   transition:
-    opacity var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
+    opacity var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-copy:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
@@ -284,9 +284,9 @@
   padding: 2px 5px; cursor: pointer;
   opacity: 0; pointer-events: none;
   transition:
-    opacity var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out),
-    border-color var(--dur-2) var(--ease-in-out),
+    opacity var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-retry svg { width: 12px; height: 12px; }
@@ -295,9 +295,9 @@
 .ai-retry:hover {
   color: var(--text); border-color: var(--accent);
   transition:
-    opacity var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo),
-    border-color var(--dur-1) var(--ease-out-expo),
+    opacity var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
     transform var(--dur-1) var(--ease-out-expo);
 }
 .ai-retry:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }

@@ -1,5 +1,6 @@
 // 终端域子模块:tabs
 import { $, askPrompt, bindMenuButton, copyText, showCtxMenu, state, toast } from '../core.js';
+import { prefersReducedMotion } from '../core/motion.js';
 import { isLayoutResizing, scheduleAfterResize } from '../core/resize-gate.js';
 import { focusState } from './shared-state.js';
 import { icon } from '../../shared/icons.js';
@@ -441,19 +442,20 @@ export function bindTabStrip() {
             if (fromIdx >= 0) strip.children.splice(fromIdx, 1);
             strip.children.push(tabEl);
           }
-          // 3. INVERT & 4. PLAY: 对发生位移的标签应用反向偏移与平滑过渡
+          // 3. INVERT & 4. PLAY: 对发生位移的标签应用反向偏移与平滑过渡（减弱动态下跳过补间）
+          const reduced = prefersReducedMotion();
           for (const other of others) {
             const oldLeft = firstPos.get(other);
             if (oldLeft === undefined) continue;
             const newRect = other.getBoundingClientRect?.();
             if (!newRect) continue;
             const dx = oldLeft - newRect.left;
-            if (Math.abs(dx) > 0.5) {
+            if (Math.abs(dx) > 0.5 && !reduced) {
               other.style.transition = 'none';
               other.style.transform = `translateX(${dx}px)`;
               if (typeof requestAnimationFrame === 'function') {
                 requestAnimationFrame(() => {
-                  other.style.transition = 'transform 0.18s cubic-bezier(0.2, 0, 0, 1)';
+                  other.style.transition = 'transform 0.16s cubic-bezier(0.2, 0, 0, 1)';
                   other.style.transform = '';
                 });
               } else {
@@ -478,14 +480,15 @@ export function bindTabStrip() {
         if (tabEl.dataset.tab && state.activeTabId !== tabEl.dataset.tab) {
           hub.activateTab(tabEl.dataset.tab);
         }
-        // 松开拖拽:悬浮卡片吸附 (Magnetic Snap) 到占位槽终点坐标
+        // 松开拖拽:悬浮卡片吸附 (Magnetic Snap) 到占位槽终点坐标；提前对齐药丸减少落位闪烁
+        syncTabPill();
         const targetRect = typeof tabEl.getBoundingClientRect === 'function' ? tabEl.getBoundingClientRect() : null;
         const ghostRect = ghost && typeof ghost.getBoundingClientRect === 'function' ? ghost.getBoundingClientRect() : null;
-        if (ghost && targetRect && ghostRect && typeof window !== 'undefined' && typeof ghost.addEventListener === 'function' && typeof requestAnimationFrame === 'function' && (Math.abs(targetRect.left - ghostRect.left) > 0.5 || Math.abs(targetRect.top - ghostRect.top) > 0.5)) {
+        if (!prefersReducedMotion() && ghost && targetRect && ghostRect && typeof window !== 'undefined' && typeof ghost.addEventListener === 'function' && typeof requestAnimationFrame === 'function' && (Math.abs(targetRect.left - ghostRect.left) > 0.5 || Math.abs(targetRect.top - ghostRect.top) > 0.5)) {
           const dx = targetRect.left - ghostRect.left;
           const dy = targetRect.top - ghostRect.top;
           tabEl.classList.add('tab-snapping');
-          ghost.style.transition = 'transform 0.16s cubic-bezier(0.25, 1, 0.5, 1)';
+          ghost.style.transition = 'transform 0.16s cubic-bezier(0.2, 0, 0, 1)';
           ghost.style.transform = `translate(${dx}px, ${dy}px)`;
           let settled = false;
           const settle = () => {

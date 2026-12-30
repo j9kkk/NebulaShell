@@ -17,13 +17,13 @@
   background: transparent; border: 1px solid transparent; color: var(--text);
   border-radius: var(--radius-sm); padding: 7px 9px; font-size: var(--fs-md);
   font-family: inherit; cursor: pointer;
-  transition: background var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 /* 勾选框与首行名称对齐(行可能因胶囊折行而变高) */
 .picker-item .picker-box { margin-top: 2px; }
 .picker-item:hover {
   background: var(--hover-surface);
-  transition: background var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .picker-item:active:not(:disabled) { transform: scale(var(--press-scale-card)); }
 .picker-item.focus { border-color: var(--accent); }
@@ -35,7 +35,7 @@
   display: flex; align-items: center; justify-content: center;
   border: 1px solid var(--border); border-radius: var(--radius-xs);
   font-size: var(--fs-xs); color: transparent; background: var(--panel);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out);
 }
 .picker-item.active .picker-box {
   background: var(--accent); border-color: var(--accent); color: var(--text-on-accent);
@@ -96,10 +96,10 @@
 .pal-row {
   display: flex; align-items: center; gap: 8px; min-height: 30px;
   padding: 5px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: var(--fs-md);
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .pal-row:hover, .pal-row.active {
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
 .pal-row.active { background: var(--active-bg); }
 #palette-list.nb-glide-host .pal-row,
@@ -185,7 +185,13 @@
 
 /* 下载进度:复用 .mon-thin-track(3px),数字全部等宽不抖动 */
 .about-update-progress { display: flex; flex-direction: column; gap: 6px; }
-.about-update-progress .mon-thin-fill { transition: width var(--dur-3) var(--ease-out-expo); }
+.about-update-progress .mon-thin-fill {
+  width: 100%;
+  transform-origin: left center;
+  transform: scaleX(var(--pct, 0));
+  transition: transform var(--dur-3) var(--ease-panel);
+  will-change: transform;
+}
 .about-update-telemetry {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums;
@@ -204,7 +210,7 @@
 .about-update-details .diag-raw { max-height: 120px; }
 
 /* 检查中 / 安装退出中的旋转标志(复用 animations.css 的规范 nb-spin) */
-.about-spin { display: inline-flex; animation: nb-spin 1s linear infinite; }
+.about-spin { display: inline-flex; animation: nb-spin var(--dur-spin) linear infinite; }
 
 /* 400px 卡片内最宽的帧 4 三钮也必须单行:收紧按钮内距,高度仍走 --ctl-h */
 .about-card .modal-actions { gap: 8px; flex-wrap: nowrap; }
@@ -220,13 +226,13 @@
   display: flex; flex-direction: column; gap: 8px;
   padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--bg2); font-size: var(--fs-sm);
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
   width: 100%; box-sizing: border-box; min-width: 0;
   overflow: hidden;
 }
 .cloud-account-row:hover {
   border-color: color-mix(in srgb, var(--accent-sky) 40%, transparent);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .cloud-card-row1 { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; overflow: hidden; }
 .cloud-vendor-pill {
@@ -336,11 +342,11 @@
   font-size: var(--fs-sm); color: var(--accent); cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
   padding: 2px 8px; border-radius: var(--radius-xs); border: 1px solid color-mix(in srgb, var(--accent-sky) 20%, transparent);
   background: color-mix(in srgb, var(--accent-sky) 8%, transparent); font-weight: 500; height: 26px; box-sizing: border-box;
-  transition: background var(--dur-2) var(--ease-in-out), color var(--dur-2) var(--ease-in-out), border-color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .strip-manage-link:hover {
   background: color-mix(in srgb, var(--accent-sky) 16%, transparent); color: var(--accent2);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), border-color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .strip-manage-link:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .strip-manage-link .mi { width: 12px; height: 12px; }
@@ -376,7 +382,7 @@
 .cloud-help b { color: var(--text); font-weight: 600; }
 .help-link {
   color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
-  transition: color var(--dur-2) var(--ease-in-out);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
-.help-link:hover { color: var(--accent2); transition: color var(--dur-1) var(--ease-out-expo); }
+.help-link:hover { color: var(--accent2); transition: color var(--dur-hover-in) var(--ease-hover); }
 

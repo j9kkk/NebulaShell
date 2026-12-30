@@ -183,30 +183,38 @@
   --z-drag: 800;
   --z-toast: 900;
 
-  /* ── 动效语言(D0):四档时长 + 两曲线 + 一条只用于出现的弹簧 ───────────────
-     组件层禁止写裸时长/裸缓动(由 lint:css 的 token-motion 守门)。
-     --dur-fast / --dur / --ease 保留为语义别名指向新刻度,保证存量规则无缝继承。 */
+  /* ── 动效语言(D0):基础时长 + 语义周期 + 统一曲线族 ────────────────────────
+     组件层禁止写裸时长/裸缓动(由 lint:css 的 token-motion 守门)。 */
   --dur-1: 80ms;                                     /* 按压、图标微转、焦点环展开 */
-  --dur-2: 140ms;                                    /* 颜色、描边、图标填充、hover 离开 */
-  --dur-3: 220ms;                                    /* 位移:指示器滑动、展开收起、抽屉进出 */
-  --dur-4: 320ms;                                    /* 整块切换、面板/浮层出现 */
+  --dur-2: 140ms;                                    /* 常规状态切换、折展揭示、图标弹出 */
+  --dur-3: 220ms;                                    /* 指示器滑移、弹卡出现、开关回弹 */
+  --dur-4: 320ms;                                    /* 长数值环/上下文条平滑过渡 */
+  --dur-hover-in: 95ms;                              /* 悬停进入时长(60Hz 约 6 帧顺滑落定) */
+  --dur-hover-out: 135ms;                            /* 悬停离开时长(柔和回落无黏滞) */
+  --dur-panel-open: 240ms;                           /* 左右浮岛面板展开时长(均匀减速,避免长尾跳排) */
+  --dur-panel-close: 180ms;                          /* 左右浮岛面板收起时长(干脆利落) */
   --dur-fade: 120ms;                                 /* 流式增量块的轻渐显(低于感知延迟阈值) */
-  --dur-fold: 240ms;                                 /* nb-fold Grid 展开/收起时长 */
+  --dur-fold: 140ms;                                 /* nb-fold 纯合成层折展揭示时长 */
   --dur-glide: 160ms;                                /* bindGlideHighlight 滑块移动时长 */
   --dur-exit: 120ms;                                 /* 模态/浮层/Toast/抽屉退场时长 */
-  --dur-pixel: 650ms;                                /* 3×3 像素波前微加载器单周期 */
-  --dur-shimmer: 1400ms;                             /* shimmer-text 扫光周期 */
+  --dur-tip-delay: 320ms;                            /* 轻量悬停提示意图停顿(防划过频闪) */
+  --dur-spin: 850ms;                                 /* 旋转加载器统一周期(nb-spin) */
+  --dur-pulse: 1200ms;                               /* 状态点呼吸/脉冲统一周期(连接中/运行中/录制点) */
+  --dur-ambient: 2200ms;                             /* 慢速环境指示周期(雷达波纹/录制边框/新消息点) */
+  --dur-pixel: 850ms;                                /* 3×3 像素波前微加载器单周期 */
+  --dur-shimmer: 1400ms;                             /* 扫光文字/进度条扫光统一周期 */
   --dur-step-in: 260ms;                              /* 步骤行 fade-up 入场时长 */
-  --dur-morph: 240ms;                                /* 选区胶囊 WAAPI 宽度形变参考时长 */
+  --dur-morph: 180ms;                                /* 选区胶囊 WAAPI 宽度形变时长 */
   --dur-sidebar-copy: 160ms;                         /* 侧栏收起/展开时文案位移与淡出时长 */
   --sidebar-copy-offset: 8px;                        /* 侧栏收起时文案水平位移量 */
-  --stagger-1: 24ms;                                 /* 抽屉/列表交错步进 1 */
-  --stagger-2: 48ms;                                 /* 抽屉/列表交错步进 2 */
-  --stagger-3: 72ms;                                 /* 抽屉/列表交错步进 3 */
-  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);    /* 进入:位移、展开、面板出现 */
-  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);     /* 退出:收起、消失 */
-  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);  /* 只用于出现/回弹,永不用于退出 */
+  --stagger-1: 24ms;                                 /* 抽屉/列表交错步进 */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);    /* 进入:敏捷位移、浮层出现 */
+  --ease-panel: cubic-bezier(0.22, 1, 0.36, 1);      /* 结构面板/形变/进度均匀减速,消除长尾空窗 */
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);       /* 柔和过渡与 hover 离开(无起手停顿) */
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);           /* 专用退场曲线:干脆离场、零拖尾 */
+  --ease-spring: cubic-bezier(0.34, 1.32, 0.64, 1);  /* 只用于出现/回弹(~4.5% 轻过冲),永不用于退出 */
   --ease-glide: cubic-bezier(0.2, 0, 0, 1);          /* 滑块顺滑跟随曲线 */
+  --ease-hover: var(--ease-glide);                   /* 悬停进入统一缓动(首帧平滑、不硬跳) */
   --press-scale: 0.97;                               /* 按钮/胶囊/触发器统一按压缩放比 */
   --press-scale-sm: 0.94;                            /* 22-30px 小型图标按钮按压缩放比 */
   --press-scale-card: 0.985;                         /* 大卡片/主机项按压缩放比 */
@@ -230,9 +238,6 @@
   --seg-thumb-shadow: var(--shadow-xs);              /* 分段器滑动胶囊轻抬升阴影 */
   --chart-crosshair: color-mix(in srgb, var(--text) 28%, transparent);     /* 监控折线图悬停垂直引导线 */
   --chart-hover-ring: color-mix(in srgb, var(--bg2) 85%, transparent);     /* 监控折线图悬停圆点隔离环 */
-  --dur-fast: var(--dur-2);
-  --dur: var(--dur-3);
-  --ease: var(--ease-out-expo);
 }
 
 [data-theme="light"] {

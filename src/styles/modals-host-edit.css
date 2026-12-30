@@ -40,15 +40,15 @@
   color: var(--muted);
   cursor: pointer;
   text-align: center;
-  transition: border-color var(--dur-2) var(--ease-in-out), background var(--dur-2) var(--ease-in-out),
-    color var(--dur-2) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 #modal-host .proto-card:hover {
   border-color: var(--border-hover);
   color: var(--text);
   background: var(--surface-hover-weak);
-  transition: border-color var(--dur-1) var(--ease-out-expo), background var(--dur-1) var(--ease-out-expo),
-    color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: border-color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 #modal-host .proto-card:active:not(:disabled) {
   transform: scale(var(--press-scale-card));
@@ -72,7 +72,7 @@
   width: 26px;
   height: 26px;
   color: var(--muted);
-  transition: color var(--dur-2) var(--ease);
+  transition: color var(--dur-hover-out) var(--ease-in-out);
 }
 /* 静态占位符统一 14px,协议卡里放大到 24px(几何见 SPEC 2.1) */
 #modal-host .proto-card-icon svg {
@@ -117,7 +117,7 @@
   color: var(--text-on-accent);
   opacity: 0;
   transform: scale(0.8);
-  transition: opacity var(--dur-2) var(--ease), transform var(--dur-2) var(--ease);
+  transition: opacity var(--dur-2) var(--ease-out-expo), transform var(--dur-2) var(--ease-out-expo);
 }
 #modal-host .proto-card-check svg {
   width: 10px;
@@ -264,7 +264,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg);
-  transition: border-color var(--dur-2) var(--ease-in-out);
+  transition: border-color var(--dur-hover-out) var(--ease-in-out);
 }
 #modal-host .host-accordion[open] { border-color: var(--border-hover); }
 #modal-host .host-accordion-sum {
@@ -280,12 +280,12 @@
   font-size: var(--fs-md);
   font-weight: 500;
   border-radius: var(--radius-sm);
-  transition: background var(--dur-2) var(--ease-in-out);
+  transition: background var(--dur-hover-out) var(--ease-in-out);
 }
 #modal-host .host-accordion-sum::-webkit-details-marker { display: none; }
 #modal-host .host-accordion-sum:hover {
   background: var(--surface-hover-weak);
-  transition: background var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover);
 }
 #modal-host .host-accordion[open] > .host-accordion-sum {
   border-bottom: 1px solid var(--border-subtle);
@@ -364,7 +364,7 @@
 }
 .secret-input-wrap .btn-reveal-secret:hover {
   color: var(--text); background: var(--hover-bg);
-  transition: background var(--dur-1) var(--ease-out-expo), color var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 /* 已保存密钥提示与显隐/清除按钮共用可收缩的控件行。 */
 .secret-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
