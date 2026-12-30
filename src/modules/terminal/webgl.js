@@ -38,7 +38,7 @@ let webglUseSeq = 0;
 const activeWebglSessions = new Set();
 const liveGls = new Set();
 
-function activeWebglCount() {
+export function activeWebglCount() {
   let noGlSessions = 0;
   for (const s of activeWebglSessions) {
     if (!s?._webglGls || s._webglGls.size === 0) noGlSessions += 1;

@@ -96,6 +96,49 @@ impl ConnectionLifecycle {
     }
 }
 
+pub(crate) type CancelRegistry = Arc<Mutex<HashMap<String, Arc<CancelToken>>>>;
+
+pub(crate) struct CancelRegistration {
+    registry: CancelRegistry,
+    id: String,
+    pub(crate) token: Arc<CancelToken>,
+}
+
+impl CancelRegistration {
+    pub(crate) fn new(
+        registry: CancelRegistry,
+        id: String,
+        duplicate_error: &str,
+    ) -> Result<Self, String> {
+        let token = Arc::new(CancelToken::new());
+        {
+            let mut requests = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if requests.contains_key(&id) {
+                return Err(duplicate_error.to_string());
+            }
+            requests.insert(id.clone(), token.clone());
+        }
+        Ok(Self {
+            registry,
+            id,
+            token,
+        })
+    }
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        self.token.cancel();
+        let mut requests = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if requests
+            .get(&self.id)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            requests.remove(&self.id);
+        }
+    }
+}
+
 pub(crate) type AbortRegistry = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
 pub(crate) struct RequestRegistration {
@@ -378,7 +421,7 @@ pub struct AppState {
     pub logs: Mutex<HashMap<String, Arc<LogEntry>>>,
     /// 会话的主机元信息(文件头/文件名/手动开始时使用),连接时写入
     pub log_hosts: Mutex<HashMap<String, HostMeta>>,
-    pub ai_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    pub ai_aborts: CancelRegistry,
     pub batch_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     pub test_results: Arc<Mutex<HashMap<String, String>>>,
     pub test_mode: bool,

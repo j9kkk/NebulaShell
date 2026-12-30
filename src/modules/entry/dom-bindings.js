@@ -23,6 +23,7 @@ import { bindSettings, dismissSettings, openSettings } from '../settings.js';
 import { bindRightPanel } from '../right-panel.js';
 import { bindBatchUi, bindHistoryPage, saveForwardRule } from '../tools.js';
 import { openTermCtxMenu, bindFileDrop } from './context-menus.js';
+import { copyDiagnosticsSnapshot } from './diagnostics.js';
 import { setupWorkspaceCommands } from './command-registry.js';
 import { bindHostSearch } from './host-search.js';
 
@@ -469,6 +470,7 @@ export function bindDomEvents() {
   // 常用命令过滤:输入即过滤(名称/命令模糊匹配,输入防抖);✕ 一键清空过滤词并还焦点
   bindSnippetSearch();
   $('#btn-fp-close').addEventListener('click', () => closeModal('#modal-fp'));
+  $('#btn-about-diagnostics')?.addEventListener('click', () => { void copyDiagnosticsSnapshot(); });
   $('#btn-about-close').addEventListener('click', () => closeModal('#modal-about'));
   $('#btn-snippet-close')?.addEventListener('click', () => closeModal('#modal-snippets'));
 

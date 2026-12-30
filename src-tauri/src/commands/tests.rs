@@ -380,6 +380,155 @@ async fn wait_for_cancel_wakes_immediately_without_polling_delay() {
     }
 }
 
+#[tokio::test]
+async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
+    let dir = std::env::temp_dir().join(format!("nb-diag-snap-{}", uuid::Uuid::new_v4()));
+    let state = AppState::for_test(dir.clone());
+    let app = tauri::test::mock_builder()
+        .build(tauri::generate_context!())
+        .expect("mock app");
+
+    // 注入含敏感凭据/地址/私钥/API Key 的配置与活跃任务登记
+    let secret_ip = "198.51.100.42";
+    let secret_user = "sec-admin-user";
+    let secret_pass = "SUPER_SECRET_PASSWORD_999";
+    let secret_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY_XYZ\n-----END OPENSSH PRIVATE KEY-----";
+    let secret_passphrase = "TOP_SECRET_PASSPHRASE_777";
+    let secret_api_key = "sk-secret-ai-token-123456";
+    let secret_req_id = "req-secret-id-abc";
+
+    state
+        .store
+        .save_host(&json!({
+            "name": "prod-secret-box",
+            "host": secret_ip,
+            "port": 2222,
+            "username": secret_user,
+            "authType": "key",
+            "password": secret_pass,
+            "privateKey": secret_key,
+            "passphrase": secret_passphrase,
+        }))
+        .unwrap();
+    let mut settings = state.store.get_settings();
+    settings["ai"]["apiKey"] = json!(secret_api_key);
+    let _ = state.store.save_settings(&settings);
+
+    let ai_reg = crate::state::CancelRegistration::new(
+        state.ai_aborts.clone(),
+        secret_req_id.into(),
+        "dup",
+    )
+    .unwrap();
+    assert!(
+        crate::state::CancelRegistration::new(state.ai_aborts.clone(), secret_req_id.into(), "dup")
+            .is_err()
+    );
+    let batch_reg =
+        RequestRegistration::new(state.batch_aborts.clone(), "batch-secret-1".into(), "dup")
+            .unwrap();
+    let transfer_reg = RequestRegistration::new(
+        state.transfer_aborts.clone(),
+        "xfer-secret-1".into(),
+        "dup",
+    )
+    .unwrap();
+    let mon_task = tauri::async_runtime::spawn(async {
+        std::future::pending::<()>().await;
+    });
+    state
+        .monitors
+        .lock()
+        .unwrap()
+        .insert("sess-secret-mon".into(), mon_task);
+
+    let started = std::time::Instant::now();
+    let res = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "app:diagnosticsSnapshot".into(),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(res["ok"], true, "app:diagnosticsSnapshot 必须返回 ok=true");
+    assert!(
+        elapsed < std::time::Duration::from_millis(20),
+        "诊断快照采集耗时过长: {:?}",
+        elapsed
+    );
+    let data = &res["data"];
+    assert_eq!(data["schemaVersion"], 1);
+    assert!(data["capturedAtMs"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(data["app"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["app"]["platform"], std::env::consts::OS);
+    assert_eq!(data["app"]["arch"], std::env::consts::ARCH);
+    assert_eq!(data["sessions"]["aiStreamsActive"], 1);
+    assert_eq!(data["sessions"]["batchTasksActive"], 1);
+    assert_eq!(data["sessions"]["transfersActive"], 1);
+    assert_eq!(data["sessions"]["monitorsActive"], 1);
+    assert_eq!(data["sessions"]["sshTotal"], 0);
+    assert_eq!(data["sessions"]["rdpActive"], 0);
+    assert_eq!(data["sessions"]["vncActive"], 0);
+    assert_eq!(data["forwards"]["runningRules"], 0);
+    assert_eq!(data["forwards"]["activeConnections"], 0);
+    assert!(data["sshWriteBacklog"]["perSession"].is_array());
+    assert_eq!(data["sshWriteBacklog"]["maxPeakBytes"], 0);
+
+    // 严格零泄露断言：序列化后的完整 JSON 不得包含任何敏感字段
+    let serialized = serde_json::to_string(&res).unwrap();
+    for forbidden in [
+        secret_ip,
+        secret_user,
+        secret_pass,
+        "OPENSSH PRIVATE KEY",
+        "SECRET_KEY_BODY_XYZ",
+        secret_passphrase,
+        secret_api_key,
+        secret_req_id,
+        "prod-secret-box",
+        "batch-secret-1",
+        "xfer-secret-1",
+        "sess-secret-mon",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "诊断快照发生敏感信息泄露（命中 {:?}）: {}",
+            forbidden,
+            serialized
+        );
+    }
+
+    // 验证 ai:abort IPC 通过 CancelRegistry 立即唤醒 CancelToken
+    let ai_tok = ai_reg.token.clone();
+    assert!(!ai_tok.is_cancelled());
+    let abort_res = nebula_invoke_generic(
+        app.handle().clone(),
+        &state,
+        "ai:abort".into(),
+        json!({ "requestId": secret_req_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(abort_res["ok"], true);
+    assert!(ai_tok.is_cancelled());
+    tokio::time::timeout(std::time::Duration::from_millis(50), ai_tok.cancelled())
+        .await
+        .expect("ai:abort must wake CancelToken immediately");
+
+    // 清理任务与 CancelRegistration Drop 校验
+    if let Some(handle) = state.monitors.lock().unwrap().remove("sess-secret-mon") {
+        handle.abort();
+    }
+    drop(ai_reg);
+    assert!(state.ai_aborts.lock().unwrap().is_empty());
+    drop(batch_reg);
+    drop(transfer_reg);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---- 会话录制契约:log:start 的 format 优先级 / 三段返回体的 format / 重复开始 ----
 
 #[test]

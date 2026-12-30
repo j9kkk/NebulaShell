@@ -1,5 +1,5 @@
 //! `ai:*` / `cloud:*` / `updater:*`（含纯数据入口 `ai_data_invoke` 与 Wry 专属分支）。
-use super::{err_msg, ok, string_array, AppState, RequestRegistration};
+use super::{err_msg, ok, string_array, AppState};
 use serde_json::{json, Value};
 
 /// AI 会话历史 / 路径守卫 / 凭据脱敏这几条纯数据 IPC 的实现。
@@ -297,7 +297,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             if config.base_url.is_empty() {
                 return err_msg("未配置 API Base URL,请先在 AI 设置中填写");
             }
-            let registration = match RequestRegistration::new(
+            let registration = match crate::state::CancelRegistration::new(
                 state.ai_aborts.clone(),
                 request_id.clone(),
                 "AI 请求标识已存在",
@@ -305,7 +305,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Ok(registration) => registration,
                 Err(error) => return err_msg(error),
             };
-            let flag = registration.flag.clone();
+            let token = registration.token.clone();
             let request_id2 = request_id.clone();
             let app_err = app.clone();
             tokio::spawn(async move {
@@ -324,7 +324,8 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                         max_tokens: config.max_tokens,
                         reasoning_params: config.reasoning_params,
                         idle_timeout: config.idle_timeout,
-                        abort_flag: flag,
+                        abort_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        abort_token: Some(token),
                     },
                 )
                 .await
@@ -345,8 +346,13 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         }
         "ai:abort" => {
             let rid = payload["requestId"].as_str().unwrap_or("").to_string();
-            if let Some(flag) = state.ai_aborts.lock().unwrap().get(&rid) {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(token) = state
+                .ai_aborts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&rid)
+            {
+                token.cancel();
             }
             ok(json!(null))
         }

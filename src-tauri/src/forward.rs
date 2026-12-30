@@ -900,6 +900,25 @@ impl ForwardService {
             .store(limit.max(1), Ordering::Relaxed);
     }
 
+    /// 只读脱敏诊断计数：返回 `(running_rules, active_connections)`，不暴露任何规则名、主机地址或端口。
+    pub fn diagnostics_counts(&self) -> (usize, usize) {
+        let running_rules = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| entry_is_running(entry))
+            .count();
+        let active_connections = self
+            .conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|t| t.active())
+            .sum();
+        (running_rules, active_connections)
+    }
+
     /// 返回该规则当前登记中的活跃连接数（未运行返回 0）。
     pub fn active_connections(&self, rule_id: &str) -> usize {
         self.conns

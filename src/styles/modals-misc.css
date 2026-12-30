@@ -130,6 +130,7 @@
   padding: 12px 14px; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 .about-grid span:nth-child(odd) { white-space: nowrap; }
+.about-diag-row { margin-top: 8px; display: flex; justify-content: flex-end; }
 
 /* 自动升级:版本行右侧状态胶囊(帧 1–9 共用) */
 .about-version-cell { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }

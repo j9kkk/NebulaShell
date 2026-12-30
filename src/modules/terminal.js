@@ -12,6 +12,8 @@ import { reconnectSession } from './terminal/status.js';
 sftpFacade.bindFileActions?.({ openTerminalPane, reconnectSession });
 
 export { THEMES, termTheme, applyTheme, v } from './theme.js';
+export { MAX_ACTIVE_WEBGL, activeWebglCount } from './terminal/webgl.js';
+export { getSshStreamStats } from './terminal/stream.js';
 export { readClipboardText } from './terminal/clipboard.js';
 
 

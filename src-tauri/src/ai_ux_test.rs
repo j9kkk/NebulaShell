@@ -99,6 +99,70 @@ async fn cancellation_polling_keeps_one_future_alive() {
     .is_none());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_cancellable_token_wakes_immediately_without_100ms_polling() {
+    use crate::ai::wait_cancellable_token;
+    use crate::state::CancelToken;
+    use std::sync::Arc;
+
+    // 1) 空闲超时正常返回中文超时错误
+    let tok_timeout = CancelToken::new();
+    let err = wait_cancellable_token(
+        std::future::pending::<()>(),
+        &tok_timeout,
+        Duration::from_millis(8),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("超时"), "实际错误: {err}");
+
+    // 2) 取消零 100ms 轮询延迟：60s 空闲等待下取消必须在 <35ms 内唤醒返回 Ok(None)
+    let tok = Arc::new(CancelToken::new());
+    let waiter_tok = tok.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = ready_tx.send(());
+        wait_cancellable_token(
+            std::future::pending::<()>(),
+            &waiter_tok,
+            Duration::from_secs(60),
+        )
+        .await
+    });
+    ready_rx.await.unwrap();
+    tokio::task::yield_now().await;
+    let started = Instant::now();
+    tok.cancel();
+    let res = tokio::time::timeout(Duration::from_millis(200), handle)
+        .await
+        .expect("wait_cancellable_token must wake immediately")
+        .unwrap()
+        .unwrap();
+    assert!(res.is_none());
+    assert!(
+        started.elapsed() < Duration::from_millis(35),
+        "AI 取消唤醒耗时过长（疑似残留 100ms 轮询）: {:?}",
+        started.elapsed()
+    );
+
+    // 3) 预取消令牌绝不 poll operation
+    assert!(wait_cancellable_token(
+        async { panic!("cancelled operation must not run") },
+        &tok,
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap()
+    .is_none());
+
+    // 4) 正常完成返回 Ok(Some(value))
+    let tok_ok = CancelToken::new();
+    let val = wait_cancellable_token(async { 99usize }, &tok_ok, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(val, Some(99));
+}
+
 #[tokio::test]
 async fn trickling_stream_is_not_cut_by_the_total_elapsed_time() {
     // 空闲超时不是整请求上限:每 200ms 吐一帧、总共 1.2s(远大于 500ms 空闲阈值),

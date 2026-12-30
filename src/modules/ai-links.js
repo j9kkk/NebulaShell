@@ -27,6 +27,7 @@ export {
   PROBE_MIN_INTERVAL_MS,
   aiLinkSession,
   beginThreadScopeChange,
+  cleanupSize,
   connectedAiHostKeys,
   connectedAiSessionForKey,
   getLinkState,

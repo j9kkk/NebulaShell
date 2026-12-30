@@ -574,4 +574,114 @@ impl SshService {
         pending_guard.completed = true;
         result
     }
+
+    /// 只读脱敏诊断快照：仅聚合会话类型计数、待建连/SFTP 缓存/探活数量与各会话匿名写队列峰值，
+    /// 绝不导出 sessionId、主机地址、用户名、凭据或命令文本。
+    pub async fn diagnostics_snapshot(&self) -> Value {
+        const MAX_PER_SESSION: usize = 64;
+        let (
+            ssh_total,
+            ssh_terminal,
+            ssh_ailink,
+            ssh_batch,
+            total_queued_bytes,
+            max_queued_bytes,
+            max_peak_bytes,
+            per_session,
+            truncated,
+        ) = {
+            let sessions = self.sessions.lock().await;
+            let mut ssh_terminal = 0usize;
+            let mut ssh_ailink = 0usize;
+            let mut ssh_batch = 0usize;
+            let mut total_queued = 0usize;
+            let mut max_queued = 0usize;
+            let mut max_peak = 0usize;
+            let mut items: Vec<(&'static str, bool, bool, usize, usize, usize)> =
+                Vec::with_capacity(sessions.len());
+            for s in sessions.values() {
+                let kind_str = match s.kind {
+                    SessionKind::Terminal => {
+                        ssh_terminal += 1;
+                        "terminal"
+                    }
+                    SessionKind::AiLink => {
+                        ssh_ailink += 1;
+                        "ailink"
+                    }
+                    SessionKind::Batch => {
+                        ssh_batch += 1;
+                        "batch"
+                    }
+                };
+                let queued = s.writer.queued_bytes();
+                let peak = s.writer.peak_bytes();
+                let max_b = s.writer.max_bytes();
+                total_queued = total_queued.saturating_add(queued);
+                max_queued = max_queued.max(queued);
+                max_peak = max_peak.max(peak);
+                items.push((
+                    kind_str,
+                    s.alive.load(Ordering::Acquire),
+                    s.read_only.load(Ordering::Acquire),
+                    queued,
+                    peak,
+                    max_b,
+                ));
+            }
+            let ssh_total = sessions.len();
+            drop(sessions);
+            items.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.3.cmp(&a.3)).then_with(|| a.0.cmp(b.0)));
+            let truncated = items.len() > MAX_PER_SESSION;
+            items.truncate(MAX_PER_SESSION);
+            let per_session: Vec<Value> = items
+                .into_iter()
+                .map(|(kind, alive, read_only, queued_bytes, peak_bytes, max_bytes)| {
+                    json!({
+                        "kind": kind,
+                        "alive": alive,
+                        "readOnly": read_only,
+                        "queuedBytes": queued_bytes,
+                        "peakBytes": peak_bytes,
+                        "maxBytes": max_bytes,
+                    })
+                })
+                .collect();
+            (
+                ssh_total,
+                ssh_terminal,
+                ssh_ailink,
+                ssh_batch,
+                total_queued,
+                max_queued,
+                max_peak,
+                per_session,
+                truncated,
+            )
+        };
+        let ssh_pending = self.pending.lock().await.len();
+        let sftp_cached = self.sftp_sessions.lock().await.len();
+        let latency_probes_active = self
+            .latency_probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        json!({
+            "sshTotal": ssh_total,
+            "sshTerminal": ssh_terminal,
+            "sshAiLink": ssh_ailink,
+            "sshBatch": ssh_batch,
+            "sshPending": ssh_pending,
+            "sftpCached": sftp_cached,
+            "latencyProbesActive": latency_probes_active,
+            "writeBacklog": {
+                "sessionCount": ssh_total,
+                "totalQueuedBytes": total_queued_bytes,
+                "maxQueuedBytes": max_queued_bytes,
+                "maxPeakBytes": max_peak_bytes,
+                "truncated": truncated,
+                "perSession": per_session,
+            }
+        })
+    }
 }

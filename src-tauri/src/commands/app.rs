@@ -27,6 +27,76 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     }
 }
 
+/// 构建严格只读、强制脱敏的运行时诊断快照：
+/// 仅包含应用版本/平台、各子系统计数与匿名写队列峰值，严禁导出主机地址、用户名、密钥、密码、路径、sessionId 或命令/对话正文。
+pub(crate) async fn build_diagnostics_snapshot(state: &AppState) -> Value {
+    let captured_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let ssh_diag = state.ssh.diagnostics_snapshot().await;
+    let (forward_rules_running, forward_active_conns) = state.forwards.diagnostics_counts();
+    let monitors_active = state
+        .monitors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let logs_active = state
+        .logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|entry| entry.active())
+        .count();
+    let ai_streams_active = state
+        .ai_aborts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let batch_tasks_active = state
+        .batch_aborts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let transfers_active = state
+        .transfer_aborts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+
+    json!({
+        "schemaVersion": 1,
+        "capturedAtMs": captured_at_ms,
+        "app": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "releaseDate": env!("NEBULA_RELEASE_DATE"),
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "sessions": {
+            "sshTotal": ssh_diag["sshTotal"],
+            "sshTerminal": ssh_diag["sshTerminal"],
+            "sshAiLink": ssh_diag["sshAiLink"],
+            "sshBatch": ssh_diag["sshBatch"],
+            "sshPending": ssh_diag["sshPending"],
+            "sftpCached": ssh_diag["sftpCached"],
+            "rdpActive": state.rdp.active_sessions(),
+            "vncActive": state.vnc.active_sessions(),
+            "monitorsActive": monitors_active,
+            "latencyProbesActive": ssh_diag["latencyProbesActive"],
+            "logsActive": logs_active,
+            "aiStreamsActive": ai_streams_active,
+            "batchTasksActive": batch_tasks_active,
+            "transfersActive": transfers_active,
+        },
+        "forwards": {
+            "runningRules": forward_rules_running,
+            "activeConnections": forward_active_conns,
+        },
+        "sshWriteBacklog": ssh_diag["writeBacklog"],
+    })
+}
+
 pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
     app: tauri::AppHandle<R>,
     state: &AppState,
@@ -40,6 +110,9 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             "releaseDate": env!("NEBULA_RELEASE_DATE"),
             "platform": std::env::consts::OS
         })),
+        // 只读脱敏运行时诊断快照：仅包含版本/平台/连接与队列计数、峰值与状态枚举，
+        // 严禁包含主机 IP、用户名、密钥、密码、路径、sessionId 或命令/对话正文。
+        "app:diagnosticsSnapshot" => ok(build_diagnostics_snapshot(state).await),
         // 导出卡的默认路径要显示完整绝对路径(而不是"下载文件夹"这种占位),
         // 所以把下载目录交给前端,由它拼文件名。
         "app:paths" => {

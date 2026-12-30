@@ -26,6 +26,71 @@ pub struct ChatStreamRequest {
     /// 空闲超时：等响应头 / 等错误体 / 等每个流分片，每段各自独立计时。
     pub idle_timeout: Duration,
     pub abort_flag: Arc<AtomicBool>,
+    /// 事件驱动取消令牌（生产 `ai:chat` 必传，消除 `wait_cancellable` 100ms 轮询切片）。
+    pub abort_token: Option<Arc<crate::state::CancelToken>>,
+}
+
+impl ChatStreamRequest {
+    fn is_aborted(&self) -> bool {
+        self.abort_flag.load(Ordering::Acquire)
+            || self
+                .abort_token
+                .as_deref()
+                .is_some_and(crate::state::CancelToken::is_cancelled)
+    }
+}
+
+/// 零轮询事件驱动可取消等待：`CancelToken::cancelled()` 与单次 `timeout(idle_timeout)` 竞速。
+pub(super) async fn wait_cancellable_token<F: std::future::Future>(
+    operation: F,
+    abort: &crate::state::CancelToken,
+    idle_timeout: Duration,
+) -> Result<Option<F::Output>, String> {
+    if abort.is_cancelled() {
+        return Ok(None);
+    }
+    if idle_timeout.is_zero() {
+        return Err(format!(
+            "AI 响应超时（{} 秒未收到数据），请重试",
+            idle_timeout.as_secs()
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = abort.cancelled() => Ok(None),
+        res = tokio::time::timeout(idle_timeout, operation) => match res {
+            Ok(value) => {
+                if abort.is_cancelled() {
+                    Ok(None)
+                } else {
+                    Ok(Some(value))
+                }
+            }
+            Err(_) => {
+                if abort.is_cancelled() {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "AI 响应超时（{} 秒未收到数据），请重试",
+                        idle_timeout.as_secs()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+async fn wait_request_op<F: std::future::Future>(
+    operation: F,
+    req: &ChatStreamRequest,
+) -> Result<Option<F::Output>, String> {
+    if req.is_aborted() {
+        return Ok(None);
+    }
+    match req.abort_token.as_deref() {
+        Some(token) => wait_cancellable_token(operation, token, req.idle_timeout).await,
+        None => wait_cancellable(operation, &req.abort_flag, req.idle_timeout).await,
+    }
 }
 
 // 取消覆盖等待 HTTP headers/error body/流式 chunk 的每一段,而不是仅在有 chunk
@@ -92,6 +157,7 @@ pub async fn chat_stream<
             reasoning_params: None,
             idle_timeout: super::config::timeout_duration(None),
             abort_flag,
+            abort_token: None,
         },
     )
     .await
@@ -130,6 +196,7 @@ pub async fn chat_stream_with_tools<
             reasoning_params,
             idle_timeout,
             abort_flag,
+            abort_token: None,
         },
     )
     .await
@@ -198,7 +265,7 @@ pub async fn chat_stream_request<
     let started = Instant::now();
     let wire_tools = crate::ai_wire::tools_for(&req.protocol, &req.tools);
     let with_tools = wire_tools.is_some();
-    if req.abort_flag.load(Ordering::Relaxed) {
+    if req.is_aborted() {
         emit_evt(
             &app,
             "ai:done",
@@ -232,9 +299,7 @@ pub async fn chat_stream_request<
     // 超时不重试 —— 服务端可能仍在生成并计费;收到响应头之后也不重试 —— 工具调用可能被执行两次。
     let mut retried = false;
     let res = loop {
-        let Some(sent) =
-            wait_cancellable(make_request().send(), &req.abort_flag, req.idle_timeout).await?
-        else {
+        let Some(sent) = wait_request_op(make_request().send(), &req).await? else {
             emit_evt(
                 &app,
                 "ai:done",
@@ -244,14 +309,29 @@ pub async fn chat_stream_request<
         };
         match sent {
             Ok(res) => break res,
-            Err(e) if e.is_connect() && !retried && !req.abort_flag.load(Ordering::Relaxed) => {
+            Err(e) if e.is_connect() && !retried && !req.is_aborted() => {
                 retried = true;
                 emit_evt(
                     &app,
                     "ai:progress",
                     json!({ "requestId": req.request_id, "retry": 1 }),
                 );
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Some(token) = req.abort_token.as_deref() {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            emit_evt(
+                                &app,
+                                "ai:done",
+                                done_payload(&req.request_id, "aborted", Usage::default(), started),
+                            );
+                            return Ok(());
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
             }
             Err(e) => return Err(format!("AI 请求失败: {}", e)),
         }
@@ -261,8 +341,7 @@ pub async fn chat_stream_request<
     emit_evt(&app, "ai:progress", json!({ "requestId": req.request_id }));
     if !res.status().is_success() {
         let status = res.status();
-        let Some(text) = wait_cancellable(res.text(), &req.abort_flag, req.idle_timeout).await?
-        else {
+        let Some(text) = wait_request_op(res.text(), &req).await? else {
             emit_evt(
                 &app,
                 "ai:done",
@@ -299,9 +378,7 @@ pub async fn chat_stream_request<
         payload
     };
     loop {
-        let Some(chunk) =
-            wait_cancellable(stream.next(), &req.abort_flag, req.idle_timeout).await?
-        else {
+        let Some(chunk) = wait_request_op(stream.next(), &req).await? else {
             emit_evt(
                 &app,
                 "ai:done",

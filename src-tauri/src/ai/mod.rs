@@ -32,7 +32,7 @@ use {
     serde_json::{json, Value},
     std::sync::atomic::{AtomicBool, Ordering},
     std::time::{Duration, Instant},
-    stream::wait_cancellable,
+    stream::{wait_cancellable, wait_cancellable_token},
     usage::{collect_usage, done_payload, Usage},
 };
 
