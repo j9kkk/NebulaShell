@@ -75,11 +75,11 @@
 
 | 平台 | 文件 | 大小 |
 | --- | --- | --- |
-| macOS (Apple Silicon) | `NebulaShell_0.21.7_aarch64.dmg` | 7.2 MB |
-| macOS (Intel) | `NebulaShell_0.21.7_x64.dmg` | 8.0 MB |
-| Windows (64 位) | `NebulaShell_0.21.7_x64-setup.exe` | 6.0 MB |
-| Linux (AppImage) | `NebulaShell_0.21.7_amd64.AppImage` | 82.4 MB |
-| Linux (deb / rpm) | `NebulaShell_0.21.7_amd64.deb` / `-1.x86_64.rpm` | 8.3 MB |
+| macOS (Apple Silicon) | `NebulaShell_0.21.8_aarch64.dmg` | 7.2 MB |
+| macOS (Intel) | `NebulaShell_0.21.8_x64.dmg` | 8.0 MB |
+| Windows (64 位) | `NebulaShell_0.21.8_x64-setup.exe` | 6.0 MB |
+| Linux (AppImage) | `NebulaShell_0.21.8_amd64.AppImage` | 82.4 MB |
+| Linux (deb / rpm) | `NebulaShell_0.21.8_amd64.deb` / `-1.x86_64.rpm` | 8.3 MB |
 
 > **Windows 安装包说明**：旧版 `.msi` 已停发，曾安装过 `.msi` 的用户请先卸载旧版，
 > 再安装本页的 `NebulaShell_*_x64-setup.exe`。
