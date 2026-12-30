@@ -213,11 +213,11 @@
 
       // 直连对应安装包
       const DIRECT_URLS = {
-        'mac-arm64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.6/NebulaShell_0.21.6_aarch64.dmg',
-        'mac-x64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.6/NebulaShell_0.21.6_x64.dmg',
-        'win-exe': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.6/NebulaShell_0.21.6_x64-setup.exe',
-        'linux-appimage': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.6/NebulaShell_0.21.6_amd64.AppImage',
-        'linux-pkg': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.6/NebulaShell_0.21.6_amd64.deb',
+        'mac-arm64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.7/NebulaShell_0.21.7_aarch64.dmg',
+        'mac-x64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.7/NebulaShell_0.21.7_x64.dmg',
+        'win-exe': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.7/NebulaShell_0.21.7_x64-setup.exe',
+        'linux-appimage': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.7/NebulaShell_0.21.7_amd64.AppImage',
+        'linux-pkg': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.7/NebulaShell_0.21.7_amd64.deb',
       };
 
       const key = `${os}-${arch || 'default'}`;
