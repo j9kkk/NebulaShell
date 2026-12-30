@@ -102,7 +102,7 @@ async fn live_counts_and_cleanup_cover_active_vnc_sessions() {
     let state = crate::state::AppState::for_test(dir.clone());
     assert_eq!(live_counts(&state).await, (0, 0), "空闲时无会话/传输");
 
-    let mut rx = state.vnc.install_test_session("vnc-guard").await;
+    let rx = state.vnc.install_test_session("vnc-guard").await;
     assert_eq!(state.vnc.active_sessions(), 1);
     let (sessions, transfers) = live_counts(&state).await;
     assert_eq!(

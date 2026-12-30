@@ -1,6 +1,27 @@
 // 主机连接状态判定、窄条会话胶囊与活动主机判定。
 import { state } from '../core.js';
 
+/// 单趟扫描全部活跃会话，构建 hostId -> status（connected > connecting > error）与当前活动主机 ID，
+/// 供侧栏渲染与增量状态补丁 O(1) 查询，消除 O(H×S) 重复遍历（F-003）。
+export function buildHostStatusMap() {
+  const statusByHost = new Map();
+  let activeHostId = null;
+  for (const s of state.sessions.values()) {
+    const hid = s?.host?.id;
+    if (!hid) continue;
+    if (s.sessionId === state.activeId) activeHostId = hid;
+    const prev = statusByHost.get(hid);
+    if (s.status === 'connected') {
+      statusByHost.set(hid, 'connected');
+    } else if (s.status === 'connecting') {
+      if (prev !== 'connected') statusByHost.set(hid, 'connecting');
+    } else if (!prev) {
+      statusByHost.set(hid, 'error');
+    }
+  }
+  return { statusByHost, activeHostId };
+}
+
 /// 单台主机的连接状态：connected > connecting > error > idle。
 /// 同一台主机可能开着多个标签，取最高优先级；状态点只表达“有没有在连”。
 export function hostStatus(hostId) {

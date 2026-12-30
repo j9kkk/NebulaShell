@@ -21,6 +21,7 @@ let l1HoverBound = false;
 let l1HoverRaf = 0;
 let l1HoverPending = null;
 let lastL1Wrap = null;
+let lastL1RatioU = null;
 // 首次入图先定位再置 data-hover-ready="true"，防止准星从 left:0 飞入；离图/清场即撤销
 const hoverReadyRafs = new WeakMap();
 
@@ -78,11 +79,17 @@ function markHoverReady(wrap, wasHover) {
 /// L1 悬停：按最近采样点吸附，准星 + 圆点 + 单行浮层（网络两行合一）。
 function applyL1Hover(wrap, ratioU) {
   const snap = l1HoverStore.get(wrap?.dataset?.chartId);
-  if (!snap || !snap.pts.length) return false;
+  if (!snap || !snap.pts.length) {
+    hideL1Hover(wrap);
+    return false;
+  }
   const rect = typeof wrap.getBoundingClientRect === 'function' ? wrap.getBoundingClientRect() : null;
   const wrapW = rect?.width || 0;
   const wrapH = rect?.height || 0;
-  if (!wrapW || !wrapH) return false;
+  if (!wrapW || !wrapH) {
+    hideL1Hover(wrap);
+    return false;
+  }
   const svgX = Math.max(0, Math.min(1, ratioU)) * snap.W;
   // 稀疏态左侧空区没有样本：划过虚线底轨不吸附，直接收起（SPEC §2.3）。
   if (!hoverHitSpan(snap.pts[0].x, snap.pts[snap.pts.length - 1].x, svgX, L1_PAD_X + 6)) {
@@ -99,6 +106,7 @@ function applyL1Hover(wrap, ratioU) {
   const wasHover = wrap.dataset.hover === 'true';
   if (lastL1Wrap && lastL1Wrap !== wrap) hideL1Hover(lastL1Wrap);
   lastL1Wrap = wrap;
+  lastL1RatioU = ratioU;
   wrap.dataset.hover = 'true';
   const cross = wrap.querySelector('.mon-mini-crosshair');
   const dot = wrap.querySelector('[data-role="hdot-main"]');
@@ -136,7 +144,10 @@ function applyL1Hover(wrap, ratioU) {
 
 function hideL1Hover(wrap) {
   if (!wrap) return;
-  if (wrap === lastL1Wrap) lastL1Wrap = null;
+  if (wrap === lastL1Wrap) {
+    lastL1Wrap = null;
+    lastL1RatioU = null;
+  }
   resetHoverReady(wrap);
   wrap.dataset.hover = 'false';
   for (const el of wrap.querySelectorAll?.('[data-visible]') || []) el.dataset.visible = 'false';
@@ -395,13 +406,25 @@ export function clearChartHover() {
 
 export function registerL1HoverSnapshot(chartId, snap) { l1HoverStore.set(chartId, snap); }
 
+/// 原地刷新 L1 曲线快照后，沿用上次指针比例立即重算活动悬停的准星、圆点与浮层读数（F-003）。
+export function refreshActiveL1Hover() {
+  if (!lastL1Wrap || lastL1RatioU == null) return false;
+  if (lastL1Wrap.isConnected === false || lastL1Wrap.dataset?.hover !== 'true') {
+    lastL1Wrap = null;
+    lastL1RatioU = null;
+    return false;
+  }
+  return applyL1Hover(lastL1Wrap, lastL1RatioU);
+}
+
 export function clearL1HoverState() {
   l1HoverStore.clear(); l1HoverPending = null;
   if (lastL1Wrap) hideL1Hover(lastL1Wrap);
+  lastL1RatioU = null;
 }
 
 export function hasActiveMonitorHover() {
-  return chartHoverState.size > 0 || pendingChartMoves.size > 0 || !!l1HoverPending;
+  return chartHoverState.size > 0 || pendingChartMoves.size > 0 || !!l1HoverPending || !!lastL1Wrap;
 }
 
 export function clearMonitorHover() {

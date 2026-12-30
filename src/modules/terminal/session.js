@@ -377,6 +377,8 @@ export function activateSession(sessionId, { focus = true } = {}) {
   }
   hub.syncFocusedPane(tab.id, s.paneId);
   if (hub.visibleSessions().includes(s)) {
+    // 后台降频积压的输出在切回前台时立即冲刷，保证切标签瞬间看到最新画面。
+    flushSshData(s);
     try { s.fit.fit(); } catch { /* ignore */ }
     // focusin re-enters with focus:false. Neither that event nor deferred fits
     // may recursively focus or replace the workspace tree.

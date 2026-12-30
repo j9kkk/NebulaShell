@@ -60,12 +60,20 @@ export function canInflateFrames() {
   return typeof DecompressionStream === 'function' && typeof Blob === 'function';
 }
 
-export function expandRgb24(pixels, width, height) {
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
+
+export function expandRgb24(pixels, width, height, scratch = null) {
   const count = width * height;
-  const out = new Uint8ClampedArray(count * 4);
-  for (let i = 0; i < count; i += 1) {
-    const src = i * 3;
-    const dst = i * 4;
+  const need = count * 4;
+  const out = (scratch && scratch.length >= need) ? scratch.subarray(0, need) : new Uint8ClampedArray(need);
+  if (IS_LITTLE_ENDIAN && (out.byteOffset & 3) === 0) {
+    const u32 = new Uint32Array(out.buffer, out.byteOffset, count);
+    for (let i = 0, src = 0; i < count; i += 1, src += 3) {
+      u32[i] = pixels[src] | (pixels[src + 1] << 8) | (pixels[src + 2] << 16) | 0xff000000;
+    }
+    return out;
+  }
+  for (let i = 0, src = 0, dst = 0; i < count; i += 1, src += 3, dst += 4) {
     out[dst] = pixels[src];
     out[dst + 1] = pixels[src + 1];
     out[dst + 2] = pixels[src + 2];
@@ -423,8 +431,12 @@ function paintPacketToFramebuffer(pane, packet, bounds) {
   // 尺寸已经变过（resize 生效）的旧帧直接丢，别画到新缓冲上
   if (!pane.fb || !pane.fbCtx) return false;
   if (packet.desktopWidth !== pane.fb.width || packet.desktopHeight !== pane.fb.height) return false;
+  const need = packet.width * packet.height * 4;
+  if (packet.rgb && (!pane.rgbaScratch || pane.rgbaScratch.length < need)) {
+    pane.rgbaScratch = new Uint8ClampedArray(need);
+  }
   const rgba = packet.rgb
-    ? expandRgb24(packet.pixels, packet.width, packet.height)
+    ? expandRgb24(packet.pixels, packet.width, packet.height, pane.rgbaScratch)
     : new Uint8ClampedArray(packet.pixels.subarray(0, expect));
   const image = new ImageData(rgba, packet.width, packet.height);
   pane.fbCtx.putImageData(image, packet.x, packet.y);
@@ -547,6 +559,7 @@ export function resetFramePipeline(pane, { onResync = null, releaseFramebuffer =
     }
     pane.fb = null;
     pane.fbCtx = null;
+    pane.rgbaScratch = null;
   }
   return gen;
 }

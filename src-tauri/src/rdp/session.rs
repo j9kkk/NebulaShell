@@ -23,7 +23,7 @@ use ironrdp_tokio::{
     NetworkClient, TokioFramed,
 };
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::rdp_clipboard::{spawn_local_poller, ClipboardBridge, SharedClip};
 use crate::remote_frame::FrameSink;
@@ -33,8 +33,12 @@ use super::settings::attach_graphics_pipeline;
 use super::{
     apply_input_payload, build_client_config, emit_state, extract_cert_summary_and_pubkey,
     poll_interval, sanitize_rdp_dimensions, wait_cancelled, FrameOut, PointerState, RdpCommand,
-    RdpService, RdpSession, RdpSettings, Ready, StateEmitter, CLIPBOARD_TICK,
+    RdpCommandQueue, RdpCommandReceiver, RdpService, RdpSession, RdpSettings, Ready, StateEmitter,
+    CLIPBOARD_TICK,
 };
+
+/// 连续输入处理配额：每处理至多 8 条本地输入至少让路网络 PDU 读取一次，防止高频输入饿死远端画面。
+const RDP_INPUT_BURST_BUDGET: usize = 8;
 
 /// 单步握手（TCP/TLS/CredSSP 激活）超时。
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -181,7 +185,7 @@ impl RdpService {
             connection.desktop_size.width,
             connection.desktop_size.height,
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (queue, rx) = RdpCommandQueue::new_pair();
         let alive = Arc::new(AtomicBool::new(true));
         self.add_session(Arc::new(RdpSession {
             session_id: session_id.clone(),
@@ -190,7 +194,7 @@ impl RdpService {
             hops,
             epoch,
             alive: alive.clone(),
-            tx,
+            queue,
         }))
         .await;
 
@@ -256,7 +260,7 @@ impl RdpService {
         session_id: String,
         connection: ConnectionResult,
         framed: TokioFramed<super::RdpTlsStream>,
-        mut rx: mpsc::UnboundedReceiver<RdpCommand>,
+        rx: RdpCommandReceiver,
         alive: Arc<AtomicBool>,
         _setup_handles: crate::ssh::SetupHandles,
         frame_sink: Option<FrameSink>,
@@ -318,16 +322,74 @@ impl RdpService {
         // 高频 PDU/鼠标输入下其它分支不断就绪会把新 sleep 重置掉，剪贴板轮询长期饥饿。
         let mut clip_tick = poll_interval(CLIPBOARD_TICK);
         clip_tick.tick().await;
+        // 脏块补发定时器同样固定在循环外，按首块到达时间装弹，避免高频输入/PDU 重置计时器导致尾帧滞留（F-004）。
+        let flush_sleep = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(flush_sleep);
+        let mut flush_armed = false;
+        let mut input_streak: usize = 0;
+
+        enum LoopStep<P> {
+            Cancelled,
+            FlushDue,
+            ClipboardDue,
+            Command(Option<RdpCommand>),
+            Pdu(P),
+        }
 
         loop {
             pointer.emit_if_changed(&emit, &session_id, None);
-            tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel) => {
+            if frames.has_pending() {
+                if !flush_armed {
+                    flush_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + frames.interval());
+                    flush_armed = true;
+                }
+            } else {
+                flush_armed = false;
+            }
+            // 到期补帧与剪贴板始终优先于输入；连续输入达到配额后把网络读取提到输入之前，
+            // 确保高频输入既不压过补帧截止时间，也不饿死远端 PDU 接收。
+            let step = if input_streak < RDP_INPUT_BURST_BUDGET {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => LoopStep::Cancelled,
+                    _ = &mut flush_sleep, if flush_armed => LoopStep::FlushDue,
+                    _ = clip_tick.tick(), if clip.is_some() => LoopStep::ClipboardDue,
+                    cmd = rx.recv() => LoopStep::Command(cmd),
+                    read = reader.read_pdu() => LoopStep::Pdu(read),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => LoopStep::Cancelled,
+                    _ = &mut flush_sleep, if flush_armed => LoopStep::FlushDue,
+                    _ = clip_tick.tick(), if clip.is_some() => LoopStep::ClipboardDue,
+                    read = reader.read_pdu() => LoopStep::Pdu(read),
+                    cmd = rx.recv() => LoopStep::Command(cmd),
+                }
+            };
+
+            match step {
+                LoopStep::Cancelled => {
                     reason = "已手动断开".to_string();
                     break;
                 }
-                cmd = rx.recv() => {
+                LoopStep::FlushDue => {
+                    flush_armed = false;
+                    frames.flush(&image, true);
+                }
+                LoopStep::ClipboardDue => {
+                    if let Some(shared) = clip.as_ref() {
+                        clipboard_tick(&mut stage, &mut writer, shared).await;
+                    }
+                }
+                LoopStep::Command(cmd) => {
+                    if input_streak >= RDP_INPUT_BURST_BUDGET {
+                        input_streak = 0;
+                    } else {
+                        input_streak += 1;
+                    }
                     match cmd {
                         None => { reason = "会话已关闭".to_string(); break; }
                         Some(RdpCommand::Disconnect) => {
@@ -385,17 +447,8 @@ impl RdpService {
                         }
                     }
                 }
-                // 服务端停止推送时，把最后挂起的那一块补上（否则画面停在半截）
-                _ = tokio::time::sleep(frames.interval()), if frames.has_pending() => {
-                    frames.flush(&image, true);
-                }
-                // 剪贴板结账：本机轮询改了文本、服务端来要数据、远端剪贴板变了都在这里发出
-                _ = clip_tick.tick(), if clip.is_some() => {
-                    if let Some(shared) = clip.as_ref() {
-                        clipboard_tick(&mut stage, &mut writer, shared).await;
-                    }
-                }
-                read = reader.read_pdu() => {
+                LoopStep::Pdu(read) => {
+                    input_streak = 0;
                     let (action, payload) = match read {
                         Ok(v) => v,
                         Err(e) => { reason = format!("网络读取失败: {e}"); break; }

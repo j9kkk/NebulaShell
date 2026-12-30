@@ -1175,7 +1175,7 @@ async fn rdp_resync_dispatches_command_and_clears_pending_rects() {
     let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
     let service = RdpService::new(store.clone(), ssh);
 
-    let mut rx = service.install_test_session("rdp-resync-1", 1).await;
+    let rx = service.install_test_session("rdp-resync-1", 1).await;
     service.resync("rdp-resync-1").await.expect("resync 指令");
     assert!(matches!(rx.try_recv(), Ok(crate::rdp::RdpCommand::Resync)));
 
@@ -1189,6 +1189,268 @@ async fn rdp_resync_dispatches_command_and_clears_pending_rects() {
     assert!(frames.has_pending());
     frames.clear_pending();
     assert!(!frames.has_pending());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// F-004 回归（Sol R1 Blocker + Major #1/#3/#4）：
+/// 1. 连续 MouseMove 原地合并，不占满有界队列，且与 Click/Wheel 严格保序（移动 A → 点击 B → 移动 C 绝不倒退回 A）；
+/// 2. 队列满载时：新增按键按下被有界拒绝，但按键抬起/鼠标抬起/ReleaseAll、Resync、Disconnect 均不丢失，
+///    且消费者实际可收到 Resync、Disconnect 以及完整的释放/ReleaseAll 收敛信号。
+#[tokio::test]
+async fn rdp_input_queue_preserves_order_releases_resync_and_disconnect() {
+    let (store, dir) = temp_store("rdp-bounded");
+    let ssh = Arc::new(SshService::new(store.clone(), RemoteTargets::default()));
+    let service = RdpService::new(store.clone(), ssh);
+
+    let rx = service.install_test_session("rdp-bound-1", 1).await;
+
+    // 1. Move(10,10) → Move(20,20) 合并为 Move(20,20)，后接 Click(30,30)、Wheel、Move(40,40) → Move(50,50)
+    for i in 0..500u16 {
+        service
+            .send_input("rdp-bound-1", RdpInputPayload::MouseMove { x: i, y: i })
+            .await
+            .expect("连续 MouseMove 合并入队");
+    }
+    service
+        .send_input(
+            "rdp-bound-1",
+            RdpInputPayload::MouseButton {
+                button: 0,
+                pressed: true,
+                x: Some(800),
+                y: Some(600),
+            },
+        )
+        .await
+        .expect("点击入队");
+    service
+        .send_input(
+            "rdp-bound-1",
+            RdpInputPayload::Wheel {
+                vertical: true,
+                delta: -120,
+            },
+        )
+        .await
+        .expect("滚轮入队");
+    service
+        .send_input("rdp-bound-1", RdpInputPayload::MouseMove { x: 900, y: 700 })
+        .await
+        .expect("点击后移动");
+    service
+        .send_input("rdp-bound-1", RdpInputPayload::MouseMove { x: 910, y: 710 })
+        .await
+        .expect("点击后第二次移动应合并");
+
+    // 按序出队校验：Move(499,499) → Click(800,600) → Wheel(-120) → Move(910,710)
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseMove { x: 499, y: 499 }))
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseButton {
+            button: 0,
+            pressed: true,
+            x: Some(800),
+            y: Some(600)
+        }))
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::Wheel {
+            vertical: true,
+            delta: -120
+        }))
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseMove { x: 910, y: 710 }))
+    ));
+    assert!(rx.try_recv().is_err(), "合并后队列应已排空");
+
+    // 2. 填满常规上限 RDP_CMD_QUEUE_CAP：再次按下必须被有界拒绝
+    for _ in 0..crate::rdp::RDP_CMD_QUEUE_CAP {
+        service
+            .send_input(
+                "rdp-bound-1",
+                RdpInputPayload::Scancode {
+                    code: 0x1e,
+                    pressed: true,
+                },
+            )
+            .await
+            .expect("未达上限应入队");
+    }
+    let overflow_press = service
+        .send_input(
+            "rdp-bound-1",
+            RdpInputPayload::Scancode {
+                code: 0x1f,
+                pressed: true,
+            },
+        )
+        .await;
+    assert!(overflow_press.is_err(), "队列满后新按键按下必须有界拒绝");
+
+    // 3. 满队时释放事件与 ReleaseAll 绝不能静默丢弃（预留槽位 + 极端过载退化为 ReleaseAll）
+    for _ in 0..crate::rdp::RDP_RELEASE_RESERVE {
+        service
+            .send_input(
+                "rdp-bound-1",
+                RdpInputPayload::Scancode {
+                    code: 0x1e,
+                    pressed: false,
+                },
+            )
+            .await
+            .expect("满队下释放事件应进入预留槽位");
+    }
+    service
+        .send_input(
+            "rdp-bound-1",
+            RdpInputPayload::MouseButton {
+                button: 0,
+                pressed: false,
+                x: None,
+                y: None,
+            },
+        )
+        .await
+        .expect("极端过载释放仍应成功并登记 ReleaseAll 收敛");
+
+    // 4. 满队时 Resync 与 Disconnect 走独立信号位，消费者能真正观测到
+    service
+        .resync("rdp-bound-1")
+        .await
+        .expect("满队时 resync 不应丢弃");
+    assert!(
+        matches!(rx.try_recv(), Ok(crate::rdp::RdpCommand::Resync)),
+        "满队时消费者必须实际收到 Resync"
+    );
+
+    // 排空队列应能看到最后的 ReleaseAll 收敛命令
+    let mut saw_release_all = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if matches!(
+            cmd,
+            crate::rdp::RdpCommand::Input(RdpInputPayload::ReleaseAll)
+        ) {
+            saw_release_all = true;
+        }
+    }
+    assert!(saw_release_all, "极端过载释放必须收敛为 ReleaseAll");
+
+    // 5. Sol R2 Major #2: 溢出登记 ReleaseAll 后腾出槽位再接受新 keydown，ReleaseAll 必须严格先于新 keydown 出队
+    for _ in 0..(crate::rdp::RDP_CMD_QUEUE_CAP + crate::rdp::RDP_RELEASE_RESERVE) {
+        let payload = RdpInputPayload::Scancode {
+            code: 0x1e,
+            pressed: false,
+        };
+        service.send_input("rdp-bound-1", payload).await.unwrap();
+    }
+    // 触发溢出登记 pending_release_all
+    service
+        .send_input(
+            "rdp-bound-1",
+            RdpInputPayload::MouseButton {
+                button: 0,
+                pressed: false,
+                x: None,
+                y: None,
+            },
+        )
+        .await
+        .expect("溢出释放应登记 pending_release_all");
+    // 消费到队列低于 RDP_CMD_QUEUE_CAP，再压入新的 keydown(0x2a)
+    for _ in 0..(crate::rdp::RDP_RELEASE_RESERVE + 2) {
+        assert!(rx.try_recv().is_ok());
+    }
+    service
+        .send_input(
+            "rdp-bound-1",
+            RdpInputPayload::Scancode {
+                code: 0x2a,
+                pressed: true,
+            },
+        )
+        .await
+        .expect("腾出空间后新 keydown 应入队");
+    let mut release_all_pos = None;
+    let mut new_keydown_pos = None;
+    let mut idx = 0usize;
+    while let Ok(cmd) = rx.try_recv() {
+        if matches!(
+            cmd,
+            crate::rdp::RdpCommand::Input(RdpInputPayload::ReleaseAll)
+        ) {
+            release_all_pos = Some(idx);
+        }
+        if matches!(
+            cmd,
+            crate::rdp::RdpCommand::Input(RdpInputPayload::Scancode {
+                code: 0x2a,
+                pressed: true
+            })
+        ) {
+            new_keydown_pos = Some(idx);
+        }
+        idx += 1;
+    }
+    assert!(
+        release_all_pos.is_some()
+            && new_keydown_pos.is_some()
+            && release_all_pos.unwrap() < new_keydown_pos.unwrap(),
+        "补偿 ReleaseAll ({release_all_pos:?}) 必须严格先于后续新 keydown ({new_keydown_pos:?}) 出队"
+    );
+
+    // 6. Sol R3 Major #2: 持续高频 Resync 绝不能饿死主队列或溢出 ReleaseAll
+    for _ in 0..(crate::rdp::RDP_CMD_QUEUE_CAP + crate::rdp::RDP_RELEASE_RESERVE) {
+        service
+            .send_input(
+                "rdp-bound-1",
+                RdpInputPayload::Scancode {
+                    code: 0x1e,
+                    pressed: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    service
+        .send_input("rdp-bound-1", RdpInputPayload::ReleaseAll)
+        .await
+        .unwrap();
+    let mut saw_non_resync = 0usize;
+    let mut saw_release_all_under_storm = false;
+    for _ in 0..800 {
+        service.resync("rdp-bound-1").await.unwrap();
+        match rx.try_recv() {
+            Ok(crate::rdp::RdpCommand::Resync) => {}
+            Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::ReleaseAll)) => {
+                saw_non_resync += 1;
+                saw_release_all_under_storm = true;
+                break;
+            }
+            Ok(_) => saw_non_resync += 1,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_non_resync > 0, "持续 Resync 不得饿死主队列");
+    assert!(
+        saw_release_all_under_storm,
+        "持续 Resync 风暴下溢出 ReleaseAll 必须稳定推进并出队"
+    );
+
+    service
+        .disconnect("rdp-bound-1")
+        .await
+        .expect("队列满载时断开仍应成功");
+    assert!(
+        matches!(rx.try_recv(), Ok(crate::rdp::RdpCommand::Disconnect)),
+        "消费者必须实际收到 Disconnect 指令"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

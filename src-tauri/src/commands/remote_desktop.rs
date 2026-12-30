@@ -143,10 +143,11 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         "vnc:input" => {
             let vnc = state.vnc.clone();
             let session_id = payload["sessionId"].as_str().unwrap_or("");
+            let key_seq = payload.get("keySeq").and_then(Value::as_u64);
             match serde_json::from_value::<crate::vnc::VncInputPayload>(
                 payload.get("input").cloned().unwrap_or(Value::Null),
             ) {
-                Ok(input) => match Box::pin(vnc.send_input(session_id, input)).await {
+                Ok(input) => match Box::pin(vnc.send_input_with_seq(session_id, input, key_seq)).await {
                     Ok(()) => ok(json!(null)),
                     Err(e) => err_msg(e),
                 },

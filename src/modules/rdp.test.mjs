@@ -1110,3 +1110,20 @@ test('RDP 证书浮层点击取消后立即重连:未决 IPC 落地绝不覆盖�
   assert.equal(p.sessionId, sid2);
   session.disposeRdpPane(p);
 });
+
+test('F-004 expandRgb24:复用 scratch 缓冲零新分配且像素字节完全正确', async () => {
+  const { expandRgb24 } = await import('./desktop-pipeline.js');
+  const rgb = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80, 90, 250, 251, 252]);
+  const scratch = new Uint8ClampedArray(64);
+  const out = expandRgb24(rgb, 2, 2, scratch);
+  assert.equal(out.buffer, scratch.buffer, '充足 scratch 时应原地复用同一底层 ArrayBuffer');
+  assert.equal(out.length, 16);
+  assert.deepEqual([...out], [
+    10, 20, 30, 255,
+    40, 50, 60, 255,
+    70, 80, 90, 255,
+    250, 251, 252, 255,
+  ]);
+  const fresh = expandRgb24(rgb, 2, 2);
+  assert.deepEqual([...fresh], [...out], '不传 scratch 时结果应与复用路径一致');
+});

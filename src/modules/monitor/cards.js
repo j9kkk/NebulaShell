@@ -5,7 +5,7 @@ import { escapeHtml as esc } from '../../shared/host-util.js';
 import { icon } from '../../shared/icons.js';
 import { fmtBytes, fmtDrawerPct, fmtLat, fmtSpanShort, fmtTimeHM, latClass, maxOfSeriesValues } from './format.js';
 import { currentMonitorRange, isLiveHost, monitorRangeSpec, seriesForRange, windowMetaText } from './store.js';
-import { L1_CELL_W, L1_H, L1_NET_W, L1_PAD_X, L1_PAD_Y, bindL1WaveHover, buildTimeAlignedSeries, calcNetCeiling, clearL1HoverState, registerL1HoverSnapshot } from './charts.js';
+import { L1_CELL_W, L1_H, L1_NET_W, L1_PAD_X, L1_PAD_Y, bindL1WaveHover, buildTimeAlignedSeries, calcNetCeiling, clearL1HoverState, refreshActiveL1Hover, registerL1HoverSnapshot } from './charts.js';
 import { closeSwitcher, syncRangeButtons } from './l2.js';
 
 function l1GradId(chartId) { return `mon-g-${String(chartId).replace(/[^a-zA-Z0-9_-]/g, '-')}`; }
@@ -51,7 +51,7 @@ function miniWaveCard(h, metricKey, labelText, valHtml) {
   const cls = isNet ? 'is-rx' : metricKey === 'mem' ? 'is-mem' : 'is-cpu';
   const gradColor = isNet ? 'var(--net-rx-color)' : metricKey === 'mem' ? 'var(--mem-color)' : 'var(--accent)';
   const gradId = l1GradId(chartId);
-  const endPt = (res, r, extraCls) => `<circle class="mon-mini-pt ${extraCls}" cx="${res.lastPt ? res.lastPt.x.toFixed(2) : '-10'}" cy="${res.lastPt ? res.lastPt.y.toFixed(2) : '-10'}" r="${r}" visibility="${res.lastPt ? 'visible' : 'hidden'}" />`;
+  const endPt = (res, r, extraCls, slot) => `<circle data-mon-slot="${slot}" class="mon-mini-pt ${extraCls}" cx="${res.lastPt ? res.lastPt.x.toFixed(2) : '-10'}" cy="${res.lastPt ? res.lastPt.y.toFixed(2) : '-10'}" r="${r}" visibility="${res.lastPt ? 'visible' : 'hidden'}" />`;
 
   return `
     <div class="mon-mini-card${isNet ? ' is-net' : ''}" data-l1-chart="${esc(chartId)}" data-mon="open-l2" data-host="${esc(h.hostKey)}">
@@ -67,11 +67,11 @@ function miniWaveCard(h, metricKey, labelText, valHtml) {
               <stop offset="100%" stop-color="${gradColor}" stop-opacity="0.02" />
             </linearGradient>
           </defs>
-          ${l1RailSvg(primary, W, H)}
-          <path fill="url(#${gradId})" d="${primary.dArea}" />
-          <path class="mon-mini-line ${cls}" d="${primary.dLine}" />
-          ${endPt(primary, 2, cls)}
-          ${secondary ? `<path class="mon-mini-line is-tx" d="${secondary.dLine}" />${endPt(secondary, 1.8, 'is-tx')}` : ''}
+          <g data-mon-slot="rail">${l1RailSvg(primary, W, H)}</g>
+          <path data-mon-slot="area" fill="url(#${gradId})" d="${primary.dArea}" />
+          <path data-mon-slot="line" class="mon-mini-line ${cls}" d="${primary.dLine}" />
+          ${endPt(primary, 2, cls, 'end')}
+          ${secondary ? `<path data-mon-slot="tx-line" class="mon-mini-line is-tx" d="${secondary.dLine}" />${endPt(secondary, 1.8, 'is-tx', 'tx-end')}` : ''}
         </svg>
         <div class="mon-mini-crosshair" aria-hidden="true"></div>
         <span class="mon-mini-hdot ${cls}" data-role="hdot-main" data-visible="false" aria-hidden="true"></span>
@@ -81,8 +81,7 @@ function miniWaveCard(h, metricKey, labelText, valHtml) {
     </div>`;
 }
 
-/// L1 卡脚共用时间轴:无点 → 等待采样… + 采样说明;稀疏 → 左「已采 X · HH:mm」。
-function l1CardAxis(series, spec, nowTs) {
+function l1CardAxisParts(series, spec, nowTs) {
   // 与 buildTimeAlignedSeries 同口径:只认窗口内 [now - windowMs, now] 的采样时刻。
   // 环形桶容量可能按桶宽把更早的旧点也留着,不过滤会让轴标的起/终与曲线脱节。
   const windowStart = nowTs - spec.windowMs;
@@ -96,12 +95,18 @@ function l1CardAxis(series, spec, nowTs) {
     endTs = t;
   }
   if (startTs == null) {
-    return `<div class="mon-card-axis"><span class="mon-card-axis-start">等待采样…</span><span class="mon-card-axis-end">${spec.grainLabel}</span></div>`;
+    return { left: '等待采样…', right: spec.grainLabel };
   }
   const spanMs = nowTs - startTs;
   const sparse = spanMs < spec.windowMs * 0.9;
   const left = sparse ? `已采 ${fmtSpanShort(spanMs)} · ${fmtTimeHM(startTs)}` : fmtTimeHM(startTs);
-  return `<div class="mon-card-axis"><span class="mon-card-axis-start">${left}</span><span class="mon-card-axis-end">${fmtTimeHM(endTs)}</span></div>`;
+  return { left, right: fmtTimeHM(endTs) };
+}
+
+/// L1 卡脚共用时间轴:无点 → 等待采样… + 采样说明;稀疏 → 左「已采 X · HH:mm」。
+function l1CardAxis(series, spec, nowTs) {
+  const { left, right } = l1CardAxisParts(series, spec, nowTs);
+  return `<div class="mon-card-axis"><span class="mon-card-axis-start" data-mon-slot="axis-start">${left}</span><span class="mon-card-axis-end" data-mon-slot="axis-end">${right}</span></div>`;
 }
 
 /// 卡片归类:在线 / 非支持 OS(降维 68px)/ 连接中 / 异常断开 / 手动断开。
@@ -140,7 +145,7 @@ function renderOnlineCard(h) {
   const memPctVal = lastVal('mem', m.memPct);
   const diskPct = m.diskPct == null ? null : Math.min(100, Math.max(0, m.diskPct));
   const diskCls = m.diskPct == null ? '' : m.diskPct >= 90 ? 'hot' : m.diskPct >= 70 ? 'warn' : '';
-  const netVal = `<span class="mon-mini-net"><span class="mon-rx">↓</span>${esc(fmtBytes(lastVal('rx', m.rxBps)))}<span class="mon-tx">↑</span>${esc(fmtBytes(lastVal('tx', m.txBps)))}</span>`;
+  const netVal = `<span class="mon-mini-net" data-mon-slot="val"><span class="mon-rx">↓</span><span data-mon-slot="rx">${esc(fmtBytes(lastVal('rx', m.rxBps)))}</span><span class="mon-tx">↑</span><span data-mon-slot="tx">${esc(fmtBytes(lastVal('tx', m.txBps)))}</span></span>`;
   return `
     <div class="mon-host-card" data-kind="online" data-current="${h.isCurrent}" data-host="${esc(h.hostKey)}">
       <button type="button" class="mon-host-hit" data-mon="open-l2" data-host="${esc(h.hostKey)}" aria-label="查看 ${esc(h.name)} 实时指标"></button>
@@ -149,12 +154,12 @@ function renderOnlineCard(h) {
           <span class="dot connected" aria-hidden="true"></span>
           <span class="mon-host-name" title="${esc(h.addr)}">${esc(h.name)}</span>
           ${h.isCurrent ? '<span class="mon-badge-cur">当前</span>' : ''}
-          <span class="mon-host-lat ${latClass(ms)}">${esc(fmtLat(ms))}</span>
+          <span class="mon-host-lat ${latClass(ms)}" data-mon-slot="lat">${esc(fmtLat(ms))}</span>
           ${jumpTermButton(h)}
         </div>
         <div class="mon-wave-grid">
-          ${miniWaveCard(h, 'cpu', 'CPU', `<span class="mon-mini-pct">${esc(fmtDrawerPct(cpuPct))}</span>`)}
-          ${miniWaveCard(h, 'mem', '内存', `<span class="mon-mini-pct">${esc(fmtDrawerPct(memPctVal))}</span>`)}
+          ${miniWaveCard(h, 'cpu', 'CPU', `<span class="mon-mini-pct" data-mon-slot="val">${esc(fmtDrawerPct(cpuPct))}</span>`)}
+          ${miniWaveCard(h, 'mem', '内存', `<span class="mon-mini-pct" data-mon-slot="val">${esc(fmtDrawerPct(memPctVal))}</span>`)}
         </div>
         ${miniWaveCard(h, 'net', '网络', netVal)}
         ${l1CardAxis(series, spec, Date.now())}
@@ -162,14 +167,173 @@ function renderOnlineCard(h) {
           <div class="mon-r4-disk-top">
             <span class="mon-disk-pair">
               <span class="mon-mini-lbl">磁盘 /</span>
-              <span class="mon-disk-pct ${diskCls}">${esc(fmtDrawerPct(m.diskPct))}</span>
+              <span data-mon-slot="disk-pct" class="mon-disk-pct ${diskCls}">${esc(fmtDrawerPct(m.diskPct))}</span>
             </span>
             ${hostRightMeta(h)}
           </div>
-          <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill ${diskCls}" style="width:${diskPct == null ? 0 : diskPct}%"></div></div>
+          <div class="mon-thin-track" aria-hidden="true"><div class="mon-thin-fill ${diskCls}" data-mon-slot="disk-fill" style="width:${diskPct == null ? 0 : diskPct}%"></div></div>
         </div>
       </div>
     </div>`;
+}
+
+function patchSvgEndPt(el, res) {
+  if (!el) return;
+  el.setAttribute('cx', res.lastPt ? res.lastPt.x.toFixed(2) : '-10');
+  el.setAttribute('cy', res.lastPt ? res.lastPt.y.toFixed(2) : '-10');
+  el.setAttribute('visibility', res.lastPt ? 'visible' : 'hidden');
+}
+
+function patchMiniWaveCard(miniEl, h, metricKey, spec, series, now, textOrNet) {
+  if (!miniEl) return false;
+  const isNet = metricKey === 'net';
+  const W = isNet ? L1_NET_W : L1_CELL_W;
+  const H = L1_H;
+  const ceil = isNet ? calcNetCeiling(maxOfSeriesValues(series.rx, series.tx)) : 100;
+  const primary = buildTimeAlignedSeries(h.hist, spec.key, isNet ? 'rx' : metricKey, W, H, L1_PAD_X, L1_PAD_Y, ceil, now);
+  const secondary = isNet ? buildTimeAlignedSeries(h.hist, spec.key, 'tx', W, H, L1_PAD_X, L1_PAD_Y, ceil, now) : null;
+  const chartId = `${h.hostKey}:${metricKey}`;
+  registerL1HoverSnapshot(chartId, {
+    metricKey, W, H,
+    pts: primary.pts.map((p) => ({ x: p.x, y: p.y, v: p.v, ts: p.ts })),
+    txPts: secondary ? secondary.pts.map((p) => ({ x: p.x, y: p.y, v: p.v, ts: p.ts })) : null,
+  });
+
+  if (isNet) {
+    const rxEl = miniEl.querySelector?.('[data-mon-slot="rx"]');
+    const txEl = miniEl.querySelector?.('[data-mon-slot="tx"]');
+    if (!rxEl || !txEl) return false;
+    rxEl.textContent = textOrNet.rx;
+    txEl.textContent = textOrNet.tx;
+  } else {
+    const valEl = miniEl.querySelector?.('[data-mon-slot="val"]');
+    if (!valEl) return false;
+    valEl.textContent = textOrNet;
+  }
+  const wrap = miniEl.querySelector?.('.mon-mini-chart-wrap');
+  if (wrap?.dataset) wrap.dataset.hasData = String(primary.pts.length > 0);
+  const railEl = miniEl.querySelector?.('[data-mon-slot="rail"]');
+  if (railEl) {
+    const nextRail = l1RailSvg(primary, W, H);
+    if (railEl.innerHTML !== nextRail) railEl.innerHTML = nextRail;
+  }
+  const areaEl = miniEl.querySelector?.('[data-mon-slot="area"]');
+  const lineEl = miniEl.querySelector?.('[data-mon-slot="line"]');
+  if (!areaEl || !lineEl) return false;
+  areaEl.setAttribute('d', primary.dArea);
+  lineEl.setAttribute('d', primary.dLine);
+  patchSvgEndPt(miniEl.querySelector?.('[data-mon-slot="end"]'), primary);
+  if (secondary) {
+    const txLine = miniEl.querySelector?.('[data-mon-slot="tx-line"]');
+    if (txLine) txLine.setAttribute('d', secondary.dLine);
+    patchSvgEndPt(miniEl.querySelector?.('[data-mon-slot="tx-end"]'), secondary);
+  }
+  return true;
+}
+
+/// 原地更新单张在线主机卡的实时数值与 SVG 曲线，保留已有 DOM 与正在进行的悬停状态（F-003）。
+function patchOnlineCard(cardEl, h, spec, now) {
+  if (!cardEl || typeof cardEl.querySelector !== 'function') return false;
+  const m = h.metrics || {};
+  const ms = m.latencyMs;
+  const series = seriesForRange(h.hist, spec.key);
+  const lastVal = (key, fallback) => {
+    const arr = Array.isArray(series[key]) ? series[key] : [];
+    const v = arr.length ? arr[arr.length - 1] : null;
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const latEl = cardEl.querySelector('[data-mon-slot="lat"]');
+  if (latEl) {
+    latEl.textContent = fmtLat(ms);
+    latEl.className = `mon-host-lat ${latClass(ms)}`;
+  }
+  const miniByChart = new Map();
+  for (const el of cardEl.querySelectorAll?.('.mon-mini-card') || []) {
+    if (el?.dataset?.l1Chart) miniByChart.set(el.dataset.l1Chart, el);
+  }
+  const cpuCard = miniByChart.get(`${h.hostKey}:cpu`);
+  const memCard = miniByChart.get(`${h.hostKey}:mem`);
+  const netCard = miniByChart.get(`${h.hostKey}:net`);
+  if (!patchMiniWaveCard(cpuCard, h, 'cpu', spec, series, now, fmtDrawerPct(lastVal('cpu', m.cpuPct)))) return false;
+  if (!patchMiniWaveCard(memCard, h, 'mem', spec, series, now, fmtDrawerPct(lastVal('mem', m.memPct)))) return false;
+  if (!patchMiniWaveCard(netCard, h, 'net', spec, series, now, {
+    rx: fmtBytes(lastVal('rx', m.rxBps)),
+    tx: fmtBytes(lastVal('tx', m.txBps)),
+  })) return false;
+
+  const axis = l1CardAxisParts(series, spec, now);
+  const axisStart = cardEl.querySelector('[data-mon-slot="axis-start"]');
+  const axisEnd = cardEl.querySelector('[data-mon-slot="axis-end"]');
+  if (axisStart) axisStart.textContent = axis.left;
+  if (axisEnd) axisEnd.textContent = axis.right;
+
+  const diskPct = m.diskPct == null ? null : Math.min(100, Math.max(0, m.diskPct));
+  const diskCls = m.diskPct == null ? '' : m.diskPct >= 90 ? 'hot' : m.diskPct >= 70 ? 'warn' : '';
+  const diskPctEl = cardEl.querySelector('[data-mon-slot="disk-pct"]');
+  const diskFillEl = cardEl.querySelector('[data-mon-slot="disk-fill"]');
+  if (diskPctEl) {
+    diskPctEl.textContent = fmtDrawerPct(m.diskPct);
+    diskPctEl.className = `mon-disk-pct ${diskCls}`;
+  }
+  if (diskFillEl) {
+    diskFillEl.className = `mon-thin-fill ${diskCls}`;
+    diskFillEl.style.width = `${diskPct == null ? 0 : diskPct}%`;
+  }
+  return true;
+}
+
+function tryPatchL1InPlace(grid, orderedNonManual, foldManual) {
+  if (typeof grid.querySelectorAll !== 'function') return false;
+  const spec = monitorRangeSpec(currentMonitorRange());
+  const now = Date.now();
+  const cardByHost = new Map();
+  const currentOrder = [];
+  // 只收集顶层非手动卡，排除折叠容器内的 .mon-manual-subgrid 子卡
+  const manualSubgrid = grid.querySelector?.('.mon-manual-subgrid') || null;
+  for (const el of grid.querySelectorAll('.mon-host-card[data-host]')) {
+    if (manualSubgrid && typeof manualSubgrid.contains === 'function' && manualSubgrid.contains(el)) continue;
+    if (el?.dataset?.kind === 'manual') continue;
+    if (el?.dataset?.host) {
+      cardByHost.set(el.dataset.host, el);
+      currentOrder.push(el);
+    }
+  }
+  if (!cardByHost.size || currentOrder.length !== orderedNonManual.length) return false;
+  const orderedCards = [];
+  for (const h of orderedNonManual) {
+    const kind = hostKind(h);
+    const cardEl = cardByHost.get(h.hostKey);
+    if (!cardEl || cardEl.dataset?.kind !== kind) return false;
+    if (kind === 'online') {
+      if (!patchOnlineCard(cardEl, h, spec, now)) return false;
+    } else if (kind === 'unsupported') {
+      const latEl = cardEl.querySelector?.('.mon-host-lat');
+      if (latEl) {
+        const ms = h.metrics?.latencyMs;
+        latEl.textContent = fmtLat(ms);
+        latEl.className = `mon-host-lat ${latClass(ms)}`;
+      }
+    }
+    orderedCards.push(cardEl);
+  }
+  // 排序（例如「异常优先」下 CPU 排名变动）改变时原地移动已有卡片 DOM 节点，绝不销毁重建。
+  const orderChanged = orderedCards.some((el, idx) => currentOrder[idx] !== el);
+  if (orderChanged && typeof grid.insertBefore === 'function') {
+    const anchor = foldManual
+      ? (grid.querySelector?.('.mon-manual-group') || null)
+      : (grid.querySelector?.('.mon-host-card[data-kind="manual"]') || null);
+    let cursor = anchor;
+    for (let i = orderedCards.length - 1; i >= 0; i -= 1) {
+      const el = orderedCards[i];
+      if (el !== cursor && el.nextElementSibling !== cursor) {
+        grid.insertBefore(el, cursor);
+      }
+      cursor = el;
+    }
+  }
+  // 新快照已提交，沿用上次指针比例立即同步活动中的 L1 准星/圆点/浮层读数。
+  refreshActiveL1Hover();
+  return true;
 }
 
 /// 非支持 OS / 连接中:~68px 单行提示卡,不画空进度条与空走势线。
@@ -332,13 +496,25 @@ export function renderL1(hosts) {
   // 主动断开的主机不该把总览挤满:有在线主机且 >=2 台时折进底部一行
   const foldManual = !q && online.length > 0 && manualHosts.length >= 2;
   const expanded = !!state.monitorManualExpanded;
-  const nonManualSig = `${currentMonitorRange()}|${state.monitorSort}|${q}|${orderedNonManual.map((h) => `${h.hostKey}:${h.status}:${h.isCurrent}:${h.sessionCount}`).join(',')}`;
+  // 非手动主机集合签名与顺序解耦：「异常优先」下 CPU 排名变化时走原地重排而非整表重建。
+  const nonManualSetSig = `${currentMonitorRange()}|${q}|${orderedNonManual
+    .map((h) => `${h.hostKey}:${hostKind(h)}:${h.isCurrent}:${h.sessionCount}:${h.name}:${h.diagSummary || ''}`)
+    .sort()
+    .join(',')}`;
   const manualSig = manualHosts.map((h) => `${h.hostKey}:${h.status}:${h.diagSummary || ''}`).join(',');
 
-  // 仅切换手动断开折展态时原地 setFoldOpen,保留其余卡片并播放折展动画
+  // 1) 集合与卡片形态未变（含仅排名顺序变化与实时指标/波形推进）：原地 patch + 按需移动节点 + 同步活动浮层。
   const prev = l1FoldCache.get(grid);
+  if (prev && prev.foldManual === foldManual && prev.expanded === expanded
+    && prev.nonManualSetSig === nonManualSetSig && prev.manualSig === manualSig
+    && (orderedNonManual.length > 0 || manualHosts.length > 0)
+    && tryPatchL1InPlace(grid, orderedNonManual, foldManual)) {
+    return;
+  }
+
+  // 2) 仅切换手动断开折展态时原地 setFoldOpen,保留其余卡片并播放折展动画
   if (foldManual && prev && prev.foldManual && prev.expanded !== expanded
-    && prev.nonManualSig === nonManualSig && prev.manualSig === manualSig) {
+    && prev.nonManualSetSig === nonManualSetSig && prev.manualSig === manualSig) {
     const group = grid.querySelector?.('.mon-manual-group');
     const fold = group?.querySelector?.('.mon-manual-fold');
     const toggle = group?.querySelector?.('.mon-manual-toggle');
@@ -382,6 +558,6 @@ export function renderL1(hosts) {
     </div>`;
     return;
   }
-  l1FoldCache.set(grid, { foldManual, expanded, nonManualSig, manualSig });
+  l1FoldCache.set(grid, { foldManual, expanded, nonManualSetSig, manualSig });
   grid.innerHTML = cards.join('');
 }

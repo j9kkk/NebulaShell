@@ -76,11 +76,33 @@ impl SshService {
     ///
     /// 通道读坏/会话关闭时返回 Err,调用方据此重建(下次调用自动重开)。
     pub async fn probe_latency(&self, session_id: &str) -> Result<u64, String> {
+        self.probe_latency_inner(session_id, None).await
+    }
+
+    /// 绑定连接代次 `expected_epoch` 的延迟探测（供监控循环使用）：
+    /// 若会话已断开或同 `session_id` 已重连换代，立即返回 Err，绝不跨代抢占新连接的回显通道。
+    pub async fn probe_latency_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+    ) -> Result<u64, String> {
+        self.probe_latency_inner(session_id, Some(expected_epoch))
+            .await
+    }
+
+    async fn probe_latency_inner(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+    ) -> Result<u64, String> {
         let session = {
             let sessions = self.sessions.lock().await;
             let s = sessions.get(session_id).ok_or("会话不存在或已断开")?;
             if !s.alive.load(Ordering::Relaxed) {
                 return Err("会话不存在或已断开".into());
+            }
+            if expected_epoch.is_some_and(|want| s.epoch != want) {
+                return Err("会话连接已换代，取消延迟探测".into());
             }
             s.clone()
         };

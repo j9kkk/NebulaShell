@@ -25,13 +25,13 @@ pub use protocol::{
     CredFuture, VncAuth, VncSettings,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify};
 use vnc::{VncClient, VncEvent, X11Event};
 
 use crate::config::Store;
@@ -46,26 +46,60 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 帧包节流间隔：约 30fps。
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-/// 增量帧请求间隔：约 30fps 向服务端要脏区。
+/// 增量帧请求基线间隔：活跃期约 30fps 向服务端要脏区。
 const REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 /// 空闲轮询退避档位（毫秒）：连续无帧时 2→8→20→50，有帧/事件/输入立即回到 2。
 const IDLE_BACKOFF_MS: [u64; 4] = [2, 8, 20, 50];
+/// 空闲增量刷新阶梯阈值（距最后一次有效画面变化或输入的时长）与对应刷新间隔：
+/// 500ms 内维持 33ms（~30fps），避免服务端响应 30ms 即把活跃桌面误降为 3fps；
+/// 仅在真正连续静止 0.5s / 2s / 5s 后逐步放缓到 66 / 150 / 350ms（F-004）。
+const IDLE_REFRESH_STAGES: [(Duration, Duration); 3] = [
+    (Duration::from_millis(500), Duration::from_millis(33)),
+    (Duration::from_millis(2000), Duration::from_millis(66)),
+    (Duration::from_millis(5000), Duration::from_millis(150)),
+];
+const IDLE_REFRESH_MAX: Duration = Duration::from_millis(350);
+/// VNC 有界指令队列常规容量上限。
+pub const VNC_CMD_QUEUE_CAP: usize = 256;
+/// VNC 释放事件（按键抬起 / 鼠标松开）额外预留槽位，满队不丢失释放。
+pub const VNC_RELEASE_RESERVE: usize = 64;
 
 /// 会话空闲轮询退避器（纯状态机，便于单测）：
-/// 旧实现空闲时固定 2ms（500 次/秒）忙轮询，改成按连续无帧次数渐进退避。
-#[derive(Debug, Default)]
+/// - 轮询 sleep 间隔按连续无事件次数快速从 2→8→20→50ms 退避，降低空闲 CPU 唤醒；
+/// - 增量刷新间隔按距最后一次真实画面变化/输入的时间决定，保证活跃桌面稳定 30fps。
+#[derive(Debug)]
 pub(crate) struct IdleBackoff {
     step: usize,
+    last_activity: Instant,
+}
+
+impl Default for IdleBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IdleBackoff {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::with_now(Instant::now())
     }
 
-    /// 有帧、有事件或有输入时回到最短间隔。
+    pub(crate) fn with_now(now: Instant) -> Self {
+        Self {
+            step: 0,
+            last_activity: now,
+        }
+    }
+
+    /// 有帧、有事件或有输入时回到最短间隔并刷新最后活跃时间。
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
+        self.record_activity_at(Instant::now());
+    }
+
+    pub(crate) fn record_activity_at(&mut self, now: Instant) {
         self.step = 0;
+        self.last_activity = now;
     }
 
     /// 记录一次无帧轮询，返回本轮应等待的时长；连续空闲逐档拉长并封顶。
@@ -74,14 +108,390 @@ impl IdleBackoff {
         self.step = (self.step + 1).min(IDLE_BACKOFF_MS.len() - 1);
         Duration::from_millis(IDLE_BACKOFF_MS[idx])
     }
+
+    /// 按距最后一次真实活跃的时间计算增量刷新间隔（活跃期 33ms，连续静止 5s 后收敛至 350ms）。
+    pub(crate) fn refresh_interval_at(&self, now: Instant) -> Duration {
+        let idle = now.saturating_duration_since(self.last_activity);
+        for (threshold, interval) in IDLE_REFRESH_STAGES {
+            if idle < threshold {
+                return interval.max(REFRESH_INTERVAL);
+            }
+        }
+        IDLE_REFRESH_MAX.max(REFRESH_INTERVAL)
+    }
+}
+
+/// VNC 极端过载时溢出的去重释放队列上限（覆盖全部物理按键 + 鼠标释放，超限诚实返回 Err 绝不静默吞掉）。
+pub const VNC_OVERFLOW_RELEASE_CAP: usize = 256;
+/// 同会话并发 IPC 按键乱序抵达时的有界保序等待上限：微秒级乱序自动还原原序，异常失踪不无限阻塞。
+const VNC_KEY_SEQ_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn is_vnc_release_input(payload: &VncInputPayload, last_button_mask: u8) -> bool {
+    match payload {
+        VncInputPayload::Key { down: false, .. } => true,
+        // 含全松开 (0) 与多键同按时的部分松开（如 button_mask: 3 → 1）
+        VncInputPayload::Pointer { button_mask, .. } => {
+            *button_mask == 0 || (last_button_mask & !*button_mask) != 0
+        }
+        _ => false,
+    }
+}
+
+struct VncQueueState {
+    items: VecDeque<VncCommand>,
+    resync: bool,
+    last_popped_resync: bool,
+    disconnect: bool,
+    last_button_mask: u8,
+    /// 同会话保序门期望的下一个前端按键线序号（仅用于 `wait_key_seq_turn` 还原跨键乱序，不用于丢弃其它键事件）。
+    next_key_seq: u64,
+    /// 按 keysym 记录已成功入队的最新前端按键线序号：
+    /// 仅当同一 keysym 已有更新序号成功入队（`seq <= last_key_seq[keysym]`）时才视为过时并丢弃；
+    /// 其它键的超时/拒绝绝不会导致本键迟到的 `keyup` 被误丢。
+    last_key_seq: HashMap<u32, u64>,
+    overflow_releases: VecDeque<VncCommand>,
+    rx_closed: bool,
+}
+
+impl Default for VncQueueState {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            resync: false,
+            last_popped_resync: false,
+            disconnect: false,
+            last_button_mask: 0,
+            next_key_seq: 1,
+            last_key_seq: HashMap::new(),
+            overflow_releases: VecDeque::new(),
+            rx_closed: false,
+        }
+    }
+}
+
+impl VncQueueState {
+    /// 主队列腾出预留槽位后，立刻按 FIFO 把溢出释放搬入主队列尾部，
+    /// 确保补偿释放严格先于所有后续接受的新输入出队且绝不饥饿。
+    fn materialize_overflow_releases(&mut self) {
+        while self.items.len() < VNC_CMD_QUEUE_CAP + VNC_RELEASE_RESERVE {
+            let Some(cmd) = self.overflow_releases.pop_front() else {
+                break;
+            };
+            self.items.push_back(cmd);
+        }
+    }
+}
+
+/// VNC 单一保序有界指令队列：
+/// - 合并相邻同按键掩码的 `Pointer` 移动，严格保留按键/点击顺序；
+/// - `Resync` 与 `Disconnect` 使用独立合并信号位，满队永不丢失；
+/// - 按键释放与鼠标全松开/部分松开（如 3→1）均享有预留槽位，极端过载进入有序溢出释放队列并在腾槽时先于新输入落队，超限诚实报错绝不静默丢失。
+pub(crate) struct VncCommandQueue {
+    state: StdMutex<VncQueueState>,
+    notify: Notify,
+    seq_notify: Notify,
+}
+
+pub(crate) struct VncCommandReceiver {
+    queue: Arc<VncCommandQueue>,
+}
+
+impl Drop for VncCommandReceiver {
+    fn drop(&mut self) {
+        let mut st = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.rx_closed = true;
+        drop(st);
+        self.queue.seq_notify.notify_waiters();
+    }
+}
+
+impl VncCommandQueue {
+    pub(crate) fn new_pair() -> (Arc<Self>, VncCommandReceiver) {
+        let queue = Arc::new(Self {
+            state: StdMutex::new(VncQueueState::default()),
+            notify: Notify::new(),
+            seq_notify: Notify::new(),
+        });
+        let rx = VncCommandReceiver {
+            queue: queue.clone(),
+        };
+        (queue, rx)
+    }
+
+    /// 并发 IPC 乱序保序门：若 `seq > next_key_seq`，短暂等待前序事件落地（最长 50ms），
+    /// 让同一会话的物理击键、Ctrl+V 粘贴补发和 ⌘+C 快捷键即使在 Tauri 并发任务间乱序抵达也能严格按序入队。
+    pub(crate) async fn wait_key_seq_turn(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.rx_closed || st.disconnect || seq <= st.next_key_seq {
+                return;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + VNC_KEY_SEQ_WAIT_TIMEOUT;
+        loop {
+            let notified = self.seq_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.rx_closed || st.disconnect || seq <= st.next_key_seq {
+                    return;
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let remain = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remain, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn push_input(
+        &self,
+        session_id: &str,
+        payload: VncInputPayload,
+        key_seq: Option<u64>,
+    ) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.rx_closed {
+            return Err(format!("VNC 会话已断开: {session_id}"));
+        }
+        // 1) 同会话保序门推进：`next_key_seq` 仅用于唤醒等待更晚序号的并发 IPC，不跨键丢弃任何事件；
+        // 2) 同键过时保护：仅比较**同一 keysym**已成功入队的 `last_key_seq[keysym]`，
+        //    确保已释放键的迟到旧 keydown 被丢弃，同时其它键超时/满队绝不误丢本键迟到的 keyup。
+        let mut seq_advanced = false;
+        let incoming_key_seq = match (&payload, key_seq) {
+            (VncInputPayload::Key { keysym, .. }, Some(seq)) if seq > 0 => {
+                if seq >= st.next_key_seq {
+                    st.next_key_seq = seq.saturating_add(1);
+                    seq_advanced = true;
+                }
+                let prev_for_key = st.last_key_seq.get(keysym).copied().unwrap_or(0);
+                if seq <= prev_for_key {
+                    drop(st);
+                    if seq_advanced {
+                        self.seq_notify.notify_waiters();
+                    }
+                    return Ok(());
+                }
+                Some((*keysym, seq))
+            }
+            _ => None,
+        };
+        let finish = |notify_seq: bool, res: Result<(), String>| {
+            if notify_seq {
+                self.seq_notify.notify_waiters();
+            }
+            res
+        };
+        st.materialize_overflow_releases();
+        // 逻辑队尾（优先 overflow_releases 尾部，否则主队列尾部）若是同按键掩码的 Pointer，
+        // 直接原地更新坐标：不跨任何状态屏障、不覆盖不同掩码，也不因溢出队尾为非零掩码而误拒同掩码移动。
+        if let VncInputPayload::Pointer { x, y, button_mask } = payload {
+            let logical_tail = if !st.overflow_releases.is_empty() {
+                st.overflow_releases.back_mut()
+            } else {
+                st.items.back_mut()
+            };
+            if let Some(VncCommand::Input(VncInputPayload::Pointer {
+                x: px,
+                y: py,
+                button_mask: pm,
+            })) = logical_tail
+            {
+                if *pm == button_mask {
+                    *px = x;
+                    *py = y;
+                    st.last_button_mask = button_mask;
+                    drop(st);
+                    self.notify.notify_one();
+                    return finish(seq_advanced, Ok(()));
+                }
+            }
+        }
+        if is_vnc_release_input(&payload, st.last_button_mask) {
+            if st.overflow_releases.is_empty()
+                && st.items.len() < VNC_CMD_QUEUE_CAP + VNC_RELEASE_RESERVE
+            {
+                if let VncInputPayload::Pointer { button_mask, .. } = payload {
+                    st.last_button_mask = button_mask;
+                }
+                st.items.push_back(VncCommand::Input(payload));
+            } else {
+                match payload {
+                    VncInputPayload::Key { keysym, .. } => {
+                        let dup = st.overflow_releases.iter().any(|c| {
+                            matches!(
+                                c,
+                                VncCommand::Input(VncInputPayload::Key {
+                                    keysym: k,
+                                    down: false
+                                }) if *k == keysym
+                            )
+                        });
+                        if !dup {
+                            if st.overflow_releases.len() >= VNC_OVERFLOW_RELEASE_CAP {
+                                drop(st);
+                                return finish(
+                                    seq_advanced,
+                                    Err(format!("VNC 释放队列繁忙: {session_id}")),
+                                );
+                            }
+                            st.overflow_releases
+                                .push_back(VncCommand::Input(VncInputPayload::Key {
+                                    keysym,
+                                    down: false,
+                                }));
+                        }
+                    }
+                    VncInputPayload::Pointer { x, y, button_mask } => {
+                        // 仅当溢出尾部 Pointer 与本次按键掩码完全相同时原地合并坐标；
+                        // 掩码变化（如 3 → 1 → 2）必须保留独立过渡事件，绝不覆盖吞掉中间释放。
+                        let merged = if let Some(VncCommand::Input(VncInputPayload::Pointer {
+                            x: px,
+                            y: py,
+                            button_mask: pm,
+                        })) = st.overflow_releases.back_mut()
+                        {
+                            if *pm == button_mask {
+                                *px = x;
+                                *py = y;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !merged {
+                            if st.overflow_releases.len() >= VNC_OVERFLOW_RELEASE_CAP {
+                                drop(st);
+                                return finish(
+                                    seq_advanced,
+                                    Err(format!("VNC 释放队列繁忙: {session_id}")),
+                                );
+                            }
+                            st.overflow_releases.push_back(VncCommand::Input(
+                                VncInputPayload::Pointer { x, y, button_mask },
+                            ));
+                        }
+                        st.last_button_mask = button_mask;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((keysym, seq)) = incoming_key_seq {
+                st.last_key_seq.insert(keysym, seq);
+            }
+            drop(st);
+            self.notify.notify_one();
+            return finish(seq_advanced, Ok(()));
+        }
+        if !st.overflow_releases.is_empty() || st.items.len() >= VNC_CMD_QUEUE_CAP {
+            drop(st);
+            return finish(seq_advanced, Err(format!("VNC 输入队列繁忙: {session_id}")));
+        }
+        if let VncInputPayload::Pointer { button_mask, .. } = payload {
+            st.last_button_mask = button_mask;
+        }
+        if let Some((keysym, seq)) = incoming_key_seq {
+            st.last_key_seq.insert(keysym, seq);
+        }
+        st.items.push_back(VncCommand::Input(payload));
+        drop(st);
+        self.notify.notify_one();
+        finish(seq_advanced, Ok(()))
+    }
+
+    pub(crate) fn request_resync(&self, session_id: &str) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.rx_closed {
+            return Err(format!("VNC 会话已断开: {session_id}"));
+        }
+        st.resync = true;
+        drop(st);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn request_disconnect(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.disconnect = true;
+        drop(st);
+        self.notify.notify_one();
+        self.seq_notify.notify_waiters();
+    }
+
+    fn pop_next(&self) -> Option<VncCommand> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.disconnect {
+            st.disconnect = false;
+            return Some(VncCommand::Disconnect);
+        }
+        let has_work = !st.items.is_empty() || !st.overflow_releases.is_empty();
+        // 连续高频 Resync 与输入/溢出释放交替公平出队，绝不饿死主队列或补偿释放。
+        if st.resync && (!st.last_popped_resync || !has_work) {
+            st.resync = false;
+            st.last_popped_resync = true;
+            return Some(VncCommand::Resync);
+        }
+        st.last_popped_resync = false;
+        if let Some(cmd) = st.items.pop_front() {
+            st.materialize_overflow_releases();
+            return Some(cmd);
+        }
+        if let Some(cmd) = st.overflow_releases.pop_front() {
+            return Some(cmd);
+        }
+        if st.resync {
+            st.resync = false;
+            st.last_popped_resync = true;
+            return Some(VncCommand::Resync);
+        }
+        None
+    }
+}
+
+impl VncCommandReceiver {
+    pub(crate) async fn recv(&self) -> Option<VncCommand> {
+        loop {
+            let notified = self.queue.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(cmd) = self.queue.pop_next() {
+                return Some(cmd);
+            }
+            if Arc::strong_count(&self.queue) == 1 {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<VncCommand, mpsc::error::TryRecvError> {
+        if let Some(cmd) = self.queue.pop_next() {
+            return Ok(cmd);
+        }
+        if Arc::strong_count(&self.queue) == 1 {
+            return Err(mpsc::error::TryRecvError::Disconnected);
+        }
+        Err(mpsc::error::TryRecvError::Empty)
+    }
 }
 
 /// 会话事件发射器：`(事件名, 载荷)`。生产环境映射到 `events::emit_evt`，测试收集到内存。
 pub type VncEmitter = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
-/// VNC 会话表里的一项：输入命令队列 + 只读标记 + 代次。
+/// VNC 会话表里的一项：有界保序队列 + 独立断开信号 + 只读标记 + 代次。
 struct VncSession {
-    tx: mpsc::UnboundedSender<VncCommand>,
+    queue: Arc<VncCommandQueue>,
+    disconnect_tx: watch::Sender<bool>,
     view_only: bool,
     epoch: u64,
 }
@@ -225,17 +635,25 @@ impl VncService {
     /// 单测钩子：不跑真实 RFB 握手，直接在会话表登记一条「已连接」会话。
     /// 供升级守卫 / 退出清理这类跨模块回归验证 active_sessions 与 disconnect_all。
     #[cfg(test)]
-    pub(crate) async fn install_test_session(
+    pub(crate) async fn install_test_session(&self, session_id: &str) -> VncCommandReceiver {
+        let (rx, _disconnect_rx) = self.install_test_session_with_disconnect(session_id).await;
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn install_test_session_with_disconnect(
         &self,
         session_id: &str,
-    ) -> mpsc::UnboundedReceiver<VncCommand> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> (VncCommandReceiver, watch::Receiver<bool>) {
+        let (queue, rx) = VncCommandQueue::new_pair();
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
         let mut sessions = self.sessions.lock().await;
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         let replaced = sessions.insert(
             session_id.to_string(),
             VncSession {
-                tx,
+                queue,
+                disconnect_tx,
                 view_only: false,
                 epoch,
             },
@@ -243,7 +661,7 @@ impl VncService {
         if replaced.is_none() {
             self.active.fetch_add(1, Ordering::Relaxed);
         }
-        rx
+        (rx, disconnect_rx)
     }
 
     pub async fn session_ids(&self) -> Vec<String> {
@@ -272,29 +690,40 @@ impl VncService {
 
     /// 分发前端输入；只读模式下丢弃 pointer/key，剪贴板开关关闭时丢弃 clipboard。
     pub async fn send_input(&self, session_id: &str, input: VncInputPayload) -> Result<(), String> {
-        let sessions = self.sessions.lock().await;
-        let Some(session) = sessions.get(session_id) else {
-            return Err(format!("VNC 会话不存在: {session_id}"));
-        };
-        if session.view_only && input.is_pointer_or_key() {
-            return Ok(());
-        }
-        session
-            .tx
-            .send(VncCommand::Input(input))
-            .map_err(|_| format!("VNC 会话已断开: {session_id}"))
+        self.send_input_with_seq(session_id, input, None).await
     }
 
-    /// 请求立即重推一帧整桌面（前端帧队列溢流恢复用）。
+    /// 带可选单调按键序号的输入分发：
+    /// 先释放会话表锁，再通过有界保序门还原 Tauri 并发 IPC 乱序抵达的同会话按键事件，防止吞键或卡键。
+    pub async fn send_input_with_seq(
+        &self,
+        session_id: &str,
+        input: VncInputPayload,
+        key_seq: Option<u64>,
+    ) -> Result<(), String> {
+        let (queue, view_only) = {
+            let sessions = self.sessions.lock().await;
+            let Some(session) = sessions.get(session_id) else {
+                return Err(format!("VNC 会话不存在: {session_id}"));
+            };
+            (session.queue.clone(), session.view_only)
+        };
+        if view_only && input.is_pointer_or_key() {
+            return Ok(());
+        }
+        if let (VncInputPayload::Key { .. }, Some(seq)) = (&input, key_seq) {
+            queue.wait_key_seq_turn(seq).await;
+        }
+        queue.push_input(session_id, input, key_seq)
+    }
+
+    /// 请求立即重推一帧整桌面（前端帧队列溢流恢复用）；独立合并信号位，满队不丢失。
     pub async fn resync(&self, session_id: &str) -> Result<(), String> {
         let sessions = self.sessions.lock().await;
         let Some(session) = sessions.get(session_id) else {
             return Err(format!("VNC 会话不存在: {session_id}"));
         };
-        session
-            .tx
-            .send(VncCommand::Resync)
-            .map_err(|_| format!("VNC 会话已断开: {session_id}"))
+        session.queue.request_resync(session_id)
     }
 
     pub async fn disconnect(&self, session_id: &str) -> Result<(), String> {
@@ -302,26 +731,40 @@ impl VncService {
         let Some(session) = sessions.get(session_id) else {
             return Err(format!("VNC 会话不存在: {session_id}"));
         };
-        // 会话从表里移除与 disconnected 事件由帧泵任务统一收尾，
-        // 这样同 sessionId 重连接管（epoch 变化）时不会误报旧会话断开。
-        let _ = session.tx.send(VncCommand::Disconnect);
+        // 同步置位断开信号 + 置位队列断开标志，确保满载队列与阻塞发送下均能即时断开。
+        let _ = session.disconnect_tx.send(true);
+        session.queue.request_disconnect();
         Ok(())
     }
 
     pub async fn disconnect_all(&self) {
         let sessions = self.sessions.lock().await;
         for session in sessions.values() {
-            let _ = session.tx.send(VncCommand::Disconnect);
+            let _ = session.disconnect_tx.send(true);
+            session.queue.request_disconnect();
         }
     }
 }
 
-/// 会话主循环：轮询 VncEvent、合帧推送、节流请求增量、处理命令通道。
+/// 等待外部断开信号变为 true（或发送端因会话替换被回收）。
+pub(crate) async fn wait_vnc_disconnect(disconnect_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *disconnect_rx.borrow() {
+            return;
+        }
+        if disconnect_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 会话主循环：轮询 VncEvent、合帧推送、按空闲时长节流请求增量、处理命令通道。
 async fn run_session(
     client: &VncClient,
     ctx: &mut SessionCtx,
     pending_events: &mut Vec<VncEvent>,
-    cmd_rx: &mut mpsc::UnboundedReceiver<VncCommand>,
+    cmd_rx: &mut VncCommandReceiver,
+    disconnect_rx: &mut watch::Receiver<bool>,
 ) -> Result<String, String> {
     let mut need_full = false;
     for event in pending_events.drain(..) {
@@ -335,10 +778,14 @@ async fn run_session(
             .await
             .map_err(map_vnc_error)?;
     }
-    let mut last_refresh = Instant::now();
-    let mut backoff = IdleBackoff::new();
+    let now = Instant::now();
+    let mut backoff = IdleBackoff::with_now(now);
+    let mut next_refresh_at = now + backoff.refresh_interval_at(now);
 
     loop {
+        if *disconnect_rx.borrow() {
+            return Ok("已手动断开".to_string());
+        }
         let mut had_event = false;
         loop {
             match client.poll_event().await {
@@ -349,7 +796,9 @@ async fn run_session(
                             .input(X11Event::FullRefresh)
                             .await
                             .map_err(map_vnc_error)?;
-                        last_refresh = Instant::now();
+                        let t = Instant::now();
+                        backoff.record_activity_at(t);
+                        next_refresh_at = t + backoff.refresh_interval_at(t);
                     }
                 }
                 Ok(None) => break,
@@ -357,20 +806,36 @@ async fn run_session(
             }
         }
         let flushed = ctx.flush_frames();
-        if last_refresh.elapsed() >= REFRESH_INTERVAL {
+        let now = Instant::now();
+        if had_event || flushed {
+            backoff.record_activity_at(now);
+            let active_deadline = now + REFRESH_INTERVAL;
+            if next_refresh_at > active_deadline {
+                next_refresh_at = active_deadline;
+            }
+        }
+        if now >= next_refresh_at {
             client
                 .input(X11Event::Refresh)
                 .await
                 .map_err(map_vnc_error)?;
-            last_refresh = Instant::now();
+            let after = Instant::now();
+            next_refresh_at = after + backoff.refresh_interval_at(after);
         }
 
         if had_event || flushed {
-            // 有帧或有事件：保持 2ms 高响应节奏，并重置退避档位。
-            backoff.reset();
+            // 有帧或有事件：保持高响应节奏，先顺手消费一条待发指令。
             match cmd_rx.try_recv() {
                 Ok(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
-                Ok(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
+                Ok(VncCommand::Input(payload)) => {
+                    let t = Instant::now();
+                    backoff.record_activity_at(t);
+                    let active_deadline = t + REFRESH_INTERVAL;
+                    if next_refresh_at > active_deadline {
+                        next_refresh_at = active_deadline;
+                    }
+                    apply_input(client, ctx, payload).await?;
+                }
                 Ok(VncCommand::Resync) => {
                     ctx.fb.clear_dirty();
                     ctx.send_full();
@@ -380,11 +845,22 @@ async fn run_session(
             }
             tokio::task::yield_now().await;
         } else {
-            // 空闲：按连续无帧次数渐进退避，输入/断连事件仍即时唤醒。
-            let delay = backoff.next_delay();
+            // 空闲：轮询 sleep 快速退避降 CPU，同时严格不越过下一次刷新截止时刻；输入/断连即时唤醒。
+            let poll_delay = backoff.next_delay();
+            let until_refresh = next_refresh_at.saturating_duration_since(Instant::now());
+            let sleep_for = poll_delay.min(until_refresh);
             tokio::select! {
+                biased;
+                _ = wait_vnc_disconnect(disconnect_rx) => {
+                    return Ok("已手动断开".to_string());
+                }
                 cmd = cmd_rx.recv() => {
-                    backoff.reset();
+                    let t = Instant::now();
+                    backoff.record_activity_at(t);
+                    let active_deadline = t + REFRESH_INTERVAL;
+                    if next_refresh_at > active_deadline {
+                        next_refresh_at = active_deadline;
+                    }
                     match cmd {
                         Some(VncCommand::Disconnect) => return Ok("已手动断开".to_string()),
                         Some(VncCommand::Input(payload)) => apply_input(client, ctx, payload).await?,
@@ -395,7 +871,7 @@ async fn run_session(
                         None => return Ok("会话已关闭".to_string()),
                     }
                 }
-                _ = tokio::time::sleep(delay) => {}
+                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
     }

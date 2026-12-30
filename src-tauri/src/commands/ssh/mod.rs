@@ -75,6 +75,15 @@ struct SessionIdRequest {
     session_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorFocusRequest {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    active_session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    drawer_open: bool,
+}
+
 /// 转发规则保存/启动请求：要求顶层为 JSON 对象，原样保留全部键值（含显式 `null` 与历史非布尔 `autoStart`）。
 #[derive(Debug, Deserialize)]
 struct ForwardRuleRequest(serde_json::Map<String, Value>);
@@ -230,6 +239,16 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Ok(ms) => ok(json!({ "sessionId": req.session_id, "latencyMs": ms })),
                 Err(e) => err_msg(e),
             }
+        }
+        "ssh:monitorFocus" => {
+            let req: MonitorFocusRequest = match parse_payload(payload) {
+                Ok(req) => req,
+                Err(e) => return err_msg(e),
+            };
+            state
+                .ssh
+                .set_monitor_focus(req.active_session_id, req.drawer_open);
+            ok(json!(null))
         }
         "forwards:list" => ok(state.store.list_forwards()),
         "forwards:save" => {

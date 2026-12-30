@@ -223,6 +223,15 @@ impl Drop for SetupHandles {
     }
 }
 
+/// 前端监控焦点状态：记录当前活动终端会话与右侧监控抽屉显隐，供后端监控循环按可见性分级调频。
+/// `configured == false` 表示尚未收到前端焦点同步（含纯后端集成测试与旧前端），维持活动态 3s 默认语义。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MonitorFocus {
+    pub active_session_id: Option<String>,
+    pub drawer_open: bool,
+    pub configured: bool,
+}
+
 pub struct SshService {
     /// 值为 Arc<Session>:write/resize/exec 等热路径只从表里克隆句柄副本即放锁,
     /// 数据泵持有同代 Arc 做存活判断,均不长期占用这张表。
@@ -258,6 +267,9 @@ pub struct SshService {
     /// 主文档绑定:已验签 AI 建连的弱引用登记(视图实例 + 代次),供文档租约
     /// 失效回调同步撤销在途令牌 / 已发布会话(强关 TCP),不依赖异步锁。
     pub(in crate::ssh) page_bindings: std::sync::Mutex<page::PageRegistry>,
+    /// 前端监控可见性焦点与唤醒通知（分级调频与切标签即时补采）。
+    monitor_focus: std::sync::Mutex<MonitorFocus>,
+    monitor_focus_notify: Arc<tokio::sync::Notify>,
     /// 建连总预算(毫秒)。生产固定 [`CONNECT_BUDGET`];单测可调小以便观察超时收口。
     connect_budget_ms: AtomicU64,
     /// 开通道确认总超时(毫秒)。生产固定 [`OPEN_CHANNEL_TIMEOUT`];单测可调小观察强关。
@@ -275,6 +287,8 @@ impl SshService {
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
             latency_probes: std::sync::Mutex::new(HashMap::new()),
             page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
+            monitor_focus: std::sync::Mutex::new(MonitorFocus::default()),
+            monitor_focus_notify: Arc::new(tokio::sync::Notify::new()),
             connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
             open_channel_timeout_ms: AtomicU64::new(OPEN_CHANNEL_TIMEOUT.as_millis() as u64),
             store,
@@ -290,6 +304,8 @@ impl SshService {
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
             latency_probes: std::sync::Mutex::new(HashMap::new()),
             page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
+            monitor_focus: std::sync::Mutex::new(MonitorFocus::default()),
+            monitor_focus_notify: Arc::new(tokio::sync::Notify::new()),
             connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
             open_channel_timeout_ms: AtomicU64::new(OPEN_CHANNEL_TIMEOUT.as_millis() as u64),
             store: self.store.clone(),
@@ -377,6 +393,41 @@ impl SshService {
     pub(crate) fn set_open_channel_timeout_for_test(&self, timeout: std::time::Duration) {
         self.open_channel_timeout_ms
             .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn set_monitor_focus(&self, active_session_id: Option<String>, drawer_open: bool) {
+        let active_session_id = active_session_id.filter(|s| !s.trim().is_empty());
+        let changed = {
+            let mut focus = self
+                .monitor_focus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next = MonitorFocus {
+                active_session_id,
+                drawer_open,
+                configured: true,
+            };
+            if *focus == next {
+                false
+            } else {
+                *focus = next;
+                true
+            }
+        };
+        if changed {
+            self.monitor_focus_notify.notify_waiters();
+        }
+    }
+
+    pub fn monitor_focus(&self) -> MonitorFocus {
+        self.monitor_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn monitor_focus_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.monitor_focus_notify)
     }
 
     pub async fn session_host_id(&self, session_id: &str) -> Option<String> {

@@ -642,7 +642,97 @@ fn build_metrics_payload(
     payload
 }
 
-// 监控任务管理(随连接启停,3s 采样)
+/// 监控分级采样周期（秒）：
+/// - 活动会话（或未收到前端焦点同步）：POSIX 3s / Windows 12s（避免每 3s 冷启 PowerShell）；
+/// - 监控抽屉打开的后台会话：POSIX 10s / Windows 15s；
+/// - 监控抽屉关闭的后台会话：30s（可通过 `NEBULA_MONITOR_BG_INTERVAL_SECS` 覆盖，设为 3 可回退旧行为）。
+const MONITOR_ACTIVE_INTERVAL_SECS: u64 = 3;
+const MONITOR_DRAWER_BG_INTERVAL_SECS: u64 = 10;
+const MONITOR_HIDDEN_BG_INTERVAL_SECS: u64 = 30;
+const MONITOR_WIN_ACTIVE_INTERVAL_SECS: u64 = 12;
+const MONITOR_WIN_DRAWER_BG_INTERVAL_SECS: u64 = 15;
+const MONITOR_POSIX_TIMEOUT_SECS: u64 = 6;
+const MONITOR_WIN_TIMEOUT_SECS: u64 = 10;
+
+fn monitor_bg_override_secs() -> Option<u64> {
+    std::env::var("NEBULA_MONITOR_BG_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 300))
+}
+
+/// 按前端焦点与目标操作系统计算当前轮的 `(采样间隔, 单次探测超时)`。
+pub(crate) fn monitor_schedule_for(
+    focus: &ssh::MonitorFocus,
+    session_id: &str,
+    use_win_probe: bool,
+    bg_override_secs: Option<u64>,
+) -> (std::time::Duration, std::time::Duration) {
+    let timeout = std::time::Duration::from_secs(if use_win_probe {
+        MONITOR_WIN_TIMEOUT_SECS
+    } else {
+        MONITOR_POSIX_TIMEOUT_SECS
+    });
+    let is_active = !focus.configured || focus.active_session_id.as_deref() == Some(session_id);
+    let secs = if is_active {
+        if use_win_probe {
+            MONITOR_WIN_ACTIVE_INTERVAL_SECS
+        } else {
+            MONITOR_ACTIVE_INTERVAL_SECS
+        }
+    } else if focus.drawer_open {
+        let base = if use_win_probe {
+            MONITOR_WIN_DRAWER_BG_INTERVAL_SECS
+        } else {
+            MONITOR_DRAWER_BG_INTERVAL_SECS
+        };
+        bg_override_secs.map(|v| v.min(base)).unwrap_or(base)
+    } else {
+        bg_override_secs.unwrap_or(MONITOR_HIDDEN_BG_INTERVAL_SECS)
+    };
+    (std::time::Duration::from_secs(secs), timeout)
+}
+
+/// 等待直到本轮采样到期；若期间用户切换活动标签或展开监控抽屉导致本会话目标间隔缩短且已到期，
+/// 或本会话刚从后台晋升为当前活动焦点（且距上次采样 >= 1s），立即结束等待补采一帧（Windows 亦无需再等 12s）。
+async fn wait_next_monitor_tick(
+    ssh: &ssh::SshService,
+    session_id: &str,
+    use_win_probe: bool,
+    last_probe: std::time::Instant,
+    was_active: &mut bool,
+) -> std::time::Duration {
+    let notify = ssh.monitor_focus_notify();
+    loop {
+        let focus = ssh.monitor_focus();
+        let is_active =
+            !focus.configured || focus.active_session_id.as_deref() == Some(session_id);
+        let promoted_to_active = !*was_active && is_active;
+        *was_active = is_active;
+        let (interval, timeout) =
+            monitor_schedule_for(&focus, session_id, use_win_probe, monitor_bg_override_secs());
+        let elapsed = last_probe.elapsed();
+        if elapsed >= interval
+            || (promoted_to_active && elapsed >= std::time::Duration::from_secs(1))
+        {
+            return timeout;
+        }
+        let remain = interval - elapsed;
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // 注册后再核一次焦点，防止通知落在取焦点与 enable 之间丢失。
+        if ssh.monitor_focus() != focus {
+            continue;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(remain) => return timeout,
+            _ = notified => {}
+        }
+    }
+}
+
+// 监控任务管理(随连接启停,按焦点/抽屉显隐分级调频)
 impl AppState {
     pub fn start_monitor<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, session_id: &str)
     where
@@ -677,24 +767,28 @@ impl AppState {
             // 速率差分的真实窗口:上次探针执行 → 本次探针执行(sleep/ping/exec 全在其中)。
             // 按固定 3.0s 算会在高 RTT 链路上把网速/磁盘速率系统性高估,这里按实测计时。
             let mut last_probe = std::time::Instant::now();
+            let mut was_active = {
+                let f = ssh.monitor_focus();
+                !f.configured || f.active_session_id.as_deref() == Some(sid.as_str())
+            };
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let probe_timeout =
+                    wait_next_monitor_tick(&ssh, &sid, use_win_probe, last_probe, &mut was_active)
+                        .await;
                 if !monitor_epoch_alive(&ssh, &sid, session_epoch).await {
                     break;
                 }
                 // 连接延迟:常驻回显通道上的一次往返 —— 与用户敲命令感知到的
-                // 网络延迟同量级。不能用 exec 计时:每条 exec 都要"开通道 + 等
-                // exec 确认"两次往返,量出来正好是真实延迟的两倍。
-                // 探测失败(通道僵死/连接抖动)只代表这一轮没测到:保持上一轮读数、
-                // 循环继续 —— 延迟探测失败不该拆掉整个监控。
-                // probe_latency 自带单轮超时(AI_LINK_LATENCY_TIMEOUT),这里不再套
-                // 外层 timeout:取消已开的回显通道会泄漏服务端的 session 名额。
-                let latency_ms = ssh.probe_latency(&sid).await.ok();
+                // 网络延迟同量级。按 session_epoch 绑定代次，防止重连换代窗口误触新代际 ping 通道。
+                let latency_ms = match session_epoch {
+                    Some(epoch) => ssh.probe_latency_for_epoch(&sid, epoch).await.ok(),
+                    None => ssh.probe_latency(&sid).await.ok(),
+                };
                 if let Some(ms) = latency_ms {
                     last_latency = Some(ms);
                 }
                 let latency_ms = latency_ms.or(last_latency);
-                let interval_sec = last_probe.elapsed().as_secs_f64().clamp(1.0, 60.0);
+                let interval_sec = last_probe.elapsed().as_secs_f64().clamp(1.0, 120.0);
                 let probe_cmd = if use_win_probe {
                     monitor::WIN_PROBE
                 } else {
@@ -702,18 +796,10 @@ impl AppState {
                 };
                 let r = match match session_epoch {
                     Some(epoch) => {
-                        ssh.exec_timeout_for_epoch(
-                            &sid,
-                            epoch,
-                            probe_cmd,
-                            std::time::Duration::from_secs(6),
-                        )
-                        .await
-                    }
-                    None => {
-                        ssh.exec_timeout(&sid, probe_cmd, std::time::Duration::from_secs(6))
+                        ssh.exec_timeout_for_epoch(&sid, epoch, probe_cmd, probe_timeout)
                             .await
                     }
+                    None => ssh.exec_timeout(&sid, probe_cmd, probe_timeout).await,
                 } {
                     Ok((_, out)) => out,
                     _ => break,
@@ -721,24 +807,16 @@ impl AppState {
                 last_probe = std::time::Instant::now();
                 let mut parsed = monitor::parse_proc(&r, prev.as_ref(), interval_sec);
                 if parsed["supported"] == json!(false) && !use_win_probe {
-                    // POSIX 探针未识别出 Linux/Darwin，尝试 Windows PowerShell CIM 探针
+                    // POSIX 探针未识别出 Linux/Darwin，尝试 Windows PowerShell CIM 探针（放宽超时）
+                    let win_timeout = std::time::Duration::from_secs(MONITOR_WIN_TIMEOUT_SECS);
                     let win_res = match session_epoch {
                         Some(epoch) => {
-                            ssh.exec_timeout_for_epoch(
-                                &sid,
-                                epoch,
-                                monitor::WIN_PROBE,
-                                std::time::Duration::from_secs(6),
-                            )
-                            .await
+                            ssh.exec_timeout_for_epoch(&sid, epoch, monitor::WIN_PROBE, win_timeout)
+                                .await
                         }
                         None => {
-                            ssh.exec_timeout(
-                                &sid,
-                                monitor::WIN_PROBE,
-                                std::time::Duration::from_secs(6),
-                            )
-                            .await
+                            ssh.exec_timeout(&sid, monitor::WIN_PROBE, win_timeout)
+                                .await
                         }
                     };
                     if let Ok((_, win_out)) = win_res {
@@ -838,5 +916,58 @@ mod monitor_payload_tests {
         let untagged = build_metrics_payload("s1", &supported, None, None, None);
         assert!(untagged.get("epoch").is_none());
         assert!(untagged.get("connectionEpoch").is_none());
+    }
+
+    #[test]
+    fn monitor_schedule_scales_by_focus_drawer_and_os() {
+        use super::{monitor_schedule_for, ssh::MonitorFocus};
+        use std::time::Duration;
+
+        // 未收到前端焦点同步前保持默认 3s 活动语义（兼容纯后端测试与旧前端）
+        let unconfigured = MonitorFocus::default();
+        assert_eq!(
+            monitor_schedule_for(&unconfigured, "s1", false, None),
+            (Duration::from_secs(3), Duration::from_secs(6))
+        );
+        // Windows 活动会话放宽至 12s / 10s 超时，避免每 3s 冷启 PowerShell
+        assert_eq!(
+            monitor_schedule_for(&unconfigured, "s1", true, None),
+            (Duration::from_secs(12), Duration::from_secs(10))
+        );
+
+        // 抽屉关闭：活动会话 3s，后台会话降频至 30s（10x 节省）
+        let hidden = MonitorFocus {
+            active_session_id: Some("s1".into()),
+            drawer_open: false,
+            configured: true,
+        };
+        assert_eq!(
+            monitor_schedule_for(&hidden, "s1", false, None),
+            (Duration::from_secs(3), Duration::from_secs(6))
+        );
+        assert_eq!(
+            monitor_schedule_for(&hidden, "s2", false, None),
+            (Duration::from_secs(30), Duration::from_secs(6))
+        );
+        // 回滚开关 NEBULA_MONITOR_BG_INTERVAL_SECS=3 可一键回退
+        assert_eq!(
+            monitor_schedule_for(&hidden, "s2", false, Some(3)),
+            (Duration::from_secs(3), Duration::from_secs(6))
+        );
+
+        // 抽屉展开：后台 POSIX 10s / Windows 15s
+        let open = MonitorFocus {
+            active_session_id: Some("s1".into()),
+            drawer_open: true,
+            configured: true,
+        };
+        assert_eq!(
+            monitor_schedule_for(&open, "s2", false, None),
+            (Duration::from_secs(10), Duration::from_secs(6))
+        );
+        assert_eq!(
+            monitor_schedule_for(&open, "s2", true, None),
+            (Duration::from_secs(15), Duration::from_secs(10))
+        );
     }
 }

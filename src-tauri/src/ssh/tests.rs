@@ -1063,4 +1063,464 @@ mod lifecycle_tests {
         ssh.disconnect("term-flood").await;
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// F-001 回归：10 MiB 连续洪泛输出经 10ms / 128 KiB 合帧，跨进程 emit 次数 <= 120 次、
+    /// 无字节丢失，且洪泛期间 Ctrl+C 输入延迟保持低位。
+    #[tokio::test]
+    async fn shell_pump_coalesces_10mb_flood_and_keeps_ctrl_c_responsive() {
+        struct TenMbFloodChannel {
+            remaining_chunks: usize,
+            chunk: russh::CryptoVec,
+            sent_inputs: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+            input_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::super::connect::ShellPumpChannel for TenMbFloodChannel {
+            async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
+                if self.remaining_chunks == 0 {
+                    return Some(russh::ChannelMsg::Close);
+                }
+                self.remaining_chunks -= 1;
+                Some(russh::ChannelMsg::Data {
+                    data: self.chunk.clone(),
+                })
+            }
+
+            async fn send_data(&mut self, data: &[u8]) -> Result<(), String> {
+                self.sent_inputs.lock().unwrap().push(data.to_vec());
+                self.input_notify.notify_one();
+                Ok(())
+            }
+
+            async fn send_window_change(&mut self, _cols: u32, _rows: u32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct CoalesceCountingSink {
+            emit_count: Arc<std::sync::atomic::AtomicUsize>,
+            total_bytes: Arc<std::sync::atomic::AtomicUsize>,
+            exits: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        }
+
+        impl super::super::connect::ShellPumpSink for CoalesceCountingSink {
+            fn on_data(&mut self, text: &str) {
+                self.emit_count.fetch_add(1, Ordering::Relaxed);
+                self.total_bytes.fetch_add(text.len(), Ordering::Relaxed);
+            }
+            fn on_exit(&mut self, status: serde_json::Value) {
+                self.exits.lock().unwrap().push(status);
+            }
+            fn on_write_error(&mut self, _error: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("nb-coalesce-{}", uuid::Uuid::new_v4()));
+        let ssh = Arc::new(SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        ));
+        let (writer_tx, writer_rx) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx, resize_rx) = coalesced_resize_channel();
+        let session =
+            synthetic_terminal_session(&ssh, "coalesce-host", writer_tx, resize_tx).await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("coalesce-sid".into(), session.clone());
+
+        let emit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let input_notify = Arc::new(tokio::sync::Notify::new());
+        let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // 10 MiB = 2560 × 4 KiB
+        let total_expected = 10 * 1024 * 1024;
+        let channel = TenMbFloodChannel {
+            remaining_chunks: total_expected / 4096,
+            chunk: russh::CryptoVec::from(vec![b'Z'; 4096]),
+            sent_inputs: sent_inputs.clone(),
+            input_notify: input_notify.clone(),
+        };
+        let sink = CoalesceCountingSink {
+            emit_count: emit_count.clone(),
+            total_bytes: total_bytes.clone(),
+            exits: exits.clone(),
+        };
+
+        let pump = tokio::spawn(super::super::connect::run_shell_pump(
+            channel,
+            writer_rx,
+            resize_rx,
+            session.clone(),
+            "coalesce-sid".into(),
+            sink,
+        ));
+
+        let t0 = std::time::Instant::now();
+        ssh.write("coalesce-sid", "\x03").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !sent_inputs.lock().unwrap().is_empty() {
+                    break;
+                }
+                input_notify.notified().await;
+            }
+        })
+        .await
+        .expect("Ctrl+C must not starve during 10 MiB output flood");
+        let ctrl_c_latency = t0.elapsed();
+        assert!(
+            ctrl_c_latency < Duration::from_millis(200),
+            "Ctrl+C 延迟应远低于 200ms, 实际 {:?}",
+            ctrl_c_latency
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("pump should finish 10 MiB flood promptly")
+            .unwrap();
+
+        assert_eq!(
+            total_bytes.load(Ordering::Relaxed),
+            total_expected,
+            "合帧不得丢失任何字节"
+        );
+        let emits = emit_count.load(Ordering::Relaxed);
+        assert!(
+            emits <= 120,
+            "10 MiB 连续输出经 128 KiB 合帧后 emit 次数应 <= 120, 实际 {}",
+            emits
+        );
+        assert_eq!(exits.lock().unwrap().len(), 1, "结束时应准确发射退出状态");
+
+        shut_down_session(session).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// F-001 回归（Sol R1 Major #8 + Minor #3）：
+    /// 1. 写失败时必须先冲刷合帧窗口内已收到的完整 UTF-8 尾包，再发断开状态（严格 data → status）；
+    /// 2. 可控时钟下 10ms 截止时间必刷出尾包；
+    /// 3. 128 KiB 块边界切到多字节 UTF-8（中文/emoji）时不产生 U+FFFD 且单次发射绝不超 128 KiB。
+    #[tokio::test]
+    async fn shell_pump_write_error_flushes_tail_and_respects_128k_utf8_cap() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Data(String),
+            WriteError(String),
+            Exit,
+        }
+
+        struct ScriptedChannel {
+            rx: tokio::sync::mpsc::UnboundedReceiver<russh::ChannelMsg>,
+            fail_write: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl super::super::connect::ShellPumpChannel for ScriptedChannel {
+            async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
+                self.rx.recv().await
+            }
+            async fn send_data(&mut self, _data: &[u8]) -> Result<(), String> {
+                if self.fail_write {
+                    Err("broken pipe".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            async fn send_window_change(&mut self, _cols: u32, _rows: u32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct RecordingSink {
+            events: Arc<std::sync::Mutex<Vec<Ev>>>,
+        }
+
+        impl super::super::connect::ShellPumpSink for RecordingSink {
+            fn on_data(&mut self, text: &str) {
+                self.events.lock().unwrap().push(Ev::Data(text.to_string()));
+            }
+            fn on_exit(&mut self, _status: serde_json::Value) {
+                self.events.lock().unwrap().push(Ev::Exit);
+            }
+            fn on_write_error(&mut self, error: &str) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(Ev::WriteError(error.to_string()));
+            }
+        }
+
+        // --- 场景 A：合帧窗口内写失败先发 data 再发 WriteError ---
+        let dir = std::env::temp_dir().join(format!("nb-pump-werr-{}", uuid::Uuid::new_v4()));
+        let ssh = Arc::new(SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        ));
+        let (writer_tx, writer_rx) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx, resize_rx) = coalesced_resize_channel();
+        let session = synthetic_terminal_session(&ssh, "werr-host", writer_tx, resize_tx).await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("werr-sid".into(), session.clone());
+
+        let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pump = tokio::spawn(super::super::connect::run_shell_pump_with_coalesce(
+            ScriptedChannel {
+                rx: msg_rx,
+                fail_write: true,
+            },
+            writer_rx,
+            resize_rx,
+            session.clone(),
+            "werr-sid".into(),
+            RecordingSink {
+                events: events.clone(),
+            },
+            Duration::from_millis(120),
+        ));
+
+        // 首包处于空闲态立即发出；紧接着 5ms 内发第二包留在 120ms 合帧窗口的 pending 中
+        msg_tx
+            .send(russh::ChannelMsg::Data {
+                data: russh::CryptoVec::from(b"first-".to_vec()),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        msg_tx
+            .send(russh::ChannelMsg::Data {
+                data: russh::CryptoVec::from("tail-中文".as_bytes().to_vec()),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // 确认尾包此时仍在合帧窗口中尚未提前刷出，再触发写失败
+        assert_eq!(events.lock().unwrap().len(), 1);
+        // 触发写失败：必须先把 "tail-中文" 冲刷出来，再发射 WriteError
+        ssh.write("werr-sid", "x").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("pump should exit on write error")
+            .unwrap();
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                Ev::Data("first-".to_string()),
+                Ev::Data("tail-中文".to_string()),
+                Ev::WriteError("broken pipe".to_string()),
+            ],
+            "写失败退出必须保持 data → status 顺序且不丢失窗口内尾包"
+        );
+        drop(recorded);
+        shut_down_session(session).await;
+
+        // --- 场景 B：20ms 合帧截止刷出尾包 + 128 KiB 多字节 UTF-8 切分不超上限、不乱码 ---
+        let (writer_tx2, writer_rx2) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx2, resize_rx2) = coalesced_resize_channel();
+        let session2 =
+            synthetic_terminal_session(&ssh, "utf8-host", writer_tx2, resize_tx2).await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("utf8-sid".into(), session2.clone());
+
+        let (msg_tx2, msg_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let events2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pump2 = tokio::spawn(super::super::connect::run_shell_pump_with_coalesce(
+            ScriptedChannel {
+                rx: msg_rx2,
+                fail_write: false,
+            },
+            writer_rx2,
+            resize_rx2,
+            session2.clone(),
+            "utf8-sid".into(),
+            RecordingSink {
+                events: events2.clone(),
+            },
+            Duration::from_millis(20),
+        ));
+
+        // 空闲首包直发，进入连续合帧态
+        msg_tx2
+            .send(russh::ChannelMsg::Data {
+                data: russh::CryptoVec::from(b"!".to_vec()),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // 连续喂入约 180 KiB 的 3 字节中文字符（必然跨过 128 KiB 边界），按 60 KiB × 3 分片
+        let unit = "汉".repeat(20 * 1024); // 60 KiB
+        let expected_body = format!("{unit}{unit}{unit}");
+        for part in [unit.as_bytes(), unit.as_bytes(), unit.as_bytes()] {
+            msg_tx2
+                .send(russh::ChannelMsg::Data {
+                    data: russh::CryptoVec::from(part.to_vec()),
+                })
+                .unwrap();
+        }
+        // 等待 20ms 合帧截止到期（通道尚未关闭），剩余尾包应由定时截止自动刷出
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let expected_total = 1 + expected_body.len();
+        loop {
+            let emitted_bytes: usize = events2
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    Ev::Data(s) => Some(s.len()),
+                    _ => None,
+                })
+                .sum();
+            if emitted_bytes >= expected_total {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "合帧截止窗口到期后必须在关闭通道前刷出全部尾包，已收到 {emitted_bytes}/{expected_total}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        msg_tx2.send(russh::ChannelMsg::Close).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), pump2)
+            .await
+            .expect("pump2 should finish")
+            .unwrap();
+
+        let rec2 = events2.lock().unwrap();
+        let mut combined = String::new();
+        for ev in rec2.iter() {
+            if let Ev::Data(s) = ev {
+                assert!(
+                    s.len() <= super::super::connect::PUMP_COALESCE_MAX_BYTES,
+                    "单次合帧发射不得超过 128 KiB，实际 {}",
+                    s.len()
+                );
+                assert!(!s.contains('\u{FFFD}'), "UTF-8 边界切分不得出现替换符");
+                combined.push_str(s);
+            }
+        }
+        assert_eq!(combined, format!("!{expected_body}"), "多字节输出应完整无损");
+        drop(rec2);
+        shut_down_session(session2).await;
+
+        // --- 场景 C（Sol R2 Major #3 + Minor #2）：
+        // 1) 128 KiB 非法 0xFF 经 U+FFFD 替换扩张后单次发射仍严格 <= 128 KiB（绝不 393 KiB）；
+        // 2) 仅含半个 UTF-8 字符时 has_decodable_utf8=false（不挂 10ms 空转定时器），补齐字节后无损输出。
+        let mut bad_buf = vec![0xFFu8; super::super::connect::PUMP_COALESCE_MAX_BYTES];
+        let mut total_replacements = 0usize;
+        while !bad_buf.is_empty() {
+            let chunk = super::super::exec::take_utf8_up_to(
+                &mut bad_buf,
+                super::super::connect::PUMP_COALESCE_MAX_BYTES,
+            );
+            assert!(
+                !chunk.is_empty() && chunk.len() <= super::super::connect::PUMP_COALESCE_MAX_BYTES,
+                "非法字节经 U+FFFD 替换后单次返回必须严格 <= 128 KiB，实际 {}",
+                chunk.len()
+            );
+            total_replacements += chunk.chars().filter(|&c| c == '\u{FFFD}').count();
+        }
+        assert_eq!(
+            total_replacements,
+            super::super::connect::PUMP_COALESCE_MAX_BYTES,
+            "128 KiB 非法字节应无损分片产出对应数量 U+FFFD"
+        );
+
+        let han = "汉".as_bytes();
+        let mut partial = vec![han[0], han[1]];
+        assert!(
+            !super::super::exec::has_decodable_utf8(&partial),
+            "仅含半个多字节 UTF-8 字符时不得判定为可刷状态，避免 10ms 空转唤醒"
+        );
+        assert_eq!(super::super::exec::take_utf8_up_to(&mut partial, 1024), "");
+        assert_eq!(partial.len(), 2);
+        partial.push(han[2]);
+        assert!(super::super::exec::has_decodable_utf8(&partial));
+        assert_eq!(super::super::exec::take_utf8_up_to(&mut partial, 1024), "汉");
+        assert!(partial.is_empty());
+
+        // --- 场景 D（Sol R3 Major #3）：持续 2 MiB 非法 0xFF 流经完整数据泵，
+        // 确认单次发射 <= 128 KiB 且通道未关闭前已实时排干（不积压数百 KiB/MiB 原始字节）。
+        let (writer_tx3, writer_rx3) =
+            bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
+        let (resize_tx3, resize_rx3) = coalesced_resize_channel();
+        let session3 =
+            synthetic_terminal_session(&ssh, "badstream-host", writer_tx3, resize_tx3).await;
+        ssh.sessions
+            .lock()
+            .await
+            .insert("badstream-sid".into(), session3.clone());
+        let (msg_tx3, msg_rx3) = tokio::sync::mpsc::unbounded_channel();
+        let events3 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pump3 = tokio::spawn(super::super::connect::run_shell_pump(
+            ScriptedChannel {
+                rx: msg_rx3,
+                fail_write: false,
+            },
+            writer_rx3,
+            resize_rx3,
+            session3.clone(),
+            "badstream-sid".into(),
+            RecordingSink {
+                events: events3.clone(),
+            },
+        ));
+        let bad_total = 2 * 1024 * 1024;
+        let bad_chunk = russh::CryptoVec::from(vec![0xFFu8; 4096]);
+        for _ in 0..(bad_total / 4096) {
+            msg_tx3
+                .send(russh::ChannelMsg::Data {
+                    data: bad_chunk.clone(),
+                })
+                .unwrap();
+        }
+        // 在关闭通道前等待实时排干（若每轮只消耗 42.7 KiB/64 KiB，关闭前会积压 ~680 KiB 远低于 2 MiB）
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let expected_decoded_bytes = bad_total * 3;
+        loop {
+            let emitted_bytes: usize = events3
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    Ev::Data(s) => Some(s.len()),
+                    _ => None,
+                })
+                .sum();
+            if emitted_bytes >= expected_decoded_bytes {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < drain_deadline,
+                "持续非法字节流必须在关闭前实时排干，仅发出 {emitted_bytes}/{expected_decoded_bytes} 字节"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        msg_tx3.send(russh::ChannelMsg::Close).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), pump3)
+            .await
+            .expect("pump3 should finish")
+            .unwrap();
+        for ev in events3.lock().unwrap().iter() {
+            if let Ev::Data(s) = ev {
+                assert!(
+                    s.len() <= super::super::connect::PUMP_COALESCE_MAX_BYTES,
+                    "非法流每次发射不得超过 128 KiB，实际 {}",
+                    s.len()
+                );
+            }
+        }
+        shut_down_session(session3).await;
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

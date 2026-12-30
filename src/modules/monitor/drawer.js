@@ -1,6 +1,6 @@
 // 监控抽屉总路由与底栏遥测:renderMonitorDrawer(隐藏态早退 + #rp-mon-dot 轻量同步 +
-// 悬停清场)、空态/顶栏红点/视图路由、L1-L2 交互与 renderMonitorBar。
-import { $, state } from '../core.js';
+// 悬停清场 + 后端分级调频焦点同步)、空态/顶栏红点/视图路由、L1-L2 交互与 renderMonitorBar。
+import { $, api, state } from '../core.js';
 import { fmtBytes, fmtDiskPair, fmtLat, fmtMemPair, fmtPct, spark } from './format.js';
 import { MONITOR_RANGES, aggregateMonitoredHosts, isLiveHost, monitorDotHosts, recordSessionMetrics } from './store.js';
 import { clearChartHover, clearMonitorHover, hasActiveMonitorHover } from './charts.js';
@@ -50,8 +50,130 @@ function monitorDrawerVisible() {
   return panel.dataset?.tab === 'monitor';
 }
 
+let ackedFocusKey = '';
+let inFlightFocusKey = '';
+let pendingFocusPayload = null;
+let focusRetryTimer = 0;
+let focusRetryAttempts = 0;
+let focusTargetKey = '';
+const FOCUS_RETRY_DELAYS_MS = [500, 1000, 2000, 4000];
+
+function clearFocusRetryTimer() {
+  if (!focusRetryTimer) return;
+  if (typeof clearTimeout === 'function') clearTimeout(focusRetryTimer);
+  focusRetryTimer = 0;
+}
+
+function scheduleFocusRetry(targetKey = '') {
+  if (focusRetryTimer || typeof setTimeout !== 'function') return;
+  if (targetKey) focusTargetKey = targetKey;
+  const idx = Math.min(focusRetryAttempts, FOCUS_RETRY_DELAYS_MS.length - 1);
+  const delay = FOCUS_RETRY_DELAYS_MS[idx];
+  focusRetryAttempts += 1;
+  // 有界退避至 4s 后持续以 4s 节拍低频重试直至后端确认一致，IPC 长时间中断后恢复仍自动收敛。
+  focusRetryTimer = setTimeout(() => {
+    focusRetryTimer = 0;
+    const activeSessionId = state.activeId || null;
+    const drawerOpen = monitorDrawerVisible();
+    const key = `${activeSessionId || ''}|${drawerOpen ? '1' : '0'}`;
+    if (key === ackedFocusKey || key === inFlightFocusKey) return;
+    if (inFlightFocusKey) {
+      pendingFocusPayload = { key, activeSessionId, drawerOpen };
+      return;
+    }
+    dispatchMonitorFocus({ key, activeSessionId, drawerOpen });
+  }, delay);
+  focusRetryTimer?.unref?.();
+}
+
+function dispatchMonitorFocus(payload) {
+  clearFocusRetryTimer();
+  focusTargetKey = payload.key;
+  // 一旦向后端发出新的焦点状态，在收到明确确认前后端真实状态未知，
+  // 必须先失效旧 ackedFocusKey，防止「打开请求后端已生效但响应失败 → 随后关闭命中旧关闭去重键」。
+  if (ackedFocusKey !== payload.key) ackedFocusKey = '';
+  inFlightFocusKey = payload.key;
+  let res;
+  try {
+    res = api('ssh:monitorFocus', {
+      activeSessionId: payload.activeSessionId,
+      drawerOpen: payload.drawerOpen,
+    });
+  } catch {
+    inFlightFocusKey = '';
+    scheduleFocusRetry(payload.key);
+    return;
+  }
+  if (res && typeof res.then === 'function') {
+    let failed = false;
+    res.then(
+      () => {
+        ackedFocusKey = payload.key;
+        focusRetryAttempts = 0;
+        focusTargetKey = '';
+      },
+      () => {
+        failed = true;
+      },
+    ).finally(() => {
+      inFlightFocusKey = '';
+      const next = pendingFocusPayload;
+      pendingFocusPayload = null;
+      if (next && next.key !== ackedFocusKey) {
+        if (next.key !== payload.key) focusRetryAttempts = 0;
+        dispatchMonitorFocus(next);
+      } else if (failed) {
+        // 抽屉关闭/切走等终态 IPC 偶发失败时自动退避重试，避免后端长期停在旧打开态（F-002）。
+        scheduleFocusRetry(payload.key);
+      }
+    });
+  } else {
+    ackedFocusKey = payload.key;
+    focusRetryAttempts = 0;
+    focusTargetKey = '';
+    inFlightFocusKey = '';
+  }
+}
+
+/// 将当前活动会话 ID 与监控抽屉显隐状态同步到 Rust 后端，驱动后台会话降频探活（F-002）。
+/// 仅在后端确认成功后才写入去重键；请求失败自动退避重试，在途期间状态变化合并补发最终态。
+/// 同一目标状态已在退避重试中时（不论来自底栏遥测还是 120ms 抽屉重绘）绝不打断计时器或归零退避档位；
+/// 仅当目标状态真正切换时立即取消旧重试并下发新态。
+export function syncBackendMonitorFocus(visible = monitorDrawerVisible()) {
+  if (typeof api !== 'function') return;
+  const activeSessionId = state.activeId || null;
+  const drawerOpen = !!visible;
+  const key = `${activeSessionId || ''}|${drawerOpen ? '1' : '0'}`;
+  if (key === inFlightFocusKey) {
+    pendingFocusPayload = null;
+    clearFocusRetryTimer();
+    return;
+  }
+  if (!inFlightFocusKey && key === ackedFocusKey) {
+    clearFocusRetryTimer();
+    focusRetryAttempts = 0;
+    focusTargetKey = '';
+    return;
+  }
+  if (focusRetryTimer && key === focusTargetKey) {
+    return;
+  }
+  if (key !== focusTargetKey) {
+    focusRetryAttempts = 0;
+  }
+  clearFocusRetryTimer();
+  const payload = { key, activeSessionId, drawerOpen };
+  if (inFlightFocusKey) {
+    pendingFocusPayload = payload;
+    return;
+  }
+  dispatchMonitorFocus(payload);
+}
+
 export function renderMonitorDrawer() {
-  if (!monitorDrawerVisible()) {
+  const visible = monitorDrawerVisible();
+  syncBackendMonitorFocus(visible);
+  if (!visible) {
     // 顶栏全局告警红点在抽屉收起 / 停在 AI 页签时仍可见:用轻量会话状态同步,
     // 不重建 #rp-monitor 的任何 DOM/SVG。
     renderMonitorDot(monitorDotHosts());
@@ -181,7 +303,10 @@ export function currentMonitorHost() {
   return hosts.find((h) => h.hostKey === state.monitorHostKey) || hosts.find((h) => h.isCurrent) || hosts[0] || null;
 }
 
-export function renderMonitorBar() {
+export function renderMonitorBar({ deferDrawer = false } = {}) {
+  // 抽屉隐藏态收到后端 ssh:metrics 时顺带核对焦点是否失步：
+  // 同一目标状态已在退避重试时不打断计时器也不重置退避档位；已一致时 O(1) 字符串比较零 IPC。
+  if (deferDrawer) syncBackendMonitorFocus();
   const bar = $('#monitor-bar');
   // 监控固定显示在状态栏,不再有开关(旧 #btn-monitor 已移除)。
   // 无活动会话时隐藏:此时状态栏显示"就绪 — 尚未建立连接",监控块没有意义。
@@ -191,7 +316,7 @@ export function renderMonitorBar() {
   // 断开态状态栏最该说清"为什么断、怎么连回来",这几个空仪表没有任何信息。
   if (!active || active.status !== 'connected') {
     bar.classList.add('hidden');
-    renderMonitorDrawer();
+    if (!deferDrawer) renderMonitorDrawer();
     return;
   }
   bar.classList.remove('hidden');
@@ -218,7 +343,7 @@ export function renderMonitorBar() {
     setLat(null);
     set('#mon-note', ''); set('#mon-spark-cpu', '');
     setRing('#mon-cpu-bar', null); setRing('#mon-mem-bar', null); setRing('#mon-disk-bar', null);
-    renderMonitorDrawer();
+    if (!deferDrawer) renderMonitorDrawer();
     return;
   }
   if (m.supported === false) {
@@ -231,7 +356,7 @@ export function renderMonitorBar() {
     set('#mon-note', '该主机暂不支持资源监控(仅支持 Linux / macOS)');
     set('#mon-spark-cpu', '');
     setRing('#mon-cpu-bar', null); setRing('#mon-mem-bar', null); setRing('#mon-disk-bar', null);
-    renderMonitorDrawer();
+    if (!deferDrawer) renderMonitorDrawer();
     return;
   }
   bar.classList.remove('mon-unsupported');
@@ -256,5 +381,5 @@ export function renderMonitorBar() {
   setRing('#mon-cpu-bar', m.cpuPct);
   setRing('#mon-mem-bar', m.memPct);
   setRing('#mon-disk-bar', m.diskPct);
-  renderMonitorDrawer();
+  if (!deferDrawer) renderMonitorDrawer();
 }

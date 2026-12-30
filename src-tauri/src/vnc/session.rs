@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use vnc::VncEvent;
 
 use crate::remote_frame::FrameSink;
@@ -14,8 +14,8 @@ use crate::ssh::{BoxStream, SetupHandles};
 
 use super::{
     map_vnc_error, run_session, start_client, validate_ard_credentials, FrameBuffer, SessionCtx,
-    VncAuth, VncCommand, VncEmitter, VncService, VncSession, VncSettings, HANDSHAKE_TIMEOUT,
-    INIT_TIMEOUT, NEXT_EPOCH,
+    VncAuth, VncEmitter, VncService, VncSession, VncSettings, HANDSHAKE_TIMEOUT, INIT_TIMEOUT,
+    NEXT_EPOCH,
 };
 
 impl VncService {
@@ -198,18 +198,21 @@ impl VncService {
         };
 
         let epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (queue, mut rx) = super::VncCommandQueue::new_pair();
+        let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
         {
             let mut sessions = self.sessions.lock().await;
             if let Some(old) = sessions.insert(
                 session_id.clone(),
                 VncSession {
-                    tx,
+                    queue,
+                    disconnect_tx,
                     view_only: settings.view_only,
                     epoch,
                 },
             ) {
-                let _ = old.tx.send(VncCommand::Disconnect);
+                let _ = old.disconnect_tx.send(true);
+                old.queue.request_disconnect();
             } else {
                 self.active
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -232,7 +235,19 @@ impl VncService {
         let task_session_id = session_id.clone();
         tokio::spawn(async move {
             let _setup_handles = setup_handles;
-            let outcome = run_session(&client, &mut ctx, &mut pending_events, &mut rx).await;
+            let mut abort_rx = disconnect_rx.clone();
+            // 断开信号与整个 run_session 竞争，可立即打断阻塞中的 client.input().await 并统一关闭客户端。
+            let outcome = tokio::select! {
+                biased;
+                _ = super::wait_vnc_disconnect(&mut abort_rx) => Ok("已手动断开".to_string()),
+                res = run_session(
+                    &client,
+                    &mut ctx,
+                    &mut pending_events,
+                    &mut rx,
+                    &mut disconnect_rx,
+                ) => res,
+            };
             let _ = client.close().await;
 
             let mut sessions = service.sessions.lock().await;

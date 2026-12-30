@@ -45,7 +45,7 @@ function sidebarDom() {
   return dom;
 }
 
-async function loadSidebar({ hosts, ui = {}, onGroupOf, api, askConfirm, showCtxMenu, toast } = {}) {
+async function loadSidebar({ hosts, ui = {}, onGroupOf, api, askConfirm, bindMenuButton, showCtxMenu, toast } = {}) {
   const dom = sidebarDom();
   const state = { settings: { ui }, hosts, sessions: new Map(), activeId: null };
   const stubs = {
@@ -53,7 +53,7 @@ async function loadSidebar({ hosts, ui = {}, onGroupOf, api, askConfirm, showCtx
       $: (sel) => dom.document.querySelector(sel),
       api: api || (async () => ({})),
       askConfirm: askConfirm || (async () => true),
-      bindMenuButton() {}, closeModal() {}, copyText: async () => true,
+      bindMenuButton: bindMenuButton || (() => {}), closeModal() {}, copyText: async () => true,
       hasOpenModal: () => false, openModal() {}, showCtxMenu: showCtxMenu || (() => {}),
       toast: toast || (() => {}),
       state,
@@ -252,4 +252,59 @@ test('sidebar 右键「克隆主机 / 删除主机」:refreshHosts 真实刷新�
   assert.equal(state.hosts.length, 2, '删除后 refreshHosts 回写 2 台');
   assert.equal(rows().length, 2, '侧栏应移除被删主机');
   assert.deepEqual(toasts.at(-1), { msg: '已删除', kind: 'success' });
+});
+
+test('F-003 patchHostStatuses:100 台主机状态变更原地更新零 DOM 重建', async () => {
+  const hosts = Array.from({ length: 100 }, (_, i) => ({
+    id: `h${i + 1}`,
+    name: `node-${i + 1}`,
+    host: `10.2.0.${(i % 250) + 1}`,
+    port: 22,
+    username: 'root',
+  }));
+  const { dom, state, mod } = await loadSidebar({ hosts });
+  mod.renderHosts();
+  const initialRows = [...dom.document.querySelectorAll('#host-list .host-item')];
+  assert.equal(initialRows.length, 100);
+
+  // 模拟会话建连并激活 h42
+  state.sessions.set('sess-42', { sessionId: 'sess-42', status: 'connected', host: hosts[41] });
+  state.sessions.set('sess-7', { sessionId: 'sess-7', status: 'connecting', host: hosts[6] });
+  state.activeId = 'sess-42';
+
+  mod.patchHostStatuses();
+  const afterRows = [...dom.document.querySelectorAll('#host-list .host-item')];
+  assert.equal(afterRows.length, 100);
+  for (let i = 0; i < 100; i += 1) {
+    assert.equal(afterRows[i], initialRows[i], `第 ${i} 行 DOM 节点必须原地复用而非销毁重建`);
+  }
+  assert.equal(afterRows[41].classList.contains('active'), true, '活动主机应打上 .active');
+  assert.equal(afterRows[41].querySelector('.host-dot').className, 'host-dot connected');
+  assert.equal(afterRows[6].querySelector('.host-dot').className, 'host-dot connecting');
+  assert.equal(afterRows[0].querySelector('.host-dot').className, 'host-dot idle');
+});
+
+test('F-003 首次键盘聚焦 .hi-menu 按 ArrowDown 直接打开菜单（捕获阶段惰性绑定）', async () => {
+  const opened = [];
+  const hosts = [{ id: 'h1', name: 'web-1', host: '10.0.0.1', port: 22, username: 'root' }];
+  const { dom, mod } = await loadSidebar({
+    hosts,
+    bindMenuButton(btn, getItems) {
+      // 模拟真实 core/menu-controls.js 在目标阶段监听 keydown ArrowDown
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          opened.push(getItems());
+        }
+      });
+    },
+  });
+  mod.renderHosts();
+  const menuBtn = dom.document.querySelector('#host-list .hi-menu');
+  assert.ok(menuBtn, '主机行必须渲染 .hi-menu 按钮');
+  // 从未点击/mousedown 过，首次直接按 ArrowDown
+  const ev = new dom.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+  menuBtn.dispatchEvent(ev);
+  assert.equal(opened.length, 1, '首次键盘 ArrowDown 必须直接触发共用菜单逻辑');
+  assert.ok(opened[0].length > 0, '菜单应包含主机操作项');
 });

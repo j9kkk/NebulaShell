@@ -2091,7 +2091,7 @@ async fn vnc_resync_dispatches_command_and_clears_dirty_tiles() {
     ));
     let svc = VncService::new(store.clone(), ssh);
 
-    let mut rx = svc.install_test_session("vnc-resync-1").await;
+    let rx = svc.install_test_session("vnc-resync-1").await;
     svc.resync("vnc-resync-1").await.expect("vnc resync");
     assert!(matches!(rx.try_recv(), Ok(crate::vnc::VncCommand::Resync)));
 
@@ -2109,6 +2109,638 @@ async fn vnc_resync_dispatches_command_and_clears_dirty_tiles() {
     fb.clear_dirty();
     assert!(!fb.has_dirty());
 
+    let _ = std::fs::remove_dir_all(&store.dir);
+}
+
+/// F-004 回归（Sol R1 Major #3/#4/#5/#6）：
+/// 1. VNC 空闲刷新按距最后活跃时长阶梯放缓（30ms 空轮询不降频，500ms/2s/5s 逐步到 350ms）；
+/// 2. 满队时按键按下有界拒绝，但按键释放/鼠标松开、Resync、Disconnect 均不丢失；
+/// 3. disconnect() 发出的独立 watch 信号真正可打断阻塞中的帧泵任务。
+#[tokio::test]
+async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
+    let t0 = std::time::Instant::now();
+    let mut backoff = crate::vnc::IdleBackoff::with_now(t0);
+    // 连续多次空轮询（累计仅 30ms）不应把活跃桌面降到 350ms（~3 FPS）
+    for _ in 0..10 {
+        let _ = backoff.next_delay();
+    }
+    assert_eq!(
+        backoff.refresh_interval_at(t0 + Duration::from_millis(40)),
+        Duration::from_millis(33),
+        "活跃期内即便服务端 40ms 才响应，刷新间隔仍应维持 33ms (~30fps)"
+    );
+    assert_eq!(
+        backoff.refresh_interval_at(t0 + Duration::from_millis(600)),
+        Duration::from_millis(66)
+    );
+    assert_eq!(
+        backoff.refresh_interval_at(t0 + Duration::from_millis(2500)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(
+        backoff.refresh_interval_at(t0 + Duration::from_secs(6)),
+        Duration::from_millis(350),
+        "真正静止超过 5s 后收敛至 350ms 封顶"
+    );
+    backoff.record_activity_at(t0 + Duration::from_secs(6));
+    assert_eq!(
+        backoff.refresh_interval_at(t0 + Duration::from_secs(6) + Duration::from_millis(20)),
+        Duration::from_millis(33),
+        "有帧或输入复位后立即恢复 33ms"
+    );
+
+    let store = Arc::new(tmp_store("vnc-bounded"));
+    let ssh = Arc::new(SshService::new(
+        store.clone(),
+        crate::ssh::RemoteTargets::default(),
+    ));
+    let svc = VncService::new(store.clone(), ssh);
+    let (rx, mut disconnect_rx) = svc
+        .install_test_session_with_disconnect("vnc-bound-1")
+        .await;
+
+    // 填满常规上限 VNC_CMD_QUEUE_CAP
+    for _ in 0..crate::vnc::VNC_CMD_QUEUE_CAP {
+        svc.send_input(
+            "vnc-bound-1",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: true,
+            },
+        )
+        .await
+        .expect("队列未满应成功");
+    }
+    let overflow_press = svc
+        .send_input(
+            "vnc-bound-1",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x62,
+                down: true,
+            },
+        )
+        .await;
+    assert!(overflow_press.is_err(), "超过有界队列容量的新按下必须拒绝");
+
+    // 满队时按键抬起与 Resync 绝不能丢失
+    svc.send_input(
+        "vnc-bound-1",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down: false,
+        },
+    )
+    .await
+    .expect("满队下按键抬起必须进入释放预留槽");
+    svc.resync("vnc-bound-1")
+        .await
+        .expect("满队下 resync 不得丢失");
+    assert!(
+        matches!(rx.try_recv(), Ok(crate::vnc::VncCommand::Resync)),
+        "消费者必须实际观测到 Resync"
+    );
+
+    // Sol R2 Major #1 & #2:
+    // (a) 双键按下 button_mask=3 后满队，部分松开 button_mask=3→1 必须被识别为释放并入队；
+    // (b) 溢出释放登记后腾槽再压入新 keydown，补偿释放必须严格先于新 keydown 出队；
+    // (c) 溢出释放队列达上限时，下一个不同键 keyup 必须诚实返回 Err 而非静默 Ok 丢弃。
+    let (rx2, _disc2) = svc
+        .install_test_session_with_disconnect("vnc-bound-2")
+        .await;
+    svc.send_input(
+        "vnc-bound-2",
+        crate::vnc::VncInputPayload::Pointer {
+            x: 10,
+            y: 20,
+            button_mask: 3,
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 1..crate::vnc::VNC_CMD_QUEUE_CAP {
+        svc.send_input(
+            "vnc-bound-2",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // 队列已满（256），此时部分松开左键/右键 button_mask: 3 -> 1 必须成功入队
+    svc.send_input(
+        "vnc-bound-2",
+        crate::vnc::VncInputPayload::Pointer {
+            x: 10,
+            y: 20,
+            button_mask: 1,
+        },
+    )
+    .await
+    .expect("满队下部分鼠标键释放 (3 -> 1) 必须被接受");
+    // 填满剩余释放预留槽，再登记一条溢出键释放 0x9999
+    for _ in 1..crate::vnc::VNC_RELEASE_RESERVE {
+        svc.send_input(
+            "vnc-bound-2",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    svc.send_input(
+        "vnc-bound-2",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x9999,
+            down: false,
+        },
+    )
+    .await
+    .expect("溢出释放应进入有序溢出队列");
+    // 腾槽到 < 256 后接受新 keydown(0x7777)，验证 0x9999 释放严格先于 0x7777 按下出队
+    let mut saw_partial_release = false;
+    for _ in 0..(crate::vnc::VNC_RELEASE_RESERVE + 3) {
+        if let Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Pointer {
+            button_mask: 1,
+            ..
+        })) = rx2.try_recv()
+        {
+            saw_partial_release = true;
+        }
+    }
+    svc.send_input(
+        "vnc-bound-2",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x7777,
+            down: true,
+        },
+    )
+    .await
+    .expect("腾槽后新 keydown 应被接受");
+    let mut overflow_rel_pos = None;
+    let mut new_down_pos = None;
+    let mut seq = 0usize;
+    while let Ok(cmd) = rx2.try_recv() {
+        match cmd {
+            crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Pointer {
+                button_mask: 1,
+                ..
+            }) => saw_partial_release = true,
+            crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+                keysym: 0x9999,
+                down: false,
+            }) => overflow_rel_pos = Some(seq),
+            crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+                keysym: 0x7777,
+                down: true,
+            }) => new_down_pos = Some(seq),
+            _ => {}
+        }
+        seq += 1;
+    }
+    assert!(saw_partial_release, "部分鼠标释放 3 -> 1 必须实际出队");
+    assert!(
+        overflow_rel_pos.is_some()
+            && new_down_pos.is_some()
+            && overflow_rel_pos.unwrap() < new_down_pos.unwrap(),
+        "VNC 补偿释放 ({overflow_rel_pos:?}) 必须先于后续新 keydown ({new_down_pos:?}) 出队"
+    );
+
+    // 验证溢出释放队列满时绝不静默返回 Ok 丢弃
+    for _ in 0..(crate::vnc::VNC_CMD_QUEUE_CAP + crate::vnc::VNC_RELEASE_RESERVE) {
+        svc.send_input(
+            "vnc-bound-2",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for k in 0..crate::vnc::VNC_OVERFLOW_RELEASE_CAP {
+        svc.send_input(
+            "vnc-bound-2",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x1000 + k as u32,
+                down: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let overflow_reject = svc
+        .send_input(
+            "vnc-bound-2",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x99999,
+                down: false,
+            },
+        )
+        .await;
+    assert!(
+        overflow_reject.is_err(),
+        "溢出释放队列满后新不同键释放必须诚实返回 Err 而非静默返回 Ok 丢弃"
+    );
+
+    // Sol R3 Major #1 & #2:
+    // (a) 满队+预留满时 3 -> 1 -> 2 必须完整保留 mask=1 与 mask=2 两条独立过渡事件，不得覆盖吞掉 mask=1；
+    // (b) 持续高频 Resync 绝不能饿死溢出释放。
+    let (rx3, _disc3) = svc
+        .install_test_session_with_disconnect("vnc-bound-3")
+        .await;
+    svc.send_input(
+        "vnc-bound-3",
+        crate::vnc::VncInputPayload::Pointer {
+            x: 1,
+            y: 1,
+            button_mask: 3,
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 1..(crate::vnc::VNC_CMD_QUEUE_CAP + crate::vnc::VNC_RELEASE_RESERVE) {
+        svc.send_input(
+            "vnc-bound-3",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // 进入 overflow_releases 的连续掩码切换：3 -> 1（含同掩码坐标合并） -> 2
+    svc.send_input(
+        "vnc-bound-3",
+        crate::vnc::VncInputPayload::Pointer {
+            x: 2,
+            y: 2,
+            button_mask: 1,
+        },
+    )
+    .await
+    .expect("3 -> 1 应进入溢出队列");
+    // Sol R4 #1: 溢出尾项为非零掩码 (1) 时，同掩码移动应原地合并坐标而非被拒绝
+    svc.send_input(
+        "vnc-bound-3",
+        crate::vnc::VncInputPayload::Pointer {
+            x: 22,
+            y: 22,
+            button_mask: 1,
+        },
+    )
+    .await
+    .expect("溢出队尾同非零掩码 Pointer 移动应原地合并成功");
+    svc.send_input(
+        "vnc-bound-3",
+        crate::vnc::VncInputPayload::Pointer {
+            x: 3,
+            y: 3,
+            button_mask: 2,
+        },
+    )
+    .await
+    .expect("1 -> 2 应独立入队而非覆盖 mask=1");
+
+    let mut masks = Vec::new();
+    let mut mask1_pos = None;
+    for _ in 0..800 {
+        svc.resync("vnc-bound-3").await.unwrap();
+        match rx3.try_recv() {
+            Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Pointer {
+                x,
+                y,
+                button_mask,
+            })) => {
+                if button_mask == 1 {
+                    mask1_pos = Some((x, y));
+                }
+                masks.push(button_mask);
+                if masks.len() >= 3 {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(
+        masks,
+        vec![3, 1, 2],
+        "持续 Resync 风暴下 3 -> 1 -> 2 三段指针状态必须完整保序出队"
+    );
+    assert_eq!(mask1_pos, Some((22, 22)), "溢出队尾同掩码移动必须保留合并后的最新坐标");
+
+    // Sol R10: 并发 IPC 乱序保护 —— keyup(seq=2) 先入队占满、keydown B(seq=3) 满队被拒、
+    // 腾槽后迟到的旧 keydown A(seq=1) 必须被丢弃而非落队导致远端卡键。
+    let (rx4, _disc4) = svc
+        .install_test_session_with_disconnect("vnc-bound-seq")
+        .await;
+    for _ in 0..(crate::vnc::VNC_CMD_QUEUE_CAP - 1) {
+        svc.send_input(
+            "vnc-bound-seq",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x62,
+                down: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // keyup(seq=2) 先抵达后端并占满第 256 槽
+    svc.send_input_with_seq(
+        "vnc-bound-seq",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down: false,
+        },
+        Some(2),
+    )
+    .await
+    .expect("keyup(seq=2) 应成功入队");
+    // keydown B(seq=3) 遇满队被拒
+    assert!(svc
+        .send_input_with_seq(
+            "vnc-bound-seq",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: true,
+            },
+            Some(3),
+        )
+        .await
+        .is_err());
+    // 消费腾出槽位后，迟到的旧 keydown A(seq=1) 到达：因 1 <= last_key_seq(2) 必须丢弃不得入队
+    assert!(rx4.try_recv().is_ok());
+    svc.send_input_with_seq(
+        "vnc-bound-seq",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down: true,
+        },
+        Some(1),
+    )
+    .await
+    .expect("迟到旧 keydown 应静默丢弃返回 Ok");
+    let mut key_a_events = Vec::new();
+    while let Ok(cmd) = rx4.try_recv() {
+        if let crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down,
+        }) = cmd
+        {
+            key_a_events.push(down);
+        }
+    }
+    assert_eq!(
+        key_a_events,
+        vec![false],
+        "远端只能收到 keyup(seq=2)，绝不能在 keyup 后再收到迟到的 keydown A(seq=1)"
+    );
+
+    // Sol R11 #1 & #2: 空队列下并发 IPC 乱序抵达（Ctrl+V 粘贴 keyup(2) 先于 keydown(1)，
+    // 以及 ⌘+C 快捷键 4 个事件完全逆序 4,3,2,1 抵达），保序门必须还原原始顺序且不吞键、不卡键。
+    let (rx5, _disc5) = svc
+        .install_test_session_with_disconnect("vnc-bound-reorder")
+        .await;
+    let svc_up = svc.clone();
+    let up_task = tokio::spawn(async move {
+        svc_up
+            .send_input_with_seq(
+                "vnc-bound-reorder",
+                crate::vnc::VncInputPayload::Key {
+                    keysym: 0x76,
+                    down: false,
+                },
+                Some(2),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    svc.send_input_with_seq(
+        "vnc-bound-reorder",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x76,
+            down: true,
+        },
+        Some(1),
+    )
+    .await
+    .expect("keydown(1) 应正常入队并唤醒 keyup(2)");
+    up_task.await.unwrap().expect("keyup(2) 应在 keydown(1) 之后入队");
+
+    // ⌘+C 快捷键 4 步（seq 3..=6）按逆序 6, 5, 4, 3 并发抵达
+    let shortcut_steps = [
+        (6u64, 0xffe7u32, false),
+        (5u64, 0x63u32, false),
+        (4u64, 0x63u32, true),
+    ];
+    let mut handles = Vec::new();
+    for (seq, keysym, down) in shortcut_steps {
+        let s = svc.clone();
+        handles.push(tokio::spawn(async move {
+            s.send_input_with_seq(
+                "vnc-bound-reorder",
+                crate::vnc::VncInputPayload::Key { keysym, down },
+                Some(seq),
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    svc.send_input_with_seq(
+        "vnc-bound-reorder",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0xffe7,
+            down: true,
+        },
+        Some(3),
+    )
+    .await
+    .expect("⌘ down(3) 到达后应按序释放 4,5,6");
+    for h in handles {
+        h.await.unwrap().expect("快捷键步骤必须按序入队成功");
+    }
+
+    let mut ordered_keys = Vec::new();
+    while let Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key { keysym, down })) =
+        rx5.try_recv()
+    {
+        ordered_keys.push((keysym, down));
+    }
+    assert_eq!(
+        ordered_keys,
+        vec![
+            (0x76, true),
+            (0x76, false),
+            (0xffe7, true),
+            (0x63, true),
+            (0x63, false),
+            (0xffe7, false),
+        ],
+        "空队列并发乱序抵达的粘贴键与 ⌘+C 快捷键必须严格还原为原始按下/抬起序列"
+    );
+
+    // Sol R12 两条阻塞路径回归：
+    // (a) 满队：A down(1) 已出队 → 队列填满 → B down(3) 超时并被拒绝 → 迟到的 A up(2) 必须进入释放预留槽而非被静默丢弃；
+    let (rx6, _disc6) = svc
+        .install_test_session_with_disconnect("vnc-bound-r12-full")
+        .await;
+    svc.send_input_with_seq(
+        "vnc-bound-r12-full",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down: true,
+        },
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx6.try_recv(),
+        Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down: true
+        }))
+    ));
+    for _ in 0..crate::vnc::VNC_CMD_QUEUE_CAP {
+        svc.send_input(
+            "vnc-bound-r12-full",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x78,
+                down: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // B down(3) 等待 A up(2) 超时(50ms)后因满队被拒绝
+    assert!(svc
+        .send_input_with_seq(
+            "vnc-bound-r12-full",
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x62,
+                down: true,
+            },
+            Some(3),
+        )
+        .await
+        .is_err());
+    // 迟到的 A up(2) 必须走释放预留槽成功入队并实际出队
+    svc.send_input_with_seq(
+        "vnc-bound-r12-full",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x61,
+            down: false,
+        },
+        Some(2),
+    )
+    .await
+    .expect("A up(2) 不得因其它键 B(3) 超时拒绝而被误丢");
+    let mut saw_a_up = false;
+    while let Ok(cmd) = rx6.try_recv() {
+        if matches!(
+            cmd,
+            crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: false
+            })
+        ) {
+            saw_a_up = true;
+        }
+    }
+    assert!(saw_a_up, "满队下迟到的 A up(2) 必须实际出队释放远端 A 键");
+
+    // (b) 空队列菜单：⌘ down(1) 和 C down(2) 已出队 → ⌘ up(4) 超时先出队 → 迟到的 C up(3) 必须正常出队不得卡键
+    let (rx7, _disc7) = svc
+        .install_test_session_with_disconnect("vnc-bound-r12-menu")
+        .await;
+    svc.send_input_with_seq(
+        "vnc-bound-r12-menu",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0xffe7,
+            down: true,
+        },
+        Some(1),
+    )
+    .await
+    .unwrap();
+    svc.send_input_with_seq(
+        "vnc-bound-r12-menu",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x63,
+            down: true,
+        },
+        Some(2),
+    )
+    .await
+    .unwrap();
+    assert!(rx7.try_recv().is_ok());
+    assert!(rx7.try_recv().is_ok());
+    // ⌘ up(4) 先到并等待 50ms 超时后入队出队
+    svc.send_input_with_seq(
+        "vnc-bound-r12-menu",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0xffe7,
+            down: false,
+        },
+        Some(4),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx7.try_recv(),
+        Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+            keysym: 0xffe7,
+            down: false
+        }))
+    ));
+    // 迟到的 C up(3) 必须正常入队并出队释放 C 键
+    svc.send_input_with_seq(
+        "vnc-bound-r12-menu",
+        crate::vnc::VncInputPayload::Key {
+            keysym: 0x63,
+            down: false,
+        },
+        Some(3),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            rx7.try_recv(),
+            Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
+                keysym: 0x63,
+                down: false
+            }))
+        ),
+        "空队列菜单中迟到的 C up(3) 必须正常出队，绝不能因 ⌘ up(4) 超时而被误丢"
+    );
+
+    // 模拟阻塞中的 client.input().await：disconnect() 必须通过 watch 信号立即打断
+    let blocker = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = crate::vnc::wait_vnc_disconnect(&mut disconnect_rx) => "disconnected",
+            _ = std::future::pending::<()>() => "never",
+        }
+    });
+    svc.disconnect("vnc-bound-1")
+        .await
+        .expect("队列满载时断开仍应成功");
+    let stopped = tokio::time::timeout(Duration::from_millis(200), blocker)
+        .await
+        .expect("断开信号必须在 200ms 内打断阻塞任务")
+        .expect("任务正常结束");
+    assert_eq!(stopped, "disconnected");
+    assert!(
+        matches!(rx.try_recv(), Ok(crate::vnc::VncCommand::Disconnect)),
+        "队列侧同样应产出 Disconnect"
+    );
     let _ = std::fs::remove_dir_all(&store.dir);
 }
 

@@ -235,32 +235,233 @@ export function vncInput(pane, input) {
 
 export { vncDesktopPoint };
 
-/// 绕开只读拦截的原始按键发送:只用于「释放已按下的键」——切只读时如果连 key-up 都拦掉,
-/// 远端收不到抬起事件,⌘/⌃ 会永久卡住。
-function pushVncKey(pane, keysym, down) {
-  if (!pane?.sessionId) return false;
-  api('vnc:input', { sessionId: pane.sessionId, input: { kind: 'key', keysym, down } }).catch(() => {});
+function clearVncReleaseRetry(pane) {
+  if (!pane) return;
+  pane._inputEpoch = (pane._inputEpoch || 0) + 1;
+  if (pane._releaseRetryTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(pane._releaseRetryTimer);
+    pane._releaseRetryTimer = 0;
+  }
+  pane._retryReleaseKeys?.clear?.();
+  pane._keySeq?.clear?.();
+  pane._ipcKeySeq = 0;
+  pane._ackedReleaseSeq?.clear?.();
+  pane._inFlightKeyDown?.clear?.();
+  pane._retryPointerRelease = null;
+  pane._pointerSeq = 0;
+  pane._inFlightPointerDown = 0;
+}
+
+function nextVncKeySeq(pane, keysym) {
+  if (!pane._keySeq) pane._keySeq = new Map();
+  const seq = (pane._keySeq.get(keysym) || 0) + 1;
+  pane._keySeq.set(keysym, seq);
+  return seq;
+}
+
+/// 同会话单调递增按键线序号（覆盖物理按键、粘贴补发与菜单快捷键）：
+/// 供 Rust 保序门还原 Tauri 并发异步 IPC 乱序抵达的按键事件，兼防吞键与卡键。
+function nextVncWireKeySeq(pane) {
+  pane._ipcKeySeq = (pane._ipcKeySeq || 0) + 1;
+  return pane._ipcKeySeq;
+}
+
+function nextVncPointerSeq(pane) {
+  pane._pointerSeq = (pane._pointerSeq || 0) + 1;
+  return pane._pointerSeq;
+}
+
+function scheduleVncReleaseRetry(pane, sid, epoch = pane?._inputEpoch || 0) {
+  if (!pane || pane.disposed || pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch || pane._releaseRetryTimer) return;
+  if (typeof setTimeout !== 'function') return;
+  const timerId = setTimeout(() => {
+    // 校验会话、代次与当前定时器句柄必须先于清空句柄，防止旧回调误清掉新会话已注册的定时器。
+    if (pane.disposed || pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+    if (pane._releaseRetryTimer !== timerId) return;
+    pane._releaseRetryTimer = 0;
+    if (pane._retryReleaseKeys?.size) {
+      for (const [keysym, retrySeq] of [...pane._retryReleaseKeys.entries()]) {
+        if (pane._keySeq?.get(keysym) !== retrySeq) {
+          pane._retryReleaseKeys.delete(keysym);
+          continue;
+        }
+        // 同一键有新的 keydown 正在等待后端确认时，保留但暂缓旧释放重试，待新按下落地后再决定取消或补发。
+        if ((pane._inFlightKeyDown?.get(keysym) || 0) > 0) continue;
+        deliverVncKeyRelease(pane, keysym);
+      }
+    }
+    if (pane._retryPointerRelease) {
+      const pending = pane._retryPointerRelease;
+      if (pending.seq !== pane._pointerSeq) {
+        pane._retryPointerRelease = null;
+      } else if (!(pane._inFlightPointerDown > 0)) {
+        deliverVncPointerRelease(pane, pending.x, pending.y, pending.buttonMask, { bypassReadOnly: true });
+      }
+    }
+  }, 50);
+  pane._releaseRetryTimer = timerId;
+  timerId?.unref?.();
+}
+
+/// 鼠标按键释放可靠投递（mouseup / blur / 切只读）：
+/// - 新释放立刻失效旧待重试项（防旧部分释放 mask=1 在全释放 mask=0 在途时被 50ms 定时器误补发）；
+/// - 后端拒绝时绑定当前代次存入 _retryPointerRelease 并按 50ms 重试，仅在新按下收到后端确认或新释放到来后才覆盖。
+function deliverVncPointerRelease(pane, x, y, buttonMask, { bypassReadOnly = false } = {}) {
+  const sid = pane?.sessionId;
+  if (!sid || (!bypassReadOnly && pane.readOnly)) return false;
+  const epoch = pane._inputEpoch || 0;
+  const seq = nextVncPointerSeq(pane);
+  pane._retryPointerRelease = null;
+  const onAck = () => {
+    if (pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+    if (pane._pointerSeq !== seq) return;
+    pane._retryPointerRelease = null;
+  };
+  const onFail = () => {
+    if (pane.disposed || pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+    if (pane._pointerSeq !== seq) return;
+    pane._retryPointerRelease = { x, y, buttonMask, seq };
+    scheduleVncReleaseRetry(pane, sid, epoch);
+  };
+  let res;
+  try {
+    res = api('vnc:input', { sessionId: sid, input: { kind: 'pointer', x, y, buttonMask } });
+  } catch {
+    onFail();
+    return false;
+  }
+  if (res && typeof res.then === 'function') {
+    res.then(onAck, onFail);
+  } else {
+    onAck();
+  }
   return true;
+}
+
+/// 绕开只读拦截的按键释放投递：先乐观移出 pressedKeys，若后端满队拒绝则在失败回调中放回
+/// pressedKeys 并绑定代次自动重试直至确认，既保持同步状态契约又绝不静默遗忘远端按下态。
+function deliverVncKeyRelease(pane, keysym) {
+  const sid = pane?.sessionId;
+  if (!sid) return false;
+  const epoch = pane._inputEpoch || 0;
+  const seq = nextVncKeySeq(pane, keysym);
+  pane.pressedKeys?.delete(keysym);
+  pane._retryReleaseKeys?.delete(keysym);
+  const onAck = () => {
+    if (pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+    if (pane._keySeq?.get(keysym) !== seq) return;
+    if (!pane._ackedReleaseSeq) pane._ackedReleaseSeq = new Map();
+    pane._ackedReleaseSeq.set(keysym, seq);
+    // 若同一键已有更新的 keydown 正在等待确认，绝不能清除新按下写入的 pressedKeys 记录。
+    if (!((pane._inFlightKeyDown?.get(keysym) || 0) > 0)) {
+      pane.pressedKeys?.delete(keysym);
+    }
+    pane._retryReleaseKeys?.delete(keysym);
+  };
+  const onFail = () => {
+    if (pane.disposed || pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+    if (pane._keySeq?.get(keysym) !== seq) return;
+    pane.pressedKeys?.add(keysym);
+    if (!pane._retryReleaseKeys) pane._retryReleaseKeys = new Map();
+    pane._retryReleaseKeys.set(keysym, seq);
+    scheduleVncReleaseRetry(pane, sid, epoch);
+  };
+  let res;
+  try {
+    const keySeq = nextVncWireKeySeq(pane);
+    res = api('vnc:input', { sessionId: sid, input: { kind: 'key', keysym, down: false }, keySeq });
+  } catch {
+    onFail();
+    return false;
+  }
+  if (res && typeof res.then === 'function') {
+    res.then(onAck, onFail);
+  } else {
+    onAck();
+  }
+  return true;
+}
+
+/// 同键最后一个在途 keydown 结算后，按当前最新代次与最近已确认释放状态收敛 pressedKeys / 重试队列。
+function reconcileVncKeyIdle(pane, sid, epoch, keysym) {
+  if (pane.disposed || pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+  if ((pane._inFlightKeyDown?.get(keysym) || 0) > 0) return;
+  if (pane._retryReleaseKeys?.has(keysym)) {
+    scheduleVncReleaseRetry(pane, sid, epoch);
+    return;
+  }
+  const curSeq = pane._keySeq?.get(keysym) || 0;
+  if (curSeq > 0 && pane._ackedReleaseSeq?.get(keysym) === curSeq) {
+    pane.pressedKeys?.delete(keysym);
+  }
+}
+
+function sendVncKeySym(pane, keysym, down) {
+  if (keysym === null || keysym === undefined) return null;
+  if (!pane?.sessionId || pane.readOnly) return keysym;
+  if (down) {
+    const sid = pane.sessionId;
+    const epoch = pane._inputEpoch || 0;
+    const prevSeq = pane._keySeq?.get(keysym) || 0;
+    pane.pressedKeys?.add(keysym);
+    if (!pane._inFlightKeyDown) pane._inFlightKeyDown = new Map();
+    pane._inFlightKeyDown.set(keysym, (pane._inFlightKeyDown.get(keysym) || 0) + 1);
+    const finishInFlight = () => {
+      const next = (pane._inFlightKeyDown?.get(keysym) || 1) - 1;
+      if (next <= 0) pane._inFlightKeyDown?.delete(keysym);
+      else pane._inFlightKeyDown?.set(keysym, next);
+      return next <= 0;
+    };
+    let res;
+    try {
+      const keySeq = nextVncWireKeySeq(pane);
+      res = api('vnc:input', { sessionId: sid, input: { kind: 'key', keysym, down: true }, keySeq });
+    } catch {
+      if (pane.sessionId === sid && (pane._inputEpoch || 0) === epoch) {
+        if (finishInFlight()) reconcileVncKeyIdle(pane, sid, epoch, keysym);
+      }
+      return keysym;
+    }
+    const onAck = () => {
+      // 修改任何在途计数或按键状态前先校验会话与代次，防止重连后旧会话回包污染新会话。
+      if (pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+      const idle = finishInFlight();
+      if ((pane._keySeq?.get(keysym) || 0) === prevSeq) {
+        nextVncKeySeq(pane, keysym);
+        pane._ackedReleaseSeq?.delete(keysym);
+        pane.pressedKeys?.add(keysym);
+        pane._retryReleaseKeys?.delete(keysym);
+      } else if (idle) {
+        reconcileVncKeyIdle(pane, sid, epoch, keysym);
+      }
+    };
+    const onReject = () => {
+      if (pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+      const idle = finishInFlight();
+      if (idle) reconcileVncKeyIdle(pane, sid, epoch, keysym);
+    };
+    if (res && typeof res.then === 'function') {
+      res.then(onAck, onReject);
+    } else {
+      onAck();
+    }
+    return keysym;
+  }
+  deliverVncKeyRelease(pane, keysym);
+  return keysym;
 }
 
 /// 转发一次键盘事件(按 X11 KeySym);成功送出后才记录在 pressedKeys 里供失焦/切只读释放。
 export function sendVncKey(pane, event, down) {
   const keysym = keysymForEvent(event);
-  if (keysym === null) return null;
-  if (!vncInput(pane, { kind: 'key', keysym, down })) return keysym;
-  if (pane.pressedKeys) {
-    if (down) pane.pressedKeys.add(keysym);
-    else pane.pressedKeys.delete(keysym);
-  }
-  return keysym;
+  return sendVncKeySym(pane, keysym, down);
 }
 
 function releaseVncKeys(pane) {
   if (!pane?.pressedKeys?.size) return;
   for (const keysym of [...pane.pressedKeys]) {
-    pushVncKey(pane, keysym, false);
+    deliverVncKeyRelease(pane, keysym);
   }
-  pane.pressedKeys.clear();
 }
 
 function bindVncInput(pane) {
@@ -274,9 +475,52 @@ function bindVncInput(pane) {
       pane.lastPos = point;
       const bit = vncButtonBit(event.button);
       if (!bit) return;
+      const sid = pane?.sessionId;
+      if (!sid || pane.readOnly) return;
+      const epoch = pane._inputEpoch || 0;
       const nextMask = pane.buttonMask | bit;
-      if (vncInput(pane, { kind: 'pointer', x: point.x, y: point.y, buttonMask: nextMask })) {
-        pane.buttonMask = nextMask;
+      const prevSeq = pane._pointerSeq || 0;
+      pane.buttonMask = nextMask;
+      pane._inFlightPointerDown = (pane._inFlightPointerDown || 0) + 1;
+      const finishInFlight = () => {
+        pane._inFlightPointerDown = Math.max(0, (pane._inFlightPointerDown || 1) - 1);
+        return pane._inFlightPointerDown === 0;
+      };
+      let res;
+      try {
+        res = api('vnc:input', { sessionId: sid, input: { kind: 'pointer', x: point.x, y: point.y, buttonMask: nextMask } });
+      } catch {
+        if (pane.sessionId === sid && (pane._inputEpoch || 0) === epoch) {
+          if (finishInFlight() && pane._retryPointerRelease) {
+            scheduleVncReleaseRetry(pane, sid, epoch);
+          }
+        }
+        return;
+      }
+      const onAck = () => {
+        // 修改任何在途计数或重试态前先校验会话与代次，防止重连后旧回包减掉新会话计数。
+        if (pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+        const idle = finishInFlight();
+        // 仅当新按下获后端确认且期间无更新的释放事件时，才覆盖旧待重试释放。
+        if ((pane._pointerSeq || 0) === prevSeq) {
+          nextVncPointerSeq(pane);
+          pane._retryPointerRelease = null;
+        } else if (idle && pane._retryPointerRelease) {
+          scheduleVncReleaseRetry(pane, sid, epoch);
+        }
+      };
+      const onReject = () => {
+        if (pane.sessionId !== sid || (pane._inputEpoch || 0) !== epoch) return;
+        const idle = finishInFlight();
+        if (pane.disposed) return;
+        if (idle && pane._retryPointerRelease) {
+          scheduleVncReleaseRetry(pane, sid, epoch);
+        }
+      };
+      if (res && typeof res.then === 'function') {
+        res.then(onAck, onReject);
+      } else {
+        onAck();
       }
     },
     onUp: (event) => {
@@ -287,12 +531,12 @@ function bindVncInput(pane) {
         pane.buttonMask &= ~bit;
         const last = pane.lastPos;
         if (!last) return;
-        vncInput(pane, { kind: 'pointer', x: last.x, y: last.y, buttonMask: pane.buttonMask });
+        deliverVncPointerRelease(pane, last.x, last.y, pane.buttonMask);
         return;
       }
       pane.lastPos = point;
       if (bit) pane.buttonMask &= ~bit;
-      vncInput(pane, { kind: 'pointer', x: point.x, y: point.y, buttonMask: pane.buttonMask });
+      deliverVncPointerRelease(pane, point.x, point.y, pane.buttonMask);
     },
     onMove: (event) => {
       const point = vncDesktopPoint(pane, event);
@@ -328,7 +572,7 @@ function bindVncInput(pane) {
     releaseVncKeys(pane);
     if (pane.buttonMask) {
       pane.buttonMask = 0;
-      vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: 0 });
+      deliverVncPointerRelease(pane, pane.lastPos.x, pane.lastPos.y, 0, { bypassReadOnly: true });
     }
   });
 }
@@ -422,6 +666,7 @@ export async function connectVncPane(pane) {
   pane.badFrames = 0;
   pane.bytesIn = 0;
   pane.buttonMask = 0;
+  clearVncReleaseRetry(pane);
   pane.pressedKeys?.clear?.();
   renderVncOverlay(pane);
   const channel = makeFrameChannel(pane, { generation: frameGen });
@@ -476,6 +721,7 @@ function teardownVncPane(pane, { phase = 'idle', reason = '', dispose = false } 
   pane.connecting = false;
   pane.pendingPaste = null;
   pane.buttonMask = 0;
+  clearVncReleaseRetry(pane);
   pane.pressedKeys?.clear?.();
   return sessionId;
 }
@@ -582,7 +828,7 @@ export function sendVncShortcut(pane, shortcutId) {
   if (!target.sessionId) { toast('VNC 桌面尚未连接', 'error'); return false; }
   if (target.readOnly) { toast('只读模式下不能发送快捷键', 'error'); return false; }
   for (const input of shortcutKeyEvents(shortcut)) {
-    api('vnc:input', { sessionId: target.sessionId, input }).catch(() => {});
+    sendVncKeySym(target, input.keysym, input.down);
   }
   target.surface?.focus?.({ preventScroll: true });
   return true;
@@ -606,10 +852,8 @@ export function setVncReadOnly(pane, value) {
   if (pane.readOnly) {
     releaseVncKeys(pane);
     if (pane.buttonMask) {
-      const mask = pane.buttonMask;
       pane.buttonMask = 0;
-      vncInput(pane, { kind: 'pointer', x: pane.lastPos.x, y: pane.lastPos.y, buttonMask: 0 });
-      void mask;
+      deliverVncPointerRelease(pane, pane.lastPos.x, pane.lastPos.y, 0, { bypassReadOnly: true });
     }
   }
   refreshVncBar(pane);

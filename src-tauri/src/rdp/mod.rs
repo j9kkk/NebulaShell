@@ -17,13 +17,13 @@ mod session;
 mod session_io;
 mod settings;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 
 // NBFR 帧协议与 FrameSink 由 remote_frame.rs 统一提供，RDP / VNC 共用同一份编码分支。
 pub use crate::remote_frame::{
@@ -77,6 +77,238 @@ pub enum RdpCommand {
     Disconnect,
 }
 
+/// RDP 有界指令队列常规上限（含按序入队的移动/点击/滚轮/键盘/缩放）。
+pub const RDP_CMD_QUEUE_CAP: usize = 256;
+/// 释放事件（按键抬起 / 鼠标抬起 / ReleaseAll）额外预留槽位，满队时绝不静默丢弃释放。
+pub const RDP_RELEASE_RESERVE: usize = 64;
+
+fn is_release_input(payload: &RdpInputPayload) -> bool {
+    matches!(
+        payload,
+        RdpInputPayload::MouseButton { pressed: false, .. }
+            | RdpInputPayload::Scancode { pressed: false, .. }
+            | RdpInputPayload::Unicode { pressed: false, .. }
+            | RdpInputPayload::ReleaseAll
+    )
+}
+
+#[derive(Default)]
+struct RdpQueueState {
+    items: VecDeque<RdpCommand>,
+    resync: bool,
+    last_popped_resync: bool,
+    disconnect: bool,
+    pending_release_all: bool,
+    rx_closed: bool,
+}
+
+/// RDP 单一保序有界指令队列：
+/// - 互斥锁仅在纳秒级入队/出队内持有，绝不跨 `.await`；
+/// - 仅合并队列尾部相邻的 `MouseMove`，严格保持 `Move → Click → Wheel → Move` 时序；
+/// - `Resync` 与 `Disconnect` 使用独立合并信号位，满队永不丢失；
+/// - 释放事件享有预留容量，极端过载退化为 `ReleaseAll` 状态收敛，防止远端粘键。
+pub(crate) struct RdpCommandQueue {
+    state: StdMutex<RdpQueueState>,
+    notify: Notify,
+}
+
+pub(crate) struct RdpCommandReceiver {
+    queue: Arc<RdpCommandQueue>,
+}
+
+impl Drop for RdpCommandReceiver {
+    fn drop(&mut self) {
+        let mut st = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.rx_closed = true;
+    }
+}
+
+impl RdpQueueState {
+    /// 一旦主队列腾出预留槽位，立刻把挂起的 `ReleaseAll` 落进 FIFO 尾部，
+    /// 确保它严格排在所有后续新输入之前且绝不被持续入队饿死。
+    fn materialize_pending_release(&mut self) {
+        if self.pending_release_all && self.items.len() < RDP_CMD_QUEUE_CAP + RDP_RELEASE_RESERVE {
+            self.items
+                .push_back(RdpCommand::Input(RdpInputPayload::ReleaseAll));
+            self.pending_release_all = false;
+        }
+    }
+}
+
+impl RdpCommandQueue {
+    pub(crate) fn new_pair() -> (Arc<Self>, RdpCommandReceiver) {
+        let queue = Arc::new(Self {
+            state: StdMutex::new(RdpQueueState::default()),
+            notify: Notify::new(),
+        });
+        let rx = RdpCommandReceiver {
+            queue: queue.clone(),
+        };
+        (queue, rx)
+    }
+
+    pub(crate) fn push_input(&self, payload: RdpInputPayload) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.rx_closed {
+            return Err("RDP 会话已结束".to_string());
+        }
+        st.materialize_pending_release();
+        // 仅合并相邻尾部 MouseMove（且不跨越未落队的 pending_release_all 屏障），保持严格先后顺序。
+        if let RdpInputPayload::MouseMove { x, y } = payload {
+            if !st.pending_release_all {
+                if let Some(RdpCommand::Input(RdpInputPayload::MouseMove { x: px, y: py })) =
+                    st.items.back_mut()
+                {
+                    *px = x;
+                    *py = y;
+                    drop(st);
+                    self.notify.notify_one();
+                    return Ok(());
+                }
+            }
+            if st.pending_release_all || st.items.len() >= RDP_CMD_QUEUE_CAP {
+                return Err("RDP 输入队列繁忙，请稍候".to_string());
+            }
+            st.items.push_back(RdpCommand::Input(payload));
+            drop(st);
+            self.notify.notify_one();
+            return Ok(());
+        }
+        if is_release_input(&payload) {
+            if !st.pending_release_all && st.items.len() < RDP_CMD_QUEUE_CAP + RDP_RELEASE_RESERVE {
+                st.items.push_back(RdpCommand::Input(payload));
+            } else {
+                // 极端过载连预留槽也耗尽时，记录待执行 ReleaseAll 确保远端不会粘键。
+                st.pending_release_all = true;
+            }
+            drop(st);
+            self.notify.notify_one();
+            return Ok(());
+        }
+        if st.pending_release_all || st.items.len() >= RDP_CMD_QUEUE_CAP {
+            return Err("RDP 输入队列繁忙，请稍候".to_string());
+        }
+        st.items.push_back(RdpCommand::Input(payload));
+        drop(st);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn push_resize(
+        &self,
+        width: u32,
+        height: u32,
+        scale_factor: Option<u32>,
+    ) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.rx_closed {
+            return Err("RDP 会话已结束".to_string());
+        }
+        if let Some(RdpCommand::Resize {
+            width: pw,
+            height: ph,
+            scale_factor: ps,
+        }) = st.items.back_mut()
+        {
+            *pw = width;
+            *ph = height;
+            *ps = scale_factor;
+            drop(st);
+            self.notify.notify_one();
+            return Ok(());
+        }
+        if st.items.len() >= RDP_CMD_QUEUE_CAP {
+            return Err("RDP 指令队列繁忙，请稍候".to_string());
+        }
+        st.items.push_back(RdpCommand::Resize {
+            width,
+            height,
+            scale_factor,
+        });
+        drop(st);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn request_resync(&self) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.rx_closed {
+            return Err("RDP 会话已结束".to_string());
+        }
+        st.resync = true;
+        drop(st);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn request_disconnect(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.disconnect = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn pop_next(&self) -> Option<RdpCommand> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.disconnect {
+            st.disconnect = false;
+            return Some(RdpCommand::Disconnect);
+        }
+        let has_work = !st.items.is_empty() || st.pending_release_all;
+        // 连续高频 Resync 与输入/补偿释放交替公平出队，绝不饿死主队列或 ReleaseAll。
+        if st.resync && (!st.last_popped_resync || !has_work) {
+            st.resync = false;
+            st.last_popped_resync = true;
+            return Some(RdpCommand::Resync);
+        }
+        st.last_popped_resync = false;
+        if let Some(cmd) = st.items.pop_front() {
+            // 腾出槽位后立即把溢出登记的 ReleaseAll 落入队尾，使其永远先于后续新输入出队。
+            st.materialize_pending_release();
+            return Some(cmd);
+        }
+        if st.pending_release_all {
+            st.pending_release_all = false;
+            return Some(RdpCommand::Input(RdpInputPayload::ReleaseAll));
+        }
+        if st.resync {
+            st.resync = false;
+            st.last_popped_resync = true;
+            return Some(RdpCommand::Resync);
+        }
+        None
+    }
+}
+
+impl RdpCommandReceiver {
+    /// 取消安全的异步出队：先注册 Notify waiter 再检查队列，避免丢唤醒且不跨 await 持锁。
+    pub(crate) async fn recv(&self) -> Option<RdpCommand> {
+        loop {
+            let notified = self.queue.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(cmd) = self.queue.pop_next() {
+                return Some(cmd);
+            }
+            if Arc::strong_count(&self.queue) == 1 {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&self) -> Result<RdpCommand, mpsc::error::TryRecvError> {
+        if let Some(cmd) = self.queue.pop_next() {
+            return Ok(cmd);
+        }
+        if Arc::strong_count(&self.queue) == 1 {
+            return Err(mpsc::error::TryRecvError::Disconnected);
+        }
+        Err(mpsc::error::TryRecvError::Empty)
+    }
+}
+
 /// 在线 RDP 会话句柄。
 pub struct RdpSession {
     pub session_id: String,
@@ -85,7 +317,7 @@ pub struct RdpSession {
     pub hops: usize,
     pub epoch: u64,
     pub alive: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<RdpCommand>,
+    queue: Arc<RdpCommandQueue>,
 }
 
 /// RDP 专用运行时：current-thread runtime + LocalSet，跑在独立线程上。
@@ -286,8 +518,8 @@ impl RdpService {
         &self,
         session_id: &str,
         epoch: u64,
-    ) -> mpsc::UnboundedReceiver<RdpCommand> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> RdpCommandReceiver {
+        let (queue, rx) = RdpCommandQueue::new_pair();
         self.add_session(Arc::new(RdpSession {
             session_id: session_id.to_string(),
             host: json!({}),
@@ -295,7 +527,7 @@ impl RdpService {
             hops: 0,
             epoch,
             alive: Arc::new(AtomicBool::new(true)),
-            tx,
+            queue,
         }))
         .await;
         rx
@@ -450,15 +682,14 @@ impl RdpService {
         }
     }
 
-    /// 发送键盘/鼠标输入（IPC 入口）。
+    /// 发送键盘/鼠标输入（IPC 入口）。统一保序有界队列：合并相邻 MouseMove，永不丢释放。
     pub async fn send_input(
         &self,
         session_id: &str,
         payload: RdpInputPayload,
     ) -> Result<(), String> {
-        let tx = self.command_tx(session_id).await?;
-        tx.send(RdpCommand::Input(payload))
-            .map_err(|_| "RDP 会话已结束".to_string())
+        let session = self.session_handle(session_id).await?;
+        session.queue.push_input(payload)
     }
 
     /// 调整远端分辨率。
@@ -469,31 +700,22 @@ impl RdpService {
         height: u32,
         scale_factor: Option<u32>,
     ) -> Result<(), String> {
-        let tx = self.command_tx(session_id).await?;
-        tx.send(RdpCommand::Resize {
-            width,
-            height,
-            scale_factor,
-        })
-        .map_err(|_| "RDP 会话已结束".to_string())
+        let session = self.session_handle(session_id).await?;
+        session.queue.push_resize(width, height, scale_factor)
     }
 
-    /// 请求立即重推一帧整桌面（前端帧队列溢流恢复用）。
+    /// 请求立即重推一帧整桌面（前端帧队列溢流恢复用）；使用独立合并信号位，满队不丢失。
     pub async fn resync(&self, session_id: &str) -> Result<(), String> {
-        let tx = self.command_tx(session_id).await?;
-        tx.send(RdpCommand::Resync)
-            .map_err(|_| "RDP 会话已结束".to_string())
+        let session = self.session_handle(session_id).await?;
+        session.queue.request_resync()
     }
 
-    async fn command_tx(
-        &self,
-        session_id: &str,
-    ) -> Result<mpsc::UnboundedSender<RdpCommand>, String> {
+    async fn session_handle(&self, session_id: &str) -> Result<Arc<RdpSession>, String> {
         self.sessions
             .lock()
             .await
             .get(session_id)
-            .map(|s| s.tx.clone())
+            .cloned()
             .ok_or_else(|| format!("RDP 会话不存在: {session_id}"))
     }
 
@@ -506,7 +728,7 @@ impl RdpService {
         let session = self.sessions.lock().await.get(session_id).cloned();
         if let Some(session) = session {
             session.alive.store(false, Ordering::SeqCst);
-            let _ = session.tx.send(RdpCommand::Disconnect);
+            session.queue.request_disconnect();
             return Ok(());
         }
         if canceled {
@@ -533,7 +755,7 @@ impl RdpService {
         }
         if let Some(session) = self.drop_session(session_id).await {
             session.alive.store(false, Ordering::SeqCst);
-            let _ = session.tx.send(RdpCommand::Disconnect);
+            session.queue.request_disconnect();
         }
     }
 }

@@ -242,3 +242,299 @@ test('releaseSelectionExplain 移除 pane scroll 监听、取消挂起 scrollFra
   // 再解一次不报错(幂等)
   fns.releaseSelectionExplain(session);
 });
+
+test('F-001 刷屏合帧与在途背压:大流量切 rAF 合帧,在途超 512KiB 暂停喂写并在回调后按序恢复', async () => {
+  const state = baseState();
+  const microtasks = [];
+  const rafs = new Map();
+  let rafSeq = 0;
+  const timers = new Map();
+  let timerSeq = 0;
+  const stubs = {
+    'src/modules/core.js': {
+      $: () => null, activeTab: () => null, api: async () => ({}), copyText: (t) => t,
+      hasOpenModal: () => false, openExternalLink() {}, toast() {}, state,
+    },
+    'src/modules/keymap.js': { accelOf: () => '', appShortcutOf: () => false, matchAction: () => false },
+    'src/modules/monitor.js': { dropSessionMetrics() {}, renderMonitorBar() {}, renderMonitorDrawer() {} },
+    'src/modules/sftp.js': { syncFilePaneTerminalEntries() {} },
+    'src/modules/file-transfer.js': { confirmTransferInterrupt: async () => true },
+    '@xterm/xterm': { Terminal: class {} },
+    '@xterm/addon-fit': { FitAddon: class {} },
+    '@xterm/addon-search': { SearchAddon: class {} },
+    '@xterm/addon-web-links': { WebLinksAddon: class {} },
+    '@xterm/addon-image': { ImageAddon: class {} },
+    'src/modules/theme.js': { clampTermFontSize: (n) => n, termFontStack: () => '', termTheme: () => ({}) },
+  };
+  let hub;
+  const ns = await loadModule('src/modules/terminal/stream.js', {
+    stubs,
+    globals: {
+      queueMicrotask: (fn) => microtasks.push(fn),
+      requestAnimationFrame: (fn) => { const id = ++rafSeq; rafs.set(id, fn); return id; },
+      cancelAnimationFrame: (id) => rafs.delete(id),
+      setTimeout: (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; },
+      clearTimeout: (id) => timers.delete(id),
+      performance: { now: () => 1000 },
+    },
+    onModule: (resolved, mod) => { if (resolved === 'src/modules/terminal/hub.js') hub = mod.hub; },
+  });
+  const drainMicro = () => { while (microtasks.length) microtasks.shift()(); };
+  const drainRaf = () => {
+    for (const [id, fn] of [...rafs.entries()]) { rafs.delete(id); fn(); }
+  };
+
+  const pendingCallbacks = [];
+  const written = [];
+  const session = {
+    sessionId: 'burst-1',
+    headless: false,
+    term: {
+      // 双参签名触发真实 xterm 在途背压追踪
+      write(data, cb) {
+        written.push(data);
+        pendingCallbacks.push(cb);
+      },
+    },
+  };
+  hub.visibleSessions = () => [session];
+
+  // 1) 首包走微任务低延迟
+  ns.enqueueSshData(session, 'A'.repeat(128 * 1024));
+  assert.equal(microtasks.length, 1);
+  drainMicro();
+  assert.equal(written.length, 1);
+  assert.equal(ns.getSshStreamStats(session).inFlightChars, 128 * 1024);
+
+  // 2) 连续刷屏切入 rAF 并受 512 KiB 高水位背压
+  for (let i = 0; i < 6; i += 1) {
+    ns.enqueueSshData(session, String(i).repeat(128 * 1024));
+  }
+  assert.equal(microtasks.length, 0, '在途刷屏期间不得再走微任务逐包直写');
+  assert.equal(rafs.size, 1, '连续输出应合并到单次 rAF');
+
+  // 逐帧冲刷直至触达 512 KiB 高水位（首包 128K + 3 帧 128K = 512K）
+  for (let f = 0; f < 5; f += 1) drainRaf();
+  assert.equal(written.length, 4, '触达 512 KiB 高水位后必须暂停继续喂写 xterm');
+  assert.equal(ns.getSshStreamStats(session).inFlightChars, 512 * 1024);
+  assert.equal(ns.getSshStreamStats(session).queuedChars, 3 * 128 * 1024);
+
+  // 3) 释放 xterm 解析回调后自动恢复按序写入
+  while (pendingCallbacks.length > 0 || rafs.size > 0) {
+    if (pendingCallbacks.length > 0) pendingCallbacks.shift()();
+    drainRaf();
+  }
+  assert.equal(written.length, 7, '背压释放后全部 7 块按 FIFO 完整写入');
+  assert.equal(written.slice(1).map((s) => s[0]).join(''), '012345');
+  assert.equal(ns.getSshStreamStats(session).inFlightChars, 0);
+  assert.equal(ns.getSshStreamStats(session).queuedChars, 0);
+
+  // 4) 不可见后台会话改走 64ms 降频定时器,显式 flushSshData 可立即冲刷
+  const bg = { sessionId: 'bg-1', headless: false, term: { write(data) { written.push(data); } } };
+  ns.enqueueSshData(bg, 'X'.repeat(8192));
+  assert.equal(timers.size, 1, '后台不可见会话应走降频定时合批');
+  assert.equal([...timers.values()][0].ms, ns.SSH_STREAM_HIDDEN_FLUSH_MS);
+  ns.flushSshData(bg);
+  assert.equal(timers.size, 0, '切回前台主动 flush 必须取消挂起定时器');
+  assert.equal(written.at(-1).length, 8192);
+
+  // 5) Sol R1 Major #7: 常规写入与显式 flushSshData 均不得越过 512 KiB 真实 UTF-8 字节上限
+  const cbs2 = [];
+  const writes2 = [];
+  let maxInFlight = 0;
+  const s2 = {
+    sessionId: 'strict-bp',
+    headless: false,
+    term: {
+      write(data, cb) {
+        writes2.push(data);
+        cbs2.push(cb);
+      },
+    },
+  };
+  hub.visibleSessions = () => [s2];
+  // 先送 1 字节，再连续压入 3 字节中文字符（总计 > 768 KiB UTF-8）
+  ns.enqueueSshData(s2, '!');
+  drainMicro();
+  assert.equal(ns.getSshStreamStats(s2).inFlightBytes, 1);
+  // 262144 个 '汉' = 786432 UTF-8 字节（768 KiB）
+  ns.enqueueSshData(s2, '汉'.repeat(262144));
+  for (let i = 0; i < 10; i += 1) {
+    drainRaf();
+    maxInFlight = Math.max(maxInFlight, ns.getSshStreamStats(s2).inFlightBytes);
+  }
+  assert.ok(
+    maxInFlight <= ns.SSH_STREAM_HIGH_WATER_BYTES,
+    `常规写入在途 UTF-8 字节不得越过 512 KiB，实际 ${maxInFlight}`,
+  );
+  // 此时显式 flushSshData（切回前台/断开前冲刷）仍严守 512 KiB 上限，余量留给回调按序排空
+  ns.flushSshData(s2);
+  maxInFlight = Math.max(maxInFlight, ns.getSshStreamStats(s2).inFlightBytes);
+  assert.ok(
+    maxInFlight <= ns.SSH_STREAM_HIGH_WATER_BYTES,
+    `显式 flushSshData 在途 UTF-8 字节不得越过 512 KiB，实际 ${maxInFlight}`,
+  );
+  assert.ok(ns.getSshStreamStats(s2).queuedBytes > 0, '超出 512 KiB 的余量应留在队列待回调排空');
+  while (cbs2.length > 0 || rafs.size > 0) {
+    if (cbs2.length > 0) cbs2.shift()();
+    drainRaf();
+    maxInFlight = Math.max(maxInFlight, ns.getSshStreamStats(s2).inFlightBytes);
+  }
+  assert.ok(maxInFlight <= ns.SSH_STREAM_HIGH_WATER_BYTES);
+  assert.equal(writes2.join(''), '!' + '汉'.repeat(262144), '所有多字节输出必须无损按序排空');
+
+  // 6) Sol R1 Minor #2: 切到纯 RDP/VNC 标签后 visibleSessions() 合法返回 []，后台 SSH 走降频定时而非前台微任务
+  state.tabs.set('tab-rdp', { id: 'tab-rdp', kind: 'rdp' });
+  hub.visibleSessions = () => [];
+  const hiddenSsh = {
+    sessionId: 'ssh-behind-rdp',
+    tabId: 'tab-ssh',
+    headless: false,
+    term: { write(data) { written.push(data); } },
+  };
+  const beforeTimers = timers.size;
+  ns.enqueueSshData(hiddenSsh, 'hello');
+  assert.equal(microtasks.length, 0, '纯 RDP/VNC 标签下后台 SSH 不得走前台微任务');
+  assert.equal(timers.size, beforeTimers + 1, '后台 SSH 应走 64ms 降频定时器');
+  ns.flushSshData(hiddenSsh, { discard: true });
+
+  // 7) Sol R4 #3: 后台 64ms 节拍下 ~4 MiB/s 持续输入（xterm 即时解析）零积压；
+  //    且当 xterm 停滞在 512 KiB 在途时，queuedBytes 严格受 2 MiB 硬上限约束不无限增长。
+  let fastWrites = 0;
+  let maxHiddenInFlight = 0;
+  const hiddenFast = {
+    sessionId: 'ssh-hidden-fast',
+    tabId: 'tab-ssh',
+    headless: false,
+    term: {
+      write(data, cb) {
+        fastWrites += data.length;
+        maxHiddenInFlight = Math.max(maxHiddenInFlight, ns.getSshStreamStats(hiddenFast).inFlightBytes);
+        cb();
+      },
+    },
+  };
+  for (let tick = 0; tick < 40; tick += 1) {
+    // 每 64ms 收到 256 KiB（≈ 4 MiB/s）
+    ns.enqueueSshData(hiddenFast, 'K'.repeat(256 * 1024));
+    for (const [id, t] of [...timers.entries()]) { timers.delete(id); t.fn(); }
+  }
+  assert.equal(fastWrites, 40 * 256 * 1024, '后台 4 MiB/s 持续输入在 xterm 正常解析下应零丢失全部排空');
+  assert.equal(ns.getSshStreamStats(hiddenFast).queuedBytes, 0, '不得在 64ms 节拍下积压数十 MiB');
+  assert.equal(ns.getSshStreamStats(hiddenFast).droppedBytes, 0);
+  assert.ok(maxHiddenInFlight <= ns.SSH_STREAM_HIGH_WATER_BYTES);
+
+  // xterm 解析停滞时，6 MiB 洪泛输入必须严格受 SSH_STREAM_MAX_QUEUED_BYTES (2 MiB) 封顶
+  const stalledCbs = [];
+  const hiddenStalled = {
+    sessionId: 'ssh-hidden-stalled',
+    tabId: 'tab-ssh',
+    headless: false,
+    term: {
+      write(_data, cb) { stalledCbs.push(cb); },
+    },
+  };
+  for (let i = 0; i < 48; i += 1) {
+    ns.enqueueSshData(hiddenStalled, String.fromCharCode(65 + (i % 26)).repeat(128 * 1024));
+    const st = ns.getSshStreamStats(hiddenStalled);
+    assert.ok(
+      st.queuedBytes <= ns.SSH_STREAM_MAX_QUEUED_BYTES,
+      `queuedBytes 不得超过 2 MiB 硬上限，实际 ${st.queuedBytes}`,
+    );
+  }
+  assert.ok(ns.getSshStreamStats(hiddenStalled).droppedBytes > 0, '超过 2 MiB 硬上限应记录裁剪字节数');
+  ns.flushSshData(hiddenStalled, { discard: true });
+});
+
+test('F-001 真实 @xterm/xterm 解析器回归: 队列裁剪丢弃 OSC 结束符后注入 VT 复位,保留尾部提示符正常显示', async () => {
+  const { default: xtermPkg } = await import('@xterm/xterm');
+  const { Terminal } = xtermPkg;
+  const state = baseState();
+  state.tabs.set('tab-rdp', { id: 'tab-rdp', kind: 'rdp' });
+  const microtasks = [];
+  const rafs = new Map();
+  let rafSeq = 0;
+  const timers = new Map();
+  let timerSeq = 0;
+  let hub;
+  const ns = await loadModule('src/modules/terminal/stream.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: () => null, activeTab: () => null, api: async () => ({}), copyText: (t) => t,
+        hasOpenModal: () => false, openExternalLink() {}, toast() {}, state,
+      },
+    },
+    globals: {
+      queueMicrotask: (fn) => microtasks.push(fn),
+      requestAnimationFrame: (fn) => { const id = ++rafSeq; rafs.set(id, fn); return id; },
+      cancelAnimationFrame: (id) => rafs.delete(id),
+      setTimeout: (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; },
+      clearTimeout: (id) => timers.delete(id),
+      performance: { now: () => 2000 },
+    },
+    onModule: (resolved, mod) => { if (resolved === 'src/modules/terminal/hub.js') hub = mod.hub; },
+  });
+
+  // 为真实 @xterm/xterm Terminal 提供最小无头浏览器全局
+  const prevWin = globalThis.window;
+  const prevSelf = globalThis.self;
+  const prevDoc = globalThis.document;
+  globalThis.window = globalThis;
+  globalThis.self = globalThis;
+  globalThis.document = {
+    createElement: () => ({ style: {}, getContext: () => null, classList: { add() {}, remove() {} } }),
+  };
+
+  const realTerm = new Terminal({ cols: 80, rows: 10, allowProposedApi: true });
+  try {
+    // 先把真实 xterm 推入未闭合的 OSC 状态（等待 1 字节 BEL \x07）
+    await new Promise((resolve) => realTerm.write('\x1b]0;long-title-unterminated', resolve));
+
+    const heldCbs = [];
+    const session = {
+      sessionId: 'real-xterm-osc',
+      tabId: 'tab-ssh',
+      headless: false,
+      term: {
+        write(data, cb) {
+          realTerm.write(data, () => {
+            heldCbs.push(cb);
+          });
+        },
+      },
+    };
+    hub.visibleSessions = () => [];
+
+    // 入队 1 字节 OSC 结束符 BEL + 2 MiB 载荷（正好超限 1 字节，精准裁掉 1 字节 BEL）
+    const tailMarker = 'PROMPT_RECOVERED$ ';
+    const filler = ' '.repeat(ns.SSH_STREAM_MAX_QUEUED_BYTES - tailMarker.length);
+    ns.enqueueSshData(session, '\x07');
+    ns.enqueueSshData(session, filler + tailMarker);
+    assert.equal(ns.getSshStreamStats(session).droppedBytes, 1, '精准复现只裁掉 1 字节 OSC 结束符');
+
+    // 排空所有挂起定时器与真实 xterm 回调
+    let guard = 0;
+    while ((timers.size > 0 || rafs.size > 0 || heldCbs.length > 0 || ns.getSshStreamStats(session).queuedBytes > 0) && guard++ < 50) {
+      for (const [id, t] of [...timers.entries()]) { timers.delete(id); t.fn(); }
+      for (const [id, fn] of [...rafs.entries()]) { rafs.delete(id); fn(); }
+      await new Promise((r) => setTimeout(r, 5));
+      while (heldCbs.length > 0) heldCbs.shift()();
+    }
+
+    const buf = realTerm.buffer.active;
+    const lines = [];
+    for (let y = 0; y < buf.length; y += 1) {
+      const line = buf.getLine(y)?.translateToString(true) || '';
+      if (line) lines.push(line);
+    }
+    assert.ok(
+      lines.some((l) => l.includes(tailMarker.trim())),
+      `裁掉 OSC 结束符后注入 VT 复位必须让真实 xterm 正常渲染保留尾部提示符，实际尾部行: ${JSON.stringify(lines.slice(-5))}`,
+    );
+  } finally {
+    realTerm.dispose();
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevSelf === undefined) delete globalThis.self; else globalThis.self = prevSelf;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});

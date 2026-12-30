@@ -277,11 +277,22 @@ class FakeElement {
       }
     }
   }
+  get nextElementSibling() {
+    if (!this.parentElement) return null;
+    const siblings = this.parentElement.children;
+    const idx = siblings.indexOf(this);
+    if (idx < 0) return null;
+    for (let i = idx + 1; i < siblings.length; i += 1) {
+      if (!siblings[i].tagName?.startsWith('#')) return siblings[i];
+    }
+    return null;
+  }
   insertBefore(child, ref) {
     if (!ref) return this.appendChild(child);
+    if (child === ref) return child;
+    if (child.parentElement) child.remove();
     const idx = this.children.indexOf(ref);
     if (idx < 0) return this.appendChild(child);
-    if (child.parentElement) child.remove();
     child.parentElement = this;
     this.children.splice(idx, 0, child);
     return child;

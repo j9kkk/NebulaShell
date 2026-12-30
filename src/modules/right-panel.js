@@ -114,7 +114,11 @@ export function setRightPanel(open, tab = null) {
   else if (wasOpen) syncTabsThumb(root, null);
   document.body?.classList?.toggle('rp-monitor-open', open && target === 'monitor');
   syncOverlayRegistration();
+  const wasMonitorShown = wasOpen && before === 'monitor';
+  const isMonitorShown = open && target === 'monitor';
   if (open && (!wasOpen || target !== before)) onShown(target, triggerEl);
+  // 关闭监控抽屉或从监控页签切到 AI 页签时对称通知 monitor 模块收口悬停与后端降频焦点（F-002）。
+  if (wasMonitorShown && !isMonitorShown) renderMonitorDrawer();
   // 窄宽覆盖模式下不占用文档流,打开/关闭不触发终端重排;停靠模式走面板过渡帧预算闸门单次收口
   if (open !== wasOpen) {
     if (isRightPanelOverlay()) {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::events::emit_evt;
 use crate::state::{record_session_connected, record_session_event, record_session_log};
 
-use super::exec::{shut_down_channel, take_utf8};
+use super::exec::{has_decodable_utf8, shut_down_channel, take_utf8_up_to};
 use super::handler::{
     channel_open_error, connect_err, BoxStream, DisconnectSignal, FpMismatch, SshHandler,
 };
@@ -23,6 +23,12 @@ use super::{SetupHandles, SshService, TransportKiller};
 /// 数据泵每轮输出预算(条数 + 字节数)，防止持续洪泛独占单轮调度。
 pub(super) const PUMP_OUTPUT_MAX_MSGS: usize = 32;
 pub(super) const PUMP_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+/// 连续输出合帧时间窗（毫秒）：空闲首包立即发射保交互低延迟，连续刷屏按 10ms / 128 KiB
+/// 合并后再跨进程 emit_evt，将高频 IPC 序列化频次压缩约 8x~20x。设为 0 可一键回切逐轮直发。
+pub(super) const PUMP_COALESCE_MS: u64 = 10;
+pub(super) const PUMP_COALESCE_MAX_BYTES: usize = 128 * 1024;
+/// 距上次发射超过该阈值视为交互空闲态，下一批输出立即直发不进入合帧等待。
+pub(super) const PUMP_IDLE_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(24);
 /// 数据泵每轮输入预算(条数 + 字节数)：每轮独立执行，确保持续输出下交互按键与 Ctrl+C 不饥饿。
 pub(super) const PUMP_INPUT_MAX_MSGS: usize = 16;
 pub(super) const PUMP_INPUT_MAX_BYTES: usize = 32 * 1024;
@@ -100,21 +106,76 @@ enum IdlePumpEvent {
     Resize(Result<Option<(u32, u32)>, ()>),
     Write(Option<QueuedWrite>),
     Channel(Option<russh::ChannelMsg>),
+    CoalesceFlush,
 }
 
 /// 终端 shell 双向数据泵：每轮独立调度窗口尺寸合并、有界输入预算与有界输出合帧，
 /// 即使远端持续满速输出，按键/Ctrl+C/resize 仍在每轮稳定前进。
 pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
+    channel: C,
+    writer_rx: WriteReceiver,
+    resize_rx: ResizeReceiver,
+    pump_session: Arc<Session>,
+    pump_sid: String,
+    sink: S,
+) {
+    run_shell_pump_with_coalesce(
+        channel,
+        writer_rx,
+        resize_rx,
+        pump_session,
+        pump_sid,
+        sink,
+        std::time::Duration::from_millis(PUMP_COALESCE_MS),
+    )
+    .await;
+}
+
+/// 可配置合帧窗口的双向数据泵实现（`coalesce_window == 0` 时退化为逐轮立即发射，
+/// 既作为回滚开关，也供单测验证不同合帧预算）。
+pub(super) async fn run_shell_pump_with_coalesce<C: ShellPumpChannel, S: ShellPumpSink>(
     mut channel: C,
     mut writer_rx: WriteReceiver,
     mut resize_rx: ResizeReceiver,
     pump_session: Arc<Session>,
     pump_sid: String,
     mut sink: S,
+    coalesce_window: std::time::Duration,
 ) {
-    let mut pending: Vec<u8> = Vec::new(); // 跨消息未拼完的多字节序列
-    let mut batch: Vec<u8> = Vec::new(); // 本轮累积的数据(合帧)
+    let mut pending: Vec<u8> = Vec::new(); // 跨消息未拼完的多字节序列 + 时间窗内累积输出
+    let mut batch: Vec<u8> = Vec::new(); // 本轮收干的数据
     let mut exit: Option<Value> = None;
+    let mut coalesce_deadline: Option<tokio::time::Instant> = None;
+    let mut last_emit_at: Option<tokio::time::Instant> = None;
+
+    // 发射完整 UTF-8 前缀；单次绝不超过 PUMP_COALESCE_MAX_BYTES（128 KiB）。
+    // `drain_all = true` 用于退出/写失败/定时到期/0ms 回滚，循环排干全部可解码字节；
+    // 常规路径发射一个有界块，并在原始 `pending` 仍 >= 128 KiB 时继续按 128 KiB 上限分片排干至 < 128 KiB，
+    // 防止持续非法字节流（单字节扩张为 3 字节 U+FFFD）因消耗慢于读取而持续积压。
+    let flush_pending = |pending: &mut Vec<u8>,
+                         coalesce_deadline: &mut Option<tokio::time::Instant>,
+                         last_emit_at: &mut Option<tokio::time::Instant>,
+                         pump_session: &Arc<Session>,
+                         sink: &mut S,
+                         drain_all: bool| {
+        *coalesce_deadline = None;
+        loop {
+            if pending.is_empty() {
+                break;
+            }
+            let text = take_utf8_up_to(pending, PUMP_COALESCE_MAX_BYTES);
+            if text.is_empty() {
+                break;
+            }
+            if is_alive(pump_session) {
+                sink.on_data(&text);
+                *last_emit_at = Some(tokio::time::Instant::now());
+            }
+            if !drain_all && pending.len() < PUMP_COALESCE_MAX_BYTES {
+                break;
+            }
+        }
+    };
 
     'pump: loop {
         if !is_alive(&pump_session) {
@@ -146,6 +207,15 @@ pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
                     did_control_or_input = true;
                     if !pump_session.read_only.load(Ordering::SeqCst) && is_alive(&pump_session) {
                         if let Err(error) = channel.send_data(item.as_slice()).await {
+                            // 写失败退出前先冲刷合帧窗口内已收到的完整 UTF-8 尾包，保证 data → status 顺序。
+                            flush_pending(
+                                &mut pending,
+                                &mut coalesce_deadline,
+                                &mut last_emit_at,
+                                &pump_session,
+                                &mut sink,
+                                true,
+                            );
                             if is_alive(&pump_session) {
                                 sink.on_write_error(&error);
                             }
@@ -198,14 +268,22 @@ pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
             }
         }
 
-        // 4) 仅当本轮无输入、无尺寸变化、无输出且未退出时才阻塞等待事件。
+        // 4) 仅当本轮无输入、无尺寸变化、无输出且未退出时才阻塞等待事件；
+        //    若合帧窗口内尚有待刷字节，同时监听窗口截止时刻保证尾包在窗口内必刷出。
         let mut blocked_in_idle = false;
+        let mut force_flush = false;
         if !did_control_or_input && batch.is_empty() && exit.is_none() {
             blocked_in_idle = true;
+            let flush_at = coalesce_deadline;
             let ev = tokio::select! {
                 r = resize_rx.changed() => IdlePumpEvent::Resize(r),
                 d = writer_rx.recv() => IdlePumpEvent::Write(d),
                 m = channel.wait_msg() => IdlePumpEvent::Channel(m),
+                _ = async {
+                    if let Some(at) = flush_at {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if flush_at.is_some() => IdlePumpEvent::CoalesceFlush,
             };
             match ev {
                 IdlePumpEvent::Resize(Ok(Some((cols, rows)))) => {
@@ -217,6 +295,14 @@ pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
                 IdlePumpEvent::Write(Some(item)) => {
                     if !pump_session.read_only.load(Ordering::SeqCst) && is_alive(&pump_session) {
                         if let Err(error) = channel.send_data(item.as_slice()).await {
+                            flush_pending(
+                                &mut pending,
+                                &mut coalesce_deadline,
+                                &mut last_emit_at,
+                                &pump_session,
+                                &mut sink,
+                                true,
+                            );
                             if is_alive(&pump_session) {
                                 sink.on_write_error(&error);
                             }
@@ -226,6 +312,9 @@ pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
                     continue 'pump;
                 }
                 IdlePumpEvent::Write(None) => break 'pump,
+                IdlePumpEvent::CoalesceFlush => {
+                    force_flush = true;
+                }
                 IdlePumpEvent::Channel(msg) => match msg {
                     Some(russh::ChannelMsg::Data { ref data })
                     | Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
@@ -251,18 +340,63 @@ pub(super) async fn run_shell_pump<C: ShellPumpChannel, S: ShellPumpSink>(
             }
         }
 
-        // 5) 发射数据(仅当仍是该会话的主人,避免旧泵污染新会话)
+        // 5) 输出合帧与发射(仅当仍是该会话的主人,避免旧泵污染新会话):
+        //    空闲首包立即直发(零额外打字回显延迟);连续输出按 coalesce_window / 128 KiB 合帧。
         if !batch.is_empty() {
             pending.extend_from_slice(&batch);
-            let text = take_utf8(&mut pending);
-            if !text.is_empty() && is_alive(&pump_session) {
-                sink.on_data(&text);
+        }
+        if !pending.is_empty() {
+            if !has_decodable_utf8(&pending) {
+                // 仅剩尾部不完整 UTF-8 多字节残片：取消定时器，静候远端下一包补齐（绝不 10ms 空转唤醒）。
+                coalesce_deadline = None;
+            } else {
+                let now = tokio::time::Instant::now();
+                let idle_first_packet = coalesce_deadline.is_none()
+                    && last_emit_at
+                        .map(|t| now.saturating_duration_since(t) >= PUMP_IDLE_THRESHOLD)
+                        .unwrap_or(true);
+                let should_flush = force_flush
+                    || exit.is_some()
+                    || coalesce_window.is_zero()
+                    || idle_first_packet
+                    || pending.len() >= PUMP_COALESCE_MAX_BYTES
+                    || coalesce_deadline.is_some_and(|at| now >= at);
+                if should_flush {
+                    let drain_all = force_flush
+                        || exit.is_some()
+                        || coalesce_window.is_zero()
+                        || coalesce_deadline.is_some_and(|at| now >= at);
+                    flush_pending(
+                        &mut pending,
+                        &mut coalesce_deadline,
+                        &mut last_emit_at,
+                        &pump_session,
+                        &mut sink,
+                        drain_all,
+                    );
+                    // 按 128 KiB 切出前缀后仅在仍有可解码字节时补挂下一次合帧截止时间。
+                    if has_decodable_utf8(&pending) && !coalesce_window.is_zero() && exit.is_none() {
+                        coalesce_deadline = Some(tokio::time::Instant::now() + coalesce_window);
+                    }
+                } else if coalesce_deadline.is_none() {
+                    coalesce_deadline = Some(now + coalesce_window);
+                }
             }
+        } else if force_flush {
+            coalesce_deadline = None;
         }
 
         // 6) 通道结束:发退出状态后退出泵。日志同步写"连接已断开"标记,
         //    只在仍是该会话主人时写(避免旧泵污染重连后的新日志)。
         if let Some(st) = exit {
+            flush_pending(
+                &mut pending,
+                &mut coalesce_deadline,
+                &mut last_emit_at,
+                &pump_session,
+                &mut sink,
+                true,
+            );
             if is_alive(&pump_session) {
                 sink.on_exit(st);
             }

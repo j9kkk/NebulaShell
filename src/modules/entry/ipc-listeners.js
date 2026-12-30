@@ -206,9 +206,10 @@ function scheduleMonitorRefresh() {
     // 后台主机的采样也要收:监控面板按主机聚合展示所有会话,不再只认活动会话。
     state.metrics.set(m.sessionId, m);
     recordSessionMetrics(m.sessionId, m);
-    // 状态栏遥测胶囊仍只反映活动会话(契约不变)
-    if (m.sessionId === state.activeId) renderMonitorBar();
-    else scheduleMonitorRefresh();
+    // 状态栏遥测胶囊只反映活动会话(契约不变);监控抽屉统一走 120ms 节流合并刷新,
+    // 不让活动会话每 3s 绕过节流直调 renderMonitorDrawer。
+    if (m.sessionId === state.activeId) renderMonitorBar({ deferDrawer: true });
+    scheduleMonitorRefresh();
   });
   // 会话录制状态:后端是唯一事实源,这里只做镜像。started/stopped 由发起方
   // (toggleSessionRecord / 关闭会话)弹提示,事件不再重复;error/dropped 由事件弹。

@@ -13,35 +13,87 @@ use super::SshService;
 /// 直接对每条 ChannelMsg 调 `from_utf8_lossy` 会在 SSH 分包切开多字节字符时
 /// 产生 U+FFFD(中文/emoji 场景实测可见)。这里按"完整前缀"解码,残留尾部留待下一批。
 pub(crate) fn take_utf8(pending: &mut Vec<u8>) -> String {
-    if pending.is_empty() {
+    take_utf8_up_to(pending, usize::MAX)
+}
+
+/// 判断缓冲中是否存在可立即解码的完整字符或确定非法字节（用于区分「待刷残余」与「仅剩半个多字节 UTF-8 字符」）。
+pub(crate) fn has_decodable_utf8(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    match std::str::from_utf8(buf) {
+        Ok(_) => true,
+        Err(err) => err.valid_up_to() > 0 || err.error_len().is_some(),
+    }
+}
+
+/// 从跨消息缓冲中取出**解码后不超过 `max_bytes` UTF-8 字节**的完整前缀：
+/// - 合法 UTF-8 严格在完整字符边界切分，绝不把多字节字符切出 U+FFFD；
+/// - 确定非法字节按 3 字节 U+FFFD 计入输出上限，防止异常字节流经 lossy 扩张越过 128 KiB；
+/// - 尾部不完整多字节序列保留在 `pending` 中等待下一包。
+pub(crate) fn take_utf8_up_to(pending: &mut Vec<u8>, max_bytes: usize) -> String {
+    if pending.is_empty() || max_bytes == 0 {
         return String::new();
     }
-    // 从尾部最多回看 4 字节,定位最后一个"字符起始"位置:
-    // ASCII 自身完整;多字节起始字节则需判断后继字节是否到齐。
-    // 未到齐 -> 该字符整体留给下一批(而不是用 U+FFFD 顶替)。
-    let mut split = pending.len();
-    for back in 1..=pending.len().min(4) {
-        let idx = pending.len() - back;
-        let b = pending[idx];
-        if b < 0x80 {
-            break; // ASCII:边界在其后
+    let mut out = String::with_capacity(pending.len().min(max_bytes));
+    let mut consumed = 0usize;
+    while consumed < pending.len() {
+        match std::str::from_utf8(&pending[consumed..]) {
+            Ok(valid) => {
+                let remain = max_bytes.saturating_sub(out.len());
+                if valid.len() <= remain {
+                    out.push_str(valid);
+                    consumed = pending.len();
+                } else {
+                    let mut cut = remain;
+                    while cut > 0 && !valid.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    out.push_str(&valid[..cut]);
+                    consumed += cut;
+                }
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&pending[consumed..consumed + valid_len])
+                        .expect("valid_up_to prefix must be valid utf-8");
+                    let remain = max_bytes.saturating_sub(out.len());
+                    if valid.len() <= remain {
+                        out.push_str(valid);
+                        consumed += valid_len;
+                    } else {
+                        let mut cut = remain;
+                        while cut > 0 && !valid.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        out.push_str(&valid[..cut]);
+                        consumed += cut;
+                        break;
+                    }
+                }
+                match err.error_len() {
+                    None => {
+                        // 尾部不完整多字节序列：留给下一包（不产生 U+FFFD）
+                        break;
+                    }
+                    Some(bad_len) => {
+                        // 每个非法字节段替换为 3 字节 U+FFFD，按解码后总字节数严守上限
+                        if out.len().saturating_add(3) > max_bytes {
+                            break;
+                        }
+                        out.push('\u{FFFD}');
+                        consumed += bad_len;
+                    }
+                }
+            }
         }
-        if b >= 0xC0 {
-            let need = if b >= 0xF0 {
-                4
-            } else if b >= 0xE0 {
-                3
-            } else {
-                2
-            };
-            split = if back >= need { pending.len() } else { idx };
-            break;
-        }
-        // 0x80..=0xBF:后继字节,继续往前找起始字节
     }
-    let tail = pending.split_off(split);
-    let head = std::mem::replace(pending, tail);
-    String::from_utf8(head).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string())
+    if consumed > 0 {
+        pending.drain(..consumed);
+    }
+    out
 }
 
 pub(crate) struct BoundedOutput {

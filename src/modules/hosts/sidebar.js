@@ -7,7 +7,7 @@ import { icon } from '../../shared/icons.js';
 import { ctxSections } from '../../shared/menu-spec.js';
 import { connectHost, refreshPickers } from '../terminal.js';
 import { STAR_NOTE, filterHosts, saveUiPrefs, sortGroupsByPref, uiPrefs } from './prefs.js';
-import { hostStatus, isActiveHost, renderRailStatus } from './status.js';
+import { buildHostStatusMap, hostStatus, renderRailStatus } from './status.js';
 import { openHostModal } from './modal.js';
 import { refreshHosts, setHostListRenderer } from './refresh.js';
 
@@ -245,12 +245,15 @@ export function renderHosts() {
     return;
   }
 
+  const { statusByHost, activeHostId } = buildHostStatusMap();
+  ensureHostListDelegation(nav);
+
   const renderRow = (h) => {
     const item = document.createElement('div');
-    const st = hostStatus(h.id);
+    const st = statusByHost.get(h.id) || 'idle';
     const isStar = favorites.has(h.id);
     item.className = 'host-item'
-      + (isActiveHost(h.id) ? ' active' : '')
+      + (activeHostId === h.id ? ' active' : '')
       + (isStar ? ' starred' : '');
     item.dataset.id = h.id;
     const port = Number(h.port) === 22 ? '' : `:${h.port}`;
@@ -270,137 +273,13 @@ export function renderHosts() {
           ? `<span class="sep">·</span><span class="reg">${escapeHtml(region)}</span>` : ''}</div>
       </div>
       <div class="host-actions">
-        <button class="hi-menu" type="button" title="主机操作" aria-label="主机操作">${icon('dots')}</button>
+        <button class="hi-menu" type="button" title="主机操作" aria-label="主机操作" aria-haspopup="menu" aria-expanded="false">${icon('dots')}</button>
         <button class="host-star${isStar ? ' on' : ''}" type="button"
           title="${isStar ? '取消常用' : '设为常用'}" aria-label="${isStar ? '取消常用' : '设为常用'}"
           aria-pressed="${isStar}">${icon('star')}</button>
       </div>`;
     item.title = regionCode ? `${addr}  ·  ${regionCode}` : addr;
-    // 点击或中键:直接在新标签中连接(若当前停留于空白单窗格标签则就地复用)。
-    item.addEventListener('click', () => {
-      connectHost(h.id, null, { newTab: true });
-    });
-    item.addEventListener('auxclick', (e) => {
-      if (e.button === 1) { e.preventDefault(); connectHost(h.id, null, { newTab: true }); }
-    });
-    const cloneThis = async () => {
-      try {
-        await api('hosts:clone', { id: h.id });
-        toast('已克隆主机', 'success');
-        refreshHosts();
-      } catch (err) {
-        toast('克隆失败：' + err.message, 'error');
-      }
-    };
-    const delThis = async () => {
-      if (!(await askConfirm(`确定删除主机「${h.name}」吗？此操作不可撤销。`, { title: '删除主机', okText: '删除' }))) return;
-      try {
-        await api('hosts:delete', { id: h.id });
-        toast('已删除', 'success');
-        refreshHosts();
-      } catch (err) {
-        toast('删除失败：' + (err?.message || '未知错误'), 'error');
-      }
-    };
-    const starThis = (e) => {
-      e.stopPropagation();
-      const next = new Set(uiPrefs().favoriteHostIds);
-      if (next.has(h.id)) next.delete(h.id); else next.add(h.id);
-      saveUiPrefs({ favoriteHostIds: [...next] });
-      renderHosts();
-    };
-    // 行尾「⋯」与右键菜单共用同一份动作,避免两处文案漂移。
-    // 分组按全应用统一 5 组序(空组省略):① 常用编辑 → ② 视图/收藏 → ④ 复制/移动 → ⑤ 危险。
-    // 「编辑主机…」固定第 1 位:找编辑是最高频的右键意图,图标/键位提示/tooltip 一并给出。
-    // 会话态每次开菜单时现算:菜单打开期间状态可能已变(刚连上/刚断开)
-    const hasSessionNow = () => [...state.sessions.values()].some((s) =>
-      s.host && s.host.id === h.id && ['connected', 'connecting'].includes(s.status));
-    const menuFor = () => ctxSections([
-      [
-        {
-          label: '编辑主机…',
-          icon: 'pencil',
-          key: 'E',
-          tooltip: '编辑主机连接参数、凭据与分组',
-          accent: true,
-          keywords: ['edit', 'bj', 'host', '编辑', '修改'],
-          run: () => openHostModal(h),
-        },
-        {
-          label: '在新标签中连接',
-          icon: 'terminal',
-          key: '↵',
-          tooltip: '用这台主机新开一个标签',
-          keywords: ['connect', 'connect host', 'open', 'lj', 'lianjie'],
-          run: () => connectHost(h.id, null, { newTab: true }),
-        },
-        ...(hasSessionNow() ? [{
-          label: '切换到已有标签',
-          icon: 'arrowRight',
-          tooltip: '跳到这台主机正在运行的会话',
-          keywords: ['switch', 'existing session', 'qd', 'qiehuan'],
-          run: () => connectHost(h.id, null, { reuseExisting: true }),
-        }] : []),
-      ],
-      [
-        {
-          label: isStar ? '取消常用' : '设为常用',
-          icon: 'star',
-          tooltip: isStar ? '从常用分组移除' : '固定到常用分组',
-          keywords: ['star', 'favorite', 'cy', 'changyong'],
-          run: () => starThis({ stopPropagation() {} }),
-        },
-      ],
-      [
-        {
-          label: '克隆主机',
-          icon: 'copyPlus',
-          tooltip: '复制一份连接配置,改个名字就能新建',
-          keywords: ['clone', 'copy', 'kl', 'kelong'],
-          run: () => cloneThis(),
-        },
-        {
-          label: '复制主机地址',
-          icon: 'clipboard',
-          tooltip: '复制 username@host:port',
-          keywords: ['copy address', 'dz', 'dizhi'],
-          run: () => {
-            copyText(addr).then((ok) => toast(ok ? '已复制' : '复制失败', ok ? 'success' : 'error'));
-          },
-        },
-      ],
-      [
-        {
-          label: '删除主机',
-          icon: 'trash',
-          danger: true,
-          tooltip: '删除这台主机及其凭据,不可撤销',
-          keywords: ['delete', 'remove', 'sc', 'shanchu'],
-          run: () => delThis(),
-        },
-      ],
-    ]);
-    bindMenuButton(item.querySelector('.hi-menu'), menuFor, { label: '主机操作', stopPropagation: true });
-    item.querySelector('.host-star').addEventListener('click', starThis);
-    item.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      e.stopPropagation(); // 别让窗口级处理器(终端菜单)再插一手
-      showCtxMenu(e.clientX, e.clientY, menuFor());
-    });
-    // 聚焦主机行按 E 直开编辑弹窗:行本身可 focus,按键只在这一行上生效,
-    // 输入框/文本域/contenteditable 里打字、弹窗或菜单打开时一律不接管。
     item.tabIndex = 0;
-    item.addEventListener('keydown', (e) => {
-      if (e.key !== 'e' && e.key !== 'E') return;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
-      // 行内的输入框/文本域/下拉/可编辑区里打字优先,绝不抢 E 键
-      const t = e.target;
-      if (t && t.isContentEditable) return;
-      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
-      if (hasOpenModal() || document.querySelector('#ctx-menu:not(.hidden)')) return;
-      e.preventDefault();
-      openHostModal(h);
-    });
     return item;
   };
 
@@ -556,14 +435,228 @@ export function renderWelcomeLaunchpad() {
   }
 }
 
-/// 会话状态变化时刷新行状态点与窄条胶囊。连接/断开/重连会连续触发，
-/// 节流 120ms；renderHosts 内部会同时更新 #rail-session-status。
+const delegatedHostLists = new WeakSet();
+const boundMenuButtons = new WeakSet();
+
+function findHostById(id) {
+  if (!id || !Array.isArray(state.hosts)) return null;
+  return state.hosts.find((h) => h.id === id) || null;
+}
+
+function toggleHostFavorite(hostId) {
+  const next = new Set(uiPrefs().favoriteHostIds);
+  if (next.has(hostId)) next.delete(hostId); else next.add(hostId);
+  saveUiPrefs({ favoriteHostIds: [...next] });
+  renderHosts();
+}
+
+function hostRowMenuItems(h) {
+  const addr = hostAddressLabel(h);
+  const isStar = new Set(uiPrefs().favoriteHostIds).has(h.id);
+  const hasSessionNow = () => [...state.sessions.values()].some((s) =>
+    s.host && s.host.id === h.id && ['connected', 'connecting'].includes(s.status));
+  const cloneThis = async () => {
+    try {
+      await api('hosts:clone', { id: h.id });
+      toast('已克隆主机', 'success');
+      refreshHosts();
+    } catch (err) {
+      toast('克隆失败：' + err.message, 'error');
+    }
+  };
+  const delThis = async () => {
+    if (!(await askConfirm(`确定删除主机「${h.name}」吗？此操作不可撤销。`, { title: '删除主机', okText: '删除' }))) return;
+    try {
+      await api('hosts:delete', { id: h.id });
+      toast('已删除', 'success');
+      refreshHosts();
+    } catch (err) {
+      toast('删除失败：' + (err?.message || '未知错误'), 'error');
+    }
+  };
+  return ctxSections([
+    [
+      {
+        label: '编辑主机…',
+        icon: 'pencil',
+        key: 'E',
+        tooltip: '编辑主机连接参数、凭据与分组',
+        accent: true,
+        keywords: ['edit', 'bj', 'host', '编辑', '修改'],
+        run: () => openHostModal(h),
+      },
+      {
+        label: '在新标签中连接',
+        icon: 'terminal',
+        key: '↵',
+        tooltip: '用这台主机新开一个标签',
+        keywords: ['connect', 'connect host', 'open', 'lj', 'lianjie'],
+        run: () => connectHost(h.id, null, { newTab: true }),
+      },
+      ...(hasSessionNow() ? [{
+        label: '切换到已有标签',
+        icon: 'arrowRight',
+        tooltip: '跳到这台主机正在运行的会话',
+        keywords: ['switch', 'existing session', 'qd', 'qiehuan'],
+        run: () => connectHost(h.id, null, { reuseExisting: true }),
+      }] : []),
+    ],
+    [
+      {
+        label: isStar ? '取消常用' : '设为常用',
+        icon: 'star',
+        tooltip: isStar ? '从常用分组移除' : '固定到常用分组',
+        keywords: ['star', 'favorite', 'cy', 'changyong'],
+        run: () => toggleHostFavorite(h.id),
+      },
+    ],
+    [
+      {
+        label: '克隆主机',
+        icon: 'copyPlus',
+        tooltip: '复制一份连接配置,改个名字就能新建',
+        keywords: ['clone', 'copy', 'kl', 'kelong'],
+        run: () => cloneThis(),
+      },
+      {
+        label: '复制主机地址',
+        icon: 'clipboard',
+        tooltip: '复制 username@host:port',
+        keywords: ['copy address', 'dz', 'dizhi'],
+        run: () => {
+          copyText(addr).then((ok) => toast(ok ? '已复制' : '复制失败', ok ? 'success' : 'error'));
+        },
+      },
+    ],
+    [
+      {
+        label: '删除主机',
+        icon: 'trash',
+        danger: true,
+        tooltip: '删除这台主机及其凭据,不可撤销',
+        keywords: ['delete', 'remove', 'sc', 'shanchu'],
+        run: () => delThis(),
+      },
+    ],
+  ]);
+}
+
+/// #host-list 根容器单层事件委托：替代每行 6 个独立闭包监听，百台主机零闭包风暴（F-003）。
+function ensureHostListDelegation(nav) {
+  if (!nav || delegatedHostLists.has(nav)) return;
+  delegatedHostLists.add(nav);
+  const ensureMenuBound = (btn, hostId) => {
+    if (!btn || boundMenuButtons.has(btn)) return;
+    boundMenuButtons.add(btn);
+    bindMenuButton(btn, () => {
+      const h = findHostById(hostId);
+      return h ? hostRowMenuItems(h) : [];
+    }, { label: '主机操作', stopPropagation: true });
+  };
+  // 首次 mousedown / 键盘(ArrowDown/Enter/Space) 落到 .hi-menu 时在捕获阶段惰性绑定 bindMenuButton，
+  // 保证原始事件直接进入目标阶段共用菜单逻辑，既省闭包又不丢首次键盘开菜单能力（F-003）。
+  nav.addEventListener('mousedown', (e) => {
+    const menuBtn = e.target?.closest?.('.hi-menu');
+    if (!menuBtn) return;
+    const item = menuBtn.closest?.('.host-item[data-id]');
+    if (item) ensureMenuBound(menuBtn, item.dataset.id);
+  }, true);
+  nav.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'Enter' && e.key !== ' ') return;
+    const menuBtn = e.target?.closest?.('.hi-menu');
+    if (!menuBtn) return;
+    const item = menuBtn.closest?.('.host-item[data-id]');
+    if (item) ensureMenuBound(menuBtn, item.dataset.id);
+  }, true);
+  nav.addEventListener('click', (e) => {
+    const menuBtn = e.target?.closest?.('.hi-menu');
+    if (menuBtn) {
+      const item = menuBtn.closest?.('.host-item[data-id]');
+      if (item && !boundMenuButtons.has(menuBtn)) {
+        ensureMenuBound(menuBtn, item.dataset.id);
+        menuBtn.click();
+      }
+      e.stopPropagation();
+      return;
+    }
+    const starBtn = e.target?.closest?.('.host-star');
+    if (starBtn) {
+      e.stopPropagation();
+      const item = starBtn.closest?.('.host-item[data-id]');
+      if (item?.dataset?.id) toggleHostFavorite(item.dataset.id);
+      return;
+    }
+    const item = e.target?.closest?.('.host-item[data-id]');
+    if (!item?.dataset?.id) return;
+    connectHost(item.dataset.id, null, { newTab: true });
+  });
+  nav.addEventListener('auxclick', (e) => {
+    if (e.button !== 1) return;
+    const item = e.target?.closest?.('.host-item[data-id]');
+    if (!item?.dataset?.id) return;
+    e.preventDefault();
+    connectHost(item.dataset.id, null, { newTab: true });
+  });
+  nav.addEventListener('contextmenu', (e) => {
+    const item = e.target?.closest?.('.host-item[data-id]');
+    if (!item?.dataset?.id) return;
+    const h = findHostById(item.dataset.id);
+    if (!h) return;
+    e.preventDefault();
+    e.stopPropagation();
+    showCtxMenu(e.clientX, e.clientY, hostRowMenuItems(h));
+  });
+  nav.addEventListener('keydown', (e) => {
+    if (e.key !== 'e' && e.key !== 'E') return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    const t = e.target;
+    if (t && t.isContentEditable) return;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
+    if (hasOpenModal() || document.querySelector('#ctx-menu:not(.hidden)')) return;
+    const item = t?.closest?.('.host-item[data-id]');
+    if (!item?.dataset?.id) return;
+    const h = findHostById(item.dataset.id);
+    if (!h) return;
+    e.preventDefault();
+    openHostModal(h);
+  });
+}
+
+/// 轻量原地状态同步（F-003）：会话连接/断开/切换时只更新已有 .host-item 的状态点与 .active，
+/// 零 DOM 销毁重建、O(S) 构建状态映射，欢迎页仅在可见时补刷。
+export function patchHostStatuses() {
+  renderRailStatus();
+  const nav = $('#host-list');
+  if (nav && typeof nav.querySelectorAll === 'function') {
+    const rows = nav.querySelectorAll('.host-item[data-id]');
+    if (rows.length > 0) {
+      const { statusByHost, activeHostId } = buildHostStatusMap();
+      pauseHostIndicatorObserver();
+      for (const row of rows) {
+        const hid = row.dataset?.id;
+        if (!hid) continue;
+        const st = statusByHost.get(hid) || 'idle';
+        const dot = row.querySelector?.('.host-dot');
+        const nextDotCls = `host-dot ${st}`;
+        if (dot && dot.className !== nextDotCls) dot.className = nextDotCls;
+        row.classList?.toggle('active', activeHostId === hid);
+      }
+      syncHostIndicator();
+    }
+  }
+  const welcome = $('#welcome');
+  if (!welcome || !welcome.classList?.contains?.('hidden')) {
+    renderWelcomeLaunchpad();
+  }
+}
+
+/// 会话状态变化时原地刷新行状态点与窄条胶囊（不整表重建 DOM）。连接/断开/重连会连续触发，节流 120ms。
 if (typeof window !== 'undefined') {
   let sessionStatusTimer = null;
   window.addEventListener('nb:session-status', () => {
     clearTimeout(sessionStatusTimer);
     sessionStatusTimer = setTimeout(() => {
-      try { renderHosts(); } catch { /* 启动早期 DOM 尚未就绪 */ }
+      try { patchHostStatuses(); } catch { /* 启动早期 DOM 尚未就绪 */ }
     }, 120);
   });
 }
