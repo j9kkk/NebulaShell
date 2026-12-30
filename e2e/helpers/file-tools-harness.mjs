@@ -284,6 +284,14 @@ export async function harness(moduleName, { invoke = async () => [], write = asy
     return pending;
   }
   const module = await loadRepoModule(new URL(`../../src/modules/${moduleName}.js`, import.meta.url));
+  // sftp/state.js 通过注册表回调解耦 terminal.js（不再动态 import terminal.js），
+  // 单测直接加载 sftp 门面时显式注入 terminal 桩回调。
+  if (typeof module.namespace.bindFileActions === 'function') {
+    module.namespace.bindFileActions({
+      reconnectSession: imports['./terminal.js'].reconnectSession,
+      openTerminalPane: imports['./terminal.js'].openTerminalPane,
+    });
+  }
   const ElementClass = Element;
   const connect = (id, cwd = '/') => {
     const session = { sessionId: id, status: 'connected', host: { id, name: id, username: 'u', host: id, port: 22 }, lastFileDir: cwd, tabId: 'tab-' + id };

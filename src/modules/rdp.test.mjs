@@ -482,22 +482,20 @@ async function rdpSessionFixture({ apiImpl = null } = {}) {
       function () { for (const [k, v] of Object.entries(exports)) this.setExport(k, v); },
       { context },
     );
-  const pipelineMod = new vm.SourceTextModule(
-    await readFile(new URL('./desktop-pipeline.js', import.meta.url), 'utf8'),
-    { context },
-  );
-  const resizeMod = new vm.SourceTextModule(
-    await readFile(new URL('./desktop-resize.js', import.meta.url), 'utf8'),
-    { context },
-  );
-  const paneMod = new vm.SourceTextModule(
-    await readFile(new URL('./rdp/pane.js', import.meta.url), 'utf8'),
-    { context },
-  );
-  const sessionMod = new vm.SourceTextModule(
-    await readFile(new URL('./rdp/session.js', import.meta.url), 'utf8'),
-    { context },
-  );
+  const loadRealMod = async (rel) => {
+    const url = new URL(rel, import.meta.url);
+    return new vm.SourceTextModule(await readFile(url, 'utf8'), { context, identifier: url.href });
+  };
+  const pipelineMod = await loadRealMod('./desktop-pipeline.js');
+  const pipelineSubs = new Map();
+  for (const sub of ['codec.js', 'net-stat.js', 'canvas.js', 'frame-queue.js', 'channel.js', 'input-vnc.js']) {
+    const rel = `./desktop-pipeline/${sub}`;
+    pipelineSubs.set(new URL(rel, import.meta.url).href, await loadRealMod(rel));
+  }
+  const geometryMod = await loadRealMod('./desktop-geometry.js');
+  const resizeMod = await loadRealMod('./desktop-resize.js');
+  const paneMod = await loadRealMod('./rdp/pane.js');
+  const sessionMod = await loadRealMod('./rdp/session.js');
   const resizeGateMod = synthetic({ isLayoutResizing: () => false, scheduleAfterResize: (fn) => fn?.() });
   const map = new Map([
     ['../core.js', synthetic(core)],
@@ -506,14 +504,23 @@ async function rdpSessionFixture({ apiImpl = null } = {}) {
     ['../../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../../shared/host-util.js', synthetic({ escapeHtml: (s) => String(s) })],
     ['./input.js', synthetic({ bindRdpInput() {} })],
-    ['./desktop-geometry.js', new vm.SourceTextModule(await readFile(new URL('./desktop-geometry.js', import.meta.url), 'utf8'), { context })],
+    ['./desktop-geometry.js', geometryMod],
+    ['../desktop-geometry.js', geometryMod],
     ['../desktop-pipeline.js', pipelineMod],
     ['../desktop-resize.js', resizeMod],
     ['./pane.js', paneMod],
     ['./session.js', sessionMod],
   ]);
-  for (const mod of [pipelineMod, resizeMod, paneMod, sessionMod]) {
-    await mod.link((spec) => map.get(spec));
+  const resolveMod = (spec, referrer) => {
+    if (map.has(spec)) return map.get(spec);
+    if (referrer?.identifier) {
+      const resolved = new URL(spec, referrer.identifier).href;
+      if (pipelineSubs.has(resolved)) return pipelineSubs.get(resolved);
+    }
+    return undefined;
+  };
+  for (const mod of [...pipelineSubs.values(), pipelineMod, resizeMod, paneMod, sessionMod]) {
+    await mod.link(resolveMod);
     await mod.evaluate();
   }
   const paneNs = paneMod.namespace;

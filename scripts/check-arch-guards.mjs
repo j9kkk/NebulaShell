@@ -15,9 +15,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export const DEFAULT_ARCH_LIMITS = Object.freeze({
   maxStaticCycles: 0,
-  // 阶段 4 前基线为 18（含 cast-player.js 动态依赖 file-transfer.js）；
-  // 阶段 4 将 revealLocalPath 下沉至 core/base.js 后，cast-player 退出动态环，基线收紧为 17。
-  maxDynamicCycleModules: 17,
+  // Wave 2 将 sftp/state.js 的终端回调改走单向注册表注入，彻底消除 17 模块动态强连通环，基线收紧至 0。
+  maxDynamicCycleModules: 0,
   maxSplitTargetLines: 500,
   maxProdFileLines: 1000,
 });
@@ -30,7 +29,7 @@ export const FORBIDDEN_PROD_PROBE_TOKENS = Object.freeze([
   '__NB_TERM_CELL__',
 ]);
 
-const SPLIT_TARGET_RE = /^src\/modules\/(?:cast-player\.js|cast-player\/[^/]+\.js|monitor\/charts(?:-series)?\.js)$/;
+const SPLIT_TARGET_RE = /^src\/modules\/(?:cast-player\.js|cast-player\/[^/]+\.js|desktop-pipeline\.js|desktop-pipeline\/[^/]+\.js|monitor\/charts(?:-series)?\.js)$/;
 
 function toPosixRel(rootDir, absOrRel) {
   const rel = path.isAbsolute(absOrRel) ? path.relative(rootDir, absOrRel) : absOrRel;

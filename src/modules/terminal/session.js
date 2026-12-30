@@ -297,63 +297,181 @@ export function createSession(host, paneId, tabId, dir, options = {}) {
   return session;
 }
 
-/// 首帧重算行几何(仅在会话首个数据绘制完成后调用一次)。
-///
-/// 背景:xterm 的 DOM 渲染器在 open() 时缓存一次行几何;新建会话时容器尚未
+const FIRST_PAINT_FALLBACK_MS = 300;
+
+function hasNonZeroGeometry(el) {
+  if (!el) return false;
+  if (typeof el.getBoundingClientRect === 'function') {
+    const rect = el.getBoundingClientRect();
+    return !!(rect && rect.width > 0 && rect.height > 0);
+  }
+  return (el.clientWidth || 0) > 0 && (el.clientHeight || 0) > 0;
+}
+
+function clearFirstPaint(session, { cancelNeed = false } = {}) {
+  if (!session) return;
+  if (session._paintRaf) {
+    if (session._paintRafKind === 'raf' && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(session._paintRaf);
+    } else {
+      clearTimeout(session._paintRaf);
+    }
+    session._paintRaf = 0;
+    session._paintRafKind = null;
+  }
+  if (session._paintTimer) {
+    clearTimeout(session._paintTimer);
+    session._paintTimer = null;
+  }
+  if (session._paintObserver) {
+    try { session._paintObserver.disconnect(); } catch { /* ignore */ }
+    session._paintObserver = null;
+  }
+  session._paintPending = false;
+  if (cancelNeed) {
+    session._needsFirstPaint = false;
+    session.pendingFirstPaint = false;
+  }
+}
+
 /// 首帧重算行几何(会话首个数据绘制完成后触发)。
 ///
 /// 背景:xterm 的 DOM 渲染器在 open() 时缓存一次行几何;新建会话时容器尚未
 /// 完成布局,缓存的行高不可用,表现为"缓冲区有数据、DOM 的行却是空的"。
-/// refresh() 会复用该缓存(实测无效),只有 resize 才会重算;而布局完成时机
-/// 与帧不对齐。这里做两件事:立即尝试一次,再用有界轮询兜底直到内容可见,
-/// 既覆盖慢布局,也不长期占用定时器(可见即停,超时即弃)。
-export function firstPaint(session) {
-  const { term, pane, fit } = session;
-  if (!term || !pane || session._paintTimer) return;
-
-  // 可见性判定读 buffer 而非 DOM:WebGL 渲染下文本画在 canvas 上,
-  // .xterm-rows 恒为空,DOM 判定会让下面的有界轮询空转满 1.5 秒(反复 resize 抖动)。
-  // buffer 是两种渲染器共用的数据源,"内容已到达"即可停轮询。
-  const hasText = () => {
-    const buf = term.buffer.active;
-    for (let i = 0; i < buf.length; i++) {
-      const line = buf.getLine(i);
-      if (line && line.translateToString(true).trim()) return true;
-    }
+/// 仅在容器已有非零布局尺寸且使用 DOM 渲染器时触发一次 rAF 级重算;
+/// 若 `fit.fit()` 已改变行列数则直接复用该次 resize,仅在尺寸未变时执行两次行数切换(始终 <= 2);
+/// 若已挂载 WebGL 则跳过 resize 抖动;后台未挂载/不可见时保留 `_needsFirstPaint`
+/// 待切回可见或重新挂载时接续;可见但 0×0 几何时用 ResizeObserver + 单次有界超时收口。
+function isSessionMountedInLayout(session) {
+  if (!session?.pane?.isConnected || !state.sessions.has(session.sessionId)) return false;
+  const tab = state.tabs?.get?.(session.tabId);
+  if (!tab) return hub.visibleSessions().includes(session);
+  const tiled = state.workspace?.mode === 'tiled';
+  if (!tiled && tab.id !== state.activeTabId) return false;
+  if (tab.zoomPaneId && tab.zoomPaneId !== session.paneId) return false;
+  if (typeof hub.findLeafPath === 'function' && tab.layout && !hub.findLeafPath(tab.layout, session.paneId)) {
     return false;
+  }
+  return true;
+}
+
+export function firstPaint(session) {
+  const { term, pane, fit } = session || {};
+  if (!term || !pane || !state.sessions.has(session.sessionId)) return;
+  session._needsFirstPaint = true;
+  if (session._paintPending || session._paintTimer || session._paintRaf) return;
+
+  // 区分「已挂载在当前活动布局中（即使暂为 0×0）」与「具备非零几何尺寸」：
+  // 生产 visibleSessions() 会过滤 0×0 窗格，若直接依赖它判定挂载，暂为 0×0 时会漏装 ResizeObserver。
+  const mountedInLayout = () => isSessionMountedInLayout(session);
+  const readyToPaint = () => mountedInLayout() && hasNonZeroGeometry(pane);
+
+  const watchGeometry = () => {
+    if (!mountedInLayout() || session._paintPending || session._paintTimer || session._paintRaf) return;
+    session._paintPending = true;
+    let observed = false;
+    if (typeof ResizeObserver === 'function') {
+      try {
+        const ro = new ResizeObserver((entries) => {
+          const hit = Array.isArray(entries) && entries.some((e) => {
+            const cr = e?.contentRect;
+            return cr && cr.width > 0 && cr.height > 0;
+          });
+          if (!state.sessions.has(session.sessionId)) {
+            clearFirstPaint(session, { cancelNeed: true });
+            return;
+          }
+          if (!mountedInLayout()) {
+            clearFirstPaint(session);
+            return;
+          }
+          if (hit || hasNonZeroGeometry(pane)) {
+            scheduleSingleFrame();
+          }
+        });
+        ro.observe(pane);
+        session._paintObserver = ro;
+        observed = true;
+      } catch { /* ignore */ }
+    }
+    // ResizeObserver 可用时保持零轮询被动监听（直至尺寸恢复、切后台或会话关闭），
+    // 不在 300ms 提前断开导致延迟恢复尺寸的已挂载窗格丢首帧；仅在无 RO 环境下启用单次兜底超时。
+    if (!observed) {
+      session._paintTimer = setTimeout(() => {
+        session._paintTimer = null;
+        if (readyToPaint()) {
+          scheduleSingleFrame();
+        } else {
+          clearFirstPaint(session);
+        }
+      }, FIRST_PAINT_FALLBACK_MS);
+      if (session._paintTimer?.unref) session._paintTimer.unref();
+    }
   };
-  const repaint = () => {
-    if (!hub.visibleSessions().includes(session)) return;
+
+  const runRecalc = () => {
+    if (!state.sessions.has(session.sessionId)) {
+      clearFirstPaint(session, { cancelNeed: true });
+      return;
+    }
+    if (!mountedInLayout()) {
+      // 布局切换/切后台导致当前不可见：保留 _needsFirstPaint，待下次可见或挂载时接续。
+      clearFirstPaint(session);
+      return;
+    }
+    if (!hasNonZeroGeometry(pane)) {
+      // rAF 落地时容器恰好暂为 0×0：保留 _needsFirstPaint 并转入 ResizeObserver 等待恢复。
+      clearFirstPaint(session);
+      watchGeometry();
+      return;
+    }
+    clearFirstPaint(session, { cancelNeed: true });
     try {
+      const prevCols = term.cols;
+      const prevRows = term.rows;
       fit.fit();
       const c = term.cols;
       const r = term.rows;
-      term.resize(c, Math.max(1, r - 1));
-      term.resize(c, r);
+      const resizedByFit = c !== prevCols || r !== prevRows;
+      if (!session._webgl && !resizedByFit && c > 0 && r > 1) {
+        term.resize(c, r - 1);
+        term.resize(c, r);
+      }
       term.refresh(0, Math.max(0, r - 1));
     } catch { /* ignore */ }
     hub.scheduleResizeSync();
   };
 
-  if (!hasText()) repaint();
-  if (hasText()) return;
+  const scheduleSingleFrame = () => {
+    if (session._paintRaf) return;
+    if (session._paintTimer) {
+      clearTimeout(session._paintTimer);
+      session._paintTimer = null;
+    }
+    if (session._paintObserver) {
+      try { session._paintObserver.disconnect(); } catch { /* ignore */ }
+      session._paintObserver = null;
+    }
+    session._paintPending = true;
+    const useRaf = typeof requestAnimationFrame === 'function';
+    session._paintRafKind = useRaf ? 'raf' : 'timeout';
+    const schedule = useRaf ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    session._paintRaf = schedule(() => {
+      session._paintRaf = 0;
+      session._paintRafKind = null;
+      runRecalc();
+    });
+  };
 
-  let elapsed = 0;
-  const STEP = 60;
-  const LIMIT = 1500; // 覆盖慢首包与布局抖动;可见即停,超时即弃
-  session._paintTimer = setInterval(() => {
-    elapsed += STEP;
-    if (!pane.isConnected || !state.sessions.has(session.sessionId)) {
-      clearInterval(session._paintTimer);
-      session._paintTimer = null;
-      return;
-    }
-    if (!hasText()) repaint();
-    if (hasText() || elapsed >= LIMIT) {
-      clearInterval(session._paintTimer);
-      session._paintTimer = null;
-    }
-  }, STEP);
+  if (!mountedInLayout()) {
+    // 后台未挂载/不可见：保留 _needsFirstPaint，不挂无效观察者，切回可见时由 activateSession / renderLayout 接续。
+    return;
+  }
+  if (hasNonZeroGeometry(pane)) {
+    scheduleSingleFrame();
+    return;
+  }
+  watchGeometry();
 }
 
 export function activateSession(sessionId, { focus = true } = {}) {
@@ -376,6 +494,7 @@ export function activateSession(sessionId, { focus = true } = {}) {
     window.dispatchEvent(new CustomEvent('nb:active-session'));
   }
   hub.syncFocusedPane(tab.id, s.paneId);
+  if (s._needsFirstPaint && s.pane?.isConnected) firstPaint(s);
   if (hub.visibleSessions().includes(s)) {
     // 后台降频积压的输出在切回前台时立即冲刷，保证切标签瞬间看到最新画面。
     flushSshData(s);
@@ -438,7 +557,7 @@ function closeSessionNow(sessionId) {
   if (keepAsTransport) {
     hub.resetSessionWriteQueue?.(s);
     void hub.stopSessionLog(sessionId);
-    if (s._paintTimer) { clearInterval(s._paintTimer); s._paintTimer = null; }
+    clearFirstPaint(s, { cancelNeed: true });
     hub.resetCommandCapture(s);
     // 先卸 WebGL 并显式 loseContext:term.dispose() 只会摘 canvas,
     // GL 上下文会滞留在 GPU 进程里不归还(见 attachWebgl 注释)。
@@ -486,7 +605,7 @@ function closeSessionNow(sessionId) {
   }
   hub.disconnectSession(sessionId);
   void hub.stopSessionLog(sessionId);
-  if (s._paintTimer) { clearInterval(s._paintTimer); s._paintTimer = null; }
+  clearFirstPaint(s, { cancelNeed: true });
   hub.resetCommandCapture(s);
   if (!s.headless) {
     // 先卸 WebGL 并显式 loseContext:term.dispose() 只会摘 canvas,
@@ -563,6 +682,16 @@ export function updateWelcome() {
   $('#welcome').classList.toggle('hidden', state.workspace?.mode === 'tiled' ? state.tabs.size > 0 : !!state.layout);
 }
 
+export function syncFirstPaintForLayout() {
+  for (const s of state.sessions.values()) {
+    if (isSessionMountedInLayout(s)) {
+      if (s._needsFirstPaint) firstPaint(s);
+    } else if (s._paintPending || s._paintObserver || s._paintTimer || s._paintRaf) {
+      clearFirstPaint(s);
+    }
+  }
+}
+
 // 子模块调用表:注册本文件供其它子模块(与测试替身)调用的函数。
 Object.assign(hub, {
   activateSession,
@@ -572,6 +701,7 @@ Object.assign(hub, {
   createSession,
   firstPaint,
   fitActive,
+  syncFirstPaintForLayout,
   updateWelcome,
 });
 

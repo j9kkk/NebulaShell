@@ -733,6 +733,7 @@ impl SshService {
                 pending_remote_forwards,
                 open_channel_timeout,
                 alive: AtomicBool::new(true),
+                dead_tx: tokio::sync::watch::channel(false).0,
                 read_only: AtomicBool::new(false),
                 epoch: next_epoch(),
                 ping: tokio::sync::Mutex::new(None),

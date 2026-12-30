@@ -309,6 +309,77 @@ async fn disconnect_invalidates_in_flight_activation_before_cleanup_lock() {
     cleanup.await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_cancel_wakes_immediately_without_polling_delay() {
+    let lifecycle = Arc::new(ConnectionLifecycle::default());
+    let token = lifecycle.begin();
+
+    // 多个并发等待者必须零轮询同步被唤醒（远小于原 50ms 轮询切片）
+    let t1 = token.clone();
+    let t2 = token.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let w1 = tokio::spawn(async move {
+        let _ = ready_tx.send(());
+        wait_for_cancel(&t1).await;
+    });
+    let w2 = tokio::spawn(async move {
+        wait_for_cancel(&t2).await;
+    });
+    ready_rx.await.unwrap();
+    tokio::task::yield_now().await;
+
+    let started = std::time::Instant::now();
+    lifecycle.cancel();
+    tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        w1.await.unwrap();
+        w2.await.unwrap();
+    })
+    .await
+    .expect("wait_for_cancel must wake immediately");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(35),
+        "取消唤醒耗时过长（疑似残留 50ms 轮询）: {:?}",
+        started.elapsed()
+    );
+
+    // 已经取消的令牌再次等待必须立即返回，不丢唤醒
+    let pre = std::time::Instant::now();
+    wait_for_cancel(&token).await;
+    assert!(pre.elapsed() < std::time::Duration::from_millis(10));
+
+    // 先 cancel() 后首次 subscribe()：send_replace(true) 必须持久化事件，绝不因 0 订阅者跳过写入
+    let pre_token = Arc::new(crate::state::CancelToken::new());
+    pre_token.cancel();
+    assert!(
+        pre_token.watch_value(),
+        "0 订阅者时 cancel() 必须通过 send_replace(true) 持久化 watch 值"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        wait_for_cancel(&pre_token),
+    )
+    .await
+    .expect("pre-cancelled token must resolve immediately on first subscribe");
+
+    // 并发压力：cancel() 与多等待者首次 subscribe() 交错不得丢唤醒
+    for _ in 0..200 {
+        let tok = Arc::new(crate::state::CancelToken::new());
+        let a = tok.clone();
+        let b = tok.clone();
+        let c = tok.clone();
+        let h1 = tokio::spawn(async move { wait_for_cancel(&a).await });
+        let h2 = tokio::spawn(async move { wait_for_cancel(&b).await });
+        let h3 = tokio::spawn(async move { c.cancel() });
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            h1.await.unwrap();
+            h2.await.unwrap();
+            h3.await.unwrap();
+        })
+        .await
+        .expect("concurrent cancel + first subscribe must never lose wakeup");
+    }
+}
+
 // ---- 会话录制契约:log:start 的 format 优先级 / 三段返回体的 format / 重复开始 ----
 
 #[test]

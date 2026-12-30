@@ -3,6 +3,13 @@
 // ./terminal/hub.js 调用表,以避免文件间 import 成环。
 // webgl 子模块没有对外导出,只把渲染器钩子登记进调用表,需显式副作用导入。
 import './terminal/webgl.js';
+import * as sftpFacade from './sftp.js';
+import { openTerminalPane } from './terminal/split.js';
+import { reconnectSession } from './terminal/status.js';
+
+// 向 SFTP 状态层注入终端侧动作回调（单向 terminal → sftp），
+// 彻底解除 sftp/state.js → terminal.js 的动态导入回边（17 模块动态环归零）。
+sftpFacade.bindFileActions?.({ openTerminalPane, reconnectSession });
 
 export { THEMES, termTheme, applyTheme, v } from './theme.js';
 export { readClipboardText } from './terminal/clipboard.js';

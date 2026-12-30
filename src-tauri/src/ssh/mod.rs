@@ -46,7 +46,7 @@ pub use session::{Session, SessionKind};
 use russh::client::Handle;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -475,7 +475,7 @@ impl SshService {
         host_full: Value,
         session_id: String,
         auth: PageAuth,
-        lifecycle: Option<Arc<AtomicBool>>,
+        lifecycle: Option<Arc<crate::state::CancelToken>>,
     ) -> Result<usize, String> {
         if SessionKind::from_session_id(&session_id) != SessionKind::AiLink {
             return Err("只有 AI 临时会话需要主文档租约".to_string());
@@ -491,7 +491,7 @@ impl SshService {
         resolved_jumps: Option<Vec<Value>>,
         session_id: String,
         page: Option<PageAuth>,
-        lifecycle: Option<Arc<AtomicBool>>,
+        lifecycle: Option<Arc<crate::state::CancelToken>>,
     ) -> Result<usize, String> {
         // 类型在建连之前定死:后续所有分流(PTY/shell、断连监控、转发)都以它为准。
         let kind = SessionKind::from_session_id(&session_id);

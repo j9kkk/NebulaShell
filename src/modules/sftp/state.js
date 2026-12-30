@@ -12,6 +12,8 @@ export const fileActions = {
   commitFileRename: () => {},
   startMkdir: () => {},
   uploadLocalPaths: () => {},
+  openTerminalPane: null,
+  reconnectSession: null,
 };
 
 export function bindFileActions(actions) {
@@ -101,7 +103,7 @@ export function syncFilePaneTerminalEntry(pane) {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      import('../terminal.js').then((m) => m.openTerminalPane(tab.id)).catch(() => {});
+      Promise.resolve(fileActions.openTerminalPane?.(tab.id)).catch(() => {});
     });
     const anchor = bar?.querySelector?.('.fp-refresh');
     if (anchor?.parentElement === bar && anchor.after) anchor.after(btn);
@@ -129,10 +131,9 @@ export async function reconnectFilePane(pane) {
   const s = state.sessions.get(tab.sessionId)
     || candidates.find((x) => x.status !== 'connected')
     || candidates[0];
-  if (!s) return false;
+  if (!s || typeof fileActions.reconnectSession !== 'function') return false;
   try {
-    const m = await import('../terminal.js');
-    return await m.reconnectSession(s.sessionId);
+    return await fileActions.reconnectSession(s.sessionId);
   } catch { return false; }
 }
 

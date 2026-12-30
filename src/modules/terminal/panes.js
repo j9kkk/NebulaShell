@@ -338,9 +338,16 @@ export function renderLayout() {
   syncWorkspaceChrome(state.tabs, state.activeTabId);
   hub.updateWelcome();
   hub.notifyTerminalStateChange();
-  // 可见性在此调用中变化(切标签 reparent/平铺重排):GL 上下文按需挂/卸，并立即提升新可见会话的待发输出。
+  // 可见性在此调用中变化(切标签 reparent/平铺重排):GL 上下文按需挂/卸，并立即提升新可见会话的待发输出与待补首帧。
   hub.syncWebglForVisibility();
   for (const s of visibleSessions()) flushSshData(s);
+  if (typeof hub.syncFirstPaintForLayout === 'function') {
+    hub.syncFirstPaintForLayout();
+  } else {
+    for (const s of state.sessions.values()) {
+      if (s._needsFirstPaint && s.pane?.isConnected) hub.firstPaint?.(s);
+    }
+  }
   // Reparenting can clear the browser's DOM focus. Preserve only the input that
   // was actually focused before this synchronous mount, never an inferred or
   // remembered terminal (and never a removed/hidden/background owner).

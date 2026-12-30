@@ -98,6 +98,7 @@ mod lifecycle_tests {
             pending_remote_forwards,
             open_channel_timeout: OPEN_CHANNEL_TIMEOUT,
             alive: AtomicBool::new(true),
+            dead_tx: tokio::sync::watch::channel(false).0,
             read_only: AtomicBool::new(false),
             epoch: next_epoch(),
             ping: tokio::sync::Mutex::new(None),
@@ -418,6 +419,7 @@ mod lifecycle_tests {
             pending_remote_forwards: base.pending_remote_forwards.clone(),
             open_channel_timeout: OPEN_CHANNEL_TIMEOUT,
             alive: AtomicBool::new(true),
+            dead_tx: tokio::sync::watch::channel(false).0,
             read_only: AtomicBool::new(false),
             epoch: next_epoch(),
             ping: tokio::sync::Mutex::new(None),
@@ -1520,6 +1522,92 @@ mod lifecycle_tests {
             }
         }
         shut_down_session(session3).await;
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sleep_while_alive_wakes_immediately_on_mark_dead_and_pending_cancels_lifecycle_token() {
+        let dir = std::env::temp_dir().join(format!("nb-f006-wake-{}", uuid::Uuid::new_v4()));
+        let ssh = SshService::new(
+            Arc::new(crate::config::Store::load_plain(dir.clone())),
+            Default::default(),
+        );
+        let session = forward_session(&ssh, "f006-dead", Default::default()).await;
+
+        let sleeper = {
+            let s = session.clone();
+            tokio::spawn(async move {
+                SshService::sleep_while_alive(&s, Duration::from_secs(60)).await
+            })
+        };
+        tokio::task::yield_now().await;
+
+        let started = std::time::Instant::now();
+        session.mark_dead();
+        let alive = tokio::time::timeout(Duration::from_millis(200), sleeper)
+            .await
+            .expect("sleep_while_alive must wake immediately on mark_dead")
+            .unwrap();
+        assert!(!alive, "会话判死后 sleep_while_alive 必须返回 false");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "mark_dead 唤醒探活休眠耗时过长（疑似残留 250ms 切片轮询）: {:?}",
+            started.elapsed()
+        );
+
+        // PendingConnection::cancel 必须零轮询唤醒绑定的 CancelToken
+        let lifecycle = Arc::new(crate::state::CancelToken::new());
+        let pending = PendingConnection::new(None, Some(lifecycle.clone()));
+        let lc_waiter = {
+            let tok = lifecycle.clone();
+            tokio::spawn(async move { tok.cancelled().await })
+        };
+        tokio::task::yield_now().await;
+        let t0 = std::time::Instant::now();
+        pending.cancel();
+        tokio::time::timeout(Duration::from_millis(200), lc_waiter)
+            .await
+            .expect("PendingConnection::cancel must wake CancelToken")
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(35));
+
+        // 先 mark_dead() 后首次 wait_dead() / sleep_while_alive()：send_replace(true) 持久化事件不丢唤醒
+        let dead_first = forward_session(&ssh, "f006-dead-first", Default::default()).await;
+        dead_first.mark_dead();
+        assert!(
+            *dead_first.dead_tx.subscribe().borrow(),
+            "0 订阅者时 mark_dead() 必须通过 send_replace(true) 持久化 watch 值"
+        );
+        let alive_after = tokio::time::timeout(
+            Duration::from_millis(50),
+            SshService::sleep_while_alive(&dead_first, Duration::from_secs(60)),
+        )
+        .await
+        .expect("pre-dead session must exit sleep_while_alive immediately");
+        assert!(!alive_after);
+
+        // 并发压力：mark_dead() 与多等待者首次订阅并发不得丢唤醒
+        for i in 0..64 {
+            let s = forward_session(&ssh, &format!("f006-race-{i}"), Default::default()).await;
+            let s1 = s.clone();
+            let s2 = s.clone();
+            let s3 = s.clone();
+            let w1 = tokio::spawn(async move {
+                SshService::sleep_while_alive(&s1, Duration::from_secs(60)).await
+            });
+            let w2 = tokio::spawn(async move {
+                SshService::sleep_while_alive(&s2, Duration::from_secs(60)).await
+            });
+            let killer = tokio::spawn(async move { s3.mark_dead() });
+            let (r1, r2) = tokio::time::timeout(Duration::from_millis(500), async {
+                killer.await.unwrap();
+                (w1.await.unwrap(), w2.await.unwrap())
+            })
+            .await
+            .expect("concurrent mark_dead + wait_dead must never lose wakeup");
+            assert!(!r1 && !r2);
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -138,7 +138,7 @@ impl PageRegistry {
             }
             token.cancel();
             if let Some(session) = &session {
-                session.alive.store(false, Ordering::SeqCst);
+                session.mark_dead();
                 session.kill_transport();
             }
             revoked.push(RevokedPageConn {
@@ -251,7 +251,7 @@ impl SshService {
             .cloned();
         if let Some(session) = &removed {
             sessions.remove(session_id);
-            session.alive.store(false, Ordering::Relaxed);
+            session.mark_dead();
             // 该代会话的建立令牌也持有命令层生命周期令牌:一并取消这一代。
             session.generation.cancel();
         }

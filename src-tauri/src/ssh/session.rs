@@ -129,10 +129,13 @@ pub(super) fn watch_internal_transport<R: tauri::Runtime>(
             if closed {
                 break;
             }
-            session
-                .disconnect_signal
-                .wait_or_timeout(std::time::Duration::from_millis(500))
-                .await;
+            tokio::select! {
+                biased;
+                _ = session.wait_dead() => return,
+                _ = session
+                    .disconnect_signal
+                    .wait_or_timeout(std::time::Duration::from_millis(500)) => {}
+            }
         }
         if !reclaim_session(&service, &session_id, &session).await {
             return;
@@ -154,11 +157,14 @@ pub(crate) struct PendingConnection {
     /// 已验签 AI 建连所属的主文档绑定;终端/Batch 无页面绑定(None)。
     pub(super) page: Option<PageBinding>,
     /// 命令层为该次建连登记的生命周期令牌:页面失效/定向断开/被替换时随
-    /// `cancel()` 同步置位,只作用于这一代(新代有它自己的令牌)。
-    pub(super) lifecycle: Option<Arc<AtomicBool>>,
+    /// `cancel()` 同步置位并零轮询唤醒等待者,只作用于这一代(新代有它自己的令牌)。
+    pub(super) lifecycle: Option<Arc<crate::state::CancelToken>>,
 }
 impl PendingConnection {
-    pub(super) fn new(page: Option<PageBinding>, lifecycle: Option<Arc<AtomicBool>>) -> Self {
+    pub(super) fn new(
+        page: Option<PageBinding>,
+        lifecycle: Option<Arc<crate::state::CancelToken>>,
+    ) -> Self {
         Self {
             cancelled: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
@@ -172,7 +178,7 @@ impl PendingConnection {
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.store(true, Ordering::Release);
+            lifecycle.cancel();
         }
         self.notify.notify_one();
     }
@@ -495,6 +501,8 @@ pub struct Session {
     pub(super) open_channel_timeout: std::time::Duration,
     /// 存活标记(代际身份):被替换/主动断开/远端回收时置 false。
     pub alive: AtomicBool,
+    /// 会话判死事件广播(`mark_dead()` 置位 true),供探活休眠与内部断连监控零轮询即时唤醒。
+    pub(super) dead_tx: tokio::sync::watch::Sender<bool>,
     pub read_only: AtomicBool,
     /// 单调连接代次:同 sessionId 重连/换端点后必然 +1。
     pub epoch: u64,
@@ -573,10 +581,24 @@ impl Session {
         }
     }
 
-    /// 同步标记本代会话已失效并关闭输入写入队列，立即唤醒任何阻塞等待容量的写调用。
+    /// 同步标记本代会话已失效、广播判死信号并关闭输入写入队列，立即唤醒探活休眠与阻塞写者。
     pub(super) fn mark_dead(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.dead_tx.send_replace(true);
         self.writer.close();
+    }
+
+    /// 零轮询等待本代会话被标记失效（先订阅后检查，避免竞态丢唤醒）。
+    pub(super) async fn wait_dead(&self) {
+        let mut rx = self.dead_tx.subscribe();
+        if !self.alive.load(Ordering::SeqCst) || *rx.borrow_and_update() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if !self.alive.load(Ordering::SeqCst) || *rx.borrow_and_update() {
+                return;
+            }
+        }
     }
 
     /// 同步强关本代传输(fd 副本 `shutdown(Both)`):不加锁、不 await、不可被取消。
@@ -714,6 +736,7 @@ impl SshService {
             pending_remote_forwards: old.pending_remote_forwards.clone(),
             open_channel_timeout: old.open_channel_timeout,
             alive: AtomicBool::new(old.alive.load(Ordering::Relaxed)),
+            dead_tx: tokio::sync::watch::channel(!old.alive.load(Ordering::Relaxed)).0,
             read_only: AtomicBool::new(old.read_only.load(Ordering::Relaxed)),
             epoch,
             ping: tokio::sync::Mutex::new(None),

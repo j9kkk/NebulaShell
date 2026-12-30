@@ -377,17 +377,127 @@ export function releaseConnectSlot() {
   else activeConnects = Math.max(0, activeConnects - 1);
 }
 
-// 失败断开保留 SID 供下次重试；每次新操作开始前先补清理，避免存活 SID 叠加。
+// 失败断开保留 SID 供后续与后台退避重试；每次新操作开始前先补清理，避免存活 SID 叠加。
+// 后台退避阶梯：2s → 5s → 15s → 30s × 3（最多 6 次）；队列清空立即停止定时器。
+export const CLEANUP_RETRY_DELAYS_MS = Object.freeze([2000, 5000, 15000, 30000, 30000, 30000]);
+
+// key -> Map<sid, { attempts: number, nextAt: number }>
 const cleanupSids = new Map();
+const cleanupRunningHosts = new Set();
+let cleanupRetryTimer = null;
+let cleanupRetryDueAt = 0;
+let cleanupClockMs = 0;
+
+function cleanupNow(minMs = 0) {
+  cleanupClockMs = Math.max(cleanupClockMs, Date.now(), minMs);
+  return cleanupClockMs;
+}
+
+function isIdempotentDisconnectGoneError(err) {
+  const code = String(err?.code || '').toLowerCase();
+  if (code === 'not_found' || code === 'session_not_found' || code === 'already_disconnected') {
+    return true;
+  }
+  const msg = String(err?.message || err || '').toLowerCase();
+  if (!msg) return false;
+  return msg.includes('会话不存在')
+    || msg.includes('已断开')
+    || msg.includes('session not found')
+    || msg.includes('no such session')
+    || msg.includes('already closed')
+    || msg.includes('already disconnected');
+}
+
+function cancelCleanupRetry() {
+  if (cleanupRetryTimer) {
+    clearTimeout(cleanupRetryTimer);
+    cleanupRetryTimer = null;
+  }
+  cleanupRetryDueAt = 0;
+}
+
+function deleteCleanupEntry(key, sid) {
+  if (!key || !sid) return false;
+  const cur = cleanupSids.get(key);
+  if (!cur || !cur.has(sid)) return false;
+  cur.delete(sid);
+  if (!cur.size && cleanupSids.get(key) === cur) cleanupSids.delete(key);
+  return true;
+}
+
+function clearCleanupSid(key, sid) {
+  if (!deleteCleanupEntry(key, sid)) return;
+  scheduleCleanupRetry();
+}
+
+function nextCleanupRetryDueAt() {
+  let earliest = Infinity;
+  for (const [key, map] of cleanupSids.entries()) {
+    if (cleanupRunningHosts.has(key)) continue;
+    for (const meta of map.values()) {
+      if (meta.attempts < CLEANUP_RETRY_DELAYS_MS.length && meta.nextAt < earliest) {
+        earliest = meta.nextAt;
+      }
+    }
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
+function scheduleCleanupRetry() {
+  const targetDueAt = nextCleanupRetryDueAt();
+  if (targetDueAt == null) {
+    cancelCleanupRetry();
+    return;
+  }
+  if (cleanupRetryTimer && cleanupRetryDueAt === targetDueAt) return;
+  cancelCleanupRetry();
+  const now = cleanupNow();
+  const delay = Math.max(0, targetDueAt - now);
+  cleanupRetryDueAt = targetDueAt;
+  cleanupRetryTimer = setTimeout(() => {
+    const dueAt = cleanupRetryDueAt;
+    cleanupRetryTimer = null;
+    cleanupRetryDueAt = 0;
+    runScheduledCleanupRetry(dueAt);
+  }, delay);
+  if (cleanupRetryTimer?.unref) cleanupRetryTimer.unref();
+}
+
+function runScheduledCleanupRetry(scheduledDueAt = 0) {
+  const now = cleanupNow(scheduledDueAt);
+  const dueKeys = [];
+  for (const [key, map] of cleanupSids.entries()) {
+    if (cleanupRunningHosts.has(key)) continue;
+    for (const meta of map.values()) {
+      if (meta.attempts < CLEANUP_RETRY_DELAYS_MS.length && meta.nextAt <= now) {
+        dueKeys.push(key);
+        break;
+      }
+    }
+  }
+  for (const key of dueKeys) {
+    cleanupRunningHosts.add(key);
+    void serialize(key, () => retryCleanupFor(key, { background: true, now }))
+      .finally(() => {
+        cleanupRunningHosts.delete(key);
+        scheduleCleanupRetry();
+      });
+  }
+  // 立即为其余尚未到期或非阻塞主机挂好下一跳定时器，不被慢主机阻塞。
+  scheduleCleanupRetry();
+}
 
 export function recordCleanupSid(key, sid) {
   if (!key || !sid) return;
-  let set = cleanupSids.get(key);
-  if (!set) {
-    set = new Set();
-    cleanupSids.set(key, set);
+  let map = cleanupSids.get(key);
+  if (!map) {
+    map = new Map();
+    cleanupSids.set(key, map);
   }
-  set.add(sid);
+  if (!map.has(sid)) {
+    map.set(sid, { attempts: 0, nextAt: cleanupNow() + CLEANUP_RETRY_DELAYS_MS[0] });
+  }
+  scheduleCleanupRetry();
 }
 
 export function cleanupHostKeys() {
@@ -397,7 +507,7 @@ export function cleanupHostKeys() {
 export function cleanupSize(key) {
   if (key) return cleanupSids.get(key)?.size || 0;
   let total = 0;
-  for (const set of cleanupSids.values()) total += set.size;
+  for (const map of cleanupSids.values()) total += map.size;
   return total;
 }
 
@@ -405,22 +515,44 @@ export async function disconnectSid(key, sid) {
   if (!sid) return true;
   try {
     await api('ssh:disconnect', { sessionId: sid });
+    clearCleanupSid(key, sid);
     return true;
-  } catch {
+  } catch (err) {
+    if (isIdempotentDisconnectGoneError(err)) {
+      clearCleanupSid(key, sid);
+      return true;
+    }
     recordCleanupSid(key, sid);
     return false;
   }
 }
 
-export async function retryCleanupFor(key) {
-  const set = cleanupSids.get(key);
-  if (!set || !set.size) return 0;
-  for (const sid of [...set]) {
+export async function retryCleanupFor(key, { background = false, now = null } = {}) {
+  const initialMap = cleanupSids.get(key);
+  if (!initialMap || !initialMap.size) return 0;
+  const tickNow = now == null ? cleanupNow() : cleanupNow(now);
+  const snapshot = [...initialMap.entries()];
+  for (const [sid, meta] of snapshot) {
+    if (background && (meta.attempts >= CLEANUP_RETRY_DELAYS_MS.length || meta.nextAt > tickNow)) {
+      continue;
+    }
     try {
       await api('ssh:disconnect', { sessionId: sid });
-      set.delete(sid);
-    } catch { /* 保留这条 SID 等下一次操作重试 */ }
+      deleteCleanupEntry(key, sid);
+    } catch (err) {
+      if (isIdempotentDisconnectGoneError(err)) {
+        deleteCleanupEntry(key, sid);
+      } else if (background) {
+        const cur = cleanupSids.get(key);
+        if (cur && cur.get(sid) === meta) {
+          const nextAttempts = meta.attempts + 1;
+          const nextDelay = CLEANUP_RETRY_DELAYS_MS[nextAttempts] ?? 0;
+          cur.set(sid, { attempts: nextAttempts, nextAt: cleanupNow(tickNow) + nextDelay });
+        }
+      }
+      /* 保留这条 SID 等下一次操作或退避重试 */
+    }
   }
-  if (!set.size) cleanupSids.delete(key);
-  return set.size;
+  scheduleCleanupRetry();
+  return cleanupSids.get(key)?.size || 0;
 }

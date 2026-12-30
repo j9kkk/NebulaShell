@@ -105,19 +105,37 @@ async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
       function () { for (const [name, value] of Object.entries(exports)) this.setExport(name, value); },
       { context }
     );
+  const loadRealMod = async (rel) => {
+    const url = new URL(rel, import.meta.url);
+    return new vm.SourceTextModule(await readFile(url, 'utf8'), { context, identifier: url.href });
+  };
+  const geometryMod = await loadRealMod('./desktop-geometry.js');
+  const pipelineSubs = new Map();
+  for (const sub of ['codec.js', 'net-stat.js', 'canvas.js', 'frame-queue.js', 'channel.js', 'input-vnc.js']) {
+    const rel = `./desktop-pipeline/${sub}`;
+    pipelineSubs.set(new URL(rel, import.meta.url).href, await loadRealMod(rel));
+  }
   const modules = new Map([
     ['./core.js', synthetic(core)],
     ['./core/resize-gate.js', synthetic({ isLayoutResizing: () => false, scheduleAfterResize: (fn) => fn?.() })],
     ['../shared/icons.js', synthetic({ icon: () => '<svg></svg>' })],
     ['../shared/host-util.js', synthetic({ PROVIDER_LABEL: {}, DEFAULT_GROUP: '我的主机', escapeHtml: (x) => String(x), groupOf: (h) => h.group || '我的主机', hostAddressLabel: (h) => (h?.username ? `${h.username}@${h.host}:${h.port}` : `${h.host}:${h.port}`) })],
-    ['./vnc.js', new vm.SourceTextModule(await readFile(new URL('./vnc.js', import.meta.url), 'utf8'), { context })],
-    ['./desktop-geometry.js', new vm.SourceTextModule(await readFile(new URL('./desktop-geometry.js', import.meta.url), 'utf8'), { context })],
-    ['./desktop-resize.js', new vm.SourceTextModule(await readFile(new URL('./desktop-resize.js', import.meta.url), 'utf8'), { context })],
-    ['./desktop-pipeline.js', new vm.SourceTextModule(await readFile(new URL('./desktop-pipeline.js', import.meta.url), 'utf8'), { context })],
+    ['./vnc.js', await loadRealMod('./vnc.js')],
+    ['./desktop-geometry.js', geometryMod],
+    ['../desktop-geometry.js', geometryMod],
+    ['./desktop-resize.js', await loadRealMod('./desktop-resize.js')],
+    ['./desktop-pipeline.js', await loadRealMod('./desktop-pipeline.js')],
   ]);
-  for (const spec of ['./desktop-pipeline.js', './desktop-resize.js', './vnc.js']) {
-    const mod = modules.get(spec);
-    await mod.link((specifier) => modules.get(specifier));
+  const resolveMod = (specifier, referrer) => {
+    if (modules.has(specifier)) return modules.get(specifier);
+    if (referrer?.identifier) {
+      const resolved = new URL(specifier, referrer.identifier).href;
+      if (pipelineSubs.has(resolved)) return pipelineSubs.get(resolved);
+    }
+    return undefined;
+  };
+  for (const mod of [...pipelineSubs.values(), modules.get('./desktop-pipeline.js'), modules.get('./desktop-resize.js'), modules.get('./vnc.js')]) {
+    await mod.link(resolveMod);
     await mod.evaluate();
   }
   return { vnc: modules.get('./vnc.js').namespace, rdp: modules.get('./desktop-pipeline.js').namespace, calls, toasts, copies, ctxMenu, state, windowStub };

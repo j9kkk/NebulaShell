@@ -349,20 +349,20 @@ impl SshService {
         })
     }
 
-    /// 分片睡眠:整轮 15s 拆成 250ms 小块,断开/顶替时不必等满一轮才退出。
+    /// 事件驱动睡眠:等待整轮 `total` 间隔或会话 `mark_dead()` 即时唤醒，消除 250ms 切片轮询。
     /// 返回 false 表示这一代会话已死。
-    async fn sleep_while_alive(session: &Session, total: std::time::Duration) -> bool {
-        const STEP: std::time::Duration = std::time::Duration::from_millis(250);
-        let mut left = total;
-        while !left.is_zero() {
-            let slice = left.min(STEP);
-            tokio::time::sleep(slice).await;
-            if !is_alive(session) {
-                return false;
-            }
-            left -= slice;
+    pub(super) async fn sleep_while_alive(session: &Session, total: std::time::Duration) -> bool {
+        if !is_alive(session) {
+            return false;
         }
-        true
+        if total.is_zero() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = session.wait_dead() => false,
+            _ = tokio::time::sleep(total) => is_alive(session),
+        }
     }
 
     /// 为会话建立常驻回显通道。

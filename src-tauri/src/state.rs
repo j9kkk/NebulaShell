@@ -14,26 +14,84 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
+/// 零轮询取消令牌：保留原子读接口供热路径同步检查，同时以 `watch::Sender<bool>`
+/// 广播唤醒所有并发等待者（消除 50ms 轮询睡眠，先取消后等待也不会丢唤醒）。
+#[derive(Debug)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    notify: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        let (notify, _) = tokio::sync::watch::channel(false);
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify,
+        }
+    }
+}
+
+impl CancelToken {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.send_replace(true);
+    }
+
+    pub(crate) fn load(&self, order: Ordering) -> bool {
+        self.cancelled.load(order)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_value(&self) -> bool {
+        *self.notify.subscribe().borrow()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let mut rx = self.notify.subscribe();
+        if self.is_cancelled() || *rx.borrow_and_update() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if self.is_cancelled() || *rx.borrow_and_update() {
+                return;
+            }
+        }
+    }
+}
+
 /// Command-side setup must be serialized with disconnect, not just SSH publication.
 /// Weak entries keep closed session IDs from accumulating in the lifecycle registry.
 #[derive(Default)]
 pub(crate) struct ConnectionLifecycle {
-    current: Mutex<Option<Arc<AtomicBool>>>,
+    current: Mutex<Option<Arc<CancelToken>>>,
     pub(crate) activation: tokio::sync::Mutex<()>,
 }
 
 impl ConnectionLifecycle {
-    pub(crate) fn begin(&self) -> Arc<AtomicBool> {
-        let token = Arc::new(AtomicBool::new(false));
+    pub(crate) fn begin(&self) -> Arc<CancelToken> {
+        let token = Arc::new(CancelToken::new());
         if let Some(previous) = self.current.lock().unwrap().replace(token.clone()) {
-            previous.store(true, Ordering::Release);
+            previous.cancel();
         }
         token
     }
 
     pub(crate) fn cancel(&self) {
         if let Some(token) = self.current.lock().unwrap().as_ref() {
-            token.store(true, Ordering::Release);
+            token.cancel();
         }
     }
 }

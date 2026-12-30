@@ -5,10 +5,8 @@ use super::super::{err_msg, host_meta_of, ok, record_session_event, AppState};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
-pub(in crate::commands) async fn wait_for_cancel(flag: &std::sync::atomic::AtomicBool) {
-    while !flag.load(Ordering::Acquire) {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+pub(in crate::commands) async fn wait_for_cancel(token: &crate::state::CancelToken) {
+    token.cancelled().await;
 }
 
 /// 建立 SSH 会话并编排连接后置能力（自动录像、主机监控、传输台账清理、SFTP 预热与自动端口转发）。
@@ -41,7 +39,7 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
     let token = lifecycle.begin();
     let host_meta = host_meta_of(&host);
     let (owned_auto_log, auto_log_error) = if should_auto_log(&state.store, &host, &session_id) {
-        match start_auto_log(state, &app, &session_id, &host, &token).await {
+        match start_auto_log(state, &app, &session_id, &host, token.flag()).await {
             Ok(handle) => (handle, None),
             Err(err) => (None, Some(err)),
         }
