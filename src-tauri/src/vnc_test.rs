@@ -2433,7 +2433,11 @@ async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
         vec![3, 1, 2],
         "持续 Resync 风暴下 3 -> 1 -> 2 三段指针状态必须完整保序出队"
     );
-    assert_eq!(mask1_pos, Some((22, 22)), "溢出队尾同掩码移动必须保留合并后的最新坐标");
+    assert_eq!(
+        mask1_pos,
+        Some((22, 22)),
+        "溢出队尾同掩码移动必须保留合并后的最新坐标"
+    );
 
     // Sol R10: 并发 IPC 乱序保护 —— keyup(seq=2) 先入队占满、keydown B(seq=3) 满队被拒、
     // 腾槽后迟到的旧 keydown A(seq=1) 必须被丢弃而非落队导致远端卡键。
@@ -2531,7 +2535,10 @@ async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
     )
     .await
     .expect("keydown(1) 应正常入队并唤醒 keyup(2)");
-    up_task.await.unwrap().expect("keyup(2) 应在 keydown(1) 之后入队");
+    up_task
+        .await
+        .unwrap()
+        .expect("keyup(2) 应在 keydown(1) 之后入队");
 
     // ⌘+C 快捷键 4 步（seq 3..=6）按逆序 6, 5, 4, 3 并发抵达
     let shortcut_steps = [
@@ -2602,10 +2609,12 @@ async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
     .unwrap();
     assert!(matches!(
         rx6.try_recv(),
-        Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
-            keysym: 0x61,
-            down: true
-        }))
+        Ok(crate::vnc::VncCommand::Input(
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0x61,
+                down: true
+            }
+        ))
     ));
     for _ in 0..crate::vnc::VNC_CMD_QUEUE_CAP {
         svc.send_input(
@@ -2694,10 +2703,12 @@ async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
     .unwrap();
     assert!(matches!(
         rx7.try_recv(),
-        Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
-            keysym: 0xffe7,
-            down: false
-        }))
+        Ok(crate::vnc::VncCommand::Input(
+            crate::vnc::VncInputPayload::Key {
+                keysym: 0xffe7,
+                down: false
+            }
+        ))
     ));
     // 迟到的 C up(3) 必须正常入队并出队释放 C 键
     svc.send_input_with_seq(
@@ -2713,10 +2724,12 @@ async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
     assert!(
         matches!(
             rx7.try_recv(),
-            Ok(crate::vnc::VncCommand::Input(crate::vnc::VncInputPayload::Key {
-                keysym: 0x63,
-                down: false
-            }))
+            Ok(crate::vnc::VncCommand::Input(
+                crate::vnc::VncInputPayload::Key {
+                    keysym: 0x63,
+                    down: false
+                }
+            ))
         ),
         "空队列菜单中迟到的 C up(3) 必须正常出队，绝不能因 ⌘ up(4) 超时而被误丢"
     );

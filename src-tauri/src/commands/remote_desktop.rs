@@ -147,10 +147,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             match serde_json::from_value::<crate::vnc::VncInputPayload>(
                 payload.get("input").cloned().unwrap_or(Value::Null),
             ) {
-                Ok(input) => match Box::pin(vnc.send_input_with_seq(session_id, input, key_seq)).await {
-                    Ok(()) => ok(json!(null)),
-                    Err(e) => err_msg(e),
-                },
+                Ok(input) => {
+                    match Box::pin(vnc.send_input_with_seq(session_id, input, key_seq)).await {
+                        Ok(()) => ok(json!(null)),
+                        Err(e) => err_msg(e),
+                    }
+                }
                 Err(e) => err_msg(format!("输入载荷格式错误: {e}")),
             }
         }

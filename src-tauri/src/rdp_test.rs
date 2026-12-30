@@ -1246,16 +1246,21 @@ async fn rdp_input_queue_preserves_order_releases_resync_and_disconnect() {
     // 按序出队校验：Move(499,499) → Click(800,600) → Wheel(-120) → Move(910,710)
     assert!(matches!(
         rx.try_recv(),
-        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseMove { x: 499, y: 499 }))
+        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseMove {
+            x: 499,
+            y: 499
+        }))
     ));
     assert!(matches!(
         rx.try_recv(),
-        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseButton {
-            button: 0,
-            pressed: true,
-            x: Some(800),
-            y: Some(600)
-        }))
+        Ok(crate::rdp::RdpCommand::Input(
+            RdpInputPayload::MouseButton {
+                button: 0,
+                pressed: true,
+                x: Some(800),
+                y: Some(600)
+            }
+        ))
     ));
     assert!(matches!(
         rx.try_recv(),
@@ -1266,7 +1271,10 @@ async fn rdp_input_queue_preserves_order_releases_resync_and_disconnect() {
     ));
     assert!(matches!(
         rx.try_recv(),
-        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseMove { x: 910, y: 710 }))
+        Ok(crate::rdp::RdpCommand::Input(RdpInputPayload::MouseMove {
+            x: 910,
+            y: 710
+        }))
     ));
     assert!(rx.try_recv().is_err(), "合并后队列应已排空");
 

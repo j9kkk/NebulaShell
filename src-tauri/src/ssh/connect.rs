@@ -375,7 +375,8 @@ pub(super) async fn run_shell_pump_with_coalesce<C: ShellPumpChannel, S: ShellPu
                         drain_all,
                     );
                     // 按 128 KiB 切出前缀后仅在仍有可解码字节时补挂下一次合帧截止时间。
-                    if has_decodable_utf8(&pending) && !coalesce_window.is_zero() && exit.is_none() {
+                    if has_decodable_utf8(&pending) && !coalesce_window.is_zero() && exit.is_none()
+                    {
                         coalesce_deadline = Some(tokio::time::Instant::now() + coalesce_window);
                     }
                 } else if coalesce_deadline.is_none() {

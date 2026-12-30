@@ -1125,8 +1125,7 @@ mod lifecycle_tests {
         let (writer_tx, writer_rx) =
             bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
         let (resize_tx, resize_rx) = coalesced_resize_channel();
-        let session =
-            synthetic_terminal_session(&ssh, "coalesce-host", writer_tx, resize_tx).await;
+        let session = synthetic_terminal_session(&ssh, "coalesce-host", writer_tx, resize_tx).await;
         ssh.sessions
             .lock()
             .await
@@ -1327,8 +1326,7 @@ mod lifecycle_tests {
         let (writer_tx2, writer_rx2) =
             bounded_write_channel(MAX_PENDING_WRITE_BYTES, WRITE_CHUNK_BYTES);
         let (resize_tx2, resize_rx2) = coalesced_resize_channel();
-        let session2 =
-            synthetic_terminal_session(&ssh, "utf8-host", writer_tx2, resize_tx2).await;
+        let session2 = synthetic_terminal_session(&ssh, "utf8-host", writer_tx2, resize_tx2).await;
         ssh.sessions
             .lock()
             .await
@@ -1410,7 +1408,11 @@ mod lifecycle_tests {
                 combined.push_str(s);
             }
         }
-        assert_eq!(combined, format!("!{expected_body}"), "多字节输出应完整无损");
+        assert_eq!(
+            combined,
+            format!("!{expected_body}"),
+            "多字节输出应完整无损"
+        );
         drop(rec2);
         shut_down_session(session2).await;
 
@@ -1447,7 +1449,10 @@ mod lifecycle_tests {
         assert_eq!(partial.len(), 2);
         partial.push(han[2]);
         assert!(super::super::exec::has_decodable_utf8(&partial));
-        assert_eq!(super::super::exec::take_utf8_up_to(&mut partial, 1024), "汉");
+        assert_eq!(
+            super::super::exec::take_utf8_up_to(&mut partial, 1024),
+            "汉"
+        );
         assert!(partial.is_empty());
 
         // --- 场景 D（Sol R3 Major #3）：持续 2 MiB 非法 0xFF 流经完整数据泵，
@@ -1527,7 +1532,8 @@ mod lifecycle_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn sleep_while_alive_wakes_immediately_on_mark_dead_and_pending_cancels_lifecycle_token() {
+    async fn sleep_while_alive_wakes_immediately_on_mark_dead_and_pending_cancels_lifecycle_token()
+    {
         let dir = std::env::temp_dir().join(format!("nb-f006-wake-{}", uuid::Uuid::new_v4()));
         let ssh = SshService::new(
             Arc::new(crate::config::Store::load_plain(dir.clone())),
@@ -1537,9 +1543,9 @@ mod lifecycle_tests {
 
         let sleeper = {
             let s = session.clone();
-            tokio::spawn(async move {
-                SshService::sleep_while_alive(&s, Duration::from_secs(60)).await
-            })
+            tokio::spawn(
+                async move { SshService::sleep_while_alive(&s, Duration::from_secs(60)).await },
+            )
         };
         tokio::task::yield_now().await;
 

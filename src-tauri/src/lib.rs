@@ -705,12 +705,15 @@ async fn wait_next_monitor_tick(
     let notify = ssh.monitor_focus_notify();
     loop {
         let focus = ssh.monitor_focus();
-        let is_active =
-            !focus.configured || focus.active_session_id.as_deref() == Some(session_id);
+        let is_active = !focus.configured || focus.active_session_id.as_deref() == Some(session_id);
         let promoted_to_active = !*was_active && is_active;
         *was_active = is_active;
-        let (interval, timeout) =
-            monitor_schedule_for(&focus, session_id, use_win_probe, monitor_bg_override_secs());
+        let (interval, timeout) = monitor_schedule_for(
+            &focus,
+            session_id,
+            use_win_probe,
+            monitor_bg_override_secs(),
+        );
         let elapsed = last_probe.elapsed();
         if elapsed >= interval
             || (promoted_to_active && elapsed >= std::time::Duration::from_secs(1))

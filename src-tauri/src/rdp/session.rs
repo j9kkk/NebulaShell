@@ -391,10 +391,15 @@ impl RdpService {
                         input_streak += 1;
                     }
                     match cmd {
-                        None => { reason = "会话已关闭".to_string(); break; }
+                        None => {
+                            reason = "会话已关闭".to_string();
+                            break;
+                        }
                         Some(RdpCommand::Disconnect) => {
                             let outs = stage.graceful_shutdown().unwrap_or_default();
-                            let _ = write_outputs(&mut writer, &image, outs, &mut frames, &mut pointer).await;
+                            let _ =
+                                write_outputs(&mut writer, &image, outs, &mut frames, &mut pointer)
+                                    .await;
                             reason = "已手动断开".to_string();
                             break;
                         }
@@ -404,7 +409,11 @@ impl RdpService {
                         }
                         // 用户在主机里钉死了分辨率时,窗格拖拽不再改远端
                         Some(RdpCommand::Resize { .. }) if settings.resolution.is_some() => {}
-                        Some(RdpCommand::Resize { width, height, scale_factor }) => {
+                        Some(RdpCommand::Resize {
+                            width,
+                            height,
+                            scale_factor,
+                        }) => {
                             let (w, h) = sanitize_rdp_dimensions(width, height);
                             let encoded = stage.encode_resize(
                                 u32::from(w),
@@ -433,16 +442,30 @@ impl RdpService {
                                 Ok(events) if !events.is_empty() => {
                                     match stage.process_fastpath_input(&mut image, &events) {
                                         Ok(outs) => {
-                                            match write_outputs(&mut writer, &image, outs, &mut frames, &mut pointer).await {
+                                            match write_outputs(
+                                                &mut writer,
+                                                &image,
+                                                outs,
+                                                &mut frames,
+                                                &mut pointer,
+                                            )
+                                            .await
+                                            {
                                                 Flow::Continue => {}
                                                 Flow::DeactivateAll | Flow::Terminate(_) => {}
                                             }
                                         }
-                                        Err(e) => { reason = format!("输入处理失败: {e}"); break; }
+                                        Err(e) => {
+                                            reason = format!("输入处理失败: {e}");
+                                            break;
+                                        }
                                     }
                                 }
                                 Ok(_) => {}
-                                Err(e) => { reason = e; break; }
+                                Err(e) => {
+                                    reason = e;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -451,18 +474,30 @@ impl RdpService {
                     input_streak = 0;
                     let (action, payload) = match read {
                         Ok(v) => v,
-                        Err(e) => { reason = format!("网络读取失败: {e}"); break; }
+                        Err(e) => {
+                            reason = format!("网络读取失败: {e}");
+                            break;
+                        }
                     };
                     let received_at = reader.last_read_at();
                     let outs = match stage.process(&mut image, action, &payload, received_at) {
                         Ok(v) => v,
-                        Err(e) => { reason = format!("协议解码失败: {e}"); break; }
+                        Err(e) => {
+                            reason = format!("协议解码失败: {e}");
+                            break;
+                        }
                     };
-                    match write_outputs(&mut writer, &image, outs, &mut frames, &mut pointer).await {
+                    match write_outputs(&mut writer, &image, outs, &mut frames, &mut pointer).await
+                    {
                         Flow::Continue => {}
-                        Flow::Terminate(why) => { reason = why; break; }
+                        Flow::Terminate(why) => {
+                            reason = why;
+                            break;
+                        }
                         Flow::DeactivateAll => {
-                            match drive_reactivation(&mut reader, &mut writer, &activation_factory).await {
+                            match drive_reactivation(&mut reader, &mut writer, &activation_factory)
+                                .await
+                            {
                                 Ok(next) => {
                                     stage.reactivate(
                                         io_channel_id,
@@ -489,7 +524,10 @@ impl RdpService {
                                         "height": image.height(),
                                     }));
                                 }
-                                Err(e) => { reason = e; break; }
+                                Err(e) => {
+                                    reason = e;
+                                    break;
+                                }
                             }
                         }
                     }

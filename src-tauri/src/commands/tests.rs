@@ -414,25 +414,21 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
     settings["ai"]["apiKey"] = json!(secret_api_key);
     let _ = state.store.save_settings(&settings);
 
-    let ai_reg = crate::state::CancelRegistration::new(
+    let ai_reg =
+        crate::state::CancelRegistration::new(state.ai_aborts.clone(), secret_req_id.into(), "dup")
+            .unwrap();
+    assert!(crate::state::CancelRegistration::new(
         state.ai_aborts.clone(),
         secret_req_id.into(),
-        "dup",
+        "dup"
     )
-    .unwrap();
-    assert!(
-        crate::state::CancelRegistration::new(state.ai_aborts.clone(), secret_req_id.into(), "dup")
-            .is_err()
-    );
+    .is_err());
     let batch_reg =
         RequestRegistration::new(state.batch_aborts.clone(), "batch-secret-1".into(), "dup")
             .unwrap();
-    let transfer_reg = RequestRegistration::new(
-        state.transfer_aborts.clone(),
-        "xfer-secret-1".into(),
-        "dup",
-    )
-    .unwrap();
+    let transfer_reg =
+        RequestRegistration::new(state.transfer_aborts.clone(), "xfer-secret-1".into(), "dup")
+            .unwrap();
     let mon_task = tauri::async_runtime::spawn(async {
         std::future::pending::<()>().await;
     });

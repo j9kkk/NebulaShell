@@ -398,10 +398,7 @@ impl SshService {
     pub fn set_monitor_focus(&self, active_session_id: Option<String>, drawer_open: bool) {
         let active_session_id = active_session_id.filter(|s| !s.trim().is_empty());
         let changed = {
-            let mut focus = self
-                .monitor_focus
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut focus = self.monitor_focus.lock().unwrap_or_else(|e| e.into_inner());
             let next = MonitorFocus {
                 active_session_id,
                 drawer_open,
@@ -631,21 +628,27 @@ impl SshService {
             }
             let ssh_total = sessions.len();
             drop(sessions);
-            items.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.3.cmp(&a.3)).then_with(|| a.0.cmp(b.0)));
+            items.sort_by(|a, b| {
+                b.4.cmp(&a.4)
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.0.cmp(b.0))
+            });
             let truncated = items.len() > MAX_PER_SESSION;
             items.truncate(MAX_PER_SESSION);
             let per_session: Vec<Value> = items
                 .into_iter()
-                .map(|(kind, alive, read_only, queued_bytes, peak_bytes, max_bytes)| {
-                    json!({
-                        "kind": kind,
-                        "alive": alive,
-                        "readOnly": read_only,
-                        "queuedBytes": queued_bytes,
-                        "peakBytes": peak_bytes,
-                        "maxBytes": max_bytes,
-                    })
-                })
+                .map(
+                    |(kind, alive, read_only, queued_bytes, peak_bytes, max_bytes)| {
+                        json!({
+                            "kind": kind,
+                            "alive": alive,
+                            "readOnly": read_only,
+                            "queuedBytes": queued_bytes,
+                            "peakBytes": peak_bytes,
+                            "maxBytes": max_bytes,
+                        })
+                    },
+                )
                 .collect();
             (
                 ssh_total,

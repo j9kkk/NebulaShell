@@ -343,11 +343,12 @@ impl VncCommandQueue {
                                     Err(format!("VNC 释放队列繁忙: {session_id}")),
                                 );
                             }
-                            st.overflow_releases
-                                .push_back(VncCommand::Input(VncInputPayload::Key {
+                            st.overflow_releases.push_back(VncCommand::Input(
+                                VncInputPayload::Key {
                                     keysym,
                                     down: false,
-                                }));
+                                },
+                            ));
                         }
                     }
                     VncInputPayload::Pointer { x, y, button_mask } => {
