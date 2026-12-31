@@ -10,7 +10,7 @@
 ///
 /// 三条互斥口径(架构门禁 G-1 / G-7):
 ///   · PC_MENU_SPEC 是一棵「收拢式」树:一级严格 7 项(5 个领域子菜单 + 设置… + 更多 ▸),
-///     共 43 条唯一命令,整棵树零重复;一级列表就是全部入口,不再有顶部快捷栏;
+///     共 42 条唯一命令,整棵树零重复;一级列表就是全部入口,不再有顶部快捷栏;
 ///   · MAC_MENU_SPEC 是 7 栏 Apple HIG 菜单栏(原「窗口」栏 3 项低频操作合入「视图」),
 ///     共 41 条唯一命令,整棵树零重复。系统预定义项(Copy/Paste/全屏)已覆盖的动作
 ///     不再重复声明同名命令。
@@ -52,9 +52,9 @@ export const PC_MENU_SPEC = [
   ] },
   // 一级第 6 项:设置直达(常用,不进「更多」)
   cmd('settings.open'),
-  // 一级第 7 项:低频应用级入口收进「更多 ▸」,整棵树仍只有一条退出
+  // 一级第 7 项:低频应用级入口收进「更多 ▸」(关于弹窗内已承载完整更新流程,不再并列第二条检查更新)
   { submenu: '更多', icon: 'moreHorizontal', tooltip: '关于、检查更新与退出', keywords: ['more', 'about', 'update', 'quit', 'gengduo'], items: [
-    cmd('app.about'), cmd('app.checkUpdate'), SEP, cmd('app.quit'),
+    cmd('app.about'), SEP, cmd('app.quit'),
   ] },
 ];
 

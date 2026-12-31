@@ -66,6 +66,7 @@ export const DIALOGS = [
 
 // 动态文案白名单(N5):canonical + 允许的变体
 export const DYNAMIC = {
+  'app.about': ['关于 NebulaShell', '关于 NebulaShell (有新版本)'],
   'app.checkUpdate': ['检查更新', '检查更新 (有新版本)'],
   'pane.zoom': ['放大或还原窗格', '放大窗格', '还原窗格'],
   'workspace.close': ['关闭窗格或标签', '关闭窗格', '关闭标签'],

@@ -46,7 +46,7 @@
 }
 :is(.rdp-bar-state, .vnc-bar-state)[data-phase="connected"] { color: var(--accent2); }
 :is(.rdp-bar-state, .vnc-bar-state)[data-phase="connecting"],
-:is(.rdp-bar-state, .vnc-bar-state)[data-phase="cert"] { color: var(--warn); }
+:is(.rdp-bar-state, .vnc-bar-state)[data-phase="cert"] { color: var(--warn-text); }
 :is(.rdp-bar-state, .vnc-bar-state)[data-phase="down"] { color: var(--danger); }
 :is(.rdp-bar, .vnc-bar) .pane-toolbar { position: static; flex: none; margin-left: auto; gap: 4px; pointer-events: auto; }
 :is(.rdp-bar, .vnc-bar) .pane-toolbar :is(.pane-close-btn, .pane-zoom-btn) { opacity: 1; pointer-events: auto; }

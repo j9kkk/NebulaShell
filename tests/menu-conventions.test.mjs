@@ -391,14 +391,14 @@ test('PC 收拢树结构:一级严格 7 项(5 领域子菜单 + 设置… + 更�
   assert.deepEqual(sub('主机与连接'), ['host.new', 'hosts.library', 'cloud.import', 'hosts.import', 'hosts.export', 'settings.fingerprints', 'view.hostDensity']);
   assert.deepEqual(sub('效率工具'), ['palette.open', 'tools.snippets', 'session.history', 'tools.batch', 'tools.forwards']);
   assert.deepEqual(sub('视图与面板'), ['panel.sidebar', 'panel.ai', 'panel.monitor', 'window.fullscreen']);
-  // 低频应用级入口收进「更多」,整棵树仍只有一条退出
-  assert.deepEqual(sub('更多'), ['app.about', 'app.checkUpdate', 'app.quit']);
+  // 低频应用级入口收进「更多」,整棵树仍只有一条退出(关于弹窗内承载更新流程,PC 不再并列检查更新)
+  assert.deepEqual(sub('更多'), ['app.about', 'app.quit']);
   const quitOwners = pc.flatMap((node) => (node.items ? node.items.filter((it) => it !== menuSpec.SEP && it.cmd === 'app.quit').length : node.cmd === 'app.quit' ? 1 : 0));
   assert.equal(quitOwners.reduce((a, b) => a + b, 0), 1, '退出只能在树里出现一次');
-  // 整棵树严格零重复、共 43 条唯一命令(G-1)
+  // 整棵树严格零重复、共 42 条唯一命令(G-1)
   const all = menuSpec.menuCommandList(pc);
-  assert.equal(all.length, 43, `PC 收拢树应有 43 条命令,实际 ${all.length}`);
-  assert.equal(new Set(all).size, 43);
+  assert.equal(all.length, 42, `PC 收拢树应有 42 条命令,实际 ${all.length}`);
+  assert.equal(new Set(all).size, 42);
   assert.deepEqual(all.filter((id, i) => all.indexOf(id) !== i), [], 'PC 树里出现重复命令');
   // 顶部快捷栏已整体下线:不再导出快捷芯片表,源码里也不留死代码/死样式
   assert.equal('PC_QUICK_ACTIONS' in menuSpec, false, 'menu-spec 不得再导出 PC_QUICK_ACTIONS');
@@ -473,12 +473,12 @@ test('G-2 曝光分层:命令面板 100% 可达,localOnly 严禁进主菜单', a
     assert.ok(commands.commandState(id), `菜单引用了未注册命令 ${id}`);
     assert.equal(commands.exposureOf(id), 'global', `${id} 出现在主菜单却不是 global 曝光`);
   }
-  // 全树零重复(G-1 数据面):PC 43 / macOS 41
-  assert.equal(menuSpec.menuCommandList(menuSpec.specFor('pc')).length, 43);
+  // 全树零重复(G-1 数据面):PC 42 / macOS 41
+  assert.equal(menuSpec.menuCommandList(menuSpec.specFor('pc')).length, 42);
   assert.equal(menuSpec.menuCommandList(menuSpec.specFor('mac')).length, 41);
 });
 
-test('G-1 menubar.js 真实渲染树:rootMenuItems() 展平 43 条唯一命令,与 specFor(\'pc\') 结构 1:1', async () => {
+test('G-1 menubar.js 真实渲染树:rootMenuItems() 展平 42 条唯一命令,与 specFor(\'pc\') 结构 1:1', async () => {
   const env = await loadMenubar();
   const { menubar, menuSpec, commands, keymap } = env;
   const root = menubar.rootMenuItems();
@@ -487,9 +487,9 @@ test('G-1 menubar.js 真实渲染树:rootMenuItems() 展平 43 条唯一命令,�
     : node.submenu ? flatten(node.submenu) : [node.command]));
   const rendered = flatten(root);
   const declared = menuSpec.menuCommandList(menuSpec.specFor('pc'));
-  assert.equal(rendered.length, 43, `rootMenuItems() 实际渲染 ${rendered.length} 条命令,应为 43`);
+  assert.equal(rendered.length, 42, `rootMenuItems() 实际渲染 ${rendered.length} 条命令,应为 42`);
   assert.deepEqual(plain(rendered), plain(declared), '渲染顺序/内容必须与 PC 声明树逐项一致');
-  assert.equal(new Set(rendered).size, 43, 'rootMenuItems() 出现重复命令(G-1)');
+  assert.equal(new Set(rendered).size, 42, 'rootMenuItems() 出现重复命令(G-1)');
   assert.equal(rendered.filter((id, i) => rendered.indexOf(id) !== i).length, 0, 'rootMenuItems() 全树重复数必须为 0');
   // 退出只在末尾出现一次:menubar.js 不许再手写拼接 app.quit
   assert.equal(rendered.filter((id) => id === 'app.quit').length, 1, 'app.quit 必须只出现一次且位于根层末区');
@@ -533,8 +533,8 @@ test('G-2 menubarSnapshot() 完整反映渲染树(根层 + 全部子菜单),不�
   const flatten = (items) => items.flatMap((node) => (node === '-' ? []
     : node.items ? flatten(node.items) : [node.command]));
   const commandsInTree = flatten(snapshot.tree);
-  assert.equal(commandsInTree.length, 43, 'menubarSnapshot 必须包含全部 43 条命令(含子菜单)');
-  assert.equal(new Set(commandsInTree).size, 43, 'menubarSnapshot 里出现重复命令');
+  assert.equal(commandsInTree.length, 42, 'menubarSnapshot 必须包含全部 42 条命令(含子菜单)');
+  assert.equal(new Set(commandsInTree).size, 42, 'menubarSnapshot 里出现重复命令');
   assert.deepEqual(plain(snapshot.titles.map((t) => t.text)),
     ['工作区与分屏', '终端与会话', '主机与连接', '效率工具', '视图与面板', '更多'], '根层暴露 5 个领域子菜单 + 更多');
 });

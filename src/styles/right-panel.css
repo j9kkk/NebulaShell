@@ -37,8 +37,8 @@
    抽屉改为浮层滑入,不占用 flex 文档流,保护主终端可视宽度。 */
 body.rp-overlay #ai-resizer { display: none !important; }
 body.rp-overlay #ai-panel {
-  position: absolute; top: 4px; right: 6px; bottom: 6px; z-index: var(--z-drawer-overlay);
-  width: 340px; min-width: 280px; max-width: calc(100vw - 56px);
+  position: absolute; top: 4px; right: calc(var(--right-rail-w) + 12px); bottom: 6px; z-index: var(--z-drawer-overlay);
+  width: 340px; min-width: 280px; max-width: calc(100vw - var(--right-rail-w) - 68px);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-panel);
   transform: none; opacity: 1;
@@ -46,7 +46,7 @@ body.rp-overlay #ai-panel {
 }
 body.rp-overlay #ai-panel.hidden {
   width: 340px !important; min-width: 280px !important;
-  transform: translateX(calc(100% + 16px));
+  transform: translateX(calc(100% + var(--right-rail-w) + 18px));
   opacity: 0; pointer-events: none; visibility: hidden;
   transition: transform var(--dur-panel-close) var(--ease-exit), opacity var(--dur-exit) var(--ease-exit), visibility var(--dur-panel-close) var(--ease-exit);
 }

@@ -144,8 +144,15 @@ export function setupWorkspaceCommands() {
   registerCommand('palette.open', { icon: 'command', tooltip: '搜索并执行任意命令', label: '命令面板', category: 'app', kind: 'dialog', keywords: ['command palette', 'commands', 'shortcuts', 'mlmb', 'mingling', 'kuaijiejian'], run: () => openPalette() });
   registerCommand('settings.open', { icon: 'settings', tooltip: '打开设置', label: '设置', category: 'app', kind: 'dialog',
     keywords: ['settings', 'preferences', 'font', 'theme', 'ai settings', 'model', 'api key', 'llm', 'keyboard shortcuts', 'sz', 'shezhi', '终端设置', 'zdsz', 'AI 配置', 'aipz', 'peizhi', '快捷键', 'kjj'],
-    run: () => openSettings('terminal') });
-  registerCommand('app.about', { icon: 'info', tooltip: '版本信息与致谢', label: '关于 NebulaShell', category: 'app', keywords: ['about', 'version', 'gy', 'guanyu', 'banben'], run: openAbout });
+    run: () => openSettings() });
+  // 关于弹窗已承载完整检查更新流程:PC 主菜单「更多」只保留这一条,有新版本时带后缀并保留更新检索词
+  registerCommand('app.about', {
+    icon: 'info', tooltip: '版本信息、检查更新与致谢',
+    label: () => (hasAvailableUpdate() ? '关于 NebulaShell (有新版本)' : '关于 NebulaShell'),
+    category: 'app',
+    keywords: ['about', 'version', 'update', 'check update', 'upgrade', 'gy', 'guanyu', 'banben', 'gx', 'gengxin', 'jcgx', '检查更新'],
+    run: openAbout,
+  });
   // 检查更新:菜单面自动补「…」(kind: dialog);有新版本时名称带后缀,
   // 提示点与名称共用 hasAvailableUpdate() 这一条判定(启动静默检查发现新版时点亮)。
   registerCommand('app.checkUpdate', {
@@ -241,7 +248,7 @@ export function setupWorkspaceCommands() {
 
   // 面板
   registerCommand('panel.sidebar', { icon: 'panelLeft', tooltip: '显示或收起主机侧栏', label: '主机侧栏', category: 'panel', keywords: ['sidebar', 'hosts', 'zjcl', 'cebianlan'], checked: () => !$('#sidebar').classList.contains('collapsed'), run: toggleSidebar });
-  // AI 助手:左轨 #rail-ai / 主菜单「视图与面板」/ ⌘⌥B 三处共用这一条正式命令
+  // AI 助手:右轨 #rail-ai / 主菜单「视图与面板」/ ⌘⌥B 三处共用这一条正式命令
   registerCommand('panel.ai', { icon: 'sparkles', tooltip: '显示或收起 AI 助手', label: 'AI 助手', category: 'panel', keywords: ['ai', 'assistant', 'chat', 'tools', 'right panel', 'gongjulan', 'youce', 'zhushou', 'ycgjl'], checked: () => rightTabShown('ai'), run: () => toggleRightTab('ai') });
   registerCommand('panel.monitor', { icon: 'activity', tooltip: '显示或收起主机监控', label: '主机监控', category: 'panel', keywords: ['monitor', 'metrics', 'cpu', 'memory', 'disk', 'network', 'diagnose', 'jk', 'jiankong', 'zjjk', 'xinneng'], checked: () => rightTabShown('monitor'), run: () => toggleRightTab('monitor') });
   // AI 面板内的微操作:命令面板与快捷键照常可达,不进全局主菜单

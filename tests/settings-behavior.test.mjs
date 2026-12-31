@@ -4,7 +4,7 @@ import './helpers/settings-behavior-cases-extra.mjs';
 import * as H from './helpers/settings-behavior-env.mjs';
 const { CORE, AI, CLOUD, COMMANDS, TERMINAL, ICONS, THEME, CAST, SECTIONS, DEFAULT_FONT, JETBRAINS, accelText, clone, mergeKeybindings, appendEl, buildDom, defaultSettings, makeEnv, keydown, clickElement } = H;
 
-test('settings: 首次打开回填六分区表单并默认落在终端分区', async () => {
+test('settings: 首次打开回填六分区表单并默认落在常规分区', async () => {
   const env = await makeEnv();
   const { mod, document, byId, state, calls } = env;
 
@@ -12,11 +12,11 @@ test('settings: 首次打开回填六分区表单并默认落在终端分区', a
 
   assert.equal(calls.openAiSettings, 1);
   assert.equal(mod.settingsOpen(), true);
-  assert.equal(mod.settingsSection(), 'terminal');
-  assert.equal(byId('settings-tab-terminal').getAttribute('aria-selected'), 'true');
-  assert.equal(byId('settings-tab-general').getAttribute('aria-selected'), 'false');
-  assert.equal(byId('settings-sec-terminal').classList.contains('hidden'), false);
-  assert.equal(byId('settings-sec-general').classList.contains('hidden'), true);
+  assert.equal(mod.settingsSection(), 'general');
+  assert.equal(byId('settings-tab-general').getAttribute('aria-selected'), 'true');
+  assert.equal(byId('settings-tab-terminal').getAttribute('aria-selected'), 'false');
+  assert.equal(byId('settings-sec-general').classList.contains('hidden'), false);
+  assert.equal(byId('settings-sec-terminal').classList.contains('hidden'), true);
 
   // 终端表单
   assert.equal(byId('term-fontsize').value, '14');
@@ -45,12 +45,70 @@ test('settings: 首次打开回填六分区表单并默认落在终端分区', a
   assert.equal(byId('setlog-timestamps').checked, false);
   assert.equal(byId('setlog-screen').checked, true);
 
-  // 已打开时再次 openSettings 不重填，保留未保存输入，只切分区（未知分区回落终端）
+  // 已打开时再次 openSettings 不重填，保留未保存输入，只切分区（未知分区回落常规）
   byId('term-open-tempdir').value = '/dirty/in-progress';
   mod.openSettings('bogus');
   assert.equal(calls.openAiSettings, 1);
-  assert.equal(mod.settingsSection(), 'terminal');
+  assert.equal(mod.settingsSection(), 'general');
   assert.equal(byId('term-open-tempdir').value, '/dirty/in-progress');
+});
+
+test('settings: 记忆用户在设置内切换的上次分区，显式深链不覆盖记忆', async () => {
+  const env = await makeEnv();
+  const { mod, byId, window } = env;
+  const store = new Map();
+  window.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+  };
+  mod.bindSettings();
+
+  // 首次无参打开默认落「常规」
+  mod.openSettings();
+  assert.equal(mod.settingsSection(), 'general');
+
+  // 用户在设置内点击切换到「终端」：写入记忆与 localStorage
+  clickElement(window, byId('settings-tab-terminal'));
+  assert.equal(mod.settingsSection(), 'terminal');
+  assert.equal(store.get('nebula.settings.lastSection'), 'terminal');
+
+  // 关闭后再次无参打开：恢复上次选中的「终端」
+  byId('modal-settings').classList.add('hidden');
+  mod.openSettings();
+  assert.equal(mod.settingsSection(), 'terminal');
+
+  // 显式深链（如管理模型 -> ai、云导入 -> cloud）直达目标，但不覆写记忆分区
+  byId('modal-settings').classList.add('hidden');
+  mod.openSettings('ai');
+  assert.equal(mod.settingsSection(), 'ai');
+  assert.equal(store.get('nebula.settings.lastSection'), 'terminal');
+
+  // 在深链页点击「已选中的当前 tab」不应覆盖此前记忆的分区
+  clickElement(window, byId('settings-tab-ai'));
+  assert.equal(mod.settingsSection(), 'ai');
+  assert.equal(store.get('nebula.settings.lastSection'), 'terminal');
+
+  byId('modal-settings').classList.add('hidden');
+  mod.openSettings('cloud');
+  assert.equal(mod.settingsSection(), 'cloud');
+  assert.equal(store.get('nebula.settings.lastSection'), 'terminal');
+
+  // 再次无参打开（Ctrl+,）：仍回到用户上次自己选的「终端」
+  byId('modal-settings').classList.add('hidden');
+  mod.openSettings();
+  assert.equal(mod.settingsSection(), 'terminal');
+
+  // localStorage.setItem 抛错时，本会话内仍应保留最新切换的分区，不得被旧存储值回滚
+  window.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: () => { throw new Error('QuotaExceededError'); },
+  };
+  clickElement(window, byId('settings-tab-keys'));
+  assert.equal(mod.settingsSection(), 'keys');
+  assert.equal(store.get('nebula.settings.lastSection'), 'terminal');
+  byId('modal-settings').classList.add('hidden');
+  mod.openSettings();
+  assert.equal(mod.settingsSection(), 'keys');
 });
 
 test('settings: 六分区 tab 点击/键盘切换与 cloud 钩子、keys 重建', async () => {

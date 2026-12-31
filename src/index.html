@@ -41,8 +41,8 @@
     <aside id="sidebar">
       <!-- E1 常驻 44px 全局图标轨:展开与收起态均常驻左缘。
            顶部模块入口(主机 → 常用命令 → 命令历史 → 批量执行 → 端口转发 → 活动会话),
-           底部固定工具区(传输任务 / AI 助手 / 设置)。滑块指示器由 .side-rail::before 驱动。
-           「主机」与「AI 助手」直绑正式命令 panel.sidebar / panel.ai —— 顶栏不再有同名开关。 -->
+           底部固定工具区(传输任务 / 设置)。滑块指示器由 .side-rail::before 驱动。
+           「主机」直绑正式命令 panel.sidebar；AI 助手与主机监控位于右侧独立图标轨 #right-rail。 -->
       <div class="side-rail" role="toolbar" aria-label="主导航">
         <span id="rail-hosts-tip" class="rail-tip rail-tip-host" data-tip="主机列表" role="presentation">
           <button id="rail-hosts" class="btn icon rail-host-btn rail-on" type="button" data-command="panel.sidebar" aria-label="主机列表" aria-controls="sidebar" aria-expanded="true"><span class="mi" data-icon="server"></span></button>
@@ -67,9 +67,6 @@
         <div class="rail-bottom">
           <span id="rail-transfers-tip" class="rail-tip" data-tip="传输任务" role="presentation" hidden>
             <button id="rail-transfers" class="btn icon rail-transfers-btn hidden" type="button" aria-label="传输任务"><span class="mi" data-icon="transfer"></span><span id="rail-transfer-badge" class="rail-badge hidden">0</span></button>
-          </span>
-          <span class="rail-tip" data-tip="AI 助手" role="presentation">
-            <button id="rail-ai" class="btn icon" type="button" data-command="panel.ai" aria-label="AI 助手"><span class="mi" data-icon="sparkles"></span></button>
           </span>
           <span class="rail-tip" data-tip="设置" role="presentation">
             <button id="rail-settings" class="btn icon" type="button" data-command="settings.open" aria-label="设置"><span class="mi" data-icon="settings"></span></button>
@@ -662,6 +659,16 @@
       </div>
     </aside>
 
+    <!-- 右侧常驻 38px 动作图标轨:独立浮岛,承接 AI 助手与主机监控入口 -->
+    <aside id="right-rail" class="right-rail" role="toolbar" aria-label="右侧面板导航">
+      <span class="rail-tip" data-tip="AI 助手" role="presentation">
+        <button id="rail-ai" class="btn icon" type="button" data-command="panel.ai" aria-label="AI 助手"><span class="mi" data-icon="sparkles"></span></button>
+      </span>
+      <span class="rail-tip" data-tip="主机监控" role="presentation">
+        <button id="rail-monitor" class="btn icon" type="button" data-command="panel.monitor" aria-label="主机监控"><span class="mi" data-icon="activity"></span><span id="rail-mon-dot" class="rp-tab-dot rail-mon-dot hidden" aria-hidden="true"></span></button>
+      </span>
+    </aside>
+
   </div>
 
   <!-- 主机编辑弹窗:三列大图标协议卡 + 4 步极简首屏 + 双折叠收纳 -->
@@ -1063,14 +1070,14 @@
       </div>
       <div class="settings-body">
         <nav class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置分区">
-          <button id="settings-tab-general" class="settings-tab" type="button" role="tab" data-section="general" aria-controls="settings-sec-general"><span class="mi" data-icon="settings"></span><span>常规</span></button>
-          <button id="settings-tab-terminal" class="settings-tab" type="button" role="tab" data-section="terminal" aria-controls="settings-sec-terminal"><span class="mi" data-icon="terminal"></span><span>终端</span></button>
-          <button id="settings-tab-ai" class="settings-tab" type="button" role="tab" data-section="ai" aria-controls="settings-sec-ai"><span class="mi" data-icon="sparkles"></span><span>AI</span></button>
-          <button id="settings-tab-cloud" class="settings-tab" type="button" role="tab" data-section="cloud" aria-controls="settings-sec-cloud"><span class="mi" data-icon="cloud"></span><span>云账号</span></button>
-          <button id="settings-tab-log" class="settings-tab" type="button" role="tab" data-section="log" aria-controls="settings-sec-log"><span class="mi" data-icon="circleDot"></span><span>会话录制</span></button>
-          <button id="settings-tab-keys" class="settings-tab" type="button" role="tab" data-section="keys" aria-controls="settings-sec-keys"><span class="mi" data-icon="keyboard"></span><span>快捷键</span></button>
+          <button id="settings-tab-general" class="settings-tab" type="button" role="tab" data-section="general" aria-controls="settings-sec-general" aria-selected="true"><span class="mi" data-icon="settings"></span><span>常规</span></button>
+          <button id="settings-tab-terminal" class="settings-tab" type="button" role="tab" data-section="terminal" aria-controls="settings-sec-terminal" aria-selected="false"><span class="mi" data-icon="terminal"></span><span>终端</span></button>
+          <button id="settings-tab-ai" class="settings-tab" type="button" role="tab" data-section="ai" aria-controls="settings-sec-ai" aria-selected="false"><span class="mi" data-icon="sparkles"></span><span>AI</span></button>
+          <button id="settings-tab-cloud" class="settings-tab" type="button" role="tab" data-section="cloud" aria-controls="settings-sec-cloud" aria-selected="false"><span class="mi" data-icon="cloud"></span><span>云账号</span></button>
+          <button id="settings-tab-log" class="settings-tab" type="button" role="tab" data-section="log" aria-controls="settings-sec-log" aria-selected="false"><span class="mi" data-icon="circleDot"></span><span>会话录制</span></button>
+          <button id="settings-tab-keys" class="settings-tab" type="button" role="tab" data-section="keys" aria-controls="settings-sec-keys" aria-selected="false"><span class="mi" data-icon="keyboard"></span><span>快捷键</span></button>
         </nav>
-        <section id="settings-sec-general" class="settings-sec hidden" role="tabpanel" data-section="general" aria-labelledby="settings-tab-general">
+        <section id="settings-sec-general" class="settings-sec" role="tabpanel" data-section="general" aria-labelledby="settings-tab-general">
           <!-- 应用外观 + 缓存目录共用同一个 .form-grid：两行标签列同宽、右列控件左边缘严格对齐 -->
           <div class="form-grid" id="general-form-grid">
             <div class="label-with-tip" id="term-appearance-row">
@@ -1099,7 +1106,7 @@
             <button id="btn-general-save" class="btn primary">保存</button>
           </div>
         </section>
-        <section id="settings-sec-terminal" class="settings-sec" role="tabpanel" data-section="terminal" aria-labelledby="settings-tab-terminal">
+        <section id="settings-sec-terminal" class="settings-sec hidden" role="tabpanel" data-section="terminal" aria-labelledby="settings-tab-terminal">
           <!-- 顶部固定:实时终端预览(滚动内容从它下方穿过,预览始终可见) -->
           <div id="term-preview-wrap" class="term-preview-wrap">
             <div class="term-preview-bar">

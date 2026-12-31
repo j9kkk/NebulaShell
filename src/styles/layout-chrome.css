@@ -1,7 +1,6 @@
-/* 纵向:顶层 #titlebar 在上,#app 承载画布底板(--canvas)与三块浮岛。
-   列缝只有一个来源:两条 .resizer 各占 6px 槽位,#app 自身 gap 为 0、面板不带横向
-   margin —— 此前 gap 8px 会在 0 宽把手两侧各算一次,再叠面板 8px margin,
-   实际列缝成了 8+8+8=24px,且关右栏时右缘比左缘多 8px。外框四周统一 6px(顶部贴标题栏 4px)。 */
+/* 纵向:顶层 #titlebar 在上,#app 承载画布底板(--canvas)与浮岛(#sidebar / #main / #ai-panel / #right-rail)。
+   列缝来源统一 6px:两条 .resizer 各占 6px 槽位,#right-rail 靠 margin-left: 6px 保持与左邻(主区或抽屉)
+   恒定 6px 间距;#app 自身 gap 为 0。外框四周统一 6px(顶部贴标题栏 4px)。 */
 body { display: flex; flex-direction: column; }
 #app {
   display: flex; flex: 1 1 auto; min-height: 0;

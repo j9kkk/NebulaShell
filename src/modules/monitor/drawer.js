@@ -220,19 +220,25 @@ export function renderMonitorEmpty() {
   if (desc) desc.textContent = '从左侧主机列表连接任意 SSH 会话后，将自动展示 CPU、内存、磁盘、网络趋势与连接诊断。';
 }
 
-/// 页签红点是「全局告警」:任意主机非手动断开都在这里亮红,不只是当前看的这台。
+/// 页签红点与右轨角标是「全局告警」:任意主机非手动断开都在这里亮红,不只是当前看的这台。
 export function renderMonitorDot(hosts) {
-  const dot = $('#rp-mon-dot');
-  if (!dot) return;
+  const dots = [$('#rp-mon-dot'), $('#rail-mon-dot')].filter(Boolean);
+  if (!dots.length) return;
   if (!hosts.length) {
-    dot.classList.add('hidden');
-    dot.dataset.state = 'idle';
+    for (const dot of dots) {
+      dot.classList.add('hidden');
+      dot.dataset.state = 'idle';
+    }
     return;
   }
-  dot.classList.remove('hidden');
-  if (hosts.some((h) => !isLiveHost(h) && !h.manualDisconnect)) { dot.dataset.state = 'disconnected'; return; }
-  if (hosts.some((h) => h.status === 'connected')) { dot.dataset.state = 'connected'; return; }
-  dot.dataset.state = hosts.some((h) => h.status === 'connecting') ? 'connecting' : 'disconnected';
+  let nextState = 'disconnected';
+  if (hosts.some((h) => !isLiveHost(h) && !h.manualDisconnect)) nextState = 'disconnected';
+  else if (hosts.some((h) => h.status === 'connected')) nextState = 'connected';
+  else nextState = hosts.some((h) => h.status === 'connecting') ? 'connecting' : 'disconnected';
+  for (const dot of dots) {
+    dot.classList.remove('hidden');
+    dot.dataset.state = nextState;
+  }
 }
 
 export function resolveMonitorView(hosts) {

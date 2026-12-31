@@ -104,9 +104,23 @@ export function setupResizers() {
       const style = typeof getComputedStyle === 'function' ? getComputedStyle(panel) : {};
       const minimum = parseFloat(style.minWidth) || 180;
       const maxCss = parseFloat(style.maxWidth) || Infinity;
-      const otherWidth = [...document.querySelectorAll('#sidebar, #ai-panel')]
-        .filter((element) => element !== panel && !element.classList.contains('hidden'))
-        .reduce((sum, element) => sum + element.getBoundingClientRect().width, 0);
+      const isOverlay = !!document.body?.classList?.contains('rp-overlay');
+      const otherWidth = [...document.querySelectorAll('#sidebar, #ai-panel, #right-rail')]
+        .filter((element) => {
+          if (element === panel || element.classList.contains('hidden')) return false;
+          // 浮层模式下 #ai-panel 脱离文档流，不占用主区可用宽
+          if (element.id === 'ai-panel' && isOverlay) return false;
+          return true;
+        })
+        .reduce((sum, element) => {
+          const w = element.getBoundingClientRect().width;
+          if (element.id === 'right-rail' && w > 0) {
+            const cs = typeof getComputedStyle === 'function' ? getComputedStyle(element) : null;
+            const ml = parseFloat(cs?.marginLeft);
+            return sum + w + (Number.isFinite(ml) ? ml : 6);
+          }
+          return sum + w;
+        }, 0);
       const viewportLimit = typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
         ? window.innerWidth - otherWidth - 340
         : Infinity;

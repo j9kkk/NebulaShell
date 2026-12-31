@@ -148,7 +148,7 @@ body.resizing #sidebar .side-panel > .side-body {
 }
 .host-group-hd:first-child,
 .nb-glide-layer + .host-group-hd { padding-top: 2px; }
-.host-group-hd .hg-cnt { font-weight: 500; opacity: 0.78; font-variant-numeric: tabular-nums; }
+.host-group-hd .hg-cnt { font-weight: 500; font-variant-numeric: tabular-nums; }
 /* 收缩档位：标题 26 + 计数 26 + 两个 24px 按钮 + 间距 ≈ 26+22+24+24+18 = 114px，
    180px 面板只有 156px 内容宽，仍有余量；≤200px 时去掉「新建」文字。 */
 @container sidebar (max-width: 200px) {
@@ -197,34 +197,35 @@ body.resizing #sidebar .side-panel > .side-body {
   padding: 6px 12px 8px;
 }
 .host-group-strip::-webkit-scrollbar { display: none; }
-/* 溢出方向渐隐：只改绘制（mask），不改盒尺寸；左右各自按滚动位置显隐 */
+/* 溢出方向渐隐：箭头下留出 26px 纯透明死区，再平滑渐显到 52px，防止滚动标签文字在圆形箭头边缘透出残影 */
 .host-group-strip.is-over-left {
-  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 48px);
-          mask-image: linear-gradient(90deg, transparent 0, #000 48px);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px);
+          mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px);
 }
 .host-group-strip.is-over-right {
-  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 48px), transparent 100%);
-          mask-image: linear-gradient(90deg, #000 calc(100% - 48px), transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
+          mask-image: linear-gradient(90deg, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
 }
 .host-group-strip.is-over-left.is-over-right {
-  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 48px, #000 calc(100% - 48px), transparent 100%);
-          mask-image: linear-gradient(90deg, transparent 0, #000 48px, #000 calc(100% - 48px), transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
+          mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
 }
-/* 箭头本体不透明:opacity 会让底色透出滚动文字,在箭头上形成残影 */
+/* 圆形不透明滚动箭头：静态与悬停均使用 100% 不透明底色，杜绝半透明 --hover-bg 导致底字透出 */
 .host-group-arrow {
-  position: absolute; top: 6px; bottom: 8px; width: 24px; padding: 0;
+  position: absolute; top: 6px; width: 24px; height: 24px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
-  border: 0; border-radius: var(--radius-sm); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg2); box-shadow: var(--shadow-xs);
   color: var(--muted); cursor: pointer; z-index: var(--z-indicator);
-  transition: color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .host-group-arrow.prev { left: 2px; }
 .host-group-arrow.next { right: 2px; }
 .host-group-arrow svg { display: block; width: 12px; height: 12px; }
 .host-group-arrow.prev svg { transform: rotate(180deg); }
 .host-group-arrow:hover {
-  color: var(--text); background: var(--hover-bg);
-  transition: color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
+  color: var(--text); background: var(--row-hover); border-color: var(--border-hover);
+  transition: color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .host-group-arrow:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .host-group-arrow:disabled { opacity: .5; cursor: default; }
@@ -240,15 +241,14 @@ body.resizing #sidebar .side-panel > .side-body {
   transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), opacity var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .host-group-chip.active { background: var(--row-active); color: var(--accent); font-weight: 600; }
-.host-group-chip .chip-cnt { font-size: var(--fs-2xs); opacity: .7; font-variant-numeric: tabular-nums; }
-.host-group-chip.active .chip-cnt { opacity: .9; }
+.host-group-chip .chip-cnt { font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
 /* 零计数分组保留但降透明度：用户仍能看到空分组的位置 */
 .host-group-chip.zero { opacity: .55; }
 .host-group-chip.zero:hover { opacity: 1; }
 /* 「常用」是唯一保留琥珀的筛选 */
 .host-group-chip.fav > svg { color: var(--warn); }
-.host-group-chip.fav.active { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn); }
-.host-group-chip.fav.active .chip-cnt { color: var(--warn); }
+.host-group-chip.fav.active { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn-text); }
+.host-group-chip.fav.active .chip-cnt { color: var(--warn-text); }
 
 #host-list {
   flex: 1; min-height: 0; overflow-y: auto; padding: 8px;
@@ -321,7 +321,8 @@ body.resizing #sidebar .side-panel > .side-body {
   font-size: var(--fs-md); font-weight: 560; line-height: 17px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.host-name .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-name .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-name .proto-badge { margin-left: 0; padding: 0 4px; height: 15px; font-size: var(--fs-2xs); }
 .host-name .key { flex: none; display: inline-flex; color: var(--warn); }
 .host-name .key svg { width: 11px; height: 11px; }
 .host-sub {
@@ -329,7 +330,7 @@ body.resizing #sidebar .side-panel > .side-body {
   font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 15px; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.host-sub .ip { flex: none; font-variant-numeric: tabular-nums; }
+.host-sub .ip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .host-sub .sep { opacity: .55; flex: none; }
 .host-sub .reg { overflow: hidden; text-overflow: ellipsis; }
 /* 行尾操作：24px 热区；渐隐只在悬停时出现，且与行底色同源（浅色主题不再黑带） */
@@ -369,15 +370,26 @@ body.resizing #sidebar .side-panel > .side-body {
 .host-item.starred:not(:hover) .host-actions { background: none; }
 .host-item.starred .host-star { opacity: 1; color: var(--warn); }
 .host-star.on svg, .host-item.starred .host-star svg { fill: currentColor; }
-/* 紧凑密度：30px 单行，名称 + 右对齐 IP；区域隐去 */
+/* 紧凑密度：30px 单行，主机名始终优先；地址次级弹性收缩并省略，窄档自动隐去（完整地址保留在 title） */
 #host-list.dense .host-item { height: 30px; gap: 7px; padding: 0 8px; }
 #host-list.dense .host-item.starred .host-main { padding-right: 36px; }
-#host-list.dense .host-main { display: flex; align-items: center; gap: 8px; }
-#host-list.dense .host-name { font-size: var(--fs-sm); font-weight: 500; flex: 1; min-width: 0; }
-#host-list.dense .host-sub { margin: 0; flex: none; }
+#host-list.dense .host-main { display: flex; align-items: center; gap: 6px; }
+#host-list.dense .host-name { font-size: var(--fs-sm); font-weight: 500; flex: 1 1 96px; min-width: min(100%, 96px); }
+#host-list.dense .host-sub { margin: 0; flex: 0 1 auto; min-width: 0; max-width: 45%; }
 #host-list.dense .host-sub .sep, #host-list.dense .host-sub .reg { display: none; }
 #host-list.dense .host-sub .ip { font-size: var(--fs-2xs); }
 #host-list.dense .host-dot { width: 5px; height: 5px; }
+@container sidebar (max-width: 260px) {
+  #host-list.dense .host-sub { display: none; }
+  #host-list.dense .host-name { min-width: 0; }
+}
+@container sidebar (max-width: 205px) {
+  .host-item,
+  #host-list.dense .host-item { gap: 6px; padding: 0 6px; }
+  .host-item.starred .host-main,
+  #host-list.dense .host-item.starred .host-main { padding-right: 26px; }
+  #host-list.dense .host-name .proto-badge { display: none; }
+}
 
 /* 空态：无主机 / 搜索无结果 / 分组为空 共用 */
 .host-empty { padding: 34px 18px; text-align: center; color: var(--muted); font-size: var(--fs-sm); }

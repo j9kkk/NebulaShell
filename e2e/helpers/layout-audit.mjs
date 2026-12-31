@@ -90,8 +90,10 @@ export async function auditNarrowPanels() {
     const status = document.querySelector('#statusbar').getBoundingClientRect();
     // 分层契约:顶层标题栏与二级区(标签行、侧栏、右侧工具栏、状态栏)互不重合
     const bar = document.querySelector('#titlebar').getBoundingClientRect();
-    for (const sel of ['#tabbar', '#sidebar', '#ai-panel', '#statusbar']) {
-      const r = document.querySelector(sel).getBoundingClientRect();
+    for (const sel of ['#tabbar', '#sidebar', '#ai-panel', '#right-rail', '#statusbar']) {
+      const node = document.querySelector(sel);
+      if (!node) continue;
+      const r = node.getBoundingClientRect();
       if (r.width && r.height && Math.min(bar.bottom, r.bottom) - Math.max(bar.top, r.top) > 0.5
         && Math.min(bar.right, r.right) - Math.max(bar.left, r.left) > 0.5) issues.push({ kind: 'titlebar-overlap', with: sel });
     }

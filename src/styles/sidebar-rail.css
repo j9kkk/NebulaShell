@@ -121,3 +121,75 @@
 .rp-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--accent2); }
 .rp-sess .rp-nm { font-size: var(--fs-sm); }
 
+/* 右侧常驻 38px 动作图标轨(#right-rail)：独立浮岛，紧贴右侧抽屉，与左轨共用 30×30px 按钮与滑块指示条。
+   层级与 #sidebar.collapsed / 浮层抽屉同处 --z-drawer-overlay（且 DOM 位于 #ai-panel 之后），
+   既保证向左展开的 tooltip 浮在 rp-overlay 抽屉之上，又严格低于弹窗/浮层/顶栏/菜单。 */
+.right-rail {
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  width: var(--right-rail-w); flex: 0 0 var(--right-rail-w);
+  min-height: 0; align-self: stretch;
+  padding: 10px 4px; margin-left: 6px; box-sizing: border-box;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-island);
+  background: color-mix(in srgb, var(--canvas) 30%, var(--panel));
+  overflow: visible;
+  z-index: var(--z-drawer-overlay);
+}
+.right-rail::before {
+  content: "";
+  position: absolute; right: 2px; top: 0;
+  width: 3px; height: var(--rail-pill-h, 18px);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  pointer-events: none;
+  opacity: var(--rail-pill-o, 0);
+  transform: translateY(var(--rail-pill-y, 0px));
+}
+.right-rail[data-pill="ready"]::before {
+  transition: transform var(--dur-3) var(--ease-out-expo), height var(--dur-3) var(--ease-out-expo), opacity var(--dur-hover-out) var(--ease-in-out);
+}
+.right-rail:not([data-pill-visible="true"])::before {
+  visibility: hidden;
+}
+.right-rail .btn,
+.right-rail .btn.icon {
+  --ctl-h: 30px; width: 30px; height: 30px; padding: 0; border-radius: var(--radius-sm);
+  background: transparent; border-color: transparent; color: var(--muted);
+  position: relative;
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.right-rail .btn:hover,
+.right-rail .btn.icon:hover {
+  background: var(--surface-hover); color: var(--text); border-color: transparent;
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
+}
+.right-rail .btn:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
+.right-rail .btn svg { width: 16px; height: 16px; transition: transform var(--dur-1) var(--ease-out-expo); }
+.right-rail .btn:hover svg { transform: scale(1.08); }
+.right-rail .btn.active,
+.right-rail .btn.icon.active {
+  background: var(--hover-bg); border-color: transparent; color: var(--accent);
+}
+.right-rail .rail-mon-dot {
+  position: absolute; top: 4px; right: 4px;
+  width: 6px; height: 6px;
+  pointer-events: none;
+}
+.right-rail .rail-mon-dot.hidden { display: none; }
+/* 右轨自定义 tooltip：向左侧展开，避免超出窗口右边界 */
+.right-rail [data-tip] { position: relative; }
+.right-rail [data-tip]::after {
+  content: attr(data-tip); position: absolute; right: calc(100% + 9px); left: auto; top: 50%;
+  transform: translateY(-50%) translateX(3px);
+  background: var(--titlebar-bg); border: 1px solid var(--border-hover); color: var(--text);
+  font: var(--fs-xs)/1 var(--font-ui); letter-spacing: .1px; padding: 5px 8px; border-radius: var(--radius-xs);
+  white-space: nowrap; opacity: 0; pointer-events: none; z-index: var(--z-tooltip);
+  box-shadow: var(--shadow-pop);
+  transition: opacity var(--dur-1) var(--ease-glide) 0s, transform var(--dur-1) var(--ease-glide) 0s;
+}
+.right-rail [data-tip]:hover::after {
+  opacity: 1; transform: translateY(-50%) translateX(0);
+  transition: opacity var(--dur-hover-in) var(--ease-hover) var(--dur-tip-delay), transform var(--dur-1) var(--ease-out-expo) var(--dur-tip-delay);
+}
+

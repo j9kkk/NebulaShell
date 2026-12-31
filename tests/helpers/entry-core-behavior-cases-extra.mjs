@@ -110,9 +110,9 @@ test('entry.boot: 命令注册表完整性（47 条命令字段/分类/曝光/�
   assert.equal(calls.toast.at(-1).msg, '复制失败：剪贴板不可用');
   assert.equal(calls.toast.at(-1).type, 'error');
 
-  // settings.open 路由带 terminal 分区
+  // settings.open 无参直达默认/记忆分区
   await cmds.executeCommand('settings.open');
-  assert.deepEqual(plain(calls.openSettings.at(-1)), ['terminal']);
+  assert.deepEqual(plain(calls.openSettings.at(-1)), []);
   // 未知命令返回 false
   assert.equal(await cmds.executeCommand('no.such'), false);
   assert.equal(typeof mod.boot, 'function');

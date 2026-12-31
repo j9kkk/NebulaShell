@@ -17,6 +17,52 @@ import { bindTermThemeUI, closeTermSubdrawers, renderAppearance, renderCustomThe
 import { mergeSettingsPreservingSnippets } from '../shared/settings-merge.js';
 
 export const SETTINGS_SECTIONS = ['general', 'terminal', 'ai', 'cloud', 'log', 'keys'];
+const LAST_SECTION_KEY = 'nebula.settings.lastSection';
+
+let lastSettingsSection = 'general';
+let storageWriteFailed = false;
+
+function settingsStorage() {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+    if (typeof localStorage !== 'undefined') return localStorage;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function readRememberedSection() {
+  if (!storageWriteFailed) {
+    try {
+      const storage = settingsStorage();
+      if (storage && typeof storage.getItem === 'function') {
+        const saved = storage.getItem(LAST_SECTION_KEY);
+        if (SETTINGS_SECTIONS.includes(saved)) {
+          lastSettingsSection = saved;
+          return saved;
+        }
+        if (saved === null || saved === undefined || saved === '') {
+          lastSettingsSection = 'general';
+          return 'general';
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return SETTINGS_SECTIONS.includes(lastSettingsSection) ? lastSettingsSection : 'general';
+}
+
+function rememberSection(section) {
+  if (!SETTINGS_SECTIONS.includes(section)) return;
+  lastSettingsSection = section;
+  try {
+    const storage = settingsStorage();
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(LAST_SECTION_KEY, section);
+      storageWriteFailed = false;
+    }
+  } catch {
+    storageWriteFailed = true;
+  }
+}
 
 let settingsNavGlide = null;
 function ensureSettingsNavGlide() {
@@ -121,8 +167,9 @@ function fillLogSettings() {
   $('#setlog-screen').checked = sl.includeScreen !== false;
 }
 
-function showSection(section, { focus = false } = {}) {
-  const target = SETTINGS_SECTIONS.includes(section) ? section : 'terminal';
+function showSection(section, { focus = false, remember = false } = {}) {
+  const target = SETTINGS_SECTIONS.includes(section) ? section : 'general';
+  if (remember && target !== settingsSection()) rememberSection(target);
   for (const tab of document.querySelectorAll('#modal-settings .settings-tab')) {
     const on = tab.dataset.section === target;
     tab.setAttribute('aria-selected', String(on));
@@ -141,9 +188,13 @@ function showSection(section, { focus = false } = {}) {
   }
 }
 
-/// 打开设置窗口并切到指定分区;已打开时只切分区(表单里未保存的内容保留)。
-export function openSettings(section = 'terminal') {
-  const target = SETTINGS_SECTIONS.includes(section) ? section : 'terminal';
+/// 打开设置窗口并切到指定分区;未指定分区时打开上次用户在设置内选择的分区(首次默认「常规」),
+/// 显式深链(如 openSettings('ai') / openSettings('cloud'))只跳转不覆写记忆分区;
+/// 已打开时只切分区(表单里未保存的内容保留)。
+export function openSettings(section) {
+  const target = section === undefined || section === null || section === ''
+    ? readRememberedSection()
+    : (SETTINGS_SECTIONS.includes(section) ? section : 'general');
   const wasOpen = settingsOpen();
   if (!wasOpen) {
     fillGeneralSettings();
@@ -166,13 +217,13 @@ export function bindSettings() {
   ensureSettingsNavGlide();
   const tabs = [...document.querySelectorAll('#modal-settings .settings-tab')];
   for (const tab of tabs) {
-    tab.addEventListener('click', () => showSection(tab.dataset.section));
+    tab.addEventListener('click', () => showSection(tab.dataset.section, { remember: true }));
     tab.addEventListener('keydown', (event) => {
       const index = tabs.indexOf(tab);
       const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: tabs.length - 1 }[event.key];
       if (next === undefined) return;
       event.preventDefault();
-      showSection(tabs[(next + tabs.length) % tabs.length].dataset.section, { focus: true });
+      showSection(tabs[(next + tabs.length) % tabs.length].dataset.section, { focus: true, remember: true });
     });
   }
   bindTermThemeUI();

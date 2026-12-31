@@ -356,7 +356,7 @@ export function renderAbout(snapshot = status, prog = progress) {
 function syncBadge() {
   const btn = $('#btn-app-menu');
   if (btn) btn.classList.toggle('has-update', pendingBadge);
-  // macOS 原生菜单的动态文案走注册表标签,刷新一次让「检查更新 (有新版本)」即时生效
+  // PC「关于 NebulaShell (有新版本)」与 macOS「检查更新 (有新版本)」均走注册表动态标签,刷新一次即时生效
   refreshCommandStates();
 }
 

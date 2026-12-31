@@ -4526,19 +4526,21 @@ async function main() {
   check('T43f ✕ 清空过滤:过滤词清空、列表还原', filterVal === '' && f.rows.length >= 2 && f.rows.includes(favCmd) && f.empty === '', JSON.stringify({ filterVal, ...f }));
   await evalJs(`document.querySelector('#modal-snippets').classList.add('hidden'); document.querySelector('#modal-history').classList.add('hidden'); return 1`);
 
-  // 设置窗口:⌘, / Ctrl+, 在终端里打开(终端分区);六个分区;⚙ 直接到 AI 分区
+  // 设置窗口:⌘, / Ctrl+, 在终端里打开(全新/清除记忆时默认常规分区);六个分区;⚙ 直接到 AI 分区
   const isMac = (await evalJs(`return window.nebula.platform`)) === 'darwin';
+  await evalJs(`try { localStorage.removeItem('nebula.settings.lastSection'); } catch {} return 1`);
   await evalJs(`document.querySelector('.term-pane[data-session="' + window.__nbTest.workspaceState().activeId + '"] .xterm-helper-textarea')?.focus(); return 1`);
   const comma = asObj(await evalJs(`return JSON.stringify(await window.__nbTest.termKeyProbe(${JSON.stringify({ key: ',', code: 'Comma', keyCode: 188, ...(isMac ? { meta: true } : { ctrl: true }) })}))`));
   await sleep(200);
   const settingsSnap = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.settingsOpen(), section: window.__nbTest.settingsSection(),
     tabs: [...document.querySelectorAll('#modal-settings .settings-tab')].map((t) => t.dataset.section),
+    generalForm: !!document.querySelector('#term-open-tempdir').getClientRects().length,
     termForm: !!document.querySelector('#term-fontsize').getClientRects().length, aiForm: !!document.querySelector('#ai-provider').getClientRects().length,
     focus: document.activeElement?.id, oldModals: !!document.querySelector('#modal-term, #modal-ai') })`));
-  check('T46b ⌘, / Ctrl+, 在终端内打开设置窗口(终端分区,焦点在分区页签),不发给 shell;旧的两个设置弹窗已合并',
+  check('T46b ⌘, / Ctrl+, 在终端内打开设置窗口(默认常规分区,焦点在分区页签),不发给 shell;旧的两个设置弹窗已合并',
     comma.prevented && comma.emitted === '' && JSON.stringify(comma.commands) === '["settings.open"]'
-      && settingsSnap.open && settingsSnap.section === 'terminal' && JSON.stringify(settingsSnap.tabs) === '["general","terminal","ai","cloud","log","keys"]'
-      && settingsSnap.termForm && !settingsSnap.aiForm && settingsSnap.focus === 'settings-tab-terminal' && !settingsSnap.oldModals,
+      && settingsSnap.open && settingsSnap.section === 'general' && JSON.stringify(settingsSnap.tabs) === '["general","terminal","ai","cloud","log","keys"]'
+      && settingsSnap.generalForm && !settingsSnap.termForm && !settingsSnap.aiForm && settingsSnap.focus === 'settings-tab-general' && !settingsSnap.oldModals,
     JSON.stringify({ comma, settingsSnap }));
   await focusedKey('End'); await sleep(100);
   const keys = asObj(await evalJs(`return JSON.stringify({ section: window.__nbTest.settingsSection(), focus: document.activeElement?.id,
@@ -4667,9 +4669,14 @@ async function main() {
     //   不是「同顶同高」(那要求两者一样大,与实际控件刻度冲突)。
     const tbs = ['.tab.active', '#btn-newtab'].map((sel) => { const r = box(sel); return { sel, top: Math.round(r.top * 10) / 10, cy: Math.round((r.top + r.height / 2) * 10) / 10 }; });
     const tabbarAligned = new Set(tbs.map((t) => t.cy)).size === 1 && Math.abs(tbs[0].top - tbs[1].top) <= 1.5;
-    // ② 常驻左轨的面板入口(主机 / AI)在 44px 轨道内水平居中(顶栏不再有开关)
-    const rail = box('.side-rail');
-    const toggles = ['#rail-hosts', '#rail-ai'].map((id) => { const r = box(id); return Math.round(Math.abs((r.left + r.width / 2) - (rail.left + rail.width / 2)) * 10) / 10; });
+    // ② 左右常驻图标轨的面板入口在各自轨道内水平居中(左轨 #rail-hosts，右轨 #rail-ai / #rail-monitor)
+    const leftRail = box('.side-rail');
+    const rightRail = box('#right-rail');
+    const toggles = [
+      ['#rail-hosts', leftRail],
+      ['#rail-ai', rightRail],
+      ['#rail-monitor', rightRail],
+    ].map(([id, rail]) => { const r = box(id); return Math.round(Math.abs((r.left + r.width / 2) - (rail.left + rail.width / 2)) * 10) / 10; });
     const titlebarCentered = toggles.every((d) => d <= 1);
     // ③ 下拉菜单:各项文字起点一致、行高不被压缩(现行菜单行刻度 28px,不是早先的 34)
     //   入场动画带 scale(0.98),高度量布局值 offsetHeight,不量变换后的包围盒
@@ -4678,7 +4685,7 @@ async function main() {
     return { tabbarAligned, titlebarCentered, toggles, menuAligned, tbs, items };
   })())`));
   check(
-    'T48 标签行按钮对齐 / 左轨面板入口水平居中 / 下拉菜单文字起点与行高一致',
+    'T48 标签行按钮对齐 / 左右轨面板入口水平居中 / 下拉菜单文字起点与行高一致',
     align.tabbarAligned && align.titlebarCentered && align.menuAligned,
     JSON.stringify(align),
   );
@@ -5785,14 +5792,15 @@ async function main() {
         closeW: menuState.items.find((i) => i.cmd === 'workspace.close')?.accelerator,
         pcBarBuilt: pcBar.built }));
   } else {
-    // window.bringAllToFront 是 macOS「窗口」菜单的原生项(注册表 localOnly 没收它),
-    // PC 侧 Logo 菜单不该有它 —— 判据从 PC 覆盖面里剔除这一类原生专属命令。
-    const MAC_NATIVE_ONLY = ['window.bringAllToFront'];
-    check('T91 Windows/Linux 不生成系统菜单栏,Logo 主菜单覆盖 macOS 专属项与 localOnly 以外的全部命令', !menuState.built && pcBar.built && pcBar.mode === 'logo-dropdown'
-      && registered.filter((id) => id !== 'window.close' && !MAC_NATIVE_ONLY.includes(id) && !localOnly.includes(id)).every((id) => pcIds.includes(id))
+    // window.bringAllToFront / window.close 是 macOS 原生菜单专属项;
+    // PC 侧「更多」子菜单已把检查更新合入 app.about（关于弹窗内完整承载更新流程）。
+    const PC_OMITTED = ['window.close', 'window.bringAllToFront', 'app.checkUpdate'];
+    check('T91 Windows/Linux 不生成系统菜单栏,Logo 主菜单覆盖 macOS 专属项、已合并的检查更新与 localOnly 以外的全部命令', !menuState.built && pcBar.built && pcBar.mode === 'logo-dropdown'
+      && registered.filter((id) => !PC_OMITTED.includes(id) && !localOnly.includes(id)).every((id) => pcIds.includes(id))
+      && pcIds.includes('app.about') && !pcIds.includes('app.checkUpdate')
       && !localOnly.some((id) => pcIds.includes(id)) && pcIds.length === new Set(pcIds).size,
       JSON.stringify({ built: menuState.built, pcBarBuilt: pcBar.built, mode: pcBar.mode, pcIds,
-        missingInPc: registered.filter((id) => id !== 'window.close' && !MAC_NATIVE_ONLY.includes(id) && !localOnly.includes(id) && !pcIds.includes(id)),
+        missingInPc: registered.filter((id) => !PC_OMITTED.includes(id) && !localOnly.includes(id) && !pcIds.includes(id)),
         leakedLocalOnly: localOnly.filter((id) => pcIds.includes(id)), dup: pcIds.length - new Set(pcIds).size }));
   }
   await evalJs(`window.__nbTest.runCommand('panel.sidebar'); return 1`);
@@ -5990,7 +5998,7 @@ async function main() {
     // 右侧工具栏页签按 panel.<页签> 计;AI 面板 ⚙ 已移除(2026-10-11),
     // settings.open 与命令面板、关于一样只驻一级菜单(另有 ⌘, 与模型菜单「管理模型」)
     const surfaces = asObj(await evalJs(`return JSON.stringify({
-      static: [...document.querySelectorAll('#titlebar [data-command], #tabbar [data-command], #statusbar [data-command], #sidebar [data-command], .pane-toolbar [data-command]')].map((b) => b.dataset.command),
+      static: [...document.querySelectorAll('#titlebar [data-command], #tabbar [data-command], #statusbar [data-command], #sidebar [data-command], #right-rail [data-command], .pane-toolbar [data-command]')].map((b) => b.dataset.command),
       macMenu: window.__nbTest.nativeMenu().commandIds,
       pcMenu: (() => { const f = (nodes) => (nodes || []).flatMap((n) => (n === '-' ? [] : n.items ? f(n.items) : [n.command])); return f(window.__nbTest.menubar().tree); })(),
       more: !!document.querySelector('#more-menu, #btn-more') })`));
@@ -6015,7 +6023,7 @@ async function main() {
       && surfaces.macMenu.includes('tools.snippets') && surfaces.pcMenu.includes('tools.snippets');
     // 命令面板(本身就是键盘总入口)、设置与关于只在一级菜单,其余也都有就近入口
     const noNear = formerMore.filter((id) => !['palette.open', 'app.about', 'settings.open'].includes(id) && !near.has(id));
-    check('T92f 可达性:13 个命令都有就近入口;原 ⋯ 的 6 项都在两种主菜单里,命令历史与常用命令在主菜单,面板开关在常驻左轨,除命令面板、设置与「关于」外都另有就近入口',
+    check('T92f 可达性:13 个命令都有就近入口;原 ⋯ 的 6 项都在两种主菜单里,命令历史与常用命令在主菜单,面板开关在左右常驻轨,除命令面板、设置与「关于」外都另有就近入口',
       !surfaces.more && !missing.length && !notInMenus.length && !noNear.length && menusIncludeMigrated,
       JSON.stringify({ missing, notInMenus, noNear, menusIncludeMigrated, near: [...near] }));
 

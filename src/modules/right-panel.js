@@ -62,6 +62,37 @@ function focusTerminal() {
   if (panel().contains(document.activeElement)) document.activeElement.blur();
 }
 
+/// 右轨(#right-rail)激活态滑块指示器：追踪当前 .btn.active，
+/// 用 --rail-pill-y / --rail-pill-h 驱动 .right-rail::before 纵向平滑滑动。
+export function syncRightRailPill() {
+  const rail = $('#right-rail');
+  if (!rail || typeof rail.style?.setProperty !== 'function') return;
+  const active = rail.querySelector?.('.btn.active');
+  if (!active || active.hidden) {
+    rail.style.setProperty('--rail-pill-o', '0');
+    if (rail.dataset) {
+      delete rail.dataset.pill;
+      delete rail.dataset.pillVisible;
+    }
+    return;
+  }
+  const railRect = rail.getBoundingClientRect?.();
+  const btnRect = active.getBoundingClientRect?.();
+  if (!railRect || !btnRect || !(btnRect.height > 0)) return;
+  const h = Math.max(14, Math.round(btnRect.height - 12));
+  const y = Math.round(btnRect.top - railRect.top + (btnRect.height - h) / 2);
+  const wasReady = rail.dataset?.pill === 'ready';
+  rail.style.setProperty('--rail-pill-y', y + 'px');
+  rail.style.setProperty('--rail-pill-h', h + 'px');
+  rail.style.setProperty('--rail-pill-o', '1');
+  if (rail.dataset) rail.dataset.pillVisible = 'true';
+  if (!wasReady && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (rail.querySelector?.('.btn.active') && rail.dataset) rail.dataset.pill = 'ready';
+    });
+  }
+}
+
 function syncOverlayRegistration() {
   if (rightPanelOpen() && isRightPanelOverlay()) {
     openOverlay({
@@ -69,7 +100,7 @@ function syncOverlayRegistration() {
       kind: 'drawer-overlay',
       group: 'drawer-overlay',
       el: panel(),
-      triggers: () => ['#rail-ai', '#monitor-bar'],
+      triggers: () => ['#rail-ai', '#rail-monitor', '#monitor-bar'],
       allowOutside: () => ['#ctx-menu', '#ctx-sub', '.modal', '#ai-model-menu', '#ai-mode-menu', '#ai-mode-help-pop', '#ai-scope-menu', '#ai-context-popover'],
       closeOnResize: false,
       close: () => {
@@ -164,6 +195,9 @@ export function bindRightPanel() {
     });
   }
   $('#rp-close')?.addEventListener('click', () => setRightPanel(false));
+  if (typeof document !== 'undefined') document.addEventListener('nebula:commands-refreshed', syncRightRailPill);
+  if (typeof window !== 'undefined') window.addEventListener?.('resize', syncRightRailPill);
+  syncRightRailPill();
   // 抽屉宽度/位移动画落定后复算页签滑块(覆盖 <210px 纯图标断点切换后的最终宽度)。
   root.addEventListener('transitionend', (event) => {
     if (event.target !== root) return;

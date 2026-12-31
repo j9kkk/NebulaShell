@@ -41,13 +41,31 @@ test('指纹弹窗放宽卡片、表格外层可横滚、SHA256 列单行不换�
   assert.doesNotMatch(hosts, /style="[^"]*white-space:normal[^"]*"/, '指纹行内联样式不得再强制换行');
 });
 
-test('主机分组条外层含左右箭头壳且箭头图标已注册', async () => {
+test('主机分组条外层含圆形不透明左右箭头壳、透明遮罩死区且箭头图标已注册', async () => {
   const html = await read('src/index.html');
   const css = await readAllCss(path.join(root, 'src/style.css'));
   assert.match(html, /<div class="host-group-strip-wrap">[\s\S]*id="host-group-prev"[\s\S]*id="host-group-strip"[\s\S]*id="host-group-next"[\s\S]*<\/div>/);
   assert.match(html, /id="host-group-prev"[^>]*class="host-group-arrow prev hidden"[^>]*type="button"/);
   assert.match(html, /id="host-group-next"[^>]*class="host-group-arrow next hidden"[^>]*type="button"/);
-  assert.match(css, /\.host-group-strip\.is-over-left/);
-  assert.match(css, /\.host-group-strip\.is-over-right/);
+  assert.match(css, /\.host-group-strip\.is-over-left\s*\{[^}]*transparent 0,\s*transparent 26px/);
+  assert.match(css, /\.host-group-strip\.is-over-right\s*\{[^}]*transparent calc\(100% - 26px\)/);
   assert.match(css, /\.host-group-arrow\.prev svg\s*\{[^}]*rotate\(180deg\)/);
+  const arrowRule = css.match(/\.host-group-arrow\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(arrowRule, /width:\s*24px/, '分组箭头宽 24px');
+  assert.match(arrowRule, /height:\s*24px/, '分组箭头高 24px（正圆）');
+  assert.match(arrowRule, /border-radius:\s*var\(--radius-pill\)/, '分组箭头正圆胶囊圆角');
+  assert.match(arrowRule, /background:\s*var\(--bg2\)/, '分组箭头静息态不透明背景');
+  const arrowHover = css.match(/\.host-group-arrow:hover\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(arrowHover, /background:\s*var\(--row-hover\)/, '分组箭头悬停态使用不透明 --row-hover');
+  assert.doesNotMatch(arrowHover, /var\(--hover-bg\)/, '分组箭头悬停态不得使用半透明 --hover-bg');
+});
+
+test('窄主机侧栏紧凑模式优先展示主机名：地址先收缩省略并在 <=260px 隐去，<=205px 收紧协议角标与星标留白', async () => {
+  const css = await readAllCss(path.join(root, 'src/style.css'));
+  assert.match(css, /#host-list\.dense \.host-name\s*\{[^}]*min-width:\s*min\(100%,\s*96px\)/);
+  assert.match(css, /#host-list\.dense \.host-sub\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;[^}]*max-width:\s*45%/);
+  assert.match(css, /@container sidebar \(max-width:\s*260px\)\s*\{[\s\S]*?#host-list\.dense \.host-sub\s*\{\s*display:\s*none;/);
+  assert.match(css, /@container sidebar \(max-width:\s*205px\)\s*\{[\s\S]*?#host-list\.dense \.host-name \.proto-badge\s*\{\s*display:\s*none;/);
+  const ultraNarrow = css.match(/@container sidebar \(max-width:\s*205px\)\s*\{[\s\S]*?\n\}/)?.[0] || '';
+  assert.doesNotMatch(ultraNarrow, /^\s*\.host-name \.proto-badge\s*\{/m, '常规双行模式不得在 <=205px 隐藏协议角标');
 });
