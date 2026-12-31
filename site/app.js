@@ -213,11 +213,11 @@
 
       // 直连对应安装包
       const DIRECT_URLS = {
-        'mac-arm64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.10/NebulaShell_0.21.10_aarch64.dmg',
-        'mac-x64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.10/NebulaShell_0.21.10_x64.dmg',
-        'win-exe': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.10/NebulaShell_0.21.10_x64-setup.exe',
-        'linux-appimage': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.10/NebulaShell_0.21.10_amd64.AppImage',
-        'linux-pkg': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.10/NebulaShell_0.21.10_amd64.deb',
+        'mac-arm64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.11/NebulaShell_0.21.11_aarch64.dmg',
+        'mac-x64': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.11/NebulaShell_0.21.11_x64.dmg',
+        'win-exe': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.11/NebulaShell_0.21.11_x64-setup.exe',
+        'linux-appimage': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.11/NebulaShell_0.21.11_amd64.AppImage',
+        'linux-pkg': 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.11/NebulaShell_0.21.11_amd64.deb',
       };
 
       const key = `${os}-${arch || 'default'}`;
