@@ -5,7 +5,7 @@
 // 其余渲染、CSS、事件绑定全都是生产代码。
 //
 // 断言:
-// 1) #ai-model-menu 定宽 220px;菜单打开后 high↔xhigh 往返两次,
+// 1) #ai-model-menu 定宽 252px;菜单打开后 high↔xhigh 往返两次,
 //    菜单 / .ai-reasoning-slider-wrap / .ai-reasoning-track 的 rect 变化 ≤0.5 CSS px;
 // 2) 滑轨单独承担档位语义:底部圆点按钮已移除,DOM/样式都不再出现,
 //    轨道与滑块节点不重建,鼠标点轨道与方向键两条路径都能切档;
@@ -196,6 +196,11 @@ const GEO = () => {
       const fill = document.querySelector('.ai-reasoning-track');
       return fill ? parseFloat(getComputedStyle(fill, '::before').width) : null;
     })(),
+    accelText: document.querySelector('#ai-reasoning-accel')?.textContent || '',
+    accelClipped: (() => {
+      const el = document.querySelector('#ai-reasoning-accel');
+      return el ? el.scrollWidth > el.clientWidth + 1 : null;
+    })(),
     particles: [...document.querySelectorAll('.ai-reasoning-particle')].map((p) => {
       const s = getComputedStyle(p);
       return { name: s.animationName, transform: s.transform, opacity: s.opacity };
@@ -323,7 +328,12 @@ async function main() {
     // ---------- 1) 菜单定宽 + 档位往返几何稳定 ----------
     await openMenu();
     let geo = await page.evaluate(GEO);
-    check('#ai-model-menu 固定 220px', near(geo.menu.width, 220, 0.01), `实测 ${geo.menu.width.toFixed(2)}px`);
+    check('#ai-model-menu 固定 252px', near(geo.menu.width, 252, 0.01), `实测 ${geo.menu.width.toFixed(2)}px`);
+    check('快捷键徽章在 252px 菜单内完整显示不被截断',
+      geo.accelClipped === false, `text=${geo.accelText} clipped=${geo.accelClipped}`);
+    check('reduced-motion 下思考强度粒子保持静态(animationName=none)',
+      geo.particles.length >= 12 && geo.particles.every((p) => p.name === 'none'),
+      `names=${[...new Set(geo.particles.map((p) => p.name))].join(',')}`);
     check('滑轨容器/轨道/滑块都在', !!geo.wrap && !!geo.track && !!geo.thumb,
       `wrap=${geo.wrap?.width.toFixed(1)} track=${geo.track?.width.toFixed(1)}x${geo.track?.height.toFixed(1)}`);
     check('初始档位是默认档位 high,显示名为内置中文名', geo.value === '3' && geo.labelText === '高',
@@ -403,7 +413,7 @@ async function main() {
     const afterClick = await page.evaluate(GEO);
     check('点滑轨切档:回到 high 并保持几何不变',
       afterClick.value === '3' && afterClick.labelText === '高'
-      && near(afterClick.wrap.width, xhigh.wrap.width) && near(afterClick.track.width, xhigh.track.width) && near(afterClick.menu.width, 220),
+      && near(afterClick.wrap.width, xhigh.wrap.width) && near(afterClick.track.width, xhigh.track.width) && near(afterClick.menu.width, 252),
       `value=${afterClick.value} wrap=${afterClick.wrap.width}`);
     await page.locator('#ai-reasoning-slider').focus();
     await page.keyboard.press('ArrowRight');
@@ -414,10 +424,7 @@ async function main() {
       `value=${afterKey.value} focusVisible=${afterKey.sliderFocusVisible} tabIndex=${afterKey.sliderTabIndex}`);
     check('全程无脚本异常(运行时)', pageErrors.length === 0, pageErrors.join(' | '));
 
-    // 最高档粒子必须静止:这条必须在「正常动效偏好」下验证 ——
-    // 主 context 用 reducedMotion: 'reduce' 是为了几何采样稳定,但全局
-    // `animation-duration: 0.01ms !important` 会把 animationName 掩盖成
-    // ai-particle-drift 仍然存在;独立 context 用默认 no-preference 才能暴露。
+    // 正常动效偏好下粒子走合成层(transform/opacity)动态漂浮,reduced-motion 兜底已在主 context 验证。
     const motionContext = await browser.newContext({ viewport: { width: 1280, height: 820 } });
     try {
       const motionPage = await motionContext.newPage();
@@ -436,6 +443,7 @@ async function main() {
         const wrap = document.querySelector('#ai-reasoning-slider-wrap');
         return {
           isMax: !!wrap && wrap.classList.contains('is-max'),
+          effortTier: wrap?.dataset?.effortTier || '',
           maxOpacity: getComputedStyle(document.querySelector('.ai-reasoning-max-paint')).opacity,
           particles: [...document.querySelectorAll('.ai-reasoning-particle')].map((p) => {
             const s = getComputedStyle(p);
@@ -446,13 +454,15 @@ async function main() {
       const motionA = await sampleParticles();
       await motionPage.waitForTimeout(420);
       const motionB = await sampleParticles();
-      check('正常动效偏好下最高档粒子完全静止(无 animation、无位移/透明度变化)',
-        motionA.isMax && motionA.maxOpacity === '1'
+      const movedCount = motionA.particles.filter((p, i) => (
+        p.transform !== motionB.particles[i].transform || p.opacity !== motionB.particles[i].opacity
+      )).length;
+      check('正常动效偏好下思考强度粒子平滑动画(reasoning-particle-float,合成层位移/透明度变化)',
+        motionA.isMax && motionA.effortTier === 'max' && motionA.maxOpacity === '1'
         && motionA.particles.length >= 12
-        && motionA.particles.every((p) => p.name === 'none')
-        && motionA.particles.every((p, i) => p.transform === motionB.particles[i].transform
-          && p.opacity === motionB.particles[i].opacity),
-        `isMax=${motionA.isMax} maxOpacity=${motionA.maxOpacity} animationNames=${[...new Set(motionA.particles.map((p) => p.name))].join(',')}`);
+        && motionA.particles.every((p) => p.name.startsWith('reasoning-particle-float'))
+        && movedCount >= 8,
+        `isMax=${motionA.isMax} tier=${motionA.effortTier} maxOpacity=${motionA.maxOpacity} moved=${movedCount}/${motionA.particles.length} animationNames=${[...new Set(motionA.particles.map((p) => p.name))].join(',')}`);
       // ---------- 正常动效下的绘制边沿:双向切档 + 真实拖拽,逐 rAF 采样 ----------
       // 采样的是真实渲染值,不是 CSS 声明:
       //   球心 = .ai-reasoning-thumb 的 rect 中心;
@@ -610,8 +620,8 @@ async function main() {
     await page.waitForTimeout(200);
     await openMenu();
     const long = await page.evaluate(GEO);
-    check('长中文显示名:菜单仍 220px 且不横向溢出',
-      near(long.menu.width, 220, 0.01) && long.menuScrollWidth <= long.menuClientWidth + 1,
+    check('长中文显示名:菜单仍 252px 且不横向溢出',
+      near(long.menu.width, 252, 0.01) && long.menuScrollWidth <= long.menuClientWidth + 1,
       `width=${long.menu.width.toFixed(2)} scroll=${long.menuScrollWidth}/${long.menuClientWidth}`);
     check('长中文显示名:滑轨容器与轨道宽度不变',
       near(long.wrap.width, baseWrap) && near(long.track.width, baseTrack),

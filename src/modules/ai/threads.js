@@ -405,23 +405,28 @@ export function recordAgentEditWritten(thread, step, res) {
 
 
 /// 用户消息的 entries 摘要：只留可读文本 + chip 元信息（不存 DOM 引用）。
-export function messageEntryOf(text, { role = 'user', mentions = [], chips = [], at } = {}) {
-  const chipMeta = (chips || []).filter((c) => c && c.type === 'chip').map((c) => ({
-    kind: c.kind || 'host',
-    label: c.label || '',
-    hostKey: c.hostKey || '',
-    hostName: c.hostName || '',
-    path: c.path || '',
-    size: c.size ?? null,
-    redact: !!c.redact,
-    text: c.text || '',
-  }));
+export function messageEntryOf(text, { role = 'user', mentions = [], chips = [], mode, md, title, at } = {}) {
+  const chipMeta = (chips || [])
+    .filter((c) => c && (c.type === 'chip' || c.kind || c.hostKey || c.path || c.label || c.text))
+    .map((c) => ({
+      kind: c.kind || 'host',
+      label: c.label || '',
+      hostKey: c.hostKey || '',
+      hostName: c.hostName || '',
+      path: c.path || '',
+      size: c.size ?? null,
+      redact: !!c.redact,
+      text: c.text || '',
+    }));
   return {
     kind: 'message',
     role,
     text: String(text ?? ''),
     mentions: Array.isArray(mentions) ? mentions.map((m) => ({ hostKey: m.hostKey, label: m.label })) : [],
     chips: chipMeta,
+    ...(mode ? { mode: String(mode) } : {}),
+    ...(md ? { md: true } : {}),
+    ...(title ? { title: String(title) } : {}),
     at: at || Date.now(),
   };
 }

@@ -32,7 +32,7 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 76px;
+  min-height: 84px;
   padding: 10px 8px;
   background: var(--bg2);
   border: 1px solid var(--border);
@@ -62,25 +62,27 @@
 #modal-host .proto-card.active .proto-card-sub {
   color: color-mix(in srgb, var(--text) 45%, var(--muted));
 }
-#modal-host .proto-card.active .proto-card-icon {
-  color: var(--accent);
-}
 #modal-host .proto-card-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  color: var(--muted);
-  transition: color var(--dur-hover-out) var(--ease-in-out);
+  width: 34px;
+  height: 34px;
+  flex: none;
 }
-/* 静态占位符统一 14px,协议卡里放大到 24px(几何见 SPEC 2.1) */
-#modal-host .proto-card-icon svg {
-  width: 24px;
-  height: 24px;
+#modal-host .proto-card-logo {
+  display: block;
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  transition: transform var(--dur-hover-out) var(--ease-in-out);
 }
-#modal-host .proto-card:hover .proto-card-icon { color: var(--text); }
-#modal-host .proto-card.active .proto-card-icon { color: var(--accent); }
+#modal-host .proto-card:hover .proto-card-logo {
+  transform: scale(1.04);
+  transition: transform var(--dur-hover-in) var(--ease-hover);
+}
 #modal-host .proto-card-text {
   display: flex;
   flex-direction: column;
@@ -105,16 +107,17 @@
 }
 #modal-host .proto-card-check {
   position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 14px;
-  height: 14px;
+  top: 7px;
+  right: 7px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-pill);
   background: var(--accent);
   color: var(--text-on-accent);
+  pointer-events: none;
   opacity: 0;
   transform: scale(0.8);
   transition: opacity var(--dur-2) var(--ease-out-expo), transform var(--dur-2) var(--ease-out-expo);
@@ -122,6 +125,7 @@
 #modal-host .proto-card-check svg {
   width: 10px;
   height: 10px;
+  stroke-width: 2.2;
 }
 #modal-host .proto-card.active .proto-card-check {
   opacity: 1;

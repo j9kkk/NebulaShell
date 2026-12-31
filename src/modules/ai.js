@@ -43,7 +43,7 @@ import { aiStickScroll } from './ai/message-dom.js';
 import { renderModelSwitch } from './ai/models-menu.js';
 import { closeModelPicker, renderModelChips } from './ai/models-modal.js';
 import { aiRequest } from './ai/request.js';
-import { aiSend, retryFailedMessage } from './ai/send.js';
+import { aiSend, retryFailedMessage, startEditUserBubble } from './ai/send.js';
 import { openAiSettings } from './ai/settings-panel.js';
 import { clearBubbleState, markBubblePending, renderAiMessage, setAiBusy } from './ai/stream.js';
 import { refreshAiEmptyGuide } from './ai/thread-empty.js';
@@ -68,6 +68,7 @@ provideAiBridge({
   renderModelChips,
   renderModelSwitch,
   retryFailedMessage,
+  startEditUserBubble,
   switchAiThread,
 });
 

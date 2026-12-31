@@ -704,28 +704,28 @@
       <!-- 协议是主机的第一等属性:三张卡是唯一入口,隐藏 select 承接旧逻辑与持久化 -->
       <div id="host-protocol-cards" class="proto-cards" role="radiogroup" aria-label="协议">
         <button type="button" class="proto-card active" data-proto="ssh" role="radio" aria-checked="true" tabindex="0">
-          <span class="proto-card-icon"><span class="mi" data-icon="osLinux"></span></span>
+          <span class="proto-card-icon"><img class="proto-card-logo" src="./proto-ssh.svg" alt="" width="32" height="32" draggable="false" /></span>
           <span class="proto-card-text">
             <span class="proto-card-title">SSH</span>
             <span class="proto-card-sub">终端 · 22</span>
           </span>
-          <span class="proto-card-check"><span class="mi" data-icon="check"></span></span>
+          <span class="proto-card-check" aria-hidden="true"><span class="mi" data-icon="check"></span></span>
         </button>
         <button type="button" class="proto-card" data-proto="rdp" role="radio" aria-checked="false" tabindex="-1">
-          <span class="proto-card-icon"><span class="mi" data-icon="osWindows"></span></span>
+          <span class="proto-card-icon"><img class="proto-card-logo" src="./proto-rdp.svg" alt="" width="32" height="32" draggable="false" /></span>
           <span class="proto-card-text">
             <span class="proto-card-title">RDP</span>
             <span class="proto-card-sub">远程桌面 · 3389</span>
           </span>
-          <span class="proto-card-check"><span class="mi" data-icon="check"></span></span>
+          <span class="proto-card-check" aria-hidden="true"><span class="mi" data-icon="check"></span></span>
         </button>
         <button type="button" class="proto-card" data-proto="vnc" role="radio" aria-checked="false" tabindex="-1">
-          <span class="proto-card-icon"><span class="mi" data-icon="osApple"></span></span>
+          <span class="proto-card-icon"><img class="proto-card-logo" src="./proto-vnc.svg" alt="" width="32" height="32" draggable="false" /></span>
           <span class="proto-card-text">
             <span class="proto-card-title">macOS / VNC</span>
             <span class="proto-card-sub">屏幕共享 · 5900</span>
           </span>
-          <span class="proto-card-check"><span class="mi" data-icon="check"></span></span>
+          <span class="proto-card-check" aria-hidden="true"><span class="mi" data-icon="check"></span></span>
         </button>
       </div>
       <select id="host-protocol" class="hidden">
@@ -2319,11 +2319,11 @@
       <div class="ai-reasoning-head">
         <span class="ai-reasoning-title">思考强度</span>
         <span id="ai-reasoning-label" class="ai-reasoning-value">中</span>
-        <span class="spacer"></span>
         <kbd id="ai-reasoning-accel" class="ai-reasoning-accel" data-accel="ai.cycleEffort" data-accel-text></kbd>
       </div>
-      <!-- 渐变轨道 + 静止粒子 + 白色滑块:颜色表达强度(绿→青→蓝)。
-           最高档只切换常驻渐变层的 opacity,粒子保持静止(不在最高档启动动画)。
+      <!-- 渐变轨道 + 合成层动态粒子 + 白色滑块:颜色表达强度(绿→青→蓝)。
+           粒子仅动画 transform/opacity(合成层零重排),按档位提速/提亮,关闭菜单即停,
+           prefers-reduced-motion:reduce 下退回静态显示。
            原生 input[type=range] 叠在轨道上方并保持完全透明(键盘/无障碍语义不变);
            可视 thumb 是独立元素 .ai-reasoning-thumb,由 JS 写 inline translate,档位切换才有平移动画。 -->
       <div id="ai-reasoning-slider-wrap" class="ai-reasoning-slider-wrap">
@@ -2331,18 +2331,18 @@
           <!-- 最高档渐变:常驻一层预置渐变,只切 opacity。不依赖每次采样的
                --track-w 重算 background-size,进度填充变化时不会闪。 -->
           <div class="ai-reasoning-max-paint"></div>
-          <i class="ai-reasoning-particle" style="--x:4%;--y:46%;--s:3px"></i>
-          <i class="ai-reasoning-particle" style="--x:10%;--y:62%;--s:4px"></i>
-          <i class="ai-reasoning-particle" style="--x:15%;--y:30%;--s:2px"></i>
-          <i class="ai-reasoning-particle" style="--x:22%;--y:58%;--s:4px"></i>
-          <i class="ai-reasoning-particle" style="--x:31%;--y:38%;--s:2px"></i>
-          <i class="ai-reasoning-particle" style="--x:39%;--y:66%;--s:3px"></i>
-          <i class="ai-reasoning-particle" style="--x:47%;--y:44%;--s:3px"></i>
-          <i class="ai-reasoning-particle" style="--x:56%;--y:64%;--s:2px"></i>
-          <i class="ai-reasoning-particle" style="--x:64%;--y:36%;--s:3px"></i>
-          <i class="ai-reasoning-particle" style="--x:74%;--y:56%;--s:4px"></i>
-          <i class="ai-reasoning-particle" style="--x:83%;--y:34%;--s:2px"></i>
-          <i class="ai-reasoning-particle" style="--x:92%;--y:62%;--s:3px"></i>
+          <i class="ai-reasoning-particle" style="--x:4%;--y:46%;--s:3px;--delay:-0.3s"></i>
+          <i class="ai-reasoning-particle" style="--x:10%;--y:62%;--s:4px;--delay:-1.4s"></i>
+          <i class="ai-reasoning-particle" style="--x:15%;--y:30%;--s:2px;--delay:-2.5s"></i>
+          <i class="ai-reasoning-particle" style="--x:22%;--y:58%;--s:4px;--delay:-0.9s"></i>
+          <i class="ai-reasoning-particle" style="--x:31%;--y:38%;--s:2px;--delay:-1.9s"></i>
+          <i class="ai-reasoning-particle" style="--x:39%;--y:66%;--s:3px;--delay:-3.1s"></i>
+          <i class="ai-reasoning-particle" style="--x:47%;--y:44%;--s:3px;--delay:-0.6s"></i>
+          <i class="ai-reasoning-particle" style="--x:56%;--y:64%;--s:2px;--delay:-2.2s"></i>
+          <i class="ai-reasoning-particle" style="--x:64%;--y:36%;--s:3px;--delay:-1.2s"></i>
+          <i class="ai-reasoning-particle" style="--x:74%;--y:56%;--s:4px;--delay:-2.8s"></i>
+          <i class="ai-reasoning-particle" style="--x:83%;--y:34%;--s:2px;--delay:-0.1s"></i>
+          <i class="ai-reasoning-particle" style="--x:92%;--y:62%;--s:3px;--delay:-1.7s"></i>
         </div>
         <div class="ai-reasoning-thumb" aria-hidden="true"></div>
         <input id="ai-reasoning-slider" class="ai-reasoning-slider" type="range" min="0" max="3" step="1" value="2" aria-label="思考强度" />

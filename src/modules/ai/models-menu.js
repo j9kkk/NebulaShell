@@ -241,8 +241,10 @@ function applyReasoningThumbPosition(idx, { animate = true, travel = reasoningTr
   const pos = max > 0 ? clamped / max : 0;
   const target = (travel ?? 0) * pos;
   const half = thumb.offsetWidth / 2;
-  // 最高档只切渐变层 opacity;粒子保持静止(原型契约,不在此启动动画)
-  wrap.classList.toggle('is-max', max > 0 && clamped >= max);
+  const isMax = max > 0 && clamped >= max;
+  wrap.classList.toggle('is-max', isMax);
+  // 粒子动态强度档位:按档位同步周期(不触碰 --fill / thumb rAF 逻辑)
+  wrap.dataset.effortTier = isMax ? 'max' : (clamped <= 0 ? 'low' : (pos >= 0.6 ? 'high' : 'mid'));
 
   const paint = (tx) => {
     reasoningFillPx = tx;
@@ -393,7 +395,7 @@ export function openModelMenu() {
     placement: 'top',
     align: 'end',
     gap: 6,
-    width: 220,
+    width: 252,
     height: 200,
     reparent: false,
     onClose: () => modelMenuGlide?.hide(),

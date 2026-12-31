@@ -15,6 +15,7 @@ const KEYS = [
   'renderModelChips',
   'renderModelSwitch',
   'retryFailedMessage',
+  'startEditUserBubble',
   'switchAiThread',
 ];
 

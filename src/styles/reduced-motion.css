@@ -17,6 +17,13 @@
   .switch input[type="checkbox"]:checked:active + .switch-slider::after { transform: translateX(16px); }
   .ai-reasoning-slider-wrap.dragging .ai-reasoning-thumb,
   .ai-reasoning-slider-wrap:hover .ai-reasoning-thumb { scale: 1; }
+  #ai-model-menu:not(.hidden) .ai-reasoning-particle,
+  #ai-model-menu:not(.hidden) .ai-reasoning-particle:nth-child(even),
+  .ai-reasoning-particle {
+    animation: none !important;
+    transform: translate3d(-50%, -50%, 0);
+    opacity: 0.72;
+  }
   .term-pane.pane-rec::after,
   .term-pane.pane-rec .pane-rec-badge { animation: none; opacity: 0.85; }
   .fp-task-bar.is-running::after,
@@ -28,6 +35,7 @@
   .nb-seg-thumb,
   #nb-tooltip,
   .side-rail [data-tip]::after,
+  .right-rail [data-tip]::after,
   .side-panel,
   .side-panel .side-header,
   .side-panel .side-body,

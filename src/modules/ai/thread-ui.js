@@ -14,6 +14,7 @@ import { createChipElement, getComposerDraft, setComposerSegs } from '../ai-comp
 import { defaultExecModeOf, defaultScopeForNewThread, hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
 import { refreshAgentHostBar } from '../ai-agent-run.js';
 import { clearThreadLinks } from '../ai-links.js';
+import { isLegacyExplainUserEntry } from './edit-helpers.js';
 import { threadEntriesOf } from '../../shared/ai-thread-store.js';
 
 
@@ -144,19 +145,30 @@ function renderThreadEntries(thread) {
     // 行内文本历史回放也带 chip（用户消息在别处处理）
     return group;
   };
+  const totalUserEntries = entries.filter((e) => e && isUserEntry(e)).length;
+  let userOrdinal = 0;
   for (const entry of entries) {
     if (!entry) continue;
     if (isUserEntry(entry)) {
       if (pending.length) flushTurn(pending);
       pending = [];
+      const inferredMode = entry.mode
+        || (isLegacyExplainUserEntry(entry, thread.history, userOrdinal, totalUserEntries) ? 'explain' : '');
+      const inferredMd = !!entry.md || inferredMode === 'explain';
+      userOrdinal += 1;
       const el = renderAiMessage('user', entry.text || '', {
         thread,
         mentions: entry.mentions || [],
-        md: false,
+        md: inferredMd,
         silent: true,
         at: entry.at,
       });
       if (!el) continue;
+      if (entry.id) el.dataset.entryId = entry.id;
+      el.dataset.aiMode = inferredMode;
+      el.dataset.aiMd = inferredMd ? '1' : '0';
+      if (entry.title) el.dataset.aiTitle = entry.title;
+      if (Array.isArray(entry.chips) && entry.chips.length) el.__chips = entry.chips;
       el.classList.add('ai-msg-history');
       attachHistoryChips(el, entry.chips);
       continue;
@@ -190,7 +202,7 @@ function finalizeTurnScopeMode(group, entry) {
 /// 用户消息里的轻量引用 chip（文件/目录/终端选区/指标快照）在历史回看时也要可见。
 /// 终端选区 / 指标快照恢复持久化的短标签（`>_ 终端选区 · N 行` / `指标快照 · CPU …`），
 /// 不能被主机名覆盖——它们的 hostKey 只是来源主机，可见文案是 label。
-function attachHistoryChips(bubble, chips) {
+export function attachHistoryChips(bubble, chips) {
   if (!bubble || !Array.isArray(chips) || !chips.length) return;
   const body = aiBodyOf(bubble);
   if (!body) return;
@@ -424,6 +436,7 @@ export function clearCurrentAiThread() {
   }
   thread.title = '新对话';
   thread.autoTitle = true;
+  thread.manualTitle = false;
   thread.unread = false;
   // 清空即开始新任务：撤销自动执行确认与会话授权、下载污点，
   // 执行模式回到「设置 → AI → 默认执行模式」(缺省 auto)。
@@ -618,6 +631,7 @@ export async function renameAiThread(id, newTitle) {
   if (trimmed) {
     th.title = trimmed;
     th.autoTitle = false;
+    th.manualTitle = true;
     // 改名是最需要落盘的一种编辑：不写盘的话重启后标题又变回自动提炼的旧值。
     scheduleThreadPersist(th);
     refreshThreadUi();

@@ -15,7 +15,9 @@ import { agentChat, EXEC_MODE_LABELS } from './chat.js';
 import {
   connectedSessionForKey, hostForKey, hostUnreachableReason, terminalForHost,
 } from './sessions.js';
-export async function runAgentSend(thread, binding, { content, display, md, mentions = [] }) {
+export async function runAgentSend(thread, binding, {
+  content, display, md, mentions = [], entryId = '', chips = [], mode = '', title = '', attachChips = null, beforeCommit = null,
+}) {
   // 生产入口先严格校验原始 thread.scope，绝不先经 threadScope() 静默过滤非法类型元素后放行。
   if (!hasValidRawThreadScope(thread)) {
     const message = '当前对话的主机范围（scope）包含非法类型元素，已拒绝执行';
@@ -105,10 +107,46 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     refreshAgentHostBar();
     redrawTargetMenu();
   };
+  // 编辑/重发/重新生成走延迟提交：只有范围校验通过且至少一台主机可达时，才执行截断并落库，
+  // 防止全部主机不可达或范围异常时误删原对话历史。
+  let activeContent = content;
+  let activeDisplay = display;
+  let activeMd = md;
+  let activeMentions = mentions;
+  let activeEntryId = entryId;
+  let activeChips = chips;
+  let activeMode = mode;
+  let activeTitle = title;
+  if (typeof beforeCommit === 'function') {
+    if (reachableEntries.length === 0) {
+      toast('当前范围内主机均不可达，未覆盖原对话', 'error');
+      return { status: 'error', code: 'host_unreachable' };
+    }
+    const committed = await beforeCommit();
+    if (!committed?.ok) return { status: 'aborted' };
+    if (committed.content != null) activeContent = committed.content;
+    if (committed.display != null) activeDisplay = committed.display;
+    if (committed.md != null) activeMd = committed.md;
+    if (Array.isArray(committed.mentions)) activeMentions = committed.mentions;
+    if (committed.entryId) activeEntryId = committed.entryId;
+    if (Array.isArray(committed.chips)) activeChips = committed.chips;
+    if (committed.mode != null) activeMode = committed.mode;
+    if (committed.title != null) activeTitle = committed.title;
+  }
   // 作用域不再另占一行声明条：多机/单机都并入回合头第 2 行（去框）， 首个工具调用时再由 recordTouchedHost 把已触达主机补进 tip。
-  bridge.renderAiMessage('user', display, { md, thread, mentions });
+  const userBubble = bridge.renderAiMessage('user', activeDisplay, { md: activeMd, thread, mentions: activeMentions });
+  if (userBubble) {
+    if (activeEntryId) userBubble.dataset.entryId = activeEntryId;
+    userBubble.dataset.aiMode = activeMode || '';
+    userBubble.dataset.aiMd = activeMd ? '1' : '0';
+    if (activeTitle) userBubble.dataset.aiTitle = activeTitle;
+    if (Array.isArray(activeChips) && activeChips.length) {
+      userBubble.__chips = activeChips;
+      if (typeof attachChips === 'function') attachChips(userBubble, activeChips);
+    }
+  }
   // L19：发送前/回合启动不可达主机预检黄条
-  const normalizedMentions = (Array.isArray(mentions) ? mentions : []).map((m) => ({
+  const normalizedMentions = (Array.isArray(activeMentions) ? activeMentions : []).map((m) => ({
     hostKey: String(m?.hostKey || m?.key || '').trim(),
     label: String(m?.label || m?.name || m?.hostKey || '').trim(),
   })).filter((m) => m.hostKey || m.label);
@@ -185,7 +223,7 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
     }
   }
   if (reachableEntries.length === 0) {
-    thread.history.push({ role: 'user', content });
+    thread.history.push({ role: 'user', content: activeContent, ...(activeEntryId ? { entryId: activeEntryId } : {}) });
     thread.updatedAt = Date.now();
     bridge.trimAiHistory(thread);
     bridge.refreshThreadUi();
@@ -449,7 +487,8 @@ export async function runAgentSend(thread, binding, { content, display, md, ment
   try {
     await runAgentTurn({
       thread,
-      userMessage: content,
+      userMessage: activeContent,
+      entryId: activeEntryId,
       systemPrompt: buildHostSystemPrompt({
         hostName: primaryEntry?.name || hostLabelOf(host),
         user: host.username,

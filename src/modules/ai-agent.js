@@ -542,7 +542,7 @@ export async function runAgentTurn(ctx) {
 
   // 回合内始终写开始时的那份历史：线程被清空或删除后，迟到的结果写进旧数组，不会污染新对话。
   const history = thread.history;
-  history.push({ role: 'user', content: ctx.userMessage });
+  history.push({ role: 'user', content: ctx.userMessage, ...(ctx.entryId ? { entryId: ctx.entryId } : {}) });
   try {
     while (!aborted()) {
       let res;

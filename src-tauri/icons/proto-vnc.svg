@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="pvnc-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4f46e5"/>
+      <stop offset="0.48" stop-color="#9333ea"/>
+      <stop offset="1" stop-color="#ec4899"/>
+    </linearGradient>
+    <radialGradient id="pvnc-sky" cx="0.18" cy="0.86" r="0.68">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.68"/>
+      <stop offset="0.58" stop-color="#6366f1" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="pvnc-warm" cx="0.86" cy="0.16" r="0.58">
+      <stop offset="0" stop-color="#fb923c" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#fb923c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pvnc-rim" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.62"/>
+      <stop offset="0.5" stop-color="#f5d0fe" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#7dd3fc" stop-opacity="0.52"/>
+    </linearGradient>
+    <linearGradient id="pvnc-back" x1="12" y1="14" x2="42" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#e0e7ff" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="pvnc-front" x1="22" y1="24" x2="52" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="1" stop-color="#e2e8f0" stop-opacity="0.84"/>
+    </linearGradient>
+    <filter id="pvnc-shadow" x="-18%" y="-18%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#1e1b4b" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#pvnc-bg)"/>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#pvnc-sky)"/>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#pvnc-warm)"/>
+  <g filter="url(#pvnc-shadow)">
+    <!-- 后层远端屏幕玻璃窗 -->
+    <rect x="12" y="14" width="29" height="23" rx="4.5" fill="url(#pvnc-back)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.1"/>
+    <circle cx="16.2" cy="18.2" r="1.25" fill="#ffffff" fill-opacity="0.8"/>
+    <circle cx="20.2" cy="18.2" r="1.25" fill="#ffffff" fill-opacity="0.6"/>
+    <circle cx="24.2" cy="18.2" r="1.25" fill="#ffffff" fill-opacity="0.45"/>
+    <!-- 前层共享屏幕主窗(经典 macOS 玻璃窗 + 交通灯) -->
+    <rect x="22" y="25" width="30" height="24" rx="5" fill="url(#pvnc-front)" stroke="#ffffff" stroke-opacity="0.92" stroke-width="1.1"/>
+    <path d="M22.5 30C22.5 27.5 24.5 25.5 27 25.5H47C49.5 25.5 51.5 27.5 51.5 30V32.5H22.5V30Z" fill="#0f172a" fill-opacity="0.06"/>
+    <circle cx="26.8" cy="29.1" r="1.45" fill="#ff5f57"/>
+    <circle cx="31.2" cy="29.1" r="1.45" fill="#febc2e"/>
+    <circle cx="35.6" cy="29.1" r="1.45" fill="#28c840"/>
+    <rect x="26.5" y="36" width="13" height="3" rx="1.5" fill="#6366f1" fill-opacity="0.55"/>
+    <rect x="26.5" y="41.5" width="20.5" height="2.6" rx="1.3" fill="#94a3b8" fill-opacity="0.48"/>
+  </g>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" stroke="url(#pvnc-rim)" stroke-width="1.5"/>
+</svg>

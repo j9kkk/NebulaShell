@@ -82,6 +82,10 @@ async function runWebBuild() {
   for (const name of ['icon.svg', 'icon-windows.svg', 'ai-avatar.svg']) {
     await cp(path.join(root, 'src-tauri/icons', name), path.join(dist, name));
   }
+  // 新建主机协议选择卡彩色高清徽标(SSH / RDP / macOS VNC)
+  for (const name of ['proto-ssh.svg', 'proto-rdp.svg', 'proto-vnc.svg']) {
+    await cp(path.join(root, 'src-tauri/icons', name), path.join(dist, name));
+  }
 
   console.log(`[build] frontend -> dist/ (platform: ${uiPlatform}, e2eProbes: ${includeE2EProbes ? 'on' : 'off'})`);
 }

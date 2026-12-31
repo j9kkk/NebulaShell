@@ -554,13 +554,24 @@ test('防回归:思考强度档位标签只在模型名完整时显示,且不挤
   assert.match(fn[0], /indexOf\(effort\)\s*<=\s*0/, '关闭/最低档不应显示标签');
 
   const css = await readAllCss(new URL('../src/style.css', import.meta.url));
-  // 粒子始终静止:最高档只换颜色,不启动任何动画(原型契约:渐变层只切 opacity)
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  // 粒子走合成层(transform/opacity)动态漂浮,仅在菜单可见时启动,减弱动态效果下回落静态
   const partBlock = css.match(/\.ai-reasoning-particle \{[\s\S]*?\n\}/);
   assert.ok(partBlock, '找不到 .ai-reasoning-particle 规则');
-  assert.doesNotMatch(partBlock[0], /animation:/, '粒子不应有动画');
-  const maxBlock = css.match(/\.ai-reasoning-slider-wrap\.is-max \.ai-reasoning-particle \{[\s\S]*?\n\}/);
-  if (maxBlock) assert.doesNotMatch(maxBlock[0], /animation:/, '最高档也不得给粒子启动动画');
-  assert.doesNotMatch(css, /ai-particle-drift/, '最高档粒子的漂移动画应已移除');
+  assert.match(css, /@keyframes reasoning-particle-float\s*\{[\s\S]*?translate3d\([\s\S]*?opacity:/,
+    '粒子关键帧必须仅动画合成层 transform(translate3d) 与 opacity');
+  assert.match(css, /#ai-model-menu:not\(\.hidden\)\s+\.ai-reasoning-particle\s*\{[\s\S]*?animation:\s*reasoning-particle-float/,
+    '粒子动画必须限定在 #ai-model-menu:not(.hidden) 打开态');
+  assert.match(css, /--dur-particle:\s*\d+ms/, '粒子周期必须走 tokens.css 动效 token');
+  assert.match(css, /prefers-reduced-motion:\s*reduce[\s\S]*?#ai-model-menu:not\(\.hidden\)\s+\.ai-reasoning-particle:nth-child\(even\)[\s\S]*?animation:\s*none\s*!important/,
+    'reduced-motion.css 必须覆盖 :nth-child(even) 特异度并强制 animation: none !important，确保奇偶粒子全部静止');
+  // 菜单定宽 252px + 去除冗余 .spacer + .ai-reasoning-accel 右对齐,避免 Ctrl+Shift+Alt+E 截断
+  assert.match(css, /#ai-model-menu\s*\{[\s\S]*?width:\s*252px/, '#ai-model-menu 应放宽至 252px');
+  assert.match(js, /width:\s*252/, 'models-menu.js 锚定浮层宽度应与 CSS 252px 一致');
+  const headHtml = html.match(/<div class="ai-reasoning-head">[\s\S]*?<\/div>/);
+  assert.ok(headHtml, '找不到 .ai-reasoning-head');
+  assert.doesNotMatch(headHtml[0], /class="spacer"/, '.ai-reasoning-head 不应保留冗余 .spacer');
+  assert.match(css, /\.ai-reasoning-accel\s*\{[\s\S]*?margin-left:\s*auto/, '.ai-reasoning-accel 应通过 margin-left: auto 右对齐');
 });
 
 test('防回归:轨道进度填充宽度按轨道内缩换算(球心坐标不能直接当填充宽度)', async () => {

@@ -78,7 +78,7 @@
 }
 .ai-notice.warn {
   border-color: var(--warn);
-  color: var(--warn);
+  color: var(--warn-text);
   background: var(--bg2);
 }
 .ai-notice.danger {
@@ -216,7 +216,8 @@
 }
 .ai-confirm-host-opt:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-confirm-host-opt.active {
-  color: var(--accent);
+  background: var(--active-bg);
+  color: var(--accent-text, var(--accent));
   font-weight: 600;
 }
 .ai-confirm-host-dot {
@@ -358,7 +359,7 @@
   font-size: var(--fs-xs); color: var(--muted);
   white-space: nowrap;
 }
-.ai-ctx-pop-usage[data-status="warn"] { color: var(--warn); }
+.ai-ctx-pop-usage[data-status="warn"] { color: var(--warn-text); }
 .ai-ctx-pop-usage[data-status="danger"] { color: var(--danger); }
 
 .ai-ctx-pop-bar-wrap {
@@ -419,7 +420,7 @@
   font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text);
 }
 .ai-ctx-pop-trimmed {
-  font-size: var(--fs-2xs); color: var(--warn);
+  font-size: var(--fs-2xs); color: var(--warn-text);
   line-height: 1.4; margin-top: 8px;
   padding-top: 8px; border-top: 1px solid var(--border);
 }
@@ -453,7 +454,7 @@
    显示名可由用户改成长中文:必须能收缩 + 省略,否则会把工具栏顶宽。 */
 .ai-model-effort {
   flex: 0 1 auto; min-width: 0; max-width: 96px;
-  font-size: var(--fs-xs); color: var(--muted); opacity: 0.75;
+  font-size: var(--fs-xs); color: var(--muted);
   white-space: nowrap; letter-spacing: 0.2px;
   overflow: hidden; text-overflow: ellipsis;
 }
@@ -474,10 +475,11 @@
    其余复用 .ai-model-menu 底座的菜单(会话/模式/目标)保持整体滚动不变。 */
 #ai-model-menu {
   display: flex; flex-direction: column; overflow: hidden;
-  /* 固定 220px:菜单宽度曾随档位显示名长短变化,滑轨容器跟着变宽变窄,
-     同一档位的 thumb 位移被重算 —— 切 high/xhigh 时整条轨道会"闪"一下。
+  /* 固定 252px:菜单宽度曾随档位显示名长短变化,滑轨容器跟着变宽变窄,
+     同一档位的 thumb 位移被重算 —— 切 high/xhigh 时整条轨道会"闪"一下;
+     252px 同时给 Linux/Windows 的 Ctrl+Shift+Alt+E 留足空间避免截断。
      只锁这一个菜单;scope/mode 菜单走 .ai-model-menu 的内容宽度。 */
-  width: 220px; max-width: calc(100vw - 16px);
+  width: 252px; max-width: calc(100vw - 16px);
 }
 #ai-model-menu-list { overflow-y: auto; min-height: 0; background: var(--panel); }
 .ai-model-menu-item {
@@ -598,7 +600,7 @@
 .ai-mode-menu-item .mode-item-title .check { margin-left: auto; visibility: hidden; }
 .ai-mode-menu-item.active .mode-item-title .check { visibility: visible; }
 .ai-mode-menu-item .mode-item-desc { font-size: var(--fs-xs); color: var(--muted); }
-.ai-mode-menu-item .mode-item-lock { font-size: var(--fs-xs); color: var(--warn); }
+.ai-mode-menu-item .mode-item-lock { font-size: var(--fs-xs); color: var(--warn-text); }
 /* 本会话已授权：菜单底部列表，逐项可撤销 */
 .ai-mode-grants { margin-top: 2px; padding: 4px 4px 2px; border-top: 1px solid var(--border); }
 .ai-mode-grants[hidden] { display: none; }

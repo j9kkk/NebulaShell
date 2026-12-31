@@ -2,8 +2,13 @@
 // Run: node --experimental-vm-modules --test tests/host-modal-v2.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadModule } from './helpers/vm-module-loader.mjs';
 import { ctxSections } from '../src/shared/menu-spec.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 class Element {
   value = '';
@@ -572,4 +577,30 @@ test('空用户名地址显示:VNC 密码模式主机不出现前导 @', async (
   const { hosts } = await fixture();
   assert.equal(hosts.hostAddressLabel({ username: '', host: '192.168.31.51', port: 5900 }), '192.168.31.51:5900');
   assert.equal(hosts.hostAddressLabel({ username: 'macos', host: '192.168.31.51', port: 5900 }), 'macos@192.168.31.51:5900');
+});
+
+test('协议卡使用 32x32 彩色 SVG 徽标与 16x16 无裁切角标,且保留 sidebar 所需 osApple', () => {
+  const html = readFileSync(join(ROOT, 'src/index.html'), 'utf8');
+  const css = readFileSync(join(ROOT, 'src/styles/modals-host-edit.css'), 'utf8');
+  const build = readFileSync(join(ROOT, 'build.mjs'), 'utf8');
+  const icons = readFileSync(join(ROOT, 'src/shared/icons.js'), 'utf8');
+
+  for (const name of ['proto-ssh.svg', 'proto-rdp.svg', 'proto-vnc.svg']) {
+    const svg = readFileSync(join(ROOT, 'src-tauri/icons', name), 'utf8');
+    assert.match(svg, /<svg[^>]*viewBox="0 0 64 64"/, `${name} 应为 64×64 高清矢量源`);
+    assert.match(svg, /<(?:linearGradient|radialGradient)\b/, `${name} 应含彩色渐变图层`);
+    assert.ok(build.includes(`'${name}'`), `build.mjs 必须复制 ${name} 到 dist/`);
+    assert.match(html, new RegExp(`<img class="proto-card-logo" src="\\./${name.replace('.', '\\.')}"[^>]*width="32" height="32"`),
+      `index.html 协议卡必须渲染 32×32 ${name}`);
+  }
+  assert.equal((css.match(/#modal-host \.proto-card\.active \.proto-card-icon\b/g) || []).length, 0,
+    '应移除旧的单色 .proto-card-icon 重复规则');
+  const checkBlock = css.match(/#modal-host \.proto-card-check\s*\{[\s\S]*?\}/);
+  assert.ok(checkBlock, '找不到 .proto-card-check 样式');
+  assert.match(checkBlock[0], /top:\s*7px;/);
+  assert.match(checkBlock[0], /right:\s*7px;/);
+  assert.match(checkBlock[0], /width:\s*16px;/);
+  assert.match(checkBlock[0], /height:\s*16px;/);
+  assert.match(checkBlock[0], /pointer-events:\s*none;/);
+  assert.match(icons, /osApple:/, 'sidebar 仍使用 osApple,不可误删');
 });

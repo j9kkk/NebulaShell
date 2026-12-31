@@ -42,7 +42,7 @@
   background: var(--hover-surface);
   transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover);
 }
-.model-table-row.is-default { background: var(--surface-hover); }
+.model-table-row.is-default { background: var(--active-bg); }
 .model-row-radio {
   cursor: pointer; margin: 0; flex: none;
 }
@@ -62,7 +62,7 @@
 /* 本地推荐值(未从供应商拿到):虚线边框 + 弱化的问号提示,与权威值区分开 */
 .badge-ctx[data-source="inferred"] {
   border-style: dashed;
-  color: var(--warn);
+  color: var(--warn-text);
 }
 /* 弹窗顶部的能力值来源说明:跨满整行,弱化为注释 */
 .cfg-source-note {
@@ -72,7 +72,7 @@
   line-height: 1.5;
   color: var(--muted);
 }
-.cfg-source-note[data-source="inferred"] { color: var(--warn); }
+.cfg-source-note[data-source="inferred"] { color: var(--warn-text); }
 .cfg-source-note[data-source="upstream"] { color: var(--accent2, var(--accent)); }
 .badge-vision { background: color-mix(in srgb, var(--cap-vision) 15%, transparent); color: var(--cap-vision); border: 1px solid color-mix(in srgb, var(--cap-vision) 30%, transparent); }
 .badge-reasoning { background: color-mix(in srgb, var(--cap-reasoning) 15%, transparent); color: var(--cap-reasoning); border: 1px solid color-mix(in srgb, var(--cap-reasoning) 30%, transparent); }
@@ -159,14 +159,13 @@
   display: flex; flex-direction: column; gap: 8px;
 }
 .ai-reasoning-head {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 6px;
   font-size: var(--fs-xs); color: var(--muted);
 }
-/* 收缩优先级:标题与档位值绝不压缩(它们是这张卡片的主信息),弹性 spacer
-   先归零;超长键位(Windows/Linux 的 Ctrl+Shift+Alt+T)由徽章自己省略,
-   完整组合键仍在 title 提示里。 */
+/* 收缩优先级:标题与档位值绝不压缩(它们是这张卡片的主信息);
+   快捷键徽章靠 margin-left:auto 右对齐(省去冗余 .spacer 节点及额外间隙),
+   仅在极端窄窗/超长自定义档位名时省略,完整组合键仍在 title 提示里。 */
 .ai-reasoning-title { flex: none; font-weight: 500; white-space: nowrap; }
-.ai-reasoning-head .spacer { flex: 1 1 auto; min-width: 0; }
 /* 当前档位:比标题大一号、白色加粗(截图里的「最高」)。
    收缩优先级沿用头部既有约定:标题与档位值不压缩(主信息),快捷键徽章自己省略。
    但显示名可由用户改成长中文 —— 用 max-width 封顶 + 省略号,既不会把定宽菜单
@@ -176,13 +175,13 @@
   font-size: var(--fs-md); font-weight: 600; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* 快捷键徽章:文本由 applyAccelTitles 按平台渲染(⌘T / Ctrl+T / CtrlShift…),
+/* 快捷键徽章:文本由 applyAccelTitles 按平台渲染(⌘T / Ctrl+T / Ctrl+Shift+Alt+E),
    字体必须走 --font-mono 规范 —— 不写会落到 UA 默认 monospace,
    各平台解析出的实际字体不同,与设置页的 kbd 不一致。
-   宽度策略:优先完整显示(Windows/Linux 的 Ctrl+Shift+Alt+T 约 108px);
-   只有超出头部行时才省略,完整组合键仍在 title 提示里。 */
+   宽度策略:菜单 252px 下可完整显示 Windows/Linux 的 Ctrl+Shift+Alt+E;
+   仅在极端窄窗或超长自定义档位名挤占时才省略,完整组合键仍在 title 提示里。 */
 .ai-reasoning-accel {
-  flex: 0 1 auto; min-width: 0; font-size: var(--fs-2xs); padding: 1px 5px; border-radius: var(--radius-xs);
+  flex: 0 1 auto; margin-left: auto; min-width: 0; font-size: var(--fs-2xs); padding: 1px 5px; border-radius: var(--radius-xs);
   font-family: var(--font-mono);
   background: var(--bg2); border: 1px solid var(--border); color: var(--muted);
   white-space: nowrap;
@@ -194,12 +193,16 @@
 .ai-reasoning-slider-wrap {
   position: relative; display: flex; align-items: center;
   --thumb-s: 22px;
+  --particle-dur: var(--dur-particle);
   /* 轨道相对 wrap 的左右内缩:轨道帽半径 9px 比滑块半径 11px 小 2px,
      内缩 2px 后滑块在两端时圆心与轨道端帽圆心重合。
      JS 只写滑块圆心相对 wrap 的 --fill 像素值,填充层宽度由这里减掉内缩,
      避免 JS 混用 wrap/track 两套坐标基准(曾导致进度边沿比球心右移 2px)。 */
   --track-inset: 2px;
 }
+.ai-reasoning-slider-wrap[data-effort-tier="low"] { --particle-dur: calc(var(--dur-particle) * 1.25); }
+.ai-reasoning-slider-wrap[data-effort-tier="high"] { --particle-dur: calc(var(--dur-particle) * 0.78); }
+.ai-reasoning-slider-wrap.is-max { --particle-dur: var(--dur-particle-max); }
 /* 轨道本体:未走完的部分是灰色沟槽,走完的部分由 --fill 宽度的渐变层覆盖。
    --fill 是滑块圆心位置(JS 每次同步,相对 wrap 左缘),因此"轨道颜色随档位推进",
    与参考稿一致:低/中/高档只见左侧绿色,最高档铺满绿→蓝渐变。
@@ -251,18 +254,52 @@
   pointer-events: none;
 }
 .ai-reasoning-slider-wrap.is-max .ai-reasoning-max-paint { opacity: 1; }
-/* 粒子:低档位是静止的小点(垫在渐变之上,表示刻度感);
-   最高档(.is-max)只把粒子换成更亮的颜色,不启动任何动画 ——
-   已确认的原型明确要求最高档"渐变层只改变 opacity、粒子静止";
-   动起来的粒子会与轨道进度的采样竞争,制造视觉闪烁。 */
+/* 粒子:纯合成层(transform + opacity)错相漂浮与微闪烁,零布局属性触碰,
+   不与 --fill / thumb 采样竞争;仅在菜单可见时启动,随思考强度档位提速提亮,
+   减弱动态效果由 reduced-motion.css 统一回落静态。 */
+@keyframes reasoning-particle-float {
+  0%, 100% {
+    transform: translate3d(-50%, -50%, 0) scale(0.92);
+    opacity: 0.42;
+  }
+  35% {
+    transform: translate3d(calc(-50% + 2.5px), calc(-50% - 2px), 0) scale(1.16);
+    opacity: 0.92;
+  }
+  70% {
+    transform: translate3d(calc(-50% - 1.5px), calc(-50% + 1.5px), 0) scale(0.86);
+    opacity: 0.56;
+  }
+}
+@keyframes reasoning-particle-float-alt {
+  0%, 100% {
+    transform: translate3d(-50%, -50%, 0) scale(1.04);
+    opacity: 0.48;
+  }
+  40% {
+    transform: translate3d(calc(-50% - 2.5px), calc(-50% + 1.8px), 0) scale(0.84);
+    opacity: 0.36;
+  }
+  75% {
+    transform: translate3d(calc(-50% + 2px), calc(-50% - 2.2px), 0) scale(1.18);
+    opacity: 0.95;
+  }
+}
 .ai-reasoning-particle {
   position: absolute;
   left: var(--x); top: var(--y);
   width: var(--s); height: var(--s);
   border-radius: 50%;
   background: var(--particle);
-  transform: translate(-50%, -50%);
+  transform: translate3d(-50%, -50%, 0);
   pointer-events: none;
+  will-change: transform, opacity;
+}
+#ai-model-menu:not(.hidden) .ai-reasoning-particle {
+  animation: reasoning-particle-float var(--particle-dur) var(--ease-in-out) var(--delay) infinite;
+}
+#ai-model-menu:not(.hidden) .ai-reasoning-particle:nth-child(even) {
+  animation-name: reasoning-particle-float-alt;
 }
 .ai-reasoning-slider-wrap.is-max .ai-reasoning-particle {
   background: var(--particle-strong);

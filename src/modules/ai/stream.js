@@ -95,6 +95,19 @@ export function renderAiMessage(role, text, opts) {
       }, 1500);
     });
     meta.appendChild(copy);
+    if (role === 'user') {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'ai-edit';
+      edit.title = '编辑并重发';
+      edit.setAttribute('aria-label', '编辑并重发');
+      edit.innerHTML = icon('pencil');
+      edit.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        aiBridge.startEditUserBubble(el);
+      });
+      meta.appendChild(edit);
+    }
     el.appendChild(meta);
   }
   const body = document.createElement('div');
@@ -529,6 +542,8 @@ export function setAiBusy(busy) {
   send.innerHTML = icon(busy ? 'stop' : 'arrowUpSend', { size: busy ? 13 : 15 });
   send.title = busy ? '停止生成' : '发送';
   send.disabled = false;
+  const box = $('#ai-messages');
+  if (box?.dataset) box.dataset.busy = busy ? 'true' : 'false';
   aiBridge.renderModelSwitch();
   // 空闲态交给范围/草稿检查：空输入不该留下一个可点的蓝圆
   if (!busy) syncComposerScopeCheck();

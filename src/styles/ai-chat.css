@@ -78,7 +78,7 @@
    换行场景(模型名很长)用 overflow-wrap 顺断,不用 nowrap,避免撑出横向滚动。 */
 .ai-meta {
   display: flex; align-items: center; gap: 8px;
-  color: var(--muted); opacity: 0.75;
+  color: var(--muted);
   font-size: var(--fs-xs); line-height: 1.5; margin-bottom: 4px;
 }
 .ai-meta-text { overflow-wrap: anywhere; min-width: 0; }
@@ -231,8 +231,11 @@
 /* D1-5 用户气泡原地编辑重发:多行 textarea + 保存/取消,保留原有 chip */
 .ai-edit-box { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-top: 4px; }
 .ai-msg.editing .ai-body { display: none; }
+.ai-msg.editing .ai-edit,
+.ai-msg.editing .ai-copy { display: none; }
 .ai-edit-input {
   width: 100%; box-sizing: border-box; padding: 6px 8px;
+  min-height: 56px; max-height: 220px;
   border: 1px solid var(--accent); border-radius: var(--radius-xs);
   background: var(--field); color: var(--text);
   font-family: inherit; font-size: var(--fs-sm); line-height: 1.45;
@@ -272,6 +275,37 @@
 .ai-copy.copied { color: var(--ok-color); border-color: var(--ok-color); }
 /* 用户的元信息行是 row-reverse:同样把复制钮推到行尾(左端),不与头像叠 */
 .ai-msg.user .ai-copy { margin-left: 0; margin-right: auto; }
+
+/* 用户消息编辑重发钮:与 .ai-copy 同列(直属 .ai-meta),悬停显现;
+   忙态由 #ai-messages[data-busy="true"] O(1) 同步降透明度并置 not-allowed。 */
+.ai-edit {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 3px;
+  font-family: inherit; font-size: var(--fs-xs); line-height: 1;
+  color: var(--muted); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 3px 6px; cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--dur-hover-out) var(--ease-in-out),
+    color var(--dur-hover-out) var(--ease-in-out),
+    border-color var(--dur-hover-out) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.ai-edit svg { width: 12px; height: 12px; }
+.ai-msg:hover .ai-edit, .ai-edit:focus-visible { opacity: 1; }
+#ai-messages:not([data-busy="true"]) .ai-edit:hover {
+  color: var(--text); border-color: var(--accent);
+  transition:
+    opacity var(--dur-hover-in) var(--ease-hover),
+    color var(--dur-hover-in) var(--ease-hover),
+    border-color var(--dur-hover-in) var(--ease-hover),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+#ai-messages:not([data-busy="true"]) .ai-edit:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
+#ai-messages[data-busy="true"] .ai-edit { cursor: not-allowed; }
+#ai-messages[data-busy="true"] .ai-msg:hover .ai-edit,
+#ai-messages[data-busy="true"] .ai-edit:focus-visible { opacity: 0.38; }
 
 /* 失败重发按钮:与 .ai-copy 同位同款,但只在失败态(data-response-state="failed")
    随 hover 显现 —— 正常回复不该出现重发语义。带文字,与纯图标复制钮区分开。 */
