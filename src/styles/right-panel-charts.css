@@ -266,16 +266,44 @@
 }
 .rp-mon-card-foot strong { font-family: var(--font-mono); font-weight: 600; color: var(--text); }
 
-/* ── #4 折线图时间轴 + 悬停明细 ────────────────────────────────────────────
-   曲线、准星、高亮点、明细卡、时间刻度都是 index.html 铺好的静态节点:
-   3s 采样只原位改 d / textContent / 位置,不重建 DOM,悬停才不会闪。 */
-.rp-mon-chart-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* ── #4 折线图时间轴 + Y 轴刻度 + 框选缩放 + 悬停明细 ─────────────────────────
+   2 列网格：左列放 HTML Y 轴刻度（避免 preserveAspectRatio=none 拉伸文字），
+   右列行 1 为 1:1 SVG 绘图容器、行 2 为严格对齐的 X 轴时间刻度。 */
+.rp-mon-chart-block {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 6px;
+  row-gap: 4px;
+  min-width: 0;
+}
+.rp-mon-yaxis {
+  grid-column: 1;
+  grid-row: 1;
+  position: relative;
+  height: 64px;
+  min-width: 26px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.rp-mon-ytick {
+  position: absolute;
+  right: 0;
+  line-height: 1;
+  white-space: nowrap;
+  transform: translateY(-50%);
+}
+.rp-mon-ytick.is-top { top: 6px; }
+.rp-mon-ytick.is-mid { top: 32px; }
+.rp-mon-ytick.is-bot { top: 58px; }
+
 /* 图区外壳与 .rp-mon-svg 等高等宽:明细卡的双向钳制就以它为边界,
-   上不遮卡头、下不压时间刻度行。
-   overflow 保持 visible —— 高亮圆点带 1px 外环,260px 极窄档下左右两个端点离
-   容器边只有 ~4px,交给这里裁就会被削平一个角;隐藏态浮层的撑宽问题改由
-   hideChartHover 归位(左/上回 0)解决,不靠裁切掩盖。 */
+   上不遮卡头、下不压时间刻度行。 */
 .rp-mon-chart-wrap {
+  grid-column: 2;
+  grid-row: 1;
   position: relative; width: 100%; height: 64px;
   border-radius: var(--radius-xs);
   touch-action: none; user-select: none;
@@ -283,6 +311,53 @@
 .rp-mon-chart-wrap[data-has-data="true"] { cursor: crosshair; }
 /* 悬停时端点圆退成背景,读数焦点让给高亮圆点 */
 .rp-mon-chart-wrap[data-hover="true"] .rp-mon-pt { opacity: 0.42; }
+
+/* L2 框选缩放选区带（严禁对 left/width 做 transition，避免布局重排过渡） */
+.rp-mon-brush {
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 0;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-left: 1px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  z-index: var(--z-raised);
+}
+.rp-mon-brush[data-active="true"] { opacity: 1; }
+
+/* L2 缩放重置胶囊按钮 */
+.rp-mon-zoom-reset {
+  flex: none;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  background: var(--active-bg);
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--dur-2) var(--ease-in-out),
+    border-color var(--dur-2) var(--ease-in-out),
+    color var(--dur-2) var(--ease-in-out),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-zoom-reset:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  transition:
+    background var(--dur-1) var(--ease-out-expo),
+    border-color var(--dur-1) var(--ease-out-expo),
+    color var(--dur-1) var(--ease-out-expo),
+    transform var(--dur-1) var(--ease-out-expo);
+}
+.rp-mon-zoom-reset:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 
 /* 垂直引导准星:用 HTML 绝对定位的 1px 实体线 + --hx/--hy 合成层位移,
    避免 SVG 被 preserveAspectRatio=none 横向拉成粗条,且悬停移动零布局重排 */
@@ -394,6 +469,18 @@
   transform: translateY(0);
   transition: opacity var(--dur-1) var(--ease-out-expo), transform var(--dur-1) var(--ease-out-expo), visibility 0s linear 0s;
 }
+.mon-mini-chart-wrap[data-hover="true"] .mon-mini-tt[aria-hidden="true"] {
+  opacity: 0;
+  visibility: hidden;
+}
+.mon-mini-chart-wrap[data-hover="true"][data-sync-empty="true"] .mon-mini-crosshair {
+  opacity: 0.45;
+  background: repeating-linear-gradient(
+    to bottom,
+    var(--chart-crosshair) 0 3px,
+    transparent 3px 6px
+  );
+}
 .rp-mon-tt-time {
   font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
   color: var(--muted); white-space: nowrap;
@@ -418,8 +505,10 @@
 /* X 轴时间刻度:直接用 --muted(不再叠 opacity —— 暗色下叠了对比度就掉出可读线),
    等宽字体 + tabular-nums 保证三张卡的同一列字符不左右跳 */
 .rp-mon-axis {
+  grid-column: 2;
+  grid-row: 2;
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  min-height: 12px;
+  min-height: 12px; min-width: 0;
   font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.2;
   color: var(--muted); font-variant-numeric: tabular-nums; user-select: none;
 }
@@ -429,8 +518,13 @@
 .rp-mon-axis[data-axis="single"] .rp-mon-axis-mid { display: none; }
 .rp-mon-axis[data-axis="two"] .rp-mon-axis-mid { display: none; }
 .rp-mon-axis-start, .rp-mon-axis-mid, .rp-mon-axis-end { white-space: nowrap; }
+.rp-mon-axis-start { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .rp-mon-axis-mid { text-align: center; }
-.rp-mon-axis-end { text-align: right; }
+.rp-mon-axis-end { flex: none; text-align: right; }
+.rp-mon-axis[data-stale="true"] .rp-mon-axis-end::after {
+  content: ' · 滞后';
+  color: var(--warn-text);
+}
 /* 260px 最窄档:时间刻度收敛成起/止两档(中点会与两端挤撞重叠);
    卡头副标题与网络「标尺」不许被压成两行 —— 拆行会把卡高顶起来。
    网络卡脚在窄档改成两行堆叠:峰值行长度随速率位数变化("4.2KB/s" → "42.1KB/s"),

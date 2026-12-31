@@ -146,7 +146,7 @@ test('01: monitor/store.js 保留导出与无会话无代次兼容分支，ipc-l
       'src/modules/monitor.js': {
         currentMonitorHost: () => null, openMonitorHost: noop, openMonitorOverview: noop,
         recordSessionMetrics: (id, m) => recorded.push([id, m]),
-        renderMonitorBar: noop, renderMonitorDrawer: noop, sessionIdForHost: () => null,
+        renderMonitorBar: noop, renderMonitorDrawer: noop, resetMonitorZoom: noop, sessionIdForHost: () => null,
         setMonitorQuery: noop, setMonitorRange: noop, setMonitorSort: noop,
         toggleMonitorManualGroup: noop, toggleMonitorSwitcher: noop,
       },

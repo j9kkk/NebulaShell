@@ -99,17 +99,194 @@ export function buildSmoothPath(pts, baselineY) {
   return { dLine, dArea: `${dLine} L ${lastX} ${base} L ${firstX} ${base} Z` };
 }
 
+/// 网络 Y 轴紧凑刻度（去掉 `/s`，保证 260px 窄抽屉内宽度 <= 30px）。
+export function fmtYAxisBytes(bps) {
+  if (bps == null || !Number.isFinite(bps)) return '–';
+  if (bps <= 0) return '0';
+  return fmtBytes(bps).replace(/\/s$/, '');
+}
+
+/// L1 跨主机悬停时间匹配容差：覆盖 3s 活动 / 10s-15s 后台 / 30s 隐藏档中点与 RTT 抖动，同时拒绝滞后 >20s 的断采主机。
+export function syncMatchToleranceMs(bucketMs) {
+  return Math.max(20_000, Math.round((bucketMs || 3_000) * 1.5));
+}
+
+/// 有序时间戳序列上找离 targetTs 最近且落在 tolMs 容差内的索引（二分 O(log n)）；无匹配返回 -1。
+export function nearestIndexByTs(points, targetTs, tolMs = 20_000) {
+  const n = points?.length || 0;
+  if (!n || !Number.isFinite(targetTs) || !(tolMs >= 0)) return -1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const mt = points[mid]?.ts;
+    if (!Number.isFinite(mt) || mt < targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = -1;
+  let bestDist = Infinity;
+  for (const cand of [lo - 1, lo, lo + 1]) {
+    if (cand < 0 || cand >= n) continue;
+    const t = points[cand]?.ts;
+    if (!Number.isFinite(t)) continue;
+    const d = Math.abs(t - targetTs);
+    if (d < bestDist || (d === bestDist && (best < 0 || cand < best))) {
+      bestDist = d;
+      best = cand;
+    }
+  }
+  return best >= 0 && bestDist <= tolMs ? best : -1;
+}
+
+function firstFiniteTs(tsArr) {
+  if (!Array.isArray(tsArr)) return null;
+  for (let i = 0; i < tsArr.length; i++) {
+    if (Number.isFinite(tsArr[i])) return tsArr[i];
+  }
+  return null;
+}
+
+function hasTieredHistory(v) {
+  return !!v && !Array.isArray(v) && !!(v.raw3s || v.bucket30s || v.bucket5m);
+}
+
+/// 读取主机最细粒度 raw3s（或旧扁平结构）的最后一条有效采样时间戳，用于滞后判定。
+export function latestRawSampleTs(hist) {
+  const ts = hasTieredHistory(hist) ? hist?.raw3s?.ts : hist?.ts;
+  if (!Array.isArray(ts)) return null;
+  for (let i = ts.length - 1; i >= 0; i--) {
+    if (Number.isFinite(ts[i])) return ts[i];
+  }
+  return null;
+}
+
+/// 判定时间戳 t 是否落在目标窗口 [windowStart, windowEnd] 内：
+/// 缩放态下若使用聚合粗桶（bucket30s / bucket5m）：
+/// - 已闭合的历史桶（t + bucketMs <= frozenAt，或未传 frozenAt 时的非尾桶）永远保留，不误拒合法历史框选；
+/// - 缩放提交时仍处于活跃写入态的尾桶（t + bucketMs > frozenAt，或无 frozenAt 时 isTail && t + bucketMs > windowEnd）
+///   会被排除，避免 windowEnd 之后的新 3s 采样就地改写历史桶均值。
+export function isSampleInWindow(
+  t,
+  windowStart,
+  windowEnd,
+  { bucketMs = 0, isZoomed = false, isTail = false, frozenAt = null } = {},
+) {
+  if (!Number.isFinite(t) || t < windowStart || t > windowEnd) return false;
+  if (isZoomed && bucketMs > 0) {
+    if (Number.isFinite(frozenAt)) {
+      if (t + bucketMs > frozenAt) return false;
+    } else if (isTail && t + bucketMs > windowEnd) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// 缩放选区自动升档更细粒度时序桶（如 1d 缩放至 10 分钟优先升至 raw3s / bucket30s），绝不降粗于 baseRangeKey。
+export function selectSeriesTierForWindow(hist, baseRangeKey, viewWindow) {
+  const baseSpec = monitorRangeSpec(baseRangeKey);
+  if (
+    !viewWindow
+    || !Number.isFinite(viewWindow.startTs)
+    || !Number.isFinite(viewWindow.endTs)
+    || !(viewWindow.endTs > viewWindow.startTs)
+    || !hasTieredHistory(hist)
+  ) {
+    return baseSpec;
+  }
+  const span = viewWindow.endTs - viewWindow.startTs;
+  const frozenAt = Number.isFinite(viewWindow.frozenAt) ? viewWindow.frozenAt : null;
+  const baseSeries = seriesForRange(hist, baseSpec.key);
+  const baseFirstTs = firstFiniteTs(baseSeries.ts);
+  const candidates = [monitorRangeSpec('1h'), monitorRangeSpec('12h')];
+  for (const cand of candidates) {
+    if (!cand || cand.windowMs >= baseSpec.windowMs) continue;
+    if (span > cand.windowMs) continue;
+    const candSeries = seriesForRange(hist, cand.key);
+    const tsArr = Array.isArray(candSeries.ts) ? candSeries.ts : [];
+    if (tsArr.length < 2) continue;
+    const candFirstTs = firstFiniteTs(tsArr);
+    if (candFirstTs == null) continue;
+    const coversStart = candFirstTs <= viewWindow.startTs + cand.bucketMs
+      || (baseFirstTs != null && candFirstTs <= baseFirstTs + baseSpec.bucketMs);
+    if (!coversStart) continue;
+    const candBucketMs = cand.bucketKey === 'raw3s' ? 0 : cand.bucketMs;
+    const lastIdx = tsArr.length - 1;
+    let inWin = 0;
+    for (let i = 0; i < tsArr.length; i++) {
+      if (isSampleInWindow(tsArr[i], viewWindow.startTs, viewWindow.endTs, {
+        bucketMs: candBucketMs,
+        isZoomed: true,
+        isTail: i === lastIdx,
+        frozenAt,
+      })) {
+        inWin += 1;
+        if (inWin >= 2) return cand;
+      }
+    }
+  }
+  return baseSpec;
+}
+
+/// 仅计算可见时间窗口 [windowStart, windowEnd] 内的序列最大值（用于网络可见切片标尺与缩放自适应）。
+export function visibleMaxOfSeries(
+  series,
+  keys,
+  windowStart,
+  windowEnd,
+  { bucketMs = 0, isZoomed = false, frozenAt = null } = {},
+) {
+  if (!series || !Array.isArray(keys)) return -Infinity;
+  const tsArr = Array.isArray(series.ts) ? series.ts : [];
+  const timed = tsArr.some((t) => Number.isFinite(t));
+  const lastIdx = tsArr.length - 1;
+  let max = -Infinity;
+  let seen = false;
+  for (const key of keys) {
+    const arr = Array.isArray(series[key]) ? series[key] : [];
+    for (let i = 0; i < arr.length; i++) {
+      if (timed && !isSampleInWindow(tsArr[i], windowStart, windowEnd, {
+        bucketMs,
+        isZoomed,
+        isTail: i === lastIdx,
+        frozenAt,
+      })) continue;
+      const raw = arr[i];
+      if (raw == null) continue;
+      seen = true;
+      const v = Number.isFinite(raw) ? raw : 0;
+      if (v > max) max = v;
+    }
+  }
+  return seen ? max : -Infinity;
+}
+
 /// 诚实时间映射的核心：L1 迷你图与 L2 详情图共用同一套算法（#3）。
-/// 把 [now - windowMs, now] 的窗口映射到图宽 —— 采集不足一整个窗口时曲线只占
-/// 右侧一段，左侧留白交给调用方画虚线底轨，绝不把历史拉伸铺满伪造「一直在采」。
+/// 把 [now - windowMs, now]（或缩放态 viewWindow [startTs, endTs]）的窗口映射到图宽 ——
+/// 采集不足一整个窗口时曲线只占右侧一段，左侧留白交给调用方画虚线底轨，绝不把历史拉伸铺满伪造「一直在采」。
 /// 无 ts 的旧队列退化为按索引铺满（时间轴另走 empty 分支，不伪造钟点）。
-export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, padY, maxVal = 100, nowTs = Date.now()) {
-  const spec = monitorRangeSpec(rangeKey);
-  const bucket = seriesForRange(hist, spec.key);
+export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, padY, maxVal = 100, nowTs = Date.now(), viewWindow = null) {
+  const baseSpec = monitorRangeSpec(rangeKey);
+  const isZoomed = !!(
+    viewWindow
+    && Number.isFinite(viewWindow.startTs)
+    && Number.isFinite(viewWindow.endTs)
+    && viewWindow.endTs > viewWindow.startTs
+  );
+  const explicitTier = isZoomed && viewWindow.bucketKey
+    ? ['1h', '12h', '1d'].map((k) => monitorRangeSpec(k)).find((r) => r?.bucketKey === viewWindow.bucketKey)
+    : null;
+  const activeSpec = explicitTier || (isZoomed ? selectSeriesTierForWindow(hist, baseSpec.key, viewWindow) : baseSpec);
+  const bucket = seriesForRange(hist, activeSpec.key);
   const vals = Array.isArray(bucket[metricKey]) ? bucket[metricKey] : [];
   const tsArr = Array.isArray(bucket.ts) ? bucket.ts : [];
   const memArr = Array.isArray(bucket.memUsedMB) ? bucket.memUsedMB : [];
-  const windowStart = nowTs - spec.windowMs;
+  const windowStart = isZoomed ? viewWindow.startTs : (nowTs - baseSpec.windowMs);
+  const windowEnd = isZoomed ? viewWindow.endTs : nowTs;
+  const windowMs = Math.max(1, windowEnd - windowStart);
+  const coarseBucketMs = activeSpec.bucketKey === 'raw3s' ? 0 : (activeSpec.bucketMs || 0);
+  const frozenAt = isZoomed && Number.isFinite(viewWindow.frozenAt) ? viewWindow.frozenAt : null;
+  const lastIdx = tsArr.length - 1;
   const plotW = W - padX * 2;
   const plotH = H - padY * 2;
   const baselineY = H - padY;
@@ -123,8 +300,13 @@ export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, pa
     const t = tsArr[i];
     let x;
     if (timed) {
-      if (!Number.isFinite(t) || t < windowStart) continue;
-      const u = Math.max(0, Math.min(1, (t - windowStart) / spec.windowMs));
+      if (!isSampleInWindow(t, windowStart, windowEnd, {
+        bucketMs: coarseBucketMs,
+        isZoomed,
+        isTail: i === lastIdx,
+        frozenAt,
+      })) continue;
+      const u = Math.max(0, Math.min(1, (t - windowStart) / windowMs));
       x = padX + u * plotW;
     } else {
       x = vals.length === 1 ? padX + plotW : padX + (i / (vals.length - 1)) * plotW;
@@ -134,9 +316,25 @@ export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, pa
   }
 
   const { dLine, dArea } = buildSmoothPath(pts, baselineY);
-  const spanMs = pts.length && pts[0].ts != null ? nowTs - pts[0].ts : 0;
-  const isSparse = timed && pts.length > 0 && (pts[0].x > padX + 4 || spanMs < spec.windowMs * 0.9);
-  return { pts, dLine, dArea, isSparse, spanMs, firstX: pts.length ? pts[0].x : padX, lastPt: pts.length ? pts[pts.length - 1] : null, baselineY, ceil, timed };
+  const spanMs = pts.length && pts[0].ts != null && pts[pts.length - 1].ts != null
+    ? Math.max(0, pts[pts.length - 1].ts - pts[0].ts)
+    : 0;
+  const isSparse = timed && !isZoomed && pts.length > 0 && (pts[0].x > padX + 4 || spanMs < windowMs * 0.9);
+  return {
+    pts,
+    dLine,
+    dArea,
+    isSparse,
+    spanMs,
+    firstX: pts.length ? pts[0].x : padX,
+    lastPt: pts.length ? pts[pts.length - 1] : null,
+    baselineY,
+    ceil,
+    timed,
+    windowStart,
+    windowEnd,
+    tierSpec: activeSpec,
+  };
 }
 
 /// 网络速率纵轴整洁上限（1 / 2 / 5 × 10^k × 1024^u，保底 10 KB/s）。

@@ -8,11 +8,12 @@ export {
   hostKeyOf, aggregateMonitoredHosts,
 } from './monitor/store.js';
 export {
-  nearestIndexByX, buildSmoothPath, buildTimeAlignedSeries, calcNetCeiling, hoverHitSpan,
-  bindL1WaveHover,
+  nearestIndexByX, nearestIndexByTs, syncMatchToleranceMs, buildSmoothPath, buildTimeAlignedSeries,
+  calcNetCeiling, fmtYAxisBytes, hoverHitSpan, selectSeriesTierForWindow, visibleMaxOfSeries,
+  bindL1WaveHover, getL2Zoom, clearL2Zoom,
 } from './monitor/charts.js';
 export { setMonitorSwitcherOpen, toggleMonitorSwitcher, monitorSwitcherOpen } from './monitor/l2.js';
 export {
-  setMonitorRange, renderMonitorDrawer, openMonitorHost, openMonitorOverview, setMonitorSort,
+  setMonitorRange, resetMonitorZoom, renderMonitorDrawer, openMonitorHost, openMonitorOverview, setMonitorSort,
   setMonitorQuery, toggleMonitorManualGroup, sessionIdForHost, currentMonitorHost, renderMonitorBar,
 } from './monitor/drawer.js';

@@ -8,7 +8,7 @@ import { referenceMetricsForHost } from '../ai-reference.js';
 import { routeToolOutput } from '../ai-agent-ui.js';
 import { redrawTargetMenu, refreshAgentHostBar } from '../ai-agent-run.js';
 import { clearThreadLinks, handleLinkSessionStatus, setLinkLatency, setLinksChangeHandler } from '../ai-links.js';
-import { currentMonitorHost, openMonitorHost, openMonitorOverview, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, sessionIdForHost, setMonitorQuery, setMonitorRange, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from '../monitor.js';
+import { currentMonitorHost, openMonitorHost, openMonitorOverview, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, resetMonitorZoom, sessionIdForHost, setMonitorQuery, setMonitorRange, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from '../monitor.js';
 import { focusedFilePane, routeProgress, selectAllEntries, syncFilePanesForSession } from '../sftp.js';
 import { rightTabShown, toggleRightTab } from '../right-panel.js';
 import { appShortcutOf, digitOf, matchAction } from '../keymap.js';
@@ -319,9 +319,10 @@ function scheduleMonitorRefresh() {
         break;
     }
   });
-  // L2 顶栏:返回总览 / 主机快切菜单 / 切到终端
+  // L2 顶栏:返回总览 / 主机快切菜单 / 切到终端 / 重置时间缩放
   $('#rp-mon-back')?.addEventListener('click', () => openMonitorOverview());
   $('#rp-mon-switcher')?.addEventListener('click', () => toggleMonitorSwitcher());
+  $('#rp-mon-l2-zoom-reset')?.addEventListener('click', () => resetMonitorZoom());
   $('#rp-mon-jump-term')?.addEventListener('click', () => {
     const sessionId = currentMonitorHost()?.primarySession?.sessionId;
     if (sessionId) activateSessionById(sessionId);
@@ -444,10 +445,26 @@ function scheduleMonitorRefresh() {
     refreshAgentHostBar();
   });
   window.nebula.on('ssh:status', () => setTimeout(refreshAgentHostBar, 0));
-  // 后端对 AiLink 会话的轻量延迟探活（建连即测 + 15s 周期）：只回填读数，不建连不断连。
+  // 后端延迟探活事件：AiLink 链路回填 + 终端会话 exec 瞬时失败期间就地刷新/清空 latencyMs（首帧尚未到达时建 latencyOnly 桩，绝不写假 0% 采样点）。
   window.nebula.on('ssh:latency', (p) => {
-    if (!p || !p.sessionId || p.latencyMs == null) return;
-    setLinkLatency(p);
+    if (!p || !p.sessionId) return;
+    if (p.latencyMs != null) setLinkLatency(p);
+    const s = state.sessions.get(p.sessionId);
+    if (!s || !canAcceptSessionMetrics(s, p)) return;
+    const existing = state.metrics.get(p.sessionId);
+    if (existing) {
+      existing.latencyMs = p.latencyMs ?? null;
+    } else {
+      state.metrics.set(p.sessionId, {
+        sessionId: p.sessionId,
+        latencyOnly: true,
+        latencyMs: p.latencyMs ?? null,
+        ...(p.epoch != null ? { epoch: p.epoch } : {}),
+        ...(p.connectionEpoch != null ? { connectionEpoch: p.connectionEpoch } : {}),
+      });
+    }
+    if (p.sessionId === state.activeId) renderMonitorBar({ deferDrawer: true });
+    scheduleMonitorRefresh();
   });
   setLinksChangeHandler(() => {
     refreshAgentHostBar();

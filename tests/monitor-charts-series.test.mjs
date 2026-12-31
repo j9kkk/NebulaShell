@@ -17,12 +17,17 @@ import {
   computeL1TooltipPos,
   computeL2TooltipPos,
   decimatePathPoints,
+  fmtYAxisBytes,
   formatL1HoverText,
   hoverHitSpan,
+  nearestIndexByTs,
   nearestIndexByX,
   primaryHoverCoordsOf,
   projectSvgPointToPx,
   resolveNetHoverFrame,
+  selectSeriesTierForWindow,
+  syncMatchToleranceMs,
+  visibleMaxOfSeries,
 } from '../src/modules/monitor/charts-series.js';
 
 test('charts-series: nearestIndexByX 覆盖对象/元组点、等距取前点、重复 x 与边界', () => {
@@ -159,10 +164,129 @@ test('charts-series: 坐标投影、浮层文案/HTML 与双向钳制布局', ()
   assert.equal(netFrame.anchorYSvg, 40);
 });
 
-test('monitor/charts 拆分后两个文件均 <= 450 行', () => {
+test('charts-series: viewWindow 上下界裁剪、自动升档细粒度桶、可见切片标尺与 Y 轴格式化 (#3)', () => {
+  const now = 1_700_000_000_000;
+  const hist = {
+    memTotalMB: 8192,
+    raw3s: {
+      cpu: [10, 20, 30, 95],
+      mem: [40, 41, 42, 43],
+      rx: [1000, 2000, 3000, 9_000_000],
+      tx: [500, 600, 700, 1_000_000],
+      ts: [now - 120_000, now - 90_000, now - 60_000, now - 3_000],
+      memUsedMB: [3000, 3100, 3200, 3300],
+    },
+    bucket30s: {
+      cpu: [15, 25, 50],
+      mem: [40, 41, 42],
+      rx: [1500, 2500, 5_000_000],
+      tx: [550, 650, 500_000],
+      ts: [now - 600_000, now - 90_000, now - 30_000],
+      memUsedMB: [3000, 3100, 3200],
+    },
+    bucket5m: {
+      cpu: [12, 22, 45],
+      mem: [40, 41, 42],
+      rx: [1200, 2200, 4_000_000],
+      tx: [500, 600, 400_000],
+      ts: [now - 40_000_000, now - 300_000, now],
+      memUsedMB: [3000, 3100, 3200],
+    },
+  };
+
+  // 1) 缩放窗口严格裁剪 t > windowEnd（最新 95% 尖峰在 windowEnd 之后，绝不能钳制在 u=1）
+  const win = { startTs: now - 120_000, endTs: now - 60_000 };
+  const zoomed = buildTimeAlignedSeries(hist, '1d', 'cpu', CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, 100, now, win);
+  assert.equal(zoomed.tierSpec.key, '1h', '1d 缩放到 raw3s 覆盖区间内应自动升档至 raw3s');
+  assert.deepEqual(zoomed.pts.map((p) => p.v), [10, 20, 30], 'windowEnd 之后的实时采样不得混入缩放窗口');
+  assert.equal(zoomed.isSparse, false);
+
+  // 2) 缩放到仅被 bucket30s 覆盖的更早区间：升档到 12h (bucket30s) 而非 raw3s
+  const midWin = { startTs: now - 600_000, endTs: now - 30_000 };
+  assert.equal(selectSeriesTierForWindow(hist, '1d', midWin).key, '12h');
+  // 绝不降粗于 baseRangeKey
+  assert.equal(selectSeriesTierForWindow(hist, '1h', midWin).key, '1h');
+
+  // 3) 可见切片最大值排除窗口外 9MB/s 尖峰，网络标尺自适应当前缩放区
+  const visMax = visibleMaxOfSeries(hist.raw3s, ['rx', 'tx'], win.startTs, win.endTs);
+  assert.equal(visMax, 3000);
+  assert.equal(calcNetCeiling(visMax), 10240);
+
+  // 4) Y 轴紧凑网络刻度（去 /s）
+  assert.equal(fmtYAxisBytes(null), '–');
+  assert.equal(fmtYAxisBytes(0), '0');
+  assert.equal(fmtYAxisBytes(10240), '10KB');
+  assert.equal(fmtYAxisBytes(2.5 * 1024 * 1024), '2.5MB');
+
+  // 5) Sol Finding #5 & Re-check #4:
+  // (a) 框选 2 个已闭合历史粗桶（如 [bucketNow - 120s, bucketNow - 75s]）必须全部保留，不被误拒；
+  // (b) 缩放提交时仍处于活跃写入态的尾桶（t + bucketMs > frozenAt）即使后续被 50% 尖峰修改甚至再推新桶，也不得改变缩放切片。
+  const bucketNow = Math.floor(now / 30_000) * 30_000;
+  const coarseHist = {
+    memTotalMB: 8192,
+    raw3s: { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] },
+    bucket30s: {
+      cpu: [8, 10, 20, 25],
+      mem: [29, 30, 31, 32],
+      rx: [800, 1000, 2000, 3000],
+      tx: [400, 500, 600, 700],
+      ts: [bucketNow - 120_000, bucketNow - 90_000, bucketNow - 60_000, bucketNow - 30_000],
+      memUsedMB: [1900, 2000, 2100, 2200],
+    },
+    bucket5m: { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] },
+  };
+  // (a) 2 个已闭合历史粗桶（t = bucketNow-120s 与 bucketNow-90s，均已在 bucketNow 之前闭合）
+  const histWin = { startTs: bucketNow - 120_000, endTs: bucketNow - 75_000, frozenAt: bucketNow };
+  const histSlice = buildTimeAlignedSeries(coarseHist, '12h', 'cpu', CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, 100, bucketNow, histWin);
+  assert.deepEqual(histSlice.pts.map((p) => p.v), [8, 10], '已闭合历史粗桶必须保留，不被 t+bucketMs>windowEnd 误裁');
+
+  // (b) 活跃尾桶横跨 windowEnd，windowEnd + 5s 到达尖峰且后续再推新桶，缩放切片依然严格不变
+  const coarseWin = { startTs: bucketNow - 90_000, endTs: bucketNow - 15_000, frozenAt: bucketNow - 15_000 };
+  const before = buildTimeAlignedSeries(coarseHist, '12h', 'cpu', CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, 100, bucketNow - 15_000, coarseWin);
+  const beforeNetMax = visibleMaxOfSeries(coarseHist.bucket30s, ['rx', 'tx'], coarseWin.startTs, coarseWin.endTs, { bucketMs: 30_000, isZoomed: true, frozenAt: coarseWin.frozenAt });
+  // 模拟 windowEnd + 5s 到达 50% CPU / 8MB/s 尖峰改写活跃尾桶，随后再跨桶推入新桶 bucketNow
+  coarseHist.bucket30s.cpu[3] = 50;
+  coarseHist.bucket30s.rx[3] = 8 * 1024 * 1024;
+  coarseHist.bucket30s.cpu.push(15);
+  coarseHist.bucket30s.mem.push(30);
+  coarseHist.bucket30s.rx.push(1000);
+  coarseHist.bucket30s.tx.push(500);
+  coarseHist.bucket30s.ts.push(bucketNow);
+  coarseHist.bucket30s.memUsedMB.push(2000);
+  const after = buildTimeAlignedSeries(coarseHist, '12h', 'cpu', CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, 100, bucketNow + 5_000, coarseWin);
+  const afterNetMax = visibleMaxOfSeries(coarseHist.bucket30s, ['rx', 'tx'], coarseWin.startTs, coarseWin.endTs, { bucketMs: 30_000, isZoomed: true, frozenAt: coarseWin.frozenAt });
+  assert.deepEqual(after.pts.map((p) => p.v), before.pts.map((p) => p.v), '活跃尾桶被后续尖峰改写且跨桶推进后仍不得改变缩放切片');
+  assert.deepEqual(after.pts.map((p) => p.v), [10, 20]);
+  assert.equal(afterNetMax, beforeNetMax);
+  assert.equal(afterNetMax, 2000);
+});
+
+test('charts-series: nearestIndexByTs 与 syncMatchToleranceMs 跨间隔匹配 (#4)', () => {
+  assert.equal(syncMatchToleranceMs(3_000), 20_000);
+  assert.equal(syncMatchToleranceMs(30_000), 45_000);
+  assert.equal(syncMatchToleranceMs(300_000), 450_000);
+
+  const pts = [
+    { ts: 100_000, v: 10 },
+    { ts: 110_000, v: 20 },
+    { ts: 120_000, v: 30 },
+  ];
+  assert.equal(nearestIndexByTs(pts, 114_000, 20_000), 1);
+  assert.equal(nearestIndexByTs(pts, 115_000, 20_000), 1, '等距取靠前的点');
+  assert.equal(nearestIndexByTs(pts, 138_000, 20_000), 2, '18s 偏移在 20s 容差内命中');
+  assert.equal(nearestIndexByTs(pts, 145_000, 20_000), -1, '25s 滞后超出 20s 容差返回 -1');
+  assert.equal(nearestIndexByTs([], 110_000, 20_000), -1);
+});
+
+test('monitor/charts 拆分后各文件满足行数门禁', () => {
   for (const rel of ['../src/modules/monitor/charts.js', '../src/modules/monitor/charts-series.js']) {
     const content = readFileSync(new URL(rel, import.meta.url), 'utf8');
     const lines = content.endsWith('\n') ? content.split('\n').length - 1 : content.split('\n').length;
     assert.ok(lines <= 450, `${rel} 行数 ${lines} 不得超过 450`);
+  }
+  for (const rel of ['../src/modules/monitor/charts-l1.js', '../src/modules/monitor/charts-zoom.js']) {
+    const content = readFileSync(new URL(rel, import.meta.url), 'utf8');
+    const lines = content.endsWith('\n') ? content.split('\n').length - 1 : content.split('\n').length;
+    assert.ok(lines <= 500, `${rel} 行数 ${lines} 不得超过 500`);
   }
 });

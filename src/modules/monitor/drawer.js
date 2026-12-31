@@ -3,7 +3,7 @@
 import { $, api, state } from '../core.js';
 import { fmtBytes, fmtDiskPair, fmtLat, fmtMemPair, fmtPct, spark } from './format.js';
 import { MONITOR_RANGES, aggregateMonitoredHosts, isLiveHost, monitorDotHosts, recordSessionMetrics } from './store.js';
-import { clearChartHover, clearMonitorHover, hasActiveMonitorHover } from './charts.js';
+import { clearChartHover, clearL2Zoom, clearMonitorHover, hasActiveMonitorHover } from './charts.js';
 import { renderL1 } from './cards.js';
 import { closeSwitcher, renderL2, bindMonitorRedraw } from './l2.js';
 
@@ -32,8 +32,15 @@ function setRing(id, pct) {
 }
 
 export function setMonitorRange(range) {
-  if (!MONITOR_RANGES[range] || state.monitorRange === range) return;
+  if (!MONITOR_RANGES[range]) return;
+  const hadZoom = clearL2Zoom();
+  if (state.monitorRange === range && !hadZoom) return;
   state.monitorRange = range;
+  renderMonitorDrawer();
+}
+
+export function resetMonitorZoom() {
+  if (!clearL2Zoom()) return;
   renderMonitorDrawer();
 }
 
@@ -187,10 +194,10 @@ export function renderMonitorDrawer() {
   const hosts = aggregateMonitoredHosts();
   renderMonitorDot(hosts);
   const view = resolveMonitorView(hosts);
-  // 离开 L2(空态 / 回到 L1 总览)时折线图不再可见:悬停浮层与指针坐标一起清掉,
+  // 离开 L2(空态 / 回到 L1 总览)时折线图不再可见:悬停浮层、缩放窗口与指针坐标一起清掉,
   // 否则下次进 L2 会带着上一次的 clientX 重新吸附。
-  if (view.mode === 'empty') { clearChartHover(); renderMonitorEmpty(); return; }
-  if (view.mode === 'l1') { clearChartHover(); renderL1(hosts); return; }
+  if (view.mode === 'empty') { clearL2Zoom(); clearChartHover(); renderMonitorEmpty(); return; }
+  if (view.mode === 'l1') { clearL2Zoom(); clearChartHover(); renderL1(hosts); return; }
   renderL2(hosts, view.host);
 }
 
@@ -262,6 +269,7 @@ export function resolveMonitorView(hosts) {
 /// 点 L1 卡片:只把监控焦点移到该主机的 L2,主终端不动。
 export function openMonitorHost(hostKey) {
   if (!hostKey) return;
+  if (state.monitorHostKey !== hostKey) clearL2Zoom();
   state.monitorHostKey = hostKey;
   state.monitorView = 'l2';
   closeSwitcher();
@@ -270,6 +278,7 @@ export function openMonitorHost(hostKey) {
 
 /// 返回 L1 多机总览。
 export function openMonitorOverview() {
+  clearL2Zoom();
   state.monitorView = 'l1';
   closeSwitcher();
   renderMonitorDrawer();
@@ -342,11 +351,11 @@ export function renderMonitorBar({ deferDrawer = false } = {}) {
     el.classList.toggle('lat-mid', ms != null && ms >= 75 && ms < 200);
     el.classList.toggle('lat-bad', ms != null && ms >= 200);
   };
-  if (!m) {
+  if (!m || m.latencyOnly) {
     bar.classList.remove('mon-unsupported');
     set('#mon-cpu', '–'); set('#mon-mem', '–'); set('#mon-disk', '–'); set('#mon-rx', '–'); set('#mon-tx', '–');
     setV('#mon-mem-det', ''); setV('#mon-disk-det', '');
-    setLat(null);
+    setLat(m ? m.latencyMs : null);
     set('#mon-note', ''); set('#mon-spark-cpu', '');
     setRing('#mon-cpu-bar', null); setRing('#mon-mem-bar', null); setRing('#mon-disk-bar', null);
     if (!deferDrawer) renderMonitorDrawer();

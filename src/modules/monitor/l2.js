@@ -7,23 +7,31 @@ import { closeOverlay, isOverlayOpen, openOverlay } from '../overlay-manager.js'
 import { escapeHtml as esc } from '../../shared/host-util.js';
 import { fmtBytes, fmtDiskPair, fmtDrawerPct, fmtLat, fmtMemPair, fmtSpanShort, fmtTimeHM, fmtTimeHMS, maxOfSeriesValues, trim1 } from './format.js';
 import { currentMonitorRange, monitorRangeSpec, seriesForRange, windowMetaText } from './store.js';
-import { CHART_DOM, CHART_KEYS, CHART_PAD_X, CHART_VIEW_H, CHART_VIEW_W, applyChartHover, bindChartHover, buildTimeAlignedSeries, calcNetCeiling, clearChartHover, seriesSnapshots, syncChartHostKey } from './charts.js';
+import {
+  CHART_DOM, CHART_KEYS, CHART_PAD_X, CHART_VIEW_H, CHART_VIEW_W,
+  applyChartHover, bindChartHover, bindChartZoom, buildTimeAlignedSeries, calcNetCeiling,
+  clearChartHover, clearL2Zoom, fmtYAxisBytes, getL2Zoom, hasActiveMonitorHover, hideChartHover,
+  latestRawSampleTs, selectSeriesTierForWindow, seriesSnapshots, syncChartHostKey, visibleMaxOfSeries,
+} from './charts.js';
+
+const STALE_THRESHOLD_MS = 45_000;
+let currentL2Scope = null;
 
 /// L2 时间对齐绘制:与 L1 共用 buildTimeAlignedSeries,只换尺寸与目标元素。
-/// 曲线只画真实采集到的一段,不足窗口时左侧虚线底轨 + 起点竖标;0 点把端点圆
+/// 曲线只画真实采集到的一段,不足窗口时左侧虚线底轨 + 起点竖标;0 点或缩放态下把端点圆
 /// 显式 visibility=hidden(不靠负坐标隐藏,overflow 可见时负坐标会被拉成横椭圆)。
 /// 返回 { coords, pts, res }。
 /// padX=8:viewBox 固定 260,而图区宽度最小只有 210px(面板 260px 档),折算后
 /// 端点距容器边 8/260*210 = 6.46px —— 必须 ≥ 高亮点半宽 4px + 1px 外环 = 5px,
 /// 否则极窄档的高亮圆环会被削平。
-function plotTimeSeries(hist, metricKey, maxVal, els, nowTs) {
+function plotTimeSeries(hist, metricKey, maxVal, els, nowTs, viewWindow = null) {
   const spec = monitorRangeSpec(currentMonitorRange());
-  const res = buildTimeAlignedSeries(hist, spec.key, metricKey, CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, maxVal, nowTs);
+  const res = buildTimeAlignedSeries(hist, spec.key, metricKey, CHART_VIEW_W, CHART_VIEW_H, CHART_PAD_X, 6, maxVal, nowTs, viewWindow);
   const multi = res.pts.length > 1;
   if (els.line) els.line.setAttribute('d', multi ? res.dLine : '');
   if (els.area) els.area.setAttribute('d', multi ? res.dArea : '');
   if (els.pt) {
-    if (res.lastPt) {
+    if (res.lastPt && !viewWindow) {
       els.pt.setAttribute('visibility', 'visible');
       els.pt.setAttribute('cx', res.lastPt.x.toFixed(2));
       els.pt.setAttribute('cy', res.lastPt.y.toFixed(2));
@@ -54,6 +62,16 @@ function plotTimeSeries(hist, metricKey, maxVal, els, nowTs) {
     hide(els.tick);
   }
   return { coords: res.pts.map((p) => [p.x, p.y]), pts: res.pts, res };
+}
+
+function applyChartYAxis(key, [topLabel, midLabel, botLabel]) {
+  const dom = CHART_DOM[key];
+  const topEl = dom.ytickTop ? $(dom.ytickTop) : null;
+  const midEl = dom.ytickMid ? $(dom.ytickMid) : null;
+  const botEl = dom.ytickBot ? $(dom.ytickBot) : null;
+  if (topEl) topEl.textContent = topLabel;
+  if (midEl) midEl.textContent = midLabel;
+  if (botEl) botEl.textContent = botLabel;
 }
 
 /// L1 / L2 两组分段器共用同一个 state.monitorRange:这里按当前范围统一刷 aria-pressed
@@ -94,8 +112,9 @@ export function renderDiagCard(host) {
 }
 
 /// 三槽时间轴(与原型 renderL2AxisHtml 一致):n=0 或无 ts → empty(隐藏);
-/// n=1 只右端;n>=2 且不足一个窗口 → data-axis=two 且左槽写「不足窗口(已采 X)」;
-/// 采满窗口才 three(起/中/终,分钟精度)。
+/// 缩放态按窗口起/中/终铺满（跨度 <10 分钟用 HH:mm:ss 防刻度重合）；
+/// 非缩放态 n=1 只右端;n>=2 且不足一个窗口 → data-axis=two 且左槽写「不足窗口(已采 X)」;
+/// 采满窗口才 three(起/中/终,分钟精度)。raw3s 滞后 >45s 时挂 data-stale="true"。
 function applyChartAxis(key, snap) {
   const dom = CHART_DOM[key];
   const axis = $(dom.axis);
@@ -109,9 +128,22 @@ function applyChartAxis(key, snap) {
   const n = tsArr.length;
   const valid = n > 0 && tsArr.some((t) => Number.isFinite(t));
 
+  const stale = Number.isFinite(snap.rawEndTs) && Number.isFinite(snap.nowTs)
+    && (snap.nowTs - snap.rawEndTs > STALE_THRESHOLD_MS);
   if (!valid) {
     axis.dataset.axis = 'empty';
+    axis.dataset.stale = 'false';
     clear();
+    return;
+  }
+  axis.dataset.stale = String(stale);
+  if (snap.zoomed && Number.isFinite(snap.windowStart) && Number.isFinite(snap.windowEnd)) {
+    const span = snap.windowEnd - snap.windowStart;
+    const fmt = span < 600_000 ? fmtTimeHMS : fmtTimeHM;
+    axis.dataset.axis = 'three';
+    setText(startEl, fmt(snap.windowStart));
+    setText(midEl, fmt((snap.windowStart + snap.windowEnd) / 2));
+    setText(endEl, fmt(snap.windowEnd));
     return;
   }
   if (n === 1) {
@@ -140,22 +172,37 @@ export function renderTrendCharts(host) {
   const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
   const m = host.metrics;
   const spec = monitorRangeSpec(currentMonitorRange());
-  // 三层桶里取当前范围那一层:切换 1h/12h/1d 只换取数,不重采、不重连。
-  const series = seriesForRange(host.hist, spec.key);
   const now = Date.now();
   const memTotalMB = host.hist?.memTotalMB ?? null;
+  const rawEndTs = latestRawSampleTs(host.hist);
   const winVals = (pts) => pts.map((p) => p.v);
   const winTs = (pts) => pts.map((p) => p.ts);
 
-  // 换了一台主机 / 换了一档范围:旧的悬停坐标没有意义,先清干净再渲染
+  // 换了一台主机 / 换了一档范围:旧的悬停坐标与缩放窗口没有意义,先清干净再渲染
   syncChartHostKey(`${host.hostKey}:${spec.key}`);
+  const zoom = getL2Zoom(host.hostKey, spec.key);
+  const activeTier = selectSeriesTierForWindow(host.hist, spec.key, zoom);
+  const series = seriesForRange(host.hist, activeTier.key);
+  const windowStart = zoom ? zoom.startTs : (now - spec.windowMs);
+  const windowEnd = zoom ? zoom.endTs : now;
+  currentL2Scope = { hostKey: host.hostKey, rangeKey: spec.key, hist: host.hist };
+
+  // 同步缩放按钮与窗口元信息
+  $('#rp-mon-l2-zoom-reset')?.classList?.toggle('hidden', !zoom);
+  setText(
+    '#rp-mon-l2-window-meta',
+    zoom
+      ? `${activeTier.grainLabel} · 已缩放`
+      : windowMetaText(host.hist ? [host] : [], spec, now),
+  );
 
   // CPU 卡
   setText('#rp-mon-cpu-val', m ? fmtDrawerPct(m.cpuPct) : '–');
   const cpu = plotTimeSeries(host.hist, 'cpu', 100, {
     line: $('#rp-mon-cpu-line'), area: $('#rp-mon-cpu-area'), pt: $('#rp-mon-cpu-pt'),
     rail: $('#rp-mon-cpu-rail'), tick: $('#rp-mon-cpu-tick'),
-  }, now);
+  }, now, zoom);
+  applyChartYAxis('cpu', ['100%', '50%', '0%']);
   const cpuVals = winVals(cpu.pts);
   if (cpuVals.length) {
     setText('#rp-mon-cpu-max', fmtDrawerPct(maxOfSeriesValues(cpuVals)));
@@ -166,7 +213,8 @@ export function renderTrendCharts(host) {
   }
   seriesSnapshots.set('cpu', {
     count: cpu.pts.length, vals: cpuVals, ts: winTs(cpu.pts), coords: cpu.coords,
-    sparse: cpu.res.isSparse, spanMs: cpu.res.spanMs,
+    sparse: cpu.res.isSparse, spanMs: cpu.res.spanMs, timed: cpu.res.timed,
+    windowStart: cpu.res.windowStart, windowEnd: cpu.res.windowEnd, zoomed: !!zoom, nowTs: now, rawEndTs,
   });
 
   // 内存卡
@@ -175,17 +223,15 @@ export function renderTrendCharts(host) {
   const mem = plotTimeSeries(host.hist, 'mem', 100, {
     line: $('#rp-mon-mem-line'), area: $('#rp-mon-mem-area'), pt: $('#rp-mon-mem-pt'),
     rail: $('#rp-mon-mem-rail'), tick: $('#rp-mon-mem-tick'),
-  }, now);
+  }, now, zoom);
+  applyChartYAxis('mem', ['100%', '50%', '0%']);
   const memVals = winVals(mem.pts);
   if (memVals.length) {
     setText('#rp-mon-mem-max', fmtDrawerPct(maxOfSeriesValues(memVals)));
-    // 重连/断线窗口:history 仍在(曲线要保留),但 metrics 已被删 → host.metrics 为 null。
-    // 这里只能读历史点,不能再解引用 m(旧实现直接 m.memUsedMB,抛 TypeError 打断整张
-    // 抽屉的渲染:CPU/磁盘/网络卡一起停在上一帧)。
     if (m && m.memUsedMB != null && m.memTotalMB != null) {
       const availMB = Math.max(0, m.memTotalMB - m.memUsedMB);
       setText('#rp-mon-mem-avail', m.memTotalMB >= 1024 ? `${trim1(availMB / 1024)}GB` : `${Math.round(availMB)}MB`);
-    } else if (m) {
+    } else if (m && Number.isFinite(m.memPct)) {
       setText('#rp-mon-mem-avail', fmtDrawerPct(100 - m.memPct));
     } else {
       setText('#rp-mon-mem-avail', '–');
@@ -197,7 +243,8 @@ export function renderTrendCharts(host) {
   seriesSnapshots.set('mem', {
     count: mem.pts.length, vals: memVals, coords: mem.coords, ts: winTs(mem.pts),
     memUsedMB: mem.pts.map((p) => p.memUsedMB), memTotalMB,
-    sparse: mem.res.isSparse, spanMs: mem.res.spanMs,
+    sparse: mem.res.isSparse, spanMs: mem.res.spanMs, timed: mem.res.timed,
+    windowStart: mem.res.windowStart, windowEnd: mem.res.windowEnd, zoomed: !!zoom, nowTs: now, rawEndTs,
   });
 
   // 磁盘卡
@@ -220,49 +267,60 @@ export function renderTrendCharts(host) {
     diskFill.classList.toggle('hot', pct >= 90);
   }
 
-  // 网络吞吐卡:↓/↑ 共用同一把标尺,两条线按同一时间窗口右对齐
+  // 网络吞吐卡:↓/↑ 共用同一把标尺，仅按可见窗口 [windowStart, windowEnd] 样本计算天花板
   setText('#rp-mon-net-rx', m ? fmtBytes(m.rxBps) : '–');
   setText('#rp-mon-net-tx', m ? fmtBytes(m.txBps) : '–');
-  const ceiling = calcNetCeiling(maxOfSeriesValues(series.rx, series.tx));
+  const coarseBucketMs = activeTier.bucketKey === 'raw3s' ? 0 : (activeTier.bucketMs || 0);
+  const ceiling = calcNetCeiling(
+    visibleMaxOfSeries(series, ['rx', 'tx'], windowStart, windowEnd, {
+      bucketMs: coarseBucketMs,
+      isZoomed: !!zoom,
+      frozenAt: zoom?.frozenAt ?? null,
+    }),
+  );
   const netRx = plotTimeSeries(host.hist, 'rx', ceiling, {
     line: $('#rp-mon-net-rx-line'), area: $('#rp-mon-net-rx-area'), pt: $('#rp-mon-net-rx-pt'),
     rail: $('#rp-mon-net-rail'), tick: $('#rp-mon-net-tick'),
-  }, now);
+  }, now, zoom);
   const netTx = plotTimeSeries(host.hist, 'tx', ceiling, {
     line: $('#rp-mon-net-tx-line'), pt: $('#rp-mon-net-tx-pt'),
-  }, now);
+  }, now, zoom);
   if (netRx.pts.length || netTx.pts.length) {
     setText('#rp-mon-net-max-rx', netRx.pts.length ? fmtBytes(maxOfSeriesValues(winVals(netRx.pts))) : '–');
     setText('#rp-mon-net-max-tx', netTx.pts.length ? fmtBytes(maxOfSeriesValues(winVals(netTx.pts))) : '–');
     setText('#rp-mon-net-scale', `标尺 ${fmtBytes(ceiling)}`);
+    applyChartYAxis('net', [fmtYAxisBytes(ceiling), fmtYAxisBytes(ceiling / 2), '0']);
   } else {
     setText('#rp-mon-net-max-rx', '–');
     setText('#rp-mon-net-max-tx', '–');
     setText('#rp-mon-net-scale', '标尺 –');
+    applyChartYAxis('net', ['–', '–', '0']);
   }
-  // 单侧历史(只采到 ↓ 或只采到 ↑)时,以有数据的一侧作为时间基准:
-  // 两边都空才算空态,否则悬停会锁死在空数组上、整段历史不可查。
   const netPts = netRx.pts.length ? netRx.pts : netTx.pts;
   const netRes = netRx.pts.length ? netRx.res : netTx.res;
   seriesSnapshots.set('net', {
     count: netPts.length, ts: winTs(netPts), rxCoords: netRx.coords, txCoords: netTx.coords,
     rx: winVals(netRx.pts), tx: winVals(netTx.pts),
-    sparse: netRes.isSparse, spanMs: netRes.spanMs,
+    sparse: netRes.isSparse, spanMs: netRes.spanMs, timed: netRes.timed,
+    windowStart: netRes.windowStart, windowEnd: netRes.windowEnd, zoomed: !!zoom, nowTs: now, rawEndTs,
   });
 
-  // 时间轴与可悬停标记跟着「这张图到底有没有样本点」走:空态隐藏时间刻度,
-  // 也不给 crosshair 光标(没有点可查)。
   for (const key of CHART_KEYS) {
     const snap = seriesSnapshots.get(key);
     const wrap = $(CHART_DOM[key].wrap);
     if (wrap) wrap.dataset.hasData = String(!!(snap && snap.count));
-    // 时间刻度必须配这张图自己的采样时刻(右对齐后点数与窗口一一对应)
     applyChartAxis(key, snap || { ts: [] });
   }
 
-  // 3s 新采样:曲线与快照刚更新完,就在同一同步调用栈里按保存的 clientX 重算
-  // 吸附点与浮层位置 —— 不经过 data-hover=false 的隐藏/重显周期,指针不闪。
   bindChartHover();
+  bindChartZoom({
+    chartDom: CHART_DOM,
+    snapshots: seriesSnapshots,
+    getScope: () => currentL2Scope,
+    hideAllHover: () => { for (const k of CHART_KEYS) hideChartHover(k); },
+    isHoverActive: hasActiveMonitorHover,
+    onZoomChange: () => monitorRedraw(),
+  });
   for (const key of CHART_KEYS) applyChartHover(key);
 }
 
@@ -424,7 +482,7 @@ export function renderL2(hosts, host) {
   // 隐藏并禁用，避免点一下只弹一句「暂无可用指标」。
   const askAi = $('#rp-mon-ask-ai');
   if (askAi) {
-    const canAsk = host.status === 'connected' && !(host.metrics && host.metrics.supported === false);
+    const canAsk = host.status === 'connected' && !(host.metrics && (host.metrics.supported === false || host.metrics.latencyOnly));
     askAi.classList.toggle('hidden', !canAsk);
     askAi.disabled = !canAsk;
     askAi.setAttribute('aria-hidden', canAsk ? 'false' : 'true');
@@ -492,7 +550,9 @@ export function renderL2(hosts, host) {
   if (!connected) {
     cardsEl?.classList?.add('hidden');
     unsupEl?.classList?.add('hidden');
-    // 主机断连/重连中:曲线不再更新,悬停浮层必须立刻收起(保留会挂着旧读数)
+    $('#rp-mon-l2-zoom-reset')?.classList?.add('hidden');
+    // 主机断连/重连中:曲线不再更新,悬停浮层与缩放态必须立刻收起(保留会挂着旧读数)
+    clearL2Zoom();
     clearChartHover();
     if (connecting) {
       diagCard?.classList?.add('hidden');
@@ -509,6 +569,8 @@ export function renderL2(hosts, host) {
   if (m && m.supported === false) {
     unsupEl?.classList?.remove('hidden');
     cardsEl?.classList?.add('hidden');
+    $('#rp-mon-l2-zoom-reset')?.classList?.add('hidden');
+    clearL2Zoom();
     clearChartHover();
     return;
   }

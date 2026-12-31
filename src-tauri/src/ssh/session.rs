@@ -589,7 +589,7 @@ impl Session {
     }
 
     /// 零轮询等待本代会话被标记失效（先订阅后检查，避免竞态丢唤醒）。
-    pub(super) async fn wait_dead(&self) {
+    pub(crate) async fn wait_dead(&self) {
         let mut rx = self.dead_tx.subscribe();
         if !self.alive.load(Ordering::SeqCst) || *rx.borrow_and_update() {
             return;
@@ -709,6 +709,19 @@ impl SshService {
         sessions
             .get(session_id)
             .is_some_and(|s| s.epoch == epoch && s.is_transport_alive())
+    }
+
+    /// 返回指定会话（且匹配可选代次、底层传输仍存活）的 `Arc<Session>` 句柄。
+    pub(crate) async fn monitor_session(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+    ) -> Option<Arc<Session>> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .filter(|s| s.is_transport_alive() && expected_epoch.is_none_or(|e| s.epoch == e))
+            .cloned()
     }
 
     /// 单测钩子：模拟「同 sessionId 被新一代连接接管」——只替换会话表里的代次，

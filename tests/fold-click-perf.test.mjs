@@ -350,6 +350,7 @@ test('monitor/cards.js: 切换手动断开折展态原地更新且 0 次 fold.of
         buildTimeAlignedSeries: () => ({ pts: [], dArea: '', dLine: '', lastPt: null, isSparse: false, firstX: 0 }),
         calcNetCeiling: () => 100,
         clearL1HoverState: () => {},
+        latestRawSampleTs: () => null,
         refreshActiveL1Hover: () => false,
         registerL1HoverSnapshot: () => {},
       },
@@ -538,6 +539,158 @@ test('F-003 L1 真实指针悬停与异常优先重排: 排名变化原地移动
   assert.equal(ttA.getAttribute('aria-hidden'), 'true', '曲线变为空时必须隐藏旧浮层');
 });
 
+test('Issue #4 L1 跨主机同步悬停: 同时间轴准星联动、20s 跨间隔匹配、无数据不破坏网络 DOM 且离图恢复实时值', async () => {
+  const { window, document, globals } = createFakeDom();
+  document.body.innerHTML = `
+    <div id="rp-mon-l1">
+      <div id="rp-mon-summary"></div>
+      <div class="rp-mon-sort-group">
+        <button id="rp-mon-sort-current" data-mon-sort="current-first"></button>
+        <button id="rp-mon-sort-error" data-mon-sort="error-first"></button>
+      </div>
+      <div id="rp-mon-l1-range"><button data-mon-range="1h"></button></div>
+      <div id="rp-mon-l1-window-meta"></div>
+      <div id="rp-mon-search-wrap"><input id="rp-mon-search" /><button id="rp-mon-search-clear"></button></div>
+      <div id="rp-mon-grid"></div>
+    </div>
+    <div id="rp-mon-l2" class="hidden"></div>
+  `;
+  const rafs = [];
+  globals.requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
+  globals.cancelAnimationFrame = () => {};
+
+  const state = {
+    monitorSort: 'current-first',
+    monitorRange: '1h',
+    monitorQuery: '',
+    monitorManualExpanded: false,
+    sessions: new Map(),
+    metrics: new Map(),
+    metricHistory: new Map(),
+  };
+
+  const now = Date.now();
+  const cardsMod = await loadModule('src/modules/monitor/cards.js', {
+    stubs: {
+      'src/modules/core.js': { $: (sel) => document.querySelector(sel), state },
+      'src/shared/host-util.js': hostUtil,
+      'src/shared/icons.js': icons,
+      'src/modules/monitor/store.js': {
+        currentMonitorRange: () => '1h',
+        isLiveHost: (h) => h.status === 'connected' || h.status === 'connecting',
+        monitorRangeSpec: () => ({ key: '1h', windowMs: 3_600_000, bucketMs: 3_000, grainLabel: '3s 采样' }),
+        seriesForRange: (hist) => hist,
+        windowMetaText: () => '3s 采样 · 实时窗口',
+      },
+      'src/modules/monitor/l2.js': { closeSwitcher: () => {}, syncRangeButtons: () => {} },
+    },
+    globals,
+  });
+
+  // h-a: 活动主机（3s 采样），目标时刻 now - 30_000 时 CPU=41%
+  // h-b: 后台主机（10s 间隔，在 now - 38_000 有样本，偏移 8s 落在 20s 容差内），CPU=63%, rx=4KB/s, tx=2KB/s
+  // h-c: 刚上线/断采主机（仅在 now - 3_000 有样本，距 now - 30_000 差 27s > 20s → 无数据）
+  const hosts = [
+    {
+      hostKey: 'h-a', name: 'host-a', addr: '10.0.0.1:22', shortAddr: '10.0.0.1',
+      status: 'connected', supported: true, isCurrent: true, sessionCount: 1,
+      metrics: { cpuPct: 80, memPct: 50, diskPct: 30, latencyMs: 10, rxBps: 1024, txBps: 512 },
+      hist: {
+        cpu: [41, 80], mem: [45, 50], rx: [2048, 1024], tx: [1024, 512],
+        ts: [now - 30_000, now - 3_000],
+      },
+    },
+    {
+      hostKey: 'h-b', name: 'host-b', addr: '10.0.0.2:22', shortAddr: '10.0.0.2',
+      status: 'connected', supported: true, isCurrent: false, sessionCount: 1,
+      metrics: { cpuPct: 12, memPct: 22, diskPct: 25, latencyMs: 15, rxBps: 512, txBps: 256 },
+      hist: {
+        cpu: [63, 12], mem: [61, 22], rx: [4096, 512], tx: [2048, 256],
+        ts: [now - 38_000, now - 3_000],
+      },
+    },
+    {
+      hostKey: 'h-c', name: 'host-c', addr: '10.0.0.3:22', shortAddr: '10.0.0.3',
+      status: 'connected', supported: true, isCurrent: false, sessionCount: 1,
+      metrics: { cpuPct: 19, memPct: 31, diskPct: 20, latencyMs: 20, rxBps: 3072, txBps: 1536 },
+      hist: {
+        cpu: [19], mem: [31], rx: [3072], tx: [1536],
+        ts: [now - 3_000],
+      },
+    },
+  ];
+
+  cardsMod.renderL1(hosts);
+  const grid = document.getElementById('rp-mon-grid');
+  for (const w of grid.querySelectorAll('.mon-mini-chart-wrap')) {
+    const isNet = w.dataset.chartId.endsWith(':net');
+    w.getBoundingClientRect = () => ({ left: 0, top: 0, width: isNet ? 260 : 120, height: 24 });
+    const tt = w.querySelector('.mon-mini-tt');
+    if (tt) Object.defineProperty(tt, 'offsetWidth', { configurable: true, get: () => 56 });
+  }
+
+  // 悬停 h-a CPU 较早采样点 (now - 30_000)
+  const cpuWrapA = grid.querySelector('.mon-mini-chart-wrap[data-chart-id="h-a:cpu"]');
+  const cpuCardB = grid.querySelector('.mon-mini-card[data-l1-chart="h-b:cpu"]');
+  const cpuWrapB = cpuCardB.querySelector('.mon-mini-chart-wrap');
+  const netCardB = grid.querySelector('.mon-mini-card[data-l1-chart="h-b:net"]');
+  const netCardC = grid.querySelector('.mon-mini-card[data-l1-chart="h-c:net"]');
+  const netWrapC = netCardC.querySelector('.mon-mini-chart-wrap');
+
+  // 计算 now - 30_000 在 1h 窗口内的横坐标
+  const uEarly = (3_600_000 - 30_000) / 3_600_000;
+  const xEarly = 2 + uEarly * (120 - 4);
+  const moveEvt = new window.Event('pointermove', { bubbles: true });
+  Object.defineProperty(moveEvt, 'clientX', { value: xEarly });
+  cpuWrapA.dispatchEvent(moveEvt);
+  while (rafs.length) rafs.shift()();
+
+  // 1) 仅源图显示浮层，peer 图浮层必须隐藏防重叠
+  assert.equal(cpuWrapA.querySelector('.mon-mini-tt').getAttribute('aria-hidden'), 'false');
+  assert.equal(cpuWrapB.querySelector('.mon-mini-tt').getAttribute('aria-hidden'), 'true');
+  assert.ok(document.getElementById('rp-mon-l1-window-meta').textContent.startsWith('@ '));
+
+  // 2) h-b 在 20s 容差内命中 now-38s 样本，原位更新 CPU=63.0% 和网络 4KB/s / 2KB/s
+  assert.equal(cpuWrapB.dataset.hover, 'true');
+  assert.equal(cpuCardB.dataset.syncHover, 'true');
+  assert.equal(cpuCardB.querySelector('[data-mon-slot="val"]').textContent, '63.0%');
+  assert.equal(netCardB.querySelector('[data-mon-slot="rx"]').textContent, '4KB/s');
+  assert.equal(netCardB.querySelector('[data-mon-slot="tx"]').textContent, '2KB/s');
+  // Sol Finding #7: 同宽 CPU 图的准星必须对齐共享 targetTs 时刻线，而高亮点仍落在 h-b 自身匹配样本(now-38s)处
+  const crossAHx = cpuWrapA.querySelector('.mon-mini-crosshair').style.getPropertyValue('--hx');
+  const crossBHx = cpuWrapB.querySelector('.mon-mini-crosshair').style.getPropertyValue('--hx');
+  const dotBHx = cpuWrapB.querySelector('[data-role="hdot-main"]').style.getPropertyValue('--hx');
+  assert.equal(crossBHx, crossAHx, '跨主机同步准星必须对齐同一 targetTs 竖线');
+  assert.notEqual(dotBHx, crossBHx, 'peer 高亮点应落在自身最近样本点处，与共享准星区分');
+
+  // 3) h-c 在该时刻无数据：虚线准星 + data-sync-empty="true" + 显示「无数据」，但网络 rx/tx 子 span 仍完整保留
+  assert.equal(netWrapC.dataset.hover, 'true');
+  assert.equal(netWrapC.dataset.syncEmpty, 'true');
+  assert.equal(netWrapC.querySelector('[data-role="hdot-main"]').dataset.visible, 'false');
+  assert.equal(netCardC.querySelector('[data-mon-slot="empty"]').hidden, false);
+  assert.equal(netCardC.querySelector('[data-mon-slot="val"]').hidden, true);
+  assert.ok(netCardC.querySelector('[data-mon-slot="rx"]'), '无数据状态绝不能销毁网络 rx span');
+  assert.ok(netCardC.querySelector('[data-mon-slot="tx"]'), '无数据状态绝不能销毁网络 tx span');
+
+  // 4) 悬停期间发生 3s 原地 patch：不得闪烁覆写同步读数，且原地 patch 返回成功（DOM 节点复用）
+  hosts[1].metrics.cpuPct = 28;
+  hosts[1].hist = { cpu: [63, 12, 28], mem: [61, 22, 25], rx: [4096, 512, 1024], tx: [2048, 256, 512], ts: [now - 38_000, now - 3_000, now] };
+  cardsMod.renderL1(hosts);
+  assert.equal(grid.querySelector('.mon-mini-card[data-l1-chart="h-b:cpu"]'), cpuCardB, '原地 patch 复用既有节点');
+  assert.equal(cpuCardB.querySelector('[data-mon-slot="val"]').textContent, '63.0%', '刷新后仍展示同步时刻读数');
+
+  // 5) 指针移出 #rp-mon-grid：所有主机恢复最新实时读数与窗口元信息
+  grid.dispatchEvent(new window.Event('pointerleave'));
+  assert.equal(cpuWrapA.dataset.hover, 'false');
+  assert.equal(cpuWrapB.dataset.hover, 'false');
+  assert.equal(netWrapC.dataset.hover, 'false');
+  assert.equal(cpuCardB.querySelector('[data-mon-slot="val"]').textContent, '28.0%', '移出后恢复最新实时值 28.0%');
+  assert.equal(netCardC.querySelector('[data-mon-slot="empty"]').hidden, true);
+  assert.equal(netCardC.querySelector('[data-mon-slot="val"]').hidden, false);
+  assert.equal(netCardC.querySelector('[data-mon-slot="rx"]').textContent, '3KB/s');
+  assert.equal(document.getElementById('rp-mon-l1-window-meta').textContent, '3s 采样 · 实时窗口');
+});
+
 test('F-002 监控焦点同步: 抽屉关闭/切走对称下发 drawerOpen=false, IPC 失败允许重试且保证最终态送达', async () => {
   const { document, globals } = createFakeDom();
   document.body.innerHTML = `
@@ -597,6 +750,7 @@ test('F-002 监控焦点同步: 抽屉关闭/切走对称下发 drawerOpen=false
       },
       'src/modules/monitor/charts.js': {
         clearChartHover: () => {},
+        clearL2Zoom: () => false,
         clearMonitorHover: () => {},
         hasActiveMonitorHover: () => false,
       },

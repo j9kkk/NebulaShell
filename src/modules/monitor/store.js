@@ -64,9 +64,17 @@ export function aggregateMonitoredHosts() {
   const hosts = [];
   for (const group of groups.values()) {
     const primary = pickPrimarySession(group.sessions);
-    const metricsSession = state.metrics.get(primary.sessionId)
+    const hasFullMetrics = (s) => {
+      const m = state.metrics.get(s.sessionId);
+      return !!m && !m.latencyOnly;
+    };
+    const metricsSession = hasFullMetrics(primary)
       ? primary
-      : group.sessions.find((s) => state.metrics.has(s.sessionId)) || primary;
+      : group.sessions.find(hasFullMetrics)
+        || (state.metrics.has(primary.sessionId)
+          ? primary
+          : group.sessions.find((s) => state.metrics.has(s.sessionId)))
+        || primary;
     const m = state.metrics.get(metricsSession.sessionId) || null;
     hosts.push({
       ...group,
@@ -276,7 +284,7 @@ export { canAcceptSessionMetrics };
 /// 把一次采样并入该主机(hostKey)的三层时序(所有会话都要记,不只活动会话)。
 /// 判重前移至归一化/分配之前:重复对象零 slice、零新数组;新采样原地写规范桶。
 export function recordSessionMetrics(sessionId, m) {
-  if (!sessionId || !m) return null;
+  if (!sessionId || !m || m.latencyOnly) return null;
   const session = state.sessions?.get?.(sessionId) || null;
   if (session) {
     if (!canAcceptSessionMetrics(session, m)) return null;
@@ -355,16 +363,16 @@ export function windowMetaText(hosts, spec, now) {
     const ts = seriesForRange(h.hist, spec.key).ts;
     if (!Array.isArray(ts) || !ts.length) continue;
     let firstValid = null;
+    let lastValid = null;
     for (let i = 0; i < ts.length; i++) {
       const t = ts[i];
-      if (Number.isFinite(t) && t >= windowStart) {
-        firstValid = t;
-        break;
-      }
+      if (!Number.isFinite(t) || t < windowStart || t > now) continue;
+      if (firstValid == null) firstValid = t;
+      lastValid = t;
     }
     if (firstValid == null) continue;
     any = true;
-    if (now - firstValid < spec.windowMs * 0.9) sparse = true;
+    if (lastValid - firstValid < spec.windowMs * 0.9) sparse = true;
   }
   if (!any) return `${spec.grainLabel} · 等待采样…`;
   return `${spec.grainLabel} · ${sparse ? '不足窗口真实右对齐' : '实时窗口'}`;

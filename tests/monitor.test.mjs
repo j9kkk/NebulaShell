@@ -1028,12 +1028,13 @@ test('#3 采集不足一个窗口:左侧虚线底轨 + 起点竖标,绝不把单
   assert.equal(res.isSparse, true, '只有 3s 数据 → 不足 1h 窗口');
   assert.equal(res.dLine, '', '单点不生成线段(诚实绘图)');
   assert.equal(res.dArea, '');
-  assert.equal(res.spanMs, 3000);
+  assert.equal(res.spanMs, 0, '单点真实已采跨度为 endTs - startTs = 0');
 
   // 两帧都在窗口右端:底轨从 padX 画到首点,起点竖标落在首点
   const hist2 = hostHist([10, 30], [40, 40], [1024, 1024], [512, 512], [BASE - 6000, BASE - 3000]);
   const res2 = mod.buildTimeAlignedSeries(hist2, '1h', 'cpu', CHART_W, CHART_H, CHART_PAD_X, 6, 100, BASE);
   assert.equal(res2.isSparse, true);
+  assert.equal(res2.spanMs, 3000, '真实已采跨度按末点减首点计算，不随墙钟虚增');
   assert.ok(res2.firstX > CHART_PAD_X + 4, '首点远离左轴 → 需要断线保护');
   assert.equal(res2.dArea.startsWith('M '), true, '两点之间才有曲线');
 });
@@ -1072,13 +1073,13 @@ test('#3 X 轴:单点只显当前时刻,不足窗口标「已采」,采满窗口
   assert.equal(ctx.getEl('rp-mon-cpu-axis-start').textContent, '');
   assert.equal(ctx.getEl('rp-mon-cpu-axis-end').textContent, ctx.mod.fmtTimeHMS(data.ts[0]));
 
-  // 3 点但只占 6s:不足 1h 窗口 → two + 左槽写明已采时长
+  // 3 点 [BASE-6000, BASE-4500, BASE-3000] 真实已采跨度 3s:不足 1h 窗口 → two + 左槽写明真实已采时长
   ctx = await createMonitorModule();
   data = seedChartHost(ctx, { n: 3, win: 6000 });
   ctx.mod.renderMonitorDrawer();
   assert.equal(ctx.getEl('rp-mon-cpu-axis').dataset.axis, 'two');
   assert.ok(ctx.getEl('rp-mon-cpu-axis-start').textContent.includes('不足窗口'));
-  assert.ok(ctx.getEl('rp-mon-cpu-axis-start').textContent.includes(`已采 ${ctx.mod.fmtSpanShort(6000)})`));
+  assert.ok(ctx.getEl('rp-mon-cpu-axis-start').textContent.includes(`已采 ${ctx.mod.fmtSpanShort(data.ts[2] - data.ts[0])})`));
   assert.equal(ctx.getEl('rp-mon-cpu-axis-end').textContent, ctx.mod.fmtTimeHM(data.ts[2]));
 
   // 采满 1h 窗口:起/中/终
@@ -2069,7 +2070,7 @@ test('P2 旧格式(裸数组 / 扁平对象 / 不齐列)仅首次归一化一次
 });
 
 test('P2 入口 ssh:metrics 拒绝已关闭/断开/旧代次会话,同 ID 重连不丢新代首帧', async () => {
-  const { mod: monMod, state } = await createMonitorModule();
+  const { mod: monMod, state, getEl } = await createMonitorModule();
   const ipcHandlers = new Map();
   const barCalls = [];
   let drawerTimers = 0;
@@ -2234,4 +2235,323 @@ test('P2 入口 ssh:metrics 拒绝已关闭/断开/旧代次会话,同 ID 重连
   emit('ssh:metrics', { sessionId: 's-reconn', connectionEpoch: 3, cpuPct: 77, ts: BASE + 18000 });
   assert.equal(state.metrics.has('s-reconn'), false);
   assert.deepEqual([...state.metricHistory.get(rKey).raw3s.cpu], [15, 28, 31]);
+
+  // Issue #5: ssh:latency 在 exec 失败时就地更新/清空现有 metrics.latencyMs，绝不写入假 0% 历史点
+  const s3 = { sessionId: 's-lat', status: 'connected', connectionEpoch: 2, manualDisconnect: false, host: hostOf('h-lat', 'lat-host', '10.0.9.3') };
+  state.sessions.set('s-lat', s3);
+  state.activeId = 's-lat';
+  const latKey = monMod.historyKeyOf('s-lat');
+  const liveMetric = { sessionId: 's-lat', connectionEpoch: 2, supported: true, cpuPct: 21, memPct: 45, rxBps: 512, txBps: 256, latencyMs: 549, ts: BASE };
+  emit('ssh:metrics', liveMetric);
+  assert.equal(state.metricHistory.get(latKey).raw3s.cpu.length, 1);
+
+  emit('ssh:latency', { sessionId: 's-lat', connectionEpoch: 2, latencyMs: 132 });
+  assert.equal(state.metrics.get('s-lat'), liveMetric, 'ssh:latency 必须原地修改既有对象，保持对象身份去重');
+  assert.equal(liveMetric.latencyMs, 132);
+  assert.equal(state.metricHistory.get(latKey).raw3s.cpu.length, 1, '不得因 ssh:latency 追加假 0% 历史点');
+
+  // 延迟过期/降级发 null 时必须诚实清空为 null（不再卡死 549ms）
+  emit('ssh:latency', { sessionId: 's-lat', connectionEpoch: 2, latencyMs: null });
+  assert.equal(liveMetric.latencyMs, null);
+  assert.equal(state.metricHistory.get(latKey).raw3s.cpu.length, 1);
+
+  // 旧代次 ssh:latency 被拒绝
+  emit('ssh:latency', { sessionId: 's-lat', connectionEpoch: 1, latencyMs: 999 });
+  assert.equal(liveMetric.latencyMs, null);
+
+  // Sol Finding #4: 首帧 ssh:metrics 尚未到达前收到 ssh:latency，立即展示延迟且绝不写入假 0% 历史点
+  const sFresh = { sessionId: 's-fresh', status: 'connected', connectionEpoch: 1, manualDisconnect: false, host: hostOf('h-fresh', 'fresh-host', '10.0.9.4') };
+  state.sessions.set('s-fresh', sFresh);
+  state.activeId = 's-fresh';
+  const freshKey = monMod.historyKeyOf('s-fresh');
+  emit('ssh:latency', { sessionId: 's-fresh', connectionEpoch: 1, latencyMs: 185 });
+  assert.equal(state.metrics.get('s-fresh')?.latencyOnly, true);
+  assert.equal(state.metrics.get('s-fresh')?.latencyMs, 185);
+  assert.equal(state.metricHistory.has(freshKey), false, 'latencyOnly 绝不能在 metricHistory 写入假 0% 点');
+  monMod.renderMonitorBar();
+  assert.equal(getEl('mon-lat').textContent, '185ms', '状态栏必须立即可见首帧延迟');
+  assert.equal(getEl('mon-cpu').textContent, '–', '状态栏 CPU 在首帧资源指标到达前保持 –');
+  assert.equal(state.metricHistory.has(freshKey), false, 'renderMonitorBar 绝不能将 latencyOnly 写进历史');
+
+  // latencyOnly 收到 null 清空延迟，随后真正 ssh:metrics 到达时无缝接管并正常入队
+  emit('ssh:latency', { sessionId: 's-fresh', connectionEpoch: 1, latencyMs: null });
+  monMod.renderMonitorBar();
+  assert.equal(getEl('mon-lat').textContent, '–');
+  emit('ssh:metrics', { sessionId: 's-fresh', connectionEpoch: 1, supported: true, cpuPct: 33, memPct: 44, rxBps: 100, txBps: 50, latencyMs: 92, ts: BASE + 3000 });
+  assert.equal(state.metrics.get('s-fresh')?.latencyOnly, undefined);
+  assert.deepEqual([...state.metricHistory.get(freshKey).raw3s.cpu], [33]);
+});
+
+test('Issue #3: L2 网格线对齐 y=6/32/58、Y 轴刻度、拖拽框选缩放、空轨守卫与作用域安全 Esc 重置', async () => {
+  // 1) 静态 HTML 契约：三张 L2 图均含 y=6/32/58 网格线、Y 轴刻度容器、brush 选区与重置按钮
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('id="rp-mon-l2-zoom-reset"'), 'index.html 必须包含重置缩放按钮');
+  for (const key of ['cpu', 'mem', 'net']) {
+    assert.ok(html.includes(`id="rp-mon-${key}-yaxis"`), `缺少 ${key} Y 轴容器`);
+    assert.ok(html.includes(`id="rp-mon-${key}-brush"`), `缺少 ${key} brush 选区`);
+  }
+  assert.equal((html.match(/class="mon-grid-line" x1="0" y1="6" x2="260" y2="6"/g) || []).length, 3);
+  assert.equal((html.match(/class="mon-grid-line" x1="0" y1="32" x2="260" y2="32"/g) || []).length, 3);
+  assert.equal((html.match(/class="mon-grid-line" x1="0" y1="58" x2="260" y2="58"/g) || []).length, 3);
+
+  // 2) 运行时框选缩放、Y 轴读数、HH:mm:ss 轴标、空轨守卫、终端安全 Esc 与多种重置路径
+  const windowListeners = new Map();
+  let activeEl = null;
+  const { mod, state, getEl, bodyEl } = await (async () => {
+    clock.now = BASE;
+    frameQueue.length = 0;
+    const domMap = new Map();
+    const get = (sel) => {
+      const id = sel.startsWith('#') ? sel.slice(1) : sel;
+      if (!domMap.has(id)) {
+        const el = new Element();
+        el.id = id;
+        el.contains = (node) => node === el || ((id === 'rp-monitor' || id === 'ai-panel') && node?.__inMonitor === true);
+        domMap.set(id, el);
+      }
+      return domMap.get(id);
+    };
+    get('ai-panel').classList.remove('hidden');
+    get('ai-panel').dataset.tab = 'monitor';
+    get('ctx-menu').classList.add('hidden');
+    const bEl = new Element();
+    const st = {
+      activeId: 'sess-1', metrics: new Map(), metricHistory: new Map(),
+      settings: { snippets: [] },
+      sessions: new Map([['sess-1', { sessionId: 'sess-1', status: 'connected' }]]),
+      monitorView: 'auto', monitorHostKey: null, monitorSort: 'current-first',
+      monitorQuery: '', monitorManualExpanded: false,
+    };
+    const ovStack = [];
+    const ov = {
+      isOverlayOpen: (id) => ovStack.some((e) => e.id === id),
+      openOverlay: (e) => { ovStack.push(e); return e; },
+      closeOverlay: (id) => { const i = ovStack.findIndex((e) => e.id === id); if (i >= 0) ovStack.splice(i, 1); return i >= 0; },
+    };
+    const m = await loadModule('src/modules/monitor.js', {
+      stubs: {
+        'src/modules/core.js': { $: (s) => get(s), api: async () => {}, state: st, toast: () => {} },
+        'src/modules/overlay-manager.js': ov,
+        'src/shared/icons.js': { icon: () => '<svg></svg>' },
+        'src/shared/host-util.js': hostUtil,
+      },
+      globals: {
+        document: {
+          body: bEl,
+          get activeElement() { return activeEl; },
+          createElement: () => new Element(),
+          querySelector: (s) => get(s),
+        },
+        window: {
+          innerWidth: 1280, innerHeight: 800,
+          addEventListener: (type, fn) => {
+            const arr = windowListeners.get(type) || [];
+            arr.push(fn);
+            windowListeners.set(type, arr);
+          },
+        },
+        setTimeout: (fn) => setTimeout(fn, 0),
+        clearTimeout: (id) => clearTimeout(id),
+        requestAnimationFrame: (fn) => { frameQueue.push(fn); return frameQueue.length; },
+        cancelAnimationFrame: () => {},
+        Date: FakeDate,
+      },
+    });
+    return { mod: m, state: st, getEl: get, overlay: ov, bodyEl: bEl };
+  })();
+  const fireWindow = (type, evt) => {
+    for (const fn of windowListeners.get(type) || []) fn(evt);
+  };
+
+  // 构造 20 个覆盖 1h 窗口的样本（含早期 5MB/s 尖峰与右侧低流量，用于验证可见切片网络标尺）
+  const n = 20;
+  const ts = []; const cpu = []; const mem = []; const rx = []; const tx = [];
+  for (let i = 0; i < n; i++) {
+    ts.push(BASE - WIN_1H + Math.round((i * WIN_1H) / (n - 1)));
+    cpu.push(10 + i * 2);
+    mem.push(30 + i);
+    rx.push(i < 5 ? 5 * 1024 * 1024 : 8 * 1024);
+    tx.push(2 * 1024);
+  }
+  state.sessions.set('sess-1', { sessionId: 'sess-1', status: 'connected', host: hostOf('h-z', 'zoom-host', '10.0.0.9') });
+  state.metrics.set('sess-1', { supported: true, cpuPct: 48, memPct: 49, memUsedMB: 4096, memTotalMB: 8192, diskPct: 40, diskUsedGB: 40, diskTotalGB: 100, rxBps: 8192, txBps: 2048, latencyMs: 12 });
+  state.metricHistory.set(mod.historyKeyOf('sess-1'), hostHist(cpu, mem, rx, tx, ts, { memUsedMB: new Array(n).fill(4096), memTotalMB: 8192 }));
+  mod.renderMonitorDrawer();
+
+  // Y 轴刻度校验
+  assert.equal(getEl('rp-mon-cpu-ytick-top').textContent, '100%');
+  assert.equal(getEl('rp-mon-cpu-ytick-mid').textContent, '50%');
+  assert.equal(getEl('rp-mon-cpu-ytick-bot').textContent, '0%');
+  assert.equal(getEl('rp-mon-net-ytick-top').textContent, '5MB');
+  assert.equal(getEl('rp-mon-net-ytick-mid').textContent, '2.5MB');
+  assert.equal(getEl('rp-mon-net-ytick-bot').textContent, '0');
+  assert.equal(getEl('rp-mon-l2-zoom-reset').classList.contains('hidden'), true);
+
+  // 拖拽 < 6px 不触发缩放
+  const cpuWrap = getEl('rp-mon-cpu-wrap');
+  cpuWrap.getBoundingClientRect = () => ({ left: 100, top: 0, width: 260, height: 64, right: 360, bottom: 64 });
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 1, clientX: 280 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 1, clientX: 284 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 1, clientX: 284 });
+  assert.equal(mod.getL2Zoom('h-z', '1h'), null, '位移 < 6px 不得触发缩放');
+
+  // 拖拽右侧低流量子区间 [280 -> 340]（约 14 分钟），应提交缩放并自适应网络 Y 轴为 10KB
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 2, clientX: 280 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 2, clientX: 340 });
+  flushFrames();
+  assert.equal(getEl('rp-mon-mem-brush').dataset.active, 'true', '拖拽时三张图同步显示选区带');
+  cpuWrap.listeners.get('pointerup')({ pointerId: 2, clientX: 340 });
+  const z = mod.getL2Zoom('h-z', '1h');
+  assert.ok(z && z.endTs > z.startTs, '拖拽 >= 6px 必须提交缩放窗口');
+  assert.equal(getEl('rp-mon-l2-zoom-reset').classList.contains('hidden'), false, '缩放后必须显示重置按钮');
+  assert.ok(getEl('rp-mon-l2-window-meta').textContent.includes('已缩放'));
+  assert.equal(getEl('rp-mon-cpu-pt').getAttribute('visibility'), 'hidden', '缩放态隐藏实时端点圆');
+  assert.equal(getEl('rp-mon-net-ytick-top').textContent, '10KB', '缩放后网络 Y 轴按可见切片重算天花板');
+
+  // Sol Finding #1: 焦点在 xterm / 输入框时，即使指针悬停在图表上或处于 rp-overlay 浮层模式也绝不拦截 Escape
+  cpuWrap.listeners.get('pointerenter')({ clientX: 220 });
+  bodyEl.classList.add('rp-overlay');
+  activeEl = {
+    tagName: 'TEXTAREA',
+    classList: { contains: (c) => c === 'xterm-helper-textarea' },
+    closest: (sel) => (sel.includes('.xterm') ? {} : null),
+  };
+  let prevented = false;
+  fireWindow('keydown', { key: 'Escape', preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+  assert.equal(prevented, false, 'xterm 持焦时即使悬停图表且在 rp-overlay 模式也不得拦截 Escape');
+  assert.ok(mod.getL2Zoom('h-z', '1h'), 'xterm 持焦时 Escape 不得重置缩放');
+  bodyEl.classList.remove('rp-overlay');
+  cpuWrap.listeners.get('pointerleave')();
+
+  // 焦点在监控抽屉内按 Esc 立即重置缩放
+  activeEl = { __inMonitor: true };
+  fireWindow('keydown', { key: 'Escape', preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+  assert.equal(prevented, true, '焦点在监控抽屉内按 Esc 应消费事件并重置缩放');
+  assert.equal(mod.getL2Zoom('h-z', '1h'), null);
+  assert.equal(getEl('rp-mon-l2-zoom-reset').classList.contains('hidden'), true);
+
+  // Sol Finding #6: 在图表边缘按下后未满 6px 即在图外松开，再次移入(buttons=0)不得误触发框选或压制悬停
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 9, clientX: 112 });
+  // 方式 A：图外触发 window pointerup 立即解除 armed
+  fireWindow('pointerup', { type: 'pointerup', pointerId: 9, clientX: 50 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 9, clientX: 200, buttons: 0 });
+  flushFrames();
+  assert.equal(getEl('rp-mon-cpu-brush').dataset.active, 'false', '图外松开后移回不得误触发框选');
+  assert.equal(cpuWrap.dataset.hover, 'true', '解除 armed 后正常悬停不得被压制');
+  // 方式 B：即便遗漏 pointerup，pointermove 检测到 buttons=0 也立即撤销 armed
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 10, clientX: 112 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 10, clientX: 210, buttons: 0 });
+  flushFrames();
+  assert.equal(getEl('rp-mon-cpu-brush').dataset.active, 'false', 'buttons===0 移入时必须立即撤销 armed');
+  assert.equal(mod.getL2Zoom('h-z', '1h'), null);
+
+  // Sol Finding #1 & Re-check #1: modal-open 或 xterm 持焦时，即使正在拖拽框选也不得 preventDefault / stopPropagation 消费 Escape
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 11, clientX: 200 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 11, clientX: 260, buttons: 1 });
+  bodyEl.classList.add('modal-open');
+  let modalEscPrevented = false;
+  fireWindow('keydown', { key: 'Escape', preventDefault: () => { modalEscPrevented = true; }, stopPropagation: () => {} });
+  assert.equal(modalEscPrevented, false, 'modal-open 时不得消费 Escape');
+  bodyEl.classList.remove('modal-open');
+  // 仍在 brushing 期间，xterm 持焦时按 Escape 绝不 preventDefault / stopPropagation
+  activeEl = {
+    tagName: 'TEXTAREA',
+    classList: { contains: (c) => c === 'xterm-helper-textarea' },
+    closest: (sel) => (sel.includes('.xterm') ? {} : null),
+  };
+  let xtermBrushEscPrevented = false;
+  let xtermBrushEscStopped = false;
+  fireWindow('keydown', {
+    key: 'Escape',
+    preventDefault: () => { xtermBrushEscPrevented = true; },
+    stopPropagation: () => { xtermBrushEscStopped = true; },
+  });
+  assert.equal(xtermBrushEscPrevented, false, 'brushing 期间 xterm 持焦绝不 preventDefault Escape');
+  assert.equal(xtermBrushEscStopped, false, 'brushing 期间 xterm 持焦绝不 stopPropagation Escape');
+  activeEl = { __inMonitor: true };
+
+  // 再次缩放（超短 < 10min 窗口应切 HH:mm:ss 轴标），点击当前激活档位 1h 也应重置缩放
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 3, clientX: 300 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 3, clientX: 325 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 3, clientX: 325 });
+  assert.ok(mod.getL2Zoom('h-z', '1h'));
+  assert.match(getEl('rp-mon-cpu-axis-start').textContent, /^\d{2}:\d{2}:\d{2}$/, '缩放跨度 <10 分钟轴标须升精至 HH:mm:ss');
+  mod.setMonitorRange('1h');
+  assert.equal(mod.getL2Zoom('h-z', '1h'), null, '点击当前激活范围钮也必须清除缩放');
+
+  // 双击复位
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 4, clientX: 280 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 4, clientX: 340 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 4, clientX: 340 });
+  assert.ok(mod.getL2Zoom('h-z', '1h'));
+  cpuWrap.listeners.get('dblclick')();
+  assert.equal(mod.getL2Zoom('h-z', '1h'), null, '双击图表必须复位缩放');
+
+  // 空轨守卫：稀疏态拖拽左侧空白虚线区（<2 样本）必须拒绝缩放
+  state.metricHistory.set(mod.historyKeyOf('sess-1'), hostHist([10, 20], [40, 42], [100, 200], [50, 60], [BASE - 6000, BASE - 3000]));
+  mod.renderMonitorDrawer();
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 5, clientX: 115 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 5, clientX: 180 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 5, clientX: 180 });
+  assert.equal(mod.getL2Zoom('h-z', '1h'), null, '框选空轨区(<2 样本)必须静默拒绝，不缩成空白图');
+
+  // Sol Re-check #4: 12h 粗桶视图下，框选跨 2 个已闭合历史桶必须成功提交缩放（不被 t+bucketMs>windowEnd 误拒）
+  const bNow = Math.floor(BASE / 30_000) * 30_000;
+  state.metricHistory.set(mod.historyKeyOf('sess-1'), {
+    memTotalMB: 8192,
+    raw3s: { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] },
+    bucket30s: {
+      cpu: [12, 24, 36, 48],
+      mem: [30, 31, 32, 33],
+      rx: [1000, 2000, 3000, 4000],
+      tx: [500, 600, 700, 800],
+      ts: [bNow - 10 * 3600_000, bNow - 6 * 3600_000, bNow - 2 * 3600_000, bNow - 30_000],
+      memUsedMB: [2000, 2100, 2200, 2300],
+    },
+    bucket5m: { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] },
+  });
+  mod.setMonitorRange('12h');
+  // 框选覆盖前 2 个历史闭合桶（约 2h..6.5h 处）
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 6, clientX: 140 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 6, clientX: 250 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 6, clientX: 250 });
+  const coarseZ = mod.getL2Zoom('h-z', '12h');
+  assert.ok(coarseZ && Number.isFinite(coarseZ.frozenAt), '框选 2 个已闭合历史粗桶必须成功提交并记录 frozenAt');
+  mod.resetMonitorZoom();
+});
+
+test('Issue #5: 已采跨度不随断采墙钟虚增，且 raw3s 滞后 >45s 在 L1/L2（含缩放态）均挂 data-stale="true"', async () => {
+  const ctx = await createMonitorModule();
+  const { mod, state, getEl } = ctx;
+  // 采样停在 BASE - 60_000（跨度仅 12s，但距离当前已滞后 60s）
+  const stoppedTs = [BASE - 72_000, BASE - 66_000, BASE - 60_000];
+  state.sessions.set('sess-1', { sessionId: 'sess-1', status: 'connected', host: hostOf('h-st1', 'stalled-a', '10.0.1.1') });
+  state.metrics.set('sess-1', { supported: true, cpuPct: 12, memPct: 33, memUsedMB: 1024, memTotalMB: 4096, diskPct: 40, diskUsedGB: 40, diskTotalGB: 100, rxBps: 500, txBps: 200, latencyMs: 549 });
+  state.metricHistory.set(mod.historyKeyOf('sess-1'), hostHist([10, 11, 12], [31, 32, 33], [300, 400, 500], [100, 150, 200], stoppedTs));
+
+  // L2 滞后检测（看 raw3s.ts，滞后 60s > 45s）
+  mod.renderMonitorDrawer();
+  assert.equal(getEl('rp-mon-cpu-axis').dataset.stale, 'true', 'L2 滞后 >45s 应标 data-stale="true"');
+  assert.ok(getEl('rp-mon-cpu-axis-start').textContent.includes('已采 12s'), '已采时长应为真实末点减首点 12s，而非 72s');
+
+  // Sol Finding #8: L2 缩放态下同样必须保留 data-stale="true" 告警
+  const cpuWrap = getEl('rp-mon-cpu-wrap');
+  cpuWrap.getBoundingClientRect = () => ({ left: 100, top: 0, width: 260, height: 64, right: 360, bottom: 64 });
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 1, clientX: 340 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 1, clientX: 356 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 1, clientX: 356 });
+  assert.ok(mod.getL2Zoom('h-st1', '1h'), '确认已进入 L2 缩放态');
+  assert.equal(getEl('rp-mon-cpu-axis').dataset.stale, 'true', 'L2 缩放态下 raw3s 滞后告警不得被隐藏');
+  mod.resetMonitorZoom();
+
+  // L1 同样不随墙钟虚增「已采 X」，并对滞后主机标 data-stale="true"，正常主机标 false
+  state.sessions.set('sess-2', { sessionId: 'sess-2', status: 'connected', host: hostOf('h-st2', 'fresh-b', '10.0.1.2') });
+  state.metrics.set('sess-2', { supported: true, cpuPct: 20, memPct: 30, diskPct: 20, rxBps: 100, txBps: 50, latencyMs: 12 });
+  state.metricHistory.set(mod.historyKeyOf('sess-2'), hostHist([18, 20], [28, 30], [80, 100], [40, 50], [BASE - 6000, BASE - 3000]));
+  state.monitorView = 'l1';
+  mod.renderMonitorDrawer();
+  const gridHtml = getEl('rp-mon-grid').innerHTML;
+  assert.ok(gridHtml.includes('data-stale="true"'), 'L1 滞后主机卡轴标应带 data-stale="true"');
+  assert.ok(gridHtml.includes('data-stale="false"'), 'L1 正常主机卡轴标应带 data-stale="false"');
+  assert.ok(gridHtml.includes('已采 12s'), 'L1 断采主机已采时长停在 12s 不继续增长');
 });
