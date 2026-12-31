@@ -206,7 +206,7 @@ body.rp-overlay #ai-panel.hidden > .rp-pages { transform: none; opacity: 1; }
   flex: 1; min-width: 0; font-size: var(--fs-sm); font-weight: 500; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.ai-drawer-row.active .ai-drawer-row-title { color: var(--accent); font-weight: 600; }
+.ai-drawer-row.active .ai-drawer-row-title { color: var(--accent-text); font-weight: 600; }
 .ai-drawer-host-tag {
   flex: none; max-width: 112px; display: inline-flex; align-items: center; gap: 4px;
   padding: 1px 5px; border-radius: var(--radius-xs);

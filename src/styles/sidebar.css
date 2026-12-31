@@ -240,7 +240,7 @@ body.resizing #sidebar .side-panel > .side-body {
   background: var(--surface-hover); color: var(--text);
   transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), opacity var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
-.host-group-chip.active { background: var(--row-active); color: var(--accent); font-weight: 600; }
+.host-group-chip.active { background: var(--row-active); color: var(--accent-text); font-weight: 600; }
 .host-group-chip .chip-cnt { font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
 /* 零计数分组保留但降透明度：用户仍能看到空分组的位置 */
 .host-group-chip.zero { opacity: .55; }

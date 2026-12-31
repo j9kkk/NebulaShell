@@ -35,4 +35,5 @@ body.platform-nonmacos .rp-tab[aria-selected="true"] { font-weight: 500; }
 body.platform-nonmacos .ai-subbar-toggle { font-weight: 500; }
 body.platform-nonmacos .ai-drawer-group-title { font-size: var(--fs-xs); font-weight: 500; }
 body.platform-nonmacos .ai-drawer-row.active .ai-drawer-row-title { font-weight: 500; }
+body.platform-nonmacos :is(#ctx-menu, #ctx-sub) .ctx-item[aria-checked="true"] .ctx-label { font-weight: 500; }
 

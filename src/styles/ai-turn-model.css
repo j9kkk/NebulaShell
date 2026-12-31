@@ -217,7 +217,7 @@
 .ai-confirm-host-opt:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-confirm-host-opt.active {
   background: var(--active-bg);
-  color: var(--accent-text, var(--accent));
+  color: var(--accent-text);
   font-weight: 600;
 }
 .ai-confirm-host-dot {

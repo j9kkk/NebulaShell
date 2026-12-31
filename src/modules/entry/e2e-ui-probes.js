@@ -276,7 +276,7 @@ export function createUiProbes() {
         const secondary = { tabbar: box($('#tabbar')), sidebar: box($('#sidebar')), aiHeader: box($('.ai-header')), statusbar: box($('#statusbar')) };
         return {
           bar: self,
-          railHosts: box($('#rail-hosts')), railAi: box($('#rail-ai')),
+          railHosts: box($('#rail-hosts')), railAi: box($('#rail-ai')), railMonitor: box($('#rail-monitor')),
           brand: box(bar.querySelector('.tb-brand')), traffic: box(bar.querySelector('.tb-traffic')),
           menubar: box($('#menubar')), winControls: box($('#win-controls')),
           dragRegions: [...document.querySelectorAll('[data-tauri-drag-region]')].map((el) => ({
