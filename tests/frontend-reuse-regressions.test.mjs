@@ -146,9 +146,11 @@ test('01: monitor/store.js 保留导出与无会话无代次兼容分支，ipc-l
       'src/modules/monitor.js': {
         currentMonitorHost: () => null, openMonitorHost: noop, openMonitorOverview: noop,
         recordSessionMetrics: (id, m) => recorded.push([id, m]),
+        refreshMonitorDiskUsage: noop, refreshMonitorPorts: noop,
         renderMonitorBar: noop, renderMonitorDrawer: noop, resetMonitorZoom: noop, sessionIdForHost: () => null,
+        setMonitorPortsProto: noop, setMonitorPortsQuery: noop,
         setMonitorQuery: noop, setMonitorRange: noop, setMonitorSort: noop,
-        toggleMonitorManualGroup: noop, toggleMonitorSwitcher: noop,
+        toggleMonitorManualGroup: noop, toggleMonitorPorts: noop, toggleMonitorSwitcher: noop,
       },
       'src/modules/sftp.js': { focusedFilePane: () => null, routeProgress: noop, selectAllEntries: noop, syncFilePanesForSession: noop },
       'src/modules/right-panel.js': { rightTabShown: () => false, toggleRightTab: noop },

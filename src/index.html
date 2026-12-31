@@ -603,12 +603,15 @@
                 </section>
 
                 <!-- 磁盘卡片 -->
-                <section class="rp-mon-card rp-mon-card-compact">
+                <section id="rp-mon-disk-card" class="rp-mon-card rp-mon-card-compact">
                   <div class="rp-mon-card-head">
                     <span class="rp-mon-card-title">根分区磁盘</span>
                     <span class="rp-mon-card-val-wrap">
                       <span id="rp-mon-disk-val" class="rp-mon-card-val">–</span>
                       <span id="rp-mon-disk-det" class="rp-mon-card-det"></span>
+                      <button id="rp-mon-disk-refresh" class="rp-mon-card-icon-btn" type="button" data-mon="refresh-disk" title="重新扫描 / 一级目录占比" aria-label="重新扫描根分区目录占比">
+                        <span class="mi" data-icon="refresh" aria-hidden="true"></span>
+                      </button>
                     </span>
                   </div>
                   <div class="rp-mon-bar-track" aria-hidden="true">
@@ -618,6 +621,7 @@
                     <span>可用 <strong id="rp-mon-disk-avail">–</strong></span>
                     <span>挂载 <strong>/</strong></span>
                   </div>
+                  <div id="rp-mon-disk-pie-box" class="rp-mon-disk-pie-box hidden"></div>
                 </section>
 
                 <!-- 网络流量卡片 -->
@@ -672,6 +676,41 @@
                   </div>
                 </section>
               </div>
+
+              <!-- 监听端口与进程卡片（独立于资源指标卡，metrics.supported=false 时仍可独立采集展示） -->
+              <section id="rp-mon-ports-card" class="rp-mon-card rp-mon-ports-card hidden" data-collapsed="false" aria-label="监听端口">
+                  <div class="rp-mon-card-head">
+                    <span class="rp-mon-ports-title-wrap">
+                      <span class="rp-mon-card-title">监听端口</span>
+                      <span id="rp-mon-ports-count" class="rp-mon-ports-count">–</span>
+                    </span>
+                    <span class="rp-mon-card-actions">
+                      <button id="rp-mon-ports-refresh" class="rp-mon-card-icon-btn" type="button" data-mon="refresh-ports" title="刷新监听端口" aria-label="刷新监听端口">
+                        <span class="mi" data-icon="refresh" aria-hidden="true"></span>
+                      </button>
+                      <button id="rp-mon-ports-toggle" class="rp-mon-card-icon-btn" type="button" data-mon="toggle-ports" aria-expanded="true" title="折叠或展开监听端口列表" aria-label="折叠或展开监听端口列表">
+                        <span class="chev mi" data-icon="chevronDown" aria-hidden="true"></span>
+                      </button>
+                    </span>
+                  </div>
+                  <div id="rp-mon-ports-body" class="rp-mon-ports-body">
+                    <div class="rp-mon-ports-toolbar">
+                      <div class="rp-mon-ports-protos" role="group" aria-label="协议筛选">
+                        <button class="rp-mon-ports-proto-btn" type="button" data-ports-proto="all" aria-pressed="true">全部</button>
+                        <button class="rp-mon-ports-proto-btn" type="button" data-ports-proto="tcp" aria-pressed="false">TCP</button>
+                        <button class="rp-mon-ports-proto-btn" type="button" data-ports-proto="udp" aria-pressed="false">UDP</button>
+                      </div>
+                      <div class="rp-mon-ports-search-wrap">
+                        <input id="rp-mon-ports-search" class="rp-mon-ports-search" type="text" placeholder="端口 / 进程 / 地址…" aria-label="筛选监听端口" autocomplete="off" spellcheck="false" />
+                        <button id="rp-mon-ports-search-clear" class="rp-mon-ports-search-clear hidden" type="button" aria-label="清除端口筛选">
+                          <span class="mi" data-icon="x" aria-hidden="true"></span>
+                        </button>
+                      </div>
+                    </div>
+                    <div id="rp-mon-ports-list" class="rp-mon-ports-list"></div>
+                    <div id="rp-mon-ports-foot" class="rp-mon-ports-foot hidden"></div>
+                  </div>
+                </section>
             </div>
           </div>
         </div>

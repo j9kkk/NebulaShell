@@ -1073,14 +1073,13 @@ test('#3 X 轴:单点只显当前时刻,不足窗口标「已采」,采满窗口
   assert.equal(ctx.getEl('rp-mon-cpu-axis-start').textContent, '');
   assert.equal(ctx.getEl('rp-mon-cpu-axis-end').textContent, ctx.mod.fmtTimeHMS(data.ts[0]));
 
-  // 3 点 [BASE-6000, BASE-4500, BASE-3000] 真实已采跨度 3s:不足 1h 窗口 → two + 左槽写明真实已采时长
+  // 3 点 [BASE-6000, BASE-4500, BASE-3000] 真实已采跨度 3s:起步底窗(60s) → two + 左槽写明真实已采时长 + 秒级精度
   ctx = await createMonitorModule();
   data = seedChartHost(ctx, { n: 3, win: 6000 });
   ctx.mod.renderMonitorDrawer();
   assert.equal(ctx.getEl('rp-mon-cpu-axis').dataset.axis, 'two');
-  assert.ok(ctx.getEl('rp-mon-cpu-axis-start').textContent.includes('不足窗口'));
-  assert.ok(ctx.getEl('rp-mon-cpu-axis-start').textContent.includes(`已采 ${ctx.mod.fmtSpanShort(data.ts[2] - data.ts[0])})`));
-  assert.equal(ctx.getEl('rp-mon-cpu-axis-end').textContent, ctx.mod.fmtTimeHM(data.ts[2]));
+  assert.ok(ctx.getEl('rp-mon-cpu-axis-start').textContent.includes(`已采 ${ctx.mod.fmtSpanShort(data.ts[2] - data.ts[0])}`));
+  assert.equal(ctx.getEl('rp-mon-cpu-axis-end').textContent, ctx.mod.fmtTimeHMS(data.ts[2]));
 
   // 采满 1h 窗口:起/中/终
   ctx = await createMonitorModule();
@@ -1546,11 +1545,11 @@ test('#3 R1 L2 范围条:空态隐藏,进 L2 恢复并给出粒度/跨度文案'
   assert.ok(getEl('rp-mon-l2-window-meta').textContent.includes('3s 采样'), 'L2 范围条要写采样粒度');
   assert.ok(getEl('rp-mon-l2-window-meta').textContent.includes('实时窗口'), '采满 1h 窗口');
 
-  // 稀疏 → 文案如实说明右对齐
+  // 冷启动自适应 → 文案给出实际已采进度与目标档位
   const ctx2 = await createMonitorModule();
   seedChartHost(ctx2, { n: 3, win: 6000 });
   ctx2.mod.renderMonitorDrawer();
-  assert.ok(ctx2.getEl('rp-mon-l2-window-meta').textContent.includes('不足窗口真实右对齐'));
+  assert.ok(ctx2.getEl('rp-mon-l2-window-meta').textContent.includes('已采 3s/1h'));
 });
 
 test('#3 R1 L1 Row4:磁盘 / + 百分比(预警变色) + host:port 合成一行', async () => {
@@ -2511,10 +2510,10 @@ test('Issue #3: L2 网格线对齐 y=6/32/58、Y 轴刻度、拖拽框选缩放�
     bucket5m: { cpu: [], mem: [], rx: [], tx: [], ts: [], memUsedMB: [] },
   });
   mod.setMonitorRange('12h');
-  // 框选覆盖前 2 个历史闭合桶（约 2h..6.5h 处）
-  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 6, clientX: 140 });
-  cpuWrap.listeners.get('pointermove')({ pointerId: 6, clientX: 250 });
-  cpuWrap.listeners.get('pointerup')({ pointerId: 6, clientX: 250 });
+  // 自适应窗口下 10h 前位于左端(x≈108)、6h 前位于 40%(x≈206)，框选 105..225 覆盖前 2 个历史闭合桶
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 6, clientX: 105 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 6, clientX: 225 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 6, clientX: 225 });
   const coarseZ = mod.getL2Zoom('h-z', '12h');
   assert.ok(coarseZ && Number.isFinite(coarseZ.frozenAt), '框选 2 个已闭合历史粗桶必须成功提交并记录 frozenAt');
   mod.resetMonitorZoom();
@@ -2534,12 +2533,12 @@ test('Issue #5: 已采跨度不随断采墙钟虚增，且 raw3s 滞后 >45s 在
   assert.equal(getEl('rp-mon-cpu-axis').dataset.stale, 'true', 'L2 滞后 >45s 应标 data-stale="true"');
   assert.ok(getEl('rp-mon-cpu-axis-start').textContent.includes('已采 12s'), '已采时长应为真实末点减首点 12s，而非 72s');
 
-  // Sol Finding #8: L2 缩放态下同样必须保留 data-stale="true" 告警
+  // Sol Finding #8: L2 缩放态下同样必须保留 data-stale="true" 告警（自适应 72s 窗下 3 样本位于左端 x=108..148）
   const cpuWrap = getEl('rp-mon-cpu-wrap');
   cpuWrap.getBoundingClientRect = () => ({ left: 100, top: 0, width: 260, height: 64, right: 360, bottom: 64 });
-  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 1, clientX: 340 });
-  cpuWrap.listeners.get('pointermove')({ pointerId: 1, clientX: 356 });
-  cpuWrap.listeners.get('pointerup')({ pointerId: 1, clientX: 356 });
+  cpuWrap.listeners.get('pointerdown')({ button: 0, pointerId: 1, clientX: 106 });
+  cpuWrap.listeners.get('pointermove')({ pointerId: 1, clientX: 156 });
+  cpuWrap.listeners.get('pointerup')({ pointerId: 1, clientX: 156 });
   assert.ok(mod.getL2Zoom('h-st1', '1h'), '确认已进入 L2 缩放态');
   assert.equal(getEl('rp-mon-cpu-axis').dataset.stale, 'true', 'L2 缩放态下 raw3s 滞后告警不得被隐藏');
   mod.resetMonitorZoom();

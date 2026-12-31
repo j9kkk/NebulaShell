@@ -254,6 +254,13 @@
   --seg-thumb-shadow: var(--shadow-xs);              /* 分段器滑动胶囊轻抬升阴影 */
   --chart-crosshair: color-mix(in srgb, var(--text) 28%, transparent);     /* 监控折线图悬停垂直引导线 */
   --chart-hover-ring: color-mix(in srgb, var(--bg2) 85%, transparent);     /* 监控折线图悬停圆点隔离环 */
+  --chart-slice-1: var(--accent);                                          /* 监控环形图切片 1 */
+  --chart-slice-2: var(--mem-color);                                       /* 监控环形图切片 2 */
+  --chart-slice-3: var(--net-tx-color);                                    /* 监控环形图切片 3 */
+  --chart-slice-4: var(--warn);                                            /* 监控环形图切片 4 */
+  --chart-slice-5: var(--net-rx-color);                                    /* 监控环形图切片 5 */
+  --chart-slice-6: #f472b6;                                                /* 监控环形图切片 6 */
+  --chart-slice-other: #7e8da3;                                            /* 监控环形图其他/未统计切片 */
 }
 
 [data-theme="light"] {
@@ -385,5 +392,12 @@
   --seg-thumb-shadow: var(--shadow-xs);
   --chart-crosshair: color-mix(in srgb, var(--text) 26%, transparent);
   --chart-hover-ring: var(--bg2);
+  --chart-slice-1: var(--accent);
+  --chart-slice-2: var(--mem-color);
+  --chart-slice-3: var(--net-tx-color);
+  --chart-slice-4: var(--warn);
+  --chart-slice-5: var(--net-rx-color);
+  --chart-slice-6: #c02678;
+  --chart-slice-other: #64748b;
 }
 

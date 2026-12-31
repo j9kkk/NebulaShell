@@ -227,11 +227,13 @@ const MODAL_SURFACES = [
   '--modal-input-bg',
 ];
 const resolveRaw = (t, name) => {
-  const raw = t[name];
-  if (!raw) return null;
-  const m = /^var\(\s*(--[\w-]+)\s*\)$/.exec(raw.trim());
-  if (m && t[m[1]]) return t[m[1]];
-  return raw;
+  let cur = t[name];
+  for (let depth = 0; depth < 6 && cur; depth++) {
+    const m = /^var\(\s*(--[\w-]+)\s*\)$/.exec(cur.trim());
+    if (!m || !t[m[1]]) break;
+    cur = t[m[1]];
+  }
+  return cur || null;
 };
 const find = (t, name) => parseColor(resolveRaw(t, name));
 const findRgba = (t, name) => parseRgba(resolveRaw(t, name));
@@ -355,9 +357,13 @@ for (const theme of ['dark', 'light']) {
     step(`${n.padEnd(16)} on 15% tint/row-active`, fg, mixTint(fg, rowActiveRgb, 0.15), 4.5);
   }
   // 非文本图形/进度/强描边(WCAG 1.4.11 ≥ 3.0:1)
-  for (const n of ['--scope-sys', '--scope-hist', '--scope-draft', '--reasoning-color']) {
-    step(`${n.padEnd(17)} on --panel`, find(t, n), panelRgb, 3.0);
-    step(`${n.padEnd(17)} on --bg2`, find(t, n), bg2Rgb, 3.0);
+  for (const n of [
+    '--scope-sys', '--scope-hist', '--scope-draft', '--reasoning-color',
+    '--chart-slice-1', '--chart-slice-2', '--chart-slice-3', '--chart-slice-4',
+    '--chart-slice-5', '--chart-slice-6', '--chart-slice-other',
+  ]) {
+    step(`${n.padEnd(19)} on --panel`, find(t, n), panelRgb, 3.0);
+    step(`${n.padEnd(19)} on --bg2`, find(t, n), bg2Rgb, 3.0);
   }
   step(`${'--border-strong'.padEnd(15)} on --field`, find(t, '--border-strong'), find(t, '--field'), 3.0);
   if (theme === 'light') {
@@ -380,4 +386,4 @@ for (const theme of ['dark', 'light']) {
 }
 
 console.log(`\n${bad ? `✗ ${bad} 项未达标` : '✓ 全部达标'}`);
-process.exit(bad ? 1 : 0);
+process.exitCode = bad ? 1 : 0;

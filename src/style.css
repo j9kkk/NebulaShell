@@ -12,6 +12,7 @@
 @import './styles/right-panel.css';
 @import './styles/right-panel-monitor.css';
 @import './styles/right-panel-charts.css';
+@import './styles/right-panel-monitor-extra.css';
 @import './styles/ai.css';
 @import './styles/ai-chat.css';
 @import './styles/ai-tools.css';

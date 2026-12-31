@@ -8,7 +8,7 @@ import { referenceMetricsForHost } from '../ai-reference.js';
 import { routeToolOutput } from '../ai-agent-ui.js';
 import { redrawTargetMenu, refreshAgentHostBar } from '../ai-agent-run.js';
 import { clearThreadLinks, handleLinkSessionStatus, setLinkLatency, setLinksChangeHandler } from '../ai-links.js';
-import { currentMonitorHost, openMonitorHost, openMonitorOverview, recordSessionMetrics, renderMonitorBar, renderMonitorDrawer, resetMonitorZoom, sessionIdForHost, setMonitorQuery, setMonitorRange, setMonitorSort, toggleMonitorManualGroup, toggleMonitorSwitcher } from '../monitor.js';
+import { currentMonitorHost, openMonitorHost, openMonitorOverview, recordSessionMetrics, refreshMonitorDiskUsage, refreshMonitorPorts, renderMonitorBar, renderMonitorDrawer, resetMonitorZoom, sessionIdForHost, setMonitorPortsProto, setMonitorPortsQuery, setMonitorQuery, setMonitorRange, setMonitorSort, toggleMonitorManualGroup, toggleMonitorPorts, toggleMonitorSwitcher } from '../monitor.js';
 import { focusedFilePane, routeProgress, selectAllEntries, syncFilePanesForSession } from '../sftp.js';
 import { rightTabShown, toggleRightTab } from '../right-panel.js';
 import { appShortcutOf, digitOf, matchAction } from '../keymap.js';
@@ -291,6 +291,8 @@ function scheduleMonitorRefresh() {
     // 时间范围分段器:改全局 state.monitorRange,setMonitorRange 内部重绘 L1+L2
     const rangeBtn = event.target?.closest?.('[data-mon-range]');
     if (rangeBtn) { setMonitorRange(rangeBtn.dataset.monRange); return; }
+    const protoBtn = event.target?.closest?.('[data-ports-proto]');
+    if (protoBtn) { setMonitorPortsProto(protoBtn.dataset.portsProto); return; }
     const action = event.target?.closest?.('[data-mon]');
     if (!action || !monPage.contains(action)) return;
     const hostKey = action.dataset.host || '';
@@ -315,6 +317,22 @@ function scheduleMonitorRefresh() {
       case 'toggle-manual':
         toggleMonitorManualGroup();
         break;
+      case 'refresh-disk':
+        refreshMonitorDiskUsage();
+        break;
+      case 'refresh-ports':
+        refreshMonitorPorts();
+        break;
+      case 'toggle-ports':
+        toggleMonitorPorts();
+        break;
+      case 'copy-port': {
+        const val = String(action.dataset.copy || '').trim();
+        if (val) {
+          copyText(val).then((ok) => toast(ok ? `已复制 ${val}` : '复制失败', ok ? 'ok' : 'error'));
+        }
+        break;
+      }
       default:
         break;
     }
@@ -332,6 +350,12 @@ function scheduleMonitorRefresh() {
   $('#rp-mon-search-clear')?.addEventListener('click', () => {
     setMonitorQuery('');
     $('#rp-mon-search')?.focus();
+  });
+  // L2 监听端口筛选
+  $('#rp-mon-ports-search')?.addEventListener('input', (event) => setMonitorPortsQuery(event.target.value));
+  $('#rp-mon-ports-search-clear')?.addEventListener('click', () => {
+    setMonitorPortsQuery('');
+    $('#rp-mon-ports-search')?.focus();
   });
   // 快切菜单的点外关闭与 Esc 统一交给全局 overlay-manager(单一弹层栈);
   // 窄屏 body.rp-overlay 下 Esc 先收菜单、再收监控抽屉。

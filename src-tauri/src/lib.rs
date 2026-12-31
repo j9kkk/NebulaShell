@@ -996,7 +996,7 @@ impl AppState {
                     fallback_state.use_win_probe,
                 );
                 let probe_cmd = if fallback_state.use_win_probe {
-                    monitor::WIN_PROBE
+                    monitor::win_probe_cmd()
                 } else {
                     monitor::PROBE
                 };
@@ -1062,11 +1062,11 @@ impl AppState {
                     );
                     let win_res = match session_epoch {
                         Some(epoch) => {
-                            ssh.exec_timeout_for_epoch(&sid, epoch, monitor::WIN_PROBE, win_timeout)
+                            ssh.exec_timeout_for_epoch(&sid, epoch, monitor::win_probe_cmd(), win_timeout)
                                 .await
                         }
                         None => {
-                            ssh.exec_timeout(&sid, monitor::WIN_PROBE, win_timeout)
+                            ssh.exec_timeout(&sid, monitor::win_probe_cmd(), win_timeout)
                                 .await
                         }
                     };
@@ -1169,6 +1169,7 @@ impl AppState {
         if let Some(h) = self.monitors.lock().unwrap().remove(session_id) {
             h.abort();
         }
+        crate::monitor::clear_session_cache(&self.ssh, session_id);
     }
 }
 

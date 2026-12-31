@@ -283,6 +283,26 @@ impl SshService {
         .map(|(code, output, _, _)| (code, output))
     }
 
+    /// 绑定连接 `epoch` 且带输出上限与超时的 exec：用于按需监控扩展探针（磁盘占比/监听端口），
+    /// 同时防跨代串台与海量输出撑爆内存/IPC。
+    pub async fn exec_limited_timeout_for_epoch(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<(i64, String, bool, usize), String> {
+        self.exec_limited_inner(
+            session_id,
+            Some(expected_epoch),
+            command,
+            max_bytes,
+            Some(tokio::time::Instant::now() + timeout),
+        )
+        .await
+    }
+
     /// Keep at most max_bytes of output while draining the entire channel. Returns
     /// (exit code, UTF-8 prefix, truncated, original byte count), including stderr.
     pub async fn exec_limited(

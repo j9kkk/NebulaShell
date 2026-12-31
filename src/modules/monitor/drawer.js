@@ -6,9 +6,13 @@ import { MONITOR_RANGES, aggregateMonitoredHosts, isLiveHost, monitorDotHosts, r
 import { clearChartHover, clearL2Zoom, clearMonitorHover, hasActiveMonitorHover } from './charts.js';
 import { renderL1 } from './cards.js';
 import { closeSwitcher, renderL2, bindMonitorRedraw } from './l2.js';
+import { bindDiskPieApi, resetDiskPieView, syncDiskPieForHost } from './disk-pie.js';
+import { bindPortsApi, setPortsProtoFilter, setPortsQuery, stopPortsPolling, syncPortsForHost, togglePortsCollapsed } from './ports.js';
 
 // 快切菜单开合要整屏重绘抽屉(l2 单向依赖抽屉会造成环 -> 初始化注入重绘回调)。
 bindMonitorRedraw(renderMonitorDrawer);
+bindDiskPieApi(api);
+bindPortsApi(api);
 
 const RING_CIRC = 47.12; // 2 * Math.PI * 7.5
 // 非零占比的最小可见弧(%):3% 的真实弧长在 15px 环上不到 1.5px,读起来像噪点而不是仪表。
@@ -184,6 +188,8 @@ export function renderMonitorDrawer() {
     // 顶栏全局告警红点在抽屉收起 / 停在 AI 页签时仍可见:用轻量会话状态同步,
     // 不重建 #rp-monitor 的任何 DOM/SVG。
     renderMonitorDot(monitorDotHosts());
+    stopPortsPolling();
+    resetDiskPieView();
     // 隐藏态期间没有 pointerleave:残留或挂起的悬停态必须就地清场,
     // 否则切回监控页签时旧准星/浮层会复活;常态无悬停时零 DOM 写入。
     if (hasActiveMonitorHover()) clearMonitorHover();
@@ -194,10 +200,10 @@ export function renderMonitorDrawer() {
   const hosts = aggregateMonitoredHosts();
   renderMonitorDot(hosts);
   const view = resolveMonitorView(hosts);
-  // 离开 L2(空态 / 回到 L1 总览)时折线图不再可见:悬停浮层、缩放窗口与指针坐标一起清掉,
+  // 离开 L2(空态 / 回到 L1 总览)时折线图不再可见:悬停浮层、缩放窗口与端口轮询一起清掉,
   // 否则下次进 L2 会带着上一次的 clientX 重新吸附。
-  if (view.mode === 'empty') { clearL2Zoom(); clearChartHover(); renderMonitorEmpty(); return; }
-  if (view.mode === 'l1') { clearL2Zoom(); clearChartHover(); renderL1(hosts); return; }
+  if (view.mode === 'empty') { clearL2Zoom(); clearChartHover(); stopPortsPolling(); resetDiskPieView(); renderMonitorEmpty(); return; }
+  if (view.mode === 'l1') { clearL2Zoom(); clearChartHover(); stopPortsPolling(); resetDiskPieView(); renderL1(hosts); return; }
   renderL2(hosts, view.host);
 }
 
@@ -212,6 +218,7 @@ export function renderMonitorEmpty() {
   $('#rp-diag-card')?.classList?.add('hidden');
   $('#rp-mon-unsupported')?.classList?.add('hidden');
   $('#rp-mon-cards')?.classList?.add('hidden');
+  $('#rp-mon-ports-card')?.classList?.add('hidden');
   $('#rp-mon-empty')?.classList?.remove('hidden');
   const dot = $('#rp-mon-status-dot');
   if (dot) dot.className = 'dot idle';
@@ -299,6 +306,20 @@ export function toggleMonitorManualGroup() {
   state.monitorManualExpanded = !state.monitorManualExpanded;
   renderMonitorDrawer();
 }
+
+export function refreshMonitorDiskUsage() {
+  const host = currentMonitorHost();
+  if (host) syncDiskPieForHost(host, { force: true });
+}
+
+export function refreshMonitorPorts() {
+  const host = currentMonitorHost();
+  if (host) syncPortsForHost(host, { force: true });
+}
+
+export function toggleMonitorPorts() { togglePortsCollapsed(); }
+export function setMonitorPortsProto(proto) { setPortsProtoFilter(proto); }
+export function setMonitorPortsQuery(query) { setPortsQuery(query); }
 
 /// 某台主机用哪个会话执行「切到终端 / 重连 / AI 诊断」:代表会话优先,
 /// 已连接的那条优先(representative 已经是这个语义)。hostKey 省略时取

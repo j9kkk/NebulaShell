@@ -353,6 +353,7 @@ test('monitor/cards.js: 切换手动断开折展态原地更新且 0 次 fold.of
         latestRawSampleTs: () => null,
         refreshActiveL1Hover: () => false,
         registerL1HoverSnapshot: () => {},
+        visibleMaxOfSeries: () => 100,
       },
       'src/modules/monitor/l2.js': {
         closeSwitcher: () => {},
@@ -637,8 +638,8 @@ test('Issue #4 L1 跨主机同步悬停: 同时间轴准星联动、20s 跨间�
   const netCardC = grid.querySelector('.mon-mini-card[data-l1-chart="h-c:net"]');
   const netWrapC = netCardC.querySelector('.mon-mini-chart-wrap');
 
-  // 计算 now - 30_000 在 1h 窗口内的横坐标
-  const uEarly = (3_600_000 - 30_000) / 3_600_000;
+  // 计算 now - 30_000 在 60s 冷启动自适应共享窗口内的横坐标
+  const uEarly = (60_000 - 30_000) / 60_000;
   const xEarly = 2 + uEarly * (120 - 4);
   const moveEvt = new window.Event('pointermove', { bubbles: true });
   Object.defineProperty(moveEvt, 'clientX', { value: xEarly });
@@ -688,7 +689,7 @@ test('Issue #4 L1 跨主机同步悬停: 同时间轴准星联动、20s 跨间�
   assert.equal(netCardC.querySelector('[data-mon-slot="empty"]').hidden, true);
   assert.equal(netCardC.querySelector('[data-mon-slot="val"]').hidden, false);
   assert.equal(netCardC.querySelector('[data-mon-slot="rx"]').textContent, '3KB/s');
-  assert.equal(document.getElementById('rp-mon-l1-window-meta').textContent, '3s 采样 · 实时窗口');
+  assert.match(document.getElementById('rp-mon-l1-window-meta').textContent, /^3s 采样 · 已采 \d+s\/1h$/);
 });
 
 test('F-002 监控焦点同步: 抽屉关闭/切走对称下发 drawerOpen=false, IPC 失败允许重试且保证最终态送达', async () => {

@@ -130,6 +130,7 @@ test('charts-series: 坐标投影、浮层文案/HTML 与双向钳制布局', ()
 
   const ts = new Date(2026, 0, 1, 9, 5, 7).getTime();
   assert.equal(formatL1HoverText('cpu', { v: 42.34, ts }, null), '09:05 · 42.3%');
+  assert.equal(formatL1HoverText('cpu', { v: 42.34, ts }, null, 120_000), '09:05:07 · 42.3%');
   assert.equal(formatL1HoverText('net', { v: 2048, ts }, { v: 1024, ts }), '09:05 · ↓2KB/s ↑1KB/s');
 
   const l1Right = computeL1TooltipPos(10, L1_NET_W, L1_H, 80);

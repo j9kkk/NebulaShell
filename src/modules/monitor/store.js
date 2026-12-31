@@ -311,10 +311,28 @@ export function recordSessionMetrics(sessionId, m) {
     tx: m.txBps == null ? 0 : m.txBps,
     memUsedMB: Number.isFinite(m.memUsedMB) ? m.memUsedMB : null,
   };
+  // 独立保留本主机最早有效采样时刻：防止滚动窗口最旧点滑出后冷启动自适应误把热曲线塌缩回 60s；
+  // 兼容已有历史首次补写场景：先取现有 raw3s 首点，再与本次 sample.ts 取更早者。
+  const existingRawFirst = Array.isArray(host.raw3s?.ts)
+    ? host.raw3s.ts.find((t) => Number.isFinite(t))
+    : undefined;
+  const candidateFirst = Number.isFinite(existingRawFirst) && existingRawFirst < sample.ts
+    ? existingRawFirst
+    : sample.ts;
+  if (!Number.isFinite(host.firstSampleTs) || candidateFirst < host.firstSampleTs) {
+    host.firstSampleTs = candidateFirst;
+  }
   for (const spec of Object.values(MONITOR_RANGES)) appendToSeries(host[spec.bucketKey], sample, spec);
   if (existing !== host) state.metricHistory.set(key, host);
   // 返回值仍是「3s 直采这一条时序」:状态栏 spark 与既有调用方只读 cpu 队列
   return host.raw3s;
+}
+
+const hostHistoryDropListeners = new Set();
+
+/// 注册主机历史清理回调（单向依赖：drawer 在初始化时挂接磁盘/端口缓存回收，避免 store 反向 import）。
+export function onHostHistoryDropped(fn) {
+  if (typeof fn === 'function') hostHistoryDropListeners.add(fn);
 }
 
 /// 会话销毁时清掉曲线与去重条目:同一主机还有别的会话(多标签 / 重连中的新会话)
@@ -326,7 +344,12 @@ export function dropSessionMetrics(sessionId) {
   if (!key) return;
   const shared = [...(state.sessions?.values?.() || [])]
     .some((s) => s && s.sessionId !== sessionId && historyKeyOf(s.sessionId) === key);
-  if (!shared) state.metricHistory.delete(key);
+  if (!shared) {
+    state.metricHistory.delete(key);
+    for (const fn of hostHistoryDropListeners) {
+      try { fn(key); } catch { /* ignore */ }
+    }
+  }
 }
 
 /// 轻量页签红点摘要:只从会话状态按主机取代表会话的 status/manualDisconnect,

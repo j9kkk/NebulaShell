@@ -228,7 +228,7 @@ function renderWrapMatched(wrap, snap, pt, txPt, wrapW, wrapH, { showTooltip, sy
   if (tt) {
     if (showTooltip) {
       cancelTooltipReset(tt);
-      tt.textContent = formatL1HoverText(snap.metricKey, pt, txPt);
+      tt.textContent = formatL1HoverText(snap.metricKey, pt, txPt, snap.windowMs);
       tt.setAttribute('aria-hidden', 'false');
       const pos = computeL1TooltipPos(px, wrapW, wrapH, tt.offsetWidth);
       tt.style.left = `${pos.left.toFixed(1)}px`;

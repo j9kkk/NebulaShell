@@ -6,13 +6,16 @@ import { bindSmoothDetails, cancelExitTransition, runExitTransition, syncSegment
 import { closeOverlay, isOverlayOpen, openOverlay } from '../overlay-manager.js';
 import { escapeHtml as esc } from '../../shared/host-util.js';
 import { fmtBytes, fmtDiskPair, fmtDrawerPct, fmtLat, fmtMemPair, fmtSpanShort, fmtTimeHM, fmtTimeHMS, maxOfSeriesValues, trim1 } from './format.js';
-import { currentMonitorRange, monitorRangeSpec, seriesForRange, windowMetaText } from './store.js';
+import { currentMonitorRange, monitorRangeSpec, seriesForRange } from './store.js';
+import { SHORT_AXIS_THRESHOLD_MS, formatAdaptiveWindowMeta, resolveAdaptiveWindow } from './window.js';
 import {
   CHART_DOM, CHART_KEYS, CHART_PAD_X, CHART_VIEW_H, CHART_VIEW_W,
   applyChartHover, bindChartHover, bindChartZoom, buildTimeAlignedSeries, calcNetCeiling,
   clearChartHover, clearL2Zoom, fmtYAxisBytes, getL2Zoom, hasActiveMonitorHover, hideChartHover,
   latestRawSampleTs, selectSeriesTierForWindow, seriesSnapshots, syncChartHostKey, visibleMaxOfSeries,
 } from './charts.js';
+import { resetDiskPieView, syncDiskPieForHost } from './disk-pie.js';
+import { stopPortsPolling, syncPortsForHost } from './ports.js';
 
 const STALE_THRESHOLD_MS = 45_000;
 let currentL2Scope = null;
@@ -31,7 +34,8 @@ function plotTimeSeries(hist, metricKey, maxVal, els, nowTs, viewWindow = null) 
   if (els.line) els.line.setAttribute('d', multi ? res.dLine : '');
   if (els.area) els.area.setAttribute('d', multi ? res.dArea : '');
   if (els.pt) {
-    if (res.lastPt && !viewWindow) {
+    // 手动缩放态隐藏实时端点圆；自适应冷启动窗（viewWindow.adaptive）仍属实时态，必须保留端点圆。
+    if (res.lastPt && (!viewWindow || viewWindow.adaptive)) {
       els.pt.setAttribute('visibility', 'visible');
       els.pt.setAttribute('cx', res.lastPt.x.toFixed(2));
       els.pt.setAttribute('cy', res.lastPt.y.toFixed(2));
@@ -152,12 +156,16 @@ function applyChartAxis(key, snap) {
     setText(endEl, fmtTimeHMS(tsArr[0]));
     return;
   }
-  const start = fmtTimeHM(tsArr[0]);
-  const mid = fmtTimeHM(tsArr[Math.floor((n - 1) / 2)]);
-  const end = fmtTimeHM(tsArr[n - 1]);
+  const winSpan = Number.isFinite(snap.windowStart) && Number.isFinite(snap.windowEnd)
+    ? Math.max(0, snap.windowEnd - snap.windowStart)
+    : Infinity;
+  const fmt = winSpan < SHORT_AXIS_THRESHOLD_MS ? fmtTimeHMS : fmtTimeHM;
+  const start = fmt(tsArr[0]);
+  const mid = fmt(tsArr[Math.floor((n - 1) / 2)]);
+  const end = fmt(tsArr[n - 1]);
   if (snap.sparse) {
     axis.dataset.axis = 'two';
-    setText(startEl, `不足窗口(已采 ${fmtSpanShort(snap.spanMs)}) · ${start}`);
+    setText(startEl, `已采 ${fmtSpanShort(snap.spanMs)} · ${start}`);
     setText(midEl, mid);
     setText(endEl, end);
     return;
@@ -181,10 +189,12 @@ export function renderTrendCharts(host) {
   // 换了一台主机 / 换了一档范围:旧的悬停坐标与缩放窗口没有意义,先清干净再渲染
   syncChartHostKey(`${host.hostKey}:${spec.key}`);
   const zoom = getL2Zoom(host.hostKey, spec.key);
-  const activeTier = selectSeriesTierForWindow(host.hist, spec.key, zoom);
+  const eff = resolveAdaptiveWindow(host.hist ? [host] : [], spec.key, now);
+  const activeWin = zoom || eff.viewWindow;
+  const activeTier = zoom ? selectSeriesTierForWindow(host.hist, spec.key, zoom) : eff.tierSpec;
   const series = seriesForRange(host.hist, activeTier.key);
-  const windowStart = zoom ? zoom.startTs : (now - spec.windowMs);
-  const windowEnd = zoom ? zoom.endTs : now;
+  const windowStart = zoom ? zoom.startTs : eff.windowStart;
+  const windowEnd = zoom ? zoom.endTs : eff.windowEnd;
   currentL2Scope = { hostKey: host.hostKey, rangeKey: spec.key, hist: host.hist };
 
   // 同步缩放按钮与窗口元信息
@@ -193,7 +203,7 @@ export function renderTrendCharts(host) {
     '#rp-mon-l2-window-meta',
     zoom
       ? `${activeTier.grainLabel} · 已缩放`
-      : windowMetaText(host.hist ? [host] : [], spec, now),
+      : formatAdaptiveWindowMeta(eff),
   );
 
   // CPU 卡
@@ -201,7 +211,7 @@ export function renderTrendCharts(host) {
   const cpu = plotTimeSeries(host.hist, 'cpu', 100, {
     line: $('#rp-mon-cpu-line'), area: $('#rp-mon-cpu-area'), pt: $('#rp-mon-cpu-pt'),
     rail: $('#rp-mon-cpu-rail'), tick: $('#rp-mon-cpu-tick'),
-  }, now, zoom);
+  }, now, activeWin);
   applyChartYAxis('cpu', ['100%', '50%', '0%']);
   const cpuVals = winVals(cpu.pts);
   if (cpuVals.length) {
@@ -223,7 +233,7 @@ export function renderTrendCharts(host) {
   const mem = plotTimeSeries(host.hist, 'mem', 100, {
     line: $('#rp-mon-mem-line'), area: $('#rp-mon-mem-area'), pt: $('#rp-mon-mem-pt'),
     rail: $('#rp-mon-mem-rail'), tick: $('#rp-mon-mem-tick'),
-  }, now, zoom);
+  }, now, activeWin);
   applyChartYAxis('mem', ['100%', '50%', '0%']);
   const memVals = winVals(mem.pts);
   if (memVals.length) {
@@ -281,10 +291,10 @@ export function renderTrendCharts(host) {
   const netRx = plotTimeSeries(host.hist, 'rx', ceiling, {
     line: $('#rp-mon-net-rx-line'), area: $('#rp-mon-net-rx-area'), pt: $('#rp-mon-net-rx-pt'),
     rail: $('#rp-mon-net-rail'), tick: $('#rp-mon-net-tick'),
-  }, now, zoom);
+  }, now, activeWin);
   const netTx = plotTimeSeries(host.hist, 'tx', ceiling, {
     line: $('#rp-mon-net-tx-line'), pt: $('#rp-mon-net-tx-pt'),
-  }, now, zoom);
+  }, now, activeWin);
   if (netRx.pts.length || netTx.pts.length) {
     setText('#rp-mon-net-max-rx', netRx.pts.length ? fmtBytes(maxOfSeriesValues(winVals(netRx.pts))) : '–');
     setText('#rp-mon-net-max-tx', netTx.pts.length ? fmtBytes(maxOfSeriesValues(winVals(netTx.pts))) : '–');
@@ -494,7 +504,10 @@ export function renderL2(hosts, host) {
   // 时间范围分段器独立成行(不随顶栏隐藏):单主机时 L2 也必须能切 1h/12h/1d
   $('#rp-mon-l2-range-bar')?.classList?.remove('hidden');
   syncRangeButtons();
-  setText('#rp-mon-l2-window-meta', windowMetaText(host.hist ? [host] : [], monitorRangeSpec(currentMonitorRange()), Date.now()));
+  setText(
+    '#rp-mon-l2-window-meta',
+    formatAdaptiveWindowMeta(resolveAdaptiveWindow(host.hist ? [host] : [], currentMonitorRange(), Date.now())),
+  );
   if (!hasBar) { closeSwitcher(); } else {
     setText('#rp-mon-back-lbl', `全部主机 (${hosts.length})`);
     renderSwitcher(hosts, host);
@@ -551,9 +564,12 @@ export function renderL2(hosts, host) {
     cardsEl?.classList?.add('hidden');
     unsupEl?.classList?.add('hidden');
     $('#rp-mon-l2-zoom-reset')?.classList?.add('hidden');
-    // 主机断连/重连中:曲线不再更新,悬停浮层与缩放态必须立刻收起(保留会挂着旧读数)
+    // 主机断连/重连中:曲线不再更新,悬停浮层、缩放态与端口轮询必须立刻收起
     clearL2Zoom();
     clearChartHover();
+    resetDiskPieView();
+    stopPortsPolling();
+    $('#rp-mon-ports-card')?.classList?.add('hidden');
     if (connecting) {
       diagCard?.classList?.add('hidden');
       $('#rp-mon-empty')?.classList?.remove('hidden');
@@ -572,9 +588,14 @@ export function renderL2(hosts, host) {
     $('#rp-mon-l2-zoom-reset')?.classList?.add('hidden');
     clearL2Zoom();
     clearChartHover();
+    resetDiskPieView();
+    // 监听端口探测独立于系统资源采样（如 MSYS / 自定义受限环境），连接态下继续由 ports.js 自主判定支持性
+    syncPortsForHost(host);
     return;
   }
   unsupEl?.classList?.add('hidden');
   cardsEl?.classList?.remove('hidden');
   renderTrendCharts(host);
+  syncDiskPieForHost(host);
+  syncPortsForHost(host);
 }

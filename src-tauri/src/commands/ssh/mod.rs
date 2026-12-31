@@ -84,6 +84,15 @@ struct MonitorFocusRequest {
     drawer_open: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorExtrasRequest {
+    #[serde(default, deserialize_with = "de_string_default")]
+    session_id: String,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    force: bool,
+}
+
 /// 转发规则保存/启动请求：要求顶层为 JSON 对象，原样保留全部键值（含显式 `null` 与历史非布尔 `autoStart`）。
 #[derive(Debug, Deserialize)]
 struct ForwardRuleRequest(serde_json::Map<String, Value>);
@@ -249,6 +258,28 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 .ssh
                 .set_monitor_focus(req.active_session_id, req.drawer_open);
             ok(json!(null))
+        }
+        "ssh:monitorDiskUsage" => {
+            let req: MonitorExtrasRequest = match parse_payload(payload) {
+                Ok(req) => req,
+                Err(e) => return err_msg(e),
+            };
+            match crate::monitor::fetch_disk_usage(&state.ssh, &req.session_id, req.force).await {
+                Ok(data) => ok(data),
+                Err(e) => err_msg(e),
+            }
+        }
+        "ssh:monitorPorts" => {
+            let req: MonitorExtrasRequest = match parse_payload(payload) {
+                Ok(req) => req,
+                Err(e) => return err_msg(e),
+            };
+            match crate::monitor::fetch_listening_ports(&state.ssh, &req.session_id, req.force)
+                .await
+            {
+                Ok(data) => ok(data),
+                Err(e) => err_msg(e),
+            }
         }
         "forwards:list" => ok(state.store.list_forwards()),
         "forwards:save" => {

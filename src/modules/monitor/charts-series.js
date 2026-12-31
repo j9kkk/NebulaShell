@@ -171,7 +171,8 @@ export function isSampleInWindow(
   windowEnd,
   { bucketMs = 0, isZoomed = false, isTail = false, frozenAt = null } = {},
 ) {
-  if (!Number.isFinite(t) || t < windowStart || t > windowEnd) return false;
+  if (!Number.isFinite(t) || t > windowEnd) return false;
+  if (t < windowStart && (isZoomed || !(bucketMs > 3000 && t + bucketMs > windowStart))) return false;
   if (isZoomed && bucketMs > 0) {
     if (Number.isFinite(frozenAt)) {
       if (t + bucketMs > frozenAt) return false;
@@ -267,13 +268,15 @@ export function visibleMaxOfSeries(
 /// 无 ts 的旧队列退化为按索引铺满（时间轴另走 empty 分支，不伪造钟点）。
 export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, padY, maxVal = 100, nowTs = Date.now(), viewWindow = null) {
   const baseSpec = monitorRangeSpec(rangeKey);
-  const isZoomed = !!(
+  const hasViewWindow = !!(
     viewWindow
     && Number.isFinite(viewWindow.startTs)
     && Number.isFinite(viewWindow.endTs)
     && viewWindow.endTs > viewWindow.startTs
   );
-  const explicitTier = isZoomed && viewWindow.bucketKey
+  const isAdaptive = hasViewWindow && !!viewWindow.adaptive;
+  const isZoomed = hasViewWindow && !isAdaptive;
+  const explicitTier = hasViewWindow && viewWindow.bucketKey
     ? ['1h', '12h', '1d'].map((k) => monitorRangeSpec(k)).find((r) => r?.bucketKey === viewWindow.bucketKey)
     : null;
   const activeSpec = explicitTier || (isZoomed ? selectSeriesTierForWindow(hist, baseSpec.key, viewWindow) : baseSpec);
@@ -281,8 +284,8 @@ export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, pa
   const vals = Array.isArray(bucket[metricKey]) ? bucket[metricKey] : [];
   const tsArr = Array.isArray(bucket.ts) ? bucket.ts : [];
   const memArr = Array.isArray(bucket.memUsedMB) ? bucket.memUsedMB : [];
-  const windowStart = isZoomed ? viewWindow.startTs : (nowTs - baseSpec.windowMs);
-  const windowEnd = isZoomed ? viewWindow.endTs : nowTs;
+  const windowStart = hasViewWindow ? viewWindow.startTs : (nowTs - baseSpec.windowMs);
+  const windowEnd = hasViewWindow ? viewWindow.endTs : nowTs;
   const windowMs = Math.max(1, windowEnd - windowStart);
   const coarseBucketMs = activeSpec.bucketKey === 'raw3s' ? 0 : (activeSpec.bucketMs || 0);
   const frozenAt = isZoomed && Number.isFinite(viewWindow.frozenAt) ? viewWindow.frozenAt : null;
@@ -319,7 +322,8 @@ export function buildTimeAlignedSeries(hist, rangeKey, metricKey, W, H, padX, pa
   const spanMs = pts.length && pts[0].ts != null && pts[pts.length - 1].ts != null
     ? Math.max(0, pts[pts.length - 1].ts - pts[0].ts)
     : 0;
-  const isSparse = timed && !isZoomed && pts.length > 0 && (pts[0].x > padX + 4 || spanMs < windowMs * 0.9);
+  const isSparse = timed && !isZoomed && pts.length > 0
+    && (isAdaptive ? (pts[0].x > padX + 4 || spanMs < windowMs * 0.5) : (pts[0].x > padX + 4 || spanMs < windowMs * 0.9));
   return {
     pts,
     dLine,
@@ -371,9 +375,9 @@ export function projectSvgPointToPx(xSvg, ySvg, viewW, viewH, wrapW, wrapH) {
   };
 }
 
-/// L1 迷你图单行浮层文案（网络双行合一，其余展示百分比）。
-export function formatL1HoverText(metricKey, best, txPt) {
-  const tStr = fmtTimeHM(best?.ts);
+/// L1 迷你图单行浮层文案（<10m 窗口自动升秒级精度，网络双行合一）。
+export function formatL1HoverText(metricKey, best, txPt, windowMs = null) {
+  const tStr = Number.isFinite(windowMs) && windowMs < 600_000 ? fmtTimeHMS(best?.ts) : fmtTimeHM(best?.ts);
   return metricKey === 'net'
     ? `${tStr} · ↓${fmtBytes(best?.v)} ↑${fmtBytes(txPt ? txPt.v : null)}`
     : `${tStr} · ${fmtDrawerPct(best?.v)}`;
