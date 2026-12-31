@@ -28,6 +28,7 @@
   .term-pane.pane-rec .pane-rec-badge { animation: none; opacity: 0.85; }
   .fp-task-bar.is-running::after,
   .nb-progress-track.is-running::after { animation: none; opacity: 0; }
+  .fp-task-bar.is-retrying > i { animation: none; }
   .rdp-radar > span,
   .vnc-radar > span { animation: none; opacity: 0.5; }
   .nb-fold,

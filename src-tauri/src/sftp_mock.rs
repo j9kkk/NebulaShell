@@ -64,6 +64,8 @@ pub(crate) fn pattern(len: u64) -> Vec<u8> {
 pub(crate) struct SftpObserved {
     /// 服务端实际处理过的 READ 请求数
     pub(crate) reads: AtomicUsize,
+    /// 服务端收到的 READ 偏移记录（供续传验证绝不从 0 重读）
+    pub(crate) read_offsets: StdMutex<Vec<u64>>,
     /// 协商过多少次 sftp 子系统
     pub(crate) subsystems: AtomicUsize,
     /// sftp 子系统通道上收到的 EOF 次数（客户端 close 的观测点）
@@ -92,6 +94,8 @@ pub(crate) struct SftpObserved {
     pub(crate) hardlink_attempts: StdMutex<Vec<(String, String)>>,
     /// 全部 remove 尝试顺序（含失败的，用于验证绝不删除未创建临时文件）
     pub(crate) remove_attempts: StdMutex<Vec<String>>,
+    /// 服务端收到的 CLOSE 请求计数（用于验证取消 OPEN/OPENDIR 后的孤儿句柄自动回收）
+    pub(crate) closed_handles: AtomicUsize,
     /// 首次 opendir/mkdir/rename 到达时的确定性通知（避免测试轮询）
     pub(crate) op_entered: Arc<tokio::sync::Notify>,
 }
@@ -100,6 +104,7 @@ impl Default for SftpObserved {
     fn default() -> Self {
         Self {
             reads: AtomicUsize::new(0),
+            read_offsets: StdMutex::new(Vec::new()),
             subsystems: AtomicUsize::new(0),
             subsystem_eofs: AtomicUsize::new(0),
             removed_files: StdMutex::new(Vec::new()),
@@ -114,6 +119,7 @@ impl Default for SftpObserved {
             posix_rename_attempts: StdMutex::new(Vec::new()),
             hardlink_attempts: StdMutex::new(Vec::new()),
             remove_attempts: StdMutex::new(Vec::new()),
+            closed_handles: AtomicUsize::new(0),
             op_entered: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -168,6 +174,28 @@ pub(crate) struct MockSftpOpts {
     pub(crate) delay_first_read_open_paths: HashMap<String, Duration>,
     /// 指定远端文件在首次 READ 请求到达时强行断开该 SFTP 子系统流（验证读期通道关闭时 .nbpart 清理与重试恢复）
     pub(crate) drop_stream_on_first_read_path: Option<String>,
+    /// 单次 READ 最多返回字节数上限（模拟 SFTP v3 短读，如 19 KiB）
+    pub(crate) max_read_len_cap: Option<usize>,
+    /// 当 READ 偏移 >= offset 且剩余触发次数 > 0 时强关当前 SFTP 流（模拟高抖动断流与重试续传）
+    pub(crate) drop_stream_after_offset: Option<(u64, Arc<AtomicUsize>)>,
+    /// 当 READ 偏移 >= offset 时仅首次停顿指定时长（模拟停滞后恢复）
+    pub(crate) stall_once_at_offset: Option<(u64, Duration)>,
+    /// 最大并发 SFTP 子系统数上限（模拟 OpenSSH MaxSessions 拒绝额外专用通道）
+    pub(crate) max_sftp_channels: Option<usize>,
+    /// 第 N 个（1-based 之后）sftp 子系统请求直接回 CHANNEL_FAILURE（模拟子系统拒绝回退）
+    pub(crate) reject_sftp_subsystem_after: Option<usize>,
+    /// 可变 mtime（供远端文件变更测试动态修改）
+    pub(crate) mtime_override: Option<Arc<std::sync::atomic::AtomicU32>>,
+    /// 刻意在 stat/lstat 省略 mtime（验证远端元数据缺失时严格拒绝续传）
+    pub(crate) omit_mtime: Arc<std::sync::atomic::AtomicBool>,
+    /// 读打开时强制失败的路径集合（验证 0 字节文件不得跳过 OPEN 发布）
+    pub(crate) fail_read_open_paths: HashSet<String>,
+    /// 经 `limits@openssh.com` 声明 `(max_read_len, max_open_handles)`
+    pub(crate) advertised_limits: Option<(u64, u64)>,
+    /// CLOSE 请求延迟（验证外部超时取消 close 不泄漏 handle 计数与 requests）
+    pub(crate) close_delay: Duration,
+    /// 刻意返回超出请求字节数的异常 READ 响应（验证客户端严格拒绝超长回包）
+    pub(crate) oversize_read_reply: bool,
     /// 按路径指定 RMDIR 延迟（给「先权限错、后超时」组合场景用）
     pub(crate) delay_rmdir_paths: HashMap<String, Duration>,
     /// true 时服务端先记录目录已删除再延迟回包（模拟「远端已删、回包超时」）
@@ -180,6 +208,10 @@ pub(crate) struct MockSftpOpts {
     pub(crate) fail_rmdir: HashSet<String>,
     /// 指定 remove 返回 PermissionDenied 的文件路径集合
     pub(crate) fail_remove: HashSet<String>,
+    /// 对 READDIR 返回指定错误（用于验证 `read_dir` 失败后仍正确释放 `opendir` 句柄）
+    pub(crate) fail_readdir: Option<StatusCode>,
+    /// 对 READDIR 注入延迟（用于验证取消在途 `read_dir` future 不泄漏句柄与请求表）
+    pub(crate) readdir_delay: Duration,
 }
 
 impl Default for MockSftpOpts {
@@ -208,12 +240,25 @@ impl Default for MockSftpOpts {
             write_open_delay: Duration::ZERO,
             delay_first_read_open_paths: HashMap::new(),
             drop_stream_on_first_read_path: None,
+            max_read_len_cap: None,
+            drop_stream_after_offset: None,
+            stall_once_at_offset: None,
+            max_sftp_channels: None,
+            reject_sftp_subsystem_after: None,
+            mtime_override: None,
+            omit_mtime: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_read_open_paths: HashSet::new(),
+            advertised_limits: None,
+            close_delay: Duration::ZERO,
+            oversize_read_reply: false,
             delay_rmdir_paths: HashMap::new(),
             rmdir_apply_before_delay: false,
             subsystem_delay: Duration::ZERO,
             dirs: HashMap::new(),
             fail_rmdir: HashSet::new(),
             fail_remove: HashSet::new(),
+            fail_readdir: None,
+            readdir_delay: Duration::ZERO,
         }
     }
 }
@@ -290,13 +335,25 @@ struct MockSftpFs {
     write_open_delay: Duration,
     delay_first_read_open_paths: HashMap<String, Duration>,
     drop_stream_on_first_read_path: Option<String>,
+    max_read_len_cap: Option<usize>,
+    drop_stream_after_offset: Option<(u64, Arc<AtomicUsize>)>,
+    stall_once_at_offset: Option<(u64, Duration)>,
+    stall_armed: Arc<std::sync::atomic::AtomicBool>,
+    mtime_override: Option<Arc<std::sync::atomic::AtomicU32>>,
+    omit_mtime: Arc<std::sync::atomic::AtomicBool>,
+    fail_read_open_paths: HashSet<String>,
+    advertised_limits: Option<(u64, u64)>,
+    close_delay: Duration,
+    oversize_read_reply: bool,
     drop_armed: Arc<std::sync::atomic::AtomicBool>,
-    stream_kill: Arc<tokio::sync::Notify>,
+    stream_kill: Arc<StdMutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     delay_rmdir_paths: HashMap<String, Duration>,
     rmdir_apply_before_delay: bool,
     dirs: HashMap<String, Vec<(String, bool)>>,
     fail_rmdir: HashSet<String>,
     fail_remove: HashSet<String>,
+    fail_readdir: Option<StatusCode>,
+    readdir_delay: Duration,
     next_handle: usize,
     handles: HashMap<String, String>,
     dir_handles: HashMap<String, Option<Vec<(String, bool)>>>,
@@ -321,6 +378,12 @@ impl SftpHandler for MockSftpFs {
                 "1".to_string(),
             );
         }
+        if self.advertised_limits.is_some() {
+            version.extensions.insert(
+                russh_sftp::extensions::LIMITS.to_string(),
+                "1".to_string(),
+            );
+        }
         std::future::ready(Ok(version))
     }
 
@@ -339,7 +402,10 @@ impl SftpHandler for MockSftpFs {
                 .unwrap()
                 .push((filename.clone(), pflags));
         }
-        let store_err = if self.use_file_store {
+        let read_open_denied = !is_write && self.fail_read_open_paths.contains(&filename);
+        let store_err = if read_open_denied {
+            Some(StatusCode::PermissionDenied)
+        } else if self.use_file_store {
             if is_write && filename.contains(".nebula-edit-") {
                 if let Some(code) = self.fail_temp_open {
                     Some(code)
@@ -482,22 +548,65 @@ impl SftpHandler for MockSftpFs {
         let fail_from = self.fail_from;
         let delay = self.read_delay;
         let filename = self.handles.get(&handle).cloned();
-        let should_drop = filename
+        let max_cap = self.max_read_len_cap;
+        let oversize = self.oversize_read_reply;
+        let should_drop_path = filename
             .as_deref()
             .zip(self.drop_stream_on_first_read_path.as_deref())
             .is_some_and(|(cur, target)| cur == target)
             && self
                 .drop_armed
                 .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let should_drop_offset = self.drop_stream_after_offset.as_ref().is_some_and(
+            |(min_off, remaining)| {
+                if offset < *min_off {
+                    return false;
+                }
+                let mut cur = remaining.load(Ordering::SeqCst);
+                while cur > 0 {
+                    match remaining.compare_exchange(
+                        cur,
+                        cur - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                false
+            },
+        );
+        let should_drop = should_drop_path || should_drop_offset;
+        let stall_delay = self
+            .stall_once_at_offset
+            .and_then(|(min_off, d)| {
+                if offset >= min_off
+                    && self
+                        .stall_armed
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    Some(d)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Duration::ZERO);
         let stream_kill = self.stream_kill.clone();
         async move {
             let Some(name) = filename else {
                 return Err(StatusReply::new(StatusCode::NoSuchFile));
             };
             observed.reads.fetch_add(1, Ordering::SeqCst);
+            observed.read_offsets.lock().unwrap().push(offset);
             if should_drop {
-                stream_kill.notify_one();
+                if let Some(tx) = stream_kill.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
                 std::future::pending::<()>().await;
+            }
+            if !stall_delay.is_zero() {
+                tokio::time::sleep(stall_delay).await;
             }
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -505,6 +614,13 @@ impl SftpHandler for MockSftpFs {
             if fail_from.is_some_and(|from| offset >= from) {
                 return Err(StatusReply::new(StatusCode::Failure));
             }
+            if oversize {
+                return Ok(Data {
+                    id,
+                    data: vec![0xAB; len as usize + 64],
+                });
+            }
+            let effective_len = max_cap.map_or(len as usize, |cap| (len as usize).min(cap));
             if use_file_store {
                 let map = files.lock().unwrap();
                 let Some((buf, _)) = map.get(&name) else {
@@ -514,7 +630,7 @@ impl SftpHandler for MockSftpFs {
                 if start >= buf.len() {
                     return Err(StatusReply::new(StatusCode::Eof));
                 }
-                let end = (start + len as usize).min(buf.len());
+                let end = (start + effective_len).min(buf.len());
                 return Ok(Data {
                     id,
                     data: buf[start..end].to_vec(),
@@ -524,7 +640,7 @@ impl SftpHandler for MockSftpFs {
             if start >= data.len() {
                 return Err(StatusReply::new(StatusCode::Eof));
             }
-            let end = (start + len as usize).min(data.len());
+            let end = (start + effective_len).min(data.len());
             Ok(Data {
                 id,
                 data: data[start..end].to_vec(),
@@ -537,6 +653,10 @@ impl SftpHandler for MockSftpFs {
         id: u32,
         path: String,
     ) -> impl Future<Output = Result<Attrs, Self::Error>> + Send {
+        let mtime_ov = self
+            .mtime_override
+            .as_ref()
+            .map(|a| a.load(Ordering::SeqCst));
         if self.use_file_store {
             if self.dirs.contains_key(&path) {
                 return std::future::ready(Ok(Attrs {
@@ -546,16 +666,28 @@ impl SftpHandler for MockSftpFs {
             }
             let map = self.files.lock().unwrap();
             return match map.get(&path) {
-                Some((buf, mode)) => std::future::ready(Ok(Attrs {
-                    id,
-                    attrs: file_attrs_with_mode(buf.len() as u64, *mode),
-                })),
+                Some((buf, mode)) => {
+                    let mut attrs = file_attrs_with_mode(buf.len() as u64, *mode);
+                    if let Some(m) = mtime_ov {
+                        attrs.mtime = Some(m);
+                    }
+                    if self.omit_mtime.load(Ordering::SeqCst) {
+                        attrs.mtime = None;
+                    }
+                    std::future::ready(Ok(Attrs { id, attrs }))
+                }
                 None => std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile))),
             };
         }
         let mut attrs = file_attrs(self.data.len() as u64);
         if let Some(size_override) = self.stat_size_override {
             attrs.size = size_override;
+        }
+        if let Some(m) = mtime_ov {
+            attrs.mtime = Some(m);
+        }
+        if self.omit_mtime.load(Ordering::SeqCst) {
+            attrs.mtime = None;
         }
         std::future::ready(Ok(Attrs { id, attrs }))
     }
@@ -740,7 +872,22 @@ impl SftpHandler for MockSftpFs {
         let files = self.files.clone();
         let support_posix_rename = self.support_posix_rename;
         let fail_hardlink = self.fail_hardlink;
+        let advertised_limits = self.advertised_limits;
         async move {
+            if request == russh_sftp::extensions::LIMITS {
+                if let Some((max_read, max_handles)) = advertised_limits {
+                    let mut reply_data = Vec::with_capacity(32);
+                    // LimitsExtension: max_packet_len, max_read_len, max_write_len, max_open_handles (4 × u64 BE)
+                    reply_data.extend_from_slice(&(262144u64).to_be_bytes());
+                    reply_data.extend_from_slice(&max_read.to_be_bytes());
+                    reply_data.extend_from_slice(&(262144u64).to_be_bytes());
+                    reply_data.extend_from_slice(&max_handles.to_be_bytes());
+                    return Ok(Packet::ExtendedReply(
+                        russh_sftp::protocol::ExtendedReply { id, data: reply_data },
+                    ));
+                }
+                return Err(StatusReply::new(StatusCode::OpUnsupported));
+            }
             if request == russh_sftp::extensions::HARDLINK {
                 let Some((oldpath, newpath)) = decode_posix_rename_args(&data) else {
                     return Err(StatusReply::new(StatusCode::BadMessage));
@@ -805,21 +952,33 @@ impl SftpHandler for MockSftpFs {
         id: u32,
         handle: String,
     ) -> impl Future<Output = Result<Name, Self::Error>> + Send {
-        let Some(slot) = self.dir_handles.get_mut(&handle) else {
-            return std::future::ready(Err(StatusReply::new(StatusCode::NoSuchFile)));
+        let fail_readdir = self.fail_readdir;
+        let delay = self.readdir_delay;
+        let entries_res = if let Some(code) = fail_readdir {
+            Err(StatusReply::new(code))
+        } else if let Some(slot) = self.dir_handles.get_mut(&handle) {
+            match slot.take() {
+                Some(entries) => Ok(entries),
+                None => Err(StatusReply::new(StatusCode::Eof)),
+            }
+        } else {
+            Err(StatusReply::new(StatusCode::NoSuchFile))
         };
-        let Some(entries) = slot.take() else {
-            return std::future::ready(Err(StatusReply::new(StatusCode::Eof)));
-        };
-        let files = entries
-            .into_iter()
-            .map(|(name, is_dir)| File {
-                longname: name.clone(),
-                filename: name,
-                attrs: if is_dir { dir_attrs() } else { file_attrs(0) },
-            })
-            .collect();
-        std::future::ready(Ok(Name { id, files }))
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let entries = entries_res?;
+            let files = entries
+                .into_iter()
+                .map(|(name, is_dir)| File {
+                    longname: name.clone(),
+                    filename: name,
+                    attrs: if is_dir { dir_attrs() } else { file_attrs(0) },
+                })
+                .collect();
+            Ok(Name { id, files })
+        }
     }
 
     fn remove(
@@ -891,24 +1050,35 @@ impl SftpHandler for MockSftpFs {
         id: u32,
         handle: String,
     ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        self.observed.closed_handles.fetch_add(1, Ordering::SeqCst);
         self.handles.remove(&handle);
         self.dir_handles.remove(&handle);
-        std::future::ready(Ok(Status {
-            id,
-            status_code: StatusCode::Ok,
-            error_message: "Ok".into(),
-            language_tag: "en-US".into(),
-        }))
+        let delay = self.close_delay;
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
     }
 }
 
 struct SftpSshd {
     opts: MockSftpOpts,
     drop_armed: Arc<std::sync::atomic::AtomicBool>,
+    stall_armed: Arc<std::sync::atomic::AtomicBool>,
+    active_subsystems: Arc<AtomicUsize>,
     /// channel_open_session 收到的通道：subsystem_request 时才取走转成流
     channels: StdMutex<HashMap<ChannelId, ServerChannel<ServerMsg>>>,
     /// 哪些通道跑的是 sftp 子系统（EOF 观测只统计它们）
     subsystem_channels: StdMutex<HashSet<ChannelId>>,
+    /// 当前仍打开的 sftp 子系统通道集合（供 max_sftp_channels 限制判定）
+    open_subsystems: Arc<StdMutex<HashSet<ChannelId>>>,
 }
 
 #[async_trait::async_trait]
@@ -924,6 +1094,11 @@ impl russh::server::Handler for SftpSshd {
         channel: ServerChannel<ServerMsg>,
         _session: &mut ServerSession,
     ) -> Result<bool, Self::Error> {
+        if let Some(limit) = self.opts.max_sftp_channels {
+            if self.active_subsystems.load(Ordering::SeqCst) >= limit {
+                return Ok(false);
+            }
+        }
         self.channels.lock().unwrap().insert(channel.id(), channel);
         Ok(true)
     }
@@ -979,13 +1154,22 @@ impl russh::server::Handler for SftpSshd {
             session.channel_failure(channel);
             return Ok(());
         }
+        if let Some(limit) = self.opts.reject_sftp_subsystem_after {
+            if self.opts.observed.subsystems.load(Ordering::SeqCst) >= limit {
+                session.channel_failure(channel);
+                return Ok(());
+            }
+        }
         self.opts.observed.subsystems.fetch_add(1, Ordering::SeqCst);
         self.subsystem_channels.lock().unwrap().insert(channel);
+        self.active_subsystems.fetch_add(1, Ordering::SeqCst);
         if !self.opts.subsystem_delay.is_zero() {
             tokio::time::sleep(self.opts.subsystem_delay).await;
         }
         session.channel_success(channel);
-        let stream_kill = Arc::new(tokio::sync::Notify::new());
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let stream_kill = Arc::new(StdMutex::new(Some(kill_tx)));
+        self.open_subsystems.lock().unwrap().insert(channel);
         let fs = MockSftpFs {
             data: self.opts.data.clone(),
             observed: self.opts.observed.clone(),
@@ -1011,6 +1195,16 @@ impl russh::server::Handler for SftpSshd {
             write_open_delay: self.opts.write_open_delay,
             delay_first_read_open_paths: self.opts.delay_first_read_open_paths.clone(),
             drop_stream_on_first_read_path: self.opts.drop_stream_on_first_read_path.clone(),
+            max_read_len_cap: self.opts.max_read_len_cap,
+            drop_stream_after_offset: self.opts.drop_stream_after_offset.clone(),
+            stall_once_at_offset: self.opts.stall_once_at_offset,
+            stall_armed: self.stall_armed.clone(),
+            mtime_override: self.opts.mtime_override.clone(),
+            omit_mtime: self.opts.omit_mtime.clone(),
+            fail_read_open_paths: self.opts.fail_read_open_paths.clone(),
+            advertised_limits: self.opts.advertised_limits,
+            close_delay: self.opts.close_delay,
+            oversize_read_reply: self.opts.oversize_read_reply,
             drop_armed: self.drop_armed.clone(),
             stream_kill: stream_kill.clone(),
             delay_rmdir_paths: self.opts.delay_rmdir_paths.clone(),
@@ -1018,20 +1212,37 @@ impl russh::server::Handler for SftpSshd {
             dirs: self.opts.dirs.clone(),
             fail_rmdir: self.opts.fail_rmdir.clone(),
             fail_remove: self.opts.fail_remove.clone(),
+            fail_readdir: self.opts.fail_readdir,
+            readdir_delay: self.opts.readdir_delay,
             next_handle: 0,
             handles: HashMap::new(),
             dir_handles: HashMap::new(),
         };
-        let kill_wait = stream_kill.notified();
-        tokio::pin!(kill_wait);
-        kill_wait.as_mut().enable();
-        tokio::select! {
-            _ = russh_sftp::server::run(chan.into_stream(), fs) => {}
-            _ = kill_wait => {
-                // 模拟读期远端突然关闭 SFTP 子系统通道，迫使客户端收到 channel closed / EOF
-                session.eof(channel);
-                session.close(channel);
+        let handle = session.handle();
+        let active_subsystems = self.active_subsystems.clone();
+        let open_subsystems = self.open_subsystems.clone();
+        // russh_sftp::server::run 内部会 spawn 独立任务处理流并立即返回；
+        // 用 oneshot 监听强关信号：fs 正常 drop 时通道自动收尾，触发断流时立即向对端发 EOF + CLOSE。
+        russh_sftp::server::run(chan.into_stream(), fs).await;
+        tokio::spawn(async move {
+            if kill_rx.await.is_ok() {
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+                if open_subsystems.lock().unwrap().remove(&channel) {
+                    active_subsystems.fetch_sub(1, Ordering::SeqCst);
+                }
             }
+        });
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if self.open_subsystems.lock().unwrap().remove(&channel) {
+            self.active_subsystems.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -1061,6 +1272,7 @@ async fn start_sftp_sshd(opts: MockSftpOpts) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let drop_armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stall_armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
     tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = listener.accept().await else {
@@ -1069,8 +1281,11 @@ async fn start_sftp_sshd(opts: MockSftpOpts) -> u16 {
             let handler = SftpSshd {
                 opts: opts.clone(),
                 drop_armed: drop_armed.clone(),
+                stall_armed: stall_armed.clone(),
+                active_subsystems: Arc::new(AtomicUsize::new(0)),
                 channels: StdMutex::new(HashMap::new()),
                 subsystem_channels: StdMutex::new(HashSet::new()),
+                open_subsystems: Arc::new(StdMutex::new(HashSet::new())),
             };
             tokio::spawn(russh::server::run_stream(config.clone(), socket, handler));
         }

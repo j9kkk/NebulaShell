@@ -3,7 +3,9 @@ mod ops;
 mod requests;
 
 use super::{err_msg, ok, parse_payload, string_array, AppState};
-use ops::{sftp_mutate_op, sftp_readonly_op, with_transfer_abort_gate};
+use ops::{
+    sftp_mutate_op, sftp_readonly_op, with_transfer_abort_and_pause_gate, with_transfer_abort_gate,
+};
 use requests::*;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -199,30 +201,36 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Err(e) => return err_msg(e),
             };
             let task_id = req.task_id.clone();
-            let sid = req.session_id.clone();
-            with_transfer_abort_gate(state, task_id.as_deref(), |cancel, publish_gate| {
-                sftp_readonly_op(state, app.clone(), sid, move |sftp, app, sid| {
-                    let cancel = cancel.clone();
-                    let publish_gate = publish_gate.clone();
-                    let req = req.clone();
-                    async move {
-                        crate::sftp::download_with_policy_and_gate(
-                            sftp.clone(),
-                            app,
-                            sid,
-                            &req.remote_path,
-                            &req.local_path,
-                            "download",
-                            req.conflict_policy.as_deref().unwrap_or("error"),
-                            req.task_id.as_deref(),
-                            cancel,
-                            publish_gate,
-                        )
-                        .await
-                    }
-                })
-            })
+            let orchestrated = crate::sftp::OrchestratedDownloadRequest {
+                session_id: req.session_id,
+                remote_path: req.remote_path,
+                local_path: req.local_path,
+                conflict_policy: req.conflict_policy.unwrap_or_else(|| "error".into()),
+                task_id: req.task_id,
+                resumable: req.resumable,
+                checkpoint_id: req.checkpoint_id,
+            };
+            match with_transfer_abort_and_pause_gate(
+                state,
+                task_id.as_deref(),
+                |cancel, publish_gate, pause_gate| {
+                    crate::sftp::download_orchestrated(
+                        &state.ssh,
+                        &state.store,
+                        app.clone(),
+                        orchestrated,
+                        cancel,
+                        publish_gate,
+                        pause_gate,
+                        crate::sftp::PipelineConfig::default(),
+                    )
+                },
+            )
             .await
+            {
+                Ok(data) => ok(data),
+                Err(e) => err_msg(e),
+            }
         }
         // 目录/批量递归下载:编排与字节都在后端,进度经 sftp:progress 归属任务;
         // 跨同代次重试共享 DownloadTreeState，跳过已落盘文件避免重复下载或生成 `(1)` 副本。
@@ -377,7 +385,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let sids = string_array(&payload, "sessionIds");
             ok(json!(state.transfers.active_for_sessions(&sids)))
         }
-        // 取消在途上传/下载(按 taskId)
+        // 取消/暂停在途上传/下载(按 taskId；keepPart=true 表示暂停并保留断点，取消永远优先于暂停)
         "sftp:cancel" => {
             let req: SftpCancelRequest = match parse_payload(payload) {
                 Ok(req) => req,
@@ -391,6 +399,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let accepted = {
                 let aborts = state.transfer_aborts.lock().unwrap();
                 if let Some(flag) = aborts.get(&req.task_id) {
+                    crate::sftp::record_stop_intent(&req.task_id, req.keep_part);
                     flag.store(true, Ordering::Release);
                     true
                 } else {
@@ -401,6 +410,23 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 ok(json!({ "ok": true }))
             } else {
                 ok(json!({ "ok": false, "gone": true }))
+            }
+        }
+        // 列出可恢复的持久化下载断点（供重启/崩溃后前端任务中心发现并续传）
+        "sftp:listCheckpoints" => {
+            let store = crate::sftp::DownloadResumeStore::for_store(&state.store);
+            ok(json!({ "checkpoints": store.list_checkpoints() }))
+        }
+        // 清理已废弃的下载断点与对应私有 `.nbpart-*` 临时文件
+        "sftp:discardCheckpoint" => {
+            let req: SftpDiscardCheckpointRequest = match parse_payload(payload) {
+                Ok(req) => req,
+                Err(e) => return err_msg(e),
+            };
+            let store = crate::sftp::DownloadResumeStore::for_store(&state.store);
+            match store.discard_checkpoint(&req.checkpoint_id).await {
+                Ok(removed) => ok(json!({ "removed": removed })),
+                Err(e) => err_msg(e),
             }
         }
         _ => err_msg(format!("IPC 通道未授权: {}", channel)),
@@ -487,6 +513,7 @@ mod tests {
                             resume_rx.recv().unwrap();
                         })),
                         after_overwrite_gate: None,
+                        ..Default::default()
                     };
                     crate::sftp::download_with_policy_for_test(
                         sftp,
@@ -567,6 +594,7 @@ mod tests {
                             entered_tx.send(()).unwrap();
                             resume_rx.recv().unwrap();
                         })),
+                        ..Default::default()
                     };
                     crate::sftp::download_with_policy_for_test(
                         sftp,

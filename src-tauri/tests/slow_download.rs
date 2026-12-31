@@ -399,15 +399,15 @@ async fn fix_concurrent_range_reads_speedup() {
         downloaded == payload,
         "生产并发分段下载内容必须按偏移逐字节 100% 一致"
     );
-    // 33 READ/段 × 700ms ≈ 23.1s(并行),129 READ × 700ms ≈ 90.3s(串行)。
-    // 下限 15s 确认慢延迟真实生效,上限 60s 锁住 4 路并发加速未退回串行。
+    // 自适应滑窗流水线（W=4→16）下 130 READ @700ms 理论下限约 5.7s（实测 ~10-12s），串行基线 ~90.3s。
+    // 下限 5s 确认 700ms 慢延迟真实生效（无延迟本地 <0.2s），上限 60s 锁住流水线加速未退回串行。
     assert!(
-        elapsed >= Duration::from_secs(15),
+        elapsed >= Duration::from_secs(5),
         "耗时 {elapsed:?} 过短,说明 700ms READ 延迟未生效"
     );
     assert!(
         elapsed < Duration::from_secs(60),
-        "生产 download 耗时 {elapsed:?} 超过 60s 上限(预期 ~23s,串行 ~90s),疑似退回串行读"
+        "生产 download 耗时 {elapsed:?} 超过 60s 上限(预期 ~10-23s,串行 ~90s),疑似退回串行读"
     );
 
     let _ = nebulashell_lib::sftp::remove(&sftp, "/home/user/big-offset.bin", false, false).await;

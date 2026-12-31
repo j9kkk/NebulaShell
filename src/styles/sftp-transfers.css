@@ -41,6 +41,13 @@
   animation: nb-bar-sheen var(--dur-shimmer) linear infinite;
   will-change: transform;
 }
+.fp-task-bar.is-stalled > i { background: var(--warn); }
+.fp-task-bar.is-retrying > i {
+  background: var(--warn);
+  animation: nb-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+}
+.fp-task-bar.is-paused > i { background: var(--muted); }
+.fp-task-bar.is-failed > i { background: var(--danger); }
 /* 状态图标(替代圆点):图形即状态,颜色沿用状态色板 */
 .fp-task-dot {
   width: 16px; height: 16px; flex: none;
@@ -76,6 +83,11 @@
 }
 .fp-task-cancel:hover:not(:disabled) {
   color: var(--danger);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
+}
+.fp-task-resume:hover:not(:disabled),
+.fp-task-retry:hover:not(:disabled) {
+  color: var(--accent);
   transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .fp-task-actions + .fp-task-expand { margin-left: -4px; }

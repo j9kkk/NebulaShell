@@ -6,6 +6,10 @@ import { refreshFilePanesFor } from '../sftp/state.js';
 /* ---------------- 渲染/调度注入 ----------------
  * store 只做数据与事件接入;任务中心 UI 在 popover.js,门面启动时注入渲染回调,
  * 保持 store → (无 popover) 的单向依赖。 */
+import {
+  bindTransferActions, getTransferActions, isTaskOpBusy, releaseTaskOp, tryAcquireTaskOp,
+} from './actions.js';
+
 let renderNow = () => {};
 let renderSoon = () => {};
 
@@ -14,9 +18,17 @@ export function bindTransferRenderer({ render, schedule }) {
   renderSoon = schedule;
 }
 
+export {
+  bindTransferActions, getTransferActions, isTaskOpBusy, releaseTaskOp, tryAcquireTaskOp,
+};
+
 export const STAGE_TEXT = {
+  preparing: '准备中',
   queued: '排队中',
   transferring: '传输中',
+  stalled: '网络停滞',
+  retrying: '正在重试',
+  paused: '已暂停',
   waiting: '待处理冲突',
   cancelling: '正在取消',
   done: '已完成',
@@ -29,8 +41,12 @@ export const STAGE_TEXT = {
 
 /// 终态/运行态用图标直观区分;title 仍保留文字说明。
 export const STAGE_ICON = {
+  preparing: { glyph: 'spinner', cls: 'run' },
   queued: { glyph: 'dots', cls: 'muted' },
   transferring: { glyph: 'transfer', cls: 'run' },
+  stalled: { glyph: 'clock', cls: 'warn' },
+  retrying: { glyph: 'refresh', cls: 'warn' },
+  paused: { glyph: 'pause', cls: 'muted' },
   waiting: { glyph: 'question', cls: 'warn' },
   cancelling: { glyph: 'transfer', cls: 'run' },
   done: { glyph: 'checkCircle', cls: 'ok' },
@@ -103,8 +119,10 @@ function newTask(fields) {
     items: [],
     files: { done: 0, skipped: 0, failed: 0, cancelled: 0 },
     dirs: { done: 0, skipped: 0, failed: 0, cancelled: 0 },
-    bytes: 0, total: 0, current: '', error: '', truncated: false,
-    conflict: null, pct: -1, userCancelled: false,
+    bytes: 0, total: 0, current: '', error: '', rawError: '', errorCode: '', truncated: false,
+    conflict: null, pct: -1, userCancelled: false, pauseRequested: false,
+    checkpointId: '', resumable: false, supportsPause: false, hostSummary: '',
+    stalledMs: 0, retryAttempt: 0, retryMaxAttempts: 0, retryInMs: 0, retryReason: '', statusNote: '',
     // 速度采样 [时刻, 累计字节];bytesBase/filesBase 是已结束的文件/批次部分
     samples: [], bytesBase: 0, filesBase: 0, filesDone: 0, curTotal: 0, lastFailure: '',
     createdAt: Date.now(), finishedAt: 0,
@@ -201,6 +219,46 @@ export function isTerminal(t) {
   return TERMINAL_STAGES.includes(t.stage);
 }
 
+/// 活跃运行态：排除终态与 `paused`（暂停态不计入活跃转圈、不驱动 1s 定时器）。
+export function isLiveRunning(t) {
+  return !isTerminal(t) && t.stage !== 'paused';
+}
+
+/// 原位复用任务行执行断点续传或重试：显式复位终态守卫、采样与错误字段，不产生重复历史行。
+export function reopenTaskForResume(t, { sessionId, stage = 'preparing', resetProgress = false } = {}) {
+  if (!t) return null;
+  terminalOrder.delete(t);
+  recentTerminalTaskIds.delete(t.taskId);
+  t.stage = stage;
+  t.finishedAt = 0;
+  t.error = '';
+  t.rawError = '';
+  t.errorCode = '';
+  t.lastFailure = '';
+  t.userCancelled = false;
+  t.pauseRequested = false;
+  t.stalledMs = 0;
+  t.retryAttempt = 0;
+  t.retryMaxAttempts = 0;
+  t.retryInMs = 0;
+  t.retryReason = '';
+  t.statusNote = '';
+  t.samples = [];
+  if (sessionId) t.srcSessionId = sessionId;
+  if (resetProgress) {
+    t.bytes = 0;
+    t.pct = -1;
+    t.checkpointId = '';
+    t.resumable = false;
+    t.createdAt = Date.now();
+  }
+  if (Array.isArray(t.items) && t.items.length) {
+    for (const it of t.items) it.state = 'active';
+  }
+  renderNow();
+  return t;
+}
+
 function settle(t, stage) {
   if (isTerminal(t)) return;
   t.stage = stage;
@@ -212,7 +270,7 @@ function settle(t, stage) {
 }
 
 export function activeCount() {
-  return tasks.filter((t) => !isTerminal(t) || t.stage === 'waiting').length;
+  return tasks.filter((t) => isLiveRunning(t) || t.stage === 'waiting').length;
 }
 
 function noteDownload(path, isDir) {
@@ -307,16 +365,20 @@ export async function submitCopyTask({ srcSessionId, srcDir, srcPaneId, dstSessi
 
 /* ---------------- 上传/下载任务句柄 ---------------- */
 
-export function registerUploadTask({ paneId, sessionId, dstDir, names }) {
+export function registerUploadTask({ paneId, sessionId, hostId, dstDir, names, localPaths }) {
   const taskId = 'up-' + crypto.randomUUID();
   const t = addTask(newTask({
     taskId,
     kind: 'upload',
     label: `上传 → ${sessionLabel(sessionId)}`,
     dstSessionId: sessionId,
+    hostId: hostId || state.sessions.get(sessionId)?.host?.id || '',
     dstDir,
     paneId,
     items: names.map((n) => ({ name: n, isDir: false, state: 'pending' })),
+    retry: Array.isArray(localPaths) && localPaths.length
+      ? { paneId, sessionId, hostId: hostId || state.sessions.get(sessionId)?.host?.id || '', cwd: dstDir, localPaths: [...localPaths] }
+      : null,
   }));
   return {
     taskId,
@@ -349,17 +411,21 @@ export function registerUploadTask({ paneId, sessionId, dstDir, names }) {
 }
 
 /// 批量/目录下载任务:前端逐项调用 sftp:downloadTree,每项结束调 itemDone 累计。
-export function registerTreeDownloadTask({ paneId, sessionId, names, localRoot }) {
+export function registerTreeDownloadTask({ paneId, sessionId, hostId, cwd, names, localRoot }) {
   const taskId = 'dt-' + crypto.randomUUID();
+  const resolvedHostId = hostId || state.sessions.get(sessionId)?.host?.id || '';
   const t = addTask(newTask({
     taskId,
     kind: 'download',
     label: `下载 ${names.length} 项 ← ${sessionLabel(sessionId)}`,
     srcSessionId: sessionId,
+    hostId: resolvedHostId,
     paneId,
     localRoot,
+    srcDir: cwd || '',
     items: names.map((n) => ({ name: n, isDir: true, state: 'active' })),
     current: names[0] || '',
+    retry: cwd ? { paneId, sessionId, hostId: resolvedHostId, cwd, names: [...names], localRoot } : null,
   }));
   return {
     taskId,
@@ -386,47 +452,196 @@ export function registerTreeDownloadTask({ paneId, sessionId, names, localRoot }
   };
 }
 
-export function registerDownloadTask({ paneId, sessionId, name, remotePath, localPath }) {
-  const taskId = 'dl-' + crypto.randomUUID();
-  const t = addTask(newTask({
-    taskId,
-    kind: 'download',
-    label: `下载 ${name} ← ${sessionLabel(sessionId)}`,
-    srcSessionId: sessionId,
-    paneId,
-    remotePath,
-    localPath,
-    items: [{ name, isDir: false, state: 'active' }],
-    current: name,
-  }));
+export function registerDownloadTask({ paneId, sessionId, hostId, hostSummary = '', name, remotePath, localPath, existingTaskId, resetProgress = false, supportsPause = false }) {
+  const sessHost = state.sessions.get(sessionId)?.host;
+  const resolvedHostId = hostId || sessHost?.id || '';
+  const port = Number.isFinite(Number(sessHost?.port)) && Number(sessHost?.port) > 0 ? Number(sessHost.port) : 22;
+  const resolvedHostSummary = hostSummary || (sessHost?.host ? `${sessHost.username || ''}@${sessHost.host}:${port}` : '');
+  let t = existingTaskId ? findTask(existingTaskId) : null;
+  if (t) {
+    t.label = `下载 ${name} ← ${sessionLabel(sessionId)}`;
+    t.paneId = paneId || t.paneId;
+    t.hostId = resolvedHostId || t.hostId;
+    t.hostSummary = resolvedHostSummary || t.hostSummary || '';
+    t.remotePath = remotePath;
+    t.localPath = localPath;
+    t.supportsPause = !!(supportsPause || t.supportsPause);
+    reopenTaskForResume(t, { sessionId, stage: 'preparing', resetProgress });
+  } else {
+    const taskId = 'dl-' + crypto.randomUUID();
+    t = addTask(newTask({
+      taskId,
+      kind: 'download',
+      stage: supportsPause ? 'preparing' : 'transferring',
+      label: `下载 ${name} ← ${sessionLabel(sessionId)}`,
+      srcSessionId: sessionId,
+      hostId: resolvedHostId,
+      hostSummary: resolvedHostSummary,
+      paneId,
+      remotePath,
+      localPath,
+      supportsPause: !!supportsPause,
+      items: [{ name, isDir: false, state: 'active' }],
+      current: name,
+    }));
+  }
   return {
-    taskId,
+    taskId: t.taskId,
+    task: t,
     /// bytes:sftp:download 结果里的实收字节(进度事件可能晚于命令返回到达)
-    done(bytes) {
+    done(bytes, savedPath) {
       t.files.done += 1;
       t.items[0].state = 'done';
+      t.checkpointId = '';
+      t.resumable = false;
+      t.stalledMs = 0;
+      t.retryAttempt = 0;
+      t.statusNote = '';
+      if (savedPath) t.localPath = savedPath;
       if (typeof bytes === 'number') {
         t.bytes = bytes;
         if (!(t.total > 0)) t.total = bytes;
       } else if (t.total > 0) t.bytes = t.total;
-      noteDownload(localPath, false);
+      noteDownload(savedPath || localPath, false);
       settle(t, 'done');
       renderNow();
     },
-    failed(msg) { t.error = msg; t.files.failed += 1; t.items[0].state = 'failed'; settle(t, 'failed'); renderNow(); },
-    cancelled() { t.files.cancelled += 1; t.items[0].state = 'cancelled'; settle(t, 'cancelled'); renderNow(); },
+    paused({ checkpointId, bytes, total } = {}) {
+      t.pauseRequested = false;
+      t.userCancelled = false;
+      t.stalledMs = 0;
+      t.retryAttempt = 0;
+      t.samples = [];
+      if (checkpointId) {
+        t.checkpointId = checkpointId;
+        t.resumable = true;
+      }
+      if (typeof bytes === 'number') t.bytes = bytes;
+      if (typeof total === 'number' && total > 0) t.total = total;
+      if (t.total > 0) t.pct = Math.min(100, Math.floor((t.bytes * 100) / t.total));
+      if (t.items[0]) t.items[0].state = 'paused';
+      t.stage = 'paused';
+      renderNow();
+    },
+    failed(msg, opts = {}) {
+      t.error = msg;
+      t.rawError = opts.rawError || msg;
+      t.errorCode = opts.errorCode || '';
+      t.pauseRequested = false;
+      t.stalledMs = 0;
+      t.samples = [];
+      if (opts.resumable && opts.checkpointId) {
+        t.resumable = true;
+        t.checkpointId = opts.checkpointId;
+      } else {
+        t.resumable = false;
+        t.checkpointId = '';
+      }
+      if (typeof opts.bytes === 'number') t.bytes = opts.bytes;
+      if (typeof opts.total === 'number' && opts.total > 0) t.total = opts.total;
+      t.files.failed += 1;
+      t.items[0].state = 'failed';
+      settle(t, 'failed');
+      renderNow();
+    },
+    cancelled() {
+      t.checkpointId = '';
+      t.resumable = false;
+      t.pauseRequested = false;
+      t.stalledMs = 0;
+      t.files.cancelled += 1;
+      t.items[0].state = 'cancelled';
+      settle(t, 'cancelled');
+      renderNow();
+    },
   };
 }
 
+/// 启动/恢复时从后端台账水合尚未清理的下载断点，使应用重启或崩溃后用户能直接发现并继续下载。
+export async function hydrateDownloadCheckpoints() {
+  let res;
+  try {
+    res = await api('sftp:listCheckpoints', {});
+  } catch {
+    return 0;
+  }
+  const list = Array.isArray(res?.checkpoints) ? res.checkpoints : [];
+  let added = 0;
+  for (const cp of list) {
+    if (!cp || !cp.checkpointId || !cp.remotePath || !cp.localPath) continue;
+    if (tasks.some((t) => t.checkpointId === cp.checkpointId)) continue;
+    const name = remoteBaseName(cp.remotePath) || 'download';
+    const total = typeof cp.remoteSize === 'number' ? cp.remoteSize : 0;
+    const bytes = typeof cp.writtenBytes === 'number' ? cp.writtenBytes : 0;
+    const pct = total > 0 ? Math.min(100, Math.floor((bytes * 100) / total)) : -1;
+    const hostLabel = cp.hostSummary || '远端主机';
+    addTask(newTask({
+      taskId: 'dl-cp-' + cp.checkpointId,
+      kind: 'download',
+      stage: 'paused',
+      label: `下载 ${name} ← ${hostLabel}`,
+      srcSessionId: '',
+      hostId: '',
+      hostSummary: cp.hostSummary || '',
+      paneId: '',
+      remotePath: cp.remotePath,
+      localPath: cp.localPath,
+      checkpointId: cp.checkpointId,
+      resumable: true,
+      supportsPause: true,
+      bytes,
+      total,
+      pct,
+      createdAt: cp.updatedAtMs || Date.now(),
+      items: [{ name, isDir: false, state: 'paused' }],
+      current: name,
+    }));
+    added += 1;
+  }
+  return added;
+}
+
 /// sftp:progress 事件按 taskId 归属到任务;找到返回 true。
-/// 单文件事件带 bytes/total;批量下载另带 taskBytes/filesDone(本次 downloadTree 内累计)。
+/// 单文件事件带 bytes/total 及阶段 phase(preparing/transferring/stalled/retrying/restarting);
+/// 批量下载另带 taskBytes/filesDone(本次 downloadTree 内累计)。
 export function taskProgressFromEvent(evt) {
   const t = evt.taskId ? findTask(evt.taskId) : null;
   if (!t) return false;
-  if (t.stage !== 'transferring' && t.stage !== 'waiting') return true; // 迟到进度不影响终态
+  if (!isLiveRunning(t) && t.stage !== 'waiting') return true; // 迟到进度不影响终态/暂停态
   if (typeof evt.pct === 'number') t.pct = evt.pct;
   if (evt.name) t.current = evt.name;
   if (evt.error) t.lastFailure = `${evt.name || ''}: ${evt.error}`;
+  const phase = evt.phase;
+  if (phase === 'preparing') {
+    t.stage = 'preparing';
+    t.stalledMs = 0;
+  } else if (phase === 'stalled') {
+    t.stage = 'stalled';
+    t.stalledMs = typeof evt.stalledMs === 'number' ? evt.stalledMs : t.stalledMs;
+  } else if (phase === 'retrying') {
+    t.stage = 'retrying';
+    t.stalledMs = 0;
+    t.retryAttempt = evt.attempt || t.retryAttempt;
+    t.retryMaxAttempts = evt.maxAttempts || t.retryMaxAttempts || 3;
+    t.retryInMs = evt.retryInMs || 0;
+    t.retryReason = evt.reason || '';
+    t.samples = [];
+  } else if (phase === 'restarting') {
+    t.stage = 'transferring';
+    t.stalledMs = 0;
+    t.retryAttempt = 0;
+    t.statusNote = evt.note || '远端文件已变化，从头重新下载';
+    t.bytes = 0;
+    t.pct = 0;
+    t.checkpointId = '';
+    t.resumable = false;
+    t.samples = [];
+  } else if (phase === 'transferring'
+    || (!phase && t.stage === 'preparing' && (typeof evt.bytes === 'number' || typeof evt.taskBytes === 'number'))) {
+    t.stage = 'transferring';
+    t.stalledMs = 0;
+    t.retryAttempt = 0;
+  }
   if (typeof evt.taskBytes === 'number') {
     t.bytes = t.bytesBase + evt.taskBytes;
     if (typeof evt.filesDone === 'number') t.filesDone = t.filesBase + evt.filesDone;
@@ -437,10 +652,14 @@ export function taskProgressFromEvent(evt) {
       if (t.items.length === 1) t.total = evt.total || 0;
     } else {
       t.bytes = evt.bytes;
-      t.total = evt.total || 0;
+      if (typeof evt.total === 'number' && evt.total > 0) t.total = evt.total;
     }
   }
-  if (typeof evt.bytes === 'number' || typeof evt.taskBytes === 'number') {
+  if (typeof evt.resumedFrom === 'number') {
+    // 断点续传起跑基线：从续传偏移开始采样，避免把历史已传字节算成瞬时超大速度。
+    t.samples = [[Date.now(), evt.resumedFrom]];
+  } else if (phase !== 'stalled' && phase !== 'retrying' && phase !== 'preparing' && phase !== 'restarting'
+    && (typeof evt.bytes === 'number' || typeof evt.taskBytes === 'number')) {
     t.samples = pushSample(t.samples, Date.now(), t.bytes);
   }
   renderSoon();

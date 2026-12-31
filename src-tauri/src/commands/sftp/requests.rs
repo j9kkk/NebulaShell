@@ -103,6 +103,10 @@ pub(super) struct SftpDownloadRequest {
     pub(super) conflict_policy: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub(super) task_id: Option<String>,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub(super) resumable: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub(super) checkpoint_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,4 +155,13 @@ pub(super) struct SftpWriteTextRequest {
 pub(super) struct SftpCancelRequest {
     #[serde(default, deserialize_with = "de_string_default")]
     pub(super) task_id: String,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub(super) keep_part: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SftpDiscardCheckpointRequest {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub(super) checkpoint_id: String,
 }

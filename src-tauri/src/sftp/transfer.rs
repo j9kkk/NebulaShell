@@ -2,7 +2,7 @@
 use crate::events::emit_evt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// 与 `sftp:cancel` 共享互斥边界的发布门闩：返回 `true` 表示已原子锁定进入发布
 /// （此后取消请求返回 `gone: true`），返回 `false` 表示取消已被接受、绝不发起发布。
@@ -358,7 +358,7 @@ pub(super) enum PublishNoReplaceMode {
 /// 均由内核原子返回 `AlreadyExists`，绝不覆盖目标），成功后清理本次临时文件名；
 /// 若底层文件系统不支持硬链接（如 FAT32/exFAT/部分网络共享），绝不回退到存在 TOCTOU
 /// 竞态的 `symlink_metadata + rename`，也绝不删除或修改目标，而是安全失败并明确说明。
-pub(super) async fn publish_no_overwrite_with<'a, FL, LFut>(
+pub(super) async fn publish_no_overwrite_keep_part_with<'a, FL, LFut>(
     part_path: &'a std::path::Path,
     target_path: &'a std::path::Path,
     hard_link: FL,
@@ -368,10 +368,7 @@ where
     LFut: std::future::Future<Output = std::io::Result<()>>,
 {
     match hard_link(part_path, target_path).await {
-        Ok(()) => {
-            remove_temp_file(part_path).await;
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(PublishNoOverwriteError::AlreadyExists)
         }
@@ -393,21 +390,36 @@ where
     }
 }
 
-pub(super) async fn publish_no_overwrite_with_mode(
+#[cfg(test)]
+pub(super) async fn publish_no_overwrite_with<'a, FL, LFut>(
+    part_path: &'a std::path::Path,
+    target_path: &'a std::path::Path,
+    hard_link: FL,
+) -> Result<(), PublishNoOverwriteError>
+where
+    FL: FnOnce(&'a std::path::Path, &'a std::path::Path) -> LFut,
+    LFut: std::future::Future<Output = std::io::Result<()>>,
+{
+    publish_no_overwrite_keep_part_with(part_path, target_path, hard_link).await?;
+    remove_temp_file(part_path).await;
+    Ok(())
+}
+
+pub(super) async fn publish_no_overwrite_keep_part_with_mode(
     part_path: &std::path::Path,
     target_path: &std::path::Path,
     mode: PublishNoReplaceMode,
 ) -> Result<(), PublishNoOverwriteError> {
     match mode {
         PublishNoReplaceMode::Native => {
-            publish_no_overwrite_with(part_path, target_path, |src, dst| {
+            publish_no_overwrite_keep_part_with(part_path, target_path, |src, dst| {
                 tokio::fs::hard_link(src, dst)
             })
             .await
         }
         #[cfg(test)]
         PublishNoReplaceMode::SimulateUnsupported => {
-            publish_no_overwrite_with(part_path, target_path, |_, _| async {
+            publish_no_overwrite_keep_part_with(part_path, target_path, |_, _| async {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     "simulated hard_link unsupported",
@@ -416,6 +428,17 @@ pub(super) async fn publish_no_overwrite_with_mode(
             .await
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn publish_no_overwrite_with_mode(
+    part_path: &std::path::Path,
+    target_path: &std::path::Path,
+    mode: PublishNoReplaceMode,
+) -> Result<(), PublishNoOverwriteError> {
+    publish_no_overwrite_keep_part_with_mode(part_path, target_path, mode).await?;
+    remove_temp_file(part_path).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,7 +478,7 @@ where
     Err("找不到可用的本地文件名(已尝试 1000 个)".into())
 }
 
-pub(super) async fn publish_local_with_rename_with_mode(
+pub(super) async fn publish_local_with_rename_keep_part_with_mode(
     part_path: &std::path::Path,
     base_target: &std::path::Path,
     file_name: &str,
@@ -464,7 +487,7 @@ pub(super) async fn publish_local_with_rename_with_mode(
     publish_local_with_rename_with(part_path, base_target, file_name, move |src, dst| {
         let src = src.to_path_buf();
         let dst = dst.to_path_buf();
-        async move { publish_no_overwrite_with_mode(&src, &dst, mode).await }
+        async move { publish_no_overwrite_keep_part_with_mode(&src, &dst, mode).await }
     })
     .await
 }
@@ -595,6 +618,7 @@ pub(crate) async fn download_with_policy_and_gate<
 pub(crate) struct DownloadTestHooks {
     pub(crate) before_overwrite_commit: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) after_overwrite_gate: Option<Box<dyn FnOnce() + Send>>,
+    pub(crate) before_commit_link_or_rename: Option<Box<dyn FnOnce(&std::path::Path) + Send>>,
 }
 
 #[cfg(test)]
@@ -726,7 +750,6 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
     #[cfg(test)] test_hooks: DownloadTestHooks,
 ) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
     let policy = parse_download_policy(conflict_policy)?;
     if local_path.is_empty() || local_path.contains('\0') {
         return Err("本地目标路径无效".into());
@@ -741,12 +764,6 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-
-    const PARALLEL_WAYS: u64 = 4;
-    const PARALLEL_MIN: u64 = 8 * 1024 * 1024;
-    const BUF_LEN: usize = 64 * 1024;
-    /// 取消哨兵:并发段/串行段统一用它表达"用户取消",外层转成 `cancelled: true` 回包。
-    const CANCELLED: &str = "已取消";
 
     let cancelled = || {
         cancel
@@ -794,260 +811,257 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
         .await
         .map_err(|e| e.to_string())?;
     let expected_len = meta.size;
-    let total = expected_len.unwrap_or(0);
 
     if cancelled() {
         return Ok(json!({ "localPath": local_path, "cancelled": true }));
     }
 
-    // 在目标同目录独占创建本次下载私有的临时文件，所有写入与分段都落在它上面。
+    // 在目标同目录独占创建本次下载私有的临时文件，所有写入均通过单句柄滑窗流水线顺序落盘。
     let (part_path, mut local) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
-
-    // 进度:并发时各段写入共享计数器,父任务轮询换算成百分比上报。
-    let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
-
-    if let Some(parallel_total) = expected_len.filter(|&n| n >= PARALLEL_MIN) {
-        // 并发分段:每路独立远端 handle 读自己的区段,直接 seek 写入本次私有临时文件
-        // 的对应偏移(不占内存);段内仍按 64KB 顺序 READ,单请求超时只伤本段。
-        // 外层 `local` 句柄只为独占创建临时文件,立即释放:各段各自打开,失败/取消时
-        // Windows 上才不会因为外层句柄仍持有而删不掉本次临时文件。
-        drop(local);
-        let chunk = parallel_total.div_ceil(PARALLEL_WAYS);
-        // 任一段失败即置位:父循环看到后立刻中止其余段,不再空等。
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut handles = Vec::with_capacity(PARALLEL_WAYS as usize);
-        for i in 0..PARALLEL_WAYS {
-            let start = i * chunk;
-            let end = parallel_total.min(start + chunk);
-            if start >= end {
-                break;
-            }
-            let sftp = sftp.clone();
-            let remote_path = remote_path.to_string();
-            let part_path = part_path.clone();
-            let got = got.clone();
-            let cancel = cancel.clone();
-            let failed = failed.clone();
-            handles.push(tokio::spawn(async move {
-                let cancelled = || {
-                    cancel
-                        .as_ref()
-                        .map(|c| c.load(Ordering::Acquire))
-                        .unwrap_or(false)
-                };
-                let outcome = async {
-                    let mut remote = sftp.open(&remote_path).await.map_err(|e| e.to_string())?;
-                    // 每个分段句柄都从偏移 0 起步:必须先 seek 到本段起点,否则 4 段
-                    // 会重复读文件开头,本地文件被静默写坏。
-                    remote
-                        .seek(std::io::SeekFrom::Start(start))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let mut local = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&part_path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    local
-                        .seek(std::io::SeekFrom::Start(start))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let mut buf = vec![0u8; BUF_LEN];
-                    let mut pos = start;
-                    while pos < end {
-                        if cancelled() {
-                            return Err(CANCELLED.to_string());
-                        }
-                        let want = ((end - pos) as usize).min(BUF_LEN);
-                        let n = remote
-                            .read(&mut buf[..want])
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if n == 0 {
-                            return Err(format!(
-                                "远端文件在传输中变短或提前 EOF（预期 {parallel_total} 字节）"
-                            ));
-                        }
-                        local
-                            .write_all(&buf[..n])
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        pos += n as u64;
-                        got.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    // 末段读满预期末尾后探测 1 字节，确认远端文件在传输期间未变长。
-                    if end == parallel_total {
-                        if cancelled() {
-                            return Err(CANCELLED.to_string());
-                        }
-                        let mut extra = [0u8; 1];
-                        let extra_n = remote
-                            .read(&mut extra)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if extra_n > 0 {
-                            return Err(format!(
-                                "远端文件长度在传输中发生变化（预期 {parallel_total} 字节，实际超过预期长度）"
-                            ));
-                        }
-                    }
-                    local
-                        .flush()
-                        .await
-                        .map_err(|e| format!("刷新本地临时文件失败: {e}"))?;
-                    if inject_flush_error {
-                        return Err("刷新本地临时文件失败: simulated flush error".to_string());
-                    }
-                    Ok::<(), String>(())
-                }
-                .await;
-                if outcome.is_err() {
-                    failed.store(true, Ordering::SeqCst);
-                }
-                outcome
-            }));
-        }
-        // 等全部段完成;进度按节奏上报,取消/任一段出错立即中止其余段。
-        let mut throttle = ProgressThrottle::new();
-        let mut cancel_requested = false;
-        loop {
-            if cancelled() {
-                cancel_requested = true;
-                break;
-            }
-            if failed.load(Ordering::SeqCst) {
-                break;
-            }
-            let now = got.load(Ordering::Relaxed);
-            if let Some(pct) = throttle.tick(now, parallel_total) {
+    let cfg = super::download_pipeline::PipelineConfig::default();
+    let run_res = super::download_pipeline::pipelined_read_to_local(
+        &sftp,
+        remote_path,
+        &mut local,
+        0,
+        expected_len,
+        None,
+        None,
+        cancel.as_ref(),
+        &cfg,
+        |ev| match ev {
+            super::download_pipeline::PipelineEvent::Progress {
+                bytes,
+                total,
+                pct,
+                recovered_from_stall,
+            } => {
                 emit_evt(
                     &app,
                     "sftp:progress",
-                    json!({ "sessionId": session_id, "taskId": task_id, "op": op, "name": name, "pct": pct, "bytes": now, "total": parallel_total }),
+                    json!({
+                        "sessionId": session_id,
+                        "taskId": task_id,
+                        "op": op,
+                        "name": name,
+                        "phase": "transferring",
+                        "recovered": recovered_from_stall,
+                        "pct": pct,
+                        "bytes": bytes,
+                        "total": total,
+                    }),
                 );
             }
-            if handles.iter().all(|h| h.is_finished()) {
-                break;
+            super::download_pipeline::PipelineEvent::Stalled {
+                stalled_ms,
+                bytes,
+                total,
+                pct,
+            } => {
+                emit_evt(
+                    &app,
+                    "sftp:progress",
+                    json!({
+                        "sessionId": session_id,
+                        "taskId": task_id,
+                        "op": op,
+                        "name": name,
+                        "phase": "stalled",
+                        "stalledMs": stalled_ms,
+                        "pct": pct,
+                        "bytes": bytes,
+                        "total": total,
+                    }),
+                );
             }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        }
-        for h in &handles {
-            h.abort();
-        }
-        let mut failure: Option<String> = None;
-        for h in handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if failure.is_none() {
-                        failure = Some(e);
-                    }
-                }
-                // 父循环主动 abort 的段:不是业务错误
-                Err(join) if join.is_cancelled() => {}
-                Err(join) => {
-                    if failure.is_none() {
-                        failure = Some(join.to_string());
-                    }
-                }
+            super::download_pipeline::PipelineEvent::CheckpointConfirmed { .. } => {}
+        },
+    )
+    .await;
+
+    let bytes = match run_res {
+        Ok(got) => {
+            if let Err(e) = verify_downloaded_len(expected_len, got) {
+                drop(local);
+                remove_temp_file(&part_path).await;
+                return Err(e);
             }
+            if let Err(e) = local.flush().await {
+                drop(local);
+                remove_temp_file(&part_path).await;
+                return Err(format!("刷新本地临时文件失败: {e}"));
+            }
+            if inject_flush_error {
+                drop(local);
+                remove_temp_file(&part_path).await;
+                return Err("刷新本地临时文件失败: simulated flush error".to_string());
+            }
+            let open_part = local.into_std().await;
+            (got, open_part)
         }
-        // 走到这里所有段任务都已结束(各自的 local 句柄随任务 drop),
-        // 取消或失败时只清理本次私有临时文件,绝不触碰最终路径。
-        if cancel_requested || cancelled() {
+        Err(super::download_pipeline::PipelineError::Cancelled { .. }) => {
+            drop(local);
             remove_temp_file(&part_path).await;
             return Ok(json!({ "localPath": local_path, "cancelled": true }));
         }
-        if let Some(e) = failure {
+        Err(
+            super::download_pipeline::PipelineError::Recoverable { message, .. }
+            | super::download_pipeline::PipelineError::LocalDisk { message, .. }
+            | super::download_pipeline::PipelineError::Fatal { message, .. },
+        ) => {
+            drop(local);
             remove_temp_file(&part_path).await;
-            if e == CANCELLED {
-                return Ok(json!({ "localPath": local_path, "cancelled": true }));
-            }
-            return Err(e);
+            return Err(message);
         }
-        if let Err(e) = verify_downloaded_len(Some(parallel_total), got.load(Ordering::Relaxed)) {
-            remove_temp_file(&part_path).await;
-            return Err(e);
-        }
-    } else {
-        let outcome: Result<(), String> = async {
-            let mut remote = sftp.open(remote_path).await.map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; BUF_LEN];
-            let mut throttle = ProgressThrottle::new();
-            loop {
-                if cancelled() {
-                    return Err(CANCELLED.to_string());
-                }
-                let n = remote.read(&mut buf).await.map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                let now = got.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                if let Some(exp) = expected_len {
-                    if now > exp {
-                        return Err(format!(
-                            "远端文件长度在传输中发生变化（预期 {exp} 字节，实际已超过）"
-                        ));
-                    }
-                }
-                local.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
-                if let Some(pct) = throttle.tick(now, total) {
-                    emit_evt(
-                        &app,
-                        "sftp:progress",
-                        json!({ "sessionId": session_id, "taskId": task_id, "op": op, "name": name, "pct": pct, "bytes": now, "total": total }),
-                    );
-                }
-            }
-            verify_downloaded_len(expected_len, got.load(Ordering::Relaxed))?;
-            local
-                .flush()
-                .await
-                .map_err(|e| format!("刷新本地临时文件失败: {e}"))?;
-            if inject_flush_error {
-                return Err("刷新本地临时文件失败: simulated flush error".to_string());
-            }
-            Ok(())
-        }
-        .await;
-        // 必须先释放本地临时文件句柄再删除或发布(Windows 上打开中的文件不可删/重命名)。
-        drop(local);
-        if let Err(e) = outcome {
-            remove_temp_file(&part_path).await;
-            if e == CANCELLED {
-                return Ok(json!({ "localPath": local_path, "cancelled": true }));
-            }
-            return Err(e);
-        }
-    }
+    };
+    let (bytes, open_part) = bytes;
 
-    // 发布前快速核验一次取消：若已取消则不触碰最终目标，直接清理临时文件返回。
+    publish_downloaded_part(
+        &part_path,
+        &final_path,
+        local_path,
+        &file_name,
+        policy,
+        bytes,
+        cancel.as_ref(),
+        publish_gate.as_ref(),
+        None,
+        Some(open_part),
+        publish_mode,
+        #[cfg(test)]
+        test_hooks,
+    )
+    .await
+}
+
+/// 在同目录创建私有 `0700` 暂存子目录 `.nbstage-<uuid>/f` 并以硬链接暂存待发布文件，
+/// 在触碰 `final_path` 之前就地完成 `PartFileIdentity` 复核；Drop 时自动清理暂存文件与目录。
+struct StagedPart {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for StagedPart {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+enum StagePartError {
+    IdentityMismatch(String),
+    HardLinkUnsupported(std::io::Error),
+    Io(std::io::Error),
+}
+
+fn create_private_stage_dir(parent: &std::path::Path) -> std::io::Result<PathBuf> {
+    let dir = parent.join(format!(
+        ".nbstage-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    Ok(dir)
+}
+
+fn stage_verified_part(
+    part_path: &std::path::Path,
+    expected_id: &super::resume_io::PartFileIdentity,
+) -> Result<StagedPart, StagePartError> {
+    let parent = match part_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let dir = create_private_stage_dir(parent).map_err(StagePartError::Io)?;
+    let path = dir.join("f");
+    if let Err(e) = std::fs::hard_link(part_path, &path) {
+        let _ = std::fs::remove_dir(&dir);
+        return if matches!(
+            e.kind(),
+            std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::CrossesDevices
+                | std::io::ErrorKind::InvalidInput
+        ) {
+            Err(StagePartError::HardLinkUnsupported(e))
+        } else {
+            Err(StagePartError::Io(e))
+        };
+    }
+    let staged = StagedPart { dir, path };
+    if let Err(msg) = super::resume::verify_published_path_identity(expected_id, &staged.path) {
+        return Err(StagePartError::IdentityMismatch(msg));
+    }
+    Ok(staged)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn publish_downloaded_part(
+    part_path: &std::path::Path,
+    final_path: &std::path::Path,
+    local_path: &str,
+    file_name: &str,
+    policy: DownloadConflictPolicy,
+    bytes: u64,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    publish_gate: Option<&PublishGate>,
+    pause_task_id: Option<&str>,
+    open_part: Option<std::fs::File>,
+    publish_mode: PublishNoReplaceMode,
+    #[cfg(test)] test_hooks: DownloadTestHooks,
+) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
+    let cancelled = || {
+        cancel
+            .map(|c| c.load(Ordering::Acquire))
+            .unwrap_or(false)
+    };
+    let handle_cancelled = |part: &std::path::Path| {
+        let keep_for_pause =
+            pause_task_id.is_some_and(|id| super::resume::is_pause_requested(Some(id)));
+        let part_owned = part.to_path_buf();
+        let local_owned = local_path.to_string();
+        async move {
+            if keep_for_pause {
+                return Ok(json!({
+                    "localPath": local_owned, "cancelled": true, "__pausePending": true
+                }));
+            }
+            remove_temp_file(&part_owned).await;
+            Ok(json!({ "localPath": local_owned, "cancelled": true }))
+        }
+    };
+    // 发布前快速核验一次取消：若已取消则不触碰最终目标，暂停态保留临时文件交编排器收口。
     if cancelled() {
-        remove_temp_file(&part_path).await;
-        return Ok(json!({ "localPath": local_path, "cancelled": true }));
+        return handle_cancelled(part_path).await;
     }
 
     let enter_publish = || -> bool {
-        match &publish_gate {
+        match publish_gate {
             Some(gate) => gate(),
             None => !cancelled(),
         }
     };
 
-    let bytes = got.load(Ordering::Relaxed);
     match policy {
         DownloadConflictPolicy::Overwrite => {
             // 将目标 lstat（目录拒绝 + Unix 普通文件读写权限提取，绝不跟随 symlink）置于最终
             // 取消/提交门闩之前，并在同一次阻塞调用内紧挨门闩执行 rename，彻底消除
             // 「最后一次取消检查 -> symlink_metadata().await -> rename」之间的异步窗口。
-            let part_for_publish = part_path.clone();
-            let final_for_publish = final_path.clone();
-            let cancel_for_publish = cancel.clone();
-            let gate_for_publish = publish_gate.clone();
+            let part_for_publish = part_path.to_path_buf();
+            let final_for_publish = final_path.to_path_buf();
+            let cancel_for_publish = cancel.cloned();
+            let gate_for_publish = publish_gate.cloned();
             #[cfg(test)]
             let before_commit = test_hooks.before_overwrite_commit;
             #[cfg(test)]
             let after_gate = test_hooks.after_overwrite_gate;
+            #[cfg(test)]
+            let before_link_or_rename = test_hooks.before_commit_link_or_rename;
             let outcome = tokio::task::spawn_blocking(move || {
                 #[cfg(unix)]
                 let mut preserved_mode: Option<u32> = None;
@@ -1089,19 +1103,117 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
                     hook();
                 }
 
-                #[cfg(unix)]
-                if let Some(mode) = preserved_mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(e) = std::fs::set_permissions(
+                // 通过已验证句柄完成身份与长度复核以及 fd 级权限设置（绝不按路径 chmod 跟随符号链接），
+                // 并在 rename 后复核最终目标路径身份与原句柄一致，防发布窗口内 `.nbpart` 被外部替换。
+                let expected_id = if let Some(ref file) = open_part {
+                    let id = match super::resume::verify_open_part_ready_for_publish(
+                        file,
                         &part_for_publish,
-                        std::fs::Permissions::from_mode(mode),
+                        bytes,
                     ) {
-                        return OverwritePublishOutcome::IoErr(e);
+                        Ok(id) => id,
+                        Err(msg) => {
+                            return OverwritePublishOutcome::IoErr(std::io::Error::other(msg));
+                        }
+                    };
+                    #[cfg(unix)]
+                    if let Some(mode) = preserved_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                            return OverwritePublishOutcome::IoErr(e);
+                        }
+                    }
+                    Some(id)
+                } else {
+                    #[cfg(unix)]
+                    if let Some(mode) = preserved_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Err(e) = std::fs::set_permissions(
+                            &part_for_publish,
+                            std::fs::Permissions::from_mode(mode),
+                        ) {
+                            return OverwritePublishOutcome::IoErr(e);
+                        }
+                    }
+                    None
+                };
+
+                #[cfg(test)]
+                if let Some(hook) = before_link_or_rename {
+                    hook(&part_for_publish);
+                }
+
+                if let Some(ref id) = expected_id {
+                    // 在私有 `0700` 暂存子目录 `.nbstage-<uuid>/f` 内先硬链接并复核身份，再 rename 覆盖目标；
+                    // 校验不通过时仅销毁暂存目录，绝不触碰 `final_for_publish`。
+                    match stage_verified_part(&part_for_publish, id) {
+                        Ok(staged) => {
+                            #[cfg(windows)]
+                            drop(open_part);
+                            match std::fs::rename(&staged.path, &final_for_publish) {
+                                Ok(()) => {
+                                    drop(staged);
+                                    if super::resume::verify_path_matches_identity(
+                                        id,
+                                        &part_for_publish,
+                                        "",
+                                    )
+                                    .is_ok()
+                                    {
+                                        let _ = std::fs::remove_file(&part_for_publish);
+                                    }
+                                    #[cfg(not(windows))]
+                                    drop(open_part);
+                                    return OverwritePublishOutcome::Published;
+                                }
+                                Err(e) => {
+                                    drop(staged);
+                                    #[cfg(not(windows))]
+                                    drop(open_part);
+                                    if std::fs::symlink_metadata(&final_for_publish)
+                                        .is_ok_and(|m| m.is_dir())
+                                    {
+                                        return OverwritePublishOutcome::TargetIsDir;
+                                    }
+                                    return OverwritePublishOutcome::IoErr(e);
+                                }
+                            }
+                        }
+                        Err(StagePartError::IdentityMismatch(msg)) => {
+                            #[cfg(not(windows))]
+                            drop(open_part);
+                            return OverwritePublishOutcome::IoErr(std::io::Error::other(msg));
+                        }
+                        Err(StagePartError::HardLinkUnsupported(_)) => {
+                            // POSIX 文件系统边界（如 FAT/exFAT 无硬链接且无基于 FD 的 rename 系统调用）：
+                            // 退回直接 rename 前再做一次路径身份复核，尽量收窄窗口。
+                            if let Err(msg) = super::resume::verify_path_matches_identity(
+                                id,
+                                &part_for_publish,
+                                "本地临时文件在发布前已被外部替换",
+                            ) {
+                                #[cfg(not(windows))]
+                                drop(open_part);
+                                return OverwritePublishOutcome::IoErr(std::io::Error::other(msg));
+                            }
+                        }
+                        Err(StagePartError::Io(e)) => {
+                            #[cfg(not(windows))]
+                            drop(open_part);
+                            return OverwritePublishOutcome::IoErr(e);
+                        }
                     }
                 }
 
+                #[cfg(windows)]
+                drop(open_part);
+
                 match std::fs::rename(&part_for_publish, &final_for_publish) {
-                    Ok(()) => OverwritePublishOutcome::Published,
+                    Ok(()) => {
+                        #[cfg(not(windows))]
+                        drop(open_part);
+                        OverwritePublishOutcome::Published
+                    }
                     Err(e) => {
                         if std::fs::symlink_metadata(&final_for_publish).is_ok_and(|m| m.is_dir()) {
                             OverwritePublishOutcome::TargetIsDir
@@ -1119,80 +1231,236 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
                     Ok(json!({ "localPath": local_path, "bytes": bytes }))
                 }
                 OverwritePublishOutcome::Cancelled => {
-                    remove_temp_file(&part_path).await;
-                    Ok(json!({ "localPath": local_path, "cancelled": true }))
+                    handle_cancelled(part_path).await
                 }
                 OverwritePublishOutcome::TargetIsDir => {
-                    remove_temp_file(&part_path).await;
+                    remove_temp_file(part_path).await;
                     Err("不能覆盖本地目录".into())
                 }
                 OverwritePublishOutcome::IoErr(e) => {
-                    remove_temp_file(&part_path).await;
+                    remove_temp_file(part_path).await;
                     Err(format!("发布下载文件失败: {e}"))
                 }
             }
         }
         DownloadConflictPolicy::Error => {
             if !enter_publish() {
-                remove_temp_file(&part_path).await;
-                return Ok(json!({ "localPath": local_path, "cancelled": true }));
+                drop(open_part);
+                return handle_cancelled(part_path).await;
             }
-            match publish_no_overwrite_with_mode(&part_path, &final_path, publish_mode).await {
+            let expected_id = if let Some(ref file) = open_part {
+                match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
+                    Ok(id) => Some(id),
+                    Err(msg) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(msg);
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(hook) = test_hooks.before_commit_link_or_rename {
+                hook(part_path);
+            }
+            let staged = if let (Some(ref id), PublishNoReplaceMode::Native) =
+                (&expected_id, publish_mode)
+            {
+                match stage_verified_part(part_path, id) {
+                    Ok(s) => Some(s),
+                    Err(StagePartError::IdentityMismatch(msg)) => {
+                        drop(open_part);
+                        return Err(msg);
+                    }
+                    Err(StagePartError::HardLinkUnsupported(e)) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(format!(
+                            "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
+                        ));
+                    }
+                    Err(StagePartError::Io(e)) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(format!("发布下载文件失败: {e}"));
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            drop(open_part);
+            let src_for_link = staged.as_ref().map(|s| s.path.as_path()).unwrap_or(part_path);
+            let pub_res =
+                publish_no_overwrite_keep_part_with_mode(src_for_link, final_path, publish_mode)
+                    .await;
+            drop(staged);
+            if let Some(ref id) = expected_id {
+                if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
+                    remove_temp_file(part_path).await;
+                }
+            } else {
+                remove_temp_file(part_path).await;
+            }
+            #[cfg(not(windows))]
+            drop(open_part);
+            match pub_res {
                 Ok(()) => Ok(json!({ "localPath": local_path, "bytes": bytes })),
                 Err(PublishNoOverwriteError::AlreadyExists) => {
-                    remove_temp_file(&part_path).await;
                     Ok(json!({ "localPath": local_path, "conflict": true }))
                 }
                 Err(
                     PublishNoOverwriteError::Unsupported(e) | PublishNoOverwriteError::Other(e),
-                ) => {
-                    remove_temp_file(&part_path).await;
-                    Err(format!("发布下载文件失败: {e}"))
-                }
+                ) => Err(format!("发布下载文件失败: {e}")),
             }
         }
         DownloadConflictPolicy::Skip => {
             if !enter_publish() {
-                remove_temp_file(&part_path).await;
-                return Ok(json!({ "localPath": local_path, "cancelled": true }));
+                drop(open_part);
+                return handle_cancelled(part_path).await;
             }
-            match publish_no_overwrite_with_mode(&part_path, &final_path, publish_mode).await {
+            let expected_id = if let Some(ref file) = open_part {
+                match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
+                    Ok(id) => Some(id),
+                    Err(msg) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(msg);
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(hook) = test_hooks.before_commit_link_or_rename {
+                hook(part_path);
+            }
+            let staged = if let (Some(ref id), PublishNoReplaceMode::Native) =
+                (&expected_id, publish_mode)
+            {
+                match stage_verified_part(part_path, id) {
+                    Ok(s) => Some(s),
+                    Err(StagePartError::IdentityMismatch(msg)) => {
+                        drop(open_part);
+                        return Err(msg);
+                    }
+                    Err(StagePartError::HardLinkUnsupported(e)) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(format!(
+                            "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
+                        ));
+                    }
+                    Err(StagePartError::Io(e)) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(format!("发布下载文件失败: {e}"));
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            drop(open_part);
+            let src_for_link = staged.as_ref().map(|s| s.path.as_path()).unwrap_or(part_path);
+            let pub_res =
+                publish_no_overwrite_keep_part_with_mode(src_for_link, final_path, publish_mode)
+                    .await;
+            drop(staged);
+            if let Some(ref id) = expected_id {
+                if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
+                    remove_temp_file(part_path).await;
+                }
+            } else {
+                remove_temp_file(part_path).await;
+            }
+            #[cfg(not(windows))]
+            drop(open_part);
+            match pub_res {
                 Ok(()) => Ok(json!({ "localPath": local_path, "bytes": bytes, "skipped": false })),
                 Err(PublishNoOverwriteError::AlreadyExists) => {
-                    remove_temp_file(&part_path).await;
                     Ok(json!({ "localPath": local_path, "skipped": true }))
                 }
                 Err(
                     PublishNoOverwriteError::Unsupported(e) | PublishNoOverwriteError::Other(e),
-                ) => {
-                    remove_temp_file(&part_path).await;
-                    Err(format!("发布下载文件失败: {e}"))
-                }
+                ) => Err(format!("发布下载文件失败: {e}")),
             }
         }
         DownloadConflictPolicy::Rename => {
             if !enter_publish() {
-                remove_temp_file(&part_path).await;
-                return Ok(json!({ "localPath": local_path, "cancelled": true }));
+                drop(open_part);
+                return handle_cancelled(part_path).await;
             }
-            match publish_local_with_rename_with_mode(
-                &part_path,
-                &final_path,
-                &file_name,
+            let expected_id = if let Some(ref file) = open_part {
+                match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
+                    Ok(id) => Some(id),
+                    Err(msg) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(msg);
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(hook) = test_hooks.before_commit_link_or_rename {
+                hook(part_path);
+            }
+            let staged = if let (Some(ref id), PublishNoReplaceMode::Native) =
+                (&expected_id, publish_mode)
+            {
+                match stage_verified_part(part_path, id) {
+                    Ok(s) => Some(s),
+                    Err(StagePartError::IdentityMismatch(msg)) => {
+                        drop(open_part);
+                        return Err(msg);
+                    }
+                    Err(StagePartError::HardLinkUnsupported(e)) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(format!(
+                            "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
+                        ));
+                    }
+                    Err(StagePartError::Io(e)) => {
+                        drop(open_part);
+                        remove_temp_file(part_path).await;
+                        return Err(format!("发布下载文件失败: {e}"));
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            drop(open_part);
+            let src_for_link = staged.as_ref().map(|s| s.path.as_path()).unwrap_or(part_path);
+            let pub_res = publish_local_with_rename_keep_part_with_mode(
+                src_for_link,
+                final_path,
+                file_name,
                 publish_mode,
             )
-            .await
-            {
+            .await;
+            drop(staged);
+            if let Some(ref id) = expected_id {
+                if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
+                    remove_temp_file(part_path).await;
+                }
+            } else {
+                remove_temp_file(part_path).await;
+            }
+            #[cfg(not(windows))]
+            drop(open_part);
+            match pub_res {
                 Ok(published) => Ok(json!({
                     "localPath": published.to_string_lossy(),
                     "renamed": published != final_path,
                     "skipped": false,
                     "bytes": bytes,
                 })),
-                Err(e) => {
-                    remove_temp_file(&part_path).await;
-                    Err(e)
-                }
+                Err(e) => Err(e),
             }
         }
     }

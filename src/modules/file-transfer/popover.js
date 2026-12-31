@@ -5,9 +5,14 @@ import { icon } from '../../shared/icons.js';
 import { fmtClock, fmtDuration, fmtSize, fmtSpeed, rateOf, remainingMs } from '../../shared/format.js';
 import { popupPosition } from '../interaction.js';
 import {
-  STAGE_ICON, STAGE_TEXT, VERB, activeCount, conflictOpen, findTask, isTerminal, openConflictDialog,
-  openLocalPath, pendingConflicts, revealLastDownload, revealLocalPath, tasks,
+  getTransferActions, isTaskOpBusy, releaseTaskOp, tryAcquireTaskOp,
+} from './actions.js';
+import {
+  STAGE_ICON, STAGE_TEXT, VERB, activeCount, conflictOpen, findTask, isTerminal,
+  openConflictDialog, openLocalPath, pendingConflicts, revealLastDownload, revealLocalPath, tasks,
 } from './store.js';
+
+const isLiveRunning = (t) => !isTerminal(t) && t.stage !== 'paused';
 
 let taskPopoverOpen = false;
 /// taskId → 行元素。行按任务复用、原地更新:进度每 0.5s 一次,整表重建会在
@@ -25,9 +30,9 @@ export function scheduleRender() {
   }, 150);
 }
 
-/// 浮层打开且有在途任务时每秒刷新:没有新数据时速度要能消失。
+/// 浮层打开且有活跃运行任务时每秒刷新:没有新数据时速度要能消失;paused 不驱动空转定时器。
 function syncTicker() {
-  const want = taskPopoverOpen && tasks.some((t) => !isTerminal(t));
+  const want = taskPopoverOpen && tasks.some((t) => isLiveRunning(t));
   if (want && !ticker) ticker = setInterval(renderTaskCenter, 1000);
   else if (!want && ticker) {
     clearInterval(ticker);
@@ -90,7 +95,12 @@ function liveRate(t, now = Date.now()) {
 }
 
 function barPercent(t) {
-  if (isTerminal(t) || isMulti(t) || !(t.total > 0)) return null;
+  if (isMulti(t) || !(t.total > 0)) return null;
+  if (t.stage === 'paused') return Math.min(100, Math.floor((t.bytes * 100) / t.total));
+  if ((t.stage === 'failed' || t.stage === 'interrupted') && (t.checkpointId || t.bytes > 0)) {
+    return Math.min(100, Math.floor((t.bytes * 100) / t.total));
+  }
+  if (isTerminal(t)) return null;
   return Math.min(100, Math.floor((t.bytes * 100) / t.total));
 }
 
@@ -106,7 +116,29 @@ function downloadLocation(t) {
 function progressText(t) {
   if (t.stage === 'waiting') return `「${t.conflict?.name || '同名项'}」有冲突,点击此行处理`;
   if (t.userCancelled || t.stage === 'cancelling') return '正在取消…';
+  if (t.pauseRequested) return '正在暂停并保存断点…';
   if (t.stage === 'queued') return '排队中';
+  if (t.stage === 'preparing') return '准备中…';
+  if (t.stage === 'paused') {
+    const parts = ['已暂停'];
+    if (t.total > 0) parts.push(`${fmtSize(t.bytes)} / ${fmtSize(t.total)}`);
+    else if (t.bytes > 0) parts.push(fmtSize(t.bytes));
+    if (t.resumable && t.checkpointId) parts.push('已保留断点');
+    return parts.join(' · ');
+  }
+  if (t.stage === 'stalled') {
+    const secs = Math.max(1, Math.round((t.stalledMs || 0) / 1000));
+    const parts = [`网络停滞（已等待 ${secs} 秒）`];
+    if (t.total > 0) parts.push(`${fmtSize(t.bytes)} / ${fmtSize(t.total)}`);
+    else if (t.bytes > 0) parts.push(fmtSize(t.bytes));
+    return parts.join(' · ');
+  }
+  if (t.stage === 'retrying') {
+    const parts = [`网络抖动，正在重试 (${t.retryAttempt || 1}/${t.retryMaxAttempts || 3})…`];
+    if (t.total > 0) parts.push(`${fmtSize(t.bytes)} / ${fmtSize(t.total)}`);
+    else if (t.bytes > 0) parts.push(fmtSize(t.bytes));
+    return parts.join(' · ');
+  }
   const rate = liveRate(t);
   const parts = [];
   if (isMulti(t)) {
@@ -122,6 +154,7 @@ function progressText(t) {
     if (rate) parts.push(fmtSpeed(rate));
     const eta = remainingMs(t.bytes, t.total, rate);
     if (eta != null) parts.push('剩余 ' + fmtDuration(eta));
+    if (t.statusNote) parts.push(t.statusNote);
   }
   return parts.join(' · ') || '准备中…';
 }
@@ -135,7 +168,13 @@ function placeText(t) {
 }
 
 function summaryText(t) {
-  if (t.stage === 'failed' || t.stage === 'interrupted') return t.error || t.lastFailure || STAGE_TEXT[t.stage];
+  if (t.stage === 'failed' || t.stage === 'interrupted') {
+    const msg = t.error || t.lastFailure || STAGE_TEXT[t.stage];
+    if (t.resumable && t.checkpointId && t.bytes > 0) {
+      return `已保留断点 ${fmtSize(t.bytes)} · ${msg}`;
+    }
+    return msg;
+  }
   const parts = [];
   if (t.stage === 'cancelled') parts.push('已取消');
   if (isMulti(t)) {
@@ -163,42 +202,166 @@ function infoTitle(t, text) {
   return lines.join('\n');
 }
 
+function canRetryTask(t) {
+  if (t.kind === 'download') return !!(t.localPath || t.retry);
+  if (t.kind === 'upload') return !!t.retry;
+  if (t.kind === 'copy') return !!t.retry;
+  return false;
+}
+
 function taskActions(t) {
-  if (!isTerminal(t)) {
+  if (isLiveRunning(t)) {
     const pending = t.userCancelled || t.stage === 'cancelling';
-    return [{ action: 'cancel', glyph: 'stop', title: pending ? '正在取消…' : '取消此任务', disabled: pending }];
+    const actions = [];
+    if (t.kind === 'download' && t.localPath && !isMulti(t) && t.supportsPause) {
+      const pauseDisabled = pending || t.pauseRequested || t.stage === 'preparing';
+      actions.push({
+        action: 'pause',
+        glyph: 'pause',
+        title: t.pauseRequested ? '正在暂停…' : '暂停并保留断点',
+        disabled: pauseDisabled,
+      });
+    }
+    actions.push({ action: 'cancel', glyph: 'stop', title: pending ? '正在取消…' : '取消此任务', disabled: pending });
+    return actions;
+  }
+  if (t.stage === 'paused') {
+    return [
+      { action: 'resume', glyph: 'play', title: '从断点继续下载' },
+      { action: 'retry', glyph: 'rotate', title: '放弃断点并从头重新下载' },
+      { action: 'clear', glyph: 'x', title: '清除记录并清理断点临时文件' },
+    ];
   }
   const actions = [];
+  if (t.stage === 'failed' || t.stage === 'interrupted') {
+    if (t.kind === 'download' && t.localPath && t.resumable && t.checkpointId) {
+      actions.push({ action: 'resume', glyph: 'play', title: '从断点继续下载' });
+      actions.push({ action: 'retry', glyph: 'rotate', title: '放弃断点并从头重新下载' });
+    } else if (canRetryTask(t)) {
+      actions.push({ action: 'retry', glyph: 'rotate', title: '重试此任务' });
+    }
+  }
   const loc = downloadLocation(t);
   if (loc?.isDir) actions.push({ action: 'reveal', glyph: 'folderOpen', title: '打开文件夹' });
   else if (loc) {
     actions.push({ action: 'reveal', glyph: 'folderOpen', title: '在文件夹中显示' });
     actions.push({ action: 'open', glyph: 'externalLink', title: '打开文件' });
   }
-  actions.push({ action: 'clear', glyph: 'x', title: '清除此任务记录' });
+  actions.push({
+    action: 'clear',
+    glyph: 'x',
+    title: t.checkpointId ? '清除记录并清理断点临时文件' : '清除此任务记录',
+  });
   return actions;
+}
+
+async function discardCheckpointOrWarn(t, expectedCheckpointId) {
+  const cpId = expectedCheckpointId || t?.checkpointId;
+  if (!cpId) return true;
+  try {
+    await api('sftp:discardCheckpoint', { checkpointId: cpId });
+    if (t.checkpointId === cpId) {
+      t.checkpointId = '';
+      t.resumable = false;
+    }
+    return true;
+  } catch (err) {
+    toast('清理断点失败:' + (err?.message || String(err)), 'error');
+    return false;
+  }
 }
 
 async function runTaskAction(taskId, action) {
   const t = findTask(taskId);
   if (!t) return;
   if (action === 'clear') {
-    if (!isTerminal(t)) return;
-    const idx = tasks.indexOf(t);
-    if (idx >= 0) tasks.splice(idx, 1);
+    if (isLiveRunning(t) || !tryAcquireTaskOp(t.taskId)) return;
+    try {
+      const cpId = t.checkpointId;
+      if (cpId) {
+        const ok = await discardCheckpointOrWarn(t, cpId);
+        if (!ok) {
+          renderTaskCenter();
+          return;
+        }
+      }
+      if (findTask(taskId) !== t || isLiveRunning(t)) return;
+      const idx = tasks.indexOf(t);
+      if (idx >= 0) tasks.splice(idx, 1);
+      renderTaskCenter();
+    } finally {
+      releaseTaskOp(t.taskId);
+    }
+    return;
+  }
+  if (action === 'pause') {
+    if (!isLiveRunning(t) || t.userCancelled || t.pauseRequested) return;
+    t.pauseRequested = true;
     renderTaskCenter();
+    try {
+      await api('sftp:cancel', { taskId: t.taskId, keepPart: true });
+    } catch (err) {
+      t.pauseRequested = false;
+      renderTaskCenter();
+      toast('暂停失败:' + err.message, 'error');
+    }
     return;
   }
   if (action === 'cancel') {
-    if (t.userCancelled || isTerminal(t)) return;
+    if (t.userCancelled || isTerminal(t) || t.stage === 'paused') return;
     // 先置位:上传/批量下载在文件边界检查它,哪怕此刻没有在途请求可中止
     t.userCancelled = true;
     renderTaskCenter();
     try {
       if (t.kind === 'copy') await api('transfer:cancel', { taskId: t.taskId });
-      else await api('sftp:cancel', { taskId: t.taskId });
+      else await api('sftp:cancel', { taskId: t.taskId, keepPart: false });
     } catch (err) {
       toast('取消失败:' + err.message, 'error');
+    }
+    return;
+  }
+  if (action === 'resume') {
+    if (isLiveRunning(t) || isTaskOpBusy(t.taskId)) return;
+    const handlers = getTransferActions();
+    if (typeof handlers.resumeDownload === 'function') {
+      await handlers.resumeDownload(t);
+    }
+    return;
+  }
+  if (action === 'retry') {
+    if (isLiveRunning(t) || isTaskOpBusy(t.taskId)) return;
+    const handlers = getTransferActions();
+    if (t.kind === 'download' && t.localPath) {
+      if (!tryAcquireTaskOp(t.taskId)) return;
+      try {
+        const cpId = t.checkpointId;
+        if (cpId) {
+          const ok = await discardCheckpointOrWarn(t, cpId);
+          if (!ok) {
+            renderTaskCenter();
+            return;
+          }
+        }
+        if (findTask(taskId) !== t || isLiveRunning(t)) return;
+        if (typeof handlers.retryDownload === 'function') {
+          await handlers.retryDownload(t, { alreadyLocked: true });
+        }
+      } finally {
+        releaseTaskOp(t.taskId);
+      }
+      return;
+    }
+    if (t.kind === 'download' && t.retry && typeof handlers.retryTreeDownload === 'function') {
+      await handlers.retryTreeDownload(t);
+      return;
+    }
+    if (t.kind === 'upload' && t.retry && typeof handlers.retryUpload === 'function') {
+      await handlers.retryUpload(t);
+      return;
+    }
+    if (t.kind === 'copy' && t.retry && typeof handlers.retryCopy === 'function') {
+      await handlers.retryCopy(t.retry);
+      return;
     }
     return;
   }
@@ -208,7 +371,7 @@ async function runTaskAction(taskId, action) {
   else await revealLocalPath(loc.path);
 }
 
-const NON_TERMINAL_STAGES = new Set(['queued', 'transferring', 'waiting', 'cancelling']);
+const NON_TERMINAL_STAGES = new Set(['preparing', 'queued', 'transferring', 'stalled', 'retrying', 'waiting', 'cancelling']);
 const SETTLE_STAGES = new Set(['done', 'done-partial', 'partial', 'failed', 'interrupted']);
 
 function buildDetailRows(t) {
@@ -259,7 +422,15 @@ function buildDetailRows(t) {
     rows.push(['耗时', span]);
   }
   const err = t.error || t.lastFailure;
+  if (t.resumable && t.checkpointId) {
+    const bp = t.total > 0 ? `${fmtSize(t.bytes)} / ${fmtSize(t.total)}（可断点续传）` : `${fmtSize(t.bytes)}（可断点续传）`;
+    rows.push(['断点', bp]);
+  }
+  if (t.retryAttempt > 0) {
+    rows.push(['重试', `第 ${t.retryAttempt}/${t.retryMaxAttempts || 3} 次${t.retryReason ? ` (${t.retryReason})` : ''}`]);
+  }
   if (err) rows.push(['错误', err, 'is-error']);
+  if (t.rawError && t.rawError !== err) rows.push(['详情', t.rawError, 'is-error']);
   return rows;
 }
 
@@ -365,10 +536,14 @@ function updateTaskRow(r, t) {
     (c) => c.task === t || c.task?.taskId === t.taskId || c.conflict?.taskId === t.taskId,
   );
   r.row.classList.toggle('has-conflict', conflict);
-  r.row.classList.toggle('active', !isTerminal(t));
+  r.row.classList.toggle('active', isLiveRunning(t));
   const pct = barPercent(t);
   r.bar.classList.toggle('hidden', pct == null);
-  r.bar.classList.toggle('is-running', pct != null && t.stage === 'transferring');
+  r.bar.classList.toggle('is-running', pct != null && (t.stage === 'transferring' || t.stage === 'preparing'));
+  r.bar.classList.toggle('is-stalled', pct != null && t.stage === 'stalled');
+  r.bar.classList.toggle('is-retrying', pct != null && t.stage === 'retrying');
+  r.bar.classList.toggle('is-paused', pct != null && t.stage === 'paused');
+  r.bar.classList.toggle('is-failed', pct != null && (t.stage === 'failed' || t.stage === 'interrupted'));
   if (pct != null) {
     const ratio = String(Math.max(0, Math.min(1, Number(pct) / 100)));
     if (typeof r.fill.style?.setProperty === 'function') r.fill.style.setProperty('--pct', ratio);
@@ -385,7 +560,14 @@ function updateTaskRow(r, t) {
   if (r.expanded) updateTaskDetail(r, t);
   const actions = taskActions(t);
   const key = actions.map((a) => `${a.action}:${a.title}`).join('|');
-  if (key === r.actionKey) return;
+  if (key === r.actionKey) {
+    // 原位同步 disabled 状态而不重建按钮节点，避免按下与松开之间丢失点击。
+    const btns = r.actions.children || [];
+    for (let i = 0; i < actions.length; i++) {
+      if (btns[i]) btns[i].disabled = !!actions[i].disabled;
+    }
+    return;
+  }
   r.actionKey = key;
   r.actions.innerHTML = '';
   for (const a of actions) {
@@ -412,15 +594,20 @@ export function renderTaskCenter() {
   }
   const active = activeCount();
   const failed = tasks.filter((t) => ['failed', 'partial', 'interrupted'].includes(t.stage)).length;
+  const warned = tasks.some((t) => ['stalled', 'retrying'].includes(t.stage));
   const total = active + failed;
-  const tipText = failed ? `传输任务：${active} 进行中，${failed} 需要注意` : `传输任务：${active} 进行中`;
+  const tipText = failed
+    ? `传输任务：${active} 进行中，${failed} 需要注意`
+    : warned
+      ? `传输任务：${active} 进行中（网络抖动/停滞）`
+      : `传输任务：${active} 进行中`;
   // 左轨底部传输入口是唯一入口(状态栏那颗按钮已下线),徽标与提示只维护这一处
   const railBtn = $('#rail-transfers');
   const railTip = $('#rail-transfers-tip');
   const railBadge = $('#rail-transfer-badge');
   if (railBtn) {
     railBtn.classList.toggle('hidden', !tasks.length);
-    railBtn.classList.toggle('attention', !!failed);
+    railBtn.classList.toggle('attention', !!(failed || warned));
     railBtn.setAttribute('aria-label', tipText);
   }
   if (railTip) {
@@ -527,10 +714,22 @@ export function bindTaskPopoverUi() {
   if (railBtn) railBtn.addEventListener('click', () => { taskAnchorEl = railBtn; toggleTaskPopover(); });
   const clearAll = $('#btn-file-tasks-clear-all');
   if (clearAll) {
-    clearAll.addEventListener('click', () => {
-      // 只清已结束的历史记录:保留活跃任务与待决冲突,不让后端任务失去取消/决策入口。
-      for (let i = tasks.length - 1; i >= 0; i--) {
-        if (isTerminal(tasks[i])) tasks.splice(i, 1);
+    clearAll.addEventListener('click', async () => {
+      // 只清已结束的历史记录:保留活跃任务、暂停任务、正在操作的任务与待决冲突。
+      const candidates = tasks.filter((item) => isTerminal(item));
+      for (const item of candidates) {
+        if (!isTerminal(item) || !tryAcquireTaskOp(item.taskId)) continue;
+        try {
+          if (item.checkpointId) {
+            const ok = await discardCheckpointOrWarn(item, item.checkpointId);
+            if (!ok) continue;
+          }
+          if (!isTerminal(item)) continue;
+          const curIdx = tasks.indexOf(item);
+          if (curIdx >= 0) tasks.splice(curIdx, 1);
+        } finally {
+          releaseTaskOp(item.taskId);
+        }
       }
       for (let i = pendingConflicts.length - 1; i >= 0; i--) {
         const entry = pendingConflicts[i];

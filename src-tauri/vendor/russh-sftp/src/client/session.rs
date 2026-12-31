@@ -4,7 +4,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::{
     error::Error,
     fs::{File, Metadata, ReadDir},
-    rawsession::{Limits, SftpResult},
+    rawsession::{Limits, PendingRead, SftpResult},
     RawSftpSession,
 };
 use crate::{
@@ -86,6 +86,51 @@ impl SftpSession {
     /// Default: 10 seconds
     pub fn set_timeout(&self, secs: u64) {
         self.session.set_timeout(secs);
+    }
+
+    /// Current per-request response timeout in seconds.
+    pub fn timeout_secs(&self) -> u64 {
+        self.session.timeout_secs()
+    }
+
+    /// Maximum payload size supported for a single `SSH_FXP_READ` request.
+    pub fn max_read_len(&self) -> usize {
+        // read packet overhead: type(1) + id(4) + data_len(4)
+        const READ_OVERHEAD: u32 = 9;
+        self.features
+            .limits
+            .and_then(|l| l.read_len)
+            .unwrap_or_else(|| self.features.max_packet_len.saturating_sub(READ_OVERHEAD) as u64)
+            .max(1) as usize
+    }
+
+    /// Opens a remote file read-only and returns its raw SFTP handle for pipelined reads.
+    pub async fn open_read_handle<T: Into<String>>(&self, filename: T) -> SftpResult<String> {
+        Ok(self
+            .session
+            .open(filename, OpenFlags::READ, FileAttributes::empty())
+            .await?
+            .handle)
+    }
+
+    /// Queues a pipelined `SSH_FXP_READ` on a raw handle without waiting for the response.
+    pub fn read_nowait<H: Into<String>>(
+        &self,
+        handle: H,
+        offset: u64,
+        len: u32,
+    ) -> SftpResult<PendingRead> {
+        self.session.read_nowait(handle, offset, len)
+    }
+
+    /// Closes a raw SFTP file handle and awaits server acknowledgement.
+    pub async fn close_handle<H: Into<String>>(&self, handle: H) -> SftpResult<()> {
+        self.session.close(handle).await.map(|_| ())
+    }
+
+    /// Sends a `CLOSE` packet for a raw SFTP file handle without awaiting acknowledgement.
+    pub fn close_handle_nowait(&self, handle: String) {
+        let _ = self.session.close_nowait(handle);
     }
 
     /// Closes the inner channel stream.
@@ -179,17 +224,43 @@ impl SftpSession {
     /// several batches are in flight at once, so on high-RTT links listing a
     /// large directory costs batches/window round trips instead of batches.
     pub async fn read_dir<P: Into<String>>(&self, path: P) -> SftpResult<ReadDir> {
+        struct DirHandleGuard<'a> {
+            session: &'a RawSftpSession,
+            handle: Option<String>,
+        }
+        impl Drop for DirHandleGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(handle) = self.handle.take() {
+                    let _ = self.session.close_nowait(handle);
+                }
+            }
+        }
+
         let path: String = path.into();
         let parent = Arc::from(path.as_str());
 
         let handle = self.session.opendir(path).await?.handle;
+        let mut guard = DirHandleGuard {
+            session: &self.session,
+            handle: Some(handle),
+        };
         let mut files = vec![];
 
-        for name in self
+        let batches = match self
             .session
-            .readdir_windowed(handle.as_str(), READDIR_WINDOW)
-            .await?
+            .readdir_windowed(guard.handle.as_deref().unwrap_or(""), READDIR_WINDOW)
+            .await
         {
+            Ok(batches) => batches,
+            Err(err) => {
+                if let Some(h) = guard.handle.take() {
+                    let _ = self.session.close(h).await;
+                }
+                return Err(err);
+            }
+        };
+
+        for name in batches {
             files = name
                 .files
                 .into_iter()
@@ -198,7 +269,9 @@ impl SftpSession {
                 .collect();
         }
 
-        self.session.close(handle).await?;
+        if let Some(h) = guard.handle.take() {
+            self.session.close(h).await?;
+        }
 
         Ok(ReadDir {
             parent,

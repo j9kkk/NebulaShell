@@ -1,9 +1,8 @@
 // 目录/批量递归下载引擎：.nbpart 原子发布、取消与逐项失败隔离。
 use super::meta::remote_dir_of;
-use super::transfer::ProgressThrottle;
 use crate::events::emit_evt;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 /// 本地下载目标必须是本平台的绝对路径:Windows 是 `C:\…` / `\\server\share\…`,
 /// 不能按 `/` 开头判断(那样 Windows 上多选/目录下载必然被拒)。
@@ -476,7 +475,6 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     #[cfg(test)] test_hooks: &DownloadTreeTestHooks,
 ) -> Result<u64, String> {
     use std::sync::atomic::Ordering;
-    const CHUNK: usize = 64 * 1024;
     let cancelled = || cancel.map(|c| c.load(Ordering::Acquire)).unwrap_or(false);
     if cancelled() {
         return Err("__cancelled__".into());
@@ -494,59 +492,78 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
         .await
         .map_err(|e| e.to_string())?;
     let expected_len = meta.size;
-    let total = expected_len.unwrap_or(0);
-    let mut remote = sftp.open(remote_path).await.map_err(|e| e.to_string())?;
     let (part_path, mut local) =
         super::transfer::create_exclusive_local_temp(parent_dir, &name).await?;
-    let mut buf = vec![0u8; CHUNK];
-    let mut got: u64 = 0;
-    let mut throttle = ProgressThrottle::new();
     let (task_bytes_before, files_done) = progress_base;
-    loop {
-        if cancelled() {
+    let cfg = super::download_pipeline::PipelineConfig::default();
+    let got = match super::download_pipeline::pipelined_read_to_local(
+        sftp,
+        remote_path,
+        &mut local,
+        0,
+        expected_len,
+        None,
+        None,
+        cancel,
+        &cfg,
+        |ev| match ev {
+            super::download_pipeline::PipelineEvent::Progress {
+                bytes,
+                total,
+                pct,
+                recovered_from_stall,
+            } => {
+                emit_evt(
+                    app,
+                    "sftp:progress",
+                    json!({
+                        "sessionId": session_id, "taskId": task_id, "op": "download",
+                        "name": display, "remoteDir": remote_dir_of(remote_path),
+                        "phase": "transferring", "recovered": recovered_from_stall,
+                        "pct": pct, "bytes": bytes, "total": total,
+                        "taskBytes": task_bytes_before + bytes, "filesDone": files_done,
+                    }),
+                );
+            }
+            super::download_pipeline::PipelineEvent::Stalled {
+                stalled_ms,
+                bytes,
+                total,
+                pct,
+            } => {
+                emit_evt(
+                    app,
+                    "sftp:progress",
+                    json!({
+                        "sessionId": session_id, "taskId": task_id, "op": "download",
+                        "name": display, "remoteDir": remote_dir_of(remote_path),
+                        "phase": "stalled", "stalledMs": stalled_ms,
+                        "pct": pct, "bytes": bytes, "total": total,
+                        "taskBytes": task_bytes_before + bytes, "filesDone": files_done,
+                    }),
+                );
+            }
+            super::download_pipeline::PipelineEvent::CheckpointConfirmed { .. } => {}
+        },
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(super::download_pipeline::PipelineError::Cancelled { .. }) => {
             drop(local);
             super::transfer::remove_temp_file(&part_path).await;
             return Err("__cancelled__".into());
         }
-        let n = match remote.read(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
-                drop(local);
-                super::transfer::remove_temp_file(&part_path).await;
-                return Err(e.to_string());
-            }
-        };
-        if n == 0 {
-            break;
-        }
-        got += n as u64;
-        if let Some(exp) = expected_len {
-            if got > exp {
-                drop(local);
-                super::transfer::remove_temp_file(&part_path).await;
-                return Err(format!(
-                    "远端文件长度在传输中发生变化（预期 {exp} 字节，实际已超过）"
-                ));
-            }
-        }
-        if let Err(e) = local.write_all(&buf[..n]).await {
+        Err(
+            super::download_pipeline::PipelineError::Recoverable { message, .. }
+            | super::download_pipeline::PipelineError::LocalDisk { message, .. }
+            | super::download_pipeline::PipelineError::Fatal { message, .. },
+        ) => {
             drop(local);
             super::transfer::remove_temp_file(&part_path).await;
-            return Err(e.to_string());
+            return Err(message);
         }
-        if let Some(pct) = throttle.tick(got, total) {
-            emit_evt(
-                app,
-                "sftp:progress",
-                json!({
-                    "sessionId": session_id, "taskId": task_id, "op": "download",
-                    "name": display, "remoteDir": remote_dir_of(remote_path), "pct": pct,
-                    "bytes": got, "total": total,
-                    "taskBytes": task_bytes_before + got, "filesDone": files_done,
-                }),
-            );
-        }
-    }
+    };
     if let Err(e) = super::transfer::verify_downloaded_len(expected_len, got) {
         drop(local);
         super::transfer::remove_temp_file(&part_path).await;

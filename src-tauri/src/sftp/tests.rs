@@ -1071,6 +1071,7 @@ async fn download_overwrite_cancel_after_metadata_before_commit_preserves_old_fi
             cancel_in_hook.store(true, Ordering::Release);
         })),
         after_overwrite_gate: None,
+        ..Default::default()
     };
 
     let res = download_with_policy_for_test(

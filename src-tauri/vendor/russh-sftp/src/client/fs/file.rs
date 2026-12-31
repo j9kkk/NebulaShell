@@ -148,6 +148,11 @@ impl Drop for File {
         if self.closed {
             return;
         }
+        // If `poll_shutdown` already sent `Close` and is pending, dropping `f_shutdown`
+        // releases handle accounting cleanly without sending a duplicate `Close`.
+        if self.state.f_shutdown.take().is_some() {
+            return;
+        }
 
         let _ = self.session.close_nowait(std::mem::take(&mut self.handle));
     }

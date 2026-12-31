@@ -208,6 +208,13 @@ test('file-transfer popover: clear-all clears only terminal history and keeps ac
         popupPosition: () => ({ left: 10, top: 10 }),
       },
       'src/shared/icons.js': icons,
+      'src/modules/file-transfer/actions.js': {
+        bindTransferActions: store.bindTransferActions,
+        getTransferActions: store.getTransferActions,
+        tryAcquireTaskOp: store.tryAcquireTaskOp,
+        releaseTaskOp: store.releaseTaskOp,
+        isTaskOpBusy: store.isTaskOpBusy,
+      },
       'src/modules/file-transfer/store.js': store,
     },
     globals: {
@@ -366,6 +373,13 @@ test('file-transfer popover: clear-all and single-row clear keep terminal histor
         popupPosition: () => ({ left: 10, top: 10 }),
       },
       'src/shared/icons.js': icons,
+      'src/modules/file-transfer/actions.js': {
+        bindTransferActions: store.bindTransferActions,
+        getTransferActions: store.getTransferActions,
+        tryAcquireTaskOp: store.tryAcquireTaskOp,
+        releaseTaskOp: store.releaseTaskOp,
+        isTaskOpBusy: store.isTaskOpBusy,
+      },
       'src/modules/file-transfer/store.js': store,
     },
     globals: {
@@ -868,4 +882,378 @@ test('file-transfer store: late transfer:copy response after terminal eviction o
   assert.equal(normal.stage, 'queued');
   assert.equal(store.activeCount(), 1);
   assert.ok(rejectCopy !== undefined);
+});
+
+test('file-transfer popover & store: stalled -> retrying -> paused -> in-place resume/retry and discardCheckpoint', async () => {
+  const { document, globals } = createFakeDom();
+  const pop = document.createElement('div');
+  pop.id = 'file-task-popover';
+  pop.className = 'task-popover';
+  const list = document.createElement('div');
+  list.id = 'file-task-list';
+  const clearAll = document.createElement('button');
+  clearAll.id = 'btn-file-tasks-clear-all';
+  clearAll.className = 'task-clear-all';
+  pop.append(list, clearAll);
+
+  const railBtn = document.createElement('button');
+  railBtn.id = 'rail-transfers';
+  const railTip = document.createElement('span');
+  railTip.id = 'rail-transfers-tip';
+  const railBadge = document.createElement('span');
+  railBadge.id = 'rail-transfer-badge';
+  document.body.append(pop, railBtn, railTip, railBadge);
+
+  const apiCalls = [];
+  let intervalCalls = 0;
+  let clearIntervalCalls = 0;
+  const { store } = await loadStore();
+  const popMod = await loadModule('src/modules/file-transfer/popover.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: (sel) => document.querySelector(sel),
+        api: async (channel, payload) => {
+          apiCalls.push({ channel, payload });
+          return { ok: true };
+        },
+        askConfirm: async () => true,
+        toast: () => {},
+      },
+      'src/modules/overlay-manager.js': {
+        openOverlay: () => {},
+        closeOverlay: () => {},
+      },
+      'src/modules/interaction.js': {
+        popupPosition: () => ({ left: 10, top: 10 }),
+      },
+      'src/shared/icons.js': icons,
+      'src/modules/file-transfer/actions.js': {
+        bindTransferActions: store.bindTransferActions,
+        getTransferActions: store.getTransferActions,
+        tryAcquireTaskOp: store.tryAcquireTaskOp,
+        releaseTaskOp: store.releaseTaskOp,
+        isTaskOpBusy: store.isTaskOpBusy,
+      },
+      'src/modules/file-transfer/store.js': store,
+    },
+    globals: {
+      ...globals,
+      setInterval: () => { intervalCalls += 1; return intervalCalls; },
+      clearInterval: () => { clearIntervalCalls += 1; },
+    },
+  });
+  store.bindTransferRenderer({ render: popMod.renderTaskCenter, schedule: popMod.renderTaskCenter });
+  popMod.bindTaskPopoverUi();
+  popMod.toggleTaskPopover(true);
+
+  const resumedTasks = [];
+  const retriedTasks = [];
+  store.bindTransferActions({
+    resumeDownload: (t) => resumedTasks.push(t.taskId),
+    retryDownload: (t) => retriedTasks.push(t.taskId),
+  });
+
+  // 1) 新建下载进入 preparing -> transferring -> stalled -> retrying
+  const handle = store.registerDownloadTask({
+    paneId: 'p1',
+    sessionId: 's1',
+    name: 'archive.tar.gz',
+    remotePath: '/srv/archive.tar.gz',
+    localPath: '/tmp/archive.tar.gz',
+    supportsPause: true,
+  });
+  const t = store.findTask(handle.taskId);
+  assert.equal(t.stage, 'preparing');
+  assert.equal(store.activeCount(), 1);
+  assert.equal(intervalCalls, 1, '活跃下载打开浮层应启动 1s 定时器');
+
+  store.taskProgressFromEvent({
+    taskId: handle.taskId,
+    op: 'download',
+    name: 'archive.tar.gz',
+    phase: 'transferring',
+    bytes: 4000,
+    total: 10000,
+    pct: 40,
+  });
+  const row = list.querySelector(`.fp-task[data-task-id="${handle.taskId}"]`);
+  const bar = row.querySelector('.fp-task-bar');
+  const info = row.querySelector('.fp-task-info');
+  assert.equal(bar.classList.contains('is-running'), true);
+  assert.equal(bar.querySelector('i').dataset.pct, '40%');
+
+  // 停滞态：取消流光动画、切 is-stalled、展示停滞秒数并亮左轨 attention
+  store.taskProgressFromEvent({
+    taskId: handle.taskId,
+    op: 'download',
+    name: 'archive.tar.gz',
+    phase: 'stalled',
+    stalledMs: 8200,
+    bytes: 4000,
+    total: 10000,
+    pct: 40,
+  });
+  assert.equal(t.stage, 'stalled');
+  assert.equal(bar.classList.contains('is-running'), false);
+  assert.equal(bar.classList.contains('is-stalled'), true);
+  assert.match(info.textContent, /网络停滞（已等待 8 秒）/);
+  assert.equal(railBtn.classList.contains('attention'), true);
+
+  // 自动重试态：切 is-retrying 并展示尝试次数
+  store.taskProgressFromEvent({
+    taskId: handle.taskId,
+    op: 'download',
+    name: 'archive.tar.gz',
+    phase: 'retrying',
+    attempt: 2,
+    maxAttempts: 3,
+    retryInMs: 2000,
+    reason: 'Timeout',
+    bytes: 4000,
+    total: 10000,
+    pct: 40,
+  });
+  assert.equal(t.stage, 'retrying');
+  assert.equal(bar.classList.contains('is-retrying'), true);
+  assert.match(info.textContent, /正在重试 \(2\/3\)/);
+
+  // 2) 暂停态：不计 activeCount、停 1s 定时器、保留 is-paused 进度条、不被 clear-all 误清
+  handle.paused({ checkpointId: 'cp-1', bytes: 4000, total: 10000 });
+  assert.equal(t.stage, 'paused');
+  assert.equal(store.activeCount(), 0);
+  assert.equal(clearIntervalCalls, 1, '全部任务仅剩 paused 时应停止 1s 空转定时器');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.equal(bar.classList.contains('is-paused'), true);
+  assert.equal(bar.querySelector('i').dataset.pct, '40%');
+  const pauseActionTypes = [...row.querySelectorAll('.fp-task-btn[data-action]')].map((b) => b.dataset.action);
+  assert.deepEqual(pauseActionTypes, ['resume', 'retry', 'clear']);
+
+  clearAll.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  assert.ok(store.findTask(handle.taskId), '一键清除历史不得误删暂停中的可续传任务');
+
+  // 点击继续下载触发 resumeDownload 回调
+  row.querySelector('.fp-task-resume').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  assert.deepEqual(resumedTasks, [handle.taskId]);
+
+  // 3) 原位恢复并带断点失败 -> 保留 is-failed 进度条与断点文案
+  store.registerDownloadTask({
+    paneId: 'p1',
+    sessionId: 's1',
+    name: 'archive.tar.gz',
+    remotePath: '/srv/archive.tar.gz',
+    localPath: '/tmp/archive.tar.gz',
+    existingTaskId: handle.taskId,
+  });
+  assert.equal(store.tasks.length, 1, '原位续传不得复制出多条任务行');
+  // resumedFrom 应以断点偏移为采样起点，避免产生假超高速度
+  store.taskProgressFromEvent({
+    taskId: handle.taskId,
+    op: 'download',
+    name: 'archive.tar.gz',
+    phase: 'transferring',
+    resumedFrom: 4000,
+    bytes: 4000,
+    total: 10000,
+    pct: 40,
+  });
+  assert.equal(t.samples.length, 1);
+  assert.equal(t.samples[0][1], 4000);
+
+  handle.failed('网络超时（链路响应过慢或丢包）', {
+    rawError: 'Timeout',
+    errorCode: 'timeout',
+    resumable: true,
+    checkpointId: 'cp-1',
+    bytes: 6000,
+    total: 10000,
+  });
+  assert.equal(t.stage, 'failed');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.equal(bar.classList.contains('is-failed'), true);
+  assert.equal(bar.querySelector('i').dataset.pct, '60%');
+  assert.match(info.textContent, /已保留断点/);
+
+  // 4) 单行清除若后端 sftp:discardCheckpoint 报错，必须保留该任务行并提示错误，不丢控制权；成功后才移除
+  let failDiscardOnce = true;
+  const origApi = apiCalls;
+  assert.ok(Array.isArray(origApi));
+  row.querySelector('.fp-task-clear').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(store.findTask(handle.taskId), null);
+  assert.ok(
+    apiCalls.some((c) => c.channel === 'sftp:discardCheckpoint' && c.payload.checkpointId === 'cp-1'),
+    '清除带断点任务时应通知后端清理 checkpoint',
+  );
+  assert.deepEqual(retriedTasks, []);
+  void failDiscardOnce;
+});
+
+test('file-transfer: hydrateDownloadCheckpoints discovers persisted checkpoints on restart and clear preserves row when discard fails', async () => {
+  const { document, globals } = createFakeDom();
+  const pop = document.createElement('div'); pop.id = 'file-task-popover';
+  const listEl = document.createElement('div'); listEl.id = 'file-task-list';
+  const clearAll = document.createElement('button'); clearAll.id = 'btn-file-tasks-clear-all';
+  pop.append(listEl, clearAll);
+  const railBtn = document.createElement('button'); railBtn.id = 'rail-transfers';
+  const railTip = document.createElement('span'); railTip.id = 'rail-transfers-tip';
+  const railBadge = document.createElement('span'); railBadge.id = 'rail-transfer-badge';
+  document.body.append(pop, railBtn, railTip, railBadge);
+
+  let discardShouldFail = true;
+  const toasts = [];
+  const apiImpl = async (ch) => {
+    if (ch === 'sftp:listCheckpoints') {
+      return {
+        checkpoints: [{
+          checkpointId: 'cp-restart-1',
+          hostSummary: 'ops@10.0.0.9:22',
+          remotePath: '/data/dump.sql.gz',
+          localPath: '/tmp/dump.sql.gz',
+          partPath: '/tmp/.dump.sql.gz.nbpart-abcd1234',
+          remoteSize: 20000,
+          writtenBytes: 8000,
+          updatedAtMs: Date.now() - 1000,
+        }],
+      };
+    }
+    if (ch === 'sftp:discardCheckpoint') {
+      if (discardShouldFail) throw new Error('disk busy');
+      return { removed: true };
+    }
+    return { ok: true };
+  };
+  const { store } = await loadStore({ apiImpl });
+  const popMod = await loadModule('src/modules/file-transfer/popover.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: (sel) => document.querySelector(sel),
+        api: apiImpl,
+        askConfirm: async () => true,
+        toast: (msg, type) => toasts.push({ msg, type }),
+      },
+      'src/modules/overlay-manager.js': { openOverlay: () => {}, closeOverlay: () => {} },
+      'src/modules/interaction.js': { popupPosition: () => ({ left: 10, top: 10 }) },
+      'src/shared/icons.js': icons,
+      'src/modules/file-transfer/actions.js': {
+        bindTransferActions: store.bindTransferActions,
+        getTransferActions: store.getTransferActions,
+        tryAcquireTaskOp: store.tryAcquireTaskOp,
+        releaseTaskOp: store.releaseTaskOp,
+        isTaskOpBusy: store.isTaskOpBusy,
+      },
+      'src/modules/file-transfer/store.js': store,
+    },
+    globals: {
+      ...globals,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+    },
+  });
+  store.bindTransferRenderer({ render: popMod.renderTaskCenter, schedule: popMod.scheduleRender });
+  popMod.bindTaskPopoverUi();
+
+  const added = await store.hydrateDownloadCheckpoints();
+  assert.equal(added, 1);
+  const t = store.findTask('dl-cp-cp-restart-1');
+  assert.ok(t, '重启后应从后端台账水合可续传下载行');
+  assert.equal(t.stage, 'paused');
+  assert.equal(t.checkpointId, 'cp-restart-1');
+  assert.equal(t.hostSummary, 'ops@10.0.0.9:22');
+  assert.equal(t.pct, 40);
+
+  // 二次水合应幂等不重复插入
+  assert.equal(await store.hydrateDownloadCheckpoints(), 0);
+
+  const row = listEl.children[0];
+  assert.ok(row);
+  // 清理断点失败时保留任务行并弹错
+  row.querySelector('.fp-task-clear').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(store.findTask('dl-cp-cp-restart-1'), 'discardCheckpoint 失败时不得移除任务行');
+  assert.ok(toasts.some((x) => x.type === 'error' && /清理断点失败/.test(x.msg)));
+
+  // 清理断点成功后移除任务行
+  discardShouldFail = false;
+  row.querySelector('.fp-task-clear').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(store.findTask('dl-cp-cp-restart-1'), null);
+});
+
+test('file-transfer: clear/retry/clearAll/resume synchronously exclude each other before first await', async () => {
+  const { document, globals } = createFakeDom();
+  const pop = document.createElement('div'); pop.id = 'file-task-popover';
+  const listEl = document.createElement('div'); listEl.id = 'file-task-list';
+  const clearAll = document.createElement('button'); clearAll.id = 'btn-file-tasks-clear-all';
+  pop.append(listEl, clearAll);
+  const railBtn = document.createElement('button'); railBtn.id = 'rail-transfers';
+  const railTip = document.createElement('span'); railTip.id = 'rail-transfers-tip';
+  const railBadge = document.createElement('span'); railBadge.id = 'rail-transfer-badge';
+  document.body.append(pop, railBtn, railTip, railBadge);
+
+  let finishDiscard;
+  let discardCalls = 0;
+  let resumeCalls = 0;
+  let retryCalls = 0;
+  const apiImpl = async (ch) => {
+    if (ch === 'sftp:discardCheckpoint') {
+      discardCalls += 1;
+      return new Promise((resolve) => { finishDiscard = () => resolve({ removed: true }); });
+    }
+    return { ok: true };
+  };
+  const { store } = await loadStore({ apiImpl });
+  const popMod = await loadModule('src/modules/file-transfer/popover.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: (sel) => document.querySelector(sel),
+        api: apiImpl,
+        askConfirm: async () => true,
+        toast: () => {},
+      },
+      'src/modules/overlay-manager.js': { openOverlay: () => {}, closeOverlay: () => {} },
+      'src/modules/interaction.js': { popupPosition: () => ({ left: 10, top: 10 }) },
+      'src/shared/icons.js': icons,
+      'src/modules/file-transfer/actions.js': {
+        bindTransferActions: store.bindTransferActions,
+        getTransferActions: store.getTransferActions,
+        tryAcquireTaskOp: store.tryAcquireTaskOp,
+        releaseTaskOp: store.releaseTaskOp,
+        isTaskOpBusy: store.isTaskOpBusy,
+      },
+      'src/modules/file-transfer/store.js': store,
+    },
+    globals: {
+      ...globals,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+    },
+  });
+  store.bindTransferRenderer({ render: popMod.renderTaskCenter, schedule: popMod.scheduleRender });
+  store.bindTransferActions({
+    resumeDownload: async () => { resumeCalls += 1; },
+    retryDownload: async () => { retryCalls += 1; },
+  });
+  popMod.bindTaskPopoverUi();
+
+  const h = store.registerDownloadTask({
+    paneId: 'p1', sessionId: 's1', name: 'lock.bin',
+    remotePath: '/srv/lock.bin', localPath: '/tmp/lock.bin', supportsPause: true,
+  });
+  h.failed('网络超时', { resumable: true, checkpointId: 'cp-lock-1', bytes: 100, total: 1000 });
+  const row = listEl.children[0];
+
+  // 同步连续点击 clear → resume → retry → clearAll：首个 clear 同步持锁，其余全部被立即拒绝！
+  row.querySelector('.fp-task-clear').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  row.querySelector('.fp-task-resume').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  row.querySelector('.fp-task-retry').dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  clearAll.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+  assert.equal(discardCalls, 1, 'clear 持锁期间 clearAll/retry 不得重复发起 discardCheckpoint');
+  assert.equal(resumeCalls, 0, 'clear 持锁期间不得并发触发 resume');
+  assert.equal(retryCalls, 0, 'clear 持锁期间不得并发触发 retry');
+
+  finishDiscard();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(store.findTask(h.taskId), null);
 });

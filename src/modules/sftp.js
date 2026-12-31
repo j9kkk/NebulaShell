@@ -5,8 +5,10 @@ import { bindFileActions } from './sftp/state.js';
 import { loadFileDir } from './sftp/pane.js';
 import {
   openFileCtxMenu, openRemoteOrEdit, startMkdir, commitFileRename, uploadLocalPaths,
+  resumeSingleDownloadTask, retrySingleDownloadTask, retryTreeDownloadTask, retryUploadTask,
 } from './sftp/ops.js';
 import { wasRecentDrag } from './file-transfer.js';
+import { bindTransferActions } from './file-transfer/actions.js';
 
 bindFileActions({
   loadFileDir,
@@ -16,6 +18,13 @@ bindFileActions({
   commitFileRename,
   startMkdir,
   uploadLocalPaths,
+});
+
+bindTransferActions({
+  resumeDownload: resumeSingleDownloadTask,
+  retryDownload: retrySingleDownloadTask,
+  retryTreeDownload: retryTreeDownloadTask,
+  retryUpload: retryUploadTask,
 });
 
 export * from './sftp/state.js';

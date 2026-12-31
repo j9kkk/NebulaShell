@@ -3,12 +3,13 @@ import { ctxSections } from '../../shared/menu-spec.js';
 import { fmtDateTime, fmtMtime, fmtSize } from '../../shared/format.js';
 import { accelOf } from '../keymap.js';
 import { escapeHtml } from '../../shared/host-util.js';
-import { isUncertainSftpError } from '../../shared/sftp-error.js';
+import { classifyTransferError, isUncertainSftpError } from '../../shared/sftp-error.js';
 import { openRemoteEditor } from '../remote-editor.js';
 import {
   openLocalPath, registerUploadTask, registerDownloadTask, registerTreeDownloadTask,
   revealLocalPath, taskProgressFromEvent, submitCopyTask,
 } from '../file-transfer.js';
+import { getTransferActions, releaseTaskOp, tryAcquireTaskOp } from '../file-transfer/actions.js';
 import {
   allFilePanes, fileActions, filePaneFromEl, filePanesIn, findFilePane, focusedFilePane, formatModeOctal, isFilePaneCurrent,
   lastCtxPos, noteCtxPos, ownerOf, paneSession, paneSnapshot, q, remoteEntryPath,
@@ -156,6 +157,315 @@ export async function duplicateEntry(en, pane) {
 
 /* ---------------- 文件操作(快照语义) ---------------- */
 
+function canonicalHostSummary(host) {
+  if (!host || !host.host) return '';
+  const port = Number.isFinite(Number(host.port)) && Number(host.port) > 0 ? Number(host.port) : 22;
+  return `${host.username || ''}@${host.host}:${port}`;
+}
+
+function sessionMatchesHostSummary(session, hostSummary) {
+  if (!session || session.status !== 'connected') return false;
+  if (!hostSummary) return true;
+  return canonicalHostSummary(session.host) === hostSummary;
+}
+
+function resolveLiveSessionId({ paneId, sessionId, hostId, hostSummary = '' }) {
+  const pane = paneId ? findFilePane(paneId) : null;
+  const fromPane = pane ? paneSession(pane) : null;
+  if (fromPane?.sessionId) {
+    const livePaneSess = state.sessions.get(fromPane.sessionId) || { ...fromPane, status: 'connected' };
+    if (sessionMatchesHostSummary(livePaneSess, hostSummary)) return fromPane.sessionId;
+  }
+  const direct = sessionId ? state.sessions.get(sessionId) : null;
+  if (direct && sessionMatchesHostSummary(direct, hostSummary)) return direct.sessionId;
+  if (hostId) {
+    for (const s of state.sessions.values()) {
+      if (s.host?.id === hostId && sessionMatchesHostSummary(s, hostSummary)) return s.sessionId;
+    }
+  }
+  if (hostSummary) {
+    for (const s of state.sessions.values()) {
+      if (sessionMatchesHostSummary(s, hostSummary)) return s.sessionId;
+    }
+  }
+  return null;
+}
+
+const ACTIONABLE_DOWNLOAD_STAGES = new Set(['paused', 'failed', 'interrupted']);
+
+function isLiveDownloadActionable(
+  live,
+  { expectedCheckpointId, requireCheckpoint = false, expectedAttemptGen = null } = {},
+) {
+  if (!live) return false;
+  if (live.stage && !ACTIONABLE_DOWNLOAD_STAGES.has(live.stage)) return false;
+  if (expectedAttemptGen != null && live.attemptGen !== expectedAttemptGen) return false;
+  if (requireCheckpoint) {
+    return !!expectedCheckpointId && live.checkpointId === expectedCheckpointId;
+  }
+  if (expectedAttemptGen != null && expectedCheckpointId !== undefined) {
+    return (live.checkpointId || '') === (expectedCheckpointId || '');
+  }
+  if (expectedCheckpointId && live.checkpointId !== expectedCheckpointId) return false;
+  return true;
+}
+
+async function runSingleFileDownload({
+  paneId, sessionId, hostId, hostSummary = '', name, remotePath, localPath, target,
+  existingTaskId = null, checkpointId = '', resetProgress = false, alreadyLocked = false,
+  requireCheckpoint = false, expectedAttemptGen = null,
+}) {
+  if (requireCheckpoint && !checkpointId) return;
+  const lockId = existingTaskId || null;
+  let acquiredLockId = null;
+  if (lockId && !alreadyLocked) {
+    if (!tryAcquireTaskOp(lockId)) return;
+    acquiredLockId = lockId;
+  }
+  try {
+    // 持锁后复核实时任务行是否仍处于可操作态、尝试代次与断点精确匹配，防止过期 toast 把已完成/已推进任务误重启或清空新断点。
+    if (existingTaskId) {
+      const liveFinder = getTransferActions().findTask;
+      if (typeof liveFinder === 'function') {
+        const live = liveFinder(existingTaskId);
+        if (!isLiveDownloadActionable(live, { expectedCheckpointId: checkpointId, requireCheckpoint, expectedAttemptGen })) {
+          return;
+        }
+      }
+    }
+    const resolvedSessionId = existingTaskId
+      ? resolveLiveSessionId({ paneId, sessionId, hostId, hostSummary })
+      : sessionId;
+    if (!resolvedSessionId) {
+      toast(hostSummary ? `目标主机（${hostSummary}）未连接，请先连接原主机后再继续下载` : '当前主机未连接，请先重连后再继续下载', 'error');
+      return;
+    }
+    const resolvedHost = state.sessions.get(resolvedSessionId)?.host;
+    const effectiveSummary = hostSummary || canonicalHostSummary(resolvedHost);
+    if (target) setFilePaneStatus(target, `下载 ${name}…`);
+    const task = registerDownloadTask({
+      paneId,
+      sessionId: resolvedSessionId,
+      hostId,
+      hostSummary: effectiveSummary,
+      name,
+      remotePath,
+      localPath,
+      existingTaskId,
+      resetProgress,
+      supportsPause: true,
+    });
+    const attemptGen = (Number(task.task?.attemptGen) || 0) + 1;
+    if (task.task) task.task.attemptGen = attemptGen;
+    if (!acquiredLockId && !alreadyLocked) {
+      if (!tryAcquireTaskOp(task.taskId)) return;
+      acquiredLockId = task.taskId;
+    }
+    try {
+      // 用户已通过系统另存对话框确认目标路径；后端先写独占临时文件并 flush 成功后才替换，
+      // 取消或失败绝不破坏目标位置原有文件；resumable:true 在暂停/网络中断时安全保留断点。
+      const payload = {
+        sessionId: resolvedSessionId,
+        remotePath,
+        localPath,
+        conflictPolicy: 'overwrite',
+        taskId: task.taskId,
+        resumable: true,
+      };
+      if (checkpointId) payload.checkpointId = checkpointId;
+      const r = await api('sftp:download', payload);
+      // 必须在 task.done(...) 之前显式分支处理 paused / cancelled / failed，防止把结构化失败信封误判为成功。
+      if (r?.paused) {
+        task.paused({ checkpointId: r.checkpointId, bytes: r.bytes, total: r.total });
+        if (target) setFilePaneStatus(target, `已暂停下载 ${name}`);
+        return;
+      }
+      if (r?.cancelled) {
+        task.cancelled();
+        if (target) setFilePaneStatus(target, `已取消下载 ${name}`);
+        return;
+      }
+      if (r?.failed) {
+        const info = classifyTransferError(r.error, r.errorCode);
+        task.failed(info.summary, {
+          rawError: r.error || info.detail,
+          errorCode: info.code,
+          resumable: !!r.resumable,
+          checkpointId: r.checkpointId || '',
+          bytes: r.bytes,
+          total: r.total,
+        });
+        if (target) setFilePaneStatus(target, '下载失败:' + info.summary);
+        if (r.resumable && r.checkpointId) {
+          const expectedCpId = r.checkpointId;
+          const bp = typeof r.bytes === 'number' && r.bytes > 0 ? `（已保留断点 ${fmtSize(r.bytes)}）` : '（已保留断点）';
+          toast(`下载中断${bp}：${info.summary}`, 'error', {
+            action: {
+              label: '继续下载',
+              run: () => resumeSingleDownloadTask(task.task, {
+                expectedCheckpointId: expectedCpId,
+                expectedAttemptGen: attemptGen,
+                requireCheckpoint: true,
+              }),
+            },
+          });
+        } else {
+          toast(`下载失败：${info.summary}`, 'error', {
+            action: {
+              label: '重试',
+              run: () => retrySingleDownloadTask(task.task, {
+                expectedCheckpointId: '',
+                expectedAttemptGen: attemptGen,
+              }),
+            },
+          });
+        }
+        return;
+      }
+      if (r?.conflict) {
+        throw new Error('目标文件已存在，未覆盖');
+      }
+      if (r?.skipped) {
+        task.done(0);
+        if (target) setFilePaneStatus(target, `已跳过下载 ${name}`);
+        return;
+      }
+      const savedPath = r?.localPath || localPath;
+      task.done(r?.bytes, savedPath);
+      if (target) setFilePaneStatus(target, `已保存到 ${savedPath}`);
+      toast(`已下载 ${name}`, 'success', { action: { label: '在文件夹中显示', run: () => revealLocalPath(savedPath) } });
+    } catch (e) {
+      const info = classifyTransferError(e);
+      const keepCheckpoint = !!(checkpointId && info.retryable);
+      const expectedCpId = keepCheckpoint ? checkpointId : '';
+      task.failed(info.summary, {
+        rawError: e?.message || info.detail,
+        errorCode: info.code,
+        ...(keepCheckpoint
+          ? { resumable: true, checkpointId, bytes: task.task?.bytes, total: task.task?.total }
+          : {}),
+      });
+      if (target) setFilePaneStatus(target, '下载失败:' + info.summary);
+      toast('下载失败:' + info.summary, 'error', {
+        action: keepCheckpoint
+          ? {
+            label: '继续下载',
+            run: () => resumeSingleDownloadTask(task.task, {
+              expectedCheckpointId: expectedCpId,
+              expectedAttemptGen: attemptGen,
+              requireCheckpoint: true,
+            }),
+          }
+          : {
+            label: '重试',
+            run: () => retrySingleDownloadTask(task.task, {
+              expectedCheckpointId: '',
+              expectedAttemptGen: attemptGen,
+            }),
+          },
+      });
+    }
+  } finally {
+    if (acquiredLockId) releaseTaskOp(acquiredLockId);
+  }
+}
+
+export async function resumeSingleDownloadTask(t, opts = {}) {
+  if (!t || !t.remotePath || !t.localPath) return;
+  const requireCheckpoint = !!opts.requireCheckpoint;
+  const hasExpectedCp = Object.prototype.hasOwnProperty.call(opts, 'expectedCheckpointId');
+  const expectedCheckpointId = hasExpectedCp ? (opts.expectedCheckpointId || '') : (t.checkpointId || '');
+  const expectedAttemptGen = Object.prototype.hasOwnProperty.call(opts, 'expectedAttemptGen')
+    ? opts.expectedAttemptGen
+    : null;
+  if (!isLiveDownloadActionable(t, { expectedCheckpointId, requireCheckpoint, expectedAttemptGen })) return;
+  const name = t.items?.[0]?.name || t.current || t.remotePath.split('/').pop() || 'file';
+  await runSingleFileDownload({
+    paneId: t.paneId,
+    sessionId: t.srcSessionId,
+    hostId: t.hostId,
+    hostSummary: t.hostSummary || '',
+    name,
+    remotePath: t.remotePath,
+    localPath: t.localPath,
+    target: null,
+    existingTaskId: t.taskId,
+    checkpointId: expectedCheckpointId,
+    resetProgress: !expectedCheckpointId,
+    alreadyLocked: !!opts.alreadyLocked,
+    requireCheckpoint,
+    expectedAttemptGen,
+  });
+}
+
+export async function retrySingleDownloadTask(t, opts = {}) {
+  if (!t || !t.remotePath || !t.localPath) return;
+  const hasExpectedCp = Object.prototype.hasOwnProperty.call(opts, 'expectedCheckpointId');
+  const expectedCheckpointId = hasExpectedCp ? (opts.expectedCheckpointId || '') : undefined;
+  const expectedAttemptGen = Object.prototype.hasOwnProperty.call(opts, 'expectedAttemptGen')
+    ? opts.expectedAttemptGen
+    : null;
+  if (!isLiveDownloadActionable(t, { expectedCheckpointId, expectedAttemptGen })) return;
+  const ownLock = !opts.alreadyLocked;
+  if (ownLock && t.taskId && !tryAcquireTaskOp(t.taskId)) return;
+  try {
+    const liveFinder = getTransferActions().findTask;
+    if (t.taskId && typeof liveFinder === 'function') {
+      const live = liveFinder(t.taskId);
+      if (!isLiveDownloadActionable(live, {
+        expectedCheckpointId: hasExpectedCp ? expectedCheckpointId : (t.checkpointId || ''),
+        expectedAttemptGen,
+      })) return;
+    }
+    if (t.checkpointId) {
+      const cpId = t.checkpointId;
+      try {
+        await api('sftp:discardCheckpoint', { checkpointId: cpId });
+        if (t.checkpointId === cpId) {
+          t.checkpointId = '';
+          t.resumable = false;
+        }
+      } catch (err) {
+        toast('清理旧断点失败:' + (err?.message || String(err)), 'error');
+        return;
+      }
+    }
+    const name = t.items?.[0]?.name || t.current || t.remotePath.split('/').pop() || 'file';
+    await runSingleFileDownload({
+      paneId: t.paneId,
+      sessionId: t.srcSessionId,
+      hostId: t.hostId,
+      hostSummary: t.hostSummary || '',
+      name,
+      remotePath: t.remotePath,
+      localPath: t.localPath,
+      target: null,
+      existingTaskId: t.taskId,
+      checkpointId: '',
+      resetProgress: true,
+      alreadyLocked: true,
+    });
+  } finally {
+    if (ownLock && t.taskId) releaseTaskOp(t.taskId);
+  }
+}
+
+export async function retryTreeDownloadTask(t) {
+  const retry = t?.retry;
+  if (!retry || !retry.names?.length || !retry.localRoot || !retry.cwd) return;
+  const sessionId = resolveLiveSessionId(retry);
+  if (!sessionId) return toast('当前主机未连接，请先重连后再重试', 'error');
+  await runTreeDownload(retry.names, { paneId: retry.paneId, sessionId, cwd: retry.cwd, hostId: retry.hostId }, retry.localRoot);
+}
+
+export async function retryUploadTask(t) {
+  const retry = t?.retry;
+  if (!retry || !retry.localPaths?.length || !retry.cwd) return;
+  const sessionId = resolveLiveSessionId(retry);
+  if (!sessionId) return toast('当前主机未连接，请先重连后再重试', 'error');
+  await uploadLocalPaths(retry.localPaths, { paneId: retry.paneId, sessionId, cwd: retry.cwd });
+}
+
 /// 下载条目(单选/多选/目录统一入口):
 /// - 单文件 → 原有另存对话框(sftp:download);
 /// - 多选或含目录 → 选目标文件夹,走 sftp:downloadTree 递归批量下载。
@@ -172,40 +482,19 @@ export async function downloadEntry(en, paneArg, groupOverride = null) {
     const remotePath = remoteEntryPath(target.cwd, single.name);
     const localPath = await api('dialog:saveFile', { defaultName: single.name });
     if (!localPath) return;
-    setFilePaneStatus(target, `下载 ${single.name}…`);
-    const task = registerDownloadTask({ paneId: target.paneId, sessionId: target.sessionId, name: single.name, remotePath, localPath });
-    try {
-      // 用户已通过系统另存对话框确认目标路径；后端仍先写独占临时文件并 flush 成功后才替换，
-      // 取消或失败绝不破坏目标位置原有文件。
-      const r = await api('sftp:download', {
-        sessionId: target.sessionId,
-        remotePath,
-        localPath,
-        conflictPolicy: 'overwrite',
-        taskId: task.taskId,
-      });
-      if (r?.cancelled) {
-        task.cancelled();
-        setFilePaneStatus(target, `已取消下载 ${single.name}`);
-        return;
-      }
-      if (r?.conflict) {
-        throw new Error('目标文件已存在，未覆盖');
-      }
-      if (r?.skipped) {
-        task.done(0);
-        setFilePaneStatus(target, `已跳过下载 ${single.name}`);
-        return;
-      }
-      const savedPath = r?.localPath || localPath;
-      task.done(r?.bytes);
-      setFilePaneStatus(target, `已保存到 ${savedPath}`);
-      toast(`已下载 ${single.name}`, 'success', { action: { label: '在文件夹中显示', run: () => revealLocalPath(savedPath) } });
-    } catch (e) {
-      task.failed(e.message);
-      setFilePaneStatus(target, '下载失败:' + e.message);
-      toast('下载失败:' + e.message, 'error');
-    }
+    const sessHost = state.sessions.get(target.sessionId)?.host;
+    const hostId = sessHost?.id || '';
+    const hostSummary = canonicalHostSummary(sessHost);
+    await runSingleFileDownload({
+      paneId: target.paneId,
+      sessionId: target.sessionId,
+      hostId,
+      hostSummary,
+      name: single.name,
+      remotePath,
+      localPath,
+      target,
+    });
     return;
   }
   await downloadSelectionToFolder(sel, target);
@@ -217,7 +506,12 @@ export async function downloadSelectionToFolder(sel, target) {
   const localRoot = await api('dialog:pickDirectory');
   if (!localRoot) return;
   const names = sel.map((x) => x.name);
-  const task = registerTreeDownloadTask({ paneId: target.paneId, sessionId: target.sessionId, names, localRoot });
+  await runTreeDownload(names, target, localRoot);
+}
+
+async function runTreeDownload(names, target, localRoot) {
+  const hostId = target.hostId || state.sessions.get(target.sessionId)?.host?.id || '';
+  const task = registerTreeDownloadTask({ paneId: target.paneId, sessionId: target.sessionId, hostId, cwd: target.cwd, names, localRoot });
   setFilePaneStatus(target, `下载 ${names.length} 项…`);
   try {
     // 逐项提交:同一根目录下按"选中名"分别递归;后端逐文件上报进度
@@ -242,9 +536,10 @@ export async function downloadSelectionToFolder(sel, target) {
     setFilePaneStatus(target, summary);
     toast(summary, failed ? 'error' : 'success', done ? { action: { label: '打开文件夹', run: () => openLocalPath(localRoot) } } : undefined);
   } catch (e) {
-    task.failed(e.message);
-    setFilePaneStatus(target, '下载失败:' + e.message);
-    toast('下载失败:' + e.message, 'error');
+    const info = classifyTransferError(e);
+    task.failed(info.summary);
+    setFilePaneStatus(target, '下载失败:' + info.summary);
+    toast('下载失败:' + info.summary, 'error');
   }
 }
 
@@ -449,7 +744,7 @@ async function runUploadQueue(paths, target) {
   let allPolicy = null;
   let cancelled = false;
   const names = paths.map((p) => p.split(/[\/\\]/).pop());
-  const handle = registerUploadTask({ paneId: target.paneId, sessionId: target.sessionId, dstDir: target.cwd, names });
+  const handle = registerUploadTask({ paneId: target.paneId, sessionId: target.sessionId, dstDir: target.cwd, names, localPaths: paths });
   for (const localPath of paths) {
     const name = localPath.split(/[\/\\]/).pop();
     if (cancelled || handle.isCancelled()) {
@@ -523,9 +818,18 @@ export function routeProgress(evt) {
     // 阶段事件(skip/mkdir-failed/readdir-failed/file-failed)不带 pct,
     // 只报名称;带 pct 才显示百分比,避免 "undefined%"
     const op = evt.op === 'upload' ? '上传' : '下载';
-    pane.statusText = evt.stage
-      ? `${op} ${evt.name}:${evt.stage}${evt.error ? ' ' + evt.error : ''}`
-      : typeof evt.pct === 'number' ? `${op} ${evt.name} ${evt.pct}%` : `${op} ${evt.name}…`;
+    if (evt.phase === 'stalled') {
+      const secs = Math.max(1, Math.round((evt.stalledMs || 0) / 1000));
+      pane.statusText = `${op} ${evt.name}：网络停滞（已等待 ${secs} 秒）`;
+    } else if (evt.phase === 'retrying') {
+      pane.statusText = `${op} ${evt.name}：正在重试 (${evt.attempt || 1}/${evt.maxAttempts || 3})…`;
+    } else if (evt.phase === 'preparing') {
+      pane.statusText = `准备${op} ${evt.name}…`;
+    } else {
+      pane.statusText = evt.stage
+        ? `${op} ${evt.name}:${evt.stage}${evt.error ? ' ' + evt.error : ''}`
+        : typeof evt.pct === 'number' && evt.pct >= 0 ? `${op} ${evt.name} ${evt.pct}%` : `${op} ${evt.name}…`;
+    }
   }
 }
 

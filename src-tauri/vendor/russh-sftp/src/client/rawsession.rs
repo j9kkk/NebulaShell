@@ -1,9 +1,10 @@
 use bytes::Bytes;
-use dashmap::DashMap as HashMap;
+use dashmap::{DashMap as HashMap, DashSet};
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -29,13 +30,53 @@ use crate::{
 
 pub type SftpResult<T> = Result<T, Error>;
 type SharedRequests = HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>;
+const MAX_DETACHED_CLOSES: usize = 256;
 
 pub(crate) struct SessionInner {
     version: Option<u32>,
     requests: Arc<SharedRequests>,
+    detached_closes: Arc<Mutex<VecDeque<u32>>>,
+    tx: Arc<OnceLock<mpsc::UnboundedSender<Bytes>>>,
+    next_req_id: Arc<AtomicU32>,
+}
+
+impl Drop for SessionInner {
+    fn drop(&mut self) {
+        // Wake all in-flight waiters immediately when the stream read loop exits,
+        // instead of leaving them hanging until the per-request timeout expires.
+        self.requests.clear();
+        if let Ok(mut d) = self.detached_closes.lock() {
+            d.clear();
+        }
+    }
 }
 
 impl SessionInner {
+    /// 当 `OPEN`/`OPENDIR` 调用方在回包前超时或被取消 drop 后，服务端返回的 `HANDLE`
+    /// 无人认领：立刻在读循环内回发一个无等待 `CLOSE`，防止泄漏服务端文件/目录句柄。
+    fn close_orphan_handle(&self, handle: String) {
+        let Some(tx) = self.tx.get() else {
+            return;
+        };
+        if tx.is_closed() {
+            return;
+        }
+        let close_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let Ok(bytes) = Bytes::try_from(Packet::from(Close {
+            id: close_id,
+            handle,
+        })) else {
+            return;
+        };
+        if let Ok(mut detached) = self.detached_closes.lock() {
+            if detached.len() >= MAX_DETACHED_CLOSES {
+                detached.pop_front();
+            }
+            detached.push_back(close_id);
+        }
+        let _ = tx.send(bytes);
+    }
+
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
         if let Some((_, sender)) = self.requests.remove(&id) {
             let validate = if id.is_some() && self.version.is_none() {
@@ -46,10 +87,25 @@ impl SessionInner {
                 Ok(())
             };
 
-            // Ignore send error: receiver was dropped (request timed out).
-            let _ = sender.send(validate.clone().map(|_| packet));
+            if let Err(Ok(Packet::Handle(orphan))) = sender.send(validate.clone().map(|_| packet)) {
+                self.close_orphan_handle(orphan.handle);
+            }
 
             return validate;
+        }
+
+        if let Some(req_id) = id {
+            if let Ok(mut detached) = self.detached_closes.lock() {
+                if let Some(pos) = detached.iter().position(|&x| x == req_id) {
+                    detached.remove(pos);
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Packet::Handle(orphan) = packet {
+            self.close_orphan_handle(orphan.handle);
+            return Ok(());
         }
 
         Err(Error::UnexpectedBehavior(format!(
@@ -113,6 +169,55 @@ impl From<LimitsExtension> for Limits {
     }
 }
 
+/// RAII handle for an in-flight pipelined `SSH_FXP_READ` request.
+/// Automatically removes the request id from `SharedRequests` if dropped
+/// before completion (e.g., on cancellation or window abort), preventing
+/// `DashMap` leaks on shared `SftpSession` instances.
+pub struct PendingRead {
+    id: Option<u32>,
+    rx: Option<oneshot::Receiver<SftpResult<Packet>>>,
+    requests: Arc<SharedRequests>,
+}
+
+impl PendingRead {
+    pub async fn recv(mut self, timeout_secs: u64) -> SftpResult<Data> {
+        let id = self.id;
+        let rx = match self.rx.take() {
+            Some(rx) => rx,
+            None => return Err(Error::UnexpectedBehavior("pending read already consumed".into())),
+        };
+        let result = match runtime::timeout(Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(result)) => {
+                self.id = None;
+                result
+            }
+            Ok(Err(_)) => {
+                self.id = None;
+                self.requests.remove(&id);
+                return Err(Error::UnexpectedBehavior("sender dropped".into()));
+            }
+            Err(error) => {
+                self.id = None;
+                self.requests.remove(&id);
+                return Err(error);
+            }
+        }?;
+        match result {
+            Packet::Data(p) => Ok(p),
+            Packet::Status(p) => Err(p.into()),
+            _ => Err(Error::UnexpectedPacket),
+        }
+    }
+}
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.requests.remove(&Some(id));
+        }
+    }
+}
+
 /// Implements raw work with the protocol in request-response format.
 /// If the server returns a `Status` packet and it has the code Ok
 /// then the packet is returned as Ok in other error cases
@@ -120,10 +225,40 @@ impl From<LimitsExtension> for Limits {
 pub struct RawSftpSession {
     tx: mpsc::UnboundedSender<Bytes>,
     requests: Arc<SharedRequests>,
-    next_req_id: AtomicU32,
+    detached_closes: Arc<Mutex<VecDeque<u32>>>,
+    next_req_id: Arc<AtomicU32>,
     handles: AtomicU64,
+    open_handles_set: DashSet<String>,
     timeout: AtomicU64,
     limits: Limits,
+}
+
+struct RequestGuard<'a> {
+    requests: &'a SharedRequests,
+    id: Option<u32>,
+    armed: bool,
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.requests.remove(&self.id);
+        }
+    }
+}
+
+struct HandleCloseGuard<'a> {
+    session: &'a RawSftpSession,
+    handle: String,
+    armed: bool,
+}
+
+impl Drop for HandleCloseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.release_handle_accounting(&self.handle);
+        }
+    }
 }
 
 macro_rules! into_with_status {
@@ -159,16 +294,27 @@ impl RawSftpSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let req_map = Arc::new(HashMap::new());
+        let detached_closes = Arc::new(Mutex::new(VecDeque::new()));
+        let tx_cell = Arc::new(OnceLock::new());
+        let next_req_id = Arc::new(AtomicU32::new(1));
         let inner = SessionInner {
             version: None,
             requests: req_map.clone(),
+            detached_closes: detached_closes.clone(),
+            tx: tx_cell.clone(),
+            next_req_id: next_req_id.clone(),
         };
 
+        let tx = run(stream, inner);
+        let _ = tx_cell.set(tx.clone());
+
         Self {
-            tx: run(stream, inner),
+            tx,
             requests: req_map,
-            next_req_id: AtomicU32::new(1),
+            detached_closes,
+            next_req_id,
             handles: AtomicU64::new(0),
+            open_handles_set: DashSet::new(),
             timeout: AtomicU64::new(cfg.request_timeout_secs),
             limits: Limits::default(),
         }
@@ -178,6 +324,11 @@ impl RawSftpSession {
     /// Default: 10 seconds
     pub fn set_timeout(&self, secs: u64) {
         self.timeout.store(secs, Ordering::Relaxed);
+    }
+
+    /// Current per-request timeout in seconds.
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout.load(Ordering::Relaxed)
     }
 
     /// Setting limits. For the `limits@openssh.com` extension
@@ -204,21 +355,48 @@ impl RawSftpSession {
 
         let (tx, rx) = oneshot::channel();
         self.requests.insert(id, tx);
-        self.tx.send(bytes)?;
+        if let Err(err) = self.tx.send(bytes) {
+            self.requests.remove(&id);
+            return Err(err.into());
+        }
 
         Ok(rx)
     }
 
     async fn request(&self, id: Option<u32>, packet: Packet) -> SftpResult<Packet> {
         let rx = self.send(id, packet)?;
+        let mut guard = RequestGuard {
+            requests: &self.requests,
+            id,
+            armed: true,
+        };
         let timeout = self.timeout.load(Ordering::Relaxed);
 
-        match runtime::timeout(Duration::from_secs(timeout), rx).await {
-            Ok(Ok(result)) => result,
+        let out = match runtime::timeout(Duration::from_secs(timeout), rx).await {
+            Ok(Ok(result)) => {
+                guard.armed = false;
+                result
+            }
             Ok(Err(_)) => Err(Error::UnexpectedBehavior("sender dropped".into())),
-            Err(error) => {
-                self.requests.remove(&id);
-                Err(error)
+            Err(error) => Err(error),
+        };
+        out
+    }
+
+    fn release_handle_accounting(&self, handle: &str) {
+        if handle.is_empty() || self.open_handles_set.remove(handle).is_none() {
+            return;
+        }
+        let mut cur = self.handles.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.handles.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(next) => cur = next,
             }
         }
     }
@@ -273,40 +451,53 @@ impl RawSftpSession {
             )
             .await?;
 
-        if let Packet::Handle(_) = result {
-            self.handles.fetch_add(1, Ordering::SeqCst);
+        if let Packet::Handle(ref h) = result {
+            if self.open_handles_set.insert(h.handle.clone()) {
+                self.handles.fetch_add(1, Ordering::SeqCst);
+            }
         }
 
         into_with_status!(result, Handle)
     }
 
     pub async fn close<H: Into<String>>(&self, handle: H) -> SftpResult<Status> {
+        let handle = handle.into();
         let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Close {
-                    id,
-                    handle: handle.into(),
-                }
-                .into(),
-            )
-            .await?;
+        let rx = self.send(
+            Some(id),
+            Close {
+                id,
+                handle: handle.clone(),
+            }
+            .into(),
+        )?;
+        let mut req_guard = RequestGuard {
+            requests: &self.requests,
+            id: Some(id),
+            armed: true,
+        };
+        // Decrement handle count at most once per handle (guarded by `open_handles_set`) on Ok ack,
+        // timeout, channel death, or external cancellation so `File::drop` + pending `shutdown()`
+        // can never double-decrement shared handle accounting.
+        let mut handle_guard = HandleCloseGuard {
+            session: self,
+            handle: handle.clone(),
+            armed: true,
+        };
+        let timeout = self.timeout.load(Ordering::Relaxed);
+        let result = match runtime::timeout(Duration::from_secs(timeout), rx).await {
+            Ok(Ok(res)) => {
+                req_guard.armed = false;
+                res?
+            }
+            Ok(Err(_)) => return Err(Error::UnexpectedBehavior("sender dropped".into())),
+            Err(error) => return Err(error),
+        };
 
         if let Packet::Status(status) = &result {
-            if status.status_code == StatusCode::Ok
-                && self
-                    .handles
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |h| {
-                        if h > 0 {
-                            Some(h - 1)
-                        } else {
-                            None
-                        }
-                    })
-                    .is_err()
-            {
-                warn!("attempt to close more handles than exist");
+            handle_guard.armed = false;
+            if status.status_code == StatusCode::Ok {
+                self.release_handle_accounting(&handle);
             }
         }
 
@@ -314,12 +505,30 @@ impl RawSftpSession {
     }
 
     /// Sends a close packet without awaiting the server's acknowledgement.
-    pub(crate) fn close_nowait(
-        &self,
-        handle: String,
-    ) -> SftpResult<oneshot::Receiver<SftpResult<Packet>>> {
+    /// Does not retain an entry in `requests` and releases local handle accounting at most once per handle.
+    pub(crate) fn close_nowait(&self, handle: String) -> SftpResult<()> {
+        if self.tx.is_closed() {
+            return Err(Error::UnexpectedBehavior("session closed".into()));
+        }
         let id = self.use_next_id();
-        self.send(Some(id), Close { id, handle }.into())
+        let bytes = Bytes::try_from(Packet::from(Close {
+            id,
+            handle: handle.clone(),
+        }))?;
+        if let Some(max_len) = self.limits.packet_len {
+            if bytes.len() as u64 > max_len {
+                return Err(Error::Limited("packet exceeds server limit".to_owned()));
+            }
+        }
+        if let Ok(mut detached) = self.detached_closes.lock() {
+            if detached.len() >= MAX_DETACHED_CLOSES {
+                detached.pop_front();
+            }
+            detached.push_back(id);
+        }
+        self.tx.send(bytes)?;
+        self.release_handle_accounting(&handle);
+        Ok(())
     }
 
     pub async fn read<H: Into<String>>(
@@ -347,6 +556,37 @@ impl RawSftpSession {
             .await?;
 
         into_with_status!(result, Data)
+    }
+
+    /// Sends a pipelined `SSH_FXP_READ` without awaiting the server's reply.
+    /// Returns an RAII [`PendingRead`] that cleans up the request table on drop.
+    pub fn read_nowait<H: Into<String>>(
+        &self,
+        handle: H,
+        offset: u64,
+        len: u32,
+    ) -> SftpResult<PendingRead> {
+        if self.limits.read_len.is_some_and(|r| len as u64 > r) {
+            return Err(Error::Limited("read limit reached".to_owned()));
+        }
+
+        let id = self.use_next_id();
+        let rx = self.send(
+            Some(id),
+            Read {
+                id,
+                handle: handle.into(),
+                offset,
+                len,
+            }
+            .into(),
+        )?;
+
+        Ok(PendingRead {
+            id: Some(id),
+            rx: Some(rx),
+            requests: self.requests.clone(),
+        })
     }
 
     pub async fn write<H: Into<String>>(
@@ -495,8 +735,10 @@ impl RawSftpSession {
             )
             .await?;
 
-        if let Packet::Handle(_) = result {
-            self.handles.fetch_add(1, Ordering::SeqCst);
+        if let Packet::Handle(ref h) = result {
+            if self.open_handles_set.insert(h.handle.clone()) {
+                self.handles.fetch_add(1, Ordering::SeqCst);
+            }
         }
 
         into_with_status!(result, Handle)
@@ -534,15 +776,33 @@ impl RawSftpSession {
         handle: &str,
         window: usize,
     ) -> SftpResult<Vec<Name>> {
+        struct InFlightReaddirGuard<'a> {
+            requests: &'a HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>,
+            current_id: Option<u32>,
+            queue: std::collections::VecDeque<(u32, oneshot::Receiver<SftpResult<Packet>>)>,
+        }
+        impl Drop for InFlightReaddirGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.current_id.take() {
+                    self.requests.remove(&Some(id));
+                }
+                while let Some((id, _)) = self.queue.pop_front() {
+                    self.requests.remove(&Some(id));
+                }
+            }
+        }
+
         let mut batches: Vec<Name> = Vec::new();
-        let mut in_flight:
-            std::collections::VecDeque<(u32, oneshot::Receiver<SftpResult<Packet>>)> =
-            std::collections::VecDeque::new();
+        let mut guard = InFlightReaddirGuard {
+            requests: &self.requests,
+            current_id: None,
+            queue: std::collections::VecDeque::new(),
+        };
         let mut eof = false;
         loop {
-            while !eof && in_flight.len() < window {
+            while !eof && guard.queue.len() < window {
                 let id = self.use_next_id();
-                in_flight.push_back((
+                guard.queue.push_back((
                     id,
                     self.send(
                         Some(id),
@@ -554,23 +814,25 @@ impl RawSftpSession {
                     )?,
                 ));
             }
-            let Some((id, rx)) = in_flight.pop_front() else {
+            let Some((id, rx)) = guard.queue.pop_front() else {
                 break;
             };
+            guard.current_id = Some(id);
             let timeout = self.timeout.load(Ordering::Relaxed);
             let result = match runtime::timeout(Duration::from_secs(timeout), rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => return Err(Error::UnexpectedBehavior("sender dropped".to_owned())),
-                Err(error) => {
-                    self.requests.remove(&Some(id));
-                    return Err(error);
+                Ok(Ok(result)) => {
+                    guard.current_id = None;
+                    result
                 }
+                Ok(Err(_)) => return Err(Error::UnexpectedBehavior("sender dropped".to_owned())),
+                Err(error) => return Err(error),
             };
             match result {
                 Ok(Packet::Name(name)) => batches.push(name),
                 Ok(Packet::Status(status)) if status.status_code == StatusCode::Eof => {
                     eof = true;
                 }
+                Ok(Packet::Status(status)) => return Err(Error::Status(status)),
                 Ok(_) => return Err(Error::UnexpectedPacket),
                 Err(e) => return Err(e),
             }
@@ -839,6 +1101,7 @@ impl RawSftpSession {
 
 impl Drop for RawSftpSession {
     fn drop(&mut self) {
+        self.requests.clear();
         let _ = self.close_session();
     }
 }

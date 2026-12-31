@@ -9,12 +9,17 @@
 // - local_open.rs     open_remote / reveal / 系统程序打开、本机临时打开文件清洗与回收;
 // - tests.rs          原 sftp.rs 中 5 处内联测试块;
 // 子模块仅向下依赖 ssh / session_meta / events，彼此无循环依赖。
+mod download_finalize;
+mod download_orchestrator;
+mod download_pipeline;
 mod download_tree;
 mod editor;
 #[cfg(test)]
 mod editor_test;
 mod local_open;
 mod meta;
+mod resume;
+mod resume_io;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -22,6 +27,15 @@ mod transfer;
 pub(crate) use crate::session_meta::normalize_abs;
 pub use crate::session_meta::{is_windows_drive_path, normalize_sftp_path};
 
+pub(crate) use download_finalize::{
+    OrchestratedDownloadRequest, PauseGate, TerminalGateOutcome,
+};
+#[cfg(test)]
+pub(crate) use download_finalize::{finalize_cancelled_or_paused, finalize_failure};
+pub(crate) use download_orchestrator::download_orchestrated;
+#[cfg(test)]
+pub(crate) use download_orchestrator::download_orchestrated_for_test;
+pub(crate) use download_pipeline::PipelineConfig;
 pub(crate) use download_tree::download_tree_with_state_and_gate;
 pub use download_tree::{download_tree, download_tree_with_state, DownloadTreeState};
 #[cfg(test)]
@@ -37,10 +51,14 @@ pub use meta::{
     parse_stat_meta, parse_windows_drives, stat_meta, stat_meta_bsd_cmd, stat_meta_gnu_cmd,
     DRIVES_PROBE_CMD,
 };
+pub(crate) use resume::{record_stop_intent, stop_intent_of, StopIntent};
+#[cfg(test)]
+pub(crate) use resume::{open_regular_part_nofollow, PersistOutcome, RollingTail, StopIntentGuard};
+#[cfg(test)]
+pub(crate) use resume_io::stop_intents_len_for_test;
+pub use resume::{DownloadCheckpoint, DownloadResumeStore};
 pub use transfer::{download, download_with_policy, upload, upload_with_policy};
-pub(crate) use transfer::{
-    download_with_policy_and_gate, upload_with_policy_and_gate, PublishGate,
-};
+pub(crate) use transfer::{upload_with_policy_and_gate, PublishGate};
 #[cfg(test)]
 pub(crate) use transfer::{
     download_with_policy_for_test, download_with_policy_inject_flush_error, DownloadTestHooks,

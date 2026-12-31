@@ -6,7 +6,7 @@ pub(crate) mod runtime;
 mod session;
 
 pub use handler::Handler;
-pub use rawsession::RawSftpSession;
+pub use rawsession::{PendingRead, RawSftpSession};
 pub use session::SftpSession;
 
 use bytes::Bytes;
@@ -66,12 +66,16 @@ where
     }
 }
 
+/// Hard upper bound on a single incoming SFTP frame length (4 MiB) before allocating
+/// the receive buffer, preventing malformed/malicious frames from triggering up to 4 GiB OOM.
+pub const MAX_INCOMING_FRAME_LEN: u32 = 4 * 1024 * 1024;
+
 async fn process_handler<S, H>(stream: &mut S, handler: &mut H) -> Result<(), Error>
 where
     S: AsyncRead + Unpin,
     H: Handler + Send,
 {
-    let mut bytes = read_packet(stream, u32::MAX).await?;
+    let mut bytes = read_packet(stream, MAX_INCOMING_FRAME_LEN).await?;
     Ok(execute_handler(&mut bytes, handler).await?)
 }
 
@@ -93,7 +97,7 @@ where
                 select! {
                     result = process_handler(&mut rd, &mut handler) => {
                         match result {
-                            Err(Error::UnexpectedEof) => break,
+                            Err(Error::UnexpectedEof | Error::IO(_) | Error::BadMessage(_)) => break,
                             Err(err) => warn!("{}", err),
                             Ok(_) => (),
                         }
@@ -103,26 +107,36 @@ where
             }
 
             rc.cancel();
+            drop(handler);
             debug!("read half of sftp stream ended");
         });
     }
 
     runtime::spawn(async move {
+        let mut graceful_close = false;
         loop {
             select! {
                 Some(data) = rx.recv() => {
                     if data.is_empty() {
                         let _ = wr.shutdown().await;
+                        graceful_close = true;
                         break;
                     }
 
-                    let _ = wr.write_all(&data[..]).await;
+                    if wr.write_all(&data[..]).await.is_err() {
+                        break;
+                    }
                 },
                 _ = wc.cancelled() => break,
             }
         }
 
-        wc.cancel();
+        // Only cancel the read half immediately on transport write failure; on graceful
+        // local half-close (`close_session`), let the read half drain in-flight replies or
+        // observe peer EOF / per-request timeout naturally.
+        if !graceful_close {
+            wc.cancel();
+        }
         debug!("write half of sftp stream ended");
     });
 

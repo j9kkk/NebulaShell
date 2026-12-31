@@ -422,11 +422,9 @@ impl SshService {
         let mut config = client::Config::default();
         config.keepalive_interval = Some(std::time::Duration::from_secs(8));
         config.keepalive_max = 6;
-        // 通道接收窗口:默认 2MB/通道。终端与 SFTP 的稳态吞吐远低于此,
-        // 而窗口大小按"连接数 × 通道数"占用内存(分屏/批量/转发/SFTP 叠加)。
-        // 512KB 足以维持高吞吐(受 maximum_packet_size=32KB 限制,吞吐主要取决于往返),
-        // 同时把每条通道的接收缓冲从 2MB 降到 512KB。
-        config.window_size = 512 * 1024;
+        // 通道接收窗口:默认 2MB/通道。1 MiB 兼顾高 RTT/高抖动大文件下载的 BDP
+        // 吞吐空间（如 500ms RTT 下可达 ~2 MB/s/通道），同时仍仅为 russh 默认值的一半。
+        config.window_size = 1024 * 1024;
         Arc::new(config)
     }
 

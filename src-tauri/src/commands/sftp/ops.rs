@@ -142,3 +142,69 @@ where
     drop(reg);
     res
 }
+
+/// 同 [`with_transfer_abort_gate`]，额外提供与 `sftp:cancel` 共享同一 `transfer_aborts` 锁的
+/// `PauseGate`：暂停保存完成后原子确认意图未被升级为取消并摘除登记，彻底封堵 Pause→Cancel 竞态。
+pub(crate) async fn with_transfer_abort_and_pause_gate<F, Fut>(
+    state: &AppState,
+    task_id: Option<&str>,
+    f: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(
+        Option<Arc<AtomicBool>>,
+        Option<crate::sftp::PublishGate>,
+        Option<crate::sftp::PauseGate>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let reg = register_transfer_abort_id(state, task_id)?;
+    let cancel = reg.as_ref().map(|r| r.flag.clone());
+    let publish_gate = reg.as_ref().zip(task_id).map(|(r, id)| {
+        let registry = state.transfer_aborts.clone();
+        let id = id.to_string();
+        let flag = r.flag.clone();
+        Arc::new(move || -> bool {
+            let mut aborts = registry.lock().unwrap();
+            if flag.load(Ordering::Acquire) {
+                return false;
+            }
+            if aborts.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &flag)) {
+                aborts.remove(&id);
+            }
+            true
+        }) as crate::sftp::PublishGate
+    });
+    let pause_gate = reg.as_ref().zip(task_id).map(|(r, id)| {
+        let registry = state.transfer_aborts.clone();
+        let id = id.to_string();
+        let flag = r.flag.clone();
+        Arc::new(move |want_pause: bool| -> crate::sftp::TerminalGateOutcome {
+            let mut aborts = registry.lock().unwrap();
+            let intent = crate::sftp::stop_intent_of(Some(&id));
+            let cancelled_flag = flag.load(Ordering::Acquire);
+            let outcome = if want_pause {
+                if intent == Some(crate::sftp::StopIntent::Pause) {
+                    crate::sftp::TerminalGateOutcome::PauseRequested
+                } else {
+                    crate::sftp::TerminalGateOutcome::Cancelled
+                }
+            } else if !cancelled_flag {
+                crate::sftp::TerminalGateOutcome::Allow
+            } else if intent == Some(crate::sftp::StopIntent::Pause) {
+                crate::sftp::TerminalGateOutcome::PauseRequested
+            } else {
+                crate::sftp::TerminalGateOutcome::Cancelled
+            };
+            if outcome != crate::sftp::TerminalGateOutcome::Cancelled
+                && aborts.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &flag))
+            {
+                aborts.remove(&id);
+            }
+            outcome
+        }) as crate::sftp::PauseGate
+    });
+    let res = f(cancel, publish_gate, pause_gate).await;
+    drop(reg);
+    res
+}
