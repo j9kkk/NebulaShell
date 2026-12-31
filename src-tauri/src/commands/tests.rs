@@ -429,6 +429,11 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
     let transfer_reg =
         RequestRegistration::new(state.transfer_aborts.clone(), "xfer-secret-1".into(), "dup")
             .unwrap();
+    state.transfers.insert_dummy_active_task_for_test(
+        "relay-secret-task",
+        "/secret/src/dir",
+        "/secret/dst/dir",
+    );
     let mon_task = tauri::async_runtime::spawn(async {
         std::future::pending::<()>().await;
     });
@@ -463,7 +468,8 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
     assert_eq!(data["app"]["arch"], std::env::consts::ARCH);
     assert_eq!(data["sessions"]["aiStreamsActive"], 1);
     assert_eq!(data["sessions"]["batchTasksActive"], 1);
-    assert_eq!(data["sessions"]["transfersActive"], 1);
+    assert_eq!(data["sessions"]["transfersActive"], 2);
+    assert_eq!(data["sessions"]["relayTransfersActive"], 1);
     assert_eq!(data["sessions"]["monitorsActive"], 1);
     assert_eq!(data["sessions"]["sshTotal"], 0);
     assert_eq!(data["sessions"]["rdpActive"], 0);
@@ -472,6 +478,7 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
     assert_eq!(data["forwards"]["activeConnections"], 0);
     assert!(data["sshWriteBacklog"]["perSession"].is_array());
     assert_eq!(data["sshWriteBacklog"]["maxPeakBytes"], 0);
+    assert_eq!(data["sshWriteBacklog"]["partial"], false);
 
     // 严格零泄露断言：序列化后的完整 JSON 不得包含任何敏感字段
     let serialized = serde_json::to_string(&res).unwrap();
@@ -487,6 +494,13 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
         "prod-secret-box",
         "batch-secret-1",
         "xfer-secret-1",
+        "relay-secret-task",
+        "/secret/src/dir",
+        "/secret/dst/dir",
+        "secret-relay-host",
+        "secret-file.pem",
+        "sess-src-secret",
+        "sess-dst-secret",
         "sess-secret-mon",
     ] {
         assert!(
@@ -497,9 +511,29 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
         );
     }
 
-    // 验证 ai:abort IPC 通过 CancelRegistry 立即唤醒 CancelToken
+    // 验证 ai:abort IPC 唤醒「已经挂起等待」的 CancelToken 等待者（绝非预取消快路径）
     let ai_tok = ai_reg.token.clone();
     assert!(!ai_tok.is_cancelled());
+    let waiter_tok = ai_tok.clone();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(async move {
+        use std::future::Future;
+        let mut parked_tx = Some(parked_tx);
+        let fut = waiter_tok.cancelled();
+        tokio::pin!(fut);
+        std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            if poll.is_pending() {
+                if let Some(tx) = parked_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+            poll
+        })
+        .await;
+    });
+    parked_rx.await.unwrap();
+    let abort_started = std::time::Instant::now();
     let abort_res = nebula_invoke_generic(
         app.handle().clone(),
         &state,
@@ -510,14 +544,36 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
     .unwrap();
     assert_eq!(abort_res["ok"], true);
     assert!(ai_tok.is_cancelled());
-    tokio::time::timeout(std::time::Duration::from_millis(50), ai_tok.cancelled())
+    tokio::time::timeout(std::time::Duration::from_millis(50), waiter)
         .await
-        .expect("ai:abort must wake CancelToken immediately");
+        .expect("ai:abort must wake parked CancelToken waiter immediately")
+        .unwrap();
+    assert!(
+        abort_started.elapsed() < std::time::Duration::from_millis(35),
+        "ai:abort 唤醒挂起等待者耗时过长: {:?}",
+        abort_started.elapsed()
+    );
+
+    // 验证 SSH 会话锁长期被占用时，诊断快照在有界超时内降级返回 partial=true（不永久卡死）
+    let held_guard = state.ssh.sessions.lock().await;
+    let lock_started = std::time::Instant::now();
+    let partial_diag = state
+        .ssh
+        .diagnostics_snapshot_with_timeout(std::time::Duration::from_millis(15))
+        .await;
+    drop(held_guard);
+    assert_eq!(partial_diag["writeBacklog"]["partial"], true);
+    assert!(
+        lock_started.elapsed() < std::time::Duration::from_millis(150),
+        "SSH 锁争用时诊断采集未按超时上限返回: {:?}",
+        lock_started.elapsed()
+    );
 
     // 清理任务与 CancelRegistration Drop 校验
     if let Some(handle) = state.monitors.lock().unwrap().remove("sess-secret-mon") {
         handle.abort();
     }
+    state.transfers.clear_active_for_test();
     drop(ai_reg);
     assert!(state.ai_aborts.lock().unwrap().is_empty());
     drop(batch_reg);

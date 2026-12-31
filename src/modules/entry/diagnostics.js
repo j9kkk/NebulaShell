@@ -12,21 +12,37 @@ function nowMs() {
 }
 
 function finiteNonNeg(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-const SAFE_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+/// 前端调用 `app:diagnosticsSnapshot` 的最长等待上限（毫秒），防止后端锁竞争或 IPC 悬挂拖死复制按钮。
+export const DIAGNOSTICS_IPC_TIMEOUT_MS = 1500;
+
+const SEMVER_RE = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-(?:alpha|beta|rc|dev|pre)(?:\.\d{1,4})?)?$/;
+const ISO_DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const ALLOWED_PLATFORMS = new Set(['linux', 'macos', 'darwin', 'windows', 'freebsd', 'openbsd', 'netbsd']);
+const ALLOWED_ARCHES = new Set(['x86_64', 'aarch64', 'x86', 'arm', 'riscv64', 'loongarch64', 'powerpc64', 's390x']);
 const ALLOWED_SESSION_KINDS = new Set(['terminal', 'ailink', 'batch']);
 
-function safeToken(value, maxLen = 64) {
+function safeVersion(value) {
   if (typeof value !== 'string') return 'unknown';
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > maxLen || !SAFE_TOKEN_RE.test(trimmed)) return 'unknown';
-  return trimmed;
+  return SEMVER_RE.test(trimmed) ? trimmed : 'unknown';
 }
 
-/// 严格按白名单字段投影后端快照，丢弃一切未知或越界字段，确保 `sanitized: true` 语义可信。
+function safeIsoDate(value) {
+  if (typeof value !== 'string') return 'unknown';
+  const trimmed = value.trim();
+  return ISO_DATE_RE.test(trimmed) ? trimmed : 'unknown';
+}
+
+function safeEnum(value, allowed) {
+  if (typeof value !== 'string') return 'unknown';
+  const trimmed = value.trim();
+  return allowed.has(trimmed) ? trimmed : 'unknown';
+}
+
+/// 严格按白名单字段与语义格式投影后端快照，丢弃一切未知或越界字段，确保 `sanitized: true` 语义可信。
 function sanitizeBackendSnapshot(raw) {
   const app = raw.app && typeof raw.app === 'object' ? raw.app : {};
   const sessions = raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {};
@@ -47,10 +63,10 @@ function sanitizeBackendSnapshot(raw) {
     schemaVersion: finiteNonNeg(raw.schemaVersion) || 1,
     capturedAtMs: finiteNonNeg(raw.capturedAtMs),
     app: {
-      version: safeToken(app.version, 64),
-      releaseDate: safeToken(app.releaseDate, 32),
-      platform: safeToken(app.platform, 32),
-      arch: safeToken(app.arch, 32),
+      version: safeVersion(app.version),
+      releaseDate: safeIsoDate(app.releaseDate),
+      platform: safeEnum(app.platform, ALLOWED_PLATFORMS),
+      arch: safeEnum(app.arch, ALLOWED_ARCHES),
     },
     sessions: {
       sshTotal: finiteNonNeg(sessions.sshTotal),
@@ -67,6 +83,7 @@ function sanitizeBackendSnapshot(raw) {
       aiStreamsActive: finiteNonNeg(sessions.aiStreamsActive),
       batchTasksActive: finiteNonNeg(sessions.batchTasksActive),
       transfersActive: finiteNonNeg(sessions.transfersActive),
+      relayTransfersActive: finiteNonNeg(sessions.relayTransfersActive),
     },
     forwards: {
       runningRules: finiteNonNeg(forwards.runningRules),
@@ -78,6 +95,7 @@ function sanitizeBackendSnapshot(raw) {
       maxQueuedBytes: finiteNonNeg(backlog.maxQueuedBytes),
       maxPeakBytes: finiteNonNeg(backlog.maxPeakBytes),
       truncated: !!backlog.truncated || rawPerSession.length > 64,
+      partial: !!backlog.partial,
       perSession,
     },
   };
@@ -157,7 +175,7 @@ export function collectFrontendDiagnostics() {
 
   return {
     capturedAtMs: Date.now(),
-    platform: String(PLATFORM || 'unknown'),
+    platform: safeEnum(PLATFORM, ALLOWED_PLATFORMS),
     workspace: {
       mode: state.workspace?.mode === 'tiled' ? 'tiled' : 'single',
       tabCount: tabs.length,
@@ -195,17 +213,36 @@ export function collectFrontendDiagnostics() {
   };
 }
 
-/// 合并后端只读 IPC 快照与前端运行态指标；IPC 不可用时平滑降级仅附带前端数据。
-export async function buildDiagnosticsSnapshot() {
+/// 合并后端只读 IPC 快照与前端运行态指标；IPC 不可用或超时时平滑降级仅附带前端数据。
+export async function buildDiagnosticsSnapshot({ ipcTimeoutMs = DIAGNOSTICS_IPC_TIMEOUT_MS } = {}) {
   const frontend = collectFrontendDiagnostics();
   let backend = { available: false };
+  const timeoutMs = typeof ipcTimeoutMs === 'number' && Number.isFinite(ipcTimeoutMs) && ipcTimeoutMs > 0
+    ? ipcTimeoutMs
+    : DIAGNOSTICS_IPC_TIMEOUT_MS;
+  let timer = null;
+  const timedOutSentinel = Symbol('diagnostics_ipc_timeout');
   try {
-    const res = await api('app:diagnosticsSnapshot');
-    if (res && typeof res === 'object' && !Array.isArray(res)) {
+    const ipcPromise = Promise.resolve().then(() => api('app:diagnosticsSnapshot'));
+    // 防止超时分支胜出后迟到的 rejection 触发 unhandledRejection
+    ipcPromise.catch(() => {});
+    const timeoutPromise = new Promise((resolve) => {
+      if (typeof setTimeout === 'function') {
+        timer = setTimeout(() => resolve(timedOutSentinel), timeoutMs);
+      }
+    });
+    const res = typeof setTimeout === 'function'
+      ? await Promise.race([ipcPromise, timeoutPromise])
+      : await ipcPromise;
+    if (res === timedOutSentinel) {
+      backend = { available: false, timedOut: true };
+    } else if (res && typeof res === 'object' && !Array.isArray(res)) {
       backend = sanitizeBackendSnapshot(res);
     }
   } catch {
     backend = { available: false };
+  } finally {
+    if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
   }
   return {
     schemaVersion: 1,
@@ -217,9 +254,9 @@ export async function buildDiagnosticsSnapshot() {
 }
 
 /// 生成并复制脱敏运行时诊断摘要（JSON）到剪贴板，向用户反馈耗时/结果。
-export async function copyDiagnosticsSnapshot() {
+export async function copyDiagnosticsSnapshot(options = {}) {
   const started = nowMs();
-  const snapshot = await buildDiagnosticsSnapshot();
+  const snapshot = await buildDiagnosticsSnapshot(options);
   const text = JSON.stringify(snapshot, null, 2);
   let ok = false;
   try {

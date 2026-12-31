@@ -58,11 +58,13 @@ pub(crate) async fn build_diagnostics_snapshot(state: &AppState) -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len();
-    let transfers_active = state
+    let sftp_transfers_active = state
         .transfer_aborts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len();
+    let relay_transfers_active = state.transfers.active_count();
+    let transfers_active = sftp_transfers_active.saturating_add(relay_transfers_active);
 
     json!({
         "schemaVersion": 1,
@@ -88,6 +90,7 @@ pub(crate) async fn build_diagnostics_snapshot(state: &AppState) -> Value {
             "aiStreamsActive": ai_streams_active,
             "batchTasksActive": batch_tasks_active,
             "transfersActive": transfers_active,
+            "relayTransfersActive": relay_transfers_active,
         },
         "forwards": {
             "runningRules": forward_rules_running,

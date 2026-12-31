@@ -614,6 +614,54 @@ impl TransferManager {
         self.archive_task(task);
     }
 
+    /// 只读脱敏诊断计数：返回当前未终结的活跃跨主机复制任务数（含等待冲突确认中的任务）。
+    pub fn active_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .iter()
+            .filter(|t| !t.is_terminal())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_dummy_active_task_for_test(
+        &self,
+        task_id: &str,
+        src_dir: &str,
+        dst_dir: &str,
+    ) {
+        let endpoint = |sid: &str| crate::session_meta::Endpoint {
+            session_id: sid.to_string(),
+            epoch: 1,
+            label: "secret-relay-host".to_string(),
+            summary: "root@secret-relay-host:22".to_string(),
+        };
+        let task = Arc::new(Task::new(
+            task_id.to_string(),
+            "batch-dummy".to_string(),
+            endpoint("sess-src-secret"),
+            endpoint("sess-dst-secret"),
+            src_dir.to_string(),
+            dst_dir.to_string(),
+            vec!["secret-file.pem".to_string()],
+            false,
+            Arc::new(|_, _| {}),
+        ));
+        let mut reg = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        reg.active.push(task);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_active_for_test(&self) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .clear();
+    }
+
     #[cfg(test)]
     pub(super) fn registry_counts(&self) -> (usize, usize) {
         let reg = self.tasks.lock().unwrap();

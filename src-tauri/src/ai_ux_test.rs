@@ -116,21 +116,39 @@ async fn wait_cancellable_token_wakes_immediately_without_100ms_polling() {
     .unwrap_err();
     assert!(err.contains("超时"), "实际错误: {err}");
 
-    // 2) 取消零 100ms 轮询延迟：60s 空闲等待下取消必须在 <35ms 内唤醒返回 Ok(None)
+    // 2) 取消零 100ms 轮询延迟：通过首次 poll 信号确认 select! 已实际挂起（绝不走预取消分支），
+    // 再触发 cancel()，60s 空闲等待下必须在 <35ms 内唤醒返回 Ok(None)
+    struct SignalOnFirstPoll {
+        tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl std::future::Future for SignalOnFirstPoll {
+        type Output = ();
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+            std::task::Poll::Pending
+        }
+    }
+
     let tok = Arc::new(CancelToken::new());
     let waiter_tok = tok.clone();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let _ = ready_tx.send(());
         wait_cancellable_token(
-            std::future::pending::<()>(),
+            SignalOnFirstPoll {
+                tx: Some(polled_tx),
+            },
             &waiter_tok,
             Duration::from_secs(60),
         )
         .await
     });
-    ready_rx.await.unwrap();
-    tokio::task::yield_now().await;
+    // biased select! 先 poll abort.cancelled() 注册 waker，再 poll operation 触发 polled_tx
+    polled_rx.await.unwrap();
     let started = Instant::now();
     tok.cancel();
     let res = tokio::time::timeout(Duration::from_millis(200), handle)

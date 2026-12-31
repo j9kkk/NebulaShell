@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { createFakeDom, loadModule } from './helpers/vm-module-loader.mjs';
+
+const noop = () => {};
+const fallbackStub = (overrides = {}) => ({ ...overrides, __fallback: () => noop });
 
 async function loadDiagnostics({ apiImpl, copyImpl = async () => true, state, webglCount = 4, cleanupCount = 2, connectedAi = ['h1', 'h2'], getSshStreamStatsImpl } = {}) {
   const toasts = [];
@@ -19,6 +23,9 @@ async function loadDiagnostics({ apiImpl, copyImpl = async () => true, state, we
     JSON,
     Promise,
     RegExp,
+    Symbol,
+    setTimeout,
+    clearTimeout,
   });
   const syn = (obj) => new vm.SyntheticModule(Object.keys(obj), function () {
     for (const [k, v] of Object.entries(obj)) this.setExport(k, v);
@@ -164,13 +171,108 @@ test('F-008 IPC 失败时平滑降级仅导出前端指标，剪贴板失败时�
   assert.equal(toasts.at(-1).type, 'error');
 });
 
-test('F-008 「关于」弹窗包含复制运行时诊断摘要按钮且不干扰升级区 9 态按钮组', async () => {
+test('F-008 「关于」弹窗包含复制运行时诊断摘要按钮且 dom-bindings 真实点击触发复制', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   const start = html.indexOf('id="modal-about"');
   assert.ok(start >= 0);
   const aboutSlice = html.slice(start, start + 3500);
   assert.ok(aboutSlice.includes('id="btn-about-diagnostics"'), '#modal-about 必须提供 #btn-about-diagnostics 出口');
   assert.ok(aboutSlice.includes('复制运行时诊断摘要'));
+
+  // 加载真实 dom-bindings.js 并触发 #btn-about-diagnostics click 事件，删除点击监听必须令本用例失败
+  const dom = createFakeDom();
+  const bySel = new Map();
+  const getEl = (sel) => {
+    let el = bySel.get(sel);
+    if (!el) {
+      el = dom.document.createElement(sel.includes('btn') ? 'button' : 'div');
+      if (sel.startsWith('#')) el.id = sel.slice(1);
+      el.value = '';
+      el.dataset ||= {};
+      el.closest = () => null;
+      bySel.set(sel, el);
+    }
+    return el;
+  };
+  let copyCalls = 0;
+  const ns = await loadModule('src/modules/entry/dom-bindings.js', {
+    stubs: {
+      'src/modules/core.js': fallbackStub({
+        $: (sel) => getEl(sel),
+        api: async () => ({}),
+        state: { sessions: new Map(), tabs: new Map(), hosts: [], settings: {} },
+      }),
+      'src/modules/core/resize-gate.js': fallbackStub({ isLayoutResizing: () => false }),
+      'src/modules/overlay-manager.js': fallbackStub(),
+      'src/modules/commands.js': fallbackStub(),
+      'src/modules/terminal.js': fallbackStub(),
+      'src/modules/hosts.js': fallbackStub(),
+      'src/modules/host-library.js': fallbackStub(),
+      'src/modules/transfer.js': fallbackStub(),
+      'src/modules/rail-cards.js': fallbackStub(),
+      'src/modules/cloud.js': fallbackStub(),
+      'src/modules/ai.js': fallbackStub(),
+      'src/modules/ai/settings-panel.js': fallbackStub(),
+      'src/modules/ai-agent-ui.js': fallbackStub(),
+      'src/modules/ai-composer.js': fallbackStub(),
+      'src/modules/ai-agent-run.js': fallbackStub({ targetMenuHandlers: {} }),
+      'src/modules/ai-links.js': fallbackStub(),
+      'src/modules/snippets.js': fallbackStub(),
+      'src/modules/file-transfer.js': fallbackStub(),
+      'src/modules/settings.js': fallbackStub(),
+      'src/modules/right-panel.js': fallbackStub(),
+      'src/modules/tools.js': fallbackStub(),
+      'src/modules/entry/context-menus.js': fallbackStub(),
+      'src/modules/entry/command-registry.js': fallbackStub(),
+      'src/modules/entry/host-search.js': fallbackStub({ bindHostSearch: () => null }),
+      'src/modules/entry/diagnostics.js': fallbackStub({
+        copyDiagnosticsSnapshot: async () => {
+          copyCalls += 1;
+          return { ok: true };
+        },
+      }),
+    },
+    globals: {
+      document: dom.document,
+      window: {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+        innerWidth: 1280,
+        innerHeight: 820,
+      },
+      navigator: { clipboard: { readText: async () => '' } },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame: () => {},
+    },
+  });
+
+  ns.bindDomEvents();
+  const btn = getEl('#btn-about-diagnostics');
+  btn.dispatchEvent({ type: 'click', target: btn, preventDefault() {}, stopPropagation() {} });
+  assert.equal(copyCalls, 1, '点击 #btn-about-diagnostics 必须通过 dom-bindings 触发 copyDiagnosticsSnapshot');
+});
+
+test('F-008 后端 IPC 永久悬挂时按超时上限平滑降级并完成复制', async () => {
+  const state = { workspace: { mode: 'single' }, tabs: new Map(), sessions: new Map(), aiLinks: new Map() };
+  const { ns, toasts, copied } = await loadDiagnostics({
+    state,
+    apiImpl: () => new Promise(() => {}),
+    copyImpl: async () => true,
+  });
+  const started = performance.now();
+  const result = await ns.copyDiagnosticsSnapshot({ ipcTimeoutMs: 25 });
+  const elapsed = performance.now() - started;
+
+  assert.equal(result.ok, true);
+  assert.ok(elapsed < 150, `悬挂 IPC 应在超时上限内平滑降级，实际耗时 ${elapsed}ms`);
+  assert.equal(copied.length, 1);
+  assert.equal(toasts.at(-1).type, 'success');
+  const parsed = JSON.parse(copied[0]);
+  assert.equal(parsed.sanitized, true);
+  assert.equal(parsed.backend.available, false);
+  assert.equal(parsed.backend.timedOut, true);
 });
 
 test('F-008 真实 SSH 输出流积压与裁剪可被诊断摘要准确采集（非全零）', async () => {
@@ -253,11 +355,14 @@ test('F-008 真实 SSH 输出流积压与裁剪可被诊断摘要准确采集（
   flushSshData(session, { discard: true });
 });
 
-test('F-008 后端 IPC 返回多余或越界字段时按白名单强制剔除，不污染 sanitized 摘要', async () => {
+test('F-008 后端 IPC 返回多余、伪装 IP/主机名/请求ID 或越界类型字段时按严格白名单剔除', async () => {
   const state = { workspace: { mode: 'single' }, tabs: new Map(), sessions: new Map(), aiLinks: new Map() };
   const injectedSecrets = [
     'TOP_LEVEL_SECRET_TOKEN',
     '198.51.100.77',
+    'internal-host.example',
+    'request-id-01',
+    'secret-arch-box',
     'secret-user-name',
     'secret-session-id-xyz',
     'secret-forward-host:3306',
@@ -271,14 +376,15 @@ test('F-008 后端 IPC 返回多余或越界字段时按白名单强制剔除，
       capturedAtMs: 1234567890,
       extraSecret: injectedSecrets[0],
       app: {
-        version: '0.21.7',
-        releaseDate: '2026-12-30',
-        platform: 'linux',
-        arch: 'x86_64',
+        // 模拟 Sol 复现：异常 IPC 把 IP / 主机名 / 请求 ID 填入合法键名
+        version: injectedSecrets[1],
+        platform: injectedSecrets[2],
+        releaseDate: injectedSecrets[3],
+        arch: injectedSecrets[4],
         secretHost: injectedSecrets[1],
       },
       sessions: {
-        sshTotal: 3,
+        sshTotal: true,
         sshTerminal: 2,
         sshAiLink: 1,
         sshBatch: 0,
@@ -291,13 +397,14 @@ test('F-008 后端 IPC 返回多余或越界字段时按白名单强制剔除，
         logsActive: 0,
         aiStreamsActive: 1,
         batchTasksActive: 0,
-        transfersActive: 0,
-        secretUser: injectedSecrets[2],
+        transfersActive: '99',
+        relayTransfersActive: 2,
+        secretUser: injectedSecrets[5],
       },
       forwards: {
         runningRules: 1,
         activeConnections: 2,
-        secretRule: injectedSecrets[4],
+        secretRule: injectedSecrets[7],
       },
       sshWriteBacklog: {
         sessionCount: 1,
@@ -305,7 +412,8 @@ test('F-008 后端 IPC 返回多余或越界字段时按白名单强制剔除，
         maxQueuedBytes: 256,
         maxPeakBytes: 1024,
         truncated: false,
-        secretDump: injectedSecrets[5],
+        partial: true,
+        secretDump: injectedSecrets[8],
         perSession: [
           {
             kind: 'terminal',
@@ -314,10 +422,10 @@ test('F-008 后端 IPC 返回多余或越界字段时按白名单强制剔除，
             queuedBytes: 256,
             peakBytes: 1024,
             maxBytes: 65536,
-            sessionId: injectedSecrets[3],
+            sessionId: injectedSecrets[6],
           },
           {
-            kind: injectedSecrets[6],
+            kind: injectedSecrets[9],
             alive: false,
             readOnly: true,
             queuedBytes: 0,
@@ -335,16 +443,24 @@ test('F-008 后端 IPC 返回多余或越界字段时按白名单强制剔除，
   assert.equal(parsed.sanitized, true);
   assert.equal(parsed.backend.available, true);
   assert.equal(parsed.backend.extraSecret, undefined);
+  assert.equal(parsed.backend.app.version, 'unknown');
+  assert.equal(parsed.backend.app.platform, 'unknown');
+  assert.equal(parsed.backend.app.releaseDate, 'unknown');
+  assert.equal(parsed.backend.app.arch, 'unknown');
   assert.equal(parsed.backend.app.secretHost, undefined);
+  assert.equal(parsed.backend.sessions.sshTotal, 0, '布尔值不得强转为数值 1');
+  assert.equal(parsed.backend.sessions.transfersActive, 0, '字符串不得强转为数值');
+  assert.equal(parsed.backend.sessions.relayTransfersActive, 2);
   assert.equal(parsed.backend.sessions.secretUser, undefined);
   assert.equal(parsed.backend.forwards.secretRule, undefined);
   assert.equal(parsed.backend.sshWriteBacklog.secretDump, undefined);
+  assert.equal(parsed.backend.sshWriteBacklog.partial, true);
   assert.equal(parsed.backend.sshWriteBacklog.perSession.length, 2);
   assert.equal(parsed.backend.sshWriteBacklog.perSession[0].kind, 'terminal');
   assert.equal(parsed.backend.sshWriteBacklog.perSession[0].sessionId, undefined);
   assert.equal(parsed.backend.sshWriteBacklog.perSession[1].kind, 'unknown');
 
   for (const s of injectedSecrets) {
-    assert.equal(copied[0].includes(s), false, `白名单投影必须剔除越界字段: ${s}`);
+    assert.equal(copied[0].includes(s), false, `白名单投影必须剔除越界或伪装值: ${s}`);
   }
 });
