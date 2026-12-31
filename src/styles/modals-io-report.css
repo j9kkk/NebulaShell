@@ -235,25 +235,42 @@
 .io-conflict-head { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-xs); }
 .io-conflict-head b { color: var(--warn-text); font-weight: 600; }
 .io-conflict-head span { color: var(--muted); font-size: var(--fs-2xs); }
-.io-seg-row { display: inline-flex; gap: 0; border-radius: var(--radius-sm); overflow: hidden; align-self: flex-start; }
+.io-seg-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--modal-chrome-bg);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+  align-self: flex-start;
+}
 .io-seg {
-  height: 26px;
-  padding: 0 14px;
-  border: 0;
-  background: var(--bg2);
+  height: 22px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: var(--fs-xs);
+  font-weight: 500;
   cursor: pointer;
-  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-seg:hover:not(.on) {
   background: var(--hover-surface);
   color: var(--text);
-  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
+  transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .io-seg:active:not(:disabled) { transform: scale(var(--press-scale)); }
-.io-seg.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); font-weight: 600; }
+.io-seg.on {
+  background: var(--bg2);
+  color: var(--accent-text);
+  border-color: var(--control-border);
+  box-shadow: var(--shadow-control);
+  font-weight: 600;
+}
 /* 第三方配置提示区:警告色但不拦截,和「无法导入」块在视觉上区分开 */
 .io-warnbox {
   display: flex;

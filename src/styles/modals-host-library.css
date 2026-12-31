@@ -18,12 +18,13 @@
 .hl-card .search-field { flex: 1; max-width: 560px; }
 .hl-count {
   font-size: var(--fs-2xs); color: var(--muted); background: var(--bg2);
-  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  border: 1px solid var(--control-border); border-radius: var(--radius-pill);
   padding: 1px 6px; margin-left: 8px; font-variant-numeric: tabular-nums;
 }
 .hl-body {
   display: flex; min-height: 0; flex: 1;
-  border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden;
+  border: 1px solid var(--control-border); border-radius: var(--radius-sm); overflow: hidden;
+  box-shadow: var(--shadow-hairline);
 }
 /* 左栏分组:视图/真实分组/云厂商三段。静止态全部可点选(是筛选入口);
    只有拖拽进行中才把不可落点项置灰,提示「现在不能拖进去」。 */
@@ -73,7 +74,7 @@
 .hl-group .hlg-n {
   margin-left: auto; flex: none;
   font-size: var(--fs-2xs); line-height: 1; color: var(--muted);
-  background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg2); border: 1px solid var(--control-border); border-radius: var(--radius-pill);
   padding: 2px 6px; font-variant-numeric: tabular-nums;
 }
 .hl-group.on .hlg-n { color: var(--accent-text); }

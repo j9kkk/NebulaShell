@@ -12,6 +12,9 @@
    守门:scripts/lint-css-contract.mjs 的 platform-section 规则会报本段之外的平台选择器。 */
 body.platform-nonmacos .tb-traffic { display: none; }
 body.platform-nonmacos .tb-mac { display: none; }
+/* Windows/Linux 非最大化窗口化状态四边统一 1px 主题描边（配 Win10 取消 3 边原生非客户区黑框，
+   令顶/左/右/下四边视觉完全一致；最大化/全屏自动隐去）。 */
+body.platform-nonmacos:not(.is-maximized):not(.is-fullscreen) { border: 1px solid var(--border); }
 body.platform-darwin :is(.tb-pc, #menubar) { display: none; }
 body.platform-darwin #win-controls { display: none; }
 /* 红绿灯占位:窗口化时标题栏左侧内距归零(红绿灯悬在内容之上),全屏时留 10px */

@@ -41,6 +41,7 @@ export function bindWindowControls() {
       if (typeof win.isFullscreen === 'function') document.body.classList.toggle('is-fullscreen', await win.isFullscreen());
       if (pcButtons) {
         const maximized = await win.isMaximized();
+        document.body.classList.toggle('is-maximized', maximized);
         maxBtn.innerHTML = maximized ? RESTORE_SVG : MAX_SVG;
         maxBtn.title = maximized ? '还原' : '最大化';
       }

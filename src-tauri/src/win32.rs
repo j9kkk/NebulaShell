@@ -162,9 +162,10 @@ fn apply_windows_dwm_appearance(window: &tauri::WebviewWindow, spec: &NativeAppe
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWINDOWATTRIBUTE,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
     };
+    use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
         SWP_NOZORDER,
@@ -178,7 +179,7 @@ fn apply_windows_dwm_appearance(window: &tauri::WebviewWindow, spec: &NativeAppe
     let border_color: u32 = spec.win32_border_colorref;
     // SAFETY: `hwnd` 为当前存活 Tauri 窗口句柄;`dark_mode` 与 `border_color` 为栈上 4 字节标量,
     // 指针与长度严格匹配 DWM 属性契约。
-    unsafe {
+    let border_color_supported = unsafe {
         if DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -195,14 +196,56 @@ fn apply_windows_dwm_appearance(window: &tauri::WebviewWindow, spec: &NativeAppe
                 size_of::<i32>() as u32,
             );
         }
-        // Windows 11 22000+ 支持 DWMWA_BORDER_COLOR (34);Windows 10 返回 E_INVALIDARG,静默忽略。
-        let _ = DwmSetWindowAttribute(
+        // Windows 11 22000+ 支持 DWMWA_BORDER_COLOR (34);Windows 10 返回 E_INVALIDARG。
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
             (&border_color as *const u32).cast::<c_void>(),
             size_of::<u32>() as u32,
-        );
-        // 强制 DWM 立即重绘非客户区边框(不改变位置、尺寸、Z 序或焦点)。
+        )
+        .is_ok()
+    };
+
+    if !border_color_supported {
+        // Windows 10 (< 22000) 不支持 DWMWA_BORDER_COLOR，且 tao 在 MARKER_UNDECORATED_SHADOW 下
+        // 会对左/右/下三边留 8px 非客户区缩进（顶边 0px），导致 Win10 DWM 硬画 1px #6f6f6f 三边暗灰框。
+        // 关闭 undecorated shadow 让 WM_NCCALCSIZE 四边归零（同时启用 tao 内置四边/四角缩放命中），
+        // 再经 DwmExtendFrameIntoClientArea 保留柔和原生投影，四边统一 1px 主题描边由前端 CSS 承担。
+        let _ = window.set_shadow(false);
+        let win_for_dwm = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(h) = win_for_dwm.hwnd() {
+                let margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 1,
+                };
+                // SAFETY: `h` 为存活窗口句柄，`margins` 为有效栈上结构体指针。
+                unsafe {
+                    let _ = DwmExtendFrameIntoClientArea(h, &margins);
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED
+                            | SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+        });
+        return;
+    }
+
+    // Windows 11：强制 DWM 立即重绘非客户区边框(不改变位置、尺寸、Z 序或焦点)。
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             None,

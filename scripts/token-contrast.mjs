@@ -220,6 +220,7 @@ const lstar = ([r, g, b]) => {
 const SURFACES = ['--bg', '--panel', '--bg2', '--field'];
 const MODAL_SURFACES = [
   '--modal-chrome-bg',
+  '--modal-shell-bg',
   '--modal-sidebar-bg',
   '--modal-surface-bg',
   '--modal-thead-bg',
@@ -261,9 +262,9 @@ for (const theme of ['dark', 'light']) {
     step(`${'--text'.padEnd(15)} on ${s.padEnd(18)}`, find(t, '--text'), find(t, s), 4.5);
     step(`${'--muted'.padEnd(15)} on ${s.padEnd(18)}`, find(t, '--muted'), find(t, s), 4.5);
   }
-  // 模态弹窗表面层级台阶(Issue #12):chrome/sidebar/thead/input 与主内容面 --modal-surface-bg 的 ΔL* ≥ 3.0
+  // 模态弹窗表面层级台阶(Issue #12):chrome/shell/sidebar/thead/input 与主内容面 --modal-surface-bg 的 ΔL* ≥ 3.0
   const modalSurface = find(t, '--modal-surface-bg');
-  for (const s of ['--modal-chrome-bg', '--modal-sidebar-bg', '--modal-thead-bg', '--modal-input-bg']) {
+  for (const s of ['--modal-chrome-bg', '--modal-shell-bg', '--modal-sidebar-bg', '--modal-thead-bg', '--modal-input-bg']) {
     const col = find(t, s);
     if (!modalSurface || !col) {
       bad++;

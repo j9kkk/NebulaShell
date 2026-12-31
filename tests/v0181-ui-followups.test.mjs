@@ -41,20 +41,24 @@ test('指纹弹窗放宽卡片、表格外层可横滚、SHA256 列单行不换�
   assert.doesNotMatch(hosts, /style="[^"]*white-space:normal[^"]*"/, '指纹行内联样式不得再强制换行');
 });
 
-test('主机分组条外层含圆形不透明左右箭头壳、透明遮罩死区且箭头图标已注册', async () => {
+test('主机分组条外层含悬停浮现的圆形不透明左右箭头壳、悬停透明遮罩死区且箭头图标已注册', async () => {
   const html = await read('src/index.html');
   const css = await readAllCss(path.join(root, 'src/style.css'));
   assert.match(html, /<div class="host-group-strip-wrap">[\s\S]*id="host-group-prev"[\s\S]*id="host-group-strip"[\s\S]*id="host-group-next"[\s\S]*<\/div>/);
   assert.match(html, /id="host-group-prev"[^>]*class="host-group-arrow prev hidden"[^>]*type="button"/);
   assert.match(html, /id="host-group-next"[^>]*class="host-group-arrow next hidden"[^>]*type="button"/);
-  assert.match(css, /\.host-group-strip\.is-over-left\s*\{[^}]*transparent 0,\s*transparent 26px/);
-  assert.match(css, /\.host-group-strip\.is-over-right\s*\{[^}]*transparent calc\(100% - 26px\)/);
+  assert.match(css, /\.host-group-strip\.is-over-right\s*\{[^}]*calc\(100% - 18px\)/, '静止态保持 18px 轻柔短渐隐');
+  assert.match(css, /\.host-group-strip-wrap:is\(:hover,\s*:focus-within\)\s+\.host-group-strip\.is-over-left\s*\{[^}]*transparent 0,\s*transparent 26px/);
+  assert.match(css, /\.host-group-strip-wrap:is\(:hover,\s*:focus-within\)\s+\.host-group-strip\.is-over-right\s*\{[^}]*transparent calc\(100% - 26px\)/);
   assert.match(css, /\.host-group-arrow\.prev svg\s*\{[^}]*rotate\(180deg\)/);
   const arrowRule = css.match(/\.host-group-arrow\s*\{[^}]*\}/)?.[0] || '';
   assert.match(arrowRule, /width:\s*24px/, '分组箭头宽 24px');
   assert.match(arrowRule, /height:\s*24px/, '分组箭头高 24px（正圆）');
   assert.match(arrowRule, /border-radius:\s*var\(--radius-pill\)/, '分组箭头正圆胶囊圆角');
   assert.match(arrowRule, /background:\s*var\(--bg2\)/, '分组箭头静息态不透明背景');
+  assert.match(arrowRule, /opacity:\s*0/, '分组箭头默认隐藏');
+  assert.match(arrowRule, /pointer-events:\s*none/, '隐藏态不拦截点击');
+  assert.match(css, /\.host-group-strip-wrap:is\(:hover,\s*:focus-within\)\s+\.host-group-arrow:not\(\.hidden\)\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/, '悬停或聚焦分组条时浮现可点');
   const arrowHover = css.match(/\.host-group-arrow:hover\s*\{[^}]*\}/)?.[0] || '';
   assert.match(arrowHover, /background:\s*var\(--row-hover\)/, '分组箭头悬停态使用不透明 --row-hover');
   assert.doesNotMatch(arrowHover, /var\(--hover-bg\)/, '分组箭头悬停态不得使用半透明 --hover-bg');

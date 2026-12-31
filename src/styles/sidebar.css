@@ -197,27 +197,46 @@ body.resizing #sidebar .side-panel > .side-body {
   padding: 6px 12px 8px;
 }
 .host-group-strip::-webkit-scrollbar { display: none; }
-/* 溢出方向渐隐：箭头下留出 26px 纯透明死区，再平滑渐显到 52px，防止滚动标签文字在圆形箭头边缘透出残影 */
+/* 溢出方向渐隐：
+   - 静止态（箭头隐藏）：仅留 18px 轻柔短渐隐，尽量多露出分组名称；
+   - 悬停/聚焦态（圆形箭头淡入）：扩大至 26px 纯透明死区 → 52px 平滑渐显，防止文字在圆形箭头边缘透出残影。 */
 .host-group-strip.is-over-left {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 18px);
+          mask-image: linear-gradient(90deg, transparent 0, #000 18px);
+}
+.host-group-strip.is-over-right {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent 100%);
+          mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent 100%);
+}
+.host-group-strip.is-over-left.is-over-right {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+          mask-image: linear-gradient(90deg, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+}
+.host-group-strip-wrap:is(:hover, :focus-within) .host-group-strip.is-over-left {
   -webkit-mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px);
           mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px);
 }
-.host-group-strip.is-over-right {
+.host-group-strip-wrap:is(:hover, :focus-within) .host-group-strip.is-over-right {
   -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
           mask-image: linear-gradient(90deg, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
 }
-.host-group-strip.is-over-left.is-over-right {
+.host-group-strip-wrap:is(:hover, :focus-within) .host-group-strip.is-over-left.is-over-right {
   -webkit-mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
           mask-image: linear-gradient(90deg, transparent 0, transparent 26px, #000 52px, #000 calc(100% - 52px), transparent calc(100% - 26px), transparent 100%);
 }
-/* 圆形不透明滚动箭头：静态与悬停均使用 100% 不透明底色，杜绝半透明 --hover-bg 导致底字透出 */
+/* 圆形不透明滚动箭头：默认隐藏，鼠标悬停分组条（或键盘聚焦）时再淡入展示；底色 100% 不透明防透字 */
 .host-group-arrow {
   position: absolute; top: 6px; width: 24px; height: 24px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  border: 1px solid var(--control-border); border-radius: var(--radius-pill);
   background: var(--bg2); box-shadow: var(--shadow-xs);
   color: var(--muted); cursor: pointer; z-index: var(--z-indicator);
-  transition: color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+  opacity: 0; pointer-events: none;
+  transition: opacity var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out), background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), transform var(--dur-1) var(--ease-out-expo);
+}
+.host-group-strip-wrap:is(:hover, :focus-within) .host-group-arrow:not(.hidden) {
+  opacity: 1; pointer-events: auto;
+  transition: opacity var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .host-group-arrow.prev { left: 2px; }
 .host-group-arrow.next { right: 2px; }
@@ -225,7 +244,7 @@ body.resizing #sidebar .side-panel > .side-body {
 .host-group-arrow.prev svg { transform: rotate(180deg); }
 .host-group-arrow:hover {
   color: var(--text); background: var(--row-hover); border-color: var(--border-hover);
-  transition: color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
+  transition: opacity var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), background var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .host-group-arrow:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
 .host-group-arrow:disabled { opacity: .5; cursor: default; }

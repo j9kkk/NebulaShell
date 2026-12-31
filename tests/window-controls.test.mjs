@@ -112,10 +112,11 @@ test('toggleFullscreen 切换窗口全屏并同步 body class', async () => {
   assert.equal(await plain.namespace.toggleFullscreen(), false);
 });
 
-test('最大化状态同步还原图标', async () => {
+test('最大化状态同步还原图标与 body.is-maximized', async () => {
   const env = makeEnv({ maximized: true });
   await bind(env);
   await env.winApi.resizedCb?.() ?? Promise.resolve();
   await Promise.resolve();
   assert.equal(env.buttons['btn-win-max'].title, '还原');
+  assert.equal(env.body.classList.contains('is-maximized'), true);
 });

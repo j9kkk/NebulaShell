@@ -4,14 +4,18 @@
   --bg:  #070a11;
   --bg2:  #1a2333;
   --panel:  #101722;
-  /* 模态弹窗表面层级（显式 #rrggbb：保证 token-contrast.mjs 可量化台阶，且滚动区 100% 不透明护 ClearType） */
-  --modal-chrome-bg: #151e2d;
-  --modal-sidebar-bg: #0a0f18;
-  --modal-surface-bg: #101722;
-  --modal-thead-bg: #162030;
-  --modal-input-bg: #1a2333;
-  --modal-divider: #333e4f;
+  /* 模态弹窗表面层级（显式 #rrggbb：外框底板 --modal-shell-bg 托出内凹数据面 --modal-surface-bg，
+     顶/底栏 --modal-chrome-bg，侧栏 --modal-sidebar-bg，保证 token-contrast.mjs 量化台阶且护 ClearType） */
+  --modal-chrome-bg: #172132;
+  --modal-shell-bg: #111824;
+  --modal-sidebar-bg: #0e1522;
+  --modal-surface-bg: #080c14;
+  --modal-thead-bg: #141e2e;
+  --modal-input-bg: #172234;
+  --modal-divider: #2e3b50;
   --border:  #333e4f;
+  --control-border: #3c4c66;
+  --shadow-control: 0 1px 1px rgba(0, 0, 0, 0.24);
   --border-subtle: rgba(255, 255, 255, 0.06);
   --border-hover:  #4d5a73;
   /* 强描边：禁用态复选框等「必须看得见边界」的控件用它（暗色下仍可辨识） */
@@ -257,13 +261,16 @@
   --bg:  #f6f8fa;
   --bg2: #ffffff;
   --panel:  #eaedf4;
-  --modal-chrome-bg: #dde3ee;
-  --modal-sidebar-bg: #eaedf4;
+  --modal-chrome-bg: #dce3ef;
+  --modal-shell-bg: #e6ecf4;
+  --modal-sidebar-bg: #edf1f7;
   --modal-surface-bg: #ffffff;
-  --modal-thead-bg: #eff3f8;
-  --modal-input-bg: #f3f6fa;
-  --modal-divider: #b8c3d2;
+  --modal-thead-bg: #f1f5fa;
+  --modal-input-bg: #f2f5fa;
+  --modal-divider: #b5c2d4;
   --border:  #b8c3d2;
+  --control-border: #96a6be;
+  --shadow-control: 0 1px 1px rgba(15, 23, 42, 0.06);
   --border-subtle: rgba(31, 35, 40, 0.09);
   --border-hover:  #8896ab;
   --border-strong: #68768a;
