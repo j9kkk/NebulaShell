@@ -88,8 +88,10 @@ function buildHostCandidates(origMentions, hosts) {
   return out;
 }
 
+const PATH_RIGHT_BOUNDARY_RE = /^[\s,;)\]}"'>:!?。，；）】》]$/;
+
 /// 校验文件路径引用在编辑后的正文中是否仍属于同一主机且满足边界约束：
-/// 1) 必须包含完整 `chip.path` 且左右边界闭合（如 `/etc/nginx.conf` 绝不误匹配 `/etc/nginx.conf.bak`）；
+/// 1) 必须包含完整 `chip.path` 且左右边界闭合（如 `/etc/nginx.conf` 绝不误匹配 `/etc/nginx.conf.bak`、`+old`、`备份`）；
 /// 2) 若正文里写成 `@其他主机:<path>`，且不存在属于原主机或裸路径的出现，则判定文件引用已换主机并剔除。
 function filePathBelongsToChip(text, pathStr, chipHosts) {
   let idx = text.indexOf(pathStr);
@@ -97,8 +99,8 @@ function filePathBelongsToChip(text, pathStr, chipHosts) {
   while (idx >= 0) {
     const prevCh = idx > 0 ? text[idx - 1] : '';
     const nextCh = text.slice(idx + pathStr.length, idx + pathStr.length + 1);
-    const leftOk = !prevCh || !/[A-Za-z0-9_.-]/.test(prevCh);
-    const rightOk = !nextCh || !/[A-Za-z0-9_./~-]/.test(nextCh);
+    const leftOk = !prevCh || !/[A-Za-z0-9_./~-]/.test(prevCh);
+    const rightOk = !nextCh || PATH_RIGHT_BOUNDARY_RE.test(nextCh);
     if (leftOk && rightOk) {
       let matchedHere = true;
       if (chipHosts.length && idx > 0 && text[idx - 1] === ':') {
@@ -166,33 +168,119 @@ export function resolveEditedMentions(origMentions, text, hosts = []) {
   return dedupeMentionItems(hits.map((h) => ({ hostKey: h.hostKey, label: h.label })));
 }
 
+/// 将 `entriesSlice` 中的用户条目按顺序一一配对到 `prevHistory` 中的非摘要用户消息，
+/// 避免同名普通消息与 Explain 消息同时存在时相互污染。
+/// - 带 `entryId` 的条目先做精确配对并消费对应历史槽位；
+/// - 其余旧版无 ID 条目：当 `prevHistory` 已压缩（含摘要）或已被前端裁剪（条数少于用户条目数）时，
+///   从最新到最旧逆序对齐后缀；否则从最旧到最新顺序对齐前缀，每条历史消息最多消费一次。
+function alignLegacyUserEntriesToHistory(userEntries, prevHistory) {
+  const matched = new Map();
+  const list = Array.isArray(prevHistory) ? prevHistory : [];
+  const histUsers = list.filter((m) => m?.role === 'user' && !isSummaryHistoryMsg(m));
+  if (!histUsers.length || !userEntries.length) return matched;
+
+  const consumed = new Set();
+  const byEntryId = new Map();
+  for (let j = 0; j < histUsers.length; j += 1) {
+    const id = histUsers[j]?.entryId;
+    if (id && !byEntryId.has(id)) byEntryId.set(id, j);
+  }
+  for (let i = 0; i < userEntries.length; i += 1) {
+    const e = userEntries[i];
+    if (e?.id && byEntryId.has(e.id)) {
+      const j = byEntryId.get(e.id);
+      matched.set(i, histUsers[j]);
+      consumed.add(j);
+    }
+  }
+
+  const hasSummary = list.some(isSummaryHistoryMsg);
+  const alignFromRight = hasSummary || histUsers.length < userEntries.length;
+  if (alignFromRight) {
+    let cursor = histUsers.length - 1;
+    for (let i = userEntries.length - 1; i >= 0; i -= 1) {
+      if (matched.has(i)) {
+        const idx = histUsers.indexOf(matched.get(i));
+        if (idx >= 0) cursor = Math.min(cursor, idx - 1);
+        continue;
+      }
+      const raw = String(userEntries[i]?.text ?? '');
+      for (let j = cursor; j >= 0; j -= 1) {
+        if (consumed.has(j)) continue;
+        const h = histUsers[j];
+        if (h.entryId) continue;
+        if (historyMatchesTurnContent(h, raw)) {
+          matched.set(i, h);
+          consumed.add(j);
+          cursor = j - 1;
+          break;
+        }
+      }
+    }
+  } else {
+    let cursor = 0;
+    for (let i = 0; i < userEntries.length; i += 1) {
+      if (matched.has(i)) {
+        const idx = histUsers.indexOf(matched.get(i));
+        if (idx >= 0) cursor = Math.max(cursor, idx + 1);
+        continue;
+      }
+      const raw = String(userEntries[i]?.text ?? '');
+      for (let j = cursor; j < histUsers.length; j += 1) {
+        if (consumed.has(j)) continue;
+        const h = histUsers[j];
+        if (h.entryId) continue;
+        if (historyMatchesTurnContent(h, raw)) {
+          matched.set(i, h);
+          consumed.add(j);
+          cursor = j + 1;
+          break;
+        }
+      }
+    }
+  }
+  return matched;
+}
+
 /// 判定一条（可能缺 `entry.mode` 的旧版）用户时间线条目在原历史/DOM 中是否属于 explain 模式。
-export function isLegacyExplainUserEntry(entry, history, userOrdinal, totalUserEntries, userBubbles = []) {
+export function isLegacyExplainUserEntry(entry, history, userOrdinal, totalUserEntries, userBubbles = [], matchedHistoryMsg = undefined) {
   if (!entry) return false;
   if (entry.mode === 'explain') return true;
+  if (entry.mode) return false;
   // 先看同线程已渲染/回放的 DOM 气泡 dataset.aiMode
   if (Array.isArray(userBubbles) && userBubbles.length) {
     const domBubble = (entry.id ? userBubbles.find((b) => b?.dataset?.entryId === entry.id) : null)
       || userBubbles[userOrdinal]
       || null;
     if (domBubble?.dataset?.aiMode === 'explain') return true;
+    if (domBubble?.dataset?.aiMode) return false;
+  }
+  const raw = String(entry.text ?? '');
+  const expected = explainPromptOf(raw);
+  if (matchedHistoryMsg !== undefined) {
+    return !!matchedHistoryMsg && String(matchedHistoryMsg.content || '') === expected;
   }
   const list = Array.isArray(history) ? history : [];
   if (!list.length) return false;
-  const raw = String(entry.text ?? '');
-  const expected = explainPromptOf(raw);
   if (entry.id) {
     const byId = list.find((m) => m?.role === 'user' && m.entryId === entry.id);
     if (byId) return String(byId.content || '') === expected;
   }
-  // 历史可能已被裁剪或移位：直接检查是否存在与本条原文匹配的 Explain 包装用户消息，不依赖位置索引。
-  return list.some((m) => m?.role === 'user' && !isSummaryHistoryMsg(m) && String(m.content || '') === expected);
+  const histUsers = list.filter((m) => m?.role === 'user' && !isSummaryHistoryMsg(m));
+  const offset = totalUserEntries > 0 ? histUsers.length - totalUserEntries : 0;
+  const cand = histUsers[userOrdinal + offset];
+  if (cand && historyMatchesTurnContent(cand, raw)) {
+    return String(cand.content || '') === expected;
+  }
+  return false;
 }
 
 /// 当目标轮次缺失于 `thread.history`（如被压缩或裁剪）时，从 `entries.slice(0, entryIdx)` 重建前序 history，
-/// 保留旧版 explain 条目的包装 prompt。
+/// 按顺序一一配对旧版普通/Explain 条目，避免重复文案误判。
 export function rebuildHistoryFromEntries(entriesSlice, prevHistory, userBubbles, trimAiHistory, thread) {
-  const totalUsers = entriesSlice.filter(isUserTimelineEntry).length;
+  const userEntries = entriesSlice.filter(isUserTimelineEntry);
+  const totalUsers = userEntries.length;
+  const alignedHistory = alignLegacyUserEntriesToHistory(userEntries, prevHistory);
   let userOrd = 0;
   const nextHistory = [];
   for (const e of entriesSlice) {
@@ -202,7 +290,8 @@ export function rebuildHistoryFromEntries(entriesSlice, prevHistory, userBubbles
       if (body) nextHistory.push({ role: 'assistant', content: body });
     } else {
       const rawText = String(e.text ?? '');
-      const isExplain = isLegacyExplainUserEntry(e, prevHistory, userOrd, totalUsers, userBubbles);
+      const matchedMsg = alignedHistory.has(userOrd) ? alignedHistory.get(userOrd) : null;
+      const isExplain = isLegacyExplainUserEntry(e, prevHistory, userOrd, totalUsers, userBubbles, matchedMsg);
       userOrd += 1;
       const content = isExplain ? explainPromptOf(rawText) : rawText;
       nextHistory.push({ role: 'user', content, ...(e.id ? { entryId: e.id } : {}) });

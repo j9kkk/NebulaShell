@@ -755,6 +755,40 @@ pub(crate) fn is_windows_probe_transient_failure(
     use_win_probe && exit_code != 0 && parsed["supported"] == json!(false)
 }
 
+/// 监控循环的 Windows 探针回退状态机：
+/// - `use_win_probe = true`：已确认远端为 Windows 主机，后续直接运行 `WIN_PROBE`；
+/// - `win_fallback_exhausted = true`：已确认远端不支持（例如无 PowerShell 的非 Linux/macOS POSIX 主机或已耗尽重试上限），
+///   后续轮询不再重复尝试 `WIN_PROBE`，避免每轮重启重试周期。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonitorFallbackState {
+    pub(crate) use_win_probe: bool,
+    pub(crate) win_fallback_exhausted: bool,
+}
+
+impl MonitorFallbackState {
+    pub(crate) fn should_try_windows_fallback(&self, parsed: &serde_json::Value) -> bool {
+        parsed["supported"] == json!(false) && !self.use_win_probe && !self.win_fallback_exhausted
+    }
+
+    pub(crate) fn record_fallback_result(
+        &mut self,
+        win_res: Result<(i64, &serde_json::Value), ()>,
+        fail_streak: u32,
+    ) -> MonitorFallbackAction {
+        let action = classify_windows_fallback(win_res, fail_streak);
+        match action {
+            MonitorFallbackAction::SwitchToWindows => {
+                self.use_win_probe = true;
+            }
+            MonitorFallbackAction::ConfirmedUnsupported => {
+                self.win_fallback_exhausted = true;
+            }
+            MonitorFallbackAction::TransientFailure => {}
+        }
+        action
+    }
+}
+
 /// 监控延迟状态跟踪器：
 /// - 偶发 1 次测不到时沿用上次成功 RTT，避免状态栏闪烁；
 /// - 连续 >= 2 次失败立即清空，诚实呈现 "–" 而不是永久卡死旧延迟；
@@ -914,8 +948,8 @@ impl AppState {
         let sid = session_id.to_string();
         let handle = tauri::async_runtime::spawn(async move {
             let mut prev: Option<serde_json::Value> = None;
-            // 是否已切到 Windows PowerShell 探针（POSIX 探针不支持时自动尝试一次）
-            let mut use_win_probe = false;
+            // Windows PowerShell 回退状态机（POSIX 不支持时有界尝试，确认不支持后粘性锁死不再反复重试）
+            let mut fallback_state = MonitorFallbackState::default();
             let mut latency_tracker = MonitorLatencyTracker::default();
             // 区分「上次成功采样时刻(算真实 counter 差分间隔)」与「上次探测尝试时刻(算轮询/退避调度)」：
             // 瞬时超时重试不污染 prev 差分窗口，也不会因不更新尝试时刻而忙循环。
@@ -936,7 +970,7 @@ impl AppState {
                     &ssh,
                     &session,
                     &sid,
-                    use_win_probe,
+                    fallback_state.use_win_probe,
                     last_attempt_at,
                     &mut was_active,
                     backoff_override,
@@ -959,9 +993,9 @@ impl AppState {
                     base_timeout,
                     latency_tracker.last_rtt_ms(),
                     exec_fail_streak,
-                    use_win_probe,
+                    fallback_state.use_win_probe,
                 );
-                let probe_cmd = if use_win_probe {
+                let probe_cmd = if fallback_state.use_win_probe {
                     monitor::WIN_PROBE
                 } else {
                     monitor::PROBE
@@ -1002,7 +1036,11 @@ impl AppState {
                 );
                 let mut parsed = monitor::parse_proc(&r, prev.as_ref(), interval_sec);
                 let mut sample_at = probe_done_at;
-                if is_windows_probe_transient_failure(use_win_probe, exec_exit_code, &parsed) {
+                if is_windows_probe_transient_failure(
+                    fallback_state.use_win_probe,
+                    exec_exit_code,
+                    &parsed,
+                ) {
                     if !monitor_epoch_alive(&ssh, &sid, session_epoch).await {
                         break;
                     }
@@ -1014,7 +1052,7 @@ impl AppState {
                     );
                     continue;
                 }
-                if parsed["supported"] == json!(false) && !use_win_probe {
+                if fallback_state.should_try_windows_fallback(&parsed) {
                     // POSIX 探针未识别出 Linux/Darwin，尝试 Windows PowerShell CIM 探针（沿用真实失败次数放宽超时）
                     let win_timeout = scale_monitor_probe_timeout(
                         std::time::Duration::from_secs(MONITOR_WIN_TIMEOUT_SECS),
@@ -1046,7 +1084,7 @@ impl AppState {
                         }
                         Err(_) => None,
                     };
-                    match classify_windows_fallback(
+                    match fallback_state.record_fallback_result(
                         win_parsed_opt
                             .as_ref()
                             .map(|(code, val)| (*code, val))
@@ -1054,7 +1092,6 @@ impl AppState {
                         exec_fail_streak,
                     ) {
                         MonitorFallbackAction::SwitchToWindows => {
-                            use_win_probe = true;
                             parsed = win_parsed_opt.unwrap().1;
                             sample_at = win_done_at;
                         }
@@ -1405,5 +1442,57 @@ mod monitor_payload_tests {
         assert!(!should_advance_monitor_counters(
             &win_mem_only_null_counters
         ));
+    }
+
+    #[test]
+    fn windows_fallback_exhausted_stays_sticky_after_confirmed_unsupported() {
+        use super::{MonitorFallbackAction, MonitorFallbackState};
+
+        let unsup = json!({ "supported": false });
+        let win_ok = json!({ "supported": true, "raw": { "rx": 100 } });
+
+        // 1) POSIX 无 PowerShell（exit 127 / 126）：立即落 ConfirmedUnsupported 且粘性置 win_fallback_exhausted=true
+        let mut st_posix = MonitorFallbackState::default();
+        assert!(st_posix.should_try_windows_fallback(&unsup));
+        assert_eq!(
+            st_posix.record_fallback_result(Ok((127, &unsup)), 0),
+            MonitorFallbackAction::ConfirmedUnsupported
+        );
+        assert!(st_posix.win_fallback_exhausted);
+        assert!(!st_posix.use_win_probe);
+        // 后续轮询即使 exec_fail_streak 重置为 0，也绝不再重跑 WIN_PROBE
+        assert!(!st_posix.should_try_windows_fallback(&unsup));
+
+        // 2) 持续非零退出码（exit 1）：前 2 次允许重试，第 3 次落入 ConfirmedUnsupported 并粘性锁死
+        let mut st_retry = MonitorFallbackState::default();
+        assert!(st_retry.should_try_windows_fallback(&unsup));
+        assert_eq!(
+            st_retry.record_fallback_result(Ok((1, &unsup)), 0),
+            MonitorFallbackAction::TransientFailure
+        );
+        assert!(!st_retry.win_fallback_exhausted);
+        assert!(st_retry.should_try_windows_fallback(&unsup));
+        assert_eq!(
+            st_retry.record_fallback_result(Ok((1, &unsup)), 1),
+            MonitorFallbackAction::TransientFailure
+        );
+        assert!(!st_retry.win_fallback_exhausted);
+        assert!(st_retry.should_try_windows_fallback(&unsup));
+        assert_eq!(
+            st_retry.record_fallback_result(Ok((1, &unsup)), 2),
+            MonitorFallbackAction::ConfirmedUnsupported
+        );
+        assert!(st_retry.win_fallback_exhausted);
+        assert!(!st_retry.should_try_windows_fallback(&unsup));
+
+        // 3) 成功切 Windows：use_win_probe=true，后续直接走主路径不再进 fallback
+        let mut st_win = MonitorFallbackState::default();
+        assert_eq!(
+            st_win.record_fallback_result(Ok((0, &win_ok)), 0),
+            MonitorFallbackAction::SwitchToWindows
+        );
+        assert!(st_win.use_win_probe);
+        assert!(!st_win.win_fallback_exhausted);
+        assert!(!st_win.should_try_windows_fallback(&unsup));
     }
 }

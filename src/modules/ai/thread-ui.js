@@ -417,6 +417,7 @@ export function switchAiThread(threadId) {
 export function clearCurrentAiThread() {
   const thread = ensureDefaultAiThread();
   if (!thread) return;
+  thread.__clearEpoch = (thread.__clearEpoch || 0) + 1;
   if (thread.req) {
     discardHolder(thread.req);
     thread.req = null;
@@ -468,6 +469,7 @@ export function deleteAiThread(threadId) {
     if (!deleted) return false;
     const current = state.aiThreads.get(threadId);
     if (!current || current !== thread || state.aiThreads.size <= 1) return false;
+    current.__clearEpoch = (current.__clearEpoch || 0) + 1;
     if (current.req) {
       discardHolder(current.req);
       current.req = null;

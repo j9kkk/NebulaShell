@@ -33,11 +33,16 @@ export async function runAgentSend(thread, binding, {
   const hostIndex = new Map();
   const connectedScopeNames = [];
   const allowedIds = [];
+  const clearEpoch = thread.__clearEpoch || 0;
+  const wasTracked = !!(state.aiThreads && state.aiThreads.has(thread.id));
+  const threadAbortedByClear = () => clearEpoch !== (thread.__clearEpoch || 0)
+    || (wasTracked && !state.aiThreads?.has(thread.id));
   // 预检补连 + 共享 owner 登记：范围内主机若在连接池里是 disconnected/error/idle，先就地重连一次 ——
   // 用户放进范围的主机就应该能用，而不是回一句「会话已断开」。整轮最多等 15s，超时保留意图让慢主机晚到后平滑转已连。
   // 若主机已是健康连接（可能由其它对话或历史恢复握着），也必须先登记本对话 owner（ensureScopeOwners），
   // 否则唯一持有者离开时 refs 归零会把本轮仍在消费的共享 SID 误断（历史共享范围恢复 2→1→0）。
   await ensureScopeOwners(thread, runScope, { reviveTimeoutMs: 15000 });
+  if (threadAbortedByClear()) return { status: 'aborted' };
   for (const key of runScope) {
     const h = hostForKey(key) || { id: key, name: key };
     const name = hostLabelOf(h) || h.name || key;
@@ -123,7 +128,7 @@ export async function runAgentSend(thread, binding, {
       return { status: 'error', code: 'host_unreachable' };
     }
     const committed = await beforeCommit();
-    if (!committed?.ok) return { status: 'aborted' };
+    if (!committed || !committed.ok || threadAbortedByClear()) return { status: 'aborted' };
     if (committed.content != null) activeContent = committed.content;
     if (committed.display != null) activeDisplay = committed.display;
     if (committed.md != null) activeMd = committed.md;

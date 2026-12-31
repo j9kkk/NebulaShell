@@ -181,3 +181,33 @@ test('token-contrast: 入口头部含 @import 字样的注释与块内旧 token 
   assert.equal(r.status, 0, `含注释的入口应仍全部达标(不得跳过 :root 或用注释覆盖 token):\n${r.output}`);
   assert.match(r.output, /全部达标/);
 });
+
+test('token-contrast: linear-gradient 逐色标严格解析（拒绝非法色标并放行合法方向/rgb 色标）', (t) => {
+  const { dark, light } = realTokenBlocks();
+  const runWithBtnBg = (expr) => {
+    const patchedLight = light.replace(/--btn-primary-bg\s*:[^;]+;/, `--btn-primary-bg: ${expr};`);
+    const dir = tempDir(t, {
+      'styles/tokens-dark.css': `${dark}\n`,
+      'styles/tokens-light.css': `${patchedLight}\n`,
+      'styles/entry.css': '@import "./tokens-dark.css";\n@import "./tokens-light.css";\n',
+    });
+    return runNode('scripts/token-contrast.mjs', ['--entry', path.join(dir, 'styles/entry.css')]);
+  };
+
+  for (const badExpr of [
+    'linear-gradient(135deg, #0969da, #zzzzzz)',
+    'linear-gradient(135deg, #0969da, #123456789)',
+    'linear-gradient(135deg, #0969da, rgb(300, 0, 0))',
+    'linear-gradient(135deg, #0969da, rgb(9, 105, 218)',
+    'linear-gradient(bogus-dir, #0969da, #0550ae)',
+    'linear-gradient(135deg, #0969da)',
+  ]) {
+    const r = runWithBtnBg(badExpr);
+    assert.notEqual(r.status, 0, `非法渐变色标必须判失败: ${badExpr}\n${r.output}`);
+    assert.match(r.output, /缺失或含非法色标/);
+  }
+
+  const okRes = runWithBtnBg('linear-gradient(to bottom right, rgb(9, 105, 218) 0%, #0550ae 100%)');
+  assert.equal(okRes.status, 0, `合法方向 + rgb/hex 带位置色标应通过:\n${okRes.output}`);
+  assert.match(okRes.output, /全部达标/);
+});

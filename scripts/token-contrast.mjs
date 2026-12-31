@@ -133,6 +133,62 @@ function parseColor(v) {
   if (!rgba || rgba[3] < 0.999) return null;
   return rgba.slice(0, 3);
 }
+// 严格解析 linear-gradient(...)：按顶层逗号切分（尊重嵌套括号），仅跳过合法方向/角度首参，
+// 并要求后续每个色标都以合法颜色开头（拒绝 #zzzzzz、#123456789、畸形 rgb(...) 或多余非法词元）。
+function parseLinearGradientStops(raw) {
+  const str = String(raw || '').trim();
+  const m = /^linear-gradient\(([\s\S]*)\)$/i.exec(str);
+  if (!m) return null;
+  const inner = m[1];
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth < 0) return null;
+    } else if (ch === ',' && depth === 0) {
+      args.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  args.push(inner.slice(start).trim());
+  if (args.some((a) => !a)) return null;
+
+  const isDirection = /^to\s+(?:(?:top|bottom)(?:\s+(?:left|right))?|(?:left|right)(?:\s+(?:top|bottom))?)$/i;
+  const isAngle = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|rad|grad|turn)$/i;
+  const stopArgs = (isDirection.test(args[0]) || isAngle.test(args[0])) ? args.slice(1) : args;
+  if (stopArgs.length < 2) return null;
+
+  const stopPosRe = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|rem|em|vw|vh|ch)?$/i;
+  const colors = [];
+  for (const stop of stopArgs) {
+    let colorTok = '';
+    let rest = '';
+    if (/^rgba?\(/i.test(stop)) {
+      const close = stop.indexOf(')');
+      if (close < 0) return null;
+      colorTok = stop.slice(0, close + 1).trim();
+      rest = stop.slice(close + 1).trim();
+    } else {
+      const sp = stop.search(/\s/);
+      colorTok = sp < 0 ? stop : stop.slice(0, sp);
+      rest = sp < 0 ? '' : stop.slice(sp).trim();
+    }
+    const rgb = parseColor(colorTok);
+    if (!rgb) return null;
+    if (rest) {
+      const posTokens = rest.split(/\s+/).filter(Boolean);
+      if (posTokens.length > 2 || posTokens.some((tok) => !stopPosRe.test(tok))) return null;
+    }
+    colors.push(rgb);
+  }
+  return colors;
+}
 function compositeOver(fgRgba, bgRgb) {
   if (!fgRgba || !bgRgb) return null;
   const a = Math.max(0, Math.min(1, fgRgba[3]));
@@ -258,12 +314,11 @@ for (const theme of ['dark', 'light']) {
   step(`${'--btn-danger-text'.padEnd(15)} on --danger`, find(t, '--btn-danger-text') ?? parseColor('#ffffff'), find(t, '--danger'), 2.5);
   // 主按钮真正画出来的是 --btn-primary-text on --btn-primary-bg(渐变),不是 --accent。
   // 渐变每个色标(支持 #hex 与 rgb/rgba)都要够 —— 取最亮的那个色标作为最坏情况;
-  // 缺失色标或任一匹配色标格式非法(如越界 rgb)均判失败,绝不静默丢弃。
-  const btnBgRaw = String(t['--btn-primary-bg'] || '');
-  const rawStops = [...btnBgRaw.matchAll(/#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)/gi)].map((m) => m[0]);
-  const parsedStops = rawStops.map((s) => parseColor(s));
+  // 按顶层逗号严格逐个校验每个色标,任何非法色标(#zzzzzz / #123456789 / 畸形 rgb)均判失败。
+  const btnBgRaw = resolveRaw(t, '--btn-primary-bg');
+  const parsedStops = parseLinearGradientStops(btnBgRaw);
   const txt = find(t, '--btn-primary-text');
-  if (!rawStops.length || parsedStops.some((c) => !c)) {
+  if (!parsedStops) {
     bad++;
     local.push({ label: `${'--btn-primary-text'.padEnd(15)} on 主按钮渐变最亮色标`, value: '缺失或含非法色标', min: '4.5:1', ok: false });
   } else {

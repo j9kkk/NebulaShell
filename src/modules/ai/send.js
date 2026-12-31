@@ -188,32 +188,54 @@ async function aiSendInner(rawText, mode, opts) {
   // 先把预检交给 runAgentSend，待 hasValidRawThreadScope 与主机可达校验通过后，
   // 才在 beforeCommit 里原子执行截断、关编辑框、更新标题、落库 userEntry，并按需执行自动压缩。
   if (useAgent && editCtx) {
+    const startClearEpoch = thread.__clearEpoch || 0;
+    const wasTracked = !!(state.aiThreads && state.aiThreads.has(thread.id));
     const beforeCommit = async () => {
-      if (editCtx.thread !== thread || thread !== activeAiThread() || threadBusy(thread)) return { ok: false };
-      if (editCtx.isStillValid && !editCtx.isStillValid()) return { ok: false };
-      const res = truncateThreadFromUserBubble(thread, editCtx.bubble, {
-        filterChipsForText: editCtx.filterChips ? text : null,
-      });
-      if (!res.ok) {
-        if (res.busy) toast('AI 正在处理中，请稍候或先停止', 'error');
-        else if (!res.noModel) {
-          editCtx.close?.();
-          toast('这轮对话已不在当前历史里', 'error');
+      if (editCtx.thread !== thread || thread !== activeAiThread() || threadBusy(thread)) return false;
+      if (startClearEpoch !== (thread.__clearEpoch || 0) || (wasTracked && !state.aiThreads?.has(thread.id))) return false;
+      if (editCtx.isStillValid && !editCtx.isStillValid()) return false;
+      // 延迟预检期间若有新对话到达，末尾失败重发不再截断原历史，降级为末尾新发一轮以保住新消息。
+      const shouldTruncate = !editCtx.retryRootNode || isRetryTailTurn(thread, editCtx.bubble, editCtx.retryRootNode);
+      let nextMode = effectiveMode;
+      let nextMd = effectiveMd;
+      let nextTitle = effectiveTitle;
+      let normMentions = normalizeMentionItems(mentions);
+      let nextChips = inputChips;
+      if (shouldTruncate) {
+        const res = truncateThreadFromUserBubble(thread, editCtx.bubble, {
+          filterChipsForText: editCtx.filterChips ? text : null,
+        });
+        if (!res.ok) {
+          if (res.busy) toast('AI 正在处理中，请稍候或先停止', 'error');
+          else if (!res.noModel) {
+            editCtx.close?.();
+            toast('这轮对话已不在当前历史里', 'error');
+          }
+          return false;
         }
-        return { ok: false };
+        editCtx.close?.();
+        nextMode = res.mode;
+        nextMd = res.md || (editCtx.autoMdFence && /```/.test(text));
+        nextTitle = res.title;
+        normMentions = normalizeMentionItems(res.mentions);
+        nextChips = res.chips;
+      } else {
+        editCtx.close?.();
       }
-      editCtx.close?.();
-      const normMentions = normalizeMentionItems(res.mentions);
-      const nextMd = res.md || (editCtx.autoMdFence && /```/.test(text));
       const { content: nextContent, userMd: finalMd, userEntry, resolvedChips } = applyTitleAndRecordUser(
-        res.mode,
+        nextMode,
         nextMd,
-        res.title,
+        nextTitle,
         normMentions,
-        res.chips,
+        nextChips,
       );
+      const clearEpochBeforeCompact = thread.__clearEpoch || 0;
       if (needsCompaction(thread, estimateMessageTokens({ role: 'user', content: nextContent }))) {
         await compactThread(thread);
+        const cleared = clearEpochBeforeCompact !== (thread.__clearEpoch || 0)
+          || (wasTracked && !state.aiThreads?.has(thread.id))
+          || (userEntry && !threadEntriesOf(thread).includes(userEntry));
+        if (cleared) return false;
       }
       return {
         ok: true,
@@ -223,8 +245,8 @@ async function aiSendInner(rawText, mode, opts) {
         mentions: normMentions,
         entryId: userEntry?.id || '',
         chips: resolvedChips,
-        mode: res.mode || '',
-        title: res.title || '',
+        mode: nextMode || '',
+        title: nextTitle || '',
       };
     };
     const previewMentions = normalizeMentionItems(mentions);
@@ -242,23 +264,28 @@ async function aiSendInner(rawText, mode, opts) {
 
   // 非 Agent 路径（纯聊天）的编辑/重发/重新生成：同步执行截断并收起编辑框
   if (editCtx) {
-    const res = truncateThreadFromUserBubble(thread, editCtx.bubble, {
-      filterChipsForText: editCtx.filterChips ? text : null,
-    });
-    if (!res.ok) {
-      if (res.busy) toast('AI 正在处理中，请稍候或先停止', 'error');
-      else if (!res.noModel) {
-        editCtx.close?.();
-        toast('这轮对话已不在当前历史里', 'error');
+    const shouldTruncate = !editCtx.retryRootNode || isRetryTailTurn(thread, editCtx.bubble, editCtx.retryRootNode);
+    if (shouldTruncate) {
+      const res = truncateThreadFromUserBubble(thread, editCtx.bubble, {
+        filterChipsForText: editCtx.filterChips ? text : null,
+      });
+      if (!res.ok) {
+        if (res.busy) toast('AI 正在处理中，请稍候或先停止', 'error');
+        else if (!res.noModel) {
+          editCtx.close?.();
+          toast('这轮对话已不在当前历史里', 'error');
+        }
+        return;
       }
-      return;
+      editCtx.close?.();
+      effectiveMode = res.mode;
+      effectiveMd = res.md || (editCtx.autoMdFence && /```/.test(text));
+      effectiveTitle = res.title;
+      mentions = res.mentions;
+      inputChips = res.chips;
+    } else {
+      editCtx.close?.();
     }
-    editCtx.close?.();
-    effectiveMode = res.mode;
-    effectiveMd = res.md || (editCtx.autoMdFence && /```/.test(text));
-    effectiveTitle = res.title;
-    mentions = res.mentions;
-    inputChips = res.chips;
   }
 
   mentions = normalizeMentionItems(mentions);
@@ -286,7 +313,13 @@ async function aiSendInner(rawText, mode, opts) {
   // 只有真的要压缩才 await:无压缩需求时保持 aiSend 的同步建请求语义
   // (user 消息立即落历史、气泡立即挂出),否则会被推迟一个微任务。
   if (thread && needsCompaction(thread, estimateMessageTokens({ role: 'user', content }))) {
+    const clearEpochBeforeCompact = thread.__clearEpoch || 0;
+    const wasTracked = !!(state.aiThreads && state.aiThreads.has(thread.id));
     await compactThread(thread);
+    const cleared = clearEpochBeforeCompact !== (thread.__clearEpoch || 0)
+      || (wasTracked && !state.aiThreads?.has(thread.id))
+      || (userEntry && !threadEntriesOf(thread).includes(userEntry));
+    if (cleared) return;
   }
 
   // 绑定了可操作主机范围、模型支持工具：走工具回合
@@ -362,32 +395,36 @@ export function retryFailedMessage(bubble) {
   const raw = String(userBubble.__raw ?? '').trim();
   if (!raw) return;
 
+  const entryId = userBubble.dataset?.entryId || '';
+  const origEntry = entryId ? threadEntriesOf(thread).find((e) => e?.id === entryId) : null;
+  const mentions = Array.isArray(userBubble.__mentions) && userBubble.__mentions.length
+    ? userBubble.__mentions
+    : (Array.isArray(origEntry?.mentions) ? origEntry.mentions : undefined);
+  const chips = Array.isArray(userBubble.__chips) && userBubble.__chips.length
+    ? userBubble.__chips
+    : (Array.isArray(origEntry?.chips) ? origEntry.chips : undefined);
+  const retryMode = userBubble.dataset?.aiMode || origEntry?.mode || '';
+  const retryMd = userBubble.dataset?.aiMd === '1' || (userBubble.dataset?.aiMd == null && !!origEntry?.md);
+  const retryTitle = userBubble.dataset?.aiTitle || origEntry?.title || undefined;
+
   // 仅当重发的是「末尾失败回合」（DOM 与 entries 均无更晚条目）时才截断原失败回合；
   // 若后面已有更新的对话/条目，绝不抹掉后续轮次，保留历史并在末尾以原参数重新发送。
   if (!isRetryTailTurn(thread, userBubble, rootNode)) {
-    const entryId = userBubble.dataset?.entryId || '';
-    const origEntry = entryId ? threadEntriesOf(thread).find((e) => e?.id === entryId) : null;
-    const mentions = Array.isArray(userBubble.__mentions) && userBubble.__mentions.length
-      ? userBubble.__mentions
-      : (Array.isArray(origEntry?.mentions) ? origEntry.mentions : undefined);
-    const chips = Array.isArray(userBubble.__chips) && userBubble.__chips.length
-      ? userBubble.__chips
-      : (Array.isArray(origEntry?.chips) ? origEntry.chips : undefined);
-    aiSend(raw, userBubble.dataset?.aiMode || origEntry?.mode || '', {
-      md: userBubble.dataset?.aiMd === '1' || (userBubble.dataset?.aiMd == null && !!origEntry?.md),
-      title: userBubble.dataset?.aiTitle || origEntry?.title || undefined,
+    aiSend(raw, retryMode, {
+      md: retryMd,
+      title: retryTitle,
       mentions,
       chips,
     });
     return;
   }
 
-  aiSend(raw, userBubble.dataset?.aiMode || '', {
-    md: userBubble.dataset?.aiMd === '1',
-    title: userBubble.dataset?.aiTitle || undefined,
-    mentions: Array.isArray(userBubble.__mentions) ? userBubble.__mentions : undefined,
-    chips: Array.isArray(userBubble.__chips) ? userBubble.__chips : undefined,
-    editContext: { thread, bubble: userBubble, filterChips: false },
+  aiSend(raw, retryMode, {
+    md: retryMd,
+    title: retryTitle,
+    mentions,
+    chips,
+    editContext: { thread, bubble: userBubble, filterChips: false, retryRootNode: rootNode },
   });
 }
 

@@ -4996,3 +4996,309 @@ test('Issue #8 回归(Sol #47): 部分流式失败末尾重发不重复气泡、
   assert.ok(compactCalls.length >= 1, 'Agent 延迟提交路径仍触发自动压缩请求');
   assert.ok(thA.compactedTurns > 0, '历史在延迟提交后完成自动压缩');
 });
+
+test('Issue #8 回归(Sol 终审): 延迟重发期间新轮次到达不误删、压缩期间清空会话中止发送、重复文案 Explain 精确配对、严格路径边界与多词主机路径守卫', async () => {
+  // ---- 1) P2: 重复普通+Explain 文案配对（正序 / 逆序 / 裁剪移位） ----
+  const { ai, $, state, calls, composer } = await setup((channel, payload) => {
+    if (channel === 'ai:guard-path') {
+      const policies = (payload.paths || []).map((p) => (/shadow|id_rsa|id_ed25519/.test(p) ? 'deny' : 'allow'));
+      return { policies };
+    }
+    return { requestId: payload?.requestId };
+  });
+  state.hosts = [
+    { id: 'h-ops-srv', name: 'Ops Server', host: '10.2.0.2' },
+    { id: 'h-web', name: 'web-01', host: '10.2.0.3' },
+  ];
+
+  // Case A: 较早的普通消息 + 较新的 Explain 消息（完全同文），重建时前者保持普通、后者保持 Explain
+  const dupText = 'panic: duplicate text';
+  const thDup = ai.createAiThread({ title: '重复文案Explain' });
+  ai.switchAiThread(thDup.id);
+  ai.recordThreadEntry(thDup, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  ai.recordThreadEntry(thDup, ai.messageEntryOf('普通答复', { role: 'assistant' }));
+  ai.recordThreadEntry(thDup, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  ai.recordThreadEntry(thDup, ai.messageEntryOf('解释答复', { role: 'assistant' }));
+  const dupE2 = ai.recordThreadEntry(thDup, ai.messageEntryOf('第三轮', { role: 'user' }));
+  ai.recordThreadEntry(thDup, ai.messageEntryOf('第三答', { role: 'assistant' }));
+  thDup.containerEl.innerHTML = '';
+  delete thDup.containerEl.__entriesRendered;
+  thDup.history = [
+    { role: 'user', content: dupText },
+    { role: 'assistant', content: '普通答复' },
+    { role: 'user', content: `请解释以下终端输出，指出关键信息、潜在问题与建议：\n\`\`\`\n${dupText}\n\`\`\`` },
+    { role: 'assistant', content: '解释答复' },
+  ];
+  ai.ensureThreadContainer(thDup);
+  const dupUsers = thDup.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'user');
+  assert.equal(dupUsers[2].dataset.entryId, dupE2.id);
+  ai.startEditUserBubble(dupUsers[2]);
+  dupUsers[2].querySelector('.ai-edit-input').value = '第三轮改写';
+  dupUsers[2].querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+  state.aiReq.acc = '新三答';
+  ai.aiFinishHolder({ requestId: state.aiReq.id });
+  await flush();
+  assert.equal(thDup.history[0].content, dupText, '较早的普通消息不得因后面同文 Explain 而被误包');
+  assert.match(thDup.history[2].content, /请解释以下终端输出[\s\S]*panic: duplicate text/, '较新的 Explain 消息保留包装');
+
+  // Case B: 前端被裁掉（只剩较新的 Explain），重建时仅较新的那条被识别为 Explain
+  const thTrimDup = ai.createAiThread({ title: '裁剪后重复文案Explain' });
+  ai.switchAiThread(thTrimDup.id);
+  ai.recordThreadEntry(thTrimDup, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  ai.recordThreadEntry(thTrimDup, ai.messageEntryOf('普通答复', { role: 'assistant' }));
+  ai.recordThreadEntry(thTrimDup, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  ai.recordThreadEntry(thTrimDup, ai.messageEntryOf('解释答复', { role: 'assistant' }));
+  const trimE2 = ai.recordThreadEntry(thTrimDup, ai.messageEntryOf('后续追问', { role: 'user' }));
+  ai.recordThreadEntry(thTrimDup, ai.messageEntryOf('后续答复', { role: 'assistant' }));
+  thTrimDup.containerEl.innerHTML = '';
+  delete thTrimDup.containerEl.__entriesRendered;
+  thTrimDup.history = [
+    { role: 'user', content: `请解释以下终端输出，指出关键信息、潜在问题与建议：\n\`\`\`\n${dupText}\n\`\`\`` },
+    { role: 'assistant', content: '解释答复' },
+  ];
+  ai.ensureThreadContainer(thTrimDup);
+  const trimUsers = thTrimDup.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'user');
+  assert.equal(trimUsers[2].dataset.entryId, trimE2.id);
+  ai.startEditUserBubble(trimUsers[2]);
+  trimUsers[2].querySelector('.ai-edit-input').value = '后续追问改写';
+  trimUsers[2].querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+  state.aiReq.acc = '新后续答复';
+  ai.aiFinishHolder({ requestId: state.aiReq.id });
+  await flush();
+  assert.equal(thTrimDup.history[0].content, dupText, '裁剪后较早的普通同文消息仍保持普通');
+  assert.match(thTrimDup.history[2].content, /请解释以下终端输出[\s\S]*panic: duplicate text/, '裁剪后较新的 Explain 消息保留包装');
+
+  // ---- 2) P2: 严格路径右边界（拒绝 +old / 备份，接受中文逗号与冒号行号） ----
+  const nginxChip = { kind: 'file', hostKey: 'h-web', hostName: 'web-01', path: '/etc/nginx.conf', label: 'nginx.conf' };
+  for (const [editedText, expectKept, msg] of [
+    ['看 /etc/nginx.conf+old', false, '/etc/nginx.conf+old 必须剔除旧 chip'],
+    ['看 /etc/nginx.conf备份', false, '/etc/nginx.conf备份 必须剔除旧 chip'],
+    ['看 /etc/nginx.conf，还有日志', true, '中文逗号定界应保留 /etc/nginx.conf chip'],
+    ['看 /etc/nginx.conf:42', true, '冒号行号定界应保留 /etc/nginx.conf chip'],
+  ]) {
+    const thP = ai.createAiThread({ title: '路径边界' });
+    ai.switchAiThread(thP.id);
+    const p = ai.aiSend('看 /etc/nginx.conf', '', { chips: [nginxChip] });
+    state.aiReq.acc = 'ok';
+    ai.aiFinishHolder({ requestId: state.aiReq.id });
+    await p;
+    const u = thP.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'user')[0];
+    ai.startEditUserBubble(u);
+    u.querySelector('.ai-edit-input').value = editedText;
+    u.querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+    state.aiReq.acc = 'ok2';
+    ai.aiFinishHolder({ requestId: state.aiReq.id });
+    await flush();
+    assert.equal(thP.entries[0].chips.length, expectKept ? 1 : 0, msg);
+  }
+
+  // ---- 3) P2: draftPathRefs 检测多词主机名 `@Ops Server:/etc/shadow` & 不误伤 URL ----
+  const thGuard = ai.createAiThread({ title: '多词主机路径守卫' });
+  ai.switchAiThread(thGuard.id);
+  const beforeChat = calls.filter((c) => c.channel === 'ai:chat').length;
+  composer.setComposerText('帮我读 (@Ops Server:/etc/shadow)', $('#ai-input'));
+  await ai.aiSend();
+  assert.equal(calls.filter((c) => c.channel === 'ai:chat').length, beforeChat, '多词主机名 @Ops Server:/etc/shadow 必须被 Deny 守卫硬拦');
+
+  composer.setComposerText('看 @Ops Server:~/.ssh/id_rsa', $('#ai-input'));
+  await ai.aiSend();
+  assert.equal(calls.filter((c) => c.channel === 'ai:chat').length, beforeChat, '多词主机名 @Ops Server:~/.ssh/id_rsa 必须被 Deny 守卫硬拦');
+
+  const beforeGuardCalls = calls.filter((c) => c.channel === 'ai:guard-path').length;
+  composer.setComposerText('请检查 @web-01 的 https://example.com/api', $('#ai-input'));
+  const pUrl = ai.aiSend();
+  assert.equal(calls.filter((c) => c.channel === 'ai:guard-path').length, beforeGuardCalls, 'URL https:// 不得误触发 draftPathRefs');
+  state.aiReq.acc = 'ok';
+  ai.aiFinishHolder({ requestId: state.aiReq.id });
+  await pUrl;
+
+  // ---- 4) P1: Agent 延迟提交的 2 条并发边界（重发预检期间新轮次到达 + 压缩期间清空会话） ----
+  const { doc: docB, $: $B } = createMockDocument({ trackWrites: false });
+  let pendingCompactReqId = null;
+  let holdPreflightResolve = null;
+  const stateB = {
+    settings: {
+      ai: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://saved.example/v1',
+        model: 'small-ctx',
+        models: [{ id: 'small-ctx', name: 'small-ctx', contextWindow: 600, maxOutput: 50 }],
+        apiKeySet: true,
+      },
+    },
+    aiSelected: [], aiModels: [], sessions: new Map(),
+    hosts: [{ id: 'h-ok', name: 'ok-01', host: '10.0.0.8' }],
+  };
+  const ctxB = vm.createContext({
+    console, crypto: webcrypto, performance, Date, document: docB,
+    window: { innerWidth: 1024, innerHeight: 768 }, CSS: { escape: (x) => x },
+    setTimeout, clearTimeout, cancelAnimationFrame: () => {},
+  });
+  let aiB = null;
+  const coreB = new vm.SyntheticModule(['$', 'state', 'api', 'toast', 'openModal', 'closeModal', 'copyText', 'askConfirm', 'askPrompt', 'showCtxMenu'], function () {
+    this.setExport('$', $B); this.setExport('state', stateB);
+    this.setExport('toast', () => {}); this.setExport('showCtxMenu', () => {});
+    this.setExport('copyText', async () => true); this.setExport('askConfirm', async () => true);
+    this.setExport('askPrompt', async () => ''); this.setExport('openModal', () => {});
+    this.setExport('closeModal', () => {});
+    this.setExport('api', async (ch, payload) => {
+      if (ch === 'ai:chat') pendingCompactReqId = payload.requestId;
+      return { requestId: payload?.requestId };
+    });
+  }, { context: ctxB });
+  const loadB = async (p) => new vm.SourceTextModule(await readFile(new URL(p, import.meta.url), 'utf8'), { context: ctxB });
+  const tsB = await loadB('../src/shared/ai-thread-state.js');
+  await tsB.link(() => {}); await tsB.evaluate();
+  tsB.namespace.installAiThreadState(stateB);
+  const hostsB = new vm.SyntheticModule(['escapeHtml'], function () { this.setExport('escapeHtml', (s) => String(s)); }, { context: ctxB });
+  const iconsB = await loadB('../src/shared/icons.js');
+  const menuSpecB = await loadB('../src/shared/menu-spec.js');
+  const markdownB = await loadB('../src/shared/markdown.js');
+  const classB = await loadB('../src/shared/ai-command-blocks.js');
+  const presetsB = await loadB('../src/shared/ai-presets.js');
+  const termTextB = await loadB('../src/shared/term-text.js');
+  const scopeB = await loadB('../src/shared/ai-scope.js');
+  await scopeB.link(() => {}); await scopeB.evaluate();
+  const targetB = await loadB('../src/shared/ai-target-state.js');
+  await targetB.link((s) => ({ './ai-scope.js': scopeB }[s])); await targetB.evaluate();
+  const crB = await loadB('../src/shared/ai-context-reasoning.js');
+  const compactB = await loadB('../src/shared/ai-compact.js');
+  await compactB.link((s) => ({ './ai-context-reasoning.js': crB }[s])); await compactB.evaluate();
+  const storeB = await loadB('../src/shared/ai-thread-store.js');
+  await storeB.link(() => {}); await storeB.evaluate();
+  const secretsB = await loadB('../src/shared/ai-secrets.js');
+  await secretsB.link(() => {}); await secretsB.evaluate();
+  const slashB = await loadB('../src/shared/ai-slash.js');
+  await slashB.link(() => {}); await slashB.evaluate();
+  const posB = await loadB('../src/shared/overlay-position.js');
+  await posB.link(() => {}); await posB.evaluate();
+  const mgrB = await loadB('../src/modules/overlay-manager.js');
+  await mgrB.link(() => {}); await mgrB.evaluate();
+  const popB = await loadB('../src/modules/popover.js');
+  await popB.link((s) => ({ '../shared/overlay-position.js': posB, './overlay-manager.js': mgrB }[s])); await popB.evaluate();
+  const termB = new vm.SyntheticModule(['getCommandBlockTarget', 'commandBlockTargetStatus', 'submitCommandBlock'], function () {
+    this.setExport('getCommandBlockTarget', () => ({ ok: false }));
+    this.setExport('commandBlockTargetStatus', () => ({ ok: false }));
+    this.setExport('submitCommandBlock', async () => ({ ok: false }));
+  }, { context: ctxB });
+  const interB = new vm.SyntheticModule(['popupPosition'], function () {
+    this.setExport('popupPosition', () => ({ left: 0, top: 0, placement: 'bottom' }));
+  }, { context: ctxB });
+  const monB = new vm.SyntheticModule(['addSnippetFromCmd', 'snippetNameFor', 'isSnippetCmd'], function () {
+    this.setExport('addSnippetFromCmd', async () => true);
+    this.setExport('snippetNameFor', (c) => String(c));
+    this.setExport('isSnippetCmd', () => false);
+  }, { context: ctxB });
+  const linksB = new vm.SyntheticModule(['clearThreadLinks', 'connectedAiHostKeys', 'linksForThread'], function () {
+    this.setExport('clearThreadLinks', () => 0);
+    this.setExport('connectedAiHostKeys', () => ['h-ok']);
+    this.setExport('linksForThread', () => [{ hostKey: 'h-ok', status: 'connected' }]);
+  }, { context: ctxB });
+  let lastAgentResult = null;
+  let lastCommitted = null;
+  let renderedAfterCommit = 0;
+  const agentRunB = new vm.SyntheticModule(['agentAvailable', 'agentBinding', 'refreshAgentHostBar', 'runAgentSend', 'syncComposerScopeCheck', 'setAgentRunBridge'], function () {
+    this.setExport('agentAvailable', () => true);
+    this.setExport('agentBinding', () => ({ session: { sessionId: 's1', host: { id: 'h-ok', name: 'ok-01' } } }));
+    this.setExport('refreshAgentHostBar', () => {});
+    this.setExport('runAgentSend', async (_th, _b, payload) => {
+      if (holdPreflightResolve) {
+        await new Promise((resolve) => { holdPreflightResolve = resolve; });
+      }
+      lastCommitted = await payload.beforeCommit();
+      if (!lastCommitted || !lastCommitted.ok) {
+        lastAgentResult = { status: 'aborted' };
+        return lastAgentResult;
+      }
+      renderedAfterCommit += 1;
+      lastAgentResult = { status: 'done' };
+      return lastAgentResult;
+    });
+    this.setExport('syncComposerScopeCheck', () => 0);
+    this.setExport('setAgentRunBridge', () => {});
+  }, { context: ctxB });
+  const { module: compModB } = await loadVmGraph('src/modules/ai-composer.js', {
+    context: ctxB,
+    stubs: { './core.js': coreB, './overlay-manager.js': mgrB, '../shared/ai-slash.js': slashB, '../shared/icons.js': iconsB },
+  });
+  ({ namespace: aiB } = await loadVmGraph('src/modules/ai.js', {
+    context: ctxB,
+    stubs: {
+      './core.js': coreB, './overlay-manager.js': mgrB, './popover.js': popB, './hosts.js': hostsB,
+      '../shared/host-util.js': hostsB, './snippets.js': monB, './terminal.js': termB, './interaction.js': interB,
+      './ai-composer.js': compModB, './ai-agent-run.js': agentRunB, './ai-links.js': linksB, './monitor.js': monB,
+      '../shared/icons.js': iconsB, '../shared/markdown.js': markdownB, '../shared/ai-command-blocks.js': classB,
+      '../shared/ai-presets.js': presetsB, '../shared/term-text.js': termTextB, '../shared/ai-target-state.js': targetB,
+      '../shared/ai-context-reasoning.js': crB, '../shared/ai-compact.js': compactB,
+      '../shared/ai-thread-store.js': storeB, '../shared/ai-secrets.js': secretsB, '../shared/menu-spec.js': menuSpecB,
+    },
+  }));
+  aiB.syncSelectedModelsFromSettings();
+
+  // 4a) P1: retryFailedMessage 期间（Agent 预检挂起），有新轮次插入 -> beforeCommit 复核 isRetryTailTurn，绝不截断新轮次
+  const thRace = aiB.createAiThread({ title: '重发竞态', scope: ['h-ok'] });
+  aiB.switchAiThread(thRace.id);
+  const eFail = aiB.recordThreadEntry(thRace, aiB.messageEntryOf('失败原问', { role: 'user' }));
+  thRace.history.push({ role: 'user', content: '失败原问', entryId: eFail.id });
+  const uFail = aiB.renderAiMessage('user', '失败原问', { thread: thRace });
+  uFail.dataset.entryId = eFail.id;
+  const aFail = aiB.renderAiMessage('assistant', '⚠️ 网络超时', { thread: thRace });
+  aFail.dataset.responseState = 'failed';
+
+  holdPreflightResolve = () => {};
+  aFail.listeners.get('click')({ target: aFail.querySelector('[data-ai-retry]'), stopPropagation() {} });
+  await flush();
+  // 模拟预检期间到达一条更新的用户+助手轮次
+  const eNewer = aiB.recordThreadEntry(thRace, aiB.messageEntryOf('更新的一问', { role: 'user' }));
+  aiB.recordThreadEntry(thRace, aiB.messageEntryOf('更新的一答', { role: 'assistant' }));
+  thRace.history.push(
+    { role: 'user', content: '更新的一问', entryId: eNewer.id },
+    { role: 'assistant', content: '更新的一答' },
+  );
+  const uNewer = aiB.renderAiMessage('user', '更新的一问', { thread: thRace });
+  uNewer.dataset.entryId = eNewer.id;
+  aiB.renderAiMessage('assistant', '更新的一答', { thread: thRace });
+
+  const releasePreflight = holdPreflightResolve;
+  holdPreflightResolve = null;
+  releasePreflight();
+  await flush();
+  await flush();
+  assert.ok(lastCommitted?.ok, '降级为末尾新发一轮后正常提交');
+  assert.ok(thRace.entries.some((e) => e.id === eNewer.id), '预检期间到达的新条目绝不得被截断删除');
+  assert.ok(thRace.history.some((m) => m.entryId === eNewer.id), '预检期间到达的新 history 绝不得被截断删除');
+  assert.ok(thRace.containerEl.children.includes(uNewer), '预检期间到达的新 DOM 气泡绝不得被移除');
+  assert.equal(thRace.entries.filter((e) => e.role === 'user' && e.text === '失败原问').length, 2, '以非末尾新轮次追加重发');
+
+  // 4b) P1: Agent beforeCommit 自动压缩期间用户点击「清空对话」-> beforeCommit 返回 false，回合干净中止且不回填历史
+  const thClear = aiB.createAiThread({ title: '压缩中清空', scope: ['h-ok'] });
+  aiB.switchAiThread(thClear.id);
+  const big = '日志行 '.repeat(120);
+  for (let i = 0; i < 4; i += 1) {
+    const e = aiB.recordThreadEntry(thClear, aiB.messageEntryOf(`问${i} ${big}`, { role: 'user' }));
+    aiB.recordThreadEntry(thClear, aiB.messageEntryOf(`答${i} ${big}`, { role: 'assistant' }));
+    thClear.history.push({ role: 'user', content: `问${i} ${big}`, entryId: e.id }, { role: 'assistant', content: `答${i} ${big}` });
+    const b = aiB.renderAiMessage('user', `问${i} ${big}`, { thread: thClear });
+    b.dataset.entryId = e.id;
+    aiB.renderAiMessage('assistant', `答${i} ${big}`, { thread: thClear });
+  }
+  renderedAfterCommit = 0;
+  pendingCompactReqId = null;
+  const lastU = thClear.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'user').at(-1);
+  aiB.startEditUserBubble(lastU);
+  lastU.querySelector('.ai-edit-input').value = `改写最后一问 ${big}`;
+  lastU.querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+  await flush();
+  await flush();
+  assert.ok(pendingCompactReqId, '进入 beforeCommit 自动压缩请求');
+  // 压缩请求尚未返回时清空会话
+  aiB.clearCurrentAiThread();
+  await flush();
+  await flush();
+  assert.equal(lastCommitted, false, '清空会话中止压缩后 beforeCommit 必须返回 false');
+  assert.equal(lastAgentResult?.status, 'aborted', 'Agent 回合必须干净中止');
+  assert.equal(renderedAfterCommit, 0, '中止后不得渲染新用户气泡或启动新回合');
+  assert.equal(thClear.history.length, 0, '清空后的 history 不得被旧压缩/重发回填');
+  assert.equal(thClear.entries.length, 0, '清空后的 entries 不得被旧重发回填');
+});

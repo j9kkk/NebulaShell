@@ -54,6 +54,10 @@ export async function compactThread(thread, { notice = true } = {}) {
   const chunks = chunkForSummary(plan.droppedMessages, { maxChars: budgetChars });
   if (!chunks.length) return false;
 
+  const clearEpoch = th.__clearEpoch || 0;
+  const wasTracked = !!(state.aiThreads && state.aiThreads.has(th.id));
+  const isClearedOrDeleted = () => clearEpoch !== (th.__clearEpoch || 0)
+    || (wasTracked && !state.aiThreads?.has(th.id));
   const noticeEl = notice ? renderCompactNotice(th, `正在压缩较早的 ${plan.droppedTurns} 轮对话…`) : null;
   const override = {
     protocol: savedAi().protocol || 'openai',
@@ -71,6 +75,10 @@ export async function compactThread(thread, { notice = true } = {}) {
       // 走普通请求(不 detached):thread.req 会占住会话,用户的 Enter 被挡在
       // 「正在处理中」,停止键也能中断压缩;record:false 保证摘要不进历史。
       const r = await aiRequest(messages, null, override, { thread: th, record: false });
+      if (isClearedOrDeleted()) {
+        noticeEl?.remove();
+        return false;
+      }
       if (!r || r.error || r.aborted) throw new Error(r?.error || '已停止');
       const text = String(r.text || '').trim();
       if (!text) throw new Error('模型未返回摘要内容');
@@ -78,10 +86,14 @@ export async function compactThread(thread, { notice = true } = {}) {
     }
   } catch (e) {
     noticeEl?.remove();
-    toast(`自动压缩失败：${e.message}`, 'error');
+    if (!isClearedOrDeleted()) toast(`自动压缩失败：${e.message}`, 'error');
     return false;
   }
 
+  if (isClearedOrDeleted()) {
+    noticeEl?.remove();
+    return false;
+  }
   const next = applyCompaction(plan, summary);
   if (!next) {
     noticeEl?.remove();
@@ -279,9 +291,10 @@ export function refreshSecretGuard() {
 
 
 /// 手打进正文的 `@主机:/路径`：Deny 档（私钥 / shadow / 凭据目录）硬拦。
-/// 覆盖绝对路径、`~/` 与 `$HOME/` —— 私钥最常写的形态恰恰是 `~/.ssh/id_rsa`。
+/// 支持含空格的多词主机名（如 `@Ops Server:/etc/shadow`），覆盖绝对路径、`~/` 与 `$HOME/`，
+/// 并排除 URL 协议（`://`）与尾部标点定界符。
 export function draftPathRefs(text) {
-  return [...String(text || '').matchAll(/@[^\s:@]{1,64}:((?:~|\$HOME)?\/[^\s，。；、）)】]*)/g)]
+  return [...String(text || '').matchAll(/@[^\s:@][^\r\n:@,，。；;、]{0,63}:((?:~|\$HOME)?\/(?!\/)[^\s,;)\]}"'，。；、）)】]*)/g)]
     .map((m) => m[1])
     .filter(Boolean);
 }
