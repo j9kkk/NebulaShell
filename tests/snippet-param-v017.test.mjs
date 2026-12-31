@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import * as snippetVars from '../src/shared/snippet-vars.js';
 import * as ime from '../src/shared/ime.js';
 import { readAllCss } from './helpers/source-bundle.mjs';
+import { attachDomInspect } from './helpers/dom-inspect.mjs';
 
 class Element {
   constructor() {
@@ -56,6 +57,7 @@ class Element {
   focus() {}
   select() {}
 }
+attachDomInspect(Element);
 
 async function harness(moduleName, { trusted = async () => ({ ok: true }), openModal = () => {}, hasGlobalTooltip = false } = {}) {
   const toasts = [];

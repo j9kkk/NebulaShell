@@ -1,4 +1,5 @@
 import { VOID_TAGS, decodeEntities, toCamel, toKebab, FakeStyle, FakeClassList, parseComplex, matchComplex, matchesSelector } from './vm-selectors.mjs';
+import { attachDomInspect } from './dom-inspect.mjs';
 
 const eventRegistry = new WeakMap();
 function getListeners(target) {
@@ -498,5 +499,7 @@ function parseHtmlInto(root, html) {
   }
 }
 
+
+attachDomInspect(FakeElement);
 
 export { FakeElement, getListeners, addListener, removeListener, invokeListeners, dispatchOnElement, parseHtmlInto };

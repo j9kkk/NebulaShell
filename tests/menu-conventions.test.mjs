@@ -16,6 +16,7 @@ import { posix } from 'node:path';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readAllCss, listFilesRecursive } from './helpers/source-bundle.mjs';
+import { attachDomInspect } from './helpers/dom-inspect.mjs';
 
 // ---------------------------------------------------------------- DOM 桩
 
@@ -65,6 +66,7 @@ class DocumentStub {
   addEventListener(type) { if (!this.listeners.has(type)) this.listeners.set(type, []); }
   dispatchEvent(event) { (this.listeners.get(event?.type) || []).forEach((fn) => fn(event)); return true; }
 }
+attachDomInspect(Element, DocumentStub);
 
 // ---------------------------------------------------------------- 规范表
 

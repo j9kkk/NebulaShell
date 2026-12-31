@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { posix } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { readAllCss } from '../../tests/helpers/source-bundle.mjs';
+import { attachDomInspect, attachDomInspectInstance } from '../../tests/helpers/dom-inspect.mjs';
 import { webcrypto } from 'node:crypto';
 import { tabMinimum, planWorkspace, workspaceSignature } from './terminal-workspace.js';
 
@@ -41,11 +42,11 @@ async function fixture() {
     unobserve(target) { this.targets = this.targets.filter((t) => t !== target); }
     disconnect() { this.targets = []; }
   }
-  const document = { activeElement: null, events: [], listeners: new Map(),
+  const document = attachDomInspectInstance({ activeElement: null, events: [], listeners: new Map(),
     dispatchEvent(event) { this.events.push(event.type); for (const fn of this.listeners.get(event.type) || []) fn(event); },
     addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); },
     removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) || []).filter((f) => f !== fn)); },
-  };
+  }, 'TerminalWorkspaceDocument');
   class Element {
     constructor(tag) {
       this.tagName = tag.toUpperCase(); this.children = []; this.parentElement = null;
@@ -131,6 +132,7 @@ async function fixture() {
     get offsetWidth() { return this.clientWidth; } get offsetHeight() { return this.clientHeight; }
     getBoundingClientRect() { return { width: this.clientWidth, height: this.clientHeight, top: 0, left: 0 }; }
   }
+  attachDomInspect(Element);
   document.createElement = (tag) => new Element(tag);
   document.body = new Element('body'); document.documentElement = document.body;
   document.querySelector = (selector) => document.body.querySelector(selector);

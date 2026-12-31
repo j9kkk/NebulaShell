@@ -5,6 +5,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { computeAnchorPosition } from '../src/shared/overlay-position.js';
+import { attachDomInspect } from './helpers/dom-inspect.mjs';
 
 // ---------------------------------------------------------------- 1. 纯定位算法
 
@@ -57,6 +58,7 @@ class EventTargetStub {
     }
   }
 }
+attachDomInspect(EventTargetStub);
 
 class ClassListStub {
   constructor(el) { this.el = el; this.set = new Set(); }

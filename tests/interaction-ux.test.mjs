@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { posix } from 'node:path';
 import { captureCommandRegistry, importedSpecs, loadContextMenus, loadEntryWiring } from './helpers/entry-wiring.mjs';
 import { ctxSections } from '../src/shared/menu-spec.js';
+import { attachDomInspect } from './helpers/dom-inspect.mjs';
 
 class DomEvent {
   constructor(type, init = {}) {
@@ -226,6 +227,7 @@ class DocumentAdapter extends EventTargetAdapter {
     });
   }
 }
+attachDomInspect(EventTargetAdapter, Element, DocumentAdapter);
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const key = (target, name, init = {}) => {

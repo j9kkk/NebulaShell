@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import * as format from '../../src/shared/format.js';
 import * as snippetVars from '../../src/shared/snippet-vars.js';
 import { ctxSections } from '../../src/shared/menu-spec.js';
+import { attachDomInspect } from '../../tests/helpers/dom-inspect.mjs';
 
 export class Element {
   constructor() {
@@ -100,6 +101,7 @@ export class Element {
   click() { return this.fire('click', { stopPropagation() {}, target: this }); }
   showModal() {}
 }
+attachDomInspect(Element);
 
 export async function harness(moduleName, { invoke = async () => [], write = async () => true, confirm = async () => true, trusted = async () => ({ ok: true }), platform = 'linux' } = {}) {
   const toasts = [];

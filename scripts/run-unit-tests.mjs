@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const DEFAULT_MAX_OLD_SPACE_MB = 1536;
+export const DEFAULT_TEST_TIMEOUT_MS = 60_000;
 export const UNIT_TEST_DIRS = Object.freeze([
   'tests',
   'src/modules',
@@ -74,7 +76,16 @@ export function hasExplicitTestTargets(userArgs = []) {
   return false;
 }
 
-/// 组装传给 `node` 子进程的完整参数列表。
+/// 判断用户是否已显式指定某个 flag（在 `--` 之前，支持 `--flag=val` 与 `--flag val`）。
+function hasFlag(userArgs = [], flagName) {
+  for (const arg of userArgs) {
+    if (arg === '--') break;
+    if (arg === flagName || arg.startsWith(`${flagName}=`)) return true;
+  }
+  return false;
+}
+
+/// 组装传给 `node` 子进程的完整参数列表（保持对外契约纯粹，供单测与调用方复用）。
 export function buildNodeTestArgs(userArgs = [], { rootDir = ROOT, dirs = UNIT_TEST_DIRS } = {}) {
   const base = ['--experimental-vm-modules', '--test'];
   if (hasExplicitTestTargets(userArgs)) {
@@ -84,12 +95,37 @@ export function buildNodeTestArgs(userArgs = [], { rootDir = ROOT, dirs = UNIT_T
   return [...base, ...userArgs, ...files];
 }
 
+/// 实际执行时补齐默认单测超时兜底，防止异常用例无限挂死或拖垮宿主机。
+export function buildRunnerTestArgs(userArgs = [], opts = {}) {
+  const args = buildNodeTestArgs(userArgs, opts);
+  if (hasFlag(userArgs, '--test-timeout')) return args;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
+  const testIdx = args.indexOf('--test');
+  if (testIdx < 0) return args;
+  return [...args.slice(0, testIdx + 1), `--test-timeout=${timeoutMs}`, ...args.slice(testIdx + 1)];
+}
+
+/// 为 node --test 及全部隔离 worker 子进程注入默认 V8 堆内存上限（尊重调用方已有设置）。
+export function buildNodeTestEnv(baseEnv = process.env, userArgs = [], { maxOldSpaceMb = DEFAULT_MAX_OLD_SPACE_MB } = {}) {
+  const existing = String(baseEnv?.NODE_OPTIONS || '').trim();
+  const alreadyCapped = hasFlag(userArgs, '--max-old-space-size')
+    || /(^|\s)--max-old-space-size(=|\s|$)/.test(existing);
+  if (alreadyCapped) return { ...baseEnv };
+  const capFlag = `--max-old-space-size=${maxOldSpaceMb}`;
+  return {
+    ...baseEnv,
+    NODE_OPTIONS: existing ? `${existing} ${capFlag}` : capFlag,
+  };
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const args = buildNodeTestArgs(process.argv.slice(2));
+  const userArgs = process.argv.slice(2);
+  const args = buildRunnerTestArgs(userArgs);
   const res = spawnSync(process.execPath, args, {
     cwd: ROOT,
     stdio: 'inherit',
+    env: buildNodeTestEnv(process.env, userArgs),
   });
   if (res.error) {
     console.error(res.error);

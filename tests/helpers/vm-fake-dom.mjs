@@ -1,5 +1,6 @@
 import { parseComplex, matchCompound, matchComplex } from './vm-selectors.mjs';
 import { FakeElement, getListeners, addListener, removeListener, dispatchOnElement } from './vm-fake-element.mjs';
+import { attachDomInspect } from './dom-inspect.mjs';
 
 export class FakeEvent {
   constructor(type, init = {}) {
@@ -179,6 +180,7 @@ class FakeDocument {
     return dispatchOnElement(this, ev);
   }
 }
+attachDomInspect(FakeWindow, FakeDocument);
 
 export function createFakeDom({ innerWidth = 1280, innerHeight = 800 } = {}) {
   const document = new FakeDocument(innerWidth, innerHeight);

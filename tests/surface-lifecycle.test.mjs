@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { makeEnv as makeSettingsEnv, clickElement } from './helpers/settings-behavior-env.mjs';
 import { loadModule } from './helpers/vm-module-loader.mjs';
+import { attachDomInspect } from './helpers/dom-inspect.mjs';
 
 class StyleStub {
   constructor() { this.map = new Map(); this.zIndex = ''; this.left = ''; this.top = ''; this.width = ''; }
@@ -47,6 +48,7 @@ class EventTargetStub {
     }
   }
 }
+attachDomInspect(EventTargetStub);
 
 function matchCompound(el, sel) {
   let s = sel.trim();

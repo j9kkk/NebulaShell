@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DIVIDER_SIZE, layoutMinSize, planGrid } from './terminal-layout.js';
 import { renderSplitTree, replaceLayoutContent } from './split-layout-renderer.js';
+import { attachDomInspect } from '../../tests/helpers/dom-inspect.mjs';
 
 // Small DOM adapter plus a definite-basis flex geometry fixture. This is not a
 // browser emulator: it checks padding/border inclusion, minima and split spans
@@ -31,6 +32,7 @@ class Element {
   get offsetWidth() { this.onFlush(); return 1000; }
   addEventListener() { assert.fail('the shared renderer must not install dragging'); }
 }
+attachDomInspect(Element);
 const document = { createElement: () => new Element() };
 const leaf = (paneId) => ({ type: 'leaf', paneId });
 const tabLeaf = (tabId) => ({ type: 'leaf', tabId });

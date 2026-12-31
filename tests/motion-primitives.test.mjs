@@ -41,6 +41,19 @@ class EventTargetStub {
     try { if (!ev.target) ev.target = this; } catch { /* native Event target getter */ }
     for (const fn of [...(this.listeners.get(type) || [])]) fn(ev);
   }
+  [Symbol.for('nodejs.util.inspect.custom')]() {
+    if (!this.tagName) return '[EventTargetStub]';
+    const cls = this.classList?.set?.size ? `.${[...this.classList.set].slice(0, 3).join('.')}` : '';
+    return `<${this.tagName.toLowerCase()}${this.id ? `#${this.id}` : ''}${cls}>`;
+  }
+}
+{
+  // 对齐浏览器 WebIDL 原型访问器语义，避免 AssertionError(customInspect:false) 深层展开互引用 DOM 图
+  const _domSlots = new WeakMap();
+  const _bag = (o) => { let b = _domSlots.get(o); if (!b) { b = Object.create(null); _domSlots.set(o, b); } return b; };
+  for (const k of ['ownerDocument', 'parentNode', 'parentElement', 'offsetParent', 'children', 'listeners', 'body', 'documentElement', 'activeElement', 'classList', 'attributes', '_glide']) {
+    Object.defineProperty(EventTargetStub.prototype, k, { configurable: true, enumerable: false, get() { return _bag(this)[k]; }, set(v) { _bag(this)[k] = v; } });
+  }
 }
 
 function matchCompound(el, sel) {

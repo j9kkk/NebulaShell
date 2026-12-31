@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { loadVmGraph } from './helpers/vm-graph.mjs';
+import { attachDomInspect, attachDomInspectInstance } from './helpers/dom-inspect.mjs';
 
 class MockElement {
   constructor(tag = 'div') {
@@ -198,6 +199,7 @@ class MockElement {
     return res;
   }
 }
+attachDomInspect(MockElement);
 
 async function mountUi({ timers } = {}) {
   const root = new MockElement('div');
@@ -221,7 +223,7 @@ async function mountUi({ timers } = {}) {
   trigger.appendChild(triggerShort);
   trigger.appendChild(triggerStatus);
 
-  const doc = {
+  const doc = attachDomInspectInstance({
     activeElement: null,
     createElement: (tag) => {
       const el = new MockElement(tag);
@@ -247,7 +249,7 @@ async function mountUi({ timers } = {}) {
                   : sel === '#ai-scope-short' ? triggerShort
                     : root.querySelector(sel)
     ),
-  };
+  }, 'AiTargetDocument');
   root.ownerDocument = doc;
   list.ownerDocument = doc;
   trigger.ownerDocument = doc;

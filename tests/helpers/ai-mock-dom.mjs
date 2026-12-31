@@ -3,6 +3,8 @@
 // - 性能用例按需开启 trackWrites = true,记录 _textWrites / _htmlWrites;
 // - 两种模式下的树操作、classList、属性、选择器查询与事件监听行为完全一致。
 
+import { attachDomInspect, attachDomInspectInstance } from './dom-inspect.mjs';
+
 export class MockElement {
   constructor({ trackWrites = false } = {}) {
     this._trackWrites = Boolean(trackWrites);
@@ -219,16 +221,17 @@ export class MockElement {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
 }
+attachDomInspect(MockElement);
 
 export function createMockDocument({ trackWrites = false, includeDocListener = false } = {}) {
   const opts = { trackWrites: Boolean(trackWrites) };
-  const doc = {
+  const doc = attachDomInspectInstance({
     querySelector: null,
     querySelectorAll: null,
     createElement: null,
     createTextNode: null,
     activeElement: null,
-  };
+  }, 'MockDocument');
   if (includeDocListener) {
     doc.addEventListener = () => {};
   }

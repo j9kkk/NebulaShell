@@ -16,6 +16,7 @@ import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { readAllCss, listFilesRecursive } from './helpers/source-bundle.mjs';
+import { attachDomInspect } from './helpers/dom-inspect.mjs';
 
 // 拆分后源码级断言须覆盖门面 + src/modules/ai/*.js 全部子模块。
 async function readAiBundle() {
@@ -70,6 +71,7 @@ class DocumentAdapter extends Element {
   createElement(tag) { return new Element(this, tag); }
   notifyMutation() {}
 }
+attachDomInspect(Element, DocumentAdapter);
 
 async function setup(platform, settings = {}) {
   const document = new DocumentAdapter();
