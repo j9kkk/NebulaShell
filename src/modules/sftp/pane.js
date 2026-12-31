@@ -282,15 +282,36 @@ export function buildFilePane(pane) {
 /// 新窗格初始加载:会话记忆目录优先,无则探测 cwd(见设计 7-3)。
 
 export async function initFilePane(pane) {
+  if (!pane) return;
   const s = paneSession(pane);
   if (!s) {
+    pane.loading = false;
     pane.stale = true;
     pane.staleReason = '当前没有已连接的会话 — 请先连接主机或重连';
     renderFilePane(pane);
     return;
   }
+  const initGen = ++pane.reqGen;
+  pane.loading = true;
+  pane.stale = false;
+  pane.staleReason = '';
+  pane.statusText = '';
+  pane.lastSessionId = s.sessionId;
+  // 在 await ssh:probeCwd 之前同步落位「加载中…」与禁用导航，高 RTT 链路首帧即可见加载态
+  renderFilePane(pane);
   const remembered = s.lastFileDir || await initialFileDir(s);
-  if (!paneSession(pane)) return;
+  if (initGen !== pane.reqGen) return;
+  if (!ownerOf(pane)) {
+    pane.loading = false;
+    return;
+  }
+  if (!paneSession(pane)) {
+    pane.loading = false;
+    pane.stale = true;
+    pane.staleReason = '当前没有已连接的会话 — 请先连接主机或重连';
+    renderFilePane(pane);
+    return;
+  }
   await loadFileDir(pane, remembered).catch(() => {});
 }
 
@@ -315,14 +336,15 @@ export function fileNavForward(pane) {
 }
 
 export function fileNavUp(pane) {
-  if (!pane || !pane.cwd) return toast('请先打开一个远程目录', 'error');
+  if (!pane || pane.loading) return;
+  if (!pane.cwd) return toast('请先打开一个远程目录', 'error');
   const up = fileParent(pane.cwd);
   if (up === pane.cwd) return;
   loadFileDir(pane, up);
 }
 
 export function fileRefresh(pane) {
-  if (!pane || !pane.cwd) return;
+  if (!pane || pane.loading || !pane.cwd) return;
   loadFileDir(pane, pane.cwd, { force: true });
 }
 
@@ -376,15 +398,15 @@ function applyListing(pane, path, entries, { record, historyIndex }, session) {
 async function refreshCachedDir(pane, s, dir, gen) {
   try {
     const r = await api('sftp:list', { sessionId: s.sessionId, path: dir });
-    if (gen !== pane.reqGen) return;
+    if (gen !== pane.reqGen || !ownerOf(pane) || !paneSession(pane) || pane.stale) return;
     if (!r || typeof r.path !== 'string' || !r.path.startsWith('/') || !Array.isArray(r.entries)) {
       throw new Error('目录响应无效');
     }
-    cacheListing(pane, dir, r.entries);
+    cacheListing(pane, r.path, r.entries);
     if (pane.cwd !== dir) return;
     applyListing(pane, r.path, r.entries, { record: false, historyIndex: pane.histIdx }, s);
   } catch (e) {
-    if (gen !== pane.reqGen || pane.cwd !== dir) return;
+    if (gen !== pane.reqGen || !ownerOf(pane) || pane.stale || pane.cwd !== dir) return;
     pane.statusText = '后台刷新失败:' + e.message;
   }
 }
@@ -397,7 +419,7 @@ export async function loadFileDir(pane, dir, opts = {}) {
   const s = paneSession(pane);
   if (!s) { toast('当前主机没有已连接的会话', 'error'); return false; }
   const gen = ++pane.reqGen;
-  if (!opts.force) {
+  if (!opts.force && dir != null) {
     const hit = pane.dirCache.get(dir);
     if (hit) {
       pane.dirCache.delete(dir);
@@ -412,27 +434,22 @@ export async function loadFileDir(pane, dir, opts = {}) {
   }
   pane.loading = true;
   pane.lastSessionId = s.sessionId;
-  const list = q(pane, '.file-list');
-  // 加载提示只留列表区居中的一份;写占位符会清空行,先留底真实滚动值,
-  // 同目录重绘(renderFileList)据此还原,不让「刷新一下」把用户滚回顶部。
-  if (list) {
-    // 写占位符会清空行:先取消在途分批渲染,否则旧批次会在占位符之后再追加旧目录行。
-    cancelFileListRender(pane);
-    pane._listScrollTop = list.scrollTop;
-    list.innerHTML = '<div class="file-empty">加载中…</div>';
-  }
   pane.statusText = '';
   for (const sel of ['.fp-mkdir-row', '.fp-chmod-row']) q(pane, sel)?.classList.add('hidden');
+  // 统一经 renderFilePane 写入「加载中…」占位符、取消在途分批渲染、留底滚动位置并同步导航/断链栏。
+  renderFilePane(pane);
   try {
     const r = await api('sftp:list', { sessionId: s.sessionId, path: dir });
     if (gen !== pane.reqGen) return false;
+    if (!ownerOf(pane)) { pane.loading = false; return false; }
     if (!r || typeof r.path !== 'string' || !r.path.startsWith('/') || !Array.isArray(r.entries)) throw new Error('目录响应无效');
-    cacheListing(pane, dir, r.entries);
+    cacheListing(pane, r.path, r.entries);
     applyListing(pane, r.path, r.entries, opts, s);
     return true;
   } catch (e) {
     if (gen !== pane.reqGen) return false;
     pane.loading = false;
+    if (!ownerOf(pane)) return false;
     pane.statusText = '加载失败:' + e.message;
     toast('加载失败:' + e.message, 'error');
     renderFilePane(pane);
@@ -460,18 +477,24 @@ export function syncFilePanesForTab(tab) {
   const s = paneTransportSessionOf(tab);
   for (const pane of panes) {
     if (s) {
-      if (pane.stale || !pane.cwd) {
+      if (pane.stale || (!pane.cwd && !pane.loading)) {
         pane.stale = false;
         pane.staleReason = '';
         const dir = pane.cwd || s.lastFileDir || null;
-        // 重连恢复强制走网络:断线期间远端可能已变,不吃缓存
+        // 重连恢复强制走网络:断线期间远端可能已变,不吃缓存;
+        // loadFileDir / initFilePane 内部已同步 renderFilePane,不再追加二次重绘覆写「加载中…」。
         if (dir) {
           loadFileDir(pane, dir, { force: true }).catch(() => {});
-          renderFilePane(pane);
-        } else { pane.statusText = ''; renderFilePane(pane); }
+        } else {
+          initFilePane(pane).catch(() => {});
+        }
       }
     } else {
-      const changed = !pane.stale || !pane.staleReason;
+      // 断链时无条件递增 reqGen，使在途前台加载与后台 SWR 刷新一并失效，防迟到回包清空 stale 抑制重连恢复。
+      const wasLoading = !!pane.loading;
+      pane.reqGen += 1;
+      if (wasLoading) pane.loading = false;
+      const changed = wasLoading || !pane.stale || !pane.staleReason;
       pane.stale = true;
       pane.staleReason = '连接已断开 — 重连后自动恢复';
       pane.statusText = pane.staleReason;

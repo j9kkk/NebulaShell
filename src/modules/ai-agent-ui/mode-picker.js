@@ -221,9 +221,11 @@ function syncModeMenuGlide(list, { instant = false } = {}) {
   if (!list) return;
   modeMenuGlide = bindGlideHighlight(list, {
     itemSelector: '.ai-mode-menu-item:not(:disabled)',
+    excludeSelector: '[aria-disabled="true"], :disabled',
     trackFocus: true,
     trackHover: true,
     hideOnLeave: true,
+    instantHover: true,
   });
   if ($('#ai-mode-menu')?.classList?.contains?.('hidden')) modeMenuGlide.hide();
   else modeMenuGlide.sync({ instant });

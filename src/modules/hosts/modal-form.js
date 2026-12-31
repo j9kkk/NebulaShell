@@ -25,6 +25,7 @@ function ensureTagMenuGlide(menu = $('#host-tags-menu')) {
   tagMenuGlide = bindGlideHighlight(menu, {
     itemSelector: '.tag-menu-item, .tag-menu-add-new',
     insetX: 4,
+    instantHover: true,
   });
   return tagMenuGlide;
 }
@@ -34,6 +35,7 @@ function ensureJumpMenuGlide(menu = $('#host-jump-menu')) {
   jumpMenuGlide = bindGlideHighlight(menu, {
     itemSelector: '.jump-menu-item',
     insetX: 4,
+    instantHover: true,
   });
   return jumpMenuGlide;
 }

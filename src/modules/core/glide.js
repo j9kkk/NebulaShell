@@ -6,7 +6,7 @@ const controllers = new WeakMap();
 const dirtyGlideControllers = new Set();
 let glideResizeListenerBound = false;
 let glideFlushRaf = null;
-const NOOP = Object.freeze({ moveTo() {}, hide() {}, sync() {}, destroy() {} });
+const NOOP = Object.freeze({ moveTo() {}, hide() {}, sync() {}, currentItem() { return null; }, destroy() {} });
 
 function isResizing() {
   return isLayoutResizing();
@@ -66,13 +66,14 @@ function measureItem(container, item) {
 /// WeakMap 防重绑、首入瞬移不飞入、子项重建自动恢复、排除编辑行、resizing 期间延迟量测、ResizeObserver 自动复算。
 export function bindGlideHighlight(container, {
   itemSelector, activeSelector = null, excludeSelector = null, layerClass = 'nb-glide-layer',
-  insetX = 0, trackFocus = true, trackHover = true, hideOnLeave = true,
+  insetX = 0, trackFocus = true, trackHover = true, hideOnLeave = true, instantHover,
 } = {}) {
   if (!container) return NOOP;
   if (controllers.has(container)) return controllers.get(container);
   container.classList?.add('nb-glide-host');
+  const useInstantHover = instantHover ?? (container.id === 'rp-mon-menu');
 
-  let layer = null, visible = false, rafId = null, destroyed = false;
+  let layer = null, visible = false, rafId = null, destroyed = false, pointerInside = false;
   let lastItem = null, lastY = null, lastH = null, lastMode = null;
   let dirty = false, pendingItem = null, pendingOpts = null, pendingSyncOpts = null;
   let ro = null;
@@ -139,7 +140,7 @@ export function bindGlideHighlight(container, {
       const item = pendingItem;
       const opts = pendingOpts;
       pendingItem = pendingOpts = null;
-      moveTo(item, { ...opts, instant: true });
+      moveTo(item, { ...opts, fromPointer: false, instant: true });
       return;
     }
     if (pendingSyncOpts) {
@@ -159,6 +160,7 @@ export function bindGlideHighlight(container, {
     if (destroyed) return;
     if (!itemEl || isExcluded(itemEl) || (typeof container.contains === 'function' && !container.contains(itemEl))) { hide(); return; }
     if (isResizing()) {
+      cancelRaf();
       pendingItem = itemEl;
       pendingOpts = opts;
       pendingSyncOpts = null;
@@ -169,20 +171,38 @@ export function bindGlideHighlight(container, {
     dirty = false;
     pendingItem = pendingOpts = pendingSyncOpts = null;
     dirtyGlideControllers.delete(flushResize);
+    const mode = opts.mode || (activeSelector && itemEl.matches?.(activeSelector) ? 'active' : 'hover');
+    // 仅对重复指针悬停事件（同行子元素 pointerover/mouseover）提前短路，避免无意义布局读取；
+    // 显式 sync() / moveTo() 始终重新量测，保证当前行位移后滑块坐标同步更新。
+    if (opts.fromPointer && visible && attached(layer) && lastItem === itemEl && lastMode === mode) {
+      if (opts.pointerSnap) {
+        cancelRaf();
+        setData(layer, 'ready', 'false');
+      }
+      return;
+    }
     const el = ensureLayer();
     if (!el) return;
     const { y, h } = measureItem(container, itemEl);
     if (h <= 0) { hide(); return; }
-    const mode = opts.mode || (activeSelector && itemEl.matches?.(activeSelector) ? 'active' : 'hover');
-    if (visible && lastItem === itemEl && lastY === y && lastH === h && lastMode === mode) return;
-    const snap = !visible || !!opts.instant || prefersReducedMotion();
+    if (visible && lastItem === itemEl && lastY === y && lastH === h && lastMode === mode && !opts.pointerSnap && !opts.instant) return;
+    const pointerSnap = !!opts.pointerSnap;
+    const snap = !visible || !!opts.instant || pointerSnap || prefersReducedMotion();
     lastItem = itemEl; lastY = y; lastH = h; lastMode = mode;
     setData(el, 'mode', mode);
-    if (snap) {
+    if (pointerSnap) {
+      // 弹出式菜单指针悬停 0ms 锁定跟手：取消首帧排队 rAF、保持 data-ready="false" 免 transform 滞后，零强制重排。
       cancelRaf();
       setData(el, 'ready', 'false');
       setVar(el, '--glide-y', `${y}px`); setVar(el, '--glide-h', `${h}px`);
-      if (typeof requestAnimationFrame === 'function' && !opts.instant && !prefersReducedMotion()) {
+      setData(el, 'visible', 'true');
+      setVar(el, '--glide-o', '1');
+      visible = true;
+    } else if (snap) {
+      cancelRaf();
+      setData(el, 'ready', 'false');
+      setVar(el, '--glide-y', `${y}px`); setVar(el, '--glide-h', `${h}px`);
+      if (typeof requestAnimationFrame === 'function' && !prefersReducedMotion()) {
         void el.offsetHeight;
         setData(el, 'visible', 'true');
         setVar(el, '--glide-o', '1');
@@ -195,6 +215,7 @@ export function bindGlideHighlight(container, {
         setData(el, 'ready', 'true');
       }
     } else {
+      cancelRaf();
       setData(el, 'visible', 'true');
       setData(el, 'ready', 'true');
       setVar(el, '--glide-y', `${y}px`); setVar(el, '--glide-h', `${h}px`); setVar(el, '--glide-o', '1');
@@ -204,6 +225,7 @@ export function bindGlideHighlight(container, {
   const sync = (opts = {}) => {
     if (destroyed) return;
     if (isResizing()) {
+      cancelRaf();
       pendingSyncOpts = opts;
       pendingItem = pendingOpts = null;
       dirty = true;
@@ -224,7 +246,19 @@ export function bindGlideHighlight(container, {
     else hide();
   };
 
-  const onEnter = (e) => {
+  const onPointerEnter = (e) => {
+    pointerInside = true;
+    if (isExcluded(e.target)) { hide(); return; }
+    const item = matchItem(e.target);
+    if (!item) return;
+    if (isExcluded(item)) { hide(); return; }
+    moveTo(item, useInstantHover ? { pointerSnap: true, fromPointer: true } : { fromPointer: true });
+  };
+  const onPointerLeave = () => {
+    pointerInside = false;
+    fallbackOrHide();
+  };
+  const onFocusIn = (e) => {
     if (isExcluded(e.target)) { hide(); return; }
     const item = matchItem(e.target);
     if (!item) return;
@@ -233,13 +267,16 @@ export function bindGlideHighlight(container, {
   };
   const onFocusOut = (e) => {
     if (!hideOnLeave) return;
+    // 悬停在容器内主动 blur() 旧焦点项时 relatedTarget 为 null，不得误隐藏当前悬停滑块；
+    // 若焦点明确移往容器外控件（如菜单顶部搜索框，relatedTarget 非空），仍正常收起行高亮。
+    if (pointerInside && !e.relatedTarget) return;
     if (e.relatedTarget && typeof container.contains === 'function' && container.contains(e.relatedTarget)) return;
     fallbackOrHide();
   };
 
   const listeners = [
-    ...(trackHover ? [['pointerover', onEnter], ['mouseover', onEnter], ['pointerleave', fallbackOrHide], ['mouseleave', fallbackOrHide]] : []),
-    ...(trackFocus ? [['focusin', onEnter], ['focusout', onFocusOut]] : []),
+    ...(trackHover ? [['pointerover', onPointerEnter], ['mouseover', onPointerEnter], ['pointerleave', onPointerLeave], ['mouseleave', onPointerLeave]] : []),
+    ...(trackFocus ? [['focusin', onFocusIn], ['focusout', onFocusOut]] : []),
   ];
   for (const [type, fn] of listeners) container.addEventListener?.(type, fn);
   ensureLayer();
@@ -249,6 +286,7 @@ export function bindGlideHighlight(container, {
       if (destroyed) return;
       if (!visible && !activeSelector) return;
       if (isResizing()) {
+        cancelRaf();
         dirty = true;
         deferGlideFlush(flushResize);
         return;
@@ -265,6 +303,7 @@ export function bindGlideHighlight(container, {
   const destroy = () => {
     if (destroyed) return;
     destroyed = true;
+    pointerInside = false;
     cancelRaf();
     dirty = false;
     pendingItem = pendingOpts = pendingSyncOpts = null;
@@ -280,7 +319,8 @@ export function bindGlideHighlight(container, {
     controllers.delete(container);
   };
 
-  const controller = { moveTo, hide, sync, destroy };
+  const currentItem = () => (visible && attached(layer) ? lastItem : null);
+  const controller = { moveTo, hide, sync, currentItem, destroy };
   controllers.set(container, controller);
   return controller;
 }

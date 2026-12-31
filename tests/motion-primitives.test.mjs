@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import { createFakeDom, loadModule } from './helpers/vm-module-loader.mjs';
 
 class StyleStub {
   constructor() { this.map = new Map(); }
@@ -964,6 +965,10 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
   assert.match(tokensCss, /--ease-panel:\s*cubic-bezier\(/);
   assert.match(tokensCss, /--dur-hover-in:\s*95ms;/);
   assert.match(tokensCss, /--dur-hover-out:\s*135ms;/);
+  assert.match(tokensCss, /--dur-glide:\s*80ms;/);
+  assert.match(tokensCss, /--ease-glide:\s*cubic-bezier\(0\.16,\s*1,\s*0\.3,\s*1\);/);
+  const glideRule = animCss.match(/\.nb-glide-layer\s*\{[^}]*\}/)?.[0] || '';
+  assert.equal(/height\s+var\(--dur-glide\)/.test(glideRule), false, '.nb-glide-layer 不得对 height 做布局过渡');
   assert.match(tokensCss, /--dur-spin:\s*850ms;/);
   assert.match(tokensCss, /--dur-pulse:\s*1200ms;/);
   assert.match(tokensCss, /--dur-ambient:\s*2200ms;/);
@@ -1010,4 +1015,208 @@ test('Phase 2 Wave 2A CSS 原语与 reduced-motion 契约检查', async () => {
   assert.ok(rmBlock.includes('.nb-anim-infinite'));
   assert.ok(rmBlock.includes('[data-motion]'));
   assert.ok(rmBlock.includes('.nb-fold.nb-fold-entering > .nb-fold-inner'));
+});
+
+test('bindGlideHighlight instantHover: 指针 0ms 锁定跟手、取消首帧 rAF、同行零重测、blur/filter focusout 守卫与 #rp-mon-menu 自动启用', async () => {
+  const { document, core, flushRaf } = await createEnv({ withRaf: true });
+  const host = document.createElement('div');
+  host.id = 'rp-mon-menu';
+  document.body.appendChild(host);
+
+  let rectReads = 0;
+  const makeRow = (y, h, disabled = false) => {
+    const btn = document.createElement('button');
+    btn.className = 'item';
+    btn.offsetTop = y;
+    btn.offsetHeight = h;
+    btn.offsetParent = document.body; // 强制走 getBoundingClientRect 降级路径以计量布局读取次数
+    btn.getBoundingClientRect = () => {
+      rectReads += 1;
+      return { left: 0, top: y, right: 200, bottom: y + h, width: 200, height: h };
+    };
+    if (disabled) btn.setAttribute('aria-disabled', 'true');
+    const span = document.createElement('span');
+    btn.appendChild(span);
+    host.appendChild(btn);
+    return { btn, span };
+  };
+  host.getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 });
+
+  const r1 = makeRow(4, 28);
+  const r2 = makeRow(34, 28);
+  const rDis = makeRow(64, 28, true);
+  const outsideInput = document.createElement('input');
+  document.body.appendChild(outsideInput);
+
+  // #rp-mon-menu 自动启用 instantHover，无需显式传参
+  core.bindGlideHighlight(host, {
+    itemSelector: '.item:not([aria-disabled="true"])',
+    excludeSelector: '[aria-disabled="true"], :disabled',
+  });
+  const layer = host.querySelector('.nb-glide-layer');
+
+  // 1) 键盘首焦排队 rAF 后，立即鼠标移入 r2：取消 rAF 并保持 data-ready="false"（0ms 瞬移）
+  host.dispatch('focusin', { target: r1.btn });
+  assert.equal(layer.dataset.ready, 'false');
+  host.dispatch('pointerover', { target: r2.btn });
+  flushRaf();
+  assert.equal(layer.dataset.ready, 'false', 'instantHover 指针悬停后 rAF 已被取消，保持 data-ready="false"');
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '34px');
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '1');
+
+  // 2) 同行子元素 pointerover + mouseover 双事件短路，不重复调用 measureItem()
+  const readsBefore = rectReads;
+  host.dispatch('mouseover', { target: r2.span });
+  host.dispatch('pointerover', { target: r2.span });
+  assert.equal(rectReads, readsBefore, '同行子元素重复事件不得再次触发量测');
+
+  // 3) 指针在容器内时旧焦点项 blur() 触发 relatedTarget=null 的 focusout：不得误隐藏滑块
+  host.dispatch('focusout', { target: r1.btn, relatedTarget: null });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '1', 'pointerInside 且 relatedTarget=null 时保留悬停滑块');
+
+  // 4) 悬停禁用项隐藏滑块，但不清空 pointerInside；再回到 r1 仍瞬间跟手
+  host.dispatch('pointerover', { target: rDis.btn });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0');
+  host.dispatch('pointerover', { target: r1.btn });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '1');
+  assert.equal(layer.dataset.ready, 'false');
+
+  // 5) 焦点明确移入容器外控件（如菜单顶部搜索框，relatedTarget 非空）：必须隐藏行高亮
+  host.dispatch('focusout', { target: r1.btn, relatedTarget: outsideInput });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0', '焦点移向容器外输入框时必须收起行高亮');
+
+  // 6) 再次键盘聚焦：恢复 80ms 滑移态（data-ready="true"）
+  host.dispatch('focusin', { target: r1.btn });
+  flushRaf();
+  assert.equal(layer.dataset.ready, 'true');
+  host.dispatch('focusin', { target: r2.btn });
+  assert.equal(layer.dataset.ready, 'true');
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '34px');
+});
+
+test('bindGlideHighlight 回归 #4/#6: opts.instant 在 rAF 后才重武装 data-ready，且显式 sync() 会重测已位移的当前行', async () => {
+  const { document, core, flushRaf } = await createEnv({ withRaf: true });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+
+  const row = document.createElement('div');
+  row.className = 'row active';
+  row.offsetParent = host;
+  row.offsetTop = 8;
+  row.offsetHeight = 28;
+  host.appendChild(row);
+
+  const ctrl = core.bindGlideHighlight(host, {
+    itemSelector: '.row',
+    activeSelector: '.row.active',
+  });
+  const layer = host.querySelector('.nb-glide-layer');
+
+  // 回归 #4：opts.instant 同步期保持 data-ready="false"，避免同帧样式合并触发飞入动画，下一帧 rAF 才恢复 "true"
+  ctrl.moveTo(row, { instant: true });
+  assert.equal(layer.dataset.ready, 'false', 'opts.instant 同步期间不得提前置 data-ready="true"');
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '8px');
+  flushRaf();
+  assert.equal(layer.dataset.ready, 'true', 'rAF 回调后恢复 data-ready="true"');
+
+  // 回归 #6：当前行因上方内容变化发生位移后，显式 sync() 必须重新量测并更新 --glide-y
+  row.offsetTop = 28;
+  ctrl.sync();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '28px', '显式 sync() 必须重测已位移的当前行');
+
+  // 回归 R2-#4：即便当前坐标未变，显式 sync({ instant: true }) 仍必须走 snap 路径（先置 data-ready="false"，rAF 后恢复 "true"）
+  assert.equal(layer.dataset.ready, 'true');
+  ctrl.sync({ instant: true });
+  assert.equal(layer.dataset.ready, 'false', 'sync({ instant: true }) 不得被同坐标短路，必须打断在途过渡');
+  flushRaf();
+  assert.equal(layer.dataset.ready, 'true');
+
+  // 回归 R2-#3：resizing 期间缓存的 pointerover 延迟回放必须清除 fromPointer 并重测位移后的同行
+  host.dispatch('pointerover', { target: row });
+  document.body.classList.add('resizing');
+  row.offsetTop = 48;
+  host.dispatch('pointerover', { target: row });
+  document.body.classList.remove('resizing');
+  document.dispatch('nebula:resize-end', {});
+  flushRaf();
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '48px', 'resize 延迟回放不得因残留 fromPointer 跳过重测');
+});
+
+test('palette.js 回归 #5: 命令面板禁用项 [aria-disabled="true"] 悬停与 active 同步均不显示滑块高亮', async () => {
+  const dom = createFakeDom();
+  const { document, globals } = dom;
+  const modal = document.createElement('div');
+  modal.id = 'modal-palette';
+  modal.className = 'modal hidden';
+  const input = document.createElement('input');
+  input.id = 'palette-input';
+  const list = document.createElement('div');
+  list.id = 'palette-list';
+  const foot = document.createElement('div');
+  foot.id = 'palette-foot';
+  modal.appendChild(input);
+  modal.appendChild(list);
+  modal.appendChild(foot);
+  document.body.appendChild(modal);
+
+  const glideMod = await loadModule('src/modules/core/glide.js', {
+    stubs: {
+      'src/modules/core/motion.js': { prefersReducedMotion: () => false },
+      'src/modules/core/resize-gate.js': { isLayoutResizing: () => false },
+    },
+    globals,
+  });
+  const paletteMod = await loadModule('src/modules/palette.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: (sel) => document.querySelector(sel),
+        closeCtxMenu() {},
+        closeModal: (el) => el?.classList?.add('hidden'),
+        IS_MAC: false,
+        isSurfaceOpen: (el) => !!el && !el.classList.contains('hidden'),
+        openModal: (el) => el?.classList?.remove('hidden'),
+        state: { tabs: new Map(), hosts: [], activeTabId: null },
+        toast() {},
+        topModal: () => null,
+      },
+      'src/modules/core/glide.js': glideMod,
+      'src/modules/commands.js': {
+        CATEGORY_LABEL: { session: '会话' },
+        executeCommand: async () => true,
+        listCommands: () => [
+          { id: 'cmd.ok', label: '可用命令', keywords: [], category: 'session', enabled: true },
+          { id: 'cmd.no', label: '禁用命令', keywords: [], category: 'session', enabled: false, reason: '未连接' },
+        ],
+        PALETTE_MODAL_ID: 'modal-palette',
+      },
+      'src/modules/keymap.js': { accelOf: () => '' },
+      'src/modules/terminal.js': { activateTab() {}, connectHost: async () => {}, quickConnect: async () => {} },
+      'src/shared/palette-match.js': { quickTargetOf: () => null, rankItems: (_q, items) => items },
+      'src/shared/scroll-fade.js': { observeScrollFade() {}, syncScrollFade() {} },
+    },
+    globals,
+  });
+
+  paletteMod.bindPalette();
+  paletteMod.openPalette('');
+
+  const rows = [...list.querySelectorAll('.pal-row')];
+  assert.equal(rows.length, 2);
+  rows[0].offsetParent = list; rows[0].offsetTop = 20; rows[0].offsetHeight = 30;
+  rows[1].offsetParent = list; rows[1].offsetTop = 52; rows[1].offsetHeight = 30;
+
+  const layer = list.querySelector('.nb-glide-layer');
+  assert.ok(layer);
+  list.dispatchEvent({ type: 'pointerover', target: rows[0] });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '1');
+  assert.equal(layer.style.getPropertyValue('--glide-y'), '20px');
+
+  // 悬停禁用命令项 -> 隐藏滑块
+  list.dispatchEvent({ type: 'pointerover', target: rows[1] });
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0', '禁用命令项悬停必须隐藏滑块');
+
+  // 键盘切到禁用命令项（active 落在 aria-disabled="true"）-> sync() 同样隐藏滑块
+  input.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {}, stopPropagation() {} });
+  assert.equal(rows[1].classList.contains('active'), true);
+  assert.equal(layer.style.getPropertyValue('--glide-o'), '0', 'active 落在禁用命令项时滑块必须隐藏');
 });

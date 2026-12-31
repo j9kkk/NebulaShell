@@ -24,7 +24,9 @@ import {
 
 const bindMenuGlide = (host) => bindGlideHighlight(host, {
   itemSelector: '.ctx-item:not([aria-disabled="true"])',
+  excludeSelector: '[aria-disabled="true"], :disabled, .ctx-sep',
   trackFocus: true,
+  instantHover: true,
 });
 
 /// 菜单项是否不可用:菜单里用 aria-disabled(保持可聚焦),也兼容原生 disabled。
@@ -64,6 +66,31 @@ function menuSurfaceRows(menu) {
     .filter((el) => el.getClientRects().length && !el.closest('.hidden'));
 }
 
+/// 聚焦菜单面板首个可用行（仅看可见的 .ctx-item，避免先落到禁用行的行尾次操作按钮）；
+/// 若全部行均禁用则回落到首行，空态时再回落到面板内按钮。
+function focusFirstMenuRow(menu) {
+  if (!menu) return null;
+  const rows = menuSurfaceRows(menu);
+  const target = rows.find((row) => !isMenuItemDisabled(row))
+    || rows[0]
+    || menu.querySelector('button:not([aria-disabled="true"])')
+    || menu.querySelector('button');
+  target?.focus?.();
+  return target || null;
+}
+
+/// 进入父项对应的二级子菜单：已为该父项展开时直接送焦点进入首个可用子项，绝不折叠关闭。
+function enterSubmenuForParent(parent) {
+  if (!parent || isMenuItemDisabled(parent) || !parent._submenuItems) return false;
+  const sub = $('#ctx-sub');
+  if (isSurfaceOpen(sub) && sub._parent === parent) {
+    focusFirstMenuRow(sub);
+  } else {
+    openCtxSubmenu(parent, parent._submenuItems);
+  }
+  return true;
+}
+
 /// 菜单键盘:由 document 捕获阶段接管,而不是挂在菜单元素上 —— 焦点掉到
 /// body 时(点了组标题等),挂在菜单上的监听就收不到按键,Esc 和方向键全失效。
 /// 只在菜单可见、且焦点在菜单内或无处可落(body)时生效。
@@ -74,9 +101,21 @@ export function bindMenuKeyboard(menu, close, back = null) {
     if (isImeKeydown(event)) return;
     if (!isSurfaceOpen(menu)) return;
     const active = document.activeElement;
-    // 当一级菜单展开二级子菜单且焦点因悬停父项落回 body 时，将键盘事件让权给 #ctx-sub
-    // （依赖 #ctx-menu 早于 #ctx-sub 注册 document 捕获监听的顺序）。
-    if (menu.id === 'ctx-menu' && active === document.body && isSurfaceOpen($('#ctx-sub'))) return;
+    // 当一级菜单展开二级子菜单且无项聚焦（焦点落回 body）时，将键盘事件让权给 #ctx-sub
+    // （依赖 #ctx-menu 早于 #ctx-sub 注册 document 捕获监听的顺序）；
+    // 例外：此时悬停在父项上按 ArrowRight / Enter 应将焦点送入已展开的二级子菜单，其余键（含 Escape）仍交 #ctx-sub。
+    if (menu.id === 'ctx-menu' && (!active || active === document.body) && isSurfaceOpen($('#ctx-sub'))) {
+      if (event.key === 'ArrowRight' || event.key === 'Enter') {
+        const hovered = typeof menu._glide?.currentItem === 'function' ? menu._glide.currentItem() : menu._hoverItem;
+        const parent = hovered?.closest?.('.ctx-parent');
+        if (parent && !isMenuItemDisabled(parent) && parent._submenuItems) {
+          event.preventDefault(); event.stopPropagation();
+          enterSubmenuForParent(parent);
+          return;
+        }
+      }
+      return;
+    }
     if (active && active !== document.body && !menu.contains(active)) return;
     // 过滤框里的按键归输入框自己:Home/End 是移光标,↑/↓/Enter/Esc 由 buildFilterBar
     // 的 input 监听处理。捕获阶段抢先改焦点,输入框上那段监听就永远是死代码。
@@ -84,23 +123,38 @@ export function bindMenuKeyboard(menu, close, back = null) {
     const rows = menuSurfaceRows(menu);
     const filterInput = menu.querySelector('.menu-filter-input');
     const index = rows.indexOf(active);
+    const hoverTarget = typeof menu._glide?.currentItem === 'function' ? menu._glide.currentItem() : menu._hoverItem;
+    const hoverIdx = hoverTarget ? rows.indexOf(hoverTarget) : -1;
+    const baseIndex = index >= 0 ? index : hoverIdx;
     let next = null;
     if (event.key === 'ArrowDown') {
-      if (rows.length) next = index < 0 ? rows[0] : rows[(index + 1) % rows.length];
+      if (rows.length) next = baseIndex < 0 ? rows[0] : rows[(baseIndex + 1) % rows.length];
     }
     // 过滤框在场时,首行按 ↑ 回到搜索框(↑/↓ 在「搜索框 ↔ 命中项」之间无缝来回);
-    // 焦点掉到 body 时同样先回搜索框,没有搜索框才落到末行
+    // 焦点掉到 body 且无悬停项时同样先回搜索框,没有搜索框才落到末行
     if (event.key === 'ArrowUp') {
-      if (filterInput && index <= 0) next = filterInput;
-      else if (rows.length) next = index < 0 ? rows.at(-1) : rows[(index - 1 + rows.length) % rows.length];
+      if (filterInput && baseIndex <= 0) next = filterInput;
+      else if (rows.length) next = baseIndex < 0 ? rows.at(-1) : rows[(baseIndex - 1 + rows.length) % rows.length];
     }
     if (event.key === 'Home' && rows.length) next = rows[0];
     if (event.key === 'End' && rows.length) next = rows.at(-1);
     if (next) {
       event.preventDefault(); event.stopPropagation();
+      menu._hoverItem = null;
       next.focus();
       next.scrollIntoView?.({ block: 'nearest' });
       showMenuReason(menu, next === filterInput ? null : next);
+      return;
+    }
+    const noItemFocus = !active || active === document.body;
+    if (event.key === 'Enter' && noItemFocus && hoverIdx >= 0) {
+      const hovered = rows[hoverIdx];
+      event.preventDefault(); event.stopPropagation();
+      if (hovered.classList?.contains?.('ctx-parent') && hovered._submenuItems) {
+        enterSubmenuForParent(hovered);
+      } else if (!isMenuItemDisabled(hovered)) {
+        hovered.click();
+      }
       return;
     }
     // Esc 两段式:有搜索词先清空(菜单留着),再按一次才关;Tab 照旧直接关
@@ -111,12 +165,12 @@ export function bindMenuKeyboard(menu, close, back = null) {
     }
     if (event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); closeCtxMenu(); return; }
     if (event.key === 'ArrowLeft' && back) { event.preventDefault(); event.stopPropagation(); back(); }
-    // → 展开二级(标签右键的「分屏与布局」与非 macOS Logo 主菜单):只在焦点停在父项上时生效
+    // → 展开二级(标签右键的「分屏与布局」与非 macOS Logo 主菜单):焦点或悬停停在父项上时生效
     if (event.key === 'ArrowRight') {
-      const parent = active?.closest?.('.ctx-parent');
+      const parent = (active?.closest?.('.ctx-parent')) || (noItemFocus ? hoverTarget?.closest?.('.ctx-parent') : null);
       if (parent && !isMenuItemDisabled(parent) && parent._submenuItems) {
         event.preventDefault(); event.stopPropagation();
-        openCtxSubmenu(parent, parent._submenuItems);
+        enterSubmenuForParent(parent);
       }
       return;
     }
@@ -149,7 +203,10 @@ export function bindMenuKeyboard(menu, close, back = null) {
       menu.querySelector('.menu-filter-input')?.focus();
     }
   });
-  menu.addEventListener('focusin', (event) => showMenuReason(menu, event.target.closest?.('button')));
+  menu.addEventListener('focusin', (event) => {
+    menu._hoverItem = null;
+    showMenuReason(menu, event.target.closest?.('button'));
+  });
   // 上翻锚定的菜单(状态栏「更多操作」)悬停禁用项加出原因栏时会向上生长,行整体上移;
   // 浏览器随后会在鼠标没动的情况下对新落点补发 mouseover。照单全收会让菜单在
   // 「长高 → 指针落到下一行 → 原因变短 → 缩回 → 指针又回到原行」之间逐帧抖动。
@@ -159,12 +216,22 @@ export function bindMenuKeyboard(menu, close, back = null) {
   let pointerY = NaN;
   menu.addEventListener('mousemove', (event) => { pointerX = event.clientX; pointerY = event.clientY; });
   menu.addEventListener('mouseover', (event) => {
+    const rowItem = event.target.closest?.('.menu-items-host .ctx-item');
+    const usableRow = rowItem && !isMenuItemDisabled(rowItem) ? rowItem : null;
+    menu._hoverItem = usableRow;
+    // 滑块高亮随悬停移到新可用行时（含布局位移导致的同坐标边界事件），同步清掉其他 .ctx-item 上的残留焦点，
+    // 避免高亮与 DOM 焦点分裂；绝不 blur 顶部搜索框 .menu-filter-input。
+    if (usableRow && document.activeElement && menu.contains(document.activeElement)
+      && document.activeElement.classList?.contains?.('ctx-item') && document.activeElement !== usableRow) {
+      document.activeElement.blur?.();
+    }
     if (event.clientX === pointerX && event.clientY === pointerY) return;
     const item = event.target.closest?.('button');
     if (item) showMenuReason(menu, item);
   });
   menu.addEventListener('mouseleave', () => {
     pointerX = NaN; pointerY = NaN;
+    menu._hoverItem = null;
     showMenuReason(menu, menu.contains(document.activeElement) ? document.activeElement : null);
   });
 }
@@ -183,6 +250,7 @@ export function closeCtxMenu(restore = true, immediate = false) {
   const trigger = m._trigger;
   m._trigger = null;
   m._anchorBottom = null;
+  m._hoverItem = null;
   m._glide?.hide();
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
   // 关闭钩子:菜单的宿主(如抽屉里那行)要靠它复位 hover/焦点留下的临时样式。
@@ -251,6 +319,7 @@ export function closeCtxSubmenu(restore = true, immediate = false) {
   }
   const parent = sub._parent;
   sub._parent = null;
+  sub._hoverItem = null;
   sub._glide?.hide();
   if (parent) parent.setAttribute('aria-expanded', 'false');
   if (restore && parent?.isConnected) parent.focus();
@@ -326,7 +395,7 @@ function openCtxSubmenu(parent, items, { focus = true } = {}) {
   const top = Math.max(floor, Math.min(parentTop - subPadTop, window.innerHeight - sr.height - 8));
   sub.style.left = `${Math.round(left)}px`;
   sub.style.top = `${Math.round(top)}px`;
-  if (focus) (sub.querySelector('button:not([aria-disabled="true"])') || sub.querySelector('button'))?.focus();
+  if (focus) focusFirstMenuRow(sub);
 }
 
 /// 在 (x, y) 弹出右键菜单。items 元素形如
@@ -423,8 +492,10 @@ function bindMenuRow(btn, it, menu) {
     };
     btn.addEventListener('mouseenter', () => {
       if (it.disabled) return;
-      // 指针悬停到别的父项时清掉前一项上残留的键盘焦点环,避免"焦点停在首项、展开在第三项"的割裂感
-      if (menu.contains(document.activeElement) && document.activeElement !== btn) document.activeElement.blur?.();
+      // 指针悬停到别的父项时清掉前一项 .ctx-item 上残留的键盘焦点环(绝不夺走顶部搜索框 .menu-filter-input 焦点)
+      if (menu.contains(document.activeElement)
+        && document.activeElement.classList?.contains?.('ctx-item')
+        && document.activeElement !== btn) document.activeElement.blur?.();
       if (btn.getAttribute('aria-expanded') !== 'true') openCtxSubmenu(btn, it.submenu, { focus: false });
     });
     btn.addEventListener('click', (event) => { event.stopPropagation(); toggle(); });
@@ -496,6 +567,7 @@ function renderMenuRows(menu) {
   if (!host) return;
   // 过滤会重建行:已展开的二级菜单挂在一个可能被筛掉的父项上,先收起再重建,
   // 否则会留下一个没有归属的孤儿浮层(R1 实测:展开子菜单后过滤父菜单)。
+  menu._hoverItem = null;
   if (menu.id === 'ctx-menu') closeCtxSubmenu(false, true);
   host.innerHTML = '';
   const entries = collapseMenuSeparators(filterMenuItems(menu._menuItems || [], menu._filterQuery || ''));
@@ -558,8 +630,15 @@ function buildFilterBar(menu, close = closeCtxMenu) {
     if (event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
-      const first = menu.querySelector('.menu-items-host .ctx-item:not([aria-disabled="true"])');
-      first?.click();
+      const enabledRows = menuSurfaceRows(menu).filter((el) => !isMenuItemDisabled(el));
+      const highlighted = typeof menu._glide?.currentItem === 'function' ? menu._glide.currentItem() : menu._hoverItem;
+      const target = (highlighted && enabledRows.includes(highlighted)) ? highlighted : enabledRows[0];
+      if (!target) return;
+      if (target.classList?.contains?.('ctx-parent') && target._submenuItems) {
+        enterSubmenuForParent(target);
+        return;
+      }
+      target.click();
       return;
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

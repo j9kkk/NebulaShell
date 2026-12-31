@@ -84,9 +84,11 @@ function syncModelMenuGlide(list, { instant = false } = {}) {
   if (!list) return;
   modelMenuGlide = bindGlideHighlight(list, {
     itemSelector: '.ai-model-menu-item:not(:disabled)',
+    excludeSelector: '[aria-disabled="true"], :disabled',
     trackFocus: true,
     trackHover: true,
     hideOnLeave: true,
+    instantHover: true,
   });
   if ($('#ai-model-menu')?.classList?.contains?.('hidden')) modelMenuGlide.hide();
   else modelMenuGlide.sync({ instant });

@@ -19,6 +19,7 @@ function syncMentionGlide(pop, hasRows) {
       trackFocus: true,
       trackHover: true,
       hideOnLeave: true,
+      instantHover: true,
     });
     if (typeof MutationObserver === 'function') {
       const mo = new MutationObserver(() => {

@@ -407,12 +407,12 @@ export function renderFileList(pane) {
   if (!box) return;
   const { cwd, entries } = pane;
   // 同目录重绘(选中态/后台 SWR 刷新/传输进度)必须保住滚动位置:行还在时
-  // 读真实 scrollTop,已被「加载中…」占位符清空时用 scroll 监听留下的值;
+  // 读真实 scrollTop,已被「加载中…」占位符清空时用上次留下的值;
   // 只有切到别的目录才归零。
   const sameDir = pane._renderedCwd === cwd;
   const prevTop = !sameDir ? 0 : (box.querySelector('.file-row') ? box.scrollTop : (pane._listScrollTop || 0));
+  pane._listScrollTop = prevTop;
   box.innerHTML = '';
-  pane._renderedCwd = cwd;
   ensureListDelegation(pane, box);
   const pathEl = q(pane, '.file-path');
   if (pathEl) {
@@ -421,10 +421,11 @@ export function renderFileList(pane) {
     pathEl.title = cwd ? `${cwd}\n可直接改路径后回车跳转;右键:收藏此目录 / 复制路径` : '';
   }
   renderFileNav(pane);
-  if (pane.loading && !cwd) {
+  if (pane.loading) {
     box.innerHTML = '<div class="file-empty">加载中…</div>';
     return;
   }
+  pane._renderedCwd = cwd;
   if (!cwd) {
     box.scrollTop = prevTop;
     pane._listScrollTop = box.scrollTop;

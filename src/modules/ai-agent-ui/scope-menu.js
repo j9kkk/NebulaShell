@@ -516,7 +516,9 @@ export function renderTargetMenu(menuData, handlers = {}, { focusHostId, forceCl
   list.append(listEl);
   scopeListGlide = bindGlideHighlight(listEl, {
     itemSelector: '.ai-pick-dir, .ai-pick-host-v2:not(.deny)',
+    excludeSelector: '.deny, [aria-disabled="true"], :disabled',
     insetX: 4,
+    instantHover: true,
   });
   positionScopeMenu();
   if (focusHostId) {

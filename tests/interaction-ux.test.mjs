@@ -1993,3 +1993,308 @@ test('AC-5 菜单上右键不关闭菜单、openCtxSubmenu 无重复 _reasonBoun
   const filterRule = cssSrc.match(/\.menu-filter\s*\{[^}]*\}/)?.[0] || '';
   assert.match(filterRule, /\bcursor:\s*text\s*;/, '.menu-filter 必须声明 cursor: text');
 });
+
+test('UX #5 #ctx-menu: 指针悬停 0ms 瞬移、禁项/分隔线隐藏滑块、不 blur 搜索框且悬停后 ↑↓/Enter 顺滑衔接', async () => {
+  const h = await setup();
+  let ranLabel = '';
+  const items = [
+    { label: '复制', disabled: true, reason: '无选区', run() { ranLabel = '复制'; } },
+    { label: '粘贴', run() { ranLabel = '粘贴'; } },
+    '-',
+    { label: '录制会话', run() { ranLabel = '录制会话'; } },
+    { label: '新增文件分屏', run() { ranLabel = '新增文件分屏'; } },
+    ...Array.from({ length: 6 }, (_, i) => ({ label: `扩展项 ${i}`, run() { ranLabel = `扩展项 ${i}`; } })),
+  ];
+  h.core.showCtxMenu(10, 10, items);
+
+  const host = h.ctx.querySelector('.menu-items-host');
+  const layer = host.querySelector('.nb-glide-layer');
+  const rows = [...host.querySelectorAll('.ctx-item')];
+  const sep = host.querySelector('.ctx-sep');
+  const filterInput = h.ctx.querySelector('.menu-filter-input');
+  host.rect = { left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 };
+  rows.forEach((r, idx) => {
+    r.offsetParent = host;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+
+  // 打开后焦点落在首个可用项「粘贴」(rows[1])
+  assert.equal(h.document.activeElement, rows[1]);
+
+  // 1) 真指针移到「录制会话」(rows[2])：滑块 0ms 瞬移(data-ready="false")，旧焦点项 blur 且滑块不被误藏
+  h.ctx.dispatchEvent(new DomEvent('mousemove', { bubbles: true, clientX: 40, clientY: 70 }));
+  rows[2].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 45, clientY: 72 }));
+  rows[2].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 45, clientY: 72 }));
+  assert.equal(layer.dataset.ready, 'false', '右键菜单指针悬停必须保持 data-ready="false" 0ms 跟手');
+  assert.equal(layer.style['--glide-y'], '60px');
+  assert.equal(layer.style['--glide-o'], '1');
+  assert.notEqual(h.document.activeElement, rows[1], '指针移到其他项后应清除首项残留焦点');
+
+  // 2) 悬停状态下按 ArrowDown：从悬停项 rows[2] 顺滑步进到 rows[3]（「新增文件分屏」），而非跳回首项
+  const downEv = new DomEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+  h.document.dispatchEvent(downEv);
+  assert.equal(h.document.activeElement, rows[3]);
+
+  // 3) 再次悬停 rows[2] 后直接按 Enter：执行悬停项
+  h.ctx.dispatchEvent(new DomEvent('mousemove', { bubbles: true, clientX: 46, clientY: 73 }));
+  rows[2].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 47, clientY: 74 }));
+  rows[2].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 47, clientY: 74 }));
+  const enterEv = new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  h.document.dispatchEvent(enterEv);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ranLabel, '录制会话');
+
+  // 4) 重开菜单：悬停禁用项与分隔线均隐藏滑块，且当焦点在搜索框时悬停菜单项绝不 blur 搜索框
+  h.core.showCtxMenu(10, 10, items);
+  const host2 = h.ctx.querySelector('.menu-items-host');
+  const layer2 = host2.querySelector('.nb-glide-layer');
+  const rows2 = [...host2.querySelectorAll('.ctx-item')];
+  const sep2 = host2.querySelector('.ctx-sep');
+  const filter2 = h.ctx.querySelector('.menu-filter-input');
+  host2.rect = { left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 };
+  rows2.forEach((r, idx) => {
+    r.offsetParent = host2;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+
+  rows2[2].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 50, clientY: 75 }));
+  assert.equal(layer2.style['--glide-o'], '1');
+  rows2[0].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 50, clientY: 10 }));
+  assert.equal(layer2.style['--glide-o'], '0', '悬停禁用项必须隐藏滑块');
+  rows2[2].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 50, clientY: 75 }));
+  assert.equal(layer2.style['--glide-o'], '1');
+  sep2.dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 50, clientY: 50 }));
+  assert.equal(layer2.style['--glide-o'], '0', '悬停分隔线必须隐藏滑块');
+
+  filter2.focus();
+  assert.equal(h.document.activeElement, filter2);
+  h.ctx.dispatchEvent(new DomEvent('mousemove', { bubbles: true, clientX: 52, clientY: 76 }));
+  rows2[2].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 53, clientY: 77 }));
+  assert.equal(h.document.activeElement, filter2, '指针划过菜单项绝不可 blur 顶部搜索框');
+
+  // 5) 回归 #1：同坐标边界事件（布局位移导致指针不动但落点换到 rows2[3]）时，高亮与 Enter 必须同指 rows2[3]
+  ranLabel = '';
+  h.ctx.dispatchEvent(new DomEvent('mousemove', { bubbles: true, clientX: 60, clientY: 90 }));
+  rows2[2].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 61, clientY: 91 }));
+  rows2[2].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 61, clientY: 91 }));
+  // 模拟静止指针同坐标 (60, 90) 的边界事件落到 rows2[3]（「新增文件分屏」）
+  rows2[3].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 60, clientY: 90 }));
+  rows2[3].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 60, clientY: 90 }));
+  assert.equal(layer2.style['--glide-y'], '90px', '同坐标边界事件将高亮移至 rows2[3]');
+  filter2.blur();
+  const enterShifted = new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  h.document.dispatchEvent(enterShifted);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ranLabel, '新增文件分屏', 'Enter 必须执行当前高亮的 rows2[3]，不得错执行旧悬停项 rows2[2]');
+
+  // 6) 回归 #2：聚焦顶部搜索框时，悬停带子菜单的 .ctx-parent 父项绝不可夺走搜索框焦点
+  const parentItems = [
+    { label: '分屏与布局', submenu: [{ label: '横向分屏', run() {} }] },
+    ...Array.from({ length: 8 }, (_, i) => ({ label: `普通项 ${i}`, run() {} })),
+  ];
+  h.core.showCtxMenu(10, 10, parentItems);
+  const filter3 = h.ctx.querySelector('.menu-filter-input');
+  const parentBtn = h.ctx.querySelector('.ctx-parent');
+  filter3.focus();
+  assert.equal(h.document.activeElement, filter3);
+  parentBtn.dispatchEvent(new DomEvent('mouseenter', { bubbles: false }));
+  parentBtn.dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 30, clientY: 40 }));
+  parentBtn.dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 30, clientY: 40 }));
+  assert.equal(h.document.activeElement, filter3, '悬停子菜单父项时必须保留顶部搜索框焦点');
+
+  // 7) 回归 R2-#1：焦点在搜索框内，悬停第 2 个可用项后按 Enter，必须执行高亮的第 2 项而非第 1 项
+  let picked = '';
+  const searchItems = [
+    { label: '命令 Alpha', run() { picked = 'Alpha'; } },
+    { label: '命令 Beta', run() { picked = 'Beta'; } },
+    ...Array.from({ length: 7 }, (_, i) => ({ label: `命令 Extra ${i}`, run() { picked = `Extra ${i}`; } })),
+  ];
+  h.core.showCtxMenu(10, 10, searchItems);
+  const host4 = h.ctx.querySelector('.menu-items-host');
+  const rows4 = [...host4.querySelectorAll('.ctx-item')];
+  const filter4 = h.ctx.querySelector('.menu-filter-input');
+  host4.rect = { left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 };
+  rows4.forEach((r, idx) => {
+    r.offsetParent = host4;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+  filter4.focus();
+  assert.equal(h.document.activeElement, filter4);
+  rows4[1].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 40, clientY: 40 }));
+  rows4[1].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 40, clientY: 40 }));
+  assert.equal(h.document.activeElement, filter4, '悬停结果项期间焦点仍留在搜索框');
+  const filterEnter = new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  filter4.dispatchEvent(filterEnter);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(picked, 'Beta', '搜索框聚焦且悬停第 2 项时，Enter 必须执行高亮的第 2 项');
+
+  // 8) 回归 R2-#2：悬停父项展开子菜单（焦点在 body）时，按 ArrowRight 进子菜单首项，且 Esc 仍由子菜单处理
+  const subItems = [
+    { label: '普通首项', run() {} },
+    { label: '布局父项', submenu: [{ label: '子项一', run() {} }, { label: '子项二', run() {} }] },
+  ];
+  h.core.showCtxMenu(10, 10, subItems);
+  const host5 = h.ctx.querySelector('.menu-items-host');
+  const rows5 = [...host5.querySelectorAll('.ctx-item')];
+  host5.rect = { left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 };
+  rows5.forEach((r, idx) => {
+    r.offsetParent = host5;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+  rows5[1].dispatchEvent(new DomEvent('mouseenter', { bubbles: false }));
+  rows5[1].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 40, clientY: 40 }));
+  const sub5 = h.document.querySelector('#ctx-sub');
+  assert.equal(sub5.classList.contains('hidden'), false, '悬停父项展开子菜单');
+  assert.equal(h.document.activeElement, h.document.body, '悬停父项后焦点落回 body');
+  const rightEv = new DomEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+  h.document.dispatchEvent(rightEv);
+  assert.equal(h.document.activeElement, sub5.querySelector('.ctx-item'), 'ArrowRight 应将焦点送入已展开子菜单的首个可用项');
+
+  // 9) 回归 R3-#1 & R3-#2：
+  //    a) 搜索框聚焦时悬停 .ctx-parent（展开子菜单）再按 Enter，应进入子菜单首个可用行而非折叠关闭；
+  //    b) 子菜单首行禁用且带行尾 action 按钮时，ArrowRight 与搜索框 Enter 均必须聚焦第 2 行可用 .ctx-item，而非首行 .ctx-row-action。
+  const actionSubMenu = [
+    { label: '禁用子项', disabled: true, action: { label: '删除', run() {} }, run() {} },
+    { label: '可用子项', run() {} },
+  ];
+  const r3Items = [
+    { label: '普通首项', run() {} },
+    { label: '带动作子菜单', submenu: actionSubMenu },
+    ...Array.from({ length: 7 }, (_, i) => ({ label: `填充项 ${i}`, run() {} })),
+  ];
+  h.core.showCtxMenu(10, 10, r3Items);
+  const host6 = h.ctx.querySelector('.menu-items-host');
+  const rows6 = [...host6.querySelectorAll('.ctx-item')];
+  const filter6 = h.ctx.querySelector('.menu-filter-input');
+  host6.rect = { left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 };
+  rows6.forEach((r, idx) => {
+    r.offsetParent = host6;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+
+  // 搜索框聚焦 -> 悬停父项展开子菜单 -> 按 Enter：子菜单保持打开，焦点落在「可用子项」（跳过禁用首行与其 .ctx-row-action）
+  filter6.focus();
+  rows6[1].dispatchEvent(new DomEvent('mouseenter', { bubbles: false }));
+  rows6[1].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 40, clientY: 40 }));
+  rows6[1].dispatchEvent(new DomEvent('mouseover', { bubbles: true, clientX: 40, clientY: 40 }));
+  const sub6 = h.document.querySelector('#ctx-sub');
+  assert.equal(sub6.classList.contains('hidden'), false, '悬停父项展开子菜单');
+  assert.equal(h.document.activeElement, filter6, '焦点仍在搜索框');
+  const subRows6 = [...sub6.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.ok(sub6.querySelector('.ctx-row-action'), '禁用首行确实带有行尾次操作按钮');
+
+  filter6.dispatchEvent(new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(sub6.classList.contains('hidden'), false, '搜索框按 Enter 不得折叠已展开的子菜单');
+  assert.equal(h.document.activeElement, subRows6[1], '搜索框 Enter 进入子菜单时必须跳过禁用首行及行尾按钮，落焦首个可用 .ctx-item');
+
+  // 同样验证 ArrowRight 路径：悬停父项（焦点落回 body）按 ArrowRight 同样聚焦「可用子项」而非 .ctx-row-action
+  h.document.activeElement.blur();
+  rows6[1].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 41, clientY: 41 }));
+  h.document.dispatchEvent(new DomEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+  assert.equal(h.document.activeElement, subRows6[1], 'ArrowRight 进入子菜单时必须聚焦首个可用 .ctx-item 而非行尾按钮');
+
+  // 当子菜单全为禁用项时，回落聚焦首个禁用 .ctx-item（不报错）
+  const allDisabledSub = [
+    { label: '全禁一', disabled: true, run() {} },
+    { label: '全禁二', disabled: true, run() {} },
+  ];
+  h.core.showCtxMenu(10, 10, [
+    { label: '普通项', run() {} },
+    { label: '全禁父项', submenu: allDisabledSub },
+  ]);
+  const host7 = h.ctx.querySelector('.menu-items-host');
+  const rows7 = [...host7.querySelectorAll('.ctx-item')];
+  host7.rect = { left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 };
+  rows7.forEach((r, idx) => {
+    r.offsetParent = host7;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+  rows7[1].dispatchEvent(new DomEvent('mouseenter', { bubbles: false }));
+  rows7[1].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 40, clientY: 40 }));
+  const sub7 = h.document.querySelector('#ctx-sub');
+  h.document.dispatchEvent(new DomEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+  assert.equal(h.document.activeElement, sub7.querySelector('.menu-items-host .ctx-item'), '全禁用子菜单应安全回落到首个 .ctx-item');
+
+  // 10) 回归 R4-#1：悬停标签 A 同时聚焦标签 B 的行尾操作钮（.ctx-row-action）时按 Enter，
+  //     document 捕获监听不得拦截激活标签 A，必须放行给当前聚焦的行尾按钮执行。
+  let activatedTab = '';
+  let closedTab = '';
+  h.core.showCtxMenu(10, 10, [
+    { label: '标签 A', run() { activatedTab = 'A'; }, action: { label: '关闭 A', run() { closedTab = 'A'; } } },
+    { label: '标签 B', run() { activatedTab = 'B'; }, action: { label: '关闭 B', run() { closedTab = 'B'; } } },
+  ]);
+  const host8 = h.ctx.querySelector('.menu-items-host');
+  const rows8 = [...host8.querySelectorAll('.ctx-item')];
+  const actions8 = [...host8.querySelectorAll('.ctx-row-action')];
+  host8.rect = { left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 };
+  rows8.forEach((r, idx) => {
+    r.offsetParent = host8;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 170, bottom: idx * 30 + 28, width: 170, height: 28 };
+  });
+
+  // 先悬停标签 A（滑块停在 A），再聚焦标签 B 的行尾关闭按钮
+  rows8[0].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 30, clientY: 12 }));
+  actions8[1].focus();
+  assert.equal(h.document.activeElement, actions8[1]);
+  const actionEnter = new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  h.document.dispatchEvent(actionEnter);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(actionEnter.defaultPrevented, false, '行尾操作按钮聚焦时，菜单捕获监听不得截断 Enter');
+  assert.equal(activatedTab, '', '不得误激活悬停中的标签 A');
+  assert.equal(closedTab, '');
+
+  // 11) 回归 R5-#1：悬停 .ctx-parent 展开子菜单且焦点落回 body 时，按 Enter 进入子菜单首个可用项；
+  //     若指针已移入子菜单悬停某子项，按 Enter 仍由子菜单执行该子项，且 Escape 仍收起子菜单。
+  let subRan = '';
+  h.core.showCtxMenu(10, 10, [
+    { label: '普通首项', run() {} },
+    {
+      label: '布局父项',
+      submenu: [
+        { label: '禁子项', disabled: true, run() { subRan = 'disabled'; } },
+        { label: '横向分屏', run() { subRan = 'split-h'; } },
+        { label: '纵向分屏', run() { subRan = 'split-v'; } },
+      ],
+    },
+  ]);
+  const host9 = h.ctx.querySelector('.menu-items-host');
+  const rows9 = [...host9.querySelectorAll('.ctx-item')];
+  host9.rect = { left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 };
+  rows9.forEach((r, idx) => {
+    r.offsetParent = host9;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 0, top: idx * 30, right: 200, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+  rows9[1].dispatchEvent(new DomEvent('mouseenter', { bubbles: false }));
+  rows9[1].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 40, clientY: 40 }));
+  const sub9 = h.document.querySelector('#ctx-sub');
+  const subHost9 = sub9.querySelector('.menu-items-host');
+  const subRows9 = [...subHost9.querySelectorAll('.ctx-item')];
+  subHost9.rect = { left: 200, top: 0, right: 400, bottom: 200, width: 200, height: 200 };
+  subRows9.forEach((r, idx) => {
+    r.offsetParent = subHost9;
+    r.offsetTop = idx * 30;
+    r.rect = { left: 200, top: idx * 30, right: 400, bottom: idx * 30 + 28, width: 200, height: 28 };
+  });
+  assert.equal(sub9.classList.contains('hidden'), false);
+  assert.equal(h.document.activeElement, h.document.body);
+
+  // 悬停父项按 Enter -> 焦点送入子菜单首个可用项「横向分屏」
+  h.document.dispatchEvent(new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(h.document.activeElement, subRows9[1], '悬停父项且焦点在 body 时按 Enter 应进入子菜单首个可用项');
+
+  // 焦点再回 body，指针离开一级菜单移入子菜单悬停「纵向分屏」后按 Enter -> 交子菜单执行「纵向分屏」
+  h.document.activeElement.blur();
+  host9.dispatchEvent(new DomEvent('pointerleave', { bubbles: false }));
+  subRows9[2].dispatchEvent(new DomEvent('pointerover', { bubbles: true, clientX: 240, clientY: 70 }));
+  h.document.dispatchEvent(new DomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subRan, 'split-v', '指针悬停在子菜单项上按 Enter 应执行该子菜单项');
+});

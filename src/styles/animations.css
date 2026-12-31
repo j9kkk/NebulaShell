@@ -168,7 +168,6 @@
   z-index: 0;
   transition:
     transform var(--dur-glide) var(--ease-glide),
-    height var(--dur-glide) var(--ease-glide),
     opacity var(--dur-1) var(--ease-out-expo),
     visibility 0s linear var(--dur-1);
 }

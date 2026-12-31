@@ -19,7 +19,12 @@ const CATEGORY_ORDER = ['app', 'layout', 'panel', 'session', 'host'];
 const recent = [];
 let rows = [];
 let active = -1;
-const PALETTE_GLIDE_OPTS = { itemSelector: '.pal-row', activeSelector: '.pal-row.active' };
+const PALETTE_GLIDE_OPTS = {
+  itemSelector: '.pal-row',
+  activeSelector: '.pal-row.active',
+  excludeSelector: '[aria-disabled="true"], :disabled',
+  instantHover: true,
+};
 let glide = null;
 
 function ensurePaletteGlide(list = $('#palette-list')) {
