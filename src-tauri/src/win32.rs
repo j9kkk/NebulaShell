@@ -97,3 +97,152 @@ pub fn reveal_path_native(path: &std::path::Path) {
     let urls = NSArray::from_retained_slice(&[url]);
     objc2_app_kit::NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
 }
+
+/// 原生窗口外观规格(跨平台纯数据,便于在 Linux/macOS CI 下单测校验)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAppearance {
+    pub theme: tauri::Theme,
+    pub bg_color: tauri::window::Color,
+    pub is_dark: bool,
+    /// Win32 COLORREF (0x00BBGGRR) for DWMWA_BORDER_COLOR (Windows 11 22000+).
+    pub win32_border_colorref: u32,
+}
+
+/// 将前端主题名("light" / "dark" / "nebula")映射为原生外观与颜色参数。
+/// 颜色与 `src/styles/tokens.css` 的 `--canvas`、`--border` 保持一一对应：
+/// - light: `--canvas: #cfd9e7`, `--border: #b8c3d2` (COLORREF `0x00D2_C3B8`)
+/// - dark/nebula: `--canvas: #04060b`, `--border: #333e4f` (COLORREF `0x004F_3E33`)
+pub fn appearance_spec(theme: &str) -> NativeAppearance {
+    if theme == "light" {
+        NativeAppearance {
+            theme: tauri::Theme::Light,
+            bg_color: tauri::window::Color(0xCF, 0xD9, 0xE7, 0xFF),
+            is_dark: false,
+            win32_border_colorref: 0x00D2_C3B8,
+        }
+    } else {
+        NativeAppearance {
+            theme: tauri::Theme::Dark,
+            bg_color: tauri::window::Color(0x04, 0x06, 0x0B, 0xFF),
+            is_dark: true,
+            win32_border_colorref: 0x004F_3E33,
+        }
+    }
+}
+
+/// 同步原生窗口外观(主题 / 背景色 / macOS 红绿灯 / Windows DWM 暗色与边框色)。
+/// 仅在 macOS 与 Windows 调用 `set_theme`/`set_background_color`:Linux 下 `tao::set_theme`
+/// 会全局改写 `gtk-application-prefer-dark-theme`,故保持 Linux 为无操作。
+pub fn sync_window_appearance(window: &tauri::WebviewWindow, theme: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let spec = appearance_spec(theme);
+        window
+            .set_theme(Some(spec.theme))
+            .map_err(|e| e.to_string())?;
+        let _ = window.set_background_color(Some(spec.bg_color));
+        #[cfg(target_os = "macos")]
+        {
+            crate::traffic_lights::place(window);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            apply_windows_dwm_appearance(window, &spec);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, theme);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_dwm_appearance(window: &tauri::WebviewWindow, spec: &NativeAppearance) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWINDOWATTRIBUTE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // Win32 BOOL 为 32 位有符号整数(0 = FALSE, 1 = TRUE)。
+    let dark_mode: i32 = i32::from(spec.is_dark);
+    let border_color: u32 = spec.win32_border_colorref;
+    // SAFETY: `hwnd` 为当前存活 Tauri 窗口句柄;`dark_mode` 与 `border_color` 为栈上 4 字节标量,
+    // 指针与长度严格匹配 DWM 属性契约。
+    unsafe {
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        )
+        .is_err()
+        {
+            // Windows 10 1809–1909 使用未公开属性号 19
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                (&dark_mode as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+        // Windows 11 22000+ 支持 DWMWA_BORDER_COLOR (34);Windows 10 返回 E_INVALIDARG,静默忽略。
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        // 强制 DWM 立即重绘非客户区边框(不改变位置、尺寸、Z 序或焦点)。
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::appearance_spec;
+
+    #[test]
+    fn appearance_spec_light_matches_canvas_and_colorref() {
+        let spec = appearance_spec("light");
+        assert_eq!(spec.theme, tauri::Theme::Light);
+        assert_eq!(spec.bg_color, tauri::window::Color(0xCF, 0xD9, 0xE7, 0xFF));
+        assert!(!spec.is_dark);
+        // --border: #b8c3d2 -> 0x00BBGGRR = 0x00D2_C3B8
+        assert_eq!(spec.win32_border_colorref, 0x00D2_C3B8);
+    }
+
+    #[test]
+    fn appearance_spec_dark_and_nebula_match_canvas_and_colorref() {
+        for name in ["dark", "nebula", ""] {
+            let spec = appearance_spec(name);
+            assert_eq!(spec.theme, tauri::Theme::Dark);
+            assert_eq!(spec.bg_color, tauri::window::Color(0x04, 0x06, 0x0B, 0xFF));
+            assert!(spec.is_dark);
+            // --border: #333e4f -> 0x00BBGGRR = 0x004F_3E33
+            assert_eq!(spec.win32_border_colorref, 0x004F_3E33);
+        }
+    }
+}

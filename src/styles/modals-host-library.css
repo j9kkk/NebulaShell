@@ -28,9 +28,9 @@
 /* 左栏分组:视图/真实分组/云厂商三段。静止态全部可点选(是筛选入口);
    只有拖拽进行中才把不可落点项置灰,提示「现在不能拖进去」。 */
 .hl-groups {
-  width: 170px; flex: none; border-right: 1px solid var(--border-subtle);
+  width: 170px; flex: none; border-right: 1px solid var(--modal-divider);
   padding: 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px;
-  background: var(--panel);
+  background: var(--modal-sidebar-bg);
 }
 /* 分组段标题 */
 .hlg-sec {
@@ -39,7 +39,7 @@
   letter-spacing: 0.4px;
 }
 .hlg-sec-first { padding-top: 4px; }
-.hlg-sec-note { opacity: 0.7; }
+.hlg-sec-note { color: var(--muted); }
 .hl-group {
   display: flex; align-items: center; gap: 6px; padding: 6px 8px;
   border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--muted); cursor: pointer;
@@ -62,12 +62,12 @@
   transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), border-color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .hl-group:active:not(.hl-group-edit) { transform: scale(var(--press-scale)); }
-.hl-group.on { background: var(--hover-bg); color: var(--accent); font-weight: 600; }
+.hl-group.on { background: var(--hover-bg); color: var(--accent-text); font-weight: 600; }
 .hl-groups.nb-glide-host .hl-group,
 .hl-groups.nb-glide-host .hlg-sec { position: relative; z-index: var(--z-base); }
 .hl-groups.nb-glide-host .hl-group:not(.hl-group-edit):not([data-droppable="false"]):hover { background: transparent; }
 .hl-groups.nb-glide-host .hl-group.on:not(.hl-group-edit):not([data-droppable="false"]) { background: transparent; }
-.hl-group.fav.on, .hl-group.fav { color: var(--warn); }
+.hl-group.fav.on, .hl-group.fav { color: var(--warn-text); }
 .hl-group .hlg-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 计数胶囊:与侧栏分组计数同款 */
 .hl-group .hlg-n {
@@ -76,7 +76,7 @@
   background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-pill);
   padding: 2px 6px; font-variant-numeric: tabular-nums;
 }
-.hl-group.on .hlg-n { color: var(--accent); }
+.hl-group.on .hlg-n { color: var(--accent-text); }
 /* 云厂商图标保持中性色,不随选中变色 */
 .hl-group.cloud svg { color: var(--muted); }
 /* 行内 ✎/🗑:悬停(或键盘聚焦)时替代计数出现 */
@@ -106,7 +106,7 @@
 .hlg-input {
   flex: 1; min-width: 0; height: 24px; padding: 0 6px;
   font: inherit; font-size: var(--fs-sm); color: var(--text);
-  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xs);
+  background-color: var(--modal-input-bg); border: 1px solid var(--border); border-radius: var(--radius-xs);
   outline: none;
 }
 /* 聚焦走「焦点规范」:此处再写 border-color:accent 会和外圈光晕叠成双层边框 */
@@ -127,13 +127,13 @@
   background: var(--active-bg); color: var(--accent); font-weight: 600;
   border-color: var(--accent);
 }
-.hl-table-wrap { flex: 1; min-width: 0; overflow: auto; scrollbar-gutter: stable; display: flex; flex-direction: column; background: var(--panel); }
+.hl-table-wrap { flex: 1; min-width: 0; overflow: auto; scrollbar-gutter: stable; display: flex; flex-direction: column; background: var(--modal-surface-bg); }
 /* 数据槽位只放数据行(空/加载/错误态是表外的兄弟节点),因此行级装饰挂在 td 上是安全的。
    表格本身不参与拉伸(min-height:0 让长表正常溢出滚动),剩余高度归 .empty-state。 */
 .hl-table-wrap > .hl-table { flex: 0 0 auto; }
 .hl-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--fs-sm); table-layout: fixed; }
 .hl-table thead th {
-  position: sticky; top: 0; z-index: var(--z-base); background: var(--panel);
+  position: sticky; top: 0; z-index: var(--z-base); background: var(--modal-thead-bg);
   text-align: left; font-weight: 600; font-size: var(--fs-xs); color: var(--muted);
   padding: 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
 }
@@ -169,12 +169,12 @@
 .hl-c-user, .hl-c-addr { font-family: var(--font-mono); font-size: var(--fs-xs); }
 .hl-c-user { color: var(--muted); }
 .hl-c-grp, .hl-c-cred { color: var(--muted); }
-.hl-c-cred.warn { color: var(--warn); }
-/* 端口灰化:非 22 也保留同一写法,对齐不受影响,但一眼能认出非标端口 */
-.hl-port { color: var(--muted); opacity: 0.75; }
+.hl-c-cred.warn { color: var(--warn-text); }
+/* 端口保持 --muted 不叠 opacity，确保亮色下达到 WCAG AA 4.5:1 */
+.hl-port { color: var(--muted); }
 .hl-tag {
   display: inline-block; font-size: var(--fs-2xs); line-height: 15px; padding: 0 5px;
-  border-radius: var(--radius-xs); background: var(--hover-bg); color: var(--accent);
+  border-radius: var(--radius-xs); background: var(--hover-bg); color: var(--accent-text);
   border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); margin-right: 3px;
 }
 /* 把手长显:它是排序的唯一入口,藏进 hover 里等于不存在(用户实测反馈)。
@@ -194,7 +194,7 @@
 .hl-box {
   display: inline-flex; align-items: center; justify-content: center;
   width: 14px; height: 14px; border-radius: var(--radius-xs);
-  border: 1.5px solid var(--border-hover); vertical-align: middle; cursor: pointer;
+  border: 1.5px solid var(--border-strong); vertical-align: middle; cursor: pointer;
   transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out), color var(--dur-hover-out) var(--ease-in-out);
 }
 .hl-box.on { background: var(--accent); border-color: var(--accent); color: var(--text-on-accent); }
@@ -239,7 +239,7 @@
 .hl-batch {
   display: flex; align-items: center;
   height: 40px; flex: none; margin-top: 10px; border-radius: var(--radius-sm); font-size: var(--fs-sm);
-  background: var(--bg2); border: 1px solid var(--border); overflow: hidden;
+  background: var(--modal-chrome-bg); border: 1px solid var(--modal-divider); overflow: hidden;
 }
 .hl-batch-empty {
   display: flex; align-items: center; gap: 8px; width: 100%; height: 100%;
@@ -259,7 +259,7 @@
 }
 .hl-batch-empty.hidden, .hl-batch-active.hidden { display: none !important; }
 .hl-sel {
-  font-weight: 600; color: var(--accent);
+  font-weight: 600; color: var(--accent-text);
   background: var(--hover-bg); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   padding: 2px 8px; border-radius: var(--radius-pill); font-size: var(--fs-xs); margin-right: 4px;
 }

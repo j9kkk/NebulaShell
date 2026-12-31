@@ -9,7 +9,7 @@
 .picker-list {
   height: 280px; overflow-y: auto; margin: 10px 0 0;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
-  background: var(--bg2); padding: 4px;
+  background: var(--modal-surface-bg); padding: 4px;
 }
 /* 多选行:左侧方框 + 右侧"名称 / 属性"两行 */
 .picker-item {
@@ -33,7 +33,7 @@
 .picker-box {
   flex: 0 0 auto; width: 16px; height: 16px;
   display: flex; align-items: center; justify-content: center;
-  border: 1px solid var(--border); border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-xs);
   font-size: var(--fs-xs); color: transparent; background: var(--panel);
   transition: background var(--dur-hover-out) var(--ease-in-out), border-color var(--dur-hover-out) var(--ease-in-out);
 }
@@ -60,7 +60,7 @@
 }
 /* 本地推荐:虚线边框 + 警示色,与设置页的 .badge-ctx[data-source] 语义一致 */
 .picker-badge[data-kind="source"] {
-  border-style: dashed; color: var(--warn);
+  border-style: dashed; color: var(--warn-text);
 }
 .picker-badge[data-kind="vision"] {
   background: color-mix(in srgb, var(--cap-vision) 15%, transparent); color: var(--cap-vision);
@@ -257,7 +257,7 @@
 }
 .cloud-status-dot { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); flex-shrink: 0; }
 .cloud-status-dot.ok { color: var(--accent2); }
-.cloud-status-dot.warn { color: var(--warn); }
+.cloud-status-dot.warn { color: var(--warn-text); }
 .cloud-scope-hint {
   margin-left: auto; font-size: var(--fs-xs); color: var(--muted); white-space: nowrap;
   flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
@@ -334,7 +334,7 @@
   border-color: color-mix(in srgb, var(--warn) 35%, transparent); background: color-mix(in srgb, var(--warn) 6%, transparent);
 }
 .strip-lead-icon { color: var(--accent); display: flex; align-items: center; }
-.strip-lead-icon.warn { color: var(--warn); }
+.strip-lead-icon.warn { color: var(--warn-text); }
 .strip-text { font-size: var(--fs-sm); color: var(--text); display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
 .strip-text b { font-weight: 600; color: var(--text); }
 .strip-muted { color: var(--muted); font-size: var(--fs-sm); }
@@ -363,7 +363,7 @@
 .cloud-import-empty-card .empty-sub { font-size: var(--fs-sm); color: var(--muted); max-width: 380px; line-height: 1.5; }
 .cloud-errors {
   margin: 6px 0; padding: 8px 10px; border: 1px solid var(--warn);
-  border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--warn); max-height: 110px; overflow: auto;
+  border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--warn-text); max-height: 110px; overflow: auto;
 }
 #cloud-table .cloud-group-row td {
   background: var(--bg2); font-weight: 600; font-size: var(--fs-sm);

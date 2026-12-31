@@ -38,7 +38,7 @@
   flex: none;
   line-height: 1;
   font-size: var(--fs-2xs);
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .re-meta {
   flex: none;
@@ -189,7 +189,7 @@
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--modal-sidebar-bg);
   padding: 8px;
   box-sizing: border-box;
 }
@@ -336,7 +336,7 @@
   gap: 10px;
   padding-top: 12px;
   margin-top: 12px;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--modal-divider);
 }
 .cast-time {
   flex: none;

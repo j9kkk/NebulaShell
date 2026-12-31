@@ -59,8 +59,11 @@ vnc = { package = "vnc-rs", version = "0.6.1" }
 
 # 系统代理探测:Windows 下读 Internet Settings(ProxyEnable/ProxyServer/ProxyOverride)。
 # Cargo.lock 里本就由传递依赖带着 0.55,这里只是把已锁版本提成直接依赖。
+# DWM 窗口外观与非客户区边框同步(src/win32.rs):与 tauri 2.11.6 / tao 0.35.3
+# 锁定的 windows 0.61 完全同版,零新增 crate 且直接匹配 WebviewWindow::hwnd()。
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.55"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 
 # 红绿灯定位(src/traffic_lights.rs)、NSWorkspace 打开/定位文件与 NSPasteboard 读剪贴板
 # (src/win32.rs)直接调 AppKit;与 tao/wry 用的是同一版本。NSWorkspace 让 macOS 打开

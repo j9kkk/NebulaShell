@@ -537,26 +537,12 @@ fn nebula_bring_all_windows_to_front(app: tauri::AppHandle) -> Result<serde_json
     Ok(serde_json::json!({ "count": count }))
 }
 
-/// 原生外观跟随应用主题(theme.js 的 applyTheme 调用)。macOS 红绿灯由系统按应用外观
-/// (Aqua / DarkAqua)绘制,不看网页标题栏的颜色:系统暗色下切到日蚀亮仍画深色款,
-/// 它上下边缘的浅色光晕融进浅色标题栏,按钮看起来被压扁。
-/// 切外观时 AppKit 同步把标题栏容器重置回系统高度,而 set_theme 不触发 ThemeChanged
-/// (tao 只转发系统级外观通知),所以紧接着重摆红绿灯。
+/// 原生外观跟随应用主题(theme.js 的 applyTheme 调用)。
+/// macOS 同步 Aqua/DarkAqua 并重摆红绿灯;Windows 同步 tao 主题、WebView2 底色与
+/// DWM 暗色/边框色,防止亮色主题下左右底缘残留系统暗色黑边。
 #[tauri::command]
 fn nebula_set_appearance(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let theme = if theme == "light" {
-            tauri::Theme::Light
-        } else {
-            tauri::Theme::Dark
-        };
-        window.set_theme(Some(theme)).map_err(|e| e.to_string())?;
-        traffic_lights::place(&window);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (window, theme);
-    Ok(())
+    win32::sync_window_appearance(&window, &theme)
 }
 
 #[tauri::command]

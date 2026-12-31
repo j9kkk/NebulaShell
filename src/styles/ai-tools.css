@@ -18,7 +18,7 @@
 .ai-code-block { min-width: 0; margin: 6px 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); }
 .ai-code-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
 .ai-code-language { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: var(--fs-2xs); }
-.ai-code-warning { padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--warn); font-size: var(--fs-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-code-warning { padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--warn-text); font-size: var(--fs-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ai-code-actions { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
 .ai-code-actions button, .ai-code-menu summary {
   box-sizing: border-box; font: inherit; font-size: var(--fs-xs); line-height: 18px; padding: 0 5px;
@@ -126,10 +126,10 @@
 .ai-chip-warn {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 2px;
   min-height: 24px; padding: 2px 6px;
-  font-size: var(--fs-xs); color: var(--warn);
+  font-size: var(--fs-xs); color: var(--warn-text);
 }
 .ai-chip-warn.hidden, .ai-chip-warn[hidden] { display: none; }
-.ai-chip-warn-icon { flex: none; display: inline-flex; color: var(--warn); }
+.ai-chip-warn-icon { flex: none; display: inline-flex; color: var(--warn-text); }
 .ai-chip-warn-icon svg { width: 12px; height: 12px; }
 /* 360px 窄面板下允许两行：文案不能被截成「草稿里检测到口令键...」，
    命中类别必须完整可读；按钮组整体换到第二行，不压掉文案。 */
@@ -165,7 +165,7 @@
 .ai-chip-warn-act.ghost:hover { border-color: var(--border-hover); color: var(--text); }
 /* 轻量引用 chip：文件/目录（红标=禁止、琥珀=读取时脱敏）、终端选区、指标快照 */
 .ai-chip-file, .ai-chip-dir { font-family: var(--font-mono); color: var(--text); }
-.ai-chip[data-redact="true"] { border-color: var(--warn); color: var(--warn); }
+.ai-chip[data-redact="true"] { border-color: var(--warn); color: var(--warn-text); }
 .ai-chip[data-policy="deny"] { border-color: var(--danger); color: var(--danger); text-decoration: line-through; }
 .ai-chip-term { color: var(--accent2); }
 .ai-chip-snap { color: var(--accent2); }
@@ -173,13 +173,13 @@
 .ai-msg-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .ai-msg-refs .ai-chip { margin: 0; }
 /* Redact 档 chip 的琥珀盾牌（图标注册在 shared/icons.js） */
-.ai-chip-shield { display: inline-flex; align-items: center; color: var(--warn); }
+.ai-chip-shield { display: inline-flex; align-items: center; color: var(--warn-text); }
 .ai-chip-shield svg { width: 10px; height: 10px; }
 /* `@主机:/路径` 补全行：目录/文件 + 大小 + 脱敏/禁止标 */
 .ai-path-ico { flex: none; width: 12px; display: inline-flex; justify-content: center; color: var(--muted); }
 .ai-path-row .nm { font-family: var(--font-mono); }
 .ai-path-row .meta.deny { color: var(--danger); }
-.ai-path-row .meta.redact { color: var(--warn); }
+.ai-path-row .meta.redact { color: var(--warn-text); }
 /* 范围外显式扩权行：单一 `+` 图标 + 文案（文案里不再带 +，避免双加号） */
 .ai-path-add-scope {
   margin-top: 2px; border-top: 1px solid var(--border-subtle);
@@ -406,13 +406,13 @@
 .ai-mode-name { flex: none; color: var(--text); }
 .ai-mode-short { display: none; flex: none; color: var(--text); }
 .ai-mode-trigger[data-mode="auto"] .ai-mode-name,
-.ai-mode-trigger[data-mode="auto"] .ai-mode-icon { color: var(--warn); }
+.ai-mode-trigger[data-mode="auto"] .ai-mode-icon { color: var(--warn-text); }
 /* 完全托管:没有确认卡兜底,触发钮用危险色常驻提示当前处于托管状态 */
 .ai-mode-trigger[data-mode="full"] .ai-mode-name,
 .ai-mode-trigger[data-mode="full"] .ai-mode-icon { color: var(--danger); }
 /* 锁定态(主机策略只允许手动) */
 .ai-mode-trigger[data-locked="true"] .ai-mode-icon { color: var(--muted); }
-.ai-mode-trigger[data-degraded="true"] { color: var(--warn); }
+.ai-mode-trigger[data-degraded="true"] { color: var(--warn-text); }
 /* root 徽标(菜单头部「将作用于 host · user」用) */
 .ai-root-badge { flex: none; padding: 0 5px; border-radius: var(--radius-xs); font-size: var(--fs-xs); line-height: 16px; color: var(--text-on-accent); background: var(--danger); }
 /* ── 单时间线过程视窗（SPEC §2.2）：固定 22px 状态条 + 180px 单滚动视窗 + 20px 顶部 mask ──
@@ -539,14 +539,14 @@
 .ai-step-preview-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-step-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-step-file { flex: none; white-space: nowrap; }
-.ai-step-note { flex: none; margin-left: 4px; opacity: .78; white-space: nowrap; }
+.ai-step-note { flex: none; margin-left: 4px; color: var(--muted); white-space: nowrap; }
 /* 多机回合的轻量主机前缀：无边框、等宽、--muted；单机整段不渲染（不再有亮蓝 @主机 胶囊）。 */
-.ai-step-host-prefix { flex: none; margin-right: 4px; color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 500; opacity: .85; white-space: nowrap; }
-.ai-step[data-status="error"] .ai-step-host-prefix { color: var(--danger); opacity: 1; }
+.ai-step-host-prefix { flex: none; margin-right: 4px; color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 500; white-space: nowrap; }
+.ai-step[data-status="error"] .ai-step-host-prefix { color: var(--danger); }
 /* 状态位：正常态克制灰阶（纯耗时独占 .ai-step-status-dur，窄档让位给命令正文），
    失败才用 danger 醒目提示。 */
 .ai-step-status { flex: none; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.ai-step-status-muted { color: var(--muted); opacity: .72; }
+.ai-step-status-muted { color: var(--muted); }
 .ai-step-status-error { color: var(--danger); font-weight: 600; }
 /* 右侧 18px 槽位：保留占位以与运行中的 18×18 停止钮右缘齐平，展开箭头已迁至左侧 .ai-step-icon 交叉淡入。 */
 .ai-step-chev { flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); opacity: 0; pointer-events: none; transition: transform var(--dur-2) var(--ease-panel); }
@@ -557,7 +557,7 @@
 /* 按会话授权免确认执行的命令：小标签，title 写明授权类别与站点 */
 .ai-step-tag {
   flex: none; padding: 0 5px; border-radius: var(--radius-xs); font-size: var(--fs-2xs); line-height: 16px;
-  color: var(--warn); border: 1px solid var(--warn); cursor: help;
+  color: var(--warn-text); border: 1px solid var(--warn); cursor: help;
 }
 /* 完全托管下未经确认的高危命令：同一位置换成危险色，和「按授权」区分开 */
 .ai-step-tag.danger { color: var(--danger); border-color: var(--danger); }
@@ -676,7 +676,7 @@
 }
 .ai-diff-pop-ln {
   flex: none; width: 28px; padding-right: 6px; text-align: right;
-  color: var(--muted); opacity: 0.72; font-variant-numeric: tabular-nums; user-select: none;
+  color: var(--muted); font-variant-numeric: tabular-nums; user-select: none;
 }
 .ai-diff-pop-code {
   flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;

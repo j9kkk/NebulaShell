@@ -122,9 +122,9 @@ test('Stage 1 CSS 契约：全部目标滚动/contain 容器具备同源不透�
     ['src/styles/ai-turn-model.css', '#ai-model-menu-list', 'var(--panel)'],
     ['src/styles/terminal.css', '#welcome', 'var(--bg)'],
     ['src/styles/terminal-split.css', '.pp-list', 'var(--panel)'],
-    ['src/styles/modals-host-library.css', '.hl-groups', 'var(--panel)'],
-    ['src/styles/modals-host-library.css', '.hl-table-wrap', 'var(--panel)'],
-    ['src/styles/modals.css', '.settings-sec', 'var(--panel)'],
+    ['src/styles/modals-host-library.css', '.hl-groups', 'var(--modal-sidebar-bg)'],
+    ['src/styles/modals-host-library.css', '.hl-table-wrap', 'var(--modal-surface-bg)'],
+    ['src/styles/modals.css', '.settings-sec', 'var(--modal-surface-bg)'],
   ];
 
   const cache = new Map();

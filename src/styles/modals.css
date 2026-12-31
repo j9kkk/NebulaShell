@@ -12,7 +12,7 @@
   min-width: 0; min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  background: var(--panel);
+  background: var(--modal-surface-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 20px;
@@ -21,9 +21,39 @@
 .modal-card.wide { width: 780px; }
 .modal-card h3 { margin-bottom: 14px; }
 .modal-head { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+.modal-card > .modal-head:not(.about-head) {
+  margin: -20px -20px 16px;
+  padding: 13px 20px;
+  background: var(--modal-chrome-bg);
+  border-bottom: 1px solid var(--modal-divider);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+}
 .modal-head h3 { margin-bottom: 0; }
 .modal-head .spacer { flex: 1; }
-.about-card .about-head { margin-bottom: -6px; }
+.about-card .about-head { margin-bottom: -6px; position: relative; z-index: var(--z-base); }
+/* 全部带标题栏的标准/动态弹窗支持拖拽，命令面板(#modal-palette)排除；仅写独立 translate，静止态零额外层 */
+.modal:not(.palette-modal) .modal-card > :is(.modal-head, .io-head) {
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+body.modal-dragging,
+.modal-card.is-dragging > :is(.modal-head, .io-head) {
+  cursor: grabbing;
+}
+/* 弹窗内输入控件走 --modal-input-bg（必须用 background-color 而非 background，保住 select 的 SVG 箭头） */
+.modal-card :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not(.menu-filter-input):not(.tag-inner-input):not(.model-chips-input),
+  select:not(.io-mini-sel),
+  textarea,
+  .tag-input-container,
+  .jump-chips,
+  .model-chips,
+  .model-chips-quick,
+  .segmented-slider
+) {
+  background-color: var(--modal-input-bg);
+}
 .modal-toolbar { --ctl-h: 28px; display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .modal-toolbar .inp { flex: 1; min-width: 0; height: var(--ctl-h); box-sizing: border-box; }
 .modal-toolbar .btn { height: var(--ctl-h); box-sizing: border-box; }
@@ -100,7 +130,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 6px;
-  background: var(--bg);
+  background: var(--modal-surface-bg);
 }
 .modal-hist-list .hist-row,
 .modal-snippet-list .snippet-row {
@@ -130,7 +160,7 @@
   font-size: var(--fs-sm);
   border: 1px solid var(--border);
   border-radius: var(--radius-xs);
-  background: var(--panel);
+  background-color: var(--modal-input-bg);
   color: var(--text);
 }
 .modal-snippet-add input#snippet-name {
@@ -184,7 +214,7 @@
 .modal-foot {
   margin-top: 12px;
   padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--modal-divider);
 }
 
 /* 常用命令变量填参:一行一个参数(名称右对齐 + 输入框),下方只读预览。
@@ -244,14 +274,21 @@
 /* 设置窗口:左侧分区导航 + 右侧分区内容。分区高度不同,给内容区定一个
    最小高度,切换分区时卡片不上下跳。外层卡片严格 overflow:hidden,滚动只发生在分区内部 */
 .modal-card.settings-card { width: 680px; overflow: clip; }
+.modal-card.settings-card > .modal-head { margin-bottom: 0; }
 /* 高度锁定:六个页签同高(取 AI 页常态高度为基准),页签切换弹窗不再跳变。小屏收窄到视口;行高 minmax(0,1fr) 把分区钉在容器高内,使 .settings-sec 成为唯一真正的滚动容器(auto 行会按内容撑高、溢出被裁,表现为「没有滚动条也滚不动」)。dvh-150 为卡片留足标题+内边距余量,卡片永不越过自身 max-height 而被裁底。终端分区按 SPEC D-01 增 60px 可视高度:默认态同屏放下「实时预览 + 跟随应用 + 9 套经典预设」(应用外观与缓存目录已拆分到「常规」分区)。 */
 .settings-body {
-  display: grid; grid-template-columns: 128px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr); gap: 18px;
+  display: grid; grid-template-columns: 148px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); gap: 0;
+  margin: 0 -20px -20px;
   height: min(580px, calc(100dvh - 150px));
   min-height: 0; min-width: 0; overflow: clip;
 }
-.settings-nav { display: flex; flex-direction: column; gap: 2px; padding-right: 12px; border-right: 1px solid var(--border-subtle); }
+.settings-nav {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 12px 10px;
+  background: var(--modal-sidebar-bg);
+  border-right: 1px solid var(--modal-divider);
+}
 .settings-tab {
   display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
   border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font-size: var(--fs-md); text-align: left; cursor: pointer;
@@ -274,11 +311,11 @@
 .settings-sec {
   min-width: 0; display: flex; flex-direction: column; min-height: 0;
   overflow-y: auto; overflow-x: hidden !important; scrollbar-width: thin;
-  background: var(--panel);
+  background: var(--modal-surface-bg);
   /* 聚焦外圈(outline 2px + offset 2px)画在元素框外 4px 处,留内距防滚动容器边缘裁剪。
      底部不留内距:底栏自己用 padding-bottom 兜住按钮焦点环,它的不透明背景要一直
-     铺到滚动口底边,否则底栏与容器之间会漏出 4px 滚进来的文字残影。 */
-  padding: 4px 6px 0 4px;
+     铺到滚动口底边,否则底栏与容器之间会漏出滚进来的文字残影。 */
+  padding: 16px 20px 0;
 }
 .settings-sec.hidden { display: none; }
 /* 全局轻量 hover 提示:设置页 6 个分区及后续全站弹窗统一复用。
@@ -327,21 +364,22 @@
 .modal-snippets-tip[data-side="top"] { transform: translateY(2px); }
 .modal-snippets-tip.show { transform: translateY(0); }
 .settings-sec > .modal-actions {
-  position: sticky; bottom: 0; margin-top: auto; padding-top: 18px;
-  margin-left: -4px; margin-right: -6px; margin-bottom: 0;
-  padding-left: 4px; padding-right: 6px; padding-bottom: 4px;
-  background: var(--panel); /* 滚动内容从按钮下方穿过时垫底,避免文字与按钮叠影 */
+  position: sticky; bottom: 0;
+  margin: auto -20px 0;
+  padding: 12px 20px 14px;
+  background: var(--modal-chrome-bg); /* 滚动内容从按钮下方穿过时垫底,避免文字与按钮叠影 */
+  border-top: 1px solid var(--modal-divider);
 }
 /* 快捷键表格占满分区剩余高度(搜索栏与底栏之间),移除底部说明释放的垂直空间全部给表格 */
 .keys-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .keys-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
-.keys-table th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; color: var(--muted); padding: 7px 10px; border-bottom: 1px solid var(--border); }
+.keys-table th { position: sticky; top: 0; background: var(--modal-thead-bg); text-align: left; font-weight: 600; color: var(--muted); padding: 7px 10px; border-bottom: 1px solid var(--border); }
 .keys-table td { padding: 6px 10px; border-bottom: 1px solid var(--table-divider); }
 .keys-table td.keys-accel { white-space: nowrap; color: var(--text); letter-spacing: 0.5px; }
 /* 快捷键编辑:工具条、可录制的键位单元格 */
 .keys-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
 .keys-search { flex: 1; min-width: 0; height: 30px; padding: 0 10px; font-size: var(--fs-sm);
-  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  background-color: var(--modal-input-bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 /* 聚焦交给「焦点规范」(描边+光晕),这里不再单独写 */
 .keys-conflict { flex: none; font-size: var(--fs-sm); color: var(--danger); }
 .keys-conflict:empty { display: none; }

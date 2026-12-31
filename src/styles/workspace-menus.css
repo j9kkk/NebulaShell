@@ -49,7 +49,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 .workspace-tile-content { flex: 1 1 0; min-width: 0; min-height: 0; position: relative; display: flex; overflow: auto; }
 /* Global overflow notice is a sibling of layout-root, never part of tile geometry.
    The renderer reserves this strip above the root when the notice is visible. */
-.workspace-layout-hint { position: absolute; top: 0; left: 0; right: 0; z-index: var(--z-pane-mid); height: 28px; box-sizing: border-box; display: flex; align-items: center; padding: 0 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-xs); color: var(--warn); background: var(--bg2); pointer-events: none; }
+.workspace-layout-hint { position: absolute; top: 0; left: 0; right: 0; z-index: var(--z-pane-mid); height: 28px; box-sizing: border-box; display: flex; align-items: center; padding: 0 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-xs); color: var(--warn-text); background: var(--bg2); pointer-events: none; }
 .workspace-layout-hint.hidden { display: none; }
 
 /* ===== tab 栏优化:tab 第一要素 ===== */
@@ -122,7 +122,7 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 }
 .tab-title { display: inline-block; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .icon-tb { --ctl-h: 28px; width: var(--ctl-h); padding: 0; font-size: var(--fs-lg); flex: 0 0 auto; }
-.icon-tb.active { border-color: var(--accent); color: var(--accent); }
+.icon-tb.active { background: var(--active-bg); border-color: var(--accent); color: var(--accent-text); }
 /* 分体按钮(主按钮 + 右侧窄条 ▾):文件工具栏的书签组还在用
    (.split-group.fp-bookmark-group)。标签行的分屏组已于 2026-11 下线,这里保留
    规则本身 —— 删掉它会让书签组失去圆角缝合与负 margin,整行被撑到下一行。 */
@@ -197,9 +197,31 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
   color: var(--text);
   transition: color var(--dur-hover-in) var(--ease-hover);
 }
-/* 开关激活:勾选 SVG 或图标本身用 accent2 上色,不再额外挤一个状态点。
-   只认 .on —— 若按「槽里有没有内容」判断,所有带图标的行都会被染成 accent2。 */
-:is(#ctx-menu, #ctx-sub) .ctx-icon.on { color: var(--accent2); }
+/* 开关激活态:浅强调底 + 加粗 --accent-text 标签 + 左侧图标/右侧 ✓ 同色高亮,
+   确保亮/暗主题下「紧凑列表」等勾选菜单项无需辨认细线条即可一眼识别。 */
+:is(#ctx-menu, #ctx-sub) .ctx-item[aria-checked="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+:is(#ctx-menu, #ctx-sub) .ctx-item[aria-checked="true"] .ctx-label {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-icon.on,
+:is(#ctx-menu, #ctx-sub) .ctx-check-mark {
+  color: var(--accent-text);
+}
+:is(#ctx-menu, #ctx-sub) .ctx-check-mark {
+  flex: none;
+  margin-left: auto;
+  padding-left: 12px;
+  display: inline-flex;
+  align-items: center;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-check-mark svg {
+  display: block;
+  width: 13px;
+  height: 13px;
+}
 :is(#ctx-menu, #ctx-sub) .ctx-label { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 :is(#ctx-menu, #ctx-sub) .ctx-item:is(:disabled, [aria-disabled="true"]) { opacity: 0.4; cursor: default; }
 /* 禁用原因:焦点或鼠标停在禁用项上时出现在菜单底部(core.showMenuReason) */
@@ -214,6 +236,10 @@ body.tab-dragging #tabs .tab { pointer-events: none; }
 :is(#ctx-menu, #ctx-sub) .ctx-item :is(.ctx-key, .ctx-shortcut) {
   flex: none; margin-left: auto; padding-left: 20px;
   color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+:is(#ctx-menu, #ctx-sub) .ctx-item .ctx-check-mark + :is(.ctx-key, .ctx-shortcut) {
+  margin-left: 6px;
+  padding-left: 0;
 }
 /* 破坏性操作(删除)在菜单里标红,避免与"下载/重命名"混在一起误点 */
 :is(#ctx-menu, #ctx-sub) .ctx-item.danger .ctx-label,

@@ -7,6 +7,8 @@
 
 use super::*;
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use tauri::Manager;
 
 /// 仅测试模式注入的文档前置脚本：在任何页面脚本（nebula-shim.js / entry.js）之前标记 E2E 环境，
 /// 避免与 PageLoadEvent::Finished 之间产生探针安装竞态。
@@ -33,7 +35,20 @@ pub fn assemble_main_window(
     let nav_view = view.clone();
     let res_lease = lease.clone();
     let res_view = view.clone();
-    let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let app_theme = app
+        .try_state::<crate::state::AppState>()
+        .map(|s| s.store.app_theme())
+        .unwrap_or_else(|| "nebula".to_string());
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let appearance = crate::win32::appearance_spec(&app_theme);
+        builder = builder
+            .theme(Some(appearance.theme))
+            .background_color(appearance.bg_color);
+    }
+    builder = builder
         .on_navigation(move |url| nav_lease.begin_navigation(&nav_view, is_trusted_entry_url(url)))
         .on_web_resource_request(move |request, response| {
             apply_entry_response(
@@ -49,6 +64,10 @@ pub fn assemble_main_window(
         builder = builder.initialization_script(E2E_INIT_SCRIPT);
     }
     let window = builder.build()?;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = crate::win32::sync_window_appearance(&window, &app_theme);
+    }
     let destroy_lease = lease.clone();
     let destroy_view = view;
     window.on_window_event(move |event| {

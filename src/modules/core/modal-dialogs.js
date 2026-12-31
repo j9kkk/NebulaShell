@@ -5,6 +5,7 @@ import { topModal } from './modal-registry.js';
 import { closeCtxMenu } from './ctx-menu.js';
 import { closeAllOverlays, handleOverlayEscape } from '../overlay-manager.js';
 import { cancelExitTransition, isSurfaceOpen, runExitTransition } from './motion.js';
+import { abortModalDrag, bindModalDrag, resetModalDrag } from './modal-drag.js';
 import { icon } from '../../shared/icons.js';
 import { isImeKeydown } from '../../shared/ime.js';
 
@@ -84,6 +85,7 @@ export function openModal(id) {
   closeAllOverlays({ kinds: ['popover', 'drawer-overlay'], reason: 'modal' });
   document.dispatchEvent(new Event('nebula:close-menus'));
   if (!activeModals.has(modal)) {
+    resetModalDrag(modal);
     modalReturns.set(modal, document.activeElement);
     modalOwners.set(modal, [state.activeTabId, state.activeId, state.activePaneId]);
   }
@@ -140,10 +142,12 @@ export function closeModal(id) {
     try { ok = canClose() !== false; } finally { modal._inDismiss = false; }
     if (!ok) return;
   }
+  abortModalDrag(modal);
   activeModals.delete(modal);
   unwatchModalOpenState(modal);
   const finalizeVisualClose = () => {
     modal._closing = false;
+    resetModalDrag(modal);
     modal.classList.add('hidden');
     if (modal.tagName === 'DIALOG' && modal.open) modal.close();
     modal.style.zIndex = '';
@@ -185,6 +189,7 @@ export function bindModalInteractions() {
   if (bindModalInteractions._bound) return;
   bindModalInteractions._bound = true;
   linkFormGridLabels(document);
+  bindModalDrag();
   document.addEventListener('click', (event) => {
     const closeBtn = event.target.closest?.('[data-modal-close]');
     if (!closeBtn) return;
@@ -204,6 +209,9 @@ export function bindModalInteractions() {
     if ((isSurfaceOpen(context) || isSurfaceOpen(sub))
       && (context?.contains(event.target) || sub?.contains(event.target) || event.target === document.body)) return;
     if (event.key === 'Escape') {
+      // 无论 Esc 最终由子浮层消费还是被 dismiss 守卫拦截，都先中止在途弹窗拖拽，
+      // 避免松手前卡死在 grabbing/dragging 态（保留当前偏移，供退场动画或原地停留使用）。
+      abortModalDrag();
       // 1) 弹窗内子浮层（标签/跳板下拉、云账号内联表单、批量结果详情）最先接管 Esc
       if (handleOverlayEscape(event, { modalOpen: true })) return;
       // 2) 弹窗内组件自管钩子(多选/原地编辑)次之

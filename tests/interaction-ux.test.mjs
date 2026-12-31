@@ -106,8 +106,10 @@ class Element extends EventTargetAdapter {
   get nextElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] || null; }
   set textContent(value) { this._text = String(value); this.children.forEach((child) => { child.parentNode = null; }); this.children = []; }
   get textContent() { return this._text + this.children.map((child) => child.textContent).join(''); }
+  get innerHTML() { return this._html || ''; }
   set innerHTML(value) {
     this.textContent = '';
+    this._html = String(value);
     // Context menu markup consists of simple spans; no general HTML parser is needed.
     for (const match of String(value).matchAll(/<span class="([^"]+)"><\/span>/g)) {
       const span = this.ownerDocument.createElement('span'); span.className = match[1]; this.appendChild(span);
@@ -1476,19 +1478,31 @@ test('三列菜单:图标槽恒定存在,> 8 项自动出过滤框且不占列�
   core.closeCtxMenu();
 });
 
-test('三列菜单:checked 无图标渲染勾选槽,icon + checked 时图标槽标记 .on', async () => {
+test('三列菜单:checked 无图标渲染勾选槽,icon + checked 时图标槽标记 .on 并附加右侧 .ctx-check-mark', async () => {
   const { core, ctx } = await setup();
   core.showCtxMenu(10, 10, [
     { label: '开关项', checked: true, run() {} },
-    { label: '带图标开关', icon: 'radio', checked: true, run() {} },
+    { label: '带图标开关', icon: 'radio', checked: true, key: 'Ctrl+L', run() {} },
+    { label: '未勾选图标开关', icon: 'list', checked: false, run() {} },
     { label: '普通项', icon: 'copy', run() {} },
   ]);
-  const [plainCheck, iconCheck, plain] = ctx.querySelectorAll('.menu-items-host .ctx-item');
+  const [plainCheck, iconCheck, uncheckedIcon, plain] = ctx.querySelectorAll('.menu-items-host .ctx-item');
   assert.equal(plainCheck.querySelector('.ctx-icon').getAttribute('aria-hidden'), 'true');
-  assert.equal(plainCheck.querySelector('.ctx-icon').classList.contains('on'), true, '无图标但有 checked → 勾选槽用 accent2 上色');
-  assert.equal(iconCheck.querySelector('.ctx-icon').classList.contains('on'), true, 'icon + checked 用 accent2 上色');
+  assert.equal(plainCheck.querySelector('.ctx-icon').classList.contains('on'), true, '无图标但有 checked → 勾选槽上色');
+  assert.equal(plainCheck.querySelector('.ctx-check-mark'), null, '无图标的勾选行第 1 列已有 ✓，不重复附加 .ctx-check-mark');
+  assert.equal(iconCheck.querySelector('.ctx-icon').classList.contains('on'), true, 'icon + checked 左侧图标标记 .on');
+  assert.equal(iconCheck.getAttribute('aria-checked'), 'true');
+  const mark = iconCheck.querySelector('.ctx-check-mark');
+  assert.ok(mark, 'icon + checked 必须在右侧渲染 .ctx-check-mark 勾选指示');
+  assert.equal(mark.getAttribute('aria-hidden'), 'true');
+  assert.ok(mark.innerHTML.includes('<svg'), '.ctx-check-mark 渲染 SVG 勾图标');
+  const children = [...iconCheck.children];
+  assert.ok(children.indexOf(mark) < children.indexOf(iconCheck.querySelector('.ctx-key')), '.ctx-check-mark 位于快捷键之前');
+  assert.equal(uncheckedIcon.querySelector('.ctx-check-mark'), null, '未勾选的带图标开关不渲染 .ctx-check-mark');
+  assert.equal(uncheckedIcon.getAttribute('aria-checked'), 'false');
   assert.equal(plain.querySelector('.ctx-icon').classList.contains('on'), false, '无图标无勾选 → 空占位不上色');
   assert.equal(plain.querySelector('.ctx-icon').getAttribute('class'), 'ctx-icon ctx-check', '空占位保留勾选列别名(ctx-check)但不上色');
+  assert.equal(plain.querySelector('.ctx-check-mark'), null);
   core.closeCtxMenu();
 });
 

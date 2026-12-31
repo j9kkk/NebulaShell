@@ -6,19 +6,19 @@
 
 .settings-sec > .term-preview-wrap {
   position: sticky;
-  top: -4px;
+  top: 0;
   z-index: var(--z-base);
-  background: var(--panel);
+  background: var(--modal-surface-bg);
 }
-/* 吸附后容器 4px 内距会漏出下滚的内容,用一条同色遮罩盖住这条缝 */
+/* 吸附后容器顶部内距会漏出下滚的内容,用一条同色遮罩盖住这条缝 */
 .settings-sec > .term-preview-wrap::before {
   content: '';
   position: absolute;
   left: -1px;
   right: -1px;
-  top: -5px;
-  height: 5px;
-  background: var(--panel);
+  top: -17px;
+  height: 17px;
+  background: var(--modal-surface-bg);
 }
 .term-preview-meta { color: var(--muted); font-weight: 400; }
 /* 预览块底部轻注:说明示例只演示 ANSI 16 色,消除单色 bash 与彩色预览的预期差 */

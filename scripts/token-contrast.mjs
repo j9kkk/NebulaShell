@@ -79,7 +79,7 @@ for (const f of overrides) {
 
 /* ---------- 颜色计算 ---------- */
 const NAMED = { transparent: null, none: null };
-function parseColor(v) {
+function parseRgba(v) {
   if (!v) return null;
   v = v.trim();
   if (v in NAMED) return NAMED[v];
@@ -88,18 +88,63 @@ function parseColor(v) {
     let h = m[1];
     if (h.length === 3) h = h.split('').map((c) => c + c).join('');
     if (h.length === 4) h = h.split('').map((c) => c + c).join('');
-    if (h.length !== 6) return null;
-    return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+    if (h.length === 6) return [...[0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255), 1];
+    if (h.length === 8) return [0, 2, 4, 6].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+    return null;
   }
-  m = /^rgba?\(([^)]+)\)$/i.exec(v);
+  m = /^rgba?\(\s*([^)]+)\s*\)$/i.exec(v);
   if (m) {
-    const p = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
-    if (p.some(Number.isNaN)) return null;
-    // rgba 按 alpha 与白/黑背景合成太依赖场景，这里只取 alpha=1 的值
-    if (p.length >= 4 && p[3] < 0.999) return null;
-    return p.slice(0, 3).map((x) => x / 255);
+    const inner = m[1].trim();
+    let rawChannels = [];
+    let rawAlpha = null;
+    if (inner.includes(',')) {
+      if (inner.includes('/')) return null;
+      const parts = inner.split(',').map((s) => s.trim());
+      if (parts.length !== 3 && parts.length !== 4) return null;
+      rawChannels = parts.slice(0, 3);
+      if (parts.length === 4) rawAlpha = parts[3];
+    } else {
+      const slashParts = inner.split('/');
+      if (slashParts.length > 2) return null;
+      rawChannels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+      if (rawChannels.length !== 3) return null;
+      if (slashParts.length === 2) {
+        const aParts = slashParts[1].trim().split(/\s+/).filter(Boolean);
+        if (aParts.length !== 1) return null;
+        rawAlpha = aParts[0];
+      }
+    }
+    const numRe = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+    if (rawChannels.some((s) => !numRe.test(s))) return null;
+    const rgb = rawChannels.map(Number);
+    if (rgb.some((c) => !Number.isFinite(c) || c < 0 || c > 255)) return null;
+    let alpha = 1;
+    if (rawAlpha !== null) {
+      if (!numRe.test(rawAlpha)) return null;
+      alpha = Number(rawAlpha);
+      if (!Number.isFinite(alpha) || alpha < 0 || alpha > 1) return null;
+    }
+    return [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, alpha];
   }
   return null;
+}
+function parseColor(v) {
+  const rgba = parseRgba(v);
+  if (!rgba || rgba[3] < 0.999) return null;
+  return rgba.slice(0, 3);
+}
+function compositeOver(fgRgba, bgRgb) {
+  if (!fgRgba || !bgRgb) return null;
+  const a = Math.max(0, Math.min(1, fgRgba[3]));
+  return [
+    fgRgba[0] * a + bgRgb[0] * (1 - a),
+    fgRgba[1] * a + bgRgb[1] * (1 - a),
+    fgRgba[2] * a + bgRgb[2] * (1 - a),
+  ];
+}
+function mixTint(fgRgb, bgRgb, alpha) {
+  if (!fgRgb || !bgRgb) return null;
+  return compositeOver([fgRgb[0], fgRgb[1], fgRgb[2], alpha], bgRgb);
 }
 const lin = (c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
 const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
@@ -116,13 +161,36 @@ const lstar = ([r, g, b]) => {
 
 /* ---------- 体检项 ---------- */
 const SURFACES = ['--bg', '--panel', '--bg2', '--field'];
-const find = (t, name) => (t[name] ? parseColor(t[name]) : null);
+const MODAL_SURFACES = [
+  '--modal-chrome-bg',
+  '--modal-sidebar-bg',
+  '--modal-surface-bg',
+  '--modal-thead-bg',
+  '--modal-input-bg',
+];
+const resolveRaw = (t, name) => {
+  const raw = t[name];
+  if (!raw) return null;
+  const m = /^var\(\s*(--[\w-]+)\s*\)$/.exec(raw.trim());
+  if (m && t[m[1]]) return t[m[1]];
+  return raw;
+};
+const find = (t, name) => parseColor(resolveRaw(t, name));
+const findRgba = (t, name) => parseRgba(resolveRaw(t, name));
 
 let bad = 0;
 const rows = [];
-const step = (label, a, b, min) => {
+const step = (label, a, b, min, { required = true } = {}) => {
   const c = contrast(a, b);
-  if (c == null) return rows.push({ label, value: '跳过(含 alpha 或未定义)', ok: true });
+  if (c == null) {
+    if (required) {
+      bad++;
+      rows.push({ label, value: '缺失或无法解析', min: `${min}:1`, ok: false });
+      return;
+    }
+    rows.push({ label, value: '跳过(含 alpha 或未定义)', ok: true });
+    return;
+  }
   const ok = c >= min;
   if (!ok) bad++;
   rows.push({ label, value: `${c.toFixed(2)}:1`, min: `${min}:1`, ok });
@@ -130,17 +198,44 @@ const step = (label, a, b, min) => {
 
 for (const theme of ['dark', 'light']) {
   const t = base[theme];
-  const bg = find(t, '--bg');
   process.stdout.write(`\n${theme === 'dark' ? '暗色' : '亮色'}\n`);
   const local = [];
-  for (const s of ['--canvas', ...SURFACES]) {
-    if (!t[s]) continue;
-    step(`${'--text'.padEnd(15)} on ${s.padEnd(8)}`, find(t, '--text'), find(t, s), 4.5);
-    step(`${'--muted'.padEnd(15)} on ${s.padEnd(8)}`, find(t, '--muted'), find(t, s), 4.5);
+  for (const s of ['--canvas', ...SURFACES, ...MODAL_SURFACES]) {
+    step(`${'--text'.padEnd(15)} on ${s.padEnd(18)}`, find(t, '--text'), find(t, s), 4.5);
+    step(`${'--muted'.padEnd(15)} on ${s.padEnd(18)}`, find(t, '--muted'), find(t, s), 4.5);
   }
+  // 模态弹窗表面层级台阶(Issue #12):chrome/sidebar/thead/input 与主内容面 --modal-surface-bg 的 ΔL* ≥ 3.0
+  const modalSurface = find(t, '--modal-surface-bg');
+  for (const s of ['--modal-chrome-bg', '--modal-sidebar-bg', '--modal-thead-bg', '--modal-input-bg']) {
+    const col = find(t, s);
+    if (!modalSurface || !col) {
+      bad++;
+      local.push({ label: `${s} ↔ --modal-surface-bg 弹窗 L* 台阶`, value: '缺失或无法解析', min: '3.0', ok: false });
+      continue;
+    }
+    const d = Math.abs(lstar(col) - lstar(modalSurface));
+    const ok = d >= 3.0;
+    if (!ok) bad++;
+    local.push({ label: `${s} ↔ --modal-surface-bg 弹窗 L* 台阶`, value: d.toFixed(1), min: '3.0', ok });
+  }
+  // --modal-divider 必须是显式 #rrggbb 6 位十六进制字面量（拒绝 #abc / rgba / var()）
+  const modalDividerRaw = String(t['--modal-divider'] || '').trim();
+  const modalDividerValid = /^#[0-9a-fA-F]{6}$/.test(modalDividerRaw);
+  if (!modalDividerValid) bad++;
+  local.push({
+    label: '--modal-divider 必须为显式 #rrggbb 实色',
+    value: modalDividerRaw || '(未定义)',
+    min: '#rrggbb',
+    ok: modalDividerValid,
+  });
   // 浮岛台阶(D1):画布底板 → 浮岛表面必须 ≥ 4.0 L*,去通栏描边后暗亮两套才能自然分层不糊
-  if (find(t, '--canvas') && find(t, '--panel')) {
-    const d = Math.abs(lstar(find(t, '--panel')) - lstar(find(t, '--canvas')));
+  const canvasRgb = find(t, '--canvas');
+  const panelRgb = find(t, '--panel');
+  if (!canvasRgb || !panelRgb) {
+    bad++;
+    local.push({ label: '--canvas → --panel 浮岛 L* 台阶', value: '缺失或无法解析', min: '4.0', ok: false });
+  } else {
+    const d = Math.abs(lstar(panelRgb) - lstar(canvasRgb));
     const ok = d >= 4.0;
     if (!ok) bad++;
     local.push({ label: '--canvas → --panel 浮岛 L* 台阶', value: d.toFixed(1), min: '4.0', ok });
@@ -162,17 +257,55 @@ for (const theme of ['dark', 'light']) {
   });
   step(`${'--btn-danger-text'.padEnd(15)} on --danger`, find(t, '--btn-danger-text') ?? parseColor('#ffffff'), find(t, '--danger'), 2.5);
   // 主按钮真正画出来的是 --btn-primary-text on --btn-primary-bg(渐变),不是 --accent。
-  // 渐变每个色标都要够 —— 取最亮的那个色标作为最坏情况。
-  const stops = [...String(t['--btn-primary-bg'] || '').matchAll(/#[0-9a-fA-F]{6}/g)].map((m) => parseColor(m[0]));
+  // 渐变每个色标(支持 #hex 与 rgb/rgba)都要够 —— 取最亮的那个色标作为最坏情况;
+  // 缺失色标或任一匹配色标格式非法(如越界 rgb)均判失败,绝不静默丢弃。
+  const btnBgRaw = String(t['--btn-primary-bg'] || '');
+  const rawStops = [...btnBgRaw.matchAll(/#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)/gi)].map((m) => m[0]);
+  const parsedStops = rawStops.map((s) => parseColor(s));
   const txt = find(t, '--btn-primary-text');
-  if (stops.length) {
-    const worst = stops.reduce((a, b) => (a && lum(a) > lum(b) ? a : b));
+  if (!rawStops.length || parsedStops.some((c) => !c)) {
+    bad++;
+    local.push({ label: `${'--btn-primary-text'.padEnd(15)} on 主按钮渐变最亮色标`, value: '缺失或含非法色标', min: '4.5:1', ok: false });
+  } else {
+    const worst = parsedStops.reduce((a, b) => (a && lum(a) > lum(b) ? a : b));
     step(`${'--btn-primary-text'.padEnd(15)} on 主按钮渐变最亮色标`, txt, worst, 4.5);
   }
-  if (t['--btn-primary-solid']) step(`${'--btn-primary-text'.padEnd(15)} on --btn-primary-solid`, txt, find(t, '--btn-primary-solid'), 4.5);
+  step(`${'--btn-primary-text'.padEnd(15)} on --btn-primary-solid`, txt, find(t, '--btn-primary-solid'), 4.5);
   // 语义色当文字用时(状态文字/链接)也必须达标
   for (const [n, on] of [['--ok-color', '--bg'], ['--accent2', '--bg'], ['--warn-text', '--bg'], ['--danger', '--bg']]) {
-    if (t[n] && t[on]) step(`${n.padEnd(15)} 作为文字 on ${on}`, find(t, n), find(t, on), 3.0);
+    step(`${n.padEnd(15)} 作为文字 on ${on}`, find(t, n), find(t, on), 3.0);
+  }
+  // 激活态文本(--accent-text):在常规面板、高阶面以及 --active-bg 合成底上均须满足 AA 4.5:1
+  const bg2Rgb = find(t, '--bg2');
+  const rowActiveRgb = find(t, '--row-active');
+  const activeBgRgba = findRgba(t, '--active-bg');
+  const activeOverPanel = compositeOver(activeBgRgba, panelRgb);
+  const activeOverModal = compositeOver(activeBgRgba, modalSurface);
+  const doubleActiveOverModal = compositeOver(activeBgRgba, activeOverModal);
+  step(`${'--accent-text'.padEnd(15)} on --panel`, find(t, '--accent-text'), panelRgb, 4.5);
+  step(`${'--accent-text'.padEnd(15)} on --bg2`, find(t, '--accent-text'), bg2Rgb, 4.5);
+  step(`${'--accent-text'.padEnd(15)} on --active-bg/panel`, find(t, '--accent-text'), activeOverPanel, 4.5);
+  // 云厂商与模型能力徽章色:实底、15% 自身浅底、选中行以及双层 --active-bg(含 glide 叠层)均须 ≥ 4.5:1
+  for (const n of ['--vendor-tencent', '--vendor-aliyun', '--cap-vision', '--cap-kind', '--cap-reasoning']) {
+    const fg = find(t, n);
+    step(`${n.padEnd(16)} on --panel`, fg, panelRgb, 4.5);
+    step(`${n.padEnd(16)} on --bg2`, fg, bg2Rgb, 4.5);
+    step(`${n.padEnd(16)} on 15% tint/panel`, fg, mixTint(fg, panelRgb, 0.15), 4.5);
+    step(`${n.padEnd(16)} on 15% tint/bg2`, fg, mixTint(fg, bg2Rgb, 0.15), 4.5);
+    step(`${n.padEnd(16)} on 15% tint/active+panel`, fg, mixTint(fg, activeOverPanel, 0.15), 4.5);
+    step(`${n.padEnd(16)} on 15% tint/active+modal`, fg, mixTint(fg, activeOverModal, 0.15), 4.5);
+    step(`${n.padEnd(16)} on 15% tint/2x-active+modal`, fg, mixTint(fg, doubleActiveOverModal, 0.15), 4.5);
+    step(`${n.padEnd(16)} on 15% tint/row-active`, fg, mixTint(fg, rowActiveRgb, 0.15), 4.5);
+  }
+  // 非文本图形/进度/强描边(WCAG 1.4.11 ≥ 3.0:1)
+  for (const n of ['--scope-sys', '--scope-hist', '--scope-draft', '--reasoning-color']) {
+    step(`${n.padEnd(17)} on --panel`, find(t, n), panelRgb, 3.0);
+    step(`${n.padEnd(17)} on --bg2`, find(t, n), bg2Rgb, 3.0);
+  }
+  step(`${'--border-strong'.padEnd(15)} on --field`, find(t, '--border-strong'), find(t, '--field'), 3.0);
+  if (theme === 'light') {
+    step(`${'--border-strong'.padEnd(15)} on --panel`, find(t, '--border-strong'), panelRgb, 3.0);
+    step(`${'--border-strong'.padEnd(15)} on --bg2`, find(t, '--border-strong'), bg2Rgb, 3.0);
   }
   // 表面台阶
   const present = SURFACES.filter((s) => parseColor(t[s]));

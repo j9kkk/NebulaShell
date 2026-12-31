@@ -373,7 +373,14 @@ function menuRowNode(it, { hasChecks }) {
     btn.classList.toggle('active', !!it.checked);
   } else btn.setAttribute('role', 'menuitem');
   if (it.submenu) menuPart(btn, 'ctx-sub-arrow ctx-arrow', '›').setAttribute('aria-hidden', 'true');
-  else if (it.key) menuPart(btn, 'ctx-key ctx-shortcut', it.key);
+  else {
+    if (it.checked && it.icon) {
+      const mark = menuPart(btn, 'ctx-check-mark');
+      mark.setAttribute('aria-hidden', 'true');
+      mark.innerHTML = icon('check', { size: 13 });
+    }
+    if (it.key) menuPart(btn, 'ctx-key ctx-shortcut', it.key);
+  }
   if (it.command) btn.dataset.command = it.command;
   if (it.disabled) {
     btn.setAttribute('aria-disabled', 'true');

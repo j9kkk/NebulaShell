@@ -135,7 +135,7 @@
 #broadcast-bar.hidden { display: none; }
 
 /* 只读徽标 */
-.ro-badge { font-size: var(--fs-xs); color: var(--warn); border: 1px solid var(--warn); padding: 0 6px; border-radius: var(--radius-sm); }
+.ro-badge { font-size: var(--fs-xs); color: var(--warn-text); border: 1px solid var(--warn); padding: 0 6px; border-radius: var(--radius-sm); }
 
 /* 监控 sparkline:方案 C 改为 CPU 悬停详情卡片展示平滑 SVG 走势,底栏隐藏字符折线图 */
 .mon-spark {

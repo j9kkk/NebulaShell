@@ -19,7 +19,12 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 14px 16px 10px;
+  padding: 13px 16px;
+  background: var(--modal-chrome-bg);
+  border-bottom: 1px solid var(--modal-divider);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
   flex: none;
 }
 .io-head h3 {
@@ -51,7 +56,8 @@
   gap: 8px;
   min-height: 56px;
   padding: 10px 16px;
-  background: var(--bg2);
+  background: var(--modal-chrome-bg);
+  border-top: 1px solid var(--modal-divider);
   flex: none;
 }
 .io-hint {
@@ -233,7 +239,7 @@
 }
 .io-list-head {
   height: 26px;
-  background: var(--bg2);
+  background: var(--modal-thead-bg);
   font-size: var(--fs-2xs);
   color: var(--muted);
 }

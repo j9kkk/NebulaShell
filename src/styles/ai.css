@@ -76,7 +76,7 @@
   background: currentColor;
 }
 .ai-scope-trigger[data-tone="connected"] .ai-scope-status { color: var(--ok-color); }
-.ai-scope-trigger[data-tone="connecting"] .ai-scope-status { color: var(--warn); }
+.ai-scope-trigger[data-tone="connecting"] .ai-scope-status { color: var(--warn-text); }
 /* SPEC §4.1 status-pulse：连接中时底栏状态点与胶囊点（.ai-pick-chip-dot）同源呼吸，
    静态黄点读不出「还在连」，颜色单独存在时和「已连接但读数未到」不可区分。 */
 .ai-scope-trigger[data-tone="connecting"] .ai-scope-status::before { animation: ai-breathe var(--dur-pulse) var(--ease-in-out) infinite; }
@@ -148,7 +148,7 @@
 .ai-pick-chip {
   display: inline-flex; align-items: center; gap: 3px; max-width: 144px;
   height: 20px; padding: 0 2px 0 5px; border-radius: var(--radius-xs);
-  background: var(--active-bg); color: var(--accent); font-size: var(--fs-2xs);
+  background: var(--active-bg); color: var(--accent-text); font-size: var(--fs-2xs);
 }
 .ai-pick-chip.is-lost {
   max-width: 158px;
@@ -344,7 +344,7 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-sm); color: var(--text);
 }
-.ai-pick-host-v2.is-on .ai-pick-host-name { color: var(--accent); font-weight: 600; }
+.ai-pick-host-v2.is-on .ai-pick-host-name { color: var(--accent-text); font-weight: 600; }
 /* 断链行仍在范围内（is-on），但名字不能继续是「已连接」的蓝高亮 —— 那会读成正常态。
    颜色回到可读的 --text：红色留给状态字与行尾「重连」，名字本身仍要能读。 */
 .ai-pick-host-v2.is-on[data-link-state="disconnected"] .ai-pick-host-name { color: var(--text); }

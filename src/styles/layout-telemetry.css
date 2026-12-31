@@ -98,7 +98,7 @@ body.rp-monitor-open .mon-pill-chev { transform: rotate(90deg); color: var(--acc
 /* 连接延迟按阈值着色(阈值同 monitor.js setLat):#monitor-bar .mon-val 是类级颜色,
    这里用 ID+类 压过它。 */
 #mon-lat.lat-ok { color: var(--accent2); }
-#mon-lat.lat-mid { color: var(--warn); }
+#mon-lat.lat-mid { color: var(--warn-text); }
 #mon-lat.lat-bad { color: var(--danger); }
 
 /* 窄宽档(容器 = #statusbar,宽度由 #main 决定):先收微环,再收「延迟 / CPU」文字标签,

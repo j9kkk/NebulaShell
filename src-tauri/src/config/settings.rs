@@ -3,6 +3,15 @@ use super::{normalize_exec_mode, Store};
 use serde_json::{json, Value};
 
 impl Store {
+    /// 读取已持久化的应用外观主题("light" / "nebula")，供主窗口首绘前装配原生主题与底色。
+    pub fn app_theme(&self) -> String {
+        let data = self.data.lock().unwrap();
+        match data["settings"]["terminal"]["theme"].as_str() {
+            Some("light") => "light".to_string(),
+            _ => "nebula".to_string(),
+        }
+    }
+
     /// 双击打开临时副本的缓存根目录;空 = 系统临时目录(默认)。
     /// 仅做内存读取(data 锁很短),不做路径校验 —— 目录由 open_remote 兜底创建。
     pub fn open_temp_dir(&self) -> String {
@@ -584,5 +593,31 @@ impl Store {
             Ok(((), true))
         })?;
         Ok(self.get_settings())
+    }
+}
+
+#[cfg(test)]
+mod app_theme_tests {
+    use super::Store;
+    use serde_json::json;
+
+    #[test]
+    fn app_theme_defaults_to_nebula_and_reads_persisted_light() {
+        let dir = std::env::temp_dir().join(format!("nebula-app-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::load_plain(dir.clone());
+        assert_eq!(store.app_theme(), "nebula");
+
+        store
+            .save_settings(&json!({ "terminal": { "theme": "light" } }))
+            .unwrap();
+        assert_eq!(store.app_theme(), "light");
+
+        store
+            .save_settings(&json!({ "terminal": { "theme": "nebula" } }))
+            .unwrap();
+        assert_eq!(store.app_theme(), "nebula");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

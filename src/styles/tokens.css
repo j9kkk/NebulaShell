@@ -4,6 +4,13 @@
   --bg:  #070a11;
   --bg2:  #1a2333;
   --panel:  #101722;
+  /* 模态弹窗表面层级（显式 #rrggbb：保证 token-contrast.mjs 可量化台阶，且滚动区 100% 不透明护 ClearType） */
+  --modal-chrome-bg: #151e2d;
+  --modal-sidebar-bg: #0a0f18;
+  --modal-surface-bg: #101722;
+  --modal-thead-bg: #162030;
+  --modal-input-bg: #1a2333;
+  --modal-divider: #333e4f;
   --border:  #333e4f;
   --border-subtle: rgba(255, 255, 255, 0.06);
   --border-hover:  #4d5a73;
@@ -12,6 +19,7 @@
   --text: #e6edf3;
   --muted:  #9aa5b6;
   --accent: #5b8cff;
+  --accent-text: #79a6ff;
   --accent2: #3ddc97;
   /* 强调色块上的文字:反白。B2 收敛 14 处 #fff 时统一引用它 */
   --text-on-accent:  #08101c;
@@ -66,7 +74,7 @@
      color-mix(in srgb, var(--某色) N%, transparent),不要再发明新的 rgba。
      亮色主题的值在 [data-theme="light"] 里镜像(B4 才按亮色重挑)。 */
   /* 本色:同一个天空蓝被上下文条、云厂商(腾讯)、云区强调共用,先立本色再给语义名 */
-  --accent-sky: #38bdf8;
+  --accent-sky: #6ad4ff;
   /* 反白层:压在 accent/danger 实心色块上的文字与符号 */
   --knob-bg: #ffffff;                  /* 开关滑块、滑杆拇指、勾选符号 */
   /* 数据语义色 */
@@ -78,11 +86,11 @@
   --reasoning-gradient-max: linear-gradient(90deg, #46bf72 0%, #12bf9a 22%, #00b4c4 42%, #00a3e8 64%, #0090f8 84%, #38a1ff 100%);
   /* 云厂商品牌色 */
   --vendor-tencent: var(--accent-sky);
-  --vendor-aliyun: #fb923c;
+  --vendor-aliyun: #ffb570;
   /* 模型能力徽章 */
-  --cap-vision: #60a5fa;
-  --cap-kind: #a78bfa;
-  --cap-reasoning: #c084fc;
+  --cap-vision: #9ecbff;
+  --cap-kind: #d1c1ff;
+  --cap-reasoning: #e1bcff;
   /* 阴影:全站浮层与卡片收敛为三档语义阶梯（--shadow-xs/-sm 供微控件，--shadow-pop 供浮层/菜单，--shadow-panel 供大抽屉/弹卡）；
      历史别名 --menu-shadow / --shadow-popover / --shadow-overlay 全部指向统一阶梯，消除 6 档阴影混用。 */
   --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.25);        /* 控件内小件:开关滑块、滑杆拇指 */
@@ -245,14 +253,21 @@
   --bg:  #f6f8fa;
   --bg2: #ffffff;
   --panel:  #eaedf4;
-  --border:  #c5cedb;
+  --modal-chrome-bg: #dde3ee;
+  --modal-sidebar-bg: #eaedf4;
+  --modal-surface-bg: #ffffff;
+  --modal-thead-bg: #eff3f8;
+  --modal-input-bg: #f3f6fa;
+  --modal-divider: #b8c3d2;
+  --border:  #b8c3d2;
   --border-subtle: rgba(31, 35, 40, 0.09);
-  --border-hover:  #9aa6b8;
-  --border-strong: #9aa6b8;
+  --border-hover:  #8896ab;
+  --border-strong: #68768a;
   --text: #1f2328;
   --muted:  #525b65;
   --accent: #0969da;
-  --accent2: #1a7f37;
+  --accent-text: #0550ae;
+  --accent2: #116329;
   --text-on-accent: #ffffff;
   --focus-halo: rgba(9, 105, 218, 0.22);
   --danger: #cf222e;
@@ -288,19 +303,19 @@
   --drag-accent: rgba(9, 105, 218, 0.12);
   --danger-hover-bg: rgba(207, 34, 46, 0.12);
   --muted-hover-bg: rgba(101, 109, 118, 0.15);
-  /* B2 色值 token:亮色先镜像暗色的值,保证零观感变化;调色在 B4 统一做 */
-  --accent-sky: #38bdf8;
+  /* B4 亮色语义与品牌色：全面按 WCAG AA 文本/非文本对比度重调，告别暗色直拷淡粉彩 */
+  --accent-sky: #064c72;
   --knob-bg: #ffffff;
-  --scope-sys: #38bdf8;
-  --scope-hist: #818cf8;
-  --scope-draft: #34d399;
-  --ok-color:  #1a7f37;
-  --reasoning-color: #46bf72;
+  --scope-sys: #0284c7;
+  --scope-hist: #4f46e5;
+  --scope-draft: #059669;
+  --ok-color:  #116329;
+  --reasoning-color: #15803d;
   --vendor-tencent: var(--accent-sky);
-  --vendor-aliyun: #fb923c;
-  --cap-vision: #60a5fa;
-  --cap-kind: #a78bfa;
-  --cap-reasoning: #c084fc;
+  --vendor-aliyun: #7f270b;
+  --cap-vision: #1d3b9e;
+  --cap-kind: #551ea8;
+  --cap-reasoning: #641e9e;
   --shadow-xs: 0 1px 3px rgba(31, 35, 40, 0.12);
   --shadow-sm: 0 2px 8px rgba(31, 35, 40, 0.1);
   --shadow-pop: 0 0 0 1px rgba(31, 35, 40, 0.08), 0 10px 28px rgba(31, 35, 40, 0.12), 0 2px 6px rgba(31, 35, 40, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.7);
@@ -333,7 +348,7 @@
   --net-rx-color: #0284c7;                 /* 网络下行(亮色压深) */
   --net-tx-color:  #6d4aff;                 /* 网络上行(亮色压深) */
   --reasoning-gradient-max: linear-gradient(90deg, #46bf72 0%, #12bf9a 22%, #00b4c4 42%, #00a3e8 64%, #0090f8 84%, #38a1ff 100%);
-  --switch-off-bg: rgba(0, 0, 0, 0.12);
+  --switch-off-bg: rgba(31, 35, 40, 0.22);
   --tab-active-bg: #ffffff;
   --tab-active-border: #c0c8d2;
   --tab-active-indicator: #0969da;
