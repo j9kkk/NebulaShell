@@ -14,7 +14,7 @@ import { createChipElement, getComposerDraft, setComposerSegs } from '../ai-comp
 import { defaultExecModeOf, defaultScopeForNewThread, hostKeyOf, hostLabelOf } from '../../shared/ai-target-state.js';
 import { refreshAgentHostBar } from '../ai-agent-run.js';
 import { clearThreadLinks } from '../ai-links.js';
-import { isLegacyExplainUserEntry } from './edit-helpers.js';
+import { alignLegacyUserEntriesToHistory, isLegacyExplainUserEntry } from './edit-helpers.js';
 import { threadEntriesOf } from '../../shared/ai-thread-store.js';
 
 
@@ -146,14 +146,16 @@ function renderThreadEntries(thread) {
     return group;
   };
   const totalUserEntries = entries.filter((e) => e && isUserEntry(e)).length;
+  const alignedHistory = alignLegacyUserEntriesToHistory(entries, thread.history);
   let userOrdinal = 0;
   for (const entry of entries) {
     if (!entry) continue;
     if (isUserEntry(entry)) {
       if (pending.length) flushTurn(pending);
       pending = [];
+      const matchedMsg = alignedHistory.has(userOrdinal) ? alignedHistory.get(userOrdinal) : null;
       const inferredMode = entry.mode
-        || (isLegacyExplainUserEntry(entry, thread.history, userOrdinal, totalUserEntries) ? 'explain' : '');
+        || (isLegacyExplainUserEntry(entry, thread.history, userOrdinal, totalUserEntries, [], matchedMsg) ? 'explain' : '');
       const inferredMd = !!entry.md || inferredMode === 'explain';
       userOrdinal += 1;
       const el = renderAiMessage('user', entry.text || '', {
@@ -465,31 +467,37 @@ export function deleteAiThread(threadId) {
       clearCurrentAiThread();
       return true;
     }
-    const deleted = await persistThreadsDelete([threadId]);
-    if (!deleted) return false;
-    const current = state.aiThreads.get(threadId);
-    if (!current || current !== thread || state.aiThreads.size <= 1) return false;
-    current.__clearEpoch = (current.__clearEpoch || 0) + 1;
-    if (current.req) {
-      discardHolder(current.req);
-      current.req = null;
+    thread.__deleting = true;
+    thread.__clearEpoch = (thread.__clearEpoch || 0) + 1;
+    try {
+      const deleted = await persistThreadsDelete([threadId]);
+      if (!deleted) return false;
+      const current = state.aiThreads.get(threadId);
+      if (!current || current !== thread || state.aiThreads.size <= 1) return false;
+      current.__clearEpoch = (current.__clearEpoch || 0) + 1;
+      if (current.req) {
+        discardHolder(current.req);
+        current.req = null;
+      }
+      current.agentRun?.ctrl.abort();
+      releaseConfirmAnchor(threadId);
+      current.pendingConfirm = false;
+      // 删除对话要连带断开它自己的无头链接;别人引着的池条目由引用计数保留。
+      clearThreadLinks(current);
+      if (current.containerEl) {
+        current.containerEl.remove();
+      }
+      state.aiThreads.delete(threadId);
+      if (state.activeThreadId === threadId) {
+        const latest = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+        if (latest) switchAiThread(latest.id);
+      } else {
+        refreshThreadUi();
+      }
+      return true;
+    } finally {
+      if (state.aiThreads?.get(threadId) === thread) thread.__deleting = false;
     }
-    current.agentRun?.ctrl.abort();
-    releaseConfirmAnchor(threadId);
-    current.pendingConfirm = false;
-    // 删除对话要连带断开它自己的无头链接;别人引着的池条目由引用计数保留。
-    clearThreadLinks(current);
-    if (current.containerEl) {
-      current.containerEl.remove();
-    }
-    state.aiThreads.delete(threadId);
-    if (state.activeThreadId === threadId) {
-      const latest = [...state.aiThreads.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-      if (latest) switchAiThread(latest.id);
-    } else {
-      refreshThreadUi();
-    }
-    return true;
   }, hadMultiple ? [threadId] : []);
 }
 
@@ -515,7 +523,15 @@ export async function requestDeleteAiThread(threadId) {
     );
     if (!ok) return;
   }
-  await softDeleteThreads([id], { label: '已删除', force: isBusy });
+  // 确认删除后立刻标定 __deleting 并递增 __clearEpoch（先于串行删除队列与后端 IPC），
+  // 杜绝自动压缩在等待队列/IPC 期间收尾并误启 Agent 回合。
+  thread.__deleting = true;
+  thread.__clearEpoch = (thread.__clearEpoch || 0) + 1;
+  try {
+    await softDeleteThreads([id], { label: '已删除', force: isBusy });
+  } finally {
+    if (state.aiThreads?.get(id) === thread) thread.__deleting = false;
+  }
   renderAiDrawer($('#ai-drawer-search')?.value || '');
 }
 

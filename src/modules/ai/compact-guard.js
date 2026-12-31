@@ -56,8 +56,10 @@ export async function compactThread(thread, { notice = true } = {}) {
 
   const clearEpoch = th.__clearEpoch || 0;
   const wasTracked = !!(state.aiThreads && state.aiThreads.has(th.id));
-  const isClearedOrDeleted = () => clearEpoch !== (th.__clearEpoch || 0)
+  const isClearedOrDeleted = () => !!th.__deleting
+    || clearEpoch !== (th.__clearEpoch || 0)
     || (wasTracked && !state.aiThreads?.has(th.id));
+  if (isClearedOrDeleted()) return false;
   const noticeEl = notice ? renderCompactNotice(th, `正在压缩较早的 ${plan.droppedTurns} 轮对话…`) : null;
   const override = {
     protocol: savedAi().protocol || 'openai',

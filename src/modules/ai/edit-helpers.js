@@ -88,7 +88,7 @@ function buildHostCandidates(origMentions, hosts) {
   return out;
 }
 
-const PATH_RIGHT_BOUNDARY_RE = /^[\s,;)\]}"'>:!?。，；）】》]$/;
+const PATH_RIGHT_BOUNDARY_RE = /^[\s,;)\]}"'`>:!?。，；）】》]$/;
 
 /// 校验文件路径引用在编辑后的正文中是否仍属于同一主机且满足边界约束：
 /// 1) 必须包含完整 `chip.path` 且左右边界闭合（如 `/etc/nginx.conf` 绝不误匹配 `/etc/nginx.conf.bak`、`+old`、`备份`）；
@@ -168,75 +168,107 @@ export function resolveEditedMentions(origMentions, text, hosts = []) {
   return dedupeMentionItems(hits.map((h) => ({ hostKey: h.hostKey, label: h.label })));
 }
 
-/// 将 `entriesSlice` 中的用户条目按顺序一一配对到 `prevHistory` 中的非摘要用户消息，
-/// 避免同名普通消息与 Explain 消息同时存在时相互污染。
-/// - 带 `entryId` 的条目先做精确配对并消费对应历史槽位；
-/// - 其余旧版无 ID 条目：当 `prevHistory` 已压缩（含摘要）或已被前端裁剪（条数少于用户条目数）时，
-///   从最新到最旧逆序对齐后缀；否则从最旧到最新顺序对齐前缀，每条历史消息最多消费一次。
-function alignLegacyUserEntriesToHistory(userEntries, prevHistory) {
+/// 将 `entriesSlice` 中的用户条目与 `prevHistory` 中的非摘要用户消息按顺序一一配对，
+/// 作为有序子序列对齐（兼容重复普通/Explain 文案、前端裁剪/压缩，以及末尾仅回放未入 `prevHistory` 的条目）。
+export function alignLegacyUserEntriesToHistory(entriesSlice, prevHistory) {
   const matched = new Map();
+  const userTurns = [];
+  for (let i = 0; i < entriesSlice.length; i += 1) {
+    const e = entriesSlice[i];
+    if (!isUserTimelineEntry(e)) continue;
+    let assistantText = '';
+    for (let k = i + 1; k < entriesSlice.length; k += 1) {
+      const next = entriesSlice[k];
+      if (!next || (next.kind !== 'message' && next.kind !== 'text')) continue;
+      if (next.role === 'assistant') assistantText = String(next.text ?? '');
+      break;
+    }
+    userTurns.push({ entry: e, raw: String(e.text ?? ''), assistantText });
+  }
   const list = Array.isArray(prevHistory) ? prevHistory : [];
-  const histUsers = list.filter((m) => m?.role === 'user' && !isSummaryHistoryMsg(m));
-  if (!histUsers.length || !userEntries.length) return matched;
+  const histTurns = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    if (m?.role !== 'user' || isSummaryHistoryMsg(m)) continue;
+    const next = list[i + 1];
+    const assistantText = next?.role === 'assistant' ? String(next.content ?? '') : '';
+    histTurns.push({ msg: m, assistantText });
+  }
+  if (!histTurns.length || !userTurns.length) return matched;
 
   const consumed = new Set();
   const byEntryId = new Map();
-  for (let j = 0; j < histUsers.length; j += 1) {
-    const id = histUsers[j]?.entryId;
+  for (let j = 0; j < histTurns.length; j += 1) {
+    const id = histTurns[j].msg?.entryId;
     if (id && !byEntryId.has(id)) byEntryId.set(id, j);
   }
-  for (let i = 0; i < userEntries.length; i += 1) {
-    const e = userEntries[i];
-    if (e?.id && byEntryId.has(e.id)) {
-      const j = byEntryId.get(e.id);
-      matched.set(i, histUsers[j]);
+  for (let i = 0; i < userTurns.length; i += 1) {
+    const id = userTurns[i].entry?.id;
+    if (id && byEntryId.has(id)) {
+      const j = byEntryId.get(id);
+      matched.set(i, histTurns[j].msg);
       consumed.add(j);
     }
   }
 
   const hasSummary = list.some(isSummaryHistoryMsg);
-  const alignFromRight = hasSummary || histUsers.length < userEntries.length;
-  if (alignFromRight) {
-    let cursor = histUsers.length - 1;
-    for (let i = userEntries.length - 1; i >= 0; i -= 1) {
+  if (hasSummary) {
+    let cursor = histTurns.length - 1;
+    for (let i = userTurns.length - 1; i >= 0; i -= 1) {
       if (matched.has(i)) {
-        const idx = histUsers.indexOf(matched.get(i));
+        const idx = histTurns.findIndex((ht) => ht.msg === matched.get(i));
         if (idx >= 0) cursor = Math.min(cursor, idx - 1);
         continue;
       }
-      const raw = String(userEntries[i]?.text ?? '');
+      const { raw, assistantText } = userTurns[i];
+      let picked = -1;
       for (let j = cursor; j >= 0; j -= 1) {
-        if (consumed.has(j)) continue;
-        const h = histUsers[j];
-        if (h.entryId) continue;
-        if (historyMatchesTurnContent(h, raw)) {
-          matched.set(i, h);
-          consumed.add(j);
-          cursor = j - 1;
+        if (consumed.has(j) || histTurns[j].msg.entryId) continue;
+        if (!historyMatchesTurnContent(histTurns[j].msg, raw)) continue;
+        if (assistantText && histTurns[j].assistantText && assistantText === histTurns[j].assistantText) {
+          picked = j;
           break;
         }
+        if (picked < 0) picked = j;
+      }
+      if (picked >= 0) {
+        matched.set(i, histTurns[picked].msg);
+        consumed.add(picked);
+        cursor = picked - 1;
       }
     }
-  } else {
-    let cursor = 0;
-    for (let i = 0; i < userEntries.length; i += 1) {
-      if (matched.has(i)) {
-        const idx = histUsers.indexOf(matched.get(i));
-        if (idx >= 0) cursor = Math.max(cursor, idx + 1);
-        continue;
+    return matched;
+  }
+
+  // 非压缩历史：按 `histTurns` 为有序子序列从左到右贪心匹配 `userTurns`；
+  // 若多个同名用户条目均可匹配同一条历史，优先命中助手回复一致的那一条（兼顾前端裁剪与末尾 replay-only 条目）。
+  const unmatchedHistIndices = [];
+  for (let j = 0; j < histTurns.length; j += 1) {
+    if (!consumed.has(j) && !histTurns[j].msg.entryId) unmatchedHistIndices.push(j);
+  }
+  let uCursor = 0;
+  for (let k = 0; k < unmatchedHistIndices.length; k += 1) {
+    const j = unmatchedHistIndices[k];
+    const remainingAfter = unmatchedHistIndices.length - 1 - k;
+    const ht = histTurns[j];
+    const maxUserIdx = userTurns.length - 1 - remainingAfter;
+    let firstMatch = -1;
+    let assistantMatch = -1;
+    for (let i = uCursor; i <= maxUserIdx; i += 1) {
+      if (matched.has(i)) continue;
+      const ut = userTurns[i];
+      if (!historyMatchesTurnContent(ht.msg, ut.raw)) continue;
+      if (firstMatch < 0) firstMatch = i;
+      if (ht.assistantText && ut.assistantText && ht.assistantText === ut.assistantText) {
+        assistantMatch = i;
+        break;
       }
-      const raw = String(userEntries[i]?.text ?? '');
-      for (let j = cursor; j < histUsers.length; j += 1) {
-        if (consumed.has(j)) continue;
-        const h = histUsers[j];
-        if (h.entryId) continue;
-        if (historyMatchesTurnContent(h, raw)) {
-          matched.set(i, h);
-          consumed.add(j);
-          cursor = j + 1;
-          break;
-        }
-      }
+    }
+    const chosen = assistantMatch >= 0 ? assistantMatch : firstMatch;
+    if (chosen >= 0) {
+      matched.set(chosen, ht.msg);
+      consumed.add(j);
+      uCursor = chosen + 1;
     }
   }
   return matched;
@@ -267,10 +299,14 @@ export function isLegacyExplainUserEntry(entry, history, userOrdinal, totalUserE
     if (byId) return String(byId.content || '') === expected;
   }
   const histUsers = list.filter((m) => m?.role === 'user' && !isSummaryHistoryMsg(m));
+  const direct = histUsers[userOrdinal];
+  if (direct && historyMatchesTurnContent(direct, raw)) {
+    return String(direct.content || '') === expected;
+  }
   const offset = totalUserEntries > 0 ? histUsers.length - totalUserEntries : 0;
-  const cand = histUsers[userOrdinal + offset];
-  if (cand && historyMatchesTurnContent(cand, raw)) {
-    return String(cand.content || '') === expected;
+  const shifted = histUsers[userOrdinal + offset];
+  if (shifted && historyMatchesTurnContent(shifted, raw)) {
+    return String(shifted.content || '') === expected;
   }
   return false;
 }
@@ -278,9 +314,8 @@ export function isLegacyExplainUserEntry(entry, history, userOrdinal, totalUserE
 /// 当目标轮次缺失于 `thread.history`（如被压缩或裁剪）时，从 `entries.slice(0, entryIdx)` 重建前序 history，
 /// 按顺序一一配对旧版普通/Explain 条目，避免重复文案误判。
 export function rebuildHistoryFromEntries(entriesSlice, prevHistory, userBubbles, trimAiHistory, thread) {
-  const userEntries = entriesSlice.filter(isUserTimelineEntry);
-  const totalUsers = userEntries.length;
-  const alignedHistory = alignLegacyUserEntriesToHistory(userEntries, prevHistory);
+  const totalUsers = entriesSlice.filter(isUserTimelineEntry).length;
+  const alignedHistory = alignLegacyUserEntriesToHistory(entriesSlice, prevHistory);
   let userOrd = 0;
   const nextHistory = [];
   for (const e of entriesSlice) {

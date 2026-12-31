@@ -201,13 +201,19 @@ test('token-contrast: linear-gradient 逐色标严格解析（拒绝非法色标
     'linear-gradient(135deg, #0969da, rgb(9, 105, 218)',
     'linear-gradient(bogus-dir, #0969da, #0550ae)',
     'linear-gradient(135deg, #0969da)',
+    'linear-gradient(135deg, #0969da 25, #0550ae)',
   ]) {
     const r = runWithBtnBg(badExpr);
     assert.notEqual(r.status, 0, `非法渐变色标必须判失败: ${badExpr}\n${r.output}`);
     assert.match(r.output, /缺失或含非法色标/);
   }
 
-  const okRes = runWithBtnBg('linear-gradient(to bottom right, rgb(9, 105, 218) 0%, #0550ae 100%)');
-  assert.equal(okRes.status, 0, `合法方向 + rgb/hex 带位置色标应通过:\n${okRes.output}`);
-  assert.match(okRes.output, /全部达标/);
+  for (const okExpr of [
+    'linear-gradient(to bottom right, rgb(9, 105, 218) 0%, #0550ae 100%)',
+    'linear-gradient(135deg, #0969da 0, #0550ae 25% 12px)',
+  ]) {
+    const okRes = runWithBtnBg(okExpr);
+    assert.equal(okRes.status, 0, `合法渐变表达式应通过: ${okExpr}\n${okRes.output}`);
+    assert.match(okRes.output, /全部达标/);
+  }
 });

@@ -35,8 +35,10 @@ export async function runAgentSend(thread, binding, {
   const allowedIds = [];
   const clearEpoch = thread.__clearEpoch || 0;
   const wasTracked = !!(state.aiThreads && state.aiThreads.has(thread.id));
-  const threadAbortedByClear = () => clearEpoch !== (thread.__clearEpoch || 0)
+  const threadAbortedByClear = () => !!thread.__deleting
+    || clearEpoch !== (thread.__clearEpoch || 0)
     || (wasTracked && !state.aiThreads?.has(thread.id));
+  if (threadAbortedByClear()) return { status: 'aborted' };
   // 预检补连 + 共享 owner 登记：范围内主机若在连接池里是 disconnected/error/idle，先就地重连一次 ——
   // 用户放进范围的主机就应该能用，而不是回一句「会话已断开」。整轮最多等 15s，超时保留意图让慢主机晚到后平滑转已连。
   // 若主机已是健康连接（可能由其它对话或历史恢复握着），也必须先登记本对话 owner（ensureScopeOwners），

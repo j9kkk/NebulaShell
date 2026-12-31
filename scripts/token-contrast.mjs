@@ -164,7 +164,8 @@ function parseLinearGradientStops(raw) {
   const stopArgs = (isDirection.test(args[0]) || isAngle.test(args[0])) ? args.slice(1) : args;
   if (stopArgs.length < 2) return null;
 
-  const stopPosRe = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|rem|em|vw|vh|ch)?$/i;
+  // 色标位置：仅 0 允许无单位，其余非零数值必须带合法 CSS 长度/百分比单位
+  const stopPosRe = /^(?:[+-]?(?:0+(?:\.0+)?|\.0+)|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|rem|em|vw|vh|ch|vmin|vmax|ex|cm|mm|in|pt|pc))$/i;
   const colors = [];
   for (const stop of stopArgs) {
     let colorTok = '';

@@ -215,6 +215,12 @@ function softDeleteThreadsWithStatus(ids, { label = '删除', force = false } = 
     if (!candidates.length) return { removed: 0, failed: false };
     const candidateIds = candidates.map((th) => th.id);
     const releaseDeleting = markThreadsDeleting(candidateIds);
+    // 确认删除后、后端 IPC 落定前即刻标定 __deleting 并递增 __clearEpoch，
+    // 防止在途自动压缩完成时继续启动 Agent 回合或回填历史。
+    for (const th of candidates) {
+      th.__deleting = true;
+      th.__clearEpoch = (th.__clearEpoch || 0) + 1;
+    }
     try {
       const ok = await persistThreadsDelete(candidateIds);
       if (!ok) return { removed: 0, failed: true };
@@ -248,6 +254,7 @@ function softDeleteThreadsWithStatus(ids, { label = '删除', force = false } = 
           run: () => {
             for (const th of removed) {
               if (state.aiThreads.has(th.id)) continue;
+              th.__deleting = false;
               state.aiThreads.set(th.id, th);
               scheduleThreadPersist(th);
             }
@@ -259,6 +266,9 @@ function softDeleteThreadsWithStatus(ids, { label = '删除', force = false } = 
       });
       return { removed: removed.length, failed: false };
     } finally {
+      for (const th of candidates) {
+        if (state.aiThreads?.get(th.id) === th) th.__deleting = false;
+      }
       releaseDeleting();
     }
   });

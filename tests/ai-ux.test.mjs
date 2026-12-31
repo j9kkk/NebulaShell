@@ -5068,13 +5068,47 @@ test('Issue #8 回归(Sol 终审): 延迟重发期间新轮次到达不误删、
   assert.equal(thTrimDup.history[0].content, dupText, '裁剪后较早的普通同文消息仍保持普通');
   assert.match(thTrimDup.history[2].content, /请解释以下终端输出[\s\S]*panic: duplicate text/, '裁剪后较新的 Explain 消息保留包装');
 
-  // ---- 2) P2: 严格路径右边界（拒绝 +old / 备份，接受中文逗号与冒号行号） ----
+  // Case C (Sol #55-2): 同文普通 + Explain 后面紧跟一条未入 prevHistory 的 replay-only 条目，
+  // 仍须按有序子序列对齐，保留中间 Explain 的包装而不被末尾 replay-only 抢位
+  const thReplayTail = ai.createAiThread({ title: '末尾ReplayOnlyExplain' });
+  ai.switchAiThread(thReplayTail.id);
+  ai.recordThreadEntry(thReplayTail, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  ai.recordThreadEntry(thReplayTail, ai.messageEntryOf('普通答复', { role: 'assistant' }));
+  ai.recordThreadEntry(thReplayTail, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  ai.recordThreadEntry(thReplayTail, ai.messageEntryOf('解释答复', { role: 'assistant' }));
+  // 末尾 replay-only（未进入 prevHistory，即便同文也绝不能把上一条 Explain 抢走）
+  ai.recordThreadEntry(thReplayTail, { kind: 'message', role: 'user', text: dupText, mentions: [], chips: [], at: Date.now() });
+  const replayE3 = ai.recordThreadEntry(thReplayTail, ai.messageEntryOf('第四轮', { role: 'user' }));
+  ai.recordThreadEntry(thReplayTail, ai.messageEntryOf('第四答', { role: 'assistant' }));
+  thReplayTail.containerEl.innerHTML = '';
+  delete thReplayTail.containerEl.__entriesRendered;
+  thReplayTail.history = [
+    { role: 'user', content: dupText },
+    { role: 'assistant', content: '普通答复' },
+    { role: 'user', content: `请解释以下终端输出，指出关键信息、潜在问题与建议：\n\`\`\`\n${dupText}\n\`\`\`` },
+    { role: 'assistant', content: '解释答复' },
+  ];
+  ai.ensureThreadContainer(thReplayTail);
+  const replayUsers = thReplayTail.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'user');
+  assert.equal(replayUsers[3].dataset.entryId, replayE3.id);
+  ai.startEditUserBubble(replayUsers[3]);
+  replayUsers[3].querySelector('.ai-edit-input').value = '第四轮改写';
+  replayUsers[3].querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+  state.aiReq.acc = '新四答';
+  ai.aiFinishHolder({ requestId: state.aiReq.id });
+  await flush();
+  assert.equal(thReplayTail.history[0].content, dupText, '首条普通同文消息保持普通');
+  assert.match(thReplayTail.history[2].content, /请解释以下终端输出[\s\S]*panic: duplicate text/, '次条 Explain 保留包装不被末尾 replay-only 错位');
+  assert.equal(thReplayTail.history[4].content, dupText, '末尾 replay-only 保持普通');
+
+  // ---- 2) P2: 严格路径右边界（拒绝 +old / 备份，接受中文逗号、冒号行号与反引号） ----
   const nginxChip = { kind: 'file', hostKey: 'h-web', hostName: 'web-01', path: '/etc/nginx.conf', label: 'nginx.conf' };
   for (const [editedText, expectKept, msg] of [
     ['看 /etc/nginx.conf+old', false, '/etc/nginx.conf+old 必须剔除旧 chip'],
     ['看 /etc/nginx.conf备份', false, '/etc/nginx.conf备份 必须剔除旧 chip'],
     ['看 /etc/nginx.conf，还有日志', true, '中文逗号定界应保留 /etc/nginx.conf chip'],
     ['看 /etc/nginx.conf:42', true, '冒号行号定界应保留 /etc/nginx.conf chip'],
+    ['请检查 `/etc/nginx.conf` 配置', true, 'Markdown 反引号定界应保留 /etc/nginx.conf chip'],
   ]) {
     const thP = ai.createAiThread({ title: '路径边界' });
     ai.switchAiThread(thP.id);
@@ -5116,6 +5150,7 @@ test('Issue #8 回归(Sol 终审): 延迟重发期间新轮次到达不误删、
   const { doc: docB, $: $B } = createMockDocument({ trackWrites: false });
   let pendingCompactReqId = null;
   let holdPreflightResolve = null;
+  let holdDeleteIpcResolve = null;
   const stateB = {
     settings: {
       ai: {
@@ -5144,6 +5179,10 @@ test('Issue #8 回归(Sol 终审): 延迟重发期间新轮次到达不误删、
     this.setExport('closeModal', () => {});
     this.setExport('api', async (ch, payload) => {
       if (ch === 'ai:chat') pendingCompactReqId = payload.requestId;
+      if (ch === 'ai:threadsDelete' && holdDeleteIpcResolve) {
+        const hook = holdDeleteIpcResolve;
+        await new Promise((resolve) => { hook(resolve); });
+      }
       return { requestId: payload?.requestId };
     });
   }, { context: ctxB });
@@ -5301,4 +5340,62 @@ test('Issue #8 回归(Sol 终审): 延迟重发期间新轮次到达不误删、
   assert.equal(renderedAfterCommit, 0, '中止后不得渲染新用户气泡或启动新回合');
   assert.equal(thClear.history.length, 0, '清空后的 history 不得被旧压缩/重发回填');
   assert.equal(thClear.entries.length, 0, '清空后的 entries 不得被旧重发回填');
+
+  // 4c) P1 (Sol #55-1): 确认删除对话、后端 delete IPC 尚未返回期间自动压缩完成 ->
+  // __deleting + __clearEpoch 立即拦住 compactThread 与 beforeCommit，绝不启动 Agent 回合
+  const thKeep = aiB.createAiThread({ title: '保留对话', scope: ['h-ok'] });
+  const thDel = aiB.createAiThread({ title: '删除中压缩', scope: ['h-ok'] });
+  aiB.switchAiThread(thDel.id);
+  for (let i = 0; i < 4; i += 1) {
+    const e = aiB.recordThreadEntry(thDel, aiB.messageEntryOf(`删问${i} ${big}`, { role: 'user' }));
+    aiB.recordThreadEntry(thDel, aiB.messageEntryOf(`删答${i} ${big}`, { role: 'assistant' }));
+    thDel.history.push({ role: 'user', content: `删问${i} ${big}`, entryId: e.id }, { role: 'assistant', content: `删答${i} ${big}` });
+    const b = aiB.renderAiMessage('user', `删问${i} ${big}`, { thread: thDel });
+    b.dataset.entryId = e.id;
+    aiB.renderAiMessage('assistant', `删答${i} ${big}`, { thread: thDel });
+  }
+  renderedAfterCommit = 0;
+  pendingCompactReqId = null;
+  lastCommitted = null;
+  lastAgentResult = null;
+  const lastDelU = thDel.containerEl.querySelectorAll('.ai-msg').filter((n) => n.dataset.role === 'user').at(-1);
+  aiB.startEditUserBubble(lastDelU);
+  lastDelU.querySelector('.ai-edit-input').value = `删前改写 ${big}`;
+  lastDelU.querySelector('.ai-edit-acts').children.find((b) => b.textContent === '保存并重发').listeners.get('click')();
+  await flush();
+  await flush();
+  assert.ok(pendingCompactReqId, '进入自动压缩请求');
+
+  // 触发删除确认并挂起后端 ai:threadsDelete IPC
+  let deleteIpcEntered = false;
+  let releaseDel = null;
+  holdDeleteIpcResolve = (resolve) => {
+    deleteIpcEntered = true;
+    releaseDel = resolve;
+  };
+  const delPromise = aiB.requestDeleteAiThread(thDel.id);
+  try {
+    for (let t = 0; t < 10 && !deleteIpcEntered; t += 1) await new Promise((r) => setTimeout(r, 0));
+    assert.equal(thDel.__deleting, true, '确认删除后、后端 IPC 返回前必须立标 __deleting');
+    assert.equal(deleteIpcEntered, true, '后端 ai:threadsDelete IPC 处于挂起态');
+
+    // 压缩请求在 delete IPC 挂起期间返回摘要 -> 必须被 __deleting 拦截，绝不启动 Agent 回合
+    const compactReq = stateB.aiReq;
+    if (compactReq && compactReq.id === pendingCompactReqId) {
+      compactReq.acc = '晚到的压缩摘要';
+      aiB.aiFinishHolder({ requestId: compactReq.id });
+    }
+    await flush();
+    await flush();
+    assert.equal(lastCommitted, false, '待删对话的压缩完成时 beforeCommit 必须返回 false');
+    assert.equal(lastAgentResult?.status, 'aborted', '待删对话绝不得启动 Agent 回合');
+    assert.equal(renderedAfterCommit, 0, '待删对话不得渲染新用户气泡');
+  } finally {
+    if (stateB.aiReq) aiB.aiFinishHolder({ requestId: stateB.aiReq.id });
+    holdDeleteIpcResolve = null;
+    if (releaseDel) releaseDel();
+  }
+  await delPromise;
+  assert.equal(stateB.aiThreads.has(thDel.id), false, '删除最终落定');
+  assert.equal(stateB.aiThreads.has(thKeep.id), true, '其余对话不受影响');
 });

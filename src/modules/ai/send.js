@@ -192,7 +192,7 @@ async function aiSendInner(rawText, mode, opts) {
     const wasTracked = !!(state.aiThreads && state.aiThreads.has(thread.id));
     const beforeCommit = async () => {
       if (editCtx.thread !== thread || thread !== activeAiThread() || threadBusy(thread)) return false;
-      if (startClearEpoch !== (thread.__clearEpoch || 0) || (wasTracked && !state.aiThreads?.has(thread.id))) return false;
+      if (thread.__deleting || startClearEpoch !== (thread.__clearEpoch || 0) || (wasTracked && !state.aiThreads?.has(thread.id))) return false;
       if (editCtx.isStillValid && !editCtx.isStillValid()) return false;
       // 延迟预检期间若有新对话到达，末尾失败重发不再截断原历史，降级为末尾新发一轮以保住新消息。
       const shouldTruncate = !editCtx.retryRootNode || isRetryTailTurn(thread, editCtx.bubble, editCtx.retryRootNode);
@@ -232,11 +232,13 @@ async function aiSendInner(rawText, mode, opts) {
       const clearEpochBeforeCompact = thread.__clearEpoch || 0;
       if (needsCompaction(thread, estimateMessageTokens({ role: 'user', content: nextContent }))) {
         await compactThread(thread);
-        const cleared = clearEpochBeforeCompact !== (thread.__clearEpoch || 0)
+        const cleared = !!thread.__deleting
+          || clearEpochBeforeCompact !== (thread.__clearEpoch || 0)
           || (wasTracked && !state.aiThreads?.has(thread.id))
           || (userEntry && !threadEntriesOf(thread).includes(userEntry));
         if (cleared) return false;
       }
+      if (thread.__deleting) return false;
       return {
         ok: true,
         content: nextContent,
@@ -316,7 +318,8 @@ async function aiSendInner(rawText, mode, opts) {
     const clearEpochBeforeCompact = thread.__clearEpoch || 0;
     const wasTracked = !!(state.aiThreads && state.aiThreads.has(thread.id));
     await compactThread(thread);
-    const cleared = clearEpochBeforeCompact !== (thread.__clearEpoch || 0)
+    const cleared = !!thread.__deleting
+      || clearEpochBeforeCompact !== (thread.__clearEpoch || 0)
       || (wasTracked && !state.aiThreads?.has(thread.id))
       || (userEntry && !threadEntriesOf(thread).includes(userEntry));
     if (cleared) return;
