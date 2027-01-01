@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NebulaShell 星云终端 — 跨平台 SSH 客户端，内置 AI 助手</title>
-<meta name="description" content="NebulaShell 星云终端：基于 Tauri 2 + Rust 的下一代跨平台 SSH 客户端。安装包仅 5.7 MB，无 Chromium 运行时开销。内置 AI 助手直连主机终端排查故障、自适应分屏矩阵、多机广播下发与免插件性能监控。">
-<meta name="theme-color" content="#0d1117">
+<title>NebulaShell 星云终端 — 下一代跨平台 SSH / RDP / VNC 客户端，内置 AI 运维智能体</title>
+<meta name="description" content="NebulaShell 星云终端：基于 Tauri 2 + Rust 的跨平台终端与远程工作台。macOS 安装包仅 7.2 MB，无 Chromium 负担。内置多机 AI 现场运维智能体、SSH/RDP/macOS VNC 全协议工作台、免插件 L1/L2 监控与大文件断点续传。">
+<meta name="theme-color" content="#050811">
 <meta property="og:type" content="website">
-<meta property="og:title" content="NebulaShell 星云终端 — 跨平台 SSH 客户端，内置 AI 助手">
-<meta property="og:description" content="Tauri 2 + Rust 构建，安装包仅 5.7 MB。内置 AI 助手直连主机终端，排查、执行、分析一气呵成。">
-<meta property="og:image" content="assets/shot-terminal.png">
+<meta property="og:title" content="NebulaShell 星云终端 — 跨平台终端工作台，内置 AI 运维智能体">
+<meta property="og:description" content="Tauri 2 + Rust 原生架构，macOS 仅 7.2 MB。AI 直连终端排查与 Diff 预演回滚，统一驾驭 SSH、RDP 与 VNC。">
+<meta property="og:image" content="https://j9kkk.github.io/NebulaShell/assets/promo-poster.png">
 <meta property="og:url" content="https://j9kkk.github.io/NebulaShell/">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
@@ -17,25 +17,28 @@
 </head>
 <body>
 
-<!-- 顶栏背景光晕与精密底纹 -->
-<div class="ambient-glow" aria-hidden="true"></div>
-<div class="bg-grid-pattern" aria-hidden="true"></div>
+<!-- 深空环境光场与远景透视网格 -->
+<div class="cosmos-backdrop" aria-hidden="true">
+  <div class="cosmos-nebula nebula-a" data-parallax-scroll data-depth="0.18"></div>
+  <div class="cosmos-nebula nebula-b" data-parallax-scroll data-depth="-0.14"></div>
+  <div class="cosmos-grid" data-parallax-scroll data-depth="0.10"></div>
+</div>
 
 <!-- 顶栏 -->
 <header class="topbar">
   <div class="wrap topbar-inner">
     <a class="brand" href="#top">
-      <img src="assets/icon.svg" width="28" height="28" alt="NebulaShell Logo">
+      <img src="assets/icon.svg" width="28" height="28" alt="NebulaShell 星轨终端 Logo">
       <span class="brand-title">NebulaShell</span>
       <span class="badge-version">v0.21.12</span>
     </a>
     <nav class="nav" aria-label="主导航">
-      <a href="#stage">场景体验</a>
-      <a href="#ai-deep">AI 核心特长</a>
-      <a href="#bento">核心矩阵</a>
-      <a href="#top" id="nav-dl-trigger">下载客户端</a>
+      <a href="#ai-ops">AI 智能体</a>
+      <a href="#matrix">全协议矩阵</a>
+      <a href="#telemetry">实时监控</a>
+      <a href="#download" id="nav-dl-trigger">下载</a>
       <a class="nav-gh" href="https://github.com/j9kkk/NebulaShell" target="_blank" rel="noopener">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
         <span>GitHub</span>
       </a>
     </nav>
@@ -44,647 +47,433 @@
 
 <main id="top">
 
-  <!-- 1. 首屏 Hero -->
+  <!-- 首屏 HERO：非对称空间构图 + 无界羽化视频景深舞台 -->
   <section class="hero" id="hero-section">
-    <canvas id="hero-particles" class="hero-particles" aria-hidden="true"></canvas>
-    <div class="wrap hero-inner">
-      <div class="hero-chip">
-        <span class="chip-dot"></span>
-        <span>基于 Tauri 2 + Rust 构建 · MIT 开源</span>
-      </div>
-      <h1 class="hero-title">
-        连上服务器<br>
-        <span class="text-gradient">然后把排查与操作交给 AI</span>
-      </h1>
-      <p class="hero-desc">
-        专为高效运维而生的下一代终端。AI 助手直接读取终端上下文、执行命令并诊断故障，配合毫秒级冷启动、自适应分屏矩阵与免插件环境监控，告别笨重的前代工具。
-      </p>
-      <div class="hero-actions">
-        <!-- 分体式下载按钮组 (主按钮 + 下拉展开不同平台) -->
-        <div class="dl-split-group" id="dl-split-group">
-          <a class="btn-dl-main" id="hero-dl-btn" href="https://github.com/j9kkk/NebulaShell/releases/latest">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="hero-dl-label">下载客户端</span>
-          </a>
-          <span class="dl-split-divider" aria-hidden="true"></span>
-          <button class="btn-dl-toggle" id="hero-dl-toggle" type="button" aria-haspopup="true" aria-expanded="false" title="展开选择其他操作系统架构">
-            <svg class="dl-caret" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-
-          <!-- 浮动平台下拉面板 -->
-          <div class="dl-dropdown-panel" id="dl-dropdown-panel" role="menu">
-            <div class="dl-menu-header">
-              <span>全平台版本下载</span>
-              <span class="dl-ver-tag">v0.21.12 最新版</span>
-            </div>
-            <div class="dl-menu-list">
-
-              <!-- macOS Apple Silicon -->
-              <a class="dl-menu-item" data-os="mac" data-arch="arm64" href="https://github.com/j9kkk/NebulaShell/releases/latest" role="menuitem">
-                <div class="dl-item-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.61-.75 1.04-1.8 0.92-2.85-.9.04-2 .6-2.65 1.35-.58.66-1.08 1.73-.95 2.76.99.08 2.04-.51 2.68-1.26Z"/></svg>
-                </div>
-                <div class="dl-item-body">
-                  <div class="dl-item-title">
-                    <strong>macOS</strong>
-                    <span class="sub-badge">Apple Silicon</span>
-                    <span class="rec-badge">当前系统</span>
-                  </div>
-                  <div class="dl-item-desc">.dmg 安装包 · 5.7 MB</div>
-                </div>
-              </a>
-
-              <!-- macOS Intel -->
-              <a class="dl-menu-item" data-os="mac" data-arch="x64" href="https://github.com/j9kkk/NebulaShell/releases/latest" role="menuitem">
-                <div class="dl-item-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.61-.75 1.04-1.8 0.92-2.85-.9.04-2 .6-2.65 1.35-.58.66-1.08 1.73-.95 2.76.99.08 2.04-.51 2.68-1.26Z"/></svg>
-                </div>
-                <div class="dl-item-body">
-                  <div class="dl-item-title">
-                    <strong>macOS</strong>
-                    <span class="sub-badge">Intel x64</span>
-                    <span class="rec-badge">当前系统</span>
-                  </div>
-                  <div class="dl-item-desc">.dmg 安装包 · 6.1 MB</div>
-                </div>
-              </a>
-
-              <!-- Windows Setup -->
-              <a class="dl-menu-item" data-os="win" data-arch="exe" href="https://github.com/j9kkk/NebulaShell/releases/latest" role="menuitem">
-                <div class="dl-item-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M0 3.449L9.75 2.1v9.451H0m10.949-9.602L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.9-1.801"/></svg>
-                </div>
-                <div class="dl-item-body">
-                  <div class="dl-item-title">
-                    <strong>Windows</strong>
-                    <span class="sub-badge">Setup.exe (推荐)</span>
-                    <span class="rec-badge">当前系统</span>
-                  </div>
-                  <div class="dl-item-desc">Windows 10 / 11 64位安装包 · 4.6 MB</div>
-                </div>
-              </a>
-
-              <!-- Linux AppImage -->
-              <a class="dl-menu-item" data-os="linux" data-arch="appimage" href="https://github.com/j9kkk/NebulaShell/releases/latest" role="menuitem">
-                <div class="dl-item-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12.012 0C8.38 0 5.4 2.98 5.4 6.612c0 1.25.35 2.42.96 3.42-.4.49-.66 1.1-.66 1.77 0 .54.18 1.04.48 1.45-.11.37-.18.77-.18 1.18 0 2.43 1.97 4.4 4.4 4.4.77 0 1.49-.2 2.12-.55.77.35 1.63.55 2.53.55 3.32 0 6.01-2.69 6.01-6.01 0-.9-.2-1.76-.55-2.53.35-.63.55-1.35.55-2.12 0-2.43-1.97-4.4-4.4-4.4-.41 0-.81.07-1.18.18-.41-.3-.91-.48-1.45-.48-.67 0-1.28.26-1.77.66-.99-.61-2.17-.96-3.42-.96-.03 0-.06 0-.08 0"/></svg>
-                </div>
-                <div class="dl-item-body">
-                  <div class="dl-item-title">
-                    <strong>Linux</strong>
-                    <span class="sub-badge">AppImage (免安装独立包)</span>
-                    <span class="rec-badge">当前系统</span>
-                  </div>
-                  <div class="dl-item-desc">免安装单文件 · 84.4 MB</div>
-                </div>
-              </a>
-
-              <!-- Linux deb / rpm -->
-              <a class="dl-menu-item" data-os="linux" data-arch="pkg" href="https://github.com/j9kkk/NebulaShell/releases/latest" role="menuitem">
-                <div class="dl-item-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12.012 0C8.38 0 5.4 2.98 5.4 6.612c0 1.25.35 2.42.96 3.42-.4.49-.66 1.1-.66 1.77 0 .54.18 1.04.48 1.45-.11.37-.18.77-.18 1.18 0 2.43 1.97 4.4 4.4 4.4.77 0 1.49-.2 2.12-.55.77.35 1.63.55 2.53.55 3.32 0 6.01-2.69 6.01-6.01 0-.9-.2-1.76-.55-2.53.35-.63.55-1.35.55-2.12 0-2.43-1.97-4.4-4.4-4.4-.41 0-.81.07-1.18.18-.41-.3-.91-.48-1.45-.48-.67 0-1.28.26-1.77.66-.99-.61-2.17-.96-3.42-.96-.03 0-.06 0-.08 0"/></svg>
-                </div>
-                <div class="dl-item-body">
-                  <div class="dl-item-title">
-                    <strong>Linux</strong>
-                    <span class="sub-badge">.deb / .rpm 软件包</span>
-                  </div>
-                  <div class="dl-item-desc">Ubuntu / Debian / Fedora · 6.5 MB</div>
-                </div>
-              </a>
-
-            </div>
-
-            <!-- 下拉菜单底部的快速帮助 -->
-            <div class="dl-menu-footer">
-              <div class="dl-tip-row">
-                <span class="tip-label">macOS 首次打开若拦截：</span>
-                <button class="btn-copy-inline" data-copy="xattr -cr /Applications/NebulaShell.app" type="button" title="点击复制执行命令">复制 xattr 修复命令</button>
-              </div>
-            </div>
-          </div>
+    <div class="wrap hero-grid">
+      <!-- 左侧：严格正交 2D 高对比排版与智能下载 -->
+      <div class="hero-copy">
+        <div class="hero-eyebrow">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>TAURI 2 + RUST · MIT OPEN SOURCE</span>
         </div>
-
-        <a class="btn btn-secondary" href="#stage">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-          <span>查看功能演示</span>
-        </a>
-      </div>
-
-      <div class="hero-pill-row">
-        <div class="pill-item">
-          <strong>5.7 MB</strong>
-          <span>安装包体积 (macOS)</span>
-        </div>
-        <div class="pill-divider"></div>
-        <div class="pill-item">
-          <strong>0 Chromium</strong>
-          <span>原生系统 WebView 渲染</span>
-        </div>
-        <div class="pill-divider"></div>
-        <div class="pill-item">
-          <strong>100% Rust</strong>
-          <span>高性能 SSH/SFTP 网络栈</span>
-        </div>
-      </div>
-
-      <!-- 拟真三维窗口展示 (带鼠标视差与光斑流转) -->
-      <div class="tilt-wrapper">
-        <div class="window-frame hero-window spotlight-card" id="hero-tilt-window">
-          <div class="window-header">
-            <div class="traffic-lights">
-              <span class="tl red"></span>
-              <span class="tl yellow"></span>
-              <span class="tl green"></span>
-            </div>
-            <div class="window-title">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>
-              <span>NebulaShell — prod-web-01 (10.0.0.11)</span>
-            </div>
-            <div class="window-actions">
-              <span class="badge-tag">AI 伴随排查中</span>
-            </div>
-          </div>
-          <div class="window-body">
-            <img src="assets/shot-terminal.png" width="1440" height="900" alt="NebulaShell 主界面：左侧主机树，中间终端运行真实服务命令，底部实时环境监控">
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- 2. 交互舞台 Interactive Stage -->
-  <section class="section" id="stage">
-    <div class="wrap">
-      <div class="section-head text-center">
-        <p class="section-tag">INTERACTIVE WORKFLOWS</p>
-        <h2>三大核心工作流，身临其境的操作体验</h2>
-        <p class="section-lede">无需在多个窗口与网页之间复制粘贴，一切都在同一个高效流中发生。</p>
-      </div>
-
-      <div class="stage-tabs">
-        <button class="stage-tab active" data-tab="ai" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-          <span>AI 现场排查与执行</span>
-        </button>
-        <button class="stage-tab" data-tab="split" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/></svg>
-          <span>自适应分屏与命令广播</span>
-        </button>
-        <button class="stage-tab" data-tab="sftp" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
-          <span>SFTP 与传输任务中心</span>
-        </button>
-      </div>
-
-      <!-- 舞台容器 1: AI 现场运维 -->
-      <div class="stage-panel active" id="stage-panel-ai">
-        <div class="stage-grid">
-          <div class="stage-info">
-            <span class="feature-tag">真实执行 · 拒绝空气泡</span>
-            <h3>AI 不只是闲聊，它能接管你的繁杂巡检</h3>
-            <p>
-              当服务异常时，点击终端悬浮🔍或在右侧输入问题。AI 自动读取最后一条命令及其输出，
-              按步骤执行诊断命令并读回退出码，最后收口折叠为清晰结论。
-            </p>
-            <div class="interactive-controls">
-              <span class="ctrl-label">切换执行模式试玩：</span>
-              <div class="mode-chips">
-                <button class="mode-chip active" data-mode="manual" type="button">手动确认</button>
-                <button class="mode-chip" data-mode="auto" type="button">自动执行</button>
-                <button class="mode-chip" data-mode="full" type="button">完全托管</button>
-              </div>
-              <p class="mode-desc" id="mode-desc-text">
-                <strong>手动逐条确认</strong>：每条要下发的命令都弹出卡片等待审批，安全底线永远由你把控。
-              </p>
-            </div>
-            <ul class="feature-bullets">
-              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> 自动过滤密码等敏感不回显输入</li>
-              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> 兼容 OpenAI 与 Anthropic，支持自填 API Key</li>
-              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> 思考强度调节（⌘T）与多会话抽屉隔离</li>
-            </ul>
-          </div>
-
-          <!-- 右侧可交互卡片模拟 -->
-          <div class="stage-display">
-            <div class="ai-mock-card">
-              <div class="ai-mock-header">
-                <div class="ai-target-pill">
-                  <span class="ai-target-dot"></span>
-                  <span id="ai-mock-mode-label">手动确认模式</span>
-                  <span class="dim">· 已链接 prod-web-01</span>
-                </div>
-                <div class="ai-model-tag">claude-sonnet-4-5</div>
-              </div>
-
-              <div class="ai-mock-body">
-                <!-- 用户提问 -->
-                <div class="mock-bubble user">
-                  <div class="bubble-meta"><span>我 · 11:20</span></div>
-                  <div class="bubble-text">Nginx worker 进程数只有 1 个，帮我看看配置怎么调</div>
-                </div>
-
-                <!-- 交互式步骤行折叠卡片（用户可真实点击） -->
-                <div class="mock-fold" id="mock-fold-toggle" role="button" tabindex="0" title="点击展开/折叠执行记录">
-                  <div class="mock-fold-head">
-                    <svg class="fold-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
-                    <span>执行过程 · 3 步，3 条命令</span>
-                    <span class="fold-badge">点击展开查看详情</span>
-                  </div>
-                  <div class="mock-fold-body" id="mock-fold-content">
-                    <div class="mock-step">
-                      <span class="step-ic"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
-                      <span class="step-cmd">grep worker_processes /etc/nginx/nginx.conf</span>
-                      <span class="step-ret ok">退出码 0 · 0.1s</span>
-                    </div>
-                    <div class="mock-step">
-                      <span class="step-ic"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
-                      <span class="step-cmd">nproc</span>
-                      <span class="step-ret ok">退出码 0 · 8 核心</span>
-                    </div>
-                    <div class="mock-step">
-                      <span class="step-ic"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
-                      <span class="step-cmd">nginx -t</span>
-                      <span class="step-ret ok">syntax is ok</span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- AI 回答 -->
-                <div class="mock-bubble assistant">
-                  <div class="bubble-meta">
-                    <img src="assets/icon.svg" width="16" height="16" alt="">
-                    <span>Nebula AI · 1.2k 入 · 216 出</span>
-                  </div>
-                  <div class="bubble-text">
-                    <p>已读取宿主机核心数为 <strong>8 核</strong>。推荐修改为自适应并扩大连接池：</p>
-                    <pre><code>worker_processes auto;
-worker_connections 10240;</code></pre>
-                    <p class="bubble-foot">改完执行 <code>systemctl reload nginx</code> 平滑生效，无需中断业务。</p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 舞台容器 2: 自适应分屏与广播 -->
-      <div class="stage-panel" id="stage-panel-split">
-        <div class="stage-grid">
-          <div class="stage-info">
-            <span class="feature-tag">矩阵编排 · 极客效率</span>
-            <h3>一个窗口下，操纵整个服务器集群</h3>
-            <p>
-              告别频繁在多个窗口间切来切去。支持自由拖拽调宽、垂直与水平自适应分屏，单窗格一键最大化。
-            </p>
-            <div class="kbd-shortcuts">
-              <div class="kbd-card">
-                <kbd>⌘</kbd><kbd>D</kbd>
-                <span>快速右侧分屏</span>
-              </div>
-              <div class="kbd-card">
-                <kbd>⌘</kbd><kbd>⇧</kbd><kbd>↵</kbd>
-                <span>单窗格全屏聚焦</span>
-              </div>
-              <div class="kbd-card">
-                <kbd>⌥</kbd><kbd>⌘</kbd><kbd>B</kbd>
-                <span>呼出辅助工具栏</span>
-              </div>
-            </div>
-            <p class="feature-desc">
-              <strong>集群广播模式</strong>：一条高危升级命令，同时向 10 台边缘机器下发。可在窗格工具条随时单机加入或退出广播，杜绝误操作。
-            </p>
-          </div>
-          <div class="stage-display">
-            <div class="window-frame">
-              <div class="window-header">
-                <div class="traffic-lights"><span class="tl red"></span><span class="tl yellow"></span><span class="tl green"></span></div>
-                <div class="window-title">自适应左右分屏 · 同步回显</div>
-              </div>
-              <img src="assets/shot-split.png" width="1680" height="900" loading="lazy" alt="NebulaShell 左右双窗格分屏展示">
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 舞台容器 3: SFTP 传输中心 -->
-      <div class="stage-panel" id="stage-panel-sftp">
-        <div class="stage-grid">
-          <div class="stage-info">
-            <span class="feature-tag">文件与会话合一</span>
-            <h3>像本地文件夹一样操作远程主机</h3>
-            <p>
-              文件管理不再是一个孤立弹窗，而是作为标签窗格与终端并列协作。支持目录星标书签、八进制权限原地编辑、断点续传。
-            </p>
-            <ul class="feature-bullets">
-              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> 传输任务中心：精确显示速率、剩余时间与中断取消</li>
-              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> 本地文件直接拖拽扔进窗格即刻上传</li>
-              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> 腾讯云 CVM / 阿里云 ECS 实例自动扫网导入</li>
-            </ul>
-          </div>
-          <div class="stage-display">
-            <div class="window-frame">
-              <div class="window-header">
-                <div class="traffic-lights"><span class="tl red"></span><span class="tl yellow"></span><span class="tl green"></span></div>
-                <div class="window-title">SFTP 与终端上下并联管理</div>
-              </div>
-              <img src="assets/shot-sftp.png" width="1440" height="900" loading="lazy" alt="SFTP 窗格与终端结合截图">
-            </div>
-          </div>
-        </div>
-      </div>
-
-    </div>
-  </section>
-
-  <!-- 3. 便当盒功能矩阵 Bento Grid -->
-  <section class="section" id="bento">
-    <div class="wrap">
-      <div class="section-head text-center">
-        <p class="section-tag">FULL-STACK CAPABILITIES</p>
-        <h2>无死角的专业运维工具箱</h2>
-        <p class="section-lede">每个细节都经过深思熟虑，专为消灭终端日常操作摩擦而设计。</p>
-      </div>
-
-      <div class="bento-grid">
-
-        <!-- Bento 1: 免插件监控 (大卡) -->
-        <div class="bento-card bento-wide spotlight-card">
-          <div class="bento-content">
-            <div class="bento-icon">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
-            </div>
-            <h3>免插件环境指标监控</h3>
-            <p>
-              直接解析 Linux <code>/proc</code> 统计数据，服务端零 Agent 安装、零依赖。
-              底栏直观呈现 CPU 负载、物理内存、磁盘 IO、网络吞吐以及 Ping 链路延迟，支持悬停查看全量数值。
-            </p>
-            <div class="mini-metrics-board">
-              <div class="gauge-box">
-                <div class="gauge-title">CPU 负载</div>
-                <div class="gauge-val text-accent2">6.1%</div>
-                <div class="gauge-bar"><div class="gauge-fill" style="width: 6.1%;"></div></div>
-              </div>
-              <div class="gauge-box">
-                <div class="gauge-title">内存占用</div>
-                <div class="gauge-val">37.8%</div>
-                <div class="gauge-bar"><div class="gauge-fill" style="width: 37.8%;"></div></div>
-              </div>
-              <div class="gauge-box">
-                <div class="gauge-title">磁盘已用</div>
-                <div class="gauge-val">41.6%</div>
-                <div class="gauge-bar"><div class="gauge-fill" style="width: 41.6%;"></div></div>
-              </div>
-              <div class="gauge-box">
-                <div class="gauge-title">往返延迟</div>
-                <div class="gauge-val text-accent">24 ms</div>
-                <div class="gauge-bar"><div class="gauge-fill" style="width: 24%;"></div></div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Bento 2: 多级跳板链与端口转发 -->
-        <div class="bento-card spotlight-card">
-          <div class="bento-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m10 15 5-3-5-3v6Z"/></svg>
-          </div>
-          <h3>多级跳板链与端口隧道</h3>
-          <p>
-            支持本地（L）、远程（R）、动态 SOCKS5（D）三类转发；多级 ProxyJump 自动化 <code>direct-tcpip</code> 串联穿透内网。
-          </p>
-          <div class="tunnel-diagram">
-            <span class="node">本地 :8080</span>
-            <span class="arrow">→</span>
-            <span class="node">跳板机</span>
-            <span class="arrow">→</span>
-            <span class="node target">内网生产机 :80</span>
-          </div>
-        </div>
-
-        <!-- Bento 3: 会话纯文本日志 -->
-        <div class="bento-card spotlight-card">
-          <div class="bento-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-          </div>
-          <h3>结构化纯文本会话日志</h3>
-          <p>
-            默认记录已回显的干净文本，每行带有 <code>[hh:mm:ss]</code> 时间戳。断线自动暂停、重连续录同文件，可直接用 grep 检索。
-          </p>
-          <div class="mock-log-preview">
-            <code>[09:41:12] systemctl restart nginx</code>
-            <code>[09:41:13] [OK] Started nginx service.</code>
-          </div>
-        </div>
-
-        <!-- Bento 4: 全局命令面板 -->
-        <div class="bento-card spotlight-card">
-          <div class="bento-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </div>
-          <h3>全局命令面板 (⌘⇧P)</h3>
-          <p>
-            中文、英文别名、拼音首字母均可搜索。随时输入 <code>root@10.0.0.1:22</code> 快速直连，无需预存配置。
-          </p>
-          <div class="palette-preview">
-            <span class="palette-input">qp |</span>
-            <span class="palette-res">清屏 · Session Clear</span>
-          </div>
-        </div>
-
-        <!-- Bento 5: 云主机自动发现 -->
-        <div class="bento-card spotlight-card">
-          <div class="bento-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
-          </div>
-          <h3>云端资产一键同步</h3>
-          <p>
-            集成腾讯云 CVM / 轻量云，阿里云 ECS 官方鉴权。勾选即可批量导入，按厂商实例 ID 幂等去重。
-          </p>
-          <div class="cloud-tags">
-            <span class="cloud-tag">腾讯云 CVM</span>
-            <span class="cloud-tag">轻量应用服务器</span>
-            <span class="cloud-tag">阿里云 ECS</span>
-          </div>
-        </div>
-
-        <!-- Bento 6: 安全基石 -->
-        <div class="bento-card spotlight-card">
-          <div class="bento-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          </div>
-          <h3>凭据加密与指纹 TOFU</h3>
-          <p>
-            AES-256-GCM 算法保护私钥与密码，密钥由机器标识派生。首次连接记录指纹，指纹变更立即阻断连接。
-          </p>
-          <div class="security-badge">
-            <span>🛡️ 凭据本地保存，绝不上传云端</span>
-          </div>
-        </div>
-
-      </div>
-    </div>
-  </section>
-
-  <!-- 4. AI 深度能力专区 (AI Ops In-Depth) -->
-  <section class="section section-ai-deep" id="ai-deep">
-    <div class="wrap">
-      <div class="section-head text-center">
-        <p class="section-tag">BUILT FOR REAL-WORLD OPS</p>
-        <h2>不仅仅是对话框，而是常驻终端的现场排查工程师</h2>
-        <p class="section-lede">
-          普通 AI 工具脱离实际操作系统，需要反复手工搬运报错；NebulaShell 的 AI 智能体直接贯通终端 PTY 执行流，
-          看得见输出、下得去命令、守得住安全底线。
+        <h1 class="hero-title">
+          连上服务器<br>
+          <span class="title-grad">把排查与交付交给 AI</span>
+        </h1>
+        <p class="hero-desc">
+          专为高效运维打造的下一代原生终端工作台。内置独立连接池 AI 现场运维智能体、SSH / Windows RDP / macOS VNC 全协议矩阵、免插件实时监控与断点续传，告别臃肿电子壳。
         </p>
-      </div>
 
-      <div class="ai-deep-grid">
+        <div class="hero-actions">
+          <!-- 智能分体下载按钮组 -->
+          <div class="dl-split-group" id="dl-split-group">
+            <a class="btn-dl-main" id="hero-dl-btn" href="https://github.com/j9kkk/NebulaShell/releases/latest">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span id="hero-dl-label">下载客户端</span>
+            </a>
+            <span class="dl-split-divider" aria-hidden="true"></span>
+            <button class="btn-dl-toggle" id="hero-dl-toggle" type="button" aria-haspopup="true" aria-expanded="false" aria-label="展开选择其他平台与架构">
+              <svg class="dl-caret" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
 
-        <!-- 卡片 1: 原位感知与零拷贝上下文 -->
-        <div class="ai-deep-card spotlight-card">
-          <div class="ai-deep-head">
-            <div class="ai-deep-icon">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            </div>
-            <div>
-              <h3>原位上下文感知 · 告别手动搬运</h3>
-              <span class="ai-deep-sub">Zero-Copy In-situ Diagnostic</span>
+            <div class="dl-dropdown-panel" id="dl-dropdown-panel" role="menu">
+              <div class="dl-menu-header">
+                <span>全平台预编译包</span>
+                <span class="dl-ver-tag">v0.21.12 最新版</span>
+              </div>
+              <div class="dl-menu-list">
+                <a class="dl-menu-item" data-os="mac" data-arch="arm64" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_aarch64.dmg" role="menuitem">
+                  <div class="dl-item-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.61-.75 1.04-1.8 0.92-2.85-.9.04-2 .6-2.65 1.35-.58.66-1.08 1.73-.95 2.76.99.08 2.04-.51 2.68-1.26Z"/></svg>
+                  </div>
+                  <div class="dl-item-body">
+                    <div class="dl-item-title"><strong>macOS</strong><span class="sub-badge">Apple Silicon</span><span class="rec-badge">当前系统</span></div>
+                    <div class="dl-item-desc">.dmg 原生包 · 7.2 MB</div>
+                  </div>
+                </a>
+                <a class="dl-menu-item" data-os="mac" data-arch="x64" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_x64.dmg" role="menuitem">
+                  <div class="dl-item-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.61-.75 1.04-1.8 0.92-2.85-.9.04-2 .6-2.65 1.35-.58.66-1.08 1.73-.95 2.76.99.08 2.04-.51 2.68-1.26Z"/></svg>
+                  </div>
+                  <div class="dl-item-body">
+                    <div class="dl-item-title"><strong>macOS</strong><span class="sub-badge">Intel x64</span><span class="rec-badge">当前系统</span></div>
+                    <div class="dl-item-desc">.dmg 原生包 · 8.0 MB</div>
+                  </div>
+                </a>
+                <a class="dl-menu-item" data-os="win" data-arch="exe" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_x64-setup.exe" role="menuitem">
+                  <div class="dl-item-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M0 3.449L9.75 2.1v9.451H0m10.949-9.602L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.9-1.801"/></svg>
+                  </div>
+                  <div class="dl-item-body">
+                    <div class="dl-item-title"><strong>Windows</strong><span class="sub-badge">Setup.exe (64位)</span><span class="rec-badge">当前系统</span></div>
+                    <div class="dl-item-desc">Win 10 / 11 安装包 · 6.0 MB（旧 .msi 请先卸载）</div>
+                  </div>
+                </a>
+                <a class="dl-menu-item" data-os="linux" data-arch="appimage" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_amd64.AppImage" role="menuitem">
+                  <div class="dl-item-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 9 11 12 7 15"/><line x1="13" y1="15" x2="17" y2="15"/></svg>
+                  </div>
+                  <div class="dl-item-body">
+                    <div class="dl-item-title"><strong>Linux</strong><span class="sub-badge">AppImage</span><span class="rec-badge">当前系统</span></div>
+                    <div class="dl-item-desc">免安装单文件 · 82.4 MB（首次需 chmod +x）</div>
+                  </div>
+                </a>
+                <a class="dl-menu-item" data-os="linux" data-arch="deb" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_amd64.deb" role="menuitem">
+                  <div class="dl-item-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                  </div>
+                  <div class="dl-item-body">
+                    <div class="dl-item-title"><strong>Linux</strong><span class="sub-badge">.deb (Ubuntu/Debian)</span></div>
+                    <div class="dl-item-desc">系统安装包 · 8.3 MB</div>
+                  </div>
+                </a>
+                <a class="dl-menu-item" data-os="linux" data-arch="rpm" href="https://github.com/j9kkk/NebulaShell/releases/latest" target="_blank" rel="noopener" role="menuitem">
+                  <div class="dl-item-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                  </div>
+                  <div class="dl-item-body">
+                    <div class="dl-item-title"><strong>Linux</strong><span class="sub-badge">.rpm (Fedora/RHEL)</span></div>
+                    <div class="dl-item-desc">前往 Releases 下载 .rpm · 8.3 MB</div>
+                  </div>
+                </a>
+              </div>
+              <div class="dl-menu-footer">
+                <span class="tip-label">macOS 首次拦截：</span>
+                <button class="btn-copy-inline" data-copy="sudo xattr -rd com.apple.quarantine /Applications/NebulaShell.app" type="button">复制 quarantine 修复命令</button>
+              </div>
             </div>
           </div>
-          <p class="ai-deep-desc">
-            在终端里选中任意异常报错，选区上方立即浮出 <strong>🔍 解释</strong> 气泡；遇到疑难故障，终端右键直达 <strong>AI 诊断</strong>。
-            系统自动打包最后一条命令、退出码与 stderr 输出上下文，无需在终端与网页之间频繁切换复制粘贴。
-          </p>
-          <div class="ai-deep-pills">
-            <span class="deep-pill">选区悬浮 🔍 极速追问</span>
-            <span class="deep-pill">终端报错原位捕获</span>
-            <span class="deep-pill">密码与不可见输入零落盘</span>
-          </div>
+
+          <button class="btn-cinema" id="btn-open-cinema" type="button">
+            <span class="cinema-play-dot" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            </span>
+            <span>观看宣传片（有声）</span>
+          </button>
         </div>
 
-        <!-- 卡片 2: 三档执行解耦与高危防御 -->
-        <div class="ai-deep-card spotlight-card">
-          <div class="ai-deep-head">
-            <div class="ai-deep-icon">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            </div>
-            <div>
-              <h3>三档权限控制 · 守牢生产防线</h3>
-              <span class="ai-deep-sub">Three Execution Tiers & Safeguards</span>
-            </div>
-          </div>
-          <p class="ai-deep-desc">
-            执行权完全由你掌控：
-            <strong>手动逐条确认</strong>（默认审批每一条下发命令）、<strong>自动巡检执行</strong>（只读命令自动下发，修改与破坏类操作拦截）、
-            <strong>完全托管模式</strong>（自动化脚本交付）。遇到高危操作，系统主动模拟列出受影响进程 PID 与依赖包。
-          </p>
-          <div class="ai-deep-pills">
-            <span class="deep-pill">手动确认 · 逐条卡片把关</span>
-            <span class="deep-pill">自动巡检 · 高危拦截阻断</span>
-            <span class="deep-pill">完全托管 · 闭环自主交付</span>
-            <span class="deep-pill">会话主机范围 · 开关即连接</span>
-          </div>
-        </div>
-
-        <!-- 卡片 3: 三大主机链接拓扑 -->
-        <div class="ai-deep-card spotlight-card">
-          <div class="ai-deep-head">
-            <div class="ai-deep-icon">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-            </div>
-            <div>
-              <h3>三大主机目标模型 · 伴随或集群</h3>
-              <span class="ai-deep-sub">Chat / Follow / Multi-Target</span>
-            </div>
-          </div>
-          <p class="ai-deep-desc">
-            对话与目标主机架构解耦，灵活胜任三大场景：
-            <strong>纯对话 (Chat)</strong> 作为离线通用知识库；
-            <strong>伴随模式 (Follow)</strong> 跟随当前活动标签页，切到哪台主机上下文就绑定到哪台；
-            <strong>集群编排 (Multi-Target)</strong> 一次会话同时跨节点下发探测并比对环境差异。
-          </p>
-          <div class="ai-deep-pills">
-            <span class="deep-pill">伴随模式：随标签页无感切换</span>
-            <span class="deep-pill">集群编排：跨机联动比对</span>
-            <span class="deep-pill">纯对话：通用技术问答</span>
-          </div>
-        </div>
-
-        <!-- 卡片 4: 过程收口折叠与思考深度调节 -->
-        <div class="ai-deep-card spotlight-card">
-          <div class="ai-deep-head">
-            <div class="ai-deep-icon">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-            </div>
-            <div>
-              <h3>过程折叠收口 · ⌘T 思考强度调节</h3>
-              <span class="ai-deep-sub">Turn Folding & Reasoning Effort</span>
-            </div>
-          </div>
-          <p class="ai-deep-desc">
-            即使一轮排查执行了多步复杂命令，执行完毕后步骤行与命令回显<strong>自动折叠为一条极简摘要</strong>，
-            主视野只保留关键结论。配合 <strong>⌘T 快捷键</strong>，随时调节关闭/低/中/高思考强度，深度适配 Claude 3.7、o1/o3 及 DeepSeek 推理模型。
-          </p>
-          <div class="ai-deep-pills">
-            <span class="deep-pill">执行步骤卡片自动收口</span>
-            <span class="deep-pill">⌘T 调节推理深度 (Low~High)</span>
-            <span class="deep-pill">⌘N 多会话抽屉完全隔离</span>
-          </div>
-        </div>
-
-      </div>
-
-      <!-- 底部模型协议与安全底盘保障条 -->
-      <div class="ai-model-trust-bar">
-        <div class="trust-left">
-          <span class="trust-title">广泛的模型兼容生态</span>
-          <p class="trust-desc">
-            支持 <strong>OpenAI 兼容规范</strong> 与 <strong>Anthropic 官方协议</strong>，一键拉取候选模型列表。无论是官方 API 还是第三方中转（DeepSeek、Kimi、通义千问等），填入对应 Base URL 与 Key 即可开箱即用。
-          </p>
-        </div>
-        <div class="trust-right">
-          <div class="trust-badge">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <span>本地加密存储 · 0 平台中转</span>
-          </div>
-          <span class="trust-meta">API Key 与敏感凭据仅保存在本机密钥链中</span>
+        <div class="hero-metrics" aria-label="核心规格">
+          <div class="hm-item"><strong>7.2 MB</strong><span>macOS 原生包</span></div>
+          <div class="hm-item"><strong>0 Agent</strong><span>免插件监控</span></div>
+          <div class="hm-item"><strong>3 协议</strong><span>SSH · RDP · VNC</span></div>
+          <div class="hm-item"><strong>-73.5%</strong><span>ESM 分包瘦身</span></div>
         </div>
       </div>
 
+      <!-- 右侧：无硬框羽化空间视频舞台（外层 Scroll 视差 + 内层 Mouse 视差解耦） -->
+      <div class="hero-stage-outer" data-parallax-scroll data-depth="-0.22">
+        <div class="stage-ambilight" aria-hidden="true"></div>
+        <div class="hero-stage-inner" data-parallax-mouse data-tilt="2.4" data-shift="10">
+          <div class="video-feathered" id="hero-video-stage">
+            <img class="stage-poster" src="assets/promo-poster.png" width="1440" height="900" alt="NebulaShell AI Diff 预演与三档权限防线实机界面" fetchpriority="high">
+            <video id="hero-bg-video" class="stage-video" muted loop playsinline preload="none" aria-hidden="true"></video>
+            <div class="stage-top-veil" aria-hidden="true"></div>
+            <div class="stage-bottom-veil" aria-hidden="true"></div>
+            <div class="stage-hud-bar" aria-hidden="true">
+              <span class="hud-live"><i></i>NEBULASHELL WORKSPACE</span>
+              <button class="hud-play-mini" id="hud-open-cinema" type="button" tabindex="-1">▶ 有声全片</button>
+            </div>
+          </div>
+
+          <!-- 景深悬浮数据浮标（无厚重边框，仅顶缘光学高光） -->
+          <div class="depth-pin pin-diff" data-parallax-mouse data-shift="14">
+            <span class="pin-k">AI DIFF SAFEGUARD</span>
+            <span class="pin-v is-mint">SHA256 校验 · 一键 .bak 回滚</span>
+          </div>
+          <div class="depth-pin pin-engine" data-parallax-mouse data-shift="-12">
+            <span class="pin-k">RUST ASYNC CORE</span>
+            <span class="pin-v is-cyan">russh + SFTP AIMD 断点续传</span>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
+  <!-- 激光遥测主轴（Telemetry Spine）贯穿四大无界叙事篇章 -->
+  <div class="wrap spine-shell" id="telemetry-spine">
+    <div class="spine-rail" aria-hidden="true"><div class="spine-fill" id="spine-fill"></div></div>
+
+    <!-- 01 // AI 现场运维智能体 -->
+    <section class="chapter" id="ai-ops">
+      <span class="spine-node" aria-hidden="true"></span>
+      <div class="chapter-meta">01 // AI OPS AGENT</div>
+      <div class="chapter-head">
+        <h2>不是闲聊对话框，而是常驻终端的现场排查工程师</h2>
+        <p>独立无 PTY 轻量连接池（AiLink）与终端会话解耦；支持纯对话、伴随当前标签、跨集群多机协同与一键从主机开启 AI 新会话。</p>
+      </div>
+
+      <div class="editorial-split">
+        <div class="visual-stage" data-parallax-scroll data-depth="0.14">
+          <div class="optical-frame" data-parallax-mouse data-tilt="1.8" data-shift="8">
+            <img src="assets/promo-poster.png" width="1440" height="900" loading="lazy" alt="AI 远程改配置 Unified Diff 预演与权限审批">
+          </div>
+          <!-- 可交互执行模式与步骤收口体验（正交 2D 防发虚） -->
+          <div class="ai-console-strip">
+            <div class="mode-bar" role="group" aria-label="切换 AI 执行权限档位">
+              <button class="mode-chip active" data-mode="manual" type="button">手动逐条确认</button>
+              <button class="mode-chip" data-mode="auto" type="button">自动巡检执行</button>
+              <button class="mode-chip" data-mode="full" type="button">完全托管交付</button>
+            </div>
+            <p class="mode-desc" id="mode-desc-text"><strong>手动逐条确认</strong>：每条下发命令先弹确认卡，安全底线始终在你手里。</p>
+            <button class="trace-fold" id="mock-fold-toggle" type="button" aria-expanded="false">
+              <span class="trace-head">
+                <span class="trace-caret" aria-hidden="true">▸</span>
+                <span>执行过程 · 3 步探测 + Unified Diff 预演</span>
+                <span class="trace-badge" id="mock-fold-badge">展开记录</span>
+              </span>
+              <span class="trace-body" id="mock-fold-content">
+                <span class="trace-row"><code>grep worker_processes /etc/nginx/nginx.conf</code><em>0.1s</em></span>
+                <span class="trace-row"><code>nproc &amp;&amp; nginx -t</code><em>8 核 · OK</em></span>
+                <span class="trace-row is-ok"><code>edit /etc/nginx/nginx.conf (SHA256 ✓ · .bak)</code><em>可回滚</em></span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="feature-tracks">
+          <article class="track-item">
+            <h3>Unified Diff 预演 + SHA256 防写穿 + 一键回滚</h3>
+            <p>AI 修改远端配置前先展示标准 Diff 差异与受影响范围；落盘前做 SHA256 乐观并发校验并自动留存 <code>.bak</code> 备份，随时一键还原。</p>
+          </article>
+          <article class="track-item">
+            <h3>思考强度实时调节 <kbd>⌘⌥E</kbd> &amp; 过程自动收口</h3>
+            <p>支持 <kbd>⌘⌥E</kbd>（Windows/Linux 为 <kbd>Ctrl+Shift+Alt+E</kbd>）实时调节推理强度，执行完毕多步探测自动折叠为极简摘要，视野始终清爽。</p>
+          </article>
+          <article class="track-item">
+            <h3>多机作用域、<code>@主机:/路径</code> 与历史原地重发</h3>
+            <p>支持 <code>@主机:/路径</code> 二段补全、<code>/compact</code> 上下文压缩与容量环监测、历史用户提问原地编辑重发；兼容 OpenAI 与 Anthropic 双协议，API Key 仅本地加密留存。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 // 全协议连接与分屏矩阵 -->
+    <section class="chapter" id="matrix">
+      <span class="spine-node is-indigo" aria-hidden="true"></span>
+      <div class="chapter-meta is-indigo">02 // MULTI-PROTOCOL MATRIX</div>
+      <div class="chapter-head">
+        <h2>一个原生工作台，统一驾驭 SSH、Windows RDP 与 macOS VNC</h2>
+        <p>终端、远程桌面与 SFTP 文件窗格在同一标签页自由分屏混排；GPU 合成层导轨拖拽零卡顿，多主机集群命令一键广播。</p>
+      </div>
+
+      <div class="proto-ribbon" aria-label="支持协议">
+        <span class="proto-pill"><img src="assets/proto-ssh.svg" width="18" height="18" alt="">SSH / 多级 ProxyJump / L·R·D 端口转发</span>
+        <span class="proto-pill"><img src="assets/proto-rdp.svg" width="18" height="18" alt="">Windows RDP 远程桌面</span>
+        <span class="proto-pill"><img src="assets/proto-vnc.svg" width="18" height="18" alt="">macOS ARD / VNC over SSH 强加密</span>
+      </div>
+
+      <div class="editorial-split is-reverse">
+        <div class="feature-tracks is-indigo">
+          <article class="track-item">
+            <h3>自适应分屏矩阵与集群广播</h3>
+            <p><kbd>⌘D</kbd> 按窗口尺寸自动拆分、单窗格 <kbd>⌘⇧↵</kbd> 全屏聚焦；广播模式将一条命令同步下发多台机器，窗格内可随时单机加入或退出。</p>
+          </article>
+          <article class="track-item">
+            <h3>零成本迁入现有主机资产</h3>
+            <p>一键无损导入 <code>~/.ssh/config</code>（完整解析 <code>Include</code>、通配符与跨文件跳板）与 Xshell <code>.xsh</code> 会话，同时内置腾讯云 CVM/轻量云与阿里云 ECS 实例自动同步。</p>
+          </article>
+          <article class="track-item">
+            <h3>Ghost Text 补全与参数化常用命令</h3>
+            <p>终端行内灰字实时回填历史命令，配合 <code>{{变量:默认值}}</code> 参数化模板与多主机并行批量执行，高频操作触手可及。</p>
+          </article>
+        </div>
+
+        <div class="parallax-collage" data-parallax-scroll data-depth="-0.16">
+          <div class="collage-back optical-frame" data-parallax-mouse data-shift="-8">
+            <img src="assets/scene-desktop.png" width="1440" height="900" loading="lazy" alt="Windows RDP 与 macOS VNC 远程桌面窗格">
+          </div>
+          <div class="collage-front optical-frame" data-parallax-mouse data-tilt="2" data-shift="14">
+            <img src="assets/scene-split.png" width="1440" height="900" loading="lazy" alt="自适应分屏与集群命令同步广播回显">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 // 免插件 L1/L2 实时监控 -->
+    <section class="chapter" id="telemetry">
+      <span class="spine-node is-mint" aria-hidden="true"></span>
+      <div class="chapter-meta is-mint">03 // ZERO-AGENT TELEMETRY</div>
+      <div class="chapter-head">
+        <h2>服务端零插件，从多机总览到端口容器一览无余</h2>
+        <p>直读系统原语采集指标，服务端零 Agent 侵入；支持焦点分级调频、异常优先排序与高延迟弹性重试。</p>
+      </div>
+
+      <div class="telemetry-stream" data-parallax-scroll data-depth="0.12">
+        <div class="ts-col">
+          <span class="ts-k">L1/L2 ADAPTIVE CHARTS</span>
+          <svg class="ts-spark" viewBox="0 0 220 56" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34"/>
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <path d="M4 42 C 34 38, 52 18, 86 26 C 120 34, 146 12, 178 18 C 198 22, 208 11, 214 14 L 214 54 L 4 54 Z" fill="url(#sparkGrad)"/>
+            <path d="M4 42 C 34 38, 52 18, 86 26 C 120 34, 146 12, 178 18 C 198 22, 208 11, 214 14" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="214" cy="14" r="2.2" fill="#38bdf8"/>
+          </svg>
+          <h3>60s 冷启动曲线 · 联动准星 · 框选缩放</h3>
+          <p>L1 多机卡片跨主机同步悬停时间准星，L2 详情图支持纵轴刻度与鼠标拖拽框选局部放大。</p>
+        </div>
+
+        <div class="ts-col">
+          <span class="ts-k">ROOT DISK DONUT</span>
+          <div class="ts-donut-wrap">
+            <svg class="ts-donut" viewBox="0 0 52 52" aria-hidden="true">
+              <circle cx="26" cy="26" r="19" fill="none" stroke="rgba(148,163,184,0.14)" stroke-width="7"/>
+              <circle cx="26" cy="26" r="19" fill="none" stroke="#38bdf8" stroke-width="7" stroke-dasharray="54 120"/>
+              <circle cx="26" cy="26" r="19" fill="none" stroke="#818cf8" stroke-width="7" stroke-dasharray="32 120" stroke-dashoffset="-56"/>
+              <circle cx="26" cy="26" r="19" fill="none" stroke="#34d399" stroke-width="7" stroke-dasharray="22 120" stroke-dashoffset="-90"/>
+            </svg>
+            <div class="ts-donut-leg">
+              <div><b>/var</b><span>46%</span></div>
+              <div><b>/usr</b><span>27%</span></div>
+              <div><b>/home</b><span>18%</span></div>
+            </div>
+          </div>
+          <h3>根分区目录环形图</h3>
+          <p>零 I/O 剔除子挂载点，分目录隔离超时并保留已扫结果，大目录繁忙不再整卡失败。</p>
+        </div>
+
+        <div class="ts-col">
+          <span class="ts-k">LISTENING PORTS · DOCKER</span>
+          <div class="ts-ports" aria-hidden="true">
+            <div><span class="tp-p">TCP</span><b>80</b><em>nginx-gateway</em><small>0.0.0.0</small></div>
+            <div><span class="tp-p">TCP</span><b>443</b><em>nginx-gateway</em><small>0.0.0.0</small></div>
+            <div><span class="tp-p">TCP</span><b>6000</b><em>relay-worker →8080</em><small>::</small></div>
+          </div>
+          <h3>监听端口与 Docker 容器识别</h3>
+          <p>自动关联 Docker / Podman 容器名与端口映射，双栈合并、按容器或镜像秒搜，一键复制地址。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 // 传输、编辑、安全与全平台下载 -->
+    <section class="chapter" id="download">
+      <span class="spine-node" aria-hidden="true"></span>
+      <div class="chapter-meta">04 // ENGINE, TRANSFER &amp; DOWNLOAD</div>
+      <div class="chapter-head">
+        <h2>大文件断点续传、在线编辑与全平台轻量分发</h2>
+        <p>面向生产环境的工程底座：每个环节都有并发边界、原子落盘与加密保护。</p>
+      </div>
+
+      <div class="editorial-split">
+        <div class="parallax-collage compact" data-parallax-scroll data-depth="0.12">
+          <div class="collage-back optical-frame" data-parallax-mouse data-shift="-6">
+            <img src="assets/scene-sftp.png" width="1440" height="900" loading="lazy" alt="SFTP 文件分屏与跨主机传输">
+          </div>
+          <div class="collage-front optical-frame" data-parallax-mouse data-tilt="1.8" data-shift="12">
+            <img src="assets/scene-editor.png" width="1440" height="900" loading="lazy" alt="CodeMirror 按需分包远程编辑器">
+          </div>
+        </div>
+
+        <div class="cap-columns">
+          <div class="cap-row">
+            <strong>AIMD 断点续传与远程编辑器</strong>
+            <p>大文件专用 SFTP 通道 + <code>tailSha256</code> 双向校验断点续传；内置 CodeMirror 远程编辑器，14 种语法包按需动态懒加载，保存优先原子替换。</p>
+          </div>
+          <div class="cap-row">
+            <strong><code>.cast</code> 录屏回放与双主题解耦</strong>
+            <p>支持 asciinema <code>.cast</code> 会话录制、倍速时间轴回放与纯文本 grep 日志；星云暗 / 日蚀亮应用外观与 9 套终端配色方案独立解耦，兼容 iTerm2/Kitty 主题导入。</p>
+          </div>
+          <div class="cap-row">
+            <strong>本地加密基石与双层验签更新</strong>
+            <p>AES-256-GCM 凭据加密（密钥由机器标识派生）、主机指纹 TOFU 防中间人、应用内自动更新采用 minisign 密码学双层验签，凭据绝不上传云端。</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 开放式全平台下载矩阵 -->
+      <div class="download-matrix">
+        <div class="dm-head">
+          <div>
+            <h3>下载 NebulaShell <span class="dm-ver">v0.21.12</span></h3>
+            <p>所有预编译包均由 GitHub Actions 自动构建并发布于官方 Releases。</p>
+          </div>
+          <a class="dm-all-link" href="https://github.com/j9kkk/NebulaShell/releases/latest" target="_blank" rel="noopener">查看全部 Release 资产与更新日志 →</a>
+        </div>
+
+        <div class="dm-grid">
+          <a class="dm-item" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_aarch64.dmg">
+            <span class="dm-os">macOS · Apple Silicon</span>
+            <strong>7.2 MB</strong>
+            <span class="dm-file">NebulaShell_0.21.12_aarch64.dmg</span>
+          </a>
+          <a class="dm-item" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_x64.dmg">
+            <span class="dm-os">macOS · Intel x64</span>
+            <strong>8.0 MB</strong>
+            <span class="dm-file">NebulaShell_0.21.12_x64.dmg</span>
+          </a>
+          <a class="dm-item" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_x64-setup.exe">
+            <span class="dm-os">Windows · 64 位 Setup</span>
+            <strong>6.0 MB</strong>
+            <span class="dm-file">NebulaShell_0.21.12_x64-setup.exe</span>
+          </a>
+          <a class="dm-item" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_amd64.AppImage">
+            <span class="dm-os">Linux · AppImage</span>
+            <strong>82.4 MB</strong>
+            <span class="dm-file">NebulaShell_0.21.12_amd64.AppImage</span>
+          </a>
+          <a class="dm-item" href="https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_amd64.deb">
+            <span class="dm-os">Linux · .deb</span>
+            <strong>8.3 MB</strong>
+            <span class="dm-file">NebulaShell_0.21.12_amd64.deb</span>
+          </a>
+          <a class="dm-item" href="https://github.com/j9kkk/NebulaShell/releases/latest" target="_blank" rel="noopener">
+            <span class="dm-os">Linux · .rpm (Fedora/RHEL)</span>
+            <strong>8.3 MB</strong>
+            <span class="dm-file">前往 Releases 下载 .rpm</span>
+          </a>
+        </div>
+
+        <div class="dm-notes">
+          <div class="dm-note">
+            <span>macOS 首次打开若提示已损坏：</span>
+            <code>sudo xattr -rd com.apple.quarantine /Applications/NebulaShell.app</code>
+            <button class="btn-copy-inline" data-copy="sudo xattr -rd com.apple.quarantine /Applications/NebulaShell.app" type="button">复制</button>
+          </div>
+          <div class="dm-note">
+            <span>Windows 旧版 <code>.msi</code> 已停发，升级前请先卸载旧版再安装 <code>Setup.exe</code>；Linux AppImage 需先执行 <code>chmod +x</code>。</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
 </main>
 
-<!-- 页脚 -->
+<!-- 影院级有声宣传片弹窗（按需加载播放，打开自动暂停背景视频） -->
+<dialog class="cinema-dialog" id="cinema-dialog" aria-label="NebulaShell 产品宣传片">
+  <div class="cinema-frame">
+    <div class="cinema-bar">
+      <div class="cinema-title">
+        <img src="assets/icon.svg" width="18" height="18" alt="">
+        <span>NebulaShell 产品宣传片</span>
+      </div>
+      <button class="cinema-close" id="cinema-close" type="button" aria-label="关闭宣传片">✕</button>
+    </div>
+    <video id="cinema-video" class="cinema-player" controls playsinline preload="none" poster="assets/promo-poster.png"></video>
+  </div>
+</dialog>
+
+<!-- 复制成功轻提示 -->
+<div class="site-toast" id="site-toast" role="status" aria-live="polite"></div>
+
 <footer class="footer">
   <div class="wrap footer-inner">
-    <div class="footer-left">
-      <div class="footer-brand">
-        <img src="assets/icon.svg" width="22" height="22" alt="">
-        <span>NebulaShell 星云终端</span>
-      </div>
-      <p class="footer-desc">基于 Tauri 2 + Rust 构建的下一代跨平台 SSH 终端运维工具。</p>
+    <div class="footer-brand">
+      <img src="assets/icon.svg" width="22" height="22" alt="">
+      <span>NebulaShell 星云终端</span>
+      <span class="footer-ver">v0.21.12</span>
     </div>
     <div class="footer-links">
-      <div class="link-col">
-        <h4>项目</h4>
-        <a href="https://github.com/j9kkk/NebulaShell" target="_blank" rel="noopener">GitHub 仓库</a>
-        <a href="https://github.com/j9kkk/NebulaShell/releases" target="_blank" rel="noopener">版本发布 (Releases)</a>
-        <a href="https://github.com/j9kkk/NebulaShell/blob/main/LICENSE" target="_blank" rel="noopener">开源协议 (MIT)</a>
-      </div>
-      <div class="link-col">
-        <h4>快速导航</h4>
-        <a href="#stage">场景交互</a>
-        <a href="#ai-deep">AI 核心特长</a>
-        <a href="#bento">功能矩阵</a>
-        <a href="#top">回到顶部</a>
-      </div>
+      <a href="https://github.com/j9kkk/NebulaShell" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/j9kkk/NebulaShell/releases" target="_blank" rel="noopener">Releases</a>
+      <a href="https://github.com/j9kkk/NebulaShell/blob/main/CHANGELOG.md" target="_blank" rel="noopener">更新日志</a>
+      <a href="https://github.com/j9kkk/NebulaShell/blob/main/LICENSE" target="_blank" rel="noopener">MIT 协议</a>
     </div>
   </div>
   <div class="wrap footer-bottom">
-    <p>© 2026 NebulaShell Contributors. Open-source under MIT License.</p>
+    <p>© 2026–2027 NebulaShell Contributors. Built with Tauri 2 + Rust.</p>
   </div>
 </footer>
 

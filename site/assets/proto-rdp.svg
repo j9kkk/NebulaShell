@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="prdp-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0f3460"/>
+      <stop offset="0.55" stop-color="#0b2547"/>
+      <stop offset="1" stop-color="#071830"/>
+    </linearGradient>
+    <radialGradient id="prdp-aura" cx="0.28" cy="0.22" r="0.72">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.34"/>
+      <stop offset="0.6" stop-color="#0284c7" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#0284c7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="prdp-rim" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7dd3fc" stop-opacity="0.65"/>
+      <stop offset="0.5" stop-color="#38bdf8" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#2563eb" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="prdp-p1" x1="14" y1="14" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7dd3fc"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="prdp-p2" x1="34" y1="14" x2="50" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="prdp-p3" x1="14" y1="34" x2="30" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="prdp-p4" x1="34" y1="34" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#0284c7"/>
+    </linearGradient>
+    <filter id="prdp-shadow" x="-18%" y="-18%" width="136%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#020b18" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#prdp-bg)"/>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#prdp-aura)"/>
+  <g filter="url(#prdp-shadow)">
+    <rect x="14.5" y="14.5" width="16" height="16" rx="3.2" fill="url(#prdp-p1)"/>
+    <rect x="33.5" y="14.5" width="16" height="16" rx="3.2" fill="url(#prdp-p2)"/>
+    <rect x="14.5" y="33.5" width="16" height="16" rx="3.2" fill="url(#prdp-p3)"/>
+    <rect x="33.5" y="33.5" width="16" height="16" rx="3.2" fill="url(#prdp-p4)"/>
+    <path d="M17.5 15.25H27.5" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M36.5 15.25H46.5" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M17.5 34.25H27.5" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M36.5 34.25H46.5" stroke="#ffffff" stroke-opacity="0.4" stroke-width="1.1" stroke-linecap="round"/>
+  </g>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" stroke="url(#prdp-rim)" stroke-width="1.5"/>
+</svg>
