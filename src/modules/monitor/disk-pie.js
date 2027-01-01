@@ -88,9 +88,15 @@ export function buildDiskPieSlices(data, { topN = 5 } = {}) {
       kind: 'other',
     });
   }
+  const timedOutDirs = Array.isArray(data.timedOutDirs)
+    ? data.timedOutDirs.filter((d) => typeof d === 'string' && d.trim())
+    : [];
+  const hasTimedOutDirs = timedOutDirs.length > 0;
   if (unmeasured > 0) {
     slices.push({
-      label: data.os === 'darwin' ? '系统宗卷/快照与未读' : '系统预留/无权限',
+      label: hasTimedOutDirs
+        ? '未扫完/系统预留'
+        : (data.os === 'darwin' ? '系统宗卷/快照与未读' : '系统预留/无权限'),
       bytes: unmeasured,
       arcWeight: unmeasured,
       colorVar: OTHER_TOKEN,
@@ -102,7 +108,7 @@ export function buildDiskPieSlices(data, { topN = 5 } = {}) {
     s.pctOfUsed = (s.arcWeight / denom) * 100;
     s.pctOfTotal = totalBytes > 0 ? (s.bytes / totalBytes) * 100 : null;
   }
-  return { denom, totalBytes, slices, scannedExceedsUsed, missingUsedBytes: false };
+  return { denom, totalBytes, slices, scannedExceedsUsed, timedOutDirs, missingUsedBytes: false };
 }
 
 /// 计算 SVG `<circle>` stroke-dasharray / stroke-dashoffset 弧段几何：
@@ -270,7 +276,7 @@ function renderDiskPieDom(hostKey) {
     return;
   }
 
-  const { denom, totalBytes, slices, scannedExceedsUsed, missingUsedBytes } = buildDiskPieSlices(data);
+  const { denom, totalBytes, slices, scannedExceedsUsed, timedOutDirs = [], missingUsedBytes } = buildDiskPieSlices(data);
   if (missingUsedBytes) {
     invalidateDiskRenderSig(box);
     box.innerHTML = `<div class="rp-mon-disk-state is-warn"><span>无法获取根分区已用容量，请重试</span><button type="button" class="rp-mon-inline-btn" data-mon="refresh-disk">重试</button></div>`;
@@ -278,10 +284,13 @@ function renderDiskPieDom(hostKey) {
   }
   const arcs = computeDonutGeometry(slices, { radius: 36 });
   const timeStr = data?.cachedAt ? fmtTimeHM(data.cachedAt) : '';
+  const timedOutText = timedOutDirs.length
+    ? `未扫完: ${timedOutDirs.slice(0, 3).join(', ')}${timedOutDirs.length > 3 ? ` 等 ${timedOutDirs.length} 项` : ''}（点刷新重扫）`
+    : '';
   const defaultDetail = [
-    '按已用空间占比',
+    timedOutText || '按已用空间占比',
     scannedExceedsUsed ? '含稀疏/硬链归一化' : '',
-    data?.partial ? '部分目录无权限' : '',
+    !timedOutText && data?.partial ? '部分目录无权限' : '',
     timeStr ? `更新 ${timeStr}` : '',
   ].filter(Boolean).join(' · ');
 
@@ -291,7 +300,7 @@ function renderDiskPieDom(hostKey) {
   st.defaultDetail = defaultDetail;
 
   const refreshErr = st.status === 'error' ? (st.error || '刷新失败') : '';
-  const sig = `${hostKey}|${st.connKey}|${totalBytes}|${denom}|${data?.cachedAt || 0}|${refreshErr}|${defaultDetail}|${slices.map((s) => `${s.label}:${s.bytes}`).join(',')}`;
+  const sig = `${hostKey}|${st.connKey}|${totalBytes}|${denom}|${data?.cachedAt || 0}|${timedOutDirs.join(',')}|${refreshErr}|${defaultDetail}|${slices.map((s) => `${s.label}:${s.bytes}`).join(',')}`;
   if (box.dataset?.renderSig === sig && box.innerHTML) return;
   if (box.dataset) box.dataset.renderSig = sig;
 
@@ -445,7 +454,11 @@ export function syncDiskPieForHost(host, { force = false } = {}) {
         st.autoRetryCount = 0;
         st.retryableIncomplete = false;
         st.retryWithForce = false;
-        const naturalExpire = effectiveCachedAt + DISK_FRONTEND_TTL_MS;
+        const rawTtl = Number(res?.ttlMs);
+        const effectiveTtl = Number.isFinite(rawTtl) && rawTtl > 0
+          ? Math.max(DISK_ERROR_BACKOFF_MS, Math.min(DISK_FRONTEND_TTL_MS, rawTtl))
+          : DISK_FRONTEND_TTL_MS;
+        const naturalExpire = effectiveCachedAt + effectiveTtl;
         st.nextRevalidateAt = naturalExpire <= doneNow
           ? doneNow + DISK_ERROR_BACKOFF_MS
           : naturalExpire;

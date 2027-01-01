@@ -291,8 +291,8 @@
 }
 .mon-mini-chart-wrap[data-hover="true"] .mon-mini-crosshair { opacity: 1; }
 .mon-mini-hdot {
-  position: absolute; width: 6px; height: 6px;
-  border: 1.5px solid var(--bg2); border-radius: var(--radius-pill);
+  position: absolute; width: 5px; height: 5px;
+  border: 1px solid var(--bg2); border-radius: var(--radius-pill);
   transform: translate(-50%, -50%);
   opacity: 0; pointer-events: none; z-index: var(--z-indicator);
 }

@@ -81,8 +81,8 @@ function miniWaveCard(h, metricKey, labelText, valHtml, liveText, now, eff) {
           <g data-mon-slot="rail">${l1RailSvg(primary, W, H)}</g>
           <path data-mon-slot="area" fill="url(#${gradId})" d="${primary.dArea}" />
           <path data-mon-slot="line" class="mon-mini-line ${cls}" d="${primary.dLine}" />
-          ${endPt(primary, 2, cls, 'end')}
-          ${secondary ? `<path data-mon-slot="tx-line" class="mon-mini-line is-tx" d="${secondary.dLine}" />${endPt(secondary, 1.8, 'is-tx', 'tx-end')}` : ''}
+          ${endPt(primary, 1.4, cls, 'end')}
+          ${secondary ? `<path data-mon-slot="tx-line" class="mon-mini-line is-tx" d="${secondary.dLine}" />${endPt(secondary, 1.25, 'is-tx', 'tx-end')}` : ''}
         </svg>
         <div class="mon-mini-crosshair" aria-hidden="true"></div>
         <span class="mon-mini-hdot ${cls}" data-role="hdot-main" data-visible="false" aria-hidden="true"></span>

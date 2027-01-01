@@ -251,6 +251,24 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rp-mon-port-proc.is-missing { color: var(--muted); }
+.rp-mon-port-proc.is-container {
+  display: inline-flex; align-items: center; gap: 4px;
+  overflow: hidden;
+}
+.rp-mon-port-ct-badge {
+  flex: none; width: 13px; height: 13px; border-radius: var(--radius-xs);
+  display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--accent2) 18%, transparent);
+  color: var(--accent2);
+  font-size: var(--fs-2xs); font-weight: 700; line-height: 1;
+}
+.rp-mon-port-ct-name {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-weight: 600;
+}
+.rp-mon-port-ct-map {
+  flex: none; color: var(--muted); font-size: var(--fs-2xs); white-space: nowrap;
+}
 .rp-mon-port-addr {
   flex: none; max-width: 96px; text-align: right;
   font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--muted);

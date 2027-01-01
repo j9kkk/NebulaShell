@@ -1075,7 +1075,7 @@ __NB_DONE__";
 
     // P1 #6: 原生 timeout 分支必须探测并启用 `-k 1`（TERM 后 1s 升级 KILL），不支持时回退看门狗
     assert!(DISK_USAGE_PROBE.contains("timeout -k 1 1 true"));
-    assert!(DISK_USAGE_PROBE.contains("timeout -k 1 12 du"));
+    assert!(DISK_USAGE_PROBE.contains("timeout -k 1 \"$SEC\" du"));
     assert!(!DISK_USAGE_PROBE.contains("timeout 12 du"));
 
     // P1 #7: 未知或缺失 /proc/net 字节序必须判 incomplete（绝不静默按小端解码破坏大端地址）
@@ -1341,4 +1341,303 @@ __NB_DONE__";
     );
     assert_eq!(partial_linux["supported"], json!(true));
     assert_eq!(partial_linux["incomplete"], json!(true));
+}
+
+#[test]
+fn issue1_disk_probe_mountinfo_isolation_partial_timeout_and_dynamic_ttl() {
+    use crate::monitor::{parse_disk_usage, DISK_USAGE_PROBE};
+    use serde_json::json;
+
+    // 1) 探针必须弃用 ionice -c 3、使用 mountinfo 剔除子挂载点、包含隐藏目录枚举与闭合 fd 看门狗；
+    //    且纯字符串过滤（$MNTS/伪目录/PASS）与不跟随软链的 [ -L "$d" ] 必须早于 [ -d "$d" ] 防止假死挂载点阻塞 stat()
+    assert!(!DISK_USAGE_PROBE.contains("ionice -c 3"));
+    assert!(DISK_USAGE_PROBE.contains("ionice -c 2 -n 7"));
+    assert!(DISK_USAGE_PROBE.contains("/proc/self/mountinfo"));
+    assert!(DISK_USAGE_PROBE.contains(".[!.]*"));
+    assert!(DISK_USAGE_PROBE.contains("mnt|media|Users|Library|Applications|Volumes"));
+    assert!(DISK_USAGE_PROBE.contains("__NB_DU_TIMEOUT_DIR__="));
+    assert!(DISK_USAGE_PROBE.contains("</dev/null >/dev/null 2>&1"));
+    let pos_mnts = DISK_USAGE_PROBE
+        .find("case \"${NL}${MNTS}${NL}\"")
+        .expect("MNTS filter present");
+    let pos_link = DISK_USAGE_PROBE
+        .find("[ -L \"$d\" ] && continue;")
+        .expect("-L check present");
+    let pos_dir = DISK_USAGE_PROBE
+        .find("[ -d \"$d\" ] || continue;")
+        .expect("-d check present");
+    assert!(
+        pos_mnts < pos_link && pos_link < pos_dir,
+        "必须先完成 $MNTS 字符串过滤、再 lstat(-L) 跳软链、最后才 stat(-d)"
+    );
+
+    // 1b) Linux 实机执行 scan_root_dirs（依赖宿主机 /proc/self/mountinfo 或 /proc/mounts，故仅在 Linux 运行）：
+    //     验证隐藏 .snapshots 被扫、软链与慢目录后置、$MNTS 子挂载点零遍历
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("nb-disk-scan-linux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("etc")).unwrap();
+        std::fs::create_dir_all(tmp.join(".snapshots")).unwrap();
+        std::fs::create_dir_all(tmp.join("var")).unwrap();
+        std::fs::create_dir_all(tmp.join("nas")).unwrap();
+        std::fs::write(tmp.join("etc/a"), vec![0u8; 4096]).unwrap();
+        std::fs::write(tmp.join(".snapshots/b"), vec![0u8; 4096]).unwrap();
+        std::fs::write(tmp.join("var/c"), vec![0u8; 4096]).unwrap();
+        std::fs::write(tmp.join("nas/d"), vec![0u8; 4096]).unwrap();
+        symlink(tmp.join("var"), tmp.join("bin_link")).unwrap();
+
+        let defs_end = DISK_USAGE_PROBE
+            .find("OS=$(uname -s")
+            .expect("probe helper defs");
+        let helper_defs = &DISK_USAGE_PROBE[..defs_end];
+        let tmp_str = tmp.to_string_lossy();
+        let script = format!(
+            "{helper_defs}\nDU_OPT='-s'; PFX='';\n\
+             awk() {{ printf '%s\\n' \"{tmp_str}/nas\"; }}\n\
+             run_du_dir() {{ printf '4\\t%s\\n' \"$2\"; return 0; }}\n\
+             scan_root_dirs \"{tmp_str}\" \"linux\"\n"
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("run sh scan test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let scanned: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| {
+                l.split_once('\t')
+                    .map(|(_, p)| p.rsplit('/').next().unwrap_or(p))
+            })
+            .collect();
+        assert!(scanned.contains(&"etc"), "常规快目录须被扫描: {stdout}");
+        assert!(
+            scanned.contains(&".snapshots"),
+            "隐藏目录须被扫描: {stdout}"
+        );
+        assert!(scanned.contains(&"var"), "慢目录须被扫描: {stdout}");
+        assert!(
+            !scanned.contains(&"nas"),
+            "MNTS 子挂载点绝不得被扫描: {stdout}"
+        );
+        assert!(
+            !scanned.contains(&"bin_link"),
+            "顶级软链绝不得被扫描: {stdout}"
+        );
+        let idx_etc = scanned.iter().position(|&x| x == "etc").unwrap();
+        let idx_var = scanned.iter().position(|&x| x == "var").unwrap();
+        assert!(
+            idx_etc < idx_var,
+            "快目录 etc 必须在慢目录 var 之前扫描: {scanned:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // 1c) 跨 Unix（含 macOS）实机执行 scan_root_dirs darwin 分支：通过 stat() 桩验证不同设备号子挂载点与软链跳过
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("nb-disk-scan-darwin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("etc")).unwrap();
+        std::fs::create_dir_all(tmp.join(".snapshots")).unwrap();
+        std::fs::create_dir_all(tmp.join("Users")).unwrap();
+        std::fs::create_dir_all(tmp.join("ext_vol")).unwrap();
+        symlink(tmp.join("Users"), tmp.join("user_link")).unwrap();
+
+        let defs_end = DISK_USAGE_PROBE
+            .find("OS=$(uname -s")
+            .expect("probe helper defs");
+        let helper_defs = &DISK_USAGE_PROBE[..defs_end];
+        let tmp_str = tmp.to_string_lossy();
+        let script = format!(
+            "{helper_defs}\nDU_OPT='-s'; PFX='';\n\
+             stat() {{ if [ \"$3\" = \"{tmp_str}/ext_vol\" ]; then echo 999; else echo 100; fi; }}\n\
+             run_du_dir() {{ printf '4\\t%s\\n' \"$2\"; return 0; }}\n\
+             scan_root_dirs \"{tmp_str}\" \"darwin\"\n"
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("run sh darwin scan test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let scanned: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| {
+                l.split_once('\t')
+                    .map(|(_, p)| p.rsplit('/').next().unwrap_or(p))
+            })
+            .collect();
+        assert!(scanned.contains(&"etc"), "darwin 快目录须被扫描: {stdout}");
+        assert!(
+            scanned.contains(&".snapshots"),
+            "darwin 隐藏目录须被扫描: {stdout}"
+        );
+        assert!(
+            scanned.contains(&"Users"),
+            "darwin 慢目录须被扫描: {stdout}"
+        );
+        assert!(
+            !scanned.contains(&"ext_vol"),
+            "darwin 异设备子挂载点绝不得被扫描: {stdout}"
+        );
+        assert!(
+            !scanned.contains(&"user_link"),
+            "darwin 顶级软链绝不得被扫描: {stdout}"
+        );
+        let idx_etc = scanned.iter().position(|&x| x == "etc").unwrap();
+        let idx_users = scanned.iter().position(|&x| x == "Users").unwrap();
+        assert!(
+            idx_etc < idx_users,
+            "快目录 etc 必须在慢目录 Users 之前扫描: {scanned:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // 2) 单目录超时（/var）时保留其余已扫目录（含隐藏 /.snapshots），返回 timedOut=false、ttlMs=60000
+    let partial_timeout = "\
+__NB_DISK_OS__=linux
+__NB_DISK_MOUNT__=/
+__NB_DISK_UID__=0
+__NB_DISK_DF__
+/dev/vda1 104857600 62914560 41943040 60% /
+__NB_DISK_DU__
+10485760\t/usr
+5242880\t/home
+2097152\t/.snapshots
+__NB_DU_TIMEOUT_DIR__=/var
+__NB_DU_RC__=0
+__NB_DONE__";
+    let r = parse_disk_usage(partial_timeout);
+    assert_eq!(r["supported"], json!(true));
+    assert_eq!(r["timedOut"], json!(false));
+    assert_eq!(r["partial"], json!(true));
+    assert_eq!(r["ttlMs"], json!(60_000));
+    assert_eq!(r["timedOutDirs"], json!(["/var"]));
+    let paths: Vec<&str> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["/usr", "/home", "/.snapshots"]);
+
+    // 3) 完整成功返回 ttlMs=300000 且 timedOutDirs 为空
+    let full_ok = "\
+__NB_DISK_OS__=linux
+__NB_DISK_MOUNT__=/
+__NB_DISK_UID__=0
+__NB_DISK_DF__
+/dev/vda1 104857600 20971520 83886080 20% /
+__NB_DISK_DU__
+10485760\t/usr
+__NB_DU_RC__=0
+__NB_DONE__";
+    let ok = parse_disk_usage(full_ok);
+    assert_eq!(ok["timedOut"], json!(false));
+    assert_eq!(ok["ttlMs"], json!(300_000));
+    assert_eq!(ok["timedOutDirs"], json!([]));
+
+    // 4) 全部目录超时且 0 有效目录产出时必须返回 timedOut=true
+    let all_timeout = "\
+__NB_DISK_OS__=linux
+__NB_DISK_MOUNT__=/
+__NB_DISK_UID__=0
+__NB_DISK_DF__
+/dev/vda1 104857600 62914560 41943040 60% /
+__NB_DISK_DU__
+__NB_DU_TIMEOUT_DIR__=/var
+__NB_DU_TIMEOUT_DIR__=/home
+__NB_DU_RC__=0
+__NB_DONE__";
+    let bad = parse_disk_usage(all_timeout);
+    assert_eq!(bad["timedOut"], json!(true));
+    assert_eq!(bad["timedOutDirs"], json!(["/home", "/var"]));
+}
+
+#[test]
+fn issue2_ports_docker_container_nonroot_ranges_dualstack_and_isolation() {
+    use crate::monitor::{parse_listening_ports, PORTS_PROBE};
+    use serde_json::json;
+
+    // 探针包含 2s 硬限时容器采集段且兼容 docker/podman 与 head -n 300 限长
+    assert!(PORTS_PROBE.contains("__NB_PORTS_CONTAINERS__"));
+    assert!(PORTS_PROBE.contains("head -n 300"));
+    assert!(PORTS_PROBE.contains("podman ps"));
+
+    // 覆盖：
+    // - 非 root (UID=1000) 下 ss 无 users:(...) 仍能通过容器映射识别且不误报 limitedPermission；
+    // - 1:1 端口段 6000-6005 (含 ::: 无方括号 IPv6) 双栈合并；
+    // - N:1 端口段 8000-8002->80/tcp 正确算得 containerPort=80；
+    // - 超大端口段 1-65535 O(1) 不展开爆内存；
+    // - 容器 A 绑 127.0.0.1:8080、容器 B 绑 [::1]:8080 不发生错误双栈合并；
+    // - 纯 EXPOSE 22/tcp 不误绑宿主机原生 sshd；
+    let sample = "\
+__NB_PORTS_OS__=linux
+__NB_PORTS_UID__=1000
+__NB_PORTS_SS__
+tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=875,fd=3))
+tcp LISTEN 0 4096 0.0.0.0:6002 0.0.0.0:*
+tcp LISTEN 0 4096 [::]:6002 [::]:*
+tcp LISTEN 0 4096 0.0.0.0:8001 0.0.0.0:* users:((\"docker-proxy\",pid=2001,fd=4))
+tcp LISTEN 0 4096 127.0.0.1:8080 0.0.0.0:* users:((\"docker-proxy\",pid=2002,fd=4))
+tcp LISTEN 0 4096 [::1]:8080 [::]:* users:((\"docker-proxy\",pid=2003,fd=4))
+udp UNCONN 0 0 0.0.0.0:45000 0.0.0.0:* users:((\"rootlesskit\",pid=2004,fd=5))
+__NB_PORTS_CONTAINERS__
+relay-node\tghcr.io/org/relay:v2\t0.0.0.0:6000-6005->6000-6005/tcp, :::6000-6005->6000-6005/tcp, 22/tcp
+edge-gw\tnginx:alpine\t0.0.0.0:8000-8002->80/tcp
+app-v4\tapp:v4\t127.0.0.1:8080->3000/tcp
+app-v6\tapp:v6\t[::1]:8080->4000/tcp
+media-rtc\tlivekit:latest\t0.0.0.0:1-65535->1-65535/udp
+__NB_DONE__";
+
+    let res = parse_listening_ports(sample);
+    assert_eq!(res["supported"], json!(true));
+    assert_eq!(res["incomplete"], json!(false));
+    assert_eq!(
+        res["limitedPermission"],
+        json!(false),
+        "所有无进程名行已由容器识别，不应误报 limitedPermission"
+    );
+
+    let items = res["items"].as_array().unwrap();
+    // port 22 原生 sshd 不得被纯 EXPOSE 22/tcp 污染
+    let p22 = items.iter().find(|it| it["port"] == json!(22)).unwrap();
+    assert_eq!(p22["process"], json!("sshd"));
+    assert!(p22.get("containerName").is_none());
+
+    // port 6002: 非 root 无 process，但双栈正确合并且识别为 relay-node:6002
+    let p6002 = items.iter().find(|it| it["port"] == json!(6002)).unwrap();
+    assert_eq!(p6002["dualStack"], json!(true));
+    assert_eq!(p6002["addr"], json!("0.0.0.0 / ::"));
+    assert_eq!(p6002["containerName"], json!("relay-node"));
+    assert_eq!(p6002["containerPort"], json!(6002));
+    assert_eq!(p6002["containerImage"], json!("ghcr.io/org/relay:v2"));
+
+    // port 8001: N:1 映射 8000-8002->80/tcp，containerPort 必须为 80 而非 81
+    let p8001 = items.iter().find(|it| it["port"] == json!(8001)).unwrap();
+    assert_eq!(p8001["containerName"], json!("edge-gw"));
+    assert_eq!(p8001["containerPort"], json!(80));
+
+    // port 8080: 两个不同容器分绑 127.0.0.1 与 ::1，绝不能误合并为双栈
+    let p8080s: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|it| it["port"] == json!(8080))
+        .collect();
+    assert_eq!(p8080s.len(), 2);
+    assert!(p8080s.iter().all(|it| it["dualStack"] == json!(false)));
+    assert!(p8080s.iter().any(|it| it["addr"] == json!("127.0.0.1")
+        && it["containerName"] == json!("app-v4")
+        && it["containerPort"] == json!(3000)));
+    assert!(p8080s.iter().any(|it| it["addr"] == json!("::1")
+        && it["containerName"] == json!("app-v6")
+        && it["containerPort"] == json!(4000)));
+
+    // port 45000: 超大 1-65535 UDP 段 + rootlesskit 代理进程准确识别
+    let p45000 = items.iter().find(|it| it["port"] == json!(45000)).unwrap();
+    assert_eq!(p45000["containerName"], json!("media-rtc"));
+    assert_eq!(p45000["containerPort"], json!(45000));
 }

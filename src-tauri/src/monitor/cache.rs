@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DISK_TTL: Duration = Duration::from_secs(300);
 const DISK_FORCE_COOLDOWN: Duration = Duration::from_secs(10);
-const DISK_TIMEOUT: Duration = Duration::from_secs(15);
+const DISK_TIMEOUT: Duration = Duration::from_secs(22);
 const DISK_MAX_BYTES: usize = 64 * 1024;
 
 const PORTS_TTL: Duration = Duration::from_secs(25);
@@ -21,6 +21,7 @@ const PORTS_MAX_BYTES: usize = 256 * 1024;
 struct CacheEntry {
     epoch: u64,
     fetched_at: Option<Instant>,
+    ttl: Option<Duration>,
     payload: Option<Value>,
     fail_epoch: u64,
     last_fail_at: Option<Instant>,
@@ -89,7 +90,8 @@ fn cache_hit(
 ) -> Option<Result<Value, String>> {
     if entry.epoch == epoch {
         if let (Some(at), Some(payload)) = (entry.fetched_at, entry.payload.as_ref()) {
-            let limit = if force { cooldown } else { ttl };
+            let effective_ttl = entry.ttl.unwrap_or(ttl);
+            let limit = if force { cooldown } else { effective_ttl };
             if at.elapsed() < limit {
                 return Some(Ok(payload.clone()));
             }
@@ -107,8 +109,18 @@ fn cache_hit(
 }
 
 fn record_success(entry: &mut CacheEntry, epoch: u64, payload: Value) {
+    record_success_with_ttl(entry, epoch, payload, None);
+}
+
+fn record_success_with_ttl(
+    entry: &mut CacheEntry,
+    epoch: u64,
+    payload: Value,
+    custom_ttl: Option<Duration>,
+) {
     entry.epoch = epoch;
     entry.fetched_at = Some(Instant::now());
+    entry.ttl = custom_ttl;
     entry.payload = Some(payload);
     entry.last_fail_at = None;
     entry.last_fail_payload = None;
@@ -287,7 +299,11 @@ pub async fn fetch_disk_usage(
     if is_disk_result_failure(&parsed) {
         record_failure(&mut guard, epoch, Ok(parsed.clone()));
     } else {
-        record_success(&mut guard, epoch, parsed.clone());
+        let custom_ttl = parsed["ttlMs"]
+            .as_u64()
+            .filter(|&ms| ms > 0)
+            .map(|ms| Duration::from_millis(ms).clamp(DISK_FORCE_COOLDOWN, DISK_TTL));
+        record_success_with_ttl(&mut guard, epoch, parsed.clone(), custom_ttl);
     }
     Ok(parsed)
 }

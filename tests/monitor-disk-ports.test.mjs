@@ -1273,3 +1273,122 @@ test('Carbon Final 回归: P1 #1 空态收起 #rp-mon-ports-card, P1 #2 Windows 
   assert.equal(foot.classList.contains('hidden'), false);
   assert.ok(foot.textContent.includes('刷新失败：命令执行超时'), `P2 #3: 页脚须展示刷新失败原因，实际: ${foot.textContent}`);
 });
+
+test('Issue #1 & #2: 部分目录超时切片/动态 ttlMs 对齐 + Docker 容器名展示、多维搜索与 renderSig 更新', async () => {
+  const dom = createFakeDom();
+  const { document, globals } = dom;
+  const NOW = 1_780_000_000_000;
+  const fakeClock = { now: NOW };
+  class FakeDate extends Date {
+    constructor(...args) { if (args.length === 0) super(fakeClock.now); else super(...args); }
+    static now() { return fakeClock.now; }
+  }
+  globals.Date = FakeDate;
+  globals.setInterval = () => 1;
+  globals.clearInterval = () => {};
+
+  const panel = document.createElement('aside');
+  panel.id = 'ai-panel';
+  panel.dataset.tab = 'monitor';
+  const l2 = document.createElement('div');
+  l2.id = 'rp-mon-l2';
+  const diskBox = document.createElement('div');
+  diskBox.id = 'rp-mon-disk-pie-box';
+  const diskRefresh = document.createElement('button');
+  diskRefresh.id = 'rp-mon-disk-refresh';
+  const portsCard = document.createElement('section');
+  portsCard.id = 'rp-mon-ports-card';
+  const portsBody = document.createElement('div');
+  portsBody.id = 'rp-mon-ports-body';
+  const portsList = document.createElement('div');
+  portsList.id = 'rp-mon-ports-list';
+  const portsCount = document.createElement('span');
+  portsCount.id = 'rp-mon-ports-count';
+  const portsFoot = document.createElement('div');
+  portsFoot.id = 'rp-mon-ports-foot';
+  portsCard.appendChild(portsCount);
+  portsCard.appendChild(portsBody);
+  portsBody.appendChild(portsList);
+  portsBody.appendChild(portsFoot);
+  l2.appendChild(diskBox);
+  l2.appendChild(diskRefresh);
+  l2.appendChild(portsCard);
+  panel.appendChild(l2);
+  document.body.appendChild(panel);
+
+  // 1) disk-pie: 部分超时目录保留环形图 + 动态 60s TTL（30s 内命中缓存不重拉，65s 后自动重校验）
+  const diskMod = await loadModule('src/modules/monitor/disk-pie.js', {
+    stubs: { 'src/modules/core.js': { $: (sel) => document.querySelector(sel) }, 'src/shared/host-util.js': hostUtil },
+    globals,
+  });
+  let diskFetches = 0;
+  diskMod.bindDiskPieApi(async () => {
+    diskFetches += 1;
+    return {
+      supported: true, os: 'linux', mount: '/',
+      totalBytes: 100_000, usedBytes: 60_000, availBytes: 40_000,
+      scannedBytes: 25_000, partial: true, timedOut: false, incomplete: false,
+      timedOutDirs: ['/var'], ttlMs: 60_000, cachedAt: fakeClock.now,
+      items: [{ path: '/usr', bytes: 20_000 }, { path: '/home', bytes: 5_000 }],
+    };
+  });
+  const host = { hostKey: 'h-dk', sessionId: 's-dk', primarySession: { connectionEpoch: 1 }, status: 'connected', supported: true, metrics: { os: 'linux' } };
+  diskMod.syncDiskPieForHost(host);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(diskFetches, 1);
+  assert.ok(diskBox.innerHTML.includes('未扫完/系统预留'));
+  assert.ok(diskBox.innerHTML.includes('未扫完: /var'));
+
+  fakeClock.now += 30_000;
+  diskMod.syncDiskPieForHost(host);
+  assert.equal(diskFetches, 1, '60s 动态 TTL 内不得提前重拉');
+
+  fakeClock.now += 35_000;
+  diskMod.syncDiskPieForHost(host);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(diskFetches, 2, '超过 60s 动态 TTL 后应自动重新校验');
+
+  // 2) ports: Docker 容器展示、按容器名/镜像/容器端口搜索、以及容器改名触发 renderSig 重绘
+  const portsMod = await loadModule('src/modules/monitor/ports.js', {
+    stubs: { 'src/modules/core.js': { $: (sel) => document.querySelector(sel) }, 'src/shared/host-util.js': hostUtil },
+    globals,
+  });
+  let round = 0;
+  portsMod.bindPortsApi(async () => {
+    round += 1;
+    return {
+      supported: true, os: 'linux', source: 'ss', totalCount: 2, cachedAt: fakeClock.now,
+      items: [
+        { proto: 'tcp', addr: '0.0.0.0 / ::', copyAddr: '0.0.0.0', port: 6000, process: 'docker-proxy', pid: 100, pidCount: 1, dualStack: true, scope: 'public', containerName: round === 1 ? 'relay-blue' : 'relay-green', containerPort: 8080, containerImage: 'ghcr.io/org/relay:v2' },
+        { proto: 'tcp', addr: '0.0.0.0', copyAddr: '0.0.0.0', port: 22, process: 'sshd', pid: 1, pidCount: 1, dualStack: false, scope: 'public' },
+      ],
+    };
+  });
+  portsMod.syncPortsForHost(host);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(portsList.innerHTML.includes('relay-blue'));
+  assert.ok(portsList.innerHTML.includes('→8080'));
+
+  // 搜索镜像名与容器端口均能命中
+  const byImg = portsMod.filterListeningPorts([
+    { proto: 'tcp', port: 6000, addr: '0.0.0.0', process: 'docker-proxy', containerName: 'relay-blue', containerPort: 8080, containerImage: 'ghcr.io/org/relay:v2' },
+    { proto: 'tcp', port: 22, addr: '0.0.0.0', process: 'sshd' },
+  ], { query: 'relay:v2' });
+  assert.equal(byImg.length, 1);
+  assert.equal(byImg[0].port, 6000);
+
+  const byCport = portsMod.filterListeningPorts([
+    { proto: 'tcp', port: 6000, addr: '0.0.0.0', process: 'docker-proxy', containerName: 'relay-blue', containerPort: 8080, containerImage: 'ghcr.io/org/relay:v2' },
+    { proto: 'tcp', port: 22, addr: '0.0.0.0', process: 'sshd' },
+  ], { query: '8080' });
+  assert.equal(byCport.length, 1);
+
+  // 容器蓝绿改名（同 cachedAt/同端口/同 PID）必须触发 renderSig 重绘
+  portsMod.syncPortsForHost(host, { force: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(portsList.innerHTML.includes('relay-green'), '容器改名后 renderSig 必须触发 DOM 更新');
+});

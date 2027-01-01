@@ -1,7 +1,7 @@
 // 监听端口探测命令、去重、精准双栈归并与 JSON 输出装配（各格式解析见 ports_parsers.rs）
 use super::ports_parsers::{
-    parse_bsd_netstat, parse_linux_netstat, parse_lsof, parse_lsof_section, parse_proc_net,
-    parse_ss, parse_windows_ports, RawPortRow,
+    attach_container_info, parse_bsd_netstat, parse_container_port_rules, parse_linux_netstat,
+    parse_lsof, parse_lsof_section, parse_proc_net, parse_ss, parse_windows_ports, RawPortRow,
 };
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -13,10 +13,50 @@ const MAX_PORTS: usize = 200;
 /// POSIX（Linux / macOS）监听端口多级探测命令（失败自动回退下一级，绝不把采集失败伪装为空列表）：
 /// - Linux: `ss -tulpn`（仅退出码 0 接受）→ `netstat -tulpn` / `netstat -tuln` → `/proc/net/{tcp,tcp6,udp,udp6}`（严格探测字节序，失败发 `unknown`）；
 /// - macOS: TCP 与 UDP 各自独立探测（`lsof` 失败则该协议单独回退 `netstat -an -p tcp|udp`）；任一协议未验证时发 `__NB_PORTS_INCOMPLETE__`。
-pub const PORTS_PROBE: &str = r#"OS=$(uname -s 2>/dev/null); case "$OS" in
+pub const PORTS_PROBE: &str = r#"run_ct_ps() {
+  if timeout -k 1 1 true >/dev/null 2>&1; then timeout -k 1 2 "$@" 2>/dev/null; return $?;
+  elif timeout -k 1 -t 1 true >/dev/null 2>&1; then timeout -k 1 -t 2 "$@" 2>/dev/null; return $?;
+  else
+    "$@" 2>/dev/null &
+    CP=$!;
+    (sleep 2 </dev/null >/dev/null 2>&1 & SP=$!; trap 'kill $SP 2>/dev/null; exit 0' TERM INT; wait $SP 2>/dev/null; kill -TERM $CP 2>/dev/null; sleep 1 </dev/null >/dev/null 2>&1; kill -KILL $CP 2>/dev/null) </dev/null >/dev/null 2>&1 &
+    WP=$!;
+    wait $CP 2>/dev/null; RC=$?;
+    kill $WP 2>/dev/null; wait $WP 2>/dev/null;
+    return $RC;
+  fi;
+};
+emit_ct() {
+  CT_OUT="";
+  if command -v docker >/dev/null 2>&1; then
+    if [ "$OS" = "Darwin" ] || [ -r /var/run/docker.sock ] || [ -n "${DOCKER_HOST:-}" ]; then
+      CT_OUT=$(run_ct_ps docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' | head -n 300);
+    fi;
+    if [ -z "$CT_OUT" ] && [ "$OS" != "Darwin" ] && [ -z "${DOCKER_HOST:-}" ]; then
+      RSOCK="";
+      if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -r "${XDG_RUNTIME_DIR}/docker.sock" ]; then
+        RSOCK="${XDG_RUNTIME_DIR}/docker.sock";
+      elif [ -n "$PUID" ] && [ -r "/run/user/${PUID}/docker.sock" ]; then
+        RSOCK="/run/user/${PUID}/docker.sock";
+      fi;
+      if [ -n "$RSOCK" ]; then
+        CT_OUT=$(DOCKER_HOST="unix://$RSOCK" run_ct_ps docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' | head -n 300);
+      fi;
+    fi;
+  fi;
+  if [ -z "$CT_OUT" ] && command -v podman >/dev/null 2>&1; then
+    CT_OUT=$(run_ct_ps podman ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' | head -n 300);
+  fi;
+  if [ -n "$CT_OUT" ]; then
+    echo "__NB_PORTS_CONTAINERS__";
+    printf '%s\n' "$CT_OUT";
+  fi;
+};
+OS=$(uname -s 2>/dev/null); case "$OS" in
 Darwin)
+  PUID=$(id -u 2>/dev/null);
   echo "__NB_PORTS_OS__=darwin";
-  echo "__NB_PORTS_UID__=$(id -u 2>/dev/null)";
+  echo "__NB_PORTS_UID__=$PUID";
   TCP_OK=0; UDP_OK=0;
   if command -v lsof >/dev/null 2>&1; then
     T=$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null); RC1=$?;
@@ -54,18 +94,21 @@ Darwin)
     echo "__NB_PORTS_INCOMPLETE__=darwin_failed";
   elif [ "$TCP_OK" -eq 0 ] || [ "$UDP_OK" -eq 0 ]; then
     echo "__NB_PORTS_INCOMPLETE__=darwin_partial";
+  else
+    emit_ct;
   fi;
   echo "__NB_DONE__";
   ;;
 Linux)
+  PUID=$(id -u 2>/dev/null);
   echo "__NB_PORTS_OS__=linux";
-  echo "__NB_PORTS_UID__=$(id -u 2>/dev/null)";
-  OK=0;
+  echo "__NB_PORTS_UID__=$PUID";
+  OK=0; HAS_PORT_OUT=0;
   if command -v ss >/dev/null 2>&1; then
     OUT=$(ss -tulpn 2>/dev/null);
     if [ $? -eq 0 ]; then
       echo "__NB_PORTS_SS__";
-      [ -n "$OUT" ] && printf '%s\n' "$OUT";
+      if [ -n "$OUT" ]; then printf '%s\n' "$OUT"; HAS_PORT_OUT=1; fi;
       OK=1;
     fi;
   fi;
@@ -73,13 +116,13 @@ Linux)
     OUT=$(netstat -tulpn 2>/dev/null);
     if [ $? -eq 0 ]; then
       echo "__NB_PORTS_NETSTAT__";
-      [ -n "$OUT" ] && printf '%s\n' "$OUT";
+      if [ -n "$OUT" ]; then printf '%s\n' "$OUT"; HAS_PORT_OUT=1; fi;
       OK=1;
     else
       OUT=$(netstat -tuln 2>/dev/null);
       if [ $? -eq 0 ]; then
         echo "__NB_PORTS_NETSTAT__";
-        [ -n "$OUT" ] && printf '%s\n' "$OUT";
+        if [ -n "$OUT" ]; then printf '%s\n' "$OUT"; HAS_PORT_OUT=1; fi;
         OK=1;
       fi;
     fi;
@@ -103,8 +146,9 @@ Linux)
     echo "__NB_PROC_TCP6__"; cat /proc/net/tcp6 2>/dev/null;
     echo "__NB_PROC_UDP__"; cat /proc/net/udp 2>/dev/null;
     echo "__NB_PROC_UDP6__"; cat /proc/net/udp6 2>/dev/null;
-    OK=1;
+    OK=1; HAS_PORT_OUT=1;
   fi;
+  if [ "$OK" -eq 1 ] && [ "$HAS_PORT_OUT" -eq 1 ]; then emit_ct; fi;
   [ "$OK" -eq 0 ] && echo "__NB_PORTS_UNSUPPORTED__";
   echo "__NB_DONE__";
   ;;
@@ -161,50 +205,81 @@ struct MergedPort {
     copy_addr: String,
     port: u16,
     process: Option<String>,
+    container_name: Option<String>,
+    container_port: Option<u16>,
+    container_image: Option<String>,
     pids: BTreeSet<u32>,
     dual_stack: bool,
 }
 
+type ExactPortKey = (
+    String,
+    String,
+    u16,
+    Option<String>,
+    Option<String>,
+    Option<u16>,
+);
+type GroupPortKey = (String, u16, Option<String>, Option<String>, Option<u16>);
+
 fn dedup_and_merge(raw_rows: Vec<RawPortRow>) -> Vec<MergedPort> {
-    let mut exact: BTreeMap<(String, String, u16, Option<String>), BTreeSet<u32>> = BTreeMap::new();
+    let mut exact: BTreeMap<ExactPortKey, (BTreeSet<u32>, Option<String>)> = BTreeMap::new();
     for r in raw_rows {
         let entry = exact
-            .entry((r.proto, r.addr, r.port, r.process))
-            .or_default();
+            .entry((
+                r.proto,
+                r.addr,
+                r.port,
+                r.process,
+                r.container_name,
+                r.container_port,
+            ))
+            .or_insert_with(|| (BTreeSet::new(), None));
         if let Some(pid) = r.pid {
-            entry.insert(pid);
+            entry.0.insert(pid);
+        }
+        if entry.1.is_none() && r.container_image.is_some() {
+            entry.1 = r.container_image;
         }
     }
 
-    let mut by_key: BTreeMap<(String, u16, Option<String>), Vec<(String, String, BTreeSet<u32>)>> =
+    let mut by_key: BTreeMap<GroupPortKey, Vec<(String, String, BTreeSet<u32>, Option<String>)>> =
         BTreeMap::new();
-    for ((proto, addr, port, process), pids) in exact {
+    for ((proto, addr, port, process, container_name, container_port), (pids, image)) in exact {
         by_key
-            .entry((base_proto_of(&proto).to_string(), port, process))
+            .entry((
+                base_proto_of(&proto).to_string(),
+                port,
+                process,
+                container_name,
+                container_port,
+            ))
             .or_default()
-            .push((proto, addr, pids));
+            .push((proto, addr, pids, image));
     }
 
     let mut merged = Vec::new();
-    for ((base, port, process), mut entries) in by_key {
+    for ((base, port, process, container_name, container_port), mut entries) in by_key {
         let pairs: &[(&str, &str, &str)] = &[
             ("0.0.0.0", "::", "0.0.0.0 / ::"),
             ("127.0.0.1", "::1", "127.0.0.1 / ::1"),
         ];
         for &(v4, v6, label) in pairs {
-            let i4 = entries.iter().position(|(p, a, _)| p == &base && a == v4);
+            let i4 = entries
+                .iter()
+                .position(|(p, a, _, _)| p == &base && a == v4);
             let v6_proto = format!("{base}6");
             let i6 = entries
                 .iter()
-                .position(|(p, a, _)| p == &v6_proto && a == v6);
+                .position(|(p, a, _, _)| p == &v6_proto && a == v6);
             if let (Some(idx4), Some(idx6)) = (i4, i6) {
                 let (hi, lo) = if idx4 > idx6 {
                     (idx4, idx6)
                 } else {
                     (idx6, idx4)
                 };
-                let (_, _, p_hi) = entries.remove(hi);
-                let (_, _, mut p_lo) = entries.remove(lo);
+                let (_, _, p_hi, img_hi) = entries.remove(hi);
+                let (_, _, mut p_lo, img_lo) = entries.remove(lo);
                 p_lo.extend(p_hi);
                 merged.push(MergedPort {
                     proto: base.clone(),
@@ -212,18 +287,24 @@ fn dedup_and_merge(raw_rows: Vec<RawPortRow>) -> Vec<MergedPort> {
                     copy_addr: v4.to_string(),
                     port,
                     process: process.clone(),
+                    container_name: container_name.clone(),
+                    container_port,
+                    container_image: img_lo.or(img_hi),
                     pids: p_lo,
                     dual_stack: true,
                 });
             }
         }
-        for (proto, addr, pids) in entries {
+        for (proto, addr, pids, image) in entries {
             merged.push(MergedPort {
                 proto,
                 copy_addr: addr.clone(),
                 addr,
                 port,
                 process: process.clone(),
+                container_name: container_name.clone(),
+                container_port,
+                container_image: image,
                 pids,
                 dual_stack: false,
             });
@@ -236,6 +317,7 @@ fn dedup_and_merge(raw_rows: Vec<RawPortRow>) -> Vec<MergedPort> {
             .then_with(|| base_proto_of(&a.proto).cmp(base_proto_of(&b.proto)))
             .then_with(|| a.proto.cmp(&b.proto))
             .then_with(|| a.addr.cmp(&b.addr))
+            .then_with(|| a.container_name.cmp(&b.container_name))
     });
     merged
 }
@@ -322,6 +404,7 @@ pub fn parse_listening_ports_with_truncation(text: &str, ssh_truncated: bool) ->
             | "__NB_PORTS_BSD_NETSTAT_UDP__" => Some("bsd_netstat"),
             "__NB_PORTS_WIN__" => Some("win_ps"),
             "__NB_PORTS_WIN_NETSTAT__" => Some("win_netstat"),
+            "__NB_PORTS_CONTAINERS__" => Some("containers"),
             _ => None,
         };
         if let Some(sec) = next_sec {
@@ -333,7 +416,8 @@ pub fn parse_listening_ports_with_truncation(text: &str, ssh_truncated: bool) ->
         }
     }
 
-    if sections.is_empty() {
+    let has_port_section = sections.iter().any(|(s, _)| *s != "containers");
+    if !has_port_section {
         return json!({ "supported": false });
     }
     if sections.iter().any(|(s, _)| *s == "proc") && proc_endian.is_none() {
@@ -345,10 +429,15 @@ pub fn parse_listening_ports_with_truncation(text: &str, ssh_truncated: bool) ->
     }
 
     let mut raw_rows = Vec::new();
+    let mut container_rules = Vec::new();
     let mut source_labels: Vec<&'static str> = Vec::new();
     let mut has_limited_source = false;
     for (sec, lines) in &sections {
         let data = lines.join("\n");
+        if *sec == "containers" {
+            container_rules.extend(parse_container_port_rules(&data));
+            continue;
+        }
         let label = match *sec {
             "lsof" | "lsof_tcp" | "lsof_udp" => "lsof",
             other => other,
@@ -375,8 +464,11 @@ pub fn parse_listening_ports_with_truncation(text: &str, ssh_truncated: bool) ->
     }
     let source = source_labels.join("+");
 
+    attach_container_info(&mut raw_rows, &container_rules);
     let merged = dedup_and_merge(raw_rows);
-    let any_missing_process = merged.iter().any(|m| m.process.is_none());
+    let any_missing_process = merged
+        .iter()
+        .any(|m| m.process.is_none() && m.container_name.is_none());
     let limited_permission =
         any_missing_process && (uid.is_some_and(|u| u != 0) || has_limited_source);
 
@@ -389,7 +481,7 @@ pub fn parse_listening_ports_with_truncation(text: &str, ssh_truncated: bool) ->
             let pid = m.pids.iter().next().copied();
             let pid_count = m.pids.len();
             let scope = scope_of(&m.addr);
-            json!({
+            let mut obj = json!({
                 "proto": m.proto,
                 "addr": m.addr,
                 "copyAddr": m.copy_addr,
@@ -399,7 +491,19 @@ pub fn parse_listening_ports_with_truncation(text: &str, ssh_truncated: bool) ->
                 "pidCount": pid_count,
                 "dualStack": m.dual_stack,
                 "scope": scope,
-            })
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(cname) = m.container_name {
+                    map.insert("containerName".to_string(), json!(cname));
+                }
+                if let Some(cport) = m.container_port {
+                    map.insert("containerPort".to_string(), json!(cport));
+                }
+                if let Some(cimg) = m.container_image {
+                    map.insert("containerImage".to_string(), json!(cimg));
+                }
+            }
+            obj
         })
         .collect();
 

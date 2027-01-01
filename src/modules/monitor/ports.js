@@ -19,7 +19,7 @@ export function formatPortCopyText(item) {
   return `${raw}:${item.port}`;
 }
 
-/// 协议筛选（TCP 命中 tcp|tcp6，UDP 命中 udp|udp6）与关键词筛选（端口 / 进程 / 地址 / 协议）。
+/// 协议筛选（TCP 命中 tcp|tcp6，UDP 命中 udp|udp6）与关键词筛选（端口 / 进程 / 容器名 / 镜像 / 容器端口 / 地址 / 协议）。
 export function filterListeningPorts(items, { proto = 'all', query = '' } = {}) {
   const list = Array.isArray(items) ? items : [];
   const p = String(proto || 'all').toLowerCase();
@@ -30,7 +30,7 @@ export function filterListeningPorts(items, { proto = 'all', query = '' } = {}) 
     if (p === 'tcp' && !ip.startsWith('tcp')) return false;
     if (p === 'udp' && !ip.startsWith('udp')) return false;
     if (!q) return true;
-    const hay = `${it.port} ${it.process || ''} ${it.addr || ''} ${ip}`.toLowerCase();
+    const hay = `${it.port} ${it.process || ''} ${it.containerName || ''} ${it.containerImage || ''} ${it.containerPort ?? ''} ${it.addr || ''} ${ip}`.toLowerCase();
     return hay.includes(q);
   });
 }
@@ -158,7 +158,7 @@ function renderPortsDom(hostKey) {
   const allItems = st.data?.items || [];
   const filtered = filterListeningPorts(allItems, { proto: portsProto, query: portsQuery });
 
-  const sig = `${hostKey}|${st.connKey}|${portsProto}|${portsQuery}|${st.data?.cachedAt || 0}|${filtered.length}|${filtered.map((x) => `${x.proto}:${x.port}:${x.addr}:${x.process || ''}:${x.pid || ''}`).join(',')}`;
+  const sig = `${hostKey}|${st.connKey}|${portsProto}|${portsQuery}|${st.data?.cachedAt || 0}|${filtered.length}|${filtered.map((x) => `${x.proto}:${x.port}:${x.addr}:${x.process || ''}:${x.pid || ''}:${x.containerName || ''}:${x.containerPort || ''}:${x.containerImage || ''}`).join(',')}`;
   if (listEl.dataset?.renderSig !== sig) {
     if (listEl.dataset) listEl.dataset.renderSig = sig;
     if (!filtered.length) {
@@ -167,18 +167,38 @@ function renderPortsDom(hostKey) {
       listEl.innerHTML = filtered.map((it) => {
         const isTcp = String(it.proto || '').startsWith('tcp');
         const protoLabel = String(it.proto || '').toUpperCase();
-        const procText = it.process || '–';
-        const procCls = it.process ? 'rp-mon-port-proc' : 'rp-mon-port-proc is-missing';
+        const hasContainer = Boolean(it.containerName);
         const copyVal = formatPortCopyText(it);
         const pidInfo = it.pid != null
           ? `PID ${it.pid}${it.pidCount > 1 ? ` (+${it.pidCount - 1})` : ''}`
           : '进程信息不可见';
-        const tip = `${protoLabel} ${it.addr}:${it.port} · ${it.process || '未知进程'} (${pidInfo}) · 点击复制 ${copyVal}`;
+        let procHtml;
+        let tip;
+        if (hasContainer) {
+          const mapSuffix = it.containerPort != null && Number(it.containerPort) !== Number(it.port)
+            ? `<span class="rp-mon-port-ct-map">→${esc(String(it.containerPort))}</span>`
+            : '';
+          procHtml = `<span class="rp-mon-port-proc is-container">`
+            + `<span class="rp-mon-port-ct-badge" aria-hidden="true">D</span>`
+            + `<span class="rp-mon-port-ct-name">${esc(it.containerName)}</span>`
+            + `${mapSuffix}</span>`;
+          const ctMeta = [
+            it.containerImage || '',
+            it.containerPort != null ? `→${it.containerPort}` : '',
+          ].filter(Boolean).join(', ');
+          const procPart = it.process ? `${it.process} (${pidInfo})` : pidInfo;
+          tip = `${protoLabel} ${it.addr}:${it.port} · 容器 ${it.containerName}${ctMeta ? ` (${ctMeta})` : ''} · ${procPart} · 点击复制 ${copyVal}`;
+        } else {
+          const procText = it.process || '–';
+          const procCls = it.process ? 'rp-mon-port-proc' : 'rp-mon-port-proc is-missing';
+          procHtml = `<span class="${procCls}">${esc(procText)}</span>`;
+          tip = `${protoLabel} ${it.addr}:${it.port} · ${it.process || '未知进程'} (${pidInfo}) · 点击复制 ${copyVal}`;
+        }
         const scopeCls = it.scope === 'public' ? 'is-public' : it.scope === 'local' ? 'is-local' : '';
         return `<button type="button" class="rp-mon-port-row" data-mon="copy-port" data-copy="${esc(copyVal)}" title="${esc(tip)}">`
           + `<span class="rp-mon-port-proto ${isTcp ? 'is-tcp' : 'is-udp'}">${esc(protoLabel)}</span>`
           + `<span class="rp-mon-port-num">${esc(String(it.port))}</span>`
-          + `<span class="${procCls}">${esc(procText)}</span>`
+          + procHtml
           + `<span class="rp-mon-port-addr ${scopeCls}">${esc(it.addr)}</span>`
           + `<span class="rp-mon-port-scope ${scopeCls}">${esc(scopeLabelOf(it))}</span>`
           + `</button>`;
