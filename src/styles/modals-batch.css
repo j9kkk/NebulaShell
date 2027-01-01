@@ -106,7 +106,7 @@
 #batch-detail-output { display: block; width: 100%; min-width: 0; max-width: 100%; max-height: 40vh; overflow: auto; resize: vertical; line-height: 1.5; margin-bottom: 8px; }
 .batch-detail-foot { display: flex; flex-wrap: wrap; gap: 8px; }
 /* 底部固定操作栏:状态在左,执行/取消/关闭在右,不随中部内容滚动 */
-.batch-foot { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px -20px -20px; padding: 12px 20px; background: var(--modal-chrome-bg); border-top: 1px solid var(--modal-divider); border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px); }
+.batch-foot { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px -20px -20px; padding: 8px 20px; background: var(--modal-chrome-bg); border-top: 1px solid var(--modal-divider); border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px); }
 #batch-status { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .batch-foot-btns { display: flex; gap: 10px; flex: none; }
 

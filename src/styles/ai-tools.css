@@ -339,21 +339,24 @@
   transform: scale(var(--press-scale-sm));
 }
 
-/* ③ 停止态:克制危险圆钮 + 实心方停(图标由 setAiBusy 注入 stop) */
+/* ③ 停止态:不透明实心红圆钮 + 居中白色实心方框(图标由 setAiBusy 注入 stop) */
 .ai-input-row .ai-send.stop {
   opacity: 1;
-  background: color-mix(in srgb, var(--danger) 16%, var(--bg2));
-  border-color: color-mix(in srgb, var(--danger) 48%, transparent);
-  color: var(--danger);
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--btn-danger-text);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--danger) 30%, transparent);
   cursor: pointer;
   --focus-ring: color-mix(in srgb, var(--danger) 40%, #fff);
 }
-.ai-input-row .ai-send.stop svg { width: 13px; height: 13px; }
+.ai-input-row .ai-send.stop svg { width: 16px; height: 16px; }
 .ai-input-row .ai-send.stop svg rect { fill: currentColor; stroke: none; }
 .ai-input-row .ai-send.stop:hover {
-  background: color-mix(in srgb, var(--danger) 24%, var(--bg2));
+  background: var(--danger);
   border-color: var(--danger);
-  filter: none;
+  color: var(--btn-danger-text);
+  filter: brightness(1.08);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--danger) 38%, transparent);
   transition:
     background var(--dur-hover-in) var(--ease-hover),
     border-color var(--dur-hover-in) var(--ease-hover),
@@ -477,16 +480,18 @@
   -webkit-mask-image: none; mask-image: none;
 }
 
-/* 共享步骤列表：执行中视窗与完成态折叠区走同一套行高/行距，收口迁移只换父容器 */
-.ai-step-list { position: relative; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* 共享步骤列表：执行中视窗与完成态折叠区走同一套行高/行距，收口迁移只换父容器。
+   采用纯 padding-left 定位（margin-left 恒为 0，与 .ai-turn-fold-body .ai-step-list 零跳变），
+   左置柔和引导线位于行首图标外侧，避免竖线穿过透明描边图标。 */
+.ai-step-list { position: relative; display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-left: 0; padding-left: 10px; }
 .ai-step-list:has(> :nth-child(2))::before {
   content: '';
   position: absolute;
-  top: 11px;
-  bottom: 11px;
-  left: 10px;
+  top: 5px;
+  bottom: 5px;
+  left: 2px;
   width: 1px;
-  background: var(--timeline-rail);
+  background: color-mix(in srgb, var(--timeline-rail) 60%, transparent);
   pointer-events: none;
 }
 .ai-step-list > .ai-step,

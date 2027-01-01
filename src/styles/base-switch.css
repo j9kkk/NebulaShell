@@ -67,7 +67,7 @@
   transition: background var(--dur-hover-in) var(--ease-hover), color var(--dur-hover-in) var(--ease-hover), transform var(--dur-1) var(--ease-out-expo);
 }
 .dir-field .dir-pick:active:not(:disabled) { transform: scale(var(--press-scale-sm)); }
-.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 18px; align-items: center; }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 14px; align-items: center; }
 .modal-actions > .btn { flex: none; }
 /* 文件冲突弹窗(上传与跨主机复制共用 askConflict，走标准 .modal 队列，绝不进 Top Layer 挡住 Toast) */
 .modal-card.conflict-card .conflict-msg {
@@ -76,7 +76,7 @@
 .modal-card.conflict-card .conflict-apply-all { margin: 12px 0 6px; }
 .modal-card.conflict-card .modal-foot {
   display: flex; flex-wrap: wrap; justify-content: flex-end;
-  gap: 10px; margin-top: 18px;
+  gap: 10px; margin-top: 14px;
 }
 .modal-card.conflict-card .modal-foot > .btn { flex: none; }
 /* "模型"一栏:chip 列表 + 拉取按钮。chips 换行平铺、高度随内容自适应,

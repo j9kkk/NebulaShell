@@ -22,8 +22,8 @@
 .modal-card h3 { margin-bottom: 14px; }
 .modal-head { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
 .modal-card > .modal-head:not(.about-head) {
-  margin: -20px -20px 16px;
-  padding: 13px 20px;
+  margin: -20px -20px 14px;
+  padding: 9px 20px;
   background: var(--modal-chrome-bg);
   border-bottom: 1px solid var(--modal-divider);
   border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
@@ -215,7 +215,7 @@ body.modal-dragging,
 .snippet-row.editing .s-param-toggle:has(input:checked) { color: var(--accent); }
 .modal-foot {
   margin: 12px -20px -20px;
-  padding: 10px 20px;
+  padding: 8px 20px;
   background: var(--modal-chrome-bg);
   border-top: 1px solid var(--modal-divider);
   border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px);
@@ -381,7 +381,7 @@ body.modal-dragging,
 .settings-sec > .modal-actions {
   position: sticky; bottom: 0;
   margin: auto -20px 0;
-  padding: 12px 20px 14px;
+  padding: 8px 20px 9px;
   background: var(--modal-chrome-bg); /* 滚动内容从按钮下方穿过时垫底,避免文字与按钮叠影 */
   border-top: 1px solid var(--modal-divider);
 }

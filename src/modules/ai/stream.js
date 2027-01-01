@@ -538,8 +538,8 @@ export function setAiBusy(busy) {
   const send = $('#ai-send');
   clearSendSubmitting();
   send.classList.toggle('stop', busy);
-  // 圆形钮里图标尺寸随状态变：停止 13px 实心方、发送 15px 箭头（极窄档由 CSS 收一档）
-  send.innerHTML = icon(busy ? 'stop' : 'arrowUpSend', { size: busy ? 13 : 15 });
+  // 圆形钮里图标尺寸随状态变：停止 16px 实心方（8px 居中白块）、发送 15px 箭头（极窄档由 CSS 收一档）
+  send.innerHTML = icon(busy ? 'stop' : 'arrowUpSend', { size: busy ? 16 : 15 });
   send.title = busy ? '停止生成' : '发送';
   send.disabled = false;
   const box = $('#ai-messages');

@@ -3244,7 +3244,7 @@ test('第 2 轮评审③：结论轮思考收进折叠块，思考耗时用冻�
 });
 
 // ── #1 发送钮圆形四态（参考 T3 Code）─────────────────────────────────────────
-test('#1 发送钮四态：就绪 15px / 停止 13px + .stop / 提交中 spinner 锁点击', async () => {
+test('#1 发送钮四态：就绪 15px / 停止 16px + .stop / 提交中 spinner 锁点击', async () => {
   const { ai, $ } = await setup();
   const send = $('#ai-send');
   // ② 就绪态：15px 箭头、title=发送，禁用与否交给范围/草稿检查统一落定
@@ -3253,12 +3253,12 @@ test('#1 发送钮四态：就绪 15px / 停止 13px + .stop / 提交中 spinner
   assert.equal(send.title, '发送');
   assert.equal(send.disabled, false);
   assert.match(send.innerHTML, /width="15"/, '就绪箭头 15px');
-  // ③ 生成中：.stop + 13px 实心方停，仍可点（职责已切成中止）
+  // ③ 生成中：.stop + 16px 实心方停（居中 8px 白色方框），仍可点（职责已切成中止）
   ai.setAiBusy(true);
   assert.equal(send.classList.contains('stop'), true);
   assert.equal(send.title, '停止生成');
   assert.equal(send.disabled, false, '停止态必须可点');
-  assert.match(send.innerHTML, /width="13"/, '停止图标 13px');
+  assert.match(send.innerHTML, /width="16"/, '停止图标 16px');
   // ④ 提交过渡：spinner + 禁用 + data-submitting（CSS 里再叠 pointer-events:none）
   ai.setAiBusy(false);
   ai.setSendSubmitting(true);

@@ -737,10 +737,10 @@
      「N 台 + 状态点」「模型名」「▾」。 */
   .ai-context-trigger { width: 20px; height: 20px; flex: 0 0 20px; }
   .ai-model-trigger { flex: 0 1 auto; min-width: 74px; max-width: none; height: 24px; padding: 0 3px; gap: 2px; }
-  /* 极窄档发送钮收到 26px（原型 #1）：正圆不变，图标 14/12/13 保持同一留白比例 */
+  /* 极窄档发送钮收到 26px（原型 #1）：正圆不变，图标 14/14/13 保持同一留白比例 */
   .ai-input-row .ai-send { width: 26px; height: 26px; }
   .ai-input-row .ai-send svg { width: 14px; height: 14px; }
-  .ai-input-row .ai-send.stop svg { width: 12px; height: 12px; }
+  .ai-input-row .ai-send.stop svg { width: 14px; height: 14px; }
   .ai-input-row .ai-send[data-submitting="true"] svg { width: 13px; height: 13px; }
   /* 占位语换短句：长句在 260px 面板里只能显示半句，半句比没有更误导 */
   #ai-input[data-empty="1"]:not([data-composing="1"])::before {
