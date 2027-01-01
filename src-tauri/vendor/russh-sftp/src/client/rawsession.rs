@@ -3,7 +3,7 @@ use dashmap::{DashMap as HashMap, DashSet};
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -35,6 +35,7 @@ const MAX_DETACHED_CLOSES: usize = 256;
 pub(crate) struct SessionInner {
     version: Option<u32>,
     requests: Arc<SharedRequests>,
+    read_closed: Arc<AtomicBool>,
     detached_closes: Arc<Mutex<VecDeque<u32>>>,
     tx: Arc<OnceLock<mpsc::UnboundedSender<Bytes>>>,
     next_req_id: Arc<AtomicU32>,
@@ -42,8 +43,10 @@ pub(crate) struct SessionInner {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        // Wake all in-flight waiters immediately when the stream read loop exits,
-        // instead of leaving them hanging until the per-request timeout expires.
+        // Mark the read half closed BEFORE clearing in-flight waiters (paired with SeqCst
+        // check-after-insert in RawSftpSession::send) so a concurrent request can never be
+        // inserted after Drop cleared the map and then hang until the per-request timeout.
+        self.read_closed.store(true, Ordering::SeqCst);
         self.requests.clear();
         if let Ok(mut d) = self.detached_closes.lock() {
             d.clear();
@@ -225,6 +228,7 @@ impl Drop for PendingRead {
 pub struct RawSftpSession {
     tx: mpsc::UnboundedSender<Bytes>,
     requests: Arc<SharedRequests>,
+    read_closed: Arc<AtomicBool>,
     detached_closes: Arc<Mutex<VecDeque<u32>>>,
     next_req_id: Arc<AtomicU32>,
     handles: AtomicU64,
@@ -294,12 +298,14 @@ impl RawSftpSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let req_map = Arc::new(HashMap::new());
+        let read_closed = Arc::new(AtomicBool::new(false));
         let detached_closes = Arc::new(Mutex::new(VecDeque::new()));
         let tx_cell = Arc::new(OnceLock::new());
         let next_req_id = Arc::new(AtomicU32::new(1));
         let inner = SessionInner {
             version: None,
             requests: req_map.clone(),
+            read_closed: read_closed.clone(),
             detached_closes: detached_closes.clone(),
             tx: tx_cell.clone(),
             next_req_id: next_req_id.clone(),
@@ -311,6 +317,7 @@ impl RawSftpSession {
         Self {
             tx,
             requests: req_map,
+            read_closed,
             detached_closes,
             next_req_id,
             handles: AtomicU64::new(0),
@@ -341,7 +348,7 @@ impl RawSftpSession {
         id: Option<u32>,
         packet: Packet,
     ) -> SftpResult<oneshot::Receiver<SftpResult<Packet>>> {
-        if self.tx.is_closed() {
+        if self.read_closed.load(Ordering::SeqCst) || self.tx.is_closed() {
             return Err(Error::UnexpectedBehavior("session closed".into()));
         }
 
@@ -355,6 +362,10 @@ impl RawSftpSession {
 
         let (tx, rx) = oneshot::channel();
         self.requests.insert(id, tx);
+        if self.read_closed.load(Ordering::SeqCst) {
+            self.requests.remove(&id);
+            return Err(Error::UnexpectedBehavior("session closed".into()));
+        }
         if let Err(err) = self.tx.send(bytes) {
             self.requests.remove(&id);
             return Err(err.into());

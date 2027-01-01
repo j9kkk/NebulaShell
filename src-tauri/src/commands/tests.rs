@@ -385,7 +385,7 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
     let dir = std::env::temp_dir().join(format!("nb-diag-snap-{}", uuid::Uuid::new_v4()));
     let state = AppState::for_test(dir.clone());
     let app = tauri::test::mock_builder()
-        .build(tauri::generate_context!())
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .expect("mock app");
 
     // 注入含敏感凭据/地址/私钥/API Key 的配置与活跃任务登记
