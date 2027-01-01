@@ -111,6 +111,7 @@ pub(crate) async fn download_tree_with_state_and_gate<
         cancel,
         finish_gate,
         state,
+        #[cfg(test)]
         super::transfer::PublishNoReplaceMode::Native,
         #[cfg(test)]
         DownloadTreeTestHooks::default(),
@@ -206,7 +207,7 @@ async fn download_tree_with_state_and_mode<
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     finish_gate: Option<super::PublishGate>,
     state: &mut DownloadTreeState,
-    publish_mode: super::transfer::PublishNoReplaceMode,
+    #[cfg(test)] publish_mode: super::transfer::PublishNoReplaceMode,
     #[cfg(test)] test_hooks: DownloadTreeTestHooks,
 ) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
@@ -270,6 +271,7 @@ async fn download_tree_with_state_and_mode<
             task_id,
             (state.task_bytes, state.done),
             cancel.as_ref(),
+            #[cfg(test)]
             publish_mode,
             #[cfg(test)]
             &test_hooks,
@@ -407,6 +409,7 @@ async fn download_tree_with_state_and_mode<
                 task_id,
                 (state.task_bytes, state.done),
                 cancel.as_ref(),
+                #[cfg(test)]
                 publish_mode,
                 #[cfg(test)]
                 &test_hooks,
@@ -471,7 +474,7 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     task_id: Option<&str>,
     progress_base: (u64, u64),
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    publish_mode: super::transfer::PublishNoReplaceMode,
+    #[cfg(test)] publish_mode: super::transfer::PublishNoReplaceMode,
     #[cfg(test)] test_hooks: &DownloadTreeTestHooks,
 ) -> Result<u64, String> {
     use std::sync::atomic::Ordering;
@@ -616,11 +619,11 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
             if is_cancelled() {
                 return TreePublishOutcome::Cancelled;
             }
+            #[cfg(test)]
             let link_res = match publish_mode {
                 super::transfer::PublishNoReplaceMode::Native => {
                     std::fs::hard_link(&part_for_publish, &candidate)
                 }
-                #[cfg(test)]
                 super::transfer::PublishNoReplaceMode::SimulateUnsupported => {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::Unsupported,
@@ -628,6 +631,8 @@ async fn download_one<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
                     ))
                 }
             };
+            #[cfg(not(test))]
+            let link_res = std::fs::hard_link(&part_for_publish, &candidate);
             match link_res {
                 Ok(()) => {
                     #[cfg(test)]

@@ -55,15 +55,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function req(method, p, body, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
     const r = http.request(
       { host: '127.0.0.1', port: bridge, path: p, method, timeout: timeoutMs, headers: { Connection: 'close', ...(body ? { 'content-type': 'application/json' } : {}) } },
       (res) => {
         let b = '';
         res.on('data', (c) => (b += c));
-        res.on('end', () => resolve({ status: res.statusCode, body: b }));
+        res.on('end', () => done(resolve, { status: res.statusCode, body: b }));
       },
     );
-    r.on('error', reject);
+    const timer = setTimeout(() => {
+      r.destroy(new Error('http timeout'));
+      done(reject, new Error('http timeout'));
+    }, Math.max(1, timeoutMs));
+    r.on('error', (err) => done(reject, err));
     r.on('timeout', () => r.destroy(new Error('http timeout')));
     if (body) r.write(body);
     r.end();
@@ -74,17 +85,22 @@ const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 
 async function evalJs(js, timeout = 15000) {
   const id = `e${++seq}`;
-  await req('POST', '/eval', JSON.stringify({ id, js }));
-  const t0 = Date.now();
+  const deadline = Date.now() + timeout;
+  const left0 = deadline - Date.now();
+  if (left0 <= 0) throw new Error('eval 超时: ' + js.slice(0, 70));
+  await req('POST', '/eval', JSON.stringify({ id, js }), left0);
   for (;;) {
-    const r = await req('GET', `/result/${id}`).catch(() => null);
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error('eval 超时: ' + js.slice(0, 70));
+    const r = await req('GET', `/result/${id}`, undefined, left).catch(() => null);
     if (r && r.status === 200) {
       const v = JSON.parse(r.body).value;
       if (typeof v === 'string' && v.startsWith('ERR:')) throw new Error(v.slice(5));
       return v;
     }
-    if (Date.now() - t0 > timeout) throw new Error('eval 超时: ' + js.slice(0, 70));
-    await sleep(120);
+    const waitLeft = deadline - Date.now();
+    if (waitLeft <= 0) throw new Error('eval 超时: ' + js.slice(0, 70));
+    await new Promise((r) => setTimeout(r, Math.min(50, waitLeft)));
   }
 }
 
@@ -95,7 +111,37 @@ async function waitEval(js, needle, timeout = 20000) {
     try { last = String(await evalJs(js, 6000)); } catch { /* 重试 */ }
     if (last.includes(needle)) return last;
     if (Date.now() - t0 > timeout) throw new Error(`等待「${needle}」超时,当前: ${last.slice(0, 180)}`);
-    await sleep(250);
+    await new Promise((r) => setTimeout(r, 80));
+  }
+}
+
+/// 用两帧 rAF + 微任务替代盲目固定 sleep，等 WebView 完成当前渲染与状态收敛。
+/// bridge 未就绪直接返回（避免发到 127.0.0.1:80）；hidden 窗口或合成器挂起时用短超时兜底，不卡死 8 秒。
+async function settleUi(frames = 2) {
+  if (!bridge || bridge <= 0) return;
+  const n = Math.max(1, Number(frames) || 2);
+  const capMs = n * 60 + 80;
+  await evalJs(
+    `return new Promise((r) => {
+      if (document.visibilityState === 'hidden') return setTimeout(() => r(1), 20);
+      let done = false;
+      const finish = () => { if (!done) { done = true; clearTimeout(timer); r(1); } };
+      const timer = setTimeout(finish, ${capMs});
+      let left = ${n};
+      const step = () => (--left <= 0 ? finish() : requestAnimationFrame(step));
+      requestAnimationFrame(step);
+    })`,
+    2000,
+  ).catch(() => {});
+}
+
+/// 轮询本地断言（文件落盘 / 进程退出），满足条件立即返回而非盲等固定秒数。
+async function waitLocal(fn, timeout = 3000, interval = 60) {
+  const t0 = Date.now();
+  for (;;) {
+    try { if (await fn()) return true; } catch { /* retry */ }
+    if (Date.now() - t0 >= timeout) return false;
+    await new Promise((r) => setTimeout(r, interval));
   }
 }
 
@@ -117,7 +163,7 @@ async function answerPrompt(value, expectTitle, tries = 4) {
       const st = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.promptOpen(), title: window.__nbTest.promptTitle() })`));
       if (!st.open || st.title !== expectTitle) return;
       if (Date.now() - t0 > 2000) break; // 仍在原框上:再试一次
-      await sleep(150);
+      await new Promise((r) => setTimeout(r, 60));
     }
   }
   throw new Error(`输入框「${expectTitle}」未被接受(值可能被弹窗重建清空)`);
@@ -264,7 +310,7 @@ async function layoutMenu(item = 'pane.split') {
   const st = JSON.parse(r);
   if (!st.ok) throw new Error(`标签菜单 ${item} 执行失败: ` + r);
   if (st.disabled) await evalJs(`document.querySelector('#ctx-menu')?.classList.add('hidden'); document.querySelector('#ctx-sub')?.classList.add('hidden'); return 1`);
-  await sleep(120);
+  await settleUi(2);
 }
 
 // 打开 AI 设置(分区已定位到 AI):AI 面板头部 ⚙ 已移除(2026-10-11),
@@ -325,7 +371,7 @@ async function tabTilingRegressions() {
     if ((await snapshot()).mode === (enabled ? 'tiled' : 'single')) return;
     await evalJs(`window.__nbTest.runCommand('workspace.tile'); return 1`);
     await waitEval(`return window.__nbTest.workspaceState().mode`, enabled ? 'tiled' : 'single');
-    await sleep(180);
+    await settleUi(2);
   };
   const focusSession = async (id) => {
     await evalJs(`const s = window.__nbTest.workspaceState().sessions.find(s => s.id === ${JSON.stringify(id)});
@@ -334,7 +380,7 @@ async function tabTilingRegressions() {
       const pane = document.querySelector('.term-pane[data-pane="' + s.paneId + '"]');
       pane.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
       pane.querySelector('textarea')?.focus(); return 1`);
-    await sleep(100);
+    await settleUi(2);
   };
   const content = (text) => String(text).replace(/\s/g, ''); // Resizes may rewrap the same xterm buffer.
   const sameSessions = (before, after) => before.sessions.every((s) => {
@@ -406,7 +452,7 @@ async function tabTilingRegressions() {
       window.__e2eTileObserver.observe(document.querySelector('#layout-root'), { childList: true, subtree: true }); return 1`);
     await focusSession(sessionsA[0].id);
     await evalJs(`document.querySelector('.workspace-tile[data-tab="${sessionB.tabId}"] .workspace-tile-header').click(); return 1`);
-    await sleep(180);
+    await settleUi(2);
     const focused = await snapshot();
     const mountChanges = Number(await evalJs(`return window.__e2eTileMountChanges`));
     check('T71 点击非活动窗格/标签标题只更新焦点,不摘挂任何平铺或终端节点', focused.activeId === sessionB.id
@@ -426,7 +472,7 @@ async function tabTilingRegressions() {
     await evalJs(`const stack = document.querySelector('#term-stack'); window.__e2eTilingStackStyle = stack.getAttribute('style');
       stack.style.flex = 'none'; stack.style.width = '480px'; stack.style.height = '240px'; return 1`);
     await waitEval(`return window.__nbTest.workspaceState().fits`, 'false');
-    await sleep(200);
+    await settleUi(2);
     const overflow = asObj(await evalJs(`return JSON.stringify((() => {
       const hint = document.querySelector('#workspace-layout-hint'), root = document.querySelector('#layout-root');
       const h = hint.getBoundingClientRect(), r = root.getBoundingClientRect();
@@ -438,7 +484,7 @@ async function tabTilingRegressions() {
       && sameSessions(geometry, await snapshot()), JSON.stringify(overflow));
     await evalJs(`const root = document.querySelector('#layout-root'); root.scrollLeft = root.scrollWidth; root.scrollTop = root.scrollHeight;
       document.querySelector('.tab[data-tab="${prior.activeTabId}"]').click(); return 1`);
-    await sleep(180);
+    await settleUi(2);
     const revealed = asObj(await evalJs(`return JSON.stringify((() => {
       const scroller = document.querySelector('#layout-root');
       const root = scroller.getBoundingClientRect();
@@ -451,7 +497,7 @@ async function tabTilingRegressions() {
     await evalJs(`const stack = document.querySelector('#term-stack');
       if (window.__e2eTilingStackStyle === null) stack.removeAttribute('style'); else stack.setAttribute('style', window.__e2eTilingStackStyle);
       delete window.__e2eTilingStackStyle; return 1`);
-    await sleep(200);
+    await settleUi(2);
     await focusSession(sessionB.id);
 
     // The inactive owner's explicit controls must not affect the active B tab.
@@ -588,7 +634,7 @@ async function aiCommandBlockRegressions() {
     const deadline = Date.now() + 5000;
     while (!predicate()) {
       if (Date.now() > deadline) throw new Error('等待 mock SSH 命令块输入超时');
-      await sleep(50);
+      await settleUi(2);
     }
   };
   const mark = () => ({ writes: sshd.shellWrites.length, commands: sshd.shellCommands.length });
@@ -736,7 +782,7 @@ async function aiCommandBlockRegressions() {
     await evalJs(`document.querySelector('#btn-confirm-cancel').click(); return 1`);
     await waitEval(`return window.__nbTest.confirmOpen()`, 'false');
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(5, 'execute'))}).disabled`, 'false');
-    await sleep(180);
+    await settleUi(2);
     check('T78e 取消示例参数确认不产生任何 SSH 输入或提交', noTraffic(placeholderCancelMark), JSON.stringify(traffic(placeholderCancelMark)));
     const placeholderMark = mark();
     await clickAction(5, 'execute');
@@ -744,7 +790,7 @@ async function aiCommandBlockRegressions() {
     await evalJs(`document.querySelector('#btn-confirm-ok').click(); return 1`);
     await waitSsh(() => sshd.shellCommands.length > placeholderMark.commands);
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(5, 'execute'))}).disabled`, 'false');
-    await sleep(180);
+    await settleUi(2);
     const placeholder = traffic(placeholderMark);
     check('T78f 接受示例参数确认后仅一次原文 SSH 提交,不替换 token/不重复确认',
       placeholder.writes.length === 1 && wireIs(placeholder, shellId, AI_COMMAND_BLOCKS[5].text + '\r')
@@ -771,7 +817,7 @@ async function aiCommandBlockRegressions() {
     await evalJs(`document.querySelector('#btn-confirm-cancel').click(); return 1`);
     await waitEval(`return window.__nbTest.confirmOpen()`, 'false');
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(1, 'execute'))}).disabled`, 'false');
-    await sleep(180);
+    await settleUi(2);
     check('T79b 取消多行确认不产生任何 SSH 输入或提交', noTraffic(cancelMark), JSON.stringify(traffic(cancelMark)));
     const multiMark = mark();
     await clickAction(1, 'execute');
@@ -802,7 +848,7 @@ async function aiCommandBlockRegressions() {
     await clickAction(1, 'insert');
     await waitSsh(() => sshd.shellWrites.length > insertMark.writes);
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(1, 'insert'))}).disabled`, 'false');
-    await sleep(180);
+    await settleUi(2);
     const inserted = traffic(insertMark);
     const afterInsertDiag = asObj(await evalJs(`return JSON.stringify(window.__nbTest.diagSource())`));
     check('T81 details 菜单仅填入完整多行,无末尾回车/SSH 提交/新的诊断命令',
@@ -810,26 +856,26 @@ async function aiCommandBlockRegressions() {
       && afterInsertDiag.cmd === beforeInsertDiag.cmd, JSON.stringify(inserted));
     // User-visible Ctrl+C discards the fixture's unsubmitted input before later cases.
     await evalJs(`window.__nbTest.write('\\x03'); return 1`);
-    await sleep(150);
+    await settleUi(2);
 
     const tabInsertMark = mark();
     await clickAction(9, 'insert');
     await waitSsh(() => sshd.shellWrites.length > tabInsertMark.writes);
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(9, 'insert'))}).disabled`, 'false');
-    await sleep(180);
+    await settleUi(2);
     const tabInserted = traffic(tabInsertMark);
     check('T81b 开启 bracketed paste 后含 TAB 单行精确填入,不改为空格/补全且不提交回车',
       wireIs(tabInserted, shellId, '\x1b[200~' + AI_COMMAND_BLOCKS[9].text + '\x1b[201~')
       && tabInserted.commands.length === 0, JSON.stringify(tabInserted));
     await evalJs(`window.__nbTest.write('\\x03'); return 1`);
-    await sleep(150);
+    await settleUi(2);
 
     const placeholderInsertMark = mark();
     const beforePlaceholderInsertDiag = asObj(await evalJs(`return JSON.stringify(window.__nbTest.diagSource())`));
     await clickAction(5, 'insert');
     await waitSsh(() => sshd.shellWrites.length > placeholderInsertMark.writes);
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(5, 'insert'))}).disabled`, 'false');
-    await sleep(180);
+    await settleUi(2);
     const placeholderInserted = traffic(placeholderInsertMark);
     const afterPlaceholderInsertDiag = asObj(await evalJs(`return JSON.stringify(window.__nbTest.diagSource())`));
     check('T81c 有提醒的仅填入不弹确认,bracketed 全文无末尾回车/命令增长/新诊断命令',
@@ -838,7 +884,7 @@ async function aiCommandBlockRegressions() {
       && placeholderInserted.commands.length === 0 && afterPlaceholderInsertDiag.cmd === beforePlaceholderInsertDiag.cmd,
       JSON.stringify(placeholderInserted));
     await evalJs(`window.__nbTest.write('\\x03'); return 1`);
-    await sleep(150);
+    await settleUi(2);
 
     readonlyOn = true;
     await evalJs(`window.__nbTest.runCommand('session.readonly'); return 1`);
@@ -874,7 +920,7 @@ async function aiCommandBlockRegressions() {
     await waitEval(`return document.querySelector(${JSON.stringify(actionSelector(0, 'execute'))}).disabled`, 'false');
     await clickAction(0, 'execute');
     await waitSsh(() => sshd.shellCommands.length > broadcastMark.commands);
-    await sleep(180);
+    await settleUi(2);
     const broadcast = traffic(broadcastMark);
     check('T83 广播选中两个真实会话时,AI 命令仍只发当前 activeId 的 SSH channel',
       broadcasting.broadcast.length === 2 && broadcasting.broadcast.includes(active.id) && broadcasting.broadcast.includes(peer.id)
@@ -908,7 +954,7 @@ async function aiCommandBlockRegressions() {
     await evalJs(`document.querySelector('#ai-send').click(); return 1`); // Actual busy-state Stop button.
     if (windowHidden) {
       // 隐藏窗口的流式回调被暂停,中止时序不可观测:确认请求已发即可
-      await sleep(300);
+      await settleUi(2);
     } else {
       await waitEval(`return document.querySelector(${JSON.stringify(bubble)})?.dataset.responseState`, 'aborted', 20000)
         .catch(() => { /* mock 流可能先于停止请求完成:块状态断言仍会校验 */ });
@@ -1108,7 +1154,7 @@ async function aiHostToolRegressions() {
     for (let i = 0; i < 50; i += 1) {
       nameAfterScope = await targetName();
       if (nameAfterScope !== '未选主机') break;
-      await sleep(100);
+      await settleUi(2);
     }
     check('T-TM3 重新勾选主机范围:主机钮显示当前主机或台数,档位回默认自动执行档',
       nameAfterScope !== '未选主机',
@@ -1223,10 +1269,10 @@ async function aiHostToolRegressions() {
     await setBase('/tools/stop');
     await send('跑个长任务');
     await waitEval(`return [...document.querySelectorAll('${view} .ai-step[data-tool="exec"]')].pop()?.querySelector('.ai-step-status')?.textContent || ''`, '运行中', 30000);
-    await sleep(800);
+    await settleUi(4);
     await evalJs(`document.querySelector('#ai-send').click(); return 1`);
     await waitEval(`return [...document.querySelectorAll('${view} .ai-step[data-tool="exec"]')].pop()?.dataset.status`, 'aborted', 15000);
-    await sleep(2500);
+    await waitLocal(() => !spawnSync('pgrep', ['-f', 'sleep 31.5']).stdout.toString().trim(), 2500, 80);
     const alive = spawnSync('pgrep', ['-f', 'sleep 31.5']).stdout.toString().trim();
     check('T95f 停止立即结束远端进程组,迟到的副作用不发生',
       !alive && !fs.existsSync(sshd.toReal('/home/user/data/late-marker')), JSON.stringify({ alive }));
@@ -1382,7 +1428,7 @@ async function aiHostToolRegressions() {
       const pkgCard = await cardInfo();
       await clickButton(`#ai-confirm-anchor .ai-confirm`, '跳过');
       await waitEval(lastBubble, 'KILL-DONE', 30000);
-      for (let i = 0; i < 30 && victims.some((p) => isAlive(p.pid)); i++) await sleep(100);
+      await waitLocal(() => victims.every((p) => !isAlive(p.pid)), 5000, 60);
       const killTag = await evalJs(lastTagTitle);
       check('T-AT14 结束进程按进程名授权:同名第二条免确认并标注;PID 1 与无法模拟的卸载仍逐条确认',
         killCard.allow.includes('结束进程') && killCard.allow.includes('sleep')
@@ -1408,7 +1454,7 @@ async function aiHostToolRegressions() {
       danger: document.querySelector('#btn-confirm-ok').classList.contains('danger'),
     })`));
     await evalJs(`document.querySelector('#btn-confirm-cancel').click(); return 1`);
-    await sleep(150);
+    await settleUi(2);
     const modeAfterCancel = await evalJs(`return document.querySelector('#ai-mode-trigger').dataset.mode`);
     check('T-AT15a 切「完全托管」必须过危险确认(红色按钮、写明不再逐条确认),取消则档位不变(仍为默认自动档)',
       fullConfirm.title.includes('完全托管') && fullConfirm.message.includes('不再逐条确认') && fullConfirm.danger
@@ -1480,7 +1526,7 @@ async function aiTargetRegressions() {
   try {
     // T-TG1: 新对话 + 已连接标签 → 输入框左下角主机钮位于 composer，v2 默认空范围（0 台，不再偷快照活动终端）
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
-    await sleep(200);
+    await settleUi(2);
     const tg1 = asObj(await evalJs(`return JSON.stringify({
       name: document.querySelector('#ai-scope-name')?.textContent,
       inTools: !!document.querySelector('.ai-composer-tools #ai-scope-trigger'),
@@ -1526,7 +1572,7 @@ async function aiTargetRegressions() {
       await waitEval(`return document.querySelector('#ai-send').title`, '发送', 30000);
     }
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`);
-    await sleep(200);
+    await settleUi(2);
     const newTh = asObj(await evalJs(`return JSON.stringify(window.__nbTest.aiThreads().find(t => t.active))`));
     check('T-TG7 新对话默认 0 台范围、默认执行档(auto)且授权为空',
       newTh.id !== curTh.id && Array.isArray(newTh.scope) && newTh.scope.length === 0
@@ -1550,7 +1596,7 @@ async function aiTargetRegressions() {
 
     // 退出菜单,避免影响后续
     await evalJs(`const m = document.querySelector('#ai-scope-menu'); if (!m.classList.contains('hidden')) document.querySelector('#ai-scope-trigger').click(); return 1`);
-    await sleep(120);
+    await settleUi(2);
   } finally {
     await evalJs(`document.querySelector('#ai-thread-new').click(); return 1`).catch(() => {});
   }
@@ -1628,16 +1674,17 @@ async function main() {
   proc.stdout.on('data', (d) => appLogs.push(String(d)));
   proc.stderr.on('data', (d) => appLogs.push(String(d)));
 
-  // 等测试桥
-  const t0 = Date.now();
-  for (;;) {
-    if (fs.existsSync(portFile)) {
-      bridge = Number(fs.readFileSync(portFile, 'utf8').trim());
-      if (bridge > 0) break;
+  // 等测试桥：纯本地轮询端口文件，未拿到有效端口前绝不向 bridge 发 HTTP 请求
+  const bridgeReady = await waitLocal(() => {
+    if (!fs.existsSync(portFile)) return false;
+    const port = Number(fs.readFileSync(portFile, 'utf8').trim());
+    if (port > 0) {
+      bridge = port;
+      return true;
     }
-    if (Date.now() - t0 > 40000) throw new Error('测试桥启动超时');
-    await sleep(300);
-  }
+    return false;
+  }, 40000, 100);
+  if (!bridgeReady) throw new Error('测试桥启动超时');
   console.log(`测试桥 :${bridge}`);
   try {
     const { execFileSync } = await import('node:child_process');
@@ -1648,16 +1695,15 @@ async function main() {
       // occlusion 消除前,下面的预检必然假失败。
       // 预算放宽到 20s:宿主桌面常有全屏应用占住当前 Space,窗口落位/Space
       // 切换/首次合成可能比应用启动本身慢得多,3 秒窗口不够。
-      for (let i = 0; i < 40; i++) {
+      await waitLocal(async () => {
         try {
           execFileSync('osascript', ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${proc.pid}) to true`]);
         } catch { /* 无辅助功能权限:照跑,预检自会报 */ }
         // 测试模式通道:窗口跟随所有 Space + 聚焦。宿主全屏应用占住当前
         // Space 时 AX 置前台会静默失效,这是唯一可靠的可见性手段。
         try { await evalJs(`return await window.nebula.testPinWindow() !== undefined || 'pinned'`, 6000); } catch { /* webview 未就绪或旧二进制:下一轮再试 */ }
-        await sleep(500);
-        try { if (await evalJs(`return document.visibilityState`, 4000) === 'visible') break; } catch { /* webview 未就绪:继续 */ }
-      }
+        try { return (await evalJs(`return document.visibilityState`, 4000)) === 'visible'; } catch { return false; }
+      }, 20000, 200);
     }
   } catch { /* 非 macOS 或无辅助功能权限:照跑,审计各自有超时兜底 */ }
 
@@ -1742,7 +1788,7 @@ async function main() {
   check('T5 SSH 连接 + 终端输出', true);
 
   // legacy hex 指纹被兼容(连接已成功)后,记录必须被自愈升级为现行 base64 格式
-  await sleep(500);
+  await settleUi(4);
   const upgradedFp = JSON.parse(fs.readFileSync(path.join(userData, 'nebulashell-config.json'), 'utf8')).knownHosts[tofuKey];
   check(
     'T5b legacy hex 指纹放行并自愈升级为 base64',
@@ -1899,7 +1945,7 @@ async function main() {
     await evalJs(`window.__nbTest.sendEnter('${target.paneId}'); return 1`);
     await waitEval(`return window.__nbTest.workspaceState().sessions.find(s => s.id === '${target.id}').status`, 'connected', 30000);
     let content1 = '';
-    for (let i = 0; i < 30 && !(content1 = fs.readFileSync(logPath, 'utf8')).includes('已重新连接'); i++) await sleep(300);
+    await waitLocal(() => (content1 = fs.readFileSync(logPath, 'utf8')).includes('已重新连接'), 5000, 60);
     check('T86c 手动断开→回车重连:同一文件续录,含「已手动断开」「已重新连接」标记',
       content1.includes('已手动断开') && content1.includes('已重新连接'),
       JSON.stringify({ markers: ['已手动断开', '已重新连接'].map((m) => content1.includes(m)) }));
@@ -1940,7 +1986,7 @@ async function main() {
       })
       .join('');
     let content3 = '';
-    for (let i = 0; i < 40 && !dropDisconnectRe.test(content3 = fs.readFileSync(started2.file, 'utf8')); i++) await sleep(300);
+    await waitLocal(() => dropDisconnectRe.test(content3 = fs.readFileSync(started2.file, 'utf8')), 6000, 60);
     const dropMatch = content3.match(dropDisconnectRe);
     const dropLogStatus = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
     check('T86g 网络中断:数据泵写入非手动断连标记(连接被对端关闭/连接被重置/网络中断)且不切换录制文件',
@@ -1953,7 +1999,7 @@ async function main() {
     // 超时再就地回车兜底。断言目标是同一文件续录 + 断开→重连→新输出顺序。
     let reconnected = false;
     for (let i = 0; i < 24 && !reconnected; i++) {
-      await sleep(500);
+      await settleUi(4);
       reconnected = (await evalJs(`return window.__nbTest.workspaceState().sessions.find(s => s.id === '${target.id}').status`) === 'connected');
     }
     if (!reconnected) {
@@ -1964,12 +2010,11 @@ async function main() {
       await waitEval(`return window.__nbTest.workspaceState().sessions.find(s => s.id === '${target.id}').status`, 'connected', 30000);
     }
     let content4 = '';
-    for (let i = 0; i < 40; i++) {
+    await waitLocal(() => {
       content4 = fs.readFileSync(started2.file, 'utf8');
       const mRec = content4.match(reconnectedRe);
-      if (mRec && extractCastOutput(content4.slice(mRec.index + mRec[0].length)).includes('Welcome to NebulaShell mock sshd')) break;
-      await sleep(300);
-    }
+      return !!(mRec && extractCastOutput(content4.slice(mRec.index + mRec[0].length)).includes('Welcome to NebulaShell mock sshd'));
+    }, 6000, 60);
     const afterReconnectLog = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
     const discMatch4 = content4.match(dropDisconnectRe);
     const recMatch4 = content4.match(reconnectedRe);
@@ -2009,7 +2054,7 @@ async function main() {
     const textPath = textStarted.file;
     check('T87a0 显式 format:text 落盘为 .log', textStarted.format === 'text' && textPath.endsWith('.log'), JSON.stringify(textStarted));
     let textPreamble = '';
-    for (let i = 0; i < 30 && !(textPreamble = fs.readFileSync(textPath, 'utf8')).includes('----- 以下为实时记录 -----'); i++) await sleep(100);
+    await waitLocal(() => (textPreamble = fs.readFileSync(textPath, 'utf8')).includes('----- 以下为实时记录 -----'), 5000, 60);
     check('T87a1 纯文本录制完成异步 preamble 后再写入', textPreamble.includes('----- 以下为实时记录 -----'), textPreamble.slice(-160));
     await waitEval(`return window.__nbTest.workspaceState(true).sessions.find(s => s.id === '${target.id}').buffer.includes('Welcome to NebulaShell mock sshd')`, 'true', 10000);
     // 用 mock 的固定应答命令验证「手敲行 + 输出行各成一行」:whoami 的 'root' 在提示符与
@@ -2022,7 +2067,7 @@ async function main() {
     for (let i = 0; i < 30 && !bRan; i++) {
       if (i === 0) await evalJs(`window.__nbTest.sendText('${target.paneId}', ${JSON.stringify(bLine)}); window.__nbTest.sendEnter('${target.paneId}'); return 1`);
       else if (i === 10) await evalJs(`window.__nbTest.sendEnter('${target.paneId}'); return 1`);
-      await sleep(200);
+      await settleUi(2);
       bRan = (await probeCount()) > probesBefore;
     }
     check('T87b0 手敲命令已真实执行(新增 PROBE-OK 输出行)', bRan, String(bRan));
@@ -2032,7 +2077,7 @@ async function main() {
     await evalJs(`document.querySelector('#log-badge').click(); return 1`);
     await waitEval(`return ${logActiveExpr}`, 'false', 10000);
     let c1 = '';
-    for (let i = 0; i < 50 && !(c1 = fs.readFileSync(textPath, 'utf8')).match(/\[\d\d:\d\d:\d\d\]/); i++) await sleep(100);
+    await waitLocal(() => /\[\d\d:\d\d:\d\d\]/.test(c1 = fs.readFileSync(textPath, 'utf8')), 6000, 60);
     const preStart = c1.indexOf('----- 以下为开始记录前屏幕上已有的内容');
     const liveStart = c1.indexOf('----- 以下为实时记录 -----');
     const LIVE_MARK = '----- 以下为实时记录 -----\n';
@@ -2064,7 +2109,7 @@ async function main() {
       const started3 = asObj(await evalJs(`return (async () => { const r = await ${logStatus}; return JSON.stringify(r.data); })()`));
       const fmtPath = started3.file;
       let samplePreamble = '';
-      for (let i = 0; i < 50 && !(samplePreamble = fs.readFileSync(fmtPath, 'utf8')).includes('----- 以下为实时记录 -----'); i++) await sleep(100);
+      await waitLocal(() => (samplePreamble = fs.readFileSync(fmtPath, 'utf8')).includes('----- 以下为实时记录 -----'), 6000, 60);
       check('T87c0 纯文本样本等待 preamble 落盘', samplePreamble.includes('----- 以下为实时记录 -----'), samplePreamble.slice(-100));
       // 样本命令逐条发,并等目标输出出现在终端缓冲里再发下一条 —— 背靠背连发会
       // 在 shell 还没就绪时丢第一条(nb-color 曾整条不落盘,看起来像"颜色序列没丢弃")。
@@ -2074,7 +2119,7 @@ async function main() {
         for (let i = 0; i < 60; i++) {
           if (i === 0) await evalJs(`window.__nbTest.sendText('${target.paneId}', ${JSON.stringify(cmd)}); window.__nbTest.sendEnter('${target.paneId}'); return 1`);
           else if (i === 20 || i === 40) await evalJs(`window.__nbTest.sendEnter('${target.paneId}'); return 1`);
-          await sleep(250);
+          await settleUi(2);
           const buf = String(await evalJs(`return window.__nbTest.workspaceState(true).sessions.find((s) => s.id === '${target.id}').buffer`));
           if (buf.includes(mark)) return;
         }
@@ -2086,7 +2131,7 @@ async function main() {
       await sendSample('nb-title', 'title-ok');
       await sendSample('nb-chunked', 'chunked-chunked-done-9137');
       let fmt = '';
-      for (let i = 0; i < 30 && !(fmt = fs.readFileSync(fmtPath, 'utf8')).includes('chunked-chunked-done-9137'); i++) await sleep(300);
+      await waitLocal(() => (fmt = fs.readFileSync(fmtPath, 'utf8')).includes('chunked-chunked-done-9137'), 6000, 60);
       check('T87c 进度条只留最后一帧', /^\[\d\d:\d\d:\d\d\] 100%$/m.test(fmt), JSON.stringify({ p: /^\[\d\d:\d\d:\d\d\] 100%$/m.test(fmt) }));
       check('T87d 颜色序列丢弃',
       /^\[\d\d:\d\d:\d\d\] RED-9137 plain$/m.test(fmt), JSON.stringify({ m: /RED-9137 plain/.test(fmt), live: fmt.slice(Math.max(0, fmt.indexOf('----- 以下为实时记录 -----'))).slice(-400) }));
@@ -2145,7 +2190,7 @@ async function main() {
         return { id: s.id, file: s.logFile }; })())`));
       const autoFile = auto.file;
       let autoHead = '';
-      for (let i = 0; i < 30 && !(autoHead = fs.readFileSync(autoFile, 'utf8')).includes('Welcome to NebulaShell mock sshd'); i++) await sleep(300);
+      await waitLocal(() => (autoHead = fs.readFileSync(autoFile, 'utf8')).includes('Welcome to NebulaShell mock sshd'), 5000, 60);
       const autoCast = autoHead.split('\n').map((line) => { try { return JSON.parse(line); } catch { return null; } });
       const autoHeaders = autoCast.filter((line) => line && !Array.isArray(line) && line.version === 2);
       const autoWelcome = autoCast.some((line) => Array.isArray(line) && line[1] === 'o' && String(line[2] || '').includes('Welcome to NebulaShell mock sshd'));
@@ -2154,7 +2199,7 @@ async function main() {
         JSON.stringify({ file: autoFile, headers: autoHeaders.length, welcome: autoWelcome, head: autoHead.slice(0, 240) }));
       // 自动重连同一会话:断开 → 重连,同一文件续录,文件头不重复
       await evalJs(`document.querySelector('#btn-disconnect').click(); return 1`);
-      await sleep(800);
+      await settleUi(4);
       await evalJs(`window.__nbTest.sendEnter(window.__nbTest.workspaceState().sessions.find(s => s.id === '${auto.id}').paneId); return 1`);
       await waitEval(`return window.__nbTest.workspaceState().sessions.find(s => s.id === '${auto.id}').status`, 'connected', 30000);
       const autoAfter = asObj(await evalJs(`return JSON.stringify(window.__nbTest.workspaceState().sessions.find(s => s.id === '${auto.id}').logActive)`));
@@ -2166,7 +2211,7 @@ async function main() {
       const autoTab = asObj(await evalJs(`return JSON.stringify(window.__nbTest.workspaceState().tabs.find(x => x.panes.some(p => p.sessionId === '${auto.id}'))?.id)`));
       await evalJs(`document.querySelector('#tabs .tab[data-tab="${autoTab}"] .tab-close')?.click(); return 1`)
         .catch(() => {});
-      await sleep(600);
+      await settleUi(4);
       await evalJs(`return (async () => { await window.nebula.invoke('settings:save', { sessionLog: { auto: false, timestamps: true } }); return 1; })()`);
       const restored = asObj(await evalJs(`return (async () => { const r = await window.nebula.invoke('settings:get'); return JSON.stringify(r.data.sessionLog.auto); })()`));
       check('T87l 设置恢复:auto 关', restored === false, JSON.stringify({ restored }));
@@ -2188,7 +2233,7 @@ async function main() {
   check('T7 删除弹出应用内确认框(替代失效的 confirm)', await evalJs(`return window.__nbTest.confirmOpen()`) === true);
 
   await evalJs(`document.querySelector('#btn-confirm-ok').click(); return 1`);
-  await sleep(800);
+  await settleUi(4);
   const afterDel = await evalJs(`
     return (async () => {
       const r = await window.nebula.invoke('hosts:list');
@@ -2211,7 +2256,7 @@ async function main() {
   check('T9e0 首次使用:0 模型触发钮点击直达 AI 设置分区',
     unsetCta.settings === true && unsetCta.section === 'ai' && unsetCta.unset === true, JSON.stringify(unsetCta));
   await evalJs(`document.querySelector('#btn-ai-cancel').click(); return 1`);
-  await sleep(200);
+  await settleUi(2);
   await openAiSettings();
   await evalJs(`
     document.querySelector('#ai-provider').value = 'custom';
@@ -2265,18 +2310,18 @@ async function main() {
 
   // Esc 只关最上层:模型弹框关闭后,AI 设置必须还开着(否则用户的编辑内容凭空消失)
   await focusedKey('Escape');
-  await sleep(200);
+  await settleUi(2);
   const escState = asObj(await evalJs(`return JSON.stringify({ picker: window.__nbTest.modelPickerOpen(), settings: window.__nbTest.aiSettingsOpen() })`));
   check('T9j Esc 只关最上层的模型弹框,AI 设置仍打开', escState.picker === false && escState.settings === true, JSON.stringify(escState));
 
   // 重新勾选并确定:勾中的模型必须出现在"模型"一栏(chip)并成为生效模型
   await evalJs(`document.querySelector('#btn-ai-fetch-models').click(); return 1`);
-  await sleep(400);
+  await settleUi(2);
   await evalJs(`window.__nbTest.modelPickerSelectNone(); return 1`);
   await evalJs(`window.__nbTest.modelPickerToggle('mock-model-2'); return 1`);
   await evalJs(`window.__nbTest.modelPickerToggle('mock-model-3'); return 1`);
   await evalJs(`document.querySelector('#btn-model-picker-ok').click(); return 1`);
-  await sleep(200);
+  await settleUi(2);
   const applied = asObj(await evalJs(`return JSON.stringify({
     chips: window.__nbTest.modelChips(),
     active: window.__nbTest.modelChipActive(),
@@ -2330,7 +2375,7 @@ async function main() {
   // (T9n「模型栏与拉取模型按钮等高」已移除:model-chip 重设计后 chips 为多行
   // 布局,与单颗按钮等高的旧契约不再成立,断言口径待重设计收尾后重定。)
   await evalJs(`document.querySelector('#btn-ai-cancel').click(); return 1`);
-  await sleep(200);
+  await settleUi(2);
 
   // (T9o「设置/关闭按钮间距与等高」已移除:头部 ⚙ 已于 2026-10-11 删除,
   // 全局设置与模型菜单「管理模型」是仅存的两个 AI 设置入口。)
@@ -2465,7 +2510,7 @@ async function main() {
     JSON.stringify(delState));
   // 抽屉关掉,避免遮挡后续用例的点击(删除动作不再自动收起抽屉)
   await evalJs(`document.querySelector('#ai-drawer-close')?.click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
 
   // 还原 base,后续用例仍走正常端点
   await openAiSettings();
@@ -2474,7 +2519,7 @@ async function main() {
     document.querySelector('#ai-baseurl').dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('#ai-apikey').value = 'sk-mock';
     document.querySelector('#btn-ai-save').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
 
   // 「生成命令」按钮已移除(与"直接提问"重复,且输入框本身就能描述需求)
   const genGone = asObj(await evalJs(`return JSON.stringify({ gone: window.__nbTest.genButtonGone(), noTemp: !window.__nbTest.hasTempField() })`));
@@ -2505,7 +2550,7 @@ async function main() {
     const btn = document.querySelector('#ai-messages .ai-thread-view.active .ai-msg .ai-copy');
     if (!btn) throw new Error('欢迎消息复制按钮未找到');
     btn.click(); return JSON.stringify({ installed, before: btn.className, text: btn.closest('.ai-msg')?.querySelector('.ai-body')?.textContent });`);
-  await sleep(150);
+  await settleUi(2);
   const copyState = asObj(await evalJs(`return JSON.stringify({ toast: document.querySelector('#toasts').textContent,
     copiedText: window.__copiedText,
     button: document.querySelector('#ai-messages .ai-thread-view.active .ai-msg .ai-copy')?.className,
@@ -2536,7 +2581,7 @@ async function main() {
     document.querySelector('#ai-baseurl').dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('#ai-apikey').value = 'sk-mock';
     document.querySelector('#btn-ai-save').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
 
   // —— 滚动行为:贴底跟随 + "回到底部"按钮(T9x 系列) ——
   // /long 端点 120 段 × 60ms 流式,把消息区撑出滚动条。断言全部走 DOM 桥。
@@ -2558,7 +2603,7 @@ async function main() {
   check('T9x1 流式期间贴底跟随最新内容', t9x1 === true, String(t9x1));
   // T9x2: 流式中上滚阅读不被拽回,按钮浮现
   await evalJs(`document.querySelector('#ai-messages').scrollTop = 0; return 1`);
-  await sleep(500);
+  await settleUi(4);
   const t9x2 = asObj(await evalJs(`return JSON.stringify((() => {
     const b = document.querySelector('#ai-messages');
     return { st: Math.round(b.scrollTop), btn: document.querySelector('#ai-scroll-bottom').classList.contains('show'),
@@ -2588,13 +2633,13 @@ async function main() {
   check('T9x4 回复完成后停在底部,按钮隐藏', t9x4 === true, String(t9x4));
   // T9x5: 空闲态上滚浮现按钮,点击(平滑)回底后按钮隐藏
   await evalJs(`document.querySelector('#ai-messages').scrollTop = 0; return 1`);
-  await sleep(300);
+  await settleUi(2);
   const t9x5a = asObj(await evalJs(`return JSON.stringify((() => {
     const b = document.querySelector('#ai-messages');
     return { st: Math.round(b.scrollTop), btn: document.querySelector('#ai-scroll-bottom').classList.contains('show') };
   })())`));
   await evalJs(`document.querySelector('#ai-scroll-bottom').click(); return 1`);
-  await sleep(900); // 平滑滚动约 300ms,等动画结束再断言
+  await waitEval(`return String((() => { const b = document.querySelector('#ai-messages'); return !b || Math.abs(b.scrollHeight - b.clientHeight - b.scrollTop) <= 8; })())`, 'true', 2000).catch(() => {});
   const t9x5b = asObj(await evalJs(`return JSON.stringify((() => {
     const b = document.querySelector('#ai-messages');
     return { off: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight),
@@ -2607,7 +2652,7 @@ async function main() {
   // T9x6: 面板隐藏期间收到完整回复,经真实入口(标题栏右侧工具栏开关)收起再
   // 重开后自动贴底 —— display:none 下滚动全是空操作,重开必须补一次。
   await sendAi('隐藏面板滚动测试');
-  await sleep(400);
+  await settleUi(2);
   await evalJs(`document.querySelector('#rail-ai').click(); return 1`);
   // 第二轮流式正文与第一轮相同,用"第120段"出现次数 ≥2 判断第二轮收完
   await waitEval(`return document.querySelector('#ai-messages').textContent.split('长回复第120段').length - 1 >= 2
@@ -2626,7 +2671,7 @@ async function main() {
     document.querySelector('#ai-baseurl').dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('#ai-apikey').value = 'sk-mock';
     document.querySelector('#btn-ai-save').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
 
   await aiCommandBlockRegressions();
   await aiHostToolRegressions();
@@ -2666,7 +2711,7 @@ async function main() {
     document.querySelector('#ai-baseurl').dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('#ai-apikey').value = 'sk-err';
     document.querySelector('#btn-ai-save').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   await sendAi('T9c2-retry');
   await waitEval(`return [...document.querySelectorAll('#ai-messages .ai-thread-view.active .ai-msg')].at(-1)?.dataset.responseState || ''`, 'failed', 20000);
   const failShape = asObj(await evalJs(`return JSON.stringify((() => {
@@ -2687,7 +2732,7 @@ async function main() {
     document.querySelector('#ai-baseurl').dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('#ai-apikey').value = 'sk-mock';
     document.querySelector('#btn-ai-save').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   await evalJs(`
     const msgs = document.querySelectorAll('#ai-messages .ai-thread-view.active .ai-msg');
     msgs[msgs.length - 1].querySelector('.ai-retry').click(); return 1`);
@@ -2720,7 +2765,7 @@ async function main() {
   for (let i = 0; i < 2; i++) {
     try { await waitEval(`return String(!!(window.__nbTest.filePanel(0) || {}).cwd)`, 'true', 6000); break; } catch {
       await evalJs(`if (!document.querySelector('#sidebar').classList.contains('collapsed')) document.querySelector('#rail-hosts').click(); return 1`);
-      await sleep(500);
+      await settleUi(4);
       await layoutMenu('tab.file.add');
     }
   }
@@ -2980,7 +3025,7 @@ async function main() {
     return { x: Math.round((r.left + r.width / 2) * k), y: Math.round((r.top + r.height / 2) * k) };
   })())`));
   await evalJs(`window.__nbTest.fireDragDrop('enter', [${JSON.stringify(dropSrc)}], { x: ${paneRect.x}, y: ${paneRect.y} }); return 1`);
-  await sleep(300);
+  await settleUi(2);
   const hintShown = await evalJs(`return String(window.__nbTest.dropHintVisible())`);
   check('T55 拖入文件分屏时显示上传提示', hintShown === 'true', hintShown);
   await evalJs(`window.__nbTest.fireDragDrop('drop', [${JSON.stringify(dropSrc)}], { x: ${paneRect.x}, y: ${paneRect.y} }); return 1`);
@@ -3110,7 +3155,7 @@ async function main() {
   // 关闭第二个文件分屏 → 布局自动回填,屏0 浏览状态保留
   await evalJs(`return String(!document.querySelector('#btn-file-tasks-clear-all').classList.contains('hidden'))`);
   await evalJs(`document.querySelector('#btn-file-tasks-clear-all').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   const fm6a = asObj(await evalJs(`return JSON.stringify({ tasks: window.__nbTest.fileTasks().tasks.length, btnHidden: window.__nbTest.fileTasks().statusBarBtn === false })`));
   check('FM6a 清除任务后状态栏任务入口隐藏', fm6a.tasks === 0 && fm6a.btnHidden === true, JSON.stringify(fm6a));
   const pane0Before = asObj(await evalJs(`return JSON.stringify(window.__nbTest.filePanel(0))`));
@@ -3129,7 +3174,7 @@ async function main() {
   // 依赖函数本身 + .selected 类名渲染断言。
   const pickRow = async (i, mods) => {
     await evalJs(`return window.__nbTest.fileSelect(${i}, ${JSON.stringify(mods)})`);
-    await sleep(120);
+    await settleUi(2);
     return evalJs(`return [...document.querySelectorAll('.term-pane.file-pane')[0].querySelectorAll('.file-row.selected')].map((r) => r.dataset.name).join(',')`);
   };
   await pickRow(0, {});
@@ -3151,7 +3196,7 @@ async function main() {
   // 菜单文案带「(2 项)」,按前缀「下载」匹配按钮。
   const selBefore = await evalJs(`return JSON.stringify(window.__nbTest.filePanel(0).selections || [])`);
   await evalJs(`return window.__nbTest.fileCtxMenu('srcdir')`);
-  await sleep(200);
+  await settleUi(2);
   const fm7diag = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.ctxMenuOpen(),
     items: [...document.querySelectorAll('#ctx-menu .ctx-item')].map((b) => b.textContent.trim()).slice(0, 6) })`));
   fm7diag.selBefore = selBefore;
@@ -3181,7 +3226,7 @@ async function main() {
     check('FM7c 批量下载落盘', false, `TIMEOUT tasks=${snap} root=${ls}`);
     throw e;
   }
-  await sleep(400);
+  await settleUi(2);
   // 落盘前先取任务终态明细:done=0 时必有前端链路错误,直接在 detail 透出
   const dlDetail = await evalJs(`return JSON.stringify({ toasts: document.querySelector('#toasts').textContent, tasks: window.__nbTest.fileTasks().tasks.slice(0, 2) })`);
   // Node 侧校验落盘:copy-src.txt/srcdir(嵌套/点文件/空目录),异常也进 detail
@@ -3224,7 +3269,7 @@ async function main() {
   const taskOf = (prefix) => `return JSON.stringify(window.__nbTest.fileTasks().tasks.find((t) => t.label.startsWith(${JSON.stringify(prefix)})) || null)`;
   // 先单选目录 data,README.md 就不在多选组里,右键菜单只针对它
   await evalJs(`window.__nbTest.fileSelect(0, {}, 0); return 1`);
-  await sleep(150);
+  await settleUi(2);
   await evalJs(`window.__nbTest.fileCtxMenu('README.md'); return String(window.__nbTest.ctxItemClick('下载…'))`);
   await waitEval(taskOf('下载 README.md'), '已完成', 20000);
   const fm8 = asObj(await evalJs(`return JSON.stringify({
@@ -3517,7 +3562,7 @@ async function main() {
     const s = window.__nbTest.cloudForm();
     window.__nbTest.cloudFormSave();
     return JSON.stringify({ secretLabel: s.secretLabel, keyIdLabel: s.keyIdLabel, secretValue: s.secretValue, eyeHidden: s.eyeHidden })`));
-  await sleep(400);
+  await settleUi(2);
   const vendorBlocked = asObj(await evalJs(`
     return (async () => {
       const r = await window.nebula.invoke('cloud:accounts');
@@ -3533,9 +3578,9 @@ async function main() {
     `${JSON.stringify(vendorSwitch)} | ${JSON.stringify(vendorBlocked)}`,
   );
   await evalJs(`document.querySelector('#btn-cloud-form-cancel').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   await evalJs(`window.__nbTest.dismissSettings(); document.querySelector('#modal-settings').classList.add('hidden'); return 1`);
-  await sleep(300);
+  await settleUi(2);
 
   // 同一主机再开一个独立标签(回归:此前同主机点击只切焦点,无法多开会话)
   const beforeTabs = Number(await evalJs(`return document.querySelectorAll('.tab').length`));
@@ -3560,11 +3605,68 @@ async function main() {
     JSON.stringify(fpFollow),
   );
 
+  // T19b 断链态纯文件分屏：「打开终端」按钮必须绕过 .stale pointer-events:none 拦截，
+  // 真实命中测试可点击并打开新终端窗格，而同栏其他操作按钮（如刷新）仍处于 pointer-events:none。
+  {
+    await evalJs(`[...document.querySelectorAll('.tab')][1].click(); return 1`);
+    await layoutMenu('tab.file.add');
+    await waitEval(`return String((() => { const fp = window.__nbTest.filePanel(0); return !!fp && !fp.stale && !!fp.cwd; })())`, 'true', 20000);
+    const tab1Info = asObj(await evalJs(`return JSON.stringify((() => {
+      const ws = window.__nbTest.workspaceState();
+      const tab = ws.tabs.find((t) => t.id === ws.activeTabId);
+      const termPane = (tab?.panes || []).find((p) => p.sessionId);
+      return { tabId: tab?.id || '', termPaneId: termPane?.id || '', sessionId: termPane?.sessionId || '' };
+    })())`));
+    await evalJs(`document.querySelector('.term-pane[data-pane="${tab1Info.termPaneId}"] .pane-close-btn').click(); return 1`);
+    await waitEval(`return String(!!document.querySelector('.term-pane.file-pane .fp-open-terminal'))`, 'true', 15000);
+    await evalJs(`window.__nbTest.runCommand('session.disconnect'); return 1`);
+    await waitEval(`return String(!!document.querySelector('.term-pane.file-pane.stale .fp-open-terminal'))`, 'true', 15000);
+    const staleBtnProbe = asObj(await evalJs(`return JSON.stringify((() => {
+      const pane = document.querySelector('.term-pane.file-pane.stale');
+      const btn = pane?.querySelector('.fp-open-terminal');
+      const refresh = pane?.querySelector('.fp-refresh');
+      if (!btn || !refresh) return { ok: false };
+      const csBtn = getComputedStyle(btn);
+      const csRef = getComputedStyle(refresh);
+      const r = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        ok: true,
+        btnPointerEvents: csBtn.pointerEvents,
+        btnOpacity: Number(csBtn.opacity),
+        refreshPointerEvents: csRef.pointerEvents,
+        hitMatchesBtn: hit === btn || hit?.closest?.('.fp-open-terminal') === btn,
+      };
+    })())`));
+    await evalJs(`document.querySelector('.term-pane.file-pane.stale .fp-open-terminal').click(); return 1`);
+    await waitEval(`return String((() => {
+      const ws = window.__nbTest.workspaceState();
+      const tab = ws.tabs.find((t) => t.id === ${JSON.stringify(tab1Info.tabId)});
+      const termPane = (tab?.panes || []).find((p) => p.sessionId);
+      const sess = termPane && ws.sessions.find((s) => s.id === termPane.sessionId);
+      return !!sess && sess.status === 'connected' && !document.querySelector('.term-pane.file-pane .fp-open-terminal');
+    })())`, 'true', 25000);
+    check(
+      'T19b 断链纯文件分屏:「打开终端」不被 .stale pointer-events:none 拦截且真实点击可打开终端',
+      staleBtnProbe.ok === true
+        && staleBtnProbe.btnPointerEvents !== 'none'
+        && staleBtnProbe.btnOpacity > 0.9
+        && staleBtnProbe.refreshPointerEvents === 'none'
+        && staleBtnProbe.hitMatchesBtn === true,
+      JSON.stringify(staleBtnProbe),
+    );
+    // 清理临时文件分屏并切回 tab 0，保持后续用例初始现场不变
+    await evalJs(`document.querySelector('.term-pane.file-pane .pane-close-btn')?.click(); return 1`);
+    await waitEval(`return String(!document.querySelector('.term-pane.file-pane'))`, 'true', 10000);
+    await evalJs(`[...document.querySelectorAll('.tab')][0].click(); return 1`);
+    await waitEval(`return String((() => { const fp = window.__nbTest.filePanel(0); return !!fp && !fp.stale && !!fp.cwd; })())`, 'true', 15000);
+  }
+
   // 诊断报错只取"最后一次输入的命令 + 其后的控制台输出",不再扫整屏:
   // 整屏里早前的欢迎横幅等无关内容会稀释诊断焦点。
   // 此刻 ui-a 会话已连接,直接敲一条带标记的命令。
   await evalJs(`window.__nbTest.write('echo NB_DIAG_MARK_42\\r'); return 1`);
-  await sleep(900);
+  await settleUi(4);
   const diagSrc = asObj(await evalJs(`return JSON.stringify(window.__nbTest.diagSource())`));
   check('T9x 诊断素材 = 最后一次命令及其后的输出(不含更早的整屏)',
     diagSrc.cmd.includes('NB_DIAG_MARK_42') && diagSrc.output.includes('NB_DIAG_MARK_42')
@@ -3651,7 +3753,7 @@ async function main() {
     // 先清屏:该用例坐在滚动/选区/回放用例之后,屏里可能残留同名 URL 文本,
     // 把 __NB_TERM_CELL__ 引到旧行;清屏让链接独占一行、稳定落在视口底部。
     await evalJs(`window.__nbTest.runCommand('session.clear'); return 1`);
-    await sleep(200);
+    await settleUi(2);
     // 让链接出现在终端里(走真实渲染路径,linkifier 才能识别)
     await evalJs(`window.__nbTest.write(${JSON.stringify(`echo ${linkUrl}\r`)}); return 1`);
     // 坐标与派发目标都必须锁定**活动会话所属窗格**。此前用
@@ -3709,7 +3811,7 @@ async function main() {
       check('T9z5 点击终端链接弹出应用内确认框(不走 xterm 的 window.open)',
         dlg.open === true && dlg.text.includes('platform.deepseek.com'), JSON.stringify({ clickInfo, dlg }));
       await evalJs(`window.__nbTest.confirmClickOk(); return 1`);
-      await sleep(500);
+      await settleUi(4);
       const sent = asObj(await evalJs(`
         const calls = window.__nbExternalCalls.slice();
         if (window.__nbExternalOrigInvoke) { window.nebula.invoke = window.__nbExternalOrigInvoke; window.__nbExternalOrigInvoke = null; }
@@ -3727,7 +3829,7 @@ async function main() {
     const tag = 'nb93' + Date.now().toString(36);
     const histJs = `return JSON.stringify(await window.nebula.invoke('history:list', { kw: '${tag}' }).then((r) => (r.data || []).map((h) => h.cmd)))`;
     const histCmds = async () => asObj(await evalJs(histJs));
-    const typeKeys = async (data) => { await evalJs(`window.__nbTest.write(${JSON.stringify(data)}); return 1`); await sleep(150); };
+    const typeKeys = async (data) => { await evalJs(`window.__nbTest.write(${JSON.stringify(data)}); return 1`); await settleUi(2); };
     await typeKeys(`echo ${tag}-plain\r`);
     await waitEval(histJs, `echo ${tag}-plain`, 8000).catch(() => {});
     check('T93a 键盘输入的命令在回显后记入历史', (await histCmds()).includes(`echo ${tag}-plain`), JSON.stringify(await histCmds()));
@@ -3763,14 +3865,14 @@ async function main() {
     await evalJs(`const q = document.querySelector('#hist-search'); q.value = ${JSON.stringify(tag + '-bs')}; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
     await waitEval(`return document.querySelector('#hist-list').textContent`, `echo ${tag}-bs`, 8000).catch(() => {});
     await evalJs(`document.querySelector('#hist-list .hist-row')?.click(); return 1`);
-    await sleep(300);
+    await settleUi(2);
     await typeKeys('\r');
-    await sleep(300);
+    await settleUi(2);
     const refilled = await histCmds();
     check('T93f 历史行填入后回车:可信来源直接记录,且排到最新', refilled[0] === `echo ${tag}-bs`, JSON.stringify(refilled));
     await evalJs(`const q = document.querySelector('#hist-search'); q.value = ''; q.dispatchEvent(new Event('input', { bubbles: true }));
       window.__nbTest.runCommand('panel.ai'); return 1`);
-    await sleep(200);
+    await settleUi(2);
   }
 
   // 放大按钮回归:单窗格时不得进入"已放大"态(视觉无变化,角标让用户以为按钮失效)
@@ -3779,11 +3881,11 @@ async function main() {
   await evalJs(`
     const tabs = [...document.querySelectorAll('.tab')];
     tabs[tabs.length - 1].click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   await evalJs(`
     const pane = document.querySelector('.term-pane.focused') || document.querySelector('.term-pane');
     (pane.querySelector('.pane-zoom-btn')||{}).click?.();    return 1`);
-  await sleep(1200);
+  await settleUi(4);
   const noZoom = asObj(await evalJs(`return JSON.stringify({ chip: !!document.querySelector('.zoom-chip'), disabled: document.querySelector('.term-pane .pane-zoom-btn').disabled, panes: document.querySelectorAll('.term-pane').length })`));
   check(
     'T20 单窗格放大按钮禁用且不进入无效放大态',
@@ -3946,7 +4048,7 @@ async function main() {
   // 15s 的旧预算会间歇性超时。测的是导出正确性,不是加密耗时。
   let exportText = '';
   for (let i = 0; i < 240; i++) {
-    await sleep(250);
+    await settleUi(2);
     if (fs.existsSync(exportPath)) {
       const t = fs.readFileSync(exportPath, 'utf8');
       if (t.includes('passwordsIncluded')) { exportText = t; break; } // 等写完整
@@ -3966,7 +4068,7 @@ async function main() {
   );
   // 导出后停在结果态(设计 §7.5):点「完成」关卡片,后续用例才点得到侧栏
   await evalJs(`document.querySelector('#io-export-ok').click(); return 1`);
-  await sleep(250);
+  await settleUi(2);
 
   // 导入验证:先删掉该主机,再从导出文件导回 —— 这样能真正检验"凭据被恢复",
   // 而不是被去重逻辑挡掉(同一 profile 里主机还在时会算重复)。
@@ -3976,13 +4078,13 @@ async function main() {
     [...document.querySelectorAll('#ctx-menu .ctx-item')].find((x) => x.textContent.includes('删除')).click(); return 1`);
   await waitEval(`window.__nbTest.confirmOpen()`, 'true', 10000);
   await evalJs(`window.__nbTest.confirmClickOk(); return 1`);
-  await sleep(800);
+  await settleUi(4);
   // 入口:侧栏「管理」菜单(键盘路径)
   await openDropdown('#btn-host-manage'); await ctxFocus('[data-command="hosts.import"]'); await focusedKey('Enter');
   await waitEval(`return !document.querySelector('#modal-import').classList.contains('hidden')`, 'true', 10000);
   // 唯一的选择入口是「选择文件」按钮(虚线区只接拖放,设计 D13)
   await evalJs(`document.querySelector('#io-import-pick').click(); return 1`);
-  await sleep(700);
+  await settleUi(4);
   // 口令文件:在「文件口令」行里输入即自动预检
   await evalJs(`
     const inp = document.querySelector('#io-import-pass-input');
@@ -3999,7 +4101,7 @@ async function main() {
   const importTitle = await evalJs(`return document.querySelector('#io-done-title').textContent`);
   // 「完成」关掉结果卡,后面的用例才点得到侧栏
   await evalJs(`document.querySelector('#io-import-ok').click(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   // 恢复后的主机应带凭据(界面不再标记"待补全凭据")
   const restored = asObj(await evalJs(`return JSON.stringify((() => {
     const it = [...document.querySelectorAll('.host-item')].find((x) => x.textContent.includes('ui-a'));
@@ -4055,7 +4157,7 @@ async function main() {
   // 确认"重新信任并重连" → 删除旧记录、重连成功
   await evalJs(`window.__nbTest.confirmClickOk(); return 1`);
   await waitEval(`return document.querySelector('#status-text').textContent`, '已连接', 30000);
-  await sleep(500); // 等新指纹落盘
+  await waitLocal(() => !!JSON.parse(fs.readFileSync(path.join(userData, 'nebulashell-config.json'), 'utf8')).knownHosts?.[fpKey2], 2000, 60);
   const refp = JSON.parse(fs.readFileSync(path.join(userData, 'nebulashell-config.json'), 'utf8')).knownHosts[fpKey2];
   check(
     'T33 重新信任后记录更新为服务器实际指纹',
@@ -4119,7 +4221,7 @@ async function main() {
   // 关掉 N 个窗格中的一个后应剩 N-1 个;只有回到 1 个时布局树才不再有分隔节点。
   // 入口:标签右键 →「分屏与布局 ▸」→「关闭当前窗格」(显式目标 = 该标签的活动窗格)
   await layoutMenu('workspace.close');
-  await sleep(1200);
+  await settleUi(4);
   const afterClose = asObj(await evalJs(`return JSON.stringify({ panes: document.querySelectorAll('.term-pane').length, nodes: document.querySelectorAll('.split-node').length })`));
   check(
     'T40 关闭当前窗格可退出分屏(窗格数 -1)',
@@ -4152,7 +4254,7 @@ async function main() {
     JSON.stringify(many),
   );
   await layoutMenu('pane.reflow');
-  await sleep(1200);
+  await settleUi(4);
   const auto = asObj(await evalJs(`return JSON.stringify((() => {
     const panes = [...document.querySelectorAll('.term-pane')].map((p) => { const r = p.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; });
     const lr = document.querySelector('#layout-root');
@@ -4182,7 +4284,7 @@ async function main() {
     const n = Number(await evalJs(`return document.querySelectorAll('.term-pane').length`));
     if (n <= 1) break;
     await evalJs(`(document.querySelector('.term-pane.focused .pane-close-btn') || document.querySelector('.term-pane .pane-close-btn')).click(); return 1`);
-    await sleep(400);
+    await settleUi(2);
   }
   const restoredPanes = Number(await evalJs(`return document.querySelectorAll('.term-pane').length`));
   check('T42b 连续关闭可回到单窗格', restoredPanes === 1, `panes=${restoredPanes}`);
@@ -4193,7 +4295,7 @@ async function main() {
   // 1. 常用命令与命令历史迁移至主菜单与独立弹窗(#modal-snippets, #modal-history)
   // 2. 右侧栏纯净化为专职 AI 助手,单层 36px 顶栏对齐标签栏,内置会话管理抽屉(#ai-drawer)
   const rp = async () => asObj(await evalJs(`return JSON.stringify(window.__nbTest.rightPanel())`));
-  const runCmd = async (id) => { await evalJs(`window.__nbTest.runCommand(${JSON.stringify(id)}); return 1`); await sleep(250); };
+  const runCmd = async (id) => { await evalJs(`window.__nbTest.runCommand(${JSON.stringify(id)}); return 1`); await settleUi(2); };
 
   // 打开常用命令弹窗
   await runCmd('tools.snippets');
@@ -4245,7 +4347,7 @@ async function main() {
 
   // 关闭历史弹窗与常用命令弹窗(使用右上角快捷关闭)
   await evalJs(`document.querySelector('#btn-hist-close').click(); document.querySelector('#btn-snippet-close').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   const modalsClosed = asObj(await evalJs(`return JSON.stringify({
     hist: document.querySelector('#modal-history').classList.contains('hidden'),
     snippets: document.querySelector('#modal-snippets').classList.contains('hidden'),
@@ -4294,7 +4396,7 @@ async function main() {
 
   // 展开抽屉
   await evalJs(`document.querySelector('#ai-drawer-toggle').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   const drawerOpen = asObj(await evalJs(`return JSON.stringify((() => {
     const drawer = document.querySelector('#ai-drawer');
     return {
@@ -4313,15 +4415,15 @@ async function main() {
 
   // 收起抽屉
   await evalJs(`document.querySelector('#ai-drawer-close').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   const drawerClosed = await evalJs(`return document.querySelector('#ai-drawer').classList.contains('hidden')`);
 
   // 标题栏按钮开关整个 AI 面板
   await evalJs(`document.querySelector('#rail-ai').click(); return 1`);
-  await sleep(200);
+  await settleUi(2);
   const aiClosed = await evalJs(`return document.querySelector('#ai-panel').classList.contains('hidden')`);
   await evalJs(`document.querySelector('#rail-ai').click(); return 1`);
-  await sleep(200);
+  await settleUi(2);
   const aiReopened = await evalJs(`return !document.querySelector('#ai-panel').classList.contains('hidden')`);
 
   check('T44 AI 面板净化:顶栏 0 个 AI 业务钮(只剩 #rp-close),28px 会话标题条承载当前会话与新建,抽屉头 2 钮',
@@ -4341,7 +4443,7 @@ async function main() {
   await evalJs(`const q = document.querySelector('#hist-search'); q.value = 'zz-no-such-cmd'; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
   await waitEval(`return document.querySelector('#hist-list').textContent`, '暂无历史', 8000);
   await evalJs(`document.querySelector('#btn-hist-close').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   // 重新打开历史弹窗:过滤词与列表状态保留
   await runCmd('session.history');
   const onHistory = asObj(await evalJs(`return JSON.stringify({
@@ -4350,18 +4452,18 @@ async function main() {
   })`));
   await evalJs(`const q = document.querySelector('#hist-search'); q.value = ''; q.dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('#btn-hist-close').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
 
   // AI 会话抽屉搜索过滤
   await evalJs(`document.querySelector('#ai-drawer-toggle').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   await evalJs(`const q = document.querySelector('#ai-drawer-search'); q.value = 'zz-no-such-thread'; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
   await waitEval(`return document.querySelector('#ai-drawer-list').textContent`, '未找到匹配的对话', 8000);
   await evalJs(`const q = document.querySelector('#ai-drawer-search'); q.value = ''; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
-  await sleep(150);
+  await settleUi(2);
   const drawerListHasItems = await evalJs(`return !document.querySelector('#ai-drawer-list').textContent.includes('未找到匹配的对话')`);
   await evalJs(`document.querySelector('#ai-drawer-close').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
 
   check('T45 状态保留:命令历史弹窗保留过滤词,AI 会话抽屉支持即时搜索与列表还原',
     onHistory.filter === 'zz-no-such-cmd' && onHistory.list === '该主机暂无历史' && drawerListHasItems,
@@ -4370,25 +4472,25 @@ async function main() {
   // Esc 语义:AI 抽屉内按 Esc 收起抽屉;AI 输入框内按 Esc 焦点回到终端面板不收起;弹窗内按 Esc 关闭弹窗
   // 1. AI 抽屉打开时按 Esc -> 收起抽屉
   await evalJs(`document.querySelector('#ai-drawer-toggle').click(); document.querySelector('#ai-drawer-search').focus(); return 1`);
-  await sleep(100);
+  await settleUi(2);
   const escDrawer = await focusedKey('Escape');
-  await sleep(150);
+  await settleUi(2);
   const drawerClosedOnEsc = await evalJs(`return document.querySelector('#ai-drawer').classList.contains('hidden')`);
 
   // 2. AI 输入框按 Esc -> 焦点还给终端,AI 面板保持打开
   await evalJs(`document.querySelector('#ai-input').focus(); return 1`);
-  await sleep(100);
+  await settleUi(2);
   const escAi = await focusedKey('Escape');
-  await sleep(100);
+  await settleUi(2);
   const aiTermFocus = await evalJs(`return document.activeElement?.classList.contains('xterm-helper-textarea')`);
   const aiOpenOnEsc = await evalJs(`return !document.querySelector('#ai-panel').classList.contains('hidden')`);
 
   // 3. 弹窗内按 Esc -> 弹窗关闭
   await runCmd('session.history');
-  await sleep(100);
+  await settleUi(2);
   await evalJs(`document.querySelector('#hist-search').focus(); return 1`);
   const escHist = await focusedKey('Escape');
-  await sleep(150);
+  await settleUi(2);
   const histClosedOnEsc = await evalJs(`return document.querySelector('#modal-history').classList.contains('hidden')`);
 
   // hidden 窗口下文档没有焦点(document.hasFocus()===false,activeElement 为空),
@@ -4414,7 +4516,7 @@ async function main() {
     return { searchH, hasSearchClear: !!searchClear, hasClear: !!clear, hasIcon, hasText };
   })())`));
   await evalJs(`document.querySelector('#btn-hist-close').click(); return 1`);
-  await sleep(100);
+  await settleUi(2);
   check('T45b 命令历史工具行与底部操作栏:内嵌清除与底部清空历史图文按钮完整就绪',
     histFix.searchH > 0 && histFix.hasSearchClear && histFix.hasClear && histFix.hasIcon && histFix.hasText,
     JSON.stringify(histFix));
@@ -4435,7 +4537,7 @@ async function main() {
     };
   })())`));
   await evalJs(`document.querySelector('#btn-snippet-close').click(); return 1`);
-  await sleep(100);
+  await settleUi(2);
   check('T46e 常用命令弹窗:内嵌清空、添加行完整,命令名为裸标签(不带「…」)',
     snipFix.searchH > 0 && snipFix.hasClear && snipFix.hasAdd
       && snipFix.cmdLabel === '常用命令' && snipFix.histCmdLabel === '命令历史',
@@ -4451,7 +4553,7 @@ async function main() {
   const row43 = `(() => [...document.querySelectorAll('#snippet-list .snippet-row')].find((r) => r.querySelector('.s-cmd').textContent === 'echo ${tag43}-exec'))()`;
   // 整行点击不再执行(避免远程误触),▶ 执行进历史(可信来源免校验)
   await evalJs(`${row43}.click(); return 1`);
-  await sleep(400);
+  await settleUi(2);
   const notExecuted = String(await evalJs(`return !window.__NB_TERM_TEXT__().includes('${tag43}-exec')`)) === 'true';
   await evalJs(`${row43}.querySelector('.s-exec').click(); return 1`);
   await waitEval(`return window.__NB_TERM_TEXT__()`, `${tag43}-exec`, 15000);
@@ -4468,7 +4570,7 @@ async function main() {
   check('T43c 行内编辑:✏ 原位展开,保存后行内容更新', true, 'waited via waitEval');
   // 历史 ★:先执行一条唯一命令保证历史里有它;点 ★ 弹名称框(预填默认名),
   // 取消不保存,确认后才入库
-  const typeKeys43 = async (data) => { await evalJs(`window.__nbTest.write(${JSON.stringify(data)}); return 1`); await sleep(150); };
+  const typeKeys43 = async (data) => { await evalJs(`window.__nbTest.write(${JSON.stringify(data)}); return 1`); await settleUi(2); };
   await typeKeys43(`echo ${tag43}-favorite-cmd-xyz\r`);
   await waitEval(`return window.__NB_TERM_TEXT__()`, `${tag43}-favorite-cmd-xyz`, 15000);
   await runCmd('session.history');
@@ -4504,23 +4606,33 @@ async function main() {
   const dupCount = await evalJs(`return [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].filter((el) => el.textContent === '${favCmd}').length`);
   check('T43e 重复收藏:★ 点亮、提示已收藏、不弹框、不重复添加', dupCount === 1 && dupPromptOpen === false, `count=${dupCount} promptOpen=${dupPromptOpen}`);
   // 过滤:名称/命令模糊匹配(不区分大小写);✕ 清空过滤词并还原完整列表
-  // 搜索输入 120ms 防抖:派发 input 后等防抖窗口结束再取渲染结果
-  const snipFilter = async (kw) => {
+  // 搜索输入 120ms 防抖:派发 input 后按预期 DOM 状态轮询收敛，避免 2 帧读到防抖前的旧列表
+  const snipFilter = async (kw, expectExpr) => {
     await evalJs(`const q = document.querySelector('#snippet-search'); q.value = ${JSON.stringify(kw)}; q.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
-    await sleep(200);
+    if (expectExpr) await waitEval(expectExpr, 'true', 5000);
   };
   const snipRows = () => evalJs(`return JSON.stringify({
     rows: [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].map((el) => el.textContent),
     empty: document.querySelector('#snippet-list .file-empty')?.textContent || '' })`).then(asObj);
-  await snipFilter(tag43.toUpperCase());
+  await snipFilter(
+    tag43.toUpperCase(),
+    `return String((() => { const cmds = [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].map((el) => el.textContent); return cmds.length === 2 && cmds.includes(${JSON.stringify(`echo ${tag43}-renamed`)}) && cmds.includes(${JSON.stringify(favCmd)}); })())`,
+  );
   let f = await snipRows();
   check('T43f 常用命令过滤:名称/命令模糊匹配(含大小写不敏感)',
     f.rows.length === 2 && f.rows.includes(`echo ${tag43}-renamed`) && f.rows.includes(favCmd), JSON.stringify(f));
-  await snipFilter('zz-no-such-snippet');
+  await snipFilter(
+    'zz-no-such-snippet',
+    `return String(document.querySelectorAll('#snippet-list .snippet-row').length === 0 && (document.querySelector('#snippet-list .file-empty')?.textContent || '').includes('没有匹配的常用命令'))`,
+  );
   f = await snipRows();
   check('T43f 无匹配时显示空态提示', f.rows.length === 0 && f.empty.includes('没有匹配的常用命令'), JSON.stringify(f));
   await evalJs(`document.querySelector('#snippet-clear').click(); return 1`);
-  await sleep(200);
+  await waitEval(
+    `return String(document.querySelector('#snippet-search')?.value === '' && !document.querySelector('#snippet-list .file-empty') && [...document.querySelectorAll('#snippet-list .snippet-row .s-cmd')].some((el) => el.textContent === ${JSON.stringify(favCmd)}))`,
+    'true',
+    5000,
+  );
   f = await snipRows();
   const filterVal = await evalJs(`return document.querySelector('#snippet-search').value`);
   check('T43f ✕ 清空过滤:过滤词清空、列表还原', filterVal === '' && f.rows.length >= 2 && f.rows.includes(favCmd) && f.empty === '', JSON.stringify({ filterVal, ...f }));
@@ -4531,7 +4643,7 @@ async function main() {
   await evalJs(`try { localStorage.removeItem('nebula.settings.lastSection'); } catch {} return 1`);
   await evalJs(`document.querySelector('.term-pane[data-session="' + window.__nbTest.workspaceState().activeId + '"] .xterm-helper-textarea')?.focus(); return 1`);
   const comma = asObj(await evalJs(`return JSON.stringify(await window.__nbTest.termKeyProbe(${JSON.stringify({ key: ',', code: 'Comma', keyCode: 188, ...(isMac ? { meta: true } : { ctrl: true }) })}))`));
-  await sleep(200);
+  await settleUi(2);
   const settingsSnap = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.settingsOpen(), section: window.__nbTest.settingsSection(),
     tabs: [...document.querySelectorAll('#modal-settings .settings-tab')].map((t) => t.dataset.section),
     generalForm: !!document.querySelector('#term-open-tempdir').getClientRects().length,
@@ -4542,32 +4654,32 @@ async function main() {
       && settingsSnap.open && settingsSnap.section === 'general' && JSON.stringify(settingsSnap.tabs) === '["general","terminal","ai","cloud","log","keys"]'
       && settingsSnap.generalForm && !settingsSnap.termForm && !settingsSnap.aiForm && settingsSnap.focus === 'settings-tab-general' && !settingsSnap.oldModals,
     JSON.stringify({ comma, settingsSnap }));
-  await focusedKey('End'); await sleep(100);
+  await focusedKey('End'); await settleUi(2);
   const keys = asObj(await evalJs(`return JSON.stringify({ section: window.__nbTest.settingsSection(), focus: document.activeElement?.id,
     rows: [...document.querySelectorAll('#settings-keys-tbody tr')].map((r) => [r.dataset.action, r.querySelector('.keys-accel').textContent]) })`));
   const keyOf = (id) => keys.rows.find((r) => r[0] === id)?.[1] || '';
-  await focusedKey('ArrowUp'); await sleep(100);
+  await focusedKey('ArrowUp'); await settleUi(2);
   const upToLog = asObj(await evalJs(`return JSON.stringify({ log: window.__nbTest.settingsSection() === 'log', dirInput: !!document.querySelector('#setlog-dir').getClientRects().length })`));
-  await focusedKey('ArrowUp'); await sleep(100);
+  await focusedKey('ArrowUp'); await settleUi(2);
   const upToCloud = asObj(await evalJs(`return JSON.stringify({ cloud: window.__nbTest.settingsSection() === 'cloud', countText: !!document.querySelector('#settings-cloud-count') })`));
-  await focusedKey('ArrowUp'); await sleep(100);
+  await focusedKey('ArrowUp'); await settleUi(2);
   const upToAi = asObj(await evalJs(`return JSON.stringify({ ai: window.__nbTest.aiSettingsOpen(), aiForm: !!document.querySelector('#ai-provider').getClientRects().length })`));
   check('T46c 设置窗口六个分区:快捷键分区按平台只读列出键位,方向键切换分区(含云账号与会话录制)',
     keys.section === 'keys' && keys.focus === 'settings-tab-keys' && keys.rows.length >= 10
       && keyOf('settings.open') === (isMac ? '⌘,' : 'Ctrl+,') && keyOf('palette.open') === (isMac ? '⌘⇧P' : 'Ctrl+Shift+P')
       && upToLog.log && upToLog.dirInput && upToCloud.cloud && upToCloud.countText && upToAi.ai && upToAi.aiForm, JSON.stringify({ keys, upToLog, upToCloud, upToAi }));
-  await focusedKey('Escape'); await sleep(200);
+  await focusedKey('Escape'); await settleUi(2);
   const afterEsc = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.settingsOpen(), terminal: document.activeElement?.classList.contains('xterm-helper-textarea') })`));
-  await openAiSettings(); await sleep(200);
+  await openAiSettings(); await settleUi(2);
   const manageOpen = asObj(await evalJs(`return JSON.stringify({ section: window.__nbTest.settingsSection(), focus: document.activeElement?.id })`));
-  await evalJs(`document.querySelector('#btn-ai-cancel').click(); return 1`); await sleep(150);
+  await evalJs(`document.querySelector('#btn-ai-cancel').click(); return 1`); await settleUi(2);
   check('T46d Esc 关闭设置并把焦点还给终端;模型菜单「管理模型」直接打开 AI 分区',
     !afterEsc.open && afterEsc.terminal && manageOpen.section === 'ai' && manageOpen.focus === 'settings-tab-ai' && !(await evalJs(`return window.__nbTest.settingsOpen()`)),
     JSON.stringify({ afterEsc, manageOpen }));
 
   // 自定义快捷键:录制 → 冲突拦截 → 恢复默认 → 保存 → 落盘
-  await evalJs(`window.__nbTest.runCommand('settings.open'); return 1`); await sleep(250);
-  await evalJs(`document.querySelector('#settings-tab-keys').click(); return 1`); await sleep(250);
+  await evalJs(`window.__nbTest.runCommand('settings.open'); return 1`); await settleUi(2);
+  await evalJs(`document.querySelector('#settings-tab-keys').click(); return 1`); await settleUi(2);
   const kbd = (spec) => `document.dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify(spec)})); return 1`;
   const recSpec = isMac
     ? { key: 'Y', code: 'KeyY', metaKey: true, shiftKey: true, bubbles: true }
@@ -4578,25 +4690,25 @@ async function main() {
     saveDisabled: document.querySelector('#btn-keys-save').disabled,
     hasSearch: !!document.querySelector('#keys-search'), hasResetAll: !!document.querySelector('#btn-keys-reset-all'),
     rowCount: document.querySelectorAll('#settings-keys-tbody tr').length })`));
-  await evalJs(`document.querySelector('${cellSel}').click(); return 1`); await sleep(120);
-  await evalJs(kbd(recSpec)); await sleep(180);
+  await evalJs(`document.querySelector('${cellSel}').click(); return 1`); await settleUi(2);
+  await evalJs(kbd(recSpec)); await settleUi(2);
   const recorded = asObj(await evalJs(`return JSON.stringify({
     accel: document.querySelector('${cellSel}').textContent,
     saveDisabled: document.querySelector('#btn-keys-save').disabled,
     conflict: document.querySelector('#keys-conflict').textContent })`));
   // 与「新建标签」同键:保存被禁用、冲突说明与单元格标红
-  await evalJs(`document.querySelector('${cellSel}').click(); return 1`); await sleep(120);
+  await evalJs(`document.querySelector('${cellSel}').click(); return 1`); await settleUi(2);
   await evalJs(kbd(isMac ? { key: 'T', code: 'KeyT', metaKey: true, bubbles: true }
-    : { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true })); await sleep(180);
+    : { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true })); await settleUi(2);
   const clash = asObj(await evalJs(`return JSON.stringify({
     saveDisabled: document.querySelector('#btn-keys-save').disabled,
     conflict: document.querySelector('#keys-conflict').textContent,
     cells: [...document.querySelectorAll('#settings-keys-tbody td.keys-accel.keys-conflict-cell')].map((c) => c.dataset.action) })`));
   // 恢复默认(↺)后重录并保存
-  await evalJs(`document.querySelector('[data-reset-action="tab.rename"]').click(); return 1`); await sleep(150);
-  await evalJs(`document.querySelector('${cellSel}').click(); return 1`); await sleep(120);
-  await evalJs(kbd(recSpec)); await sleep(180);
-  await evalJs(`document.querySelector('#btn-keys-save').click(); return 1`); await sleep(600);
+  await evalJs(`document.querySelector('[data-reset-action="tab.rename"]').click(); return 1`); await settleUi(2);
+  await evalJs(`document.querySelector('${cellSel}').click(); return 1`); await settleUi(2);
+  await evalJs(kbd(recSpec)); await settleUi(2);
+  await evalJs(`document.querySelector('#btn-keys-save').click(); return 1`); await settleUi(4);
   const savedKeys = asObj(await evalJs(`return JSON.stringify({
     open: window.__nbTest.settingsOpen(), stored: window.__nbTest.keybindings() })`));
   const wantAccel = isMac ? '⌘⇧Y' : 'Ctrl+Shift+Y';
@@ -4609,7 +4721,7 @@ async function main() {
     JSON.stringify({ recBase, recorded, clash, savedKeys }));
   // 清理:清回默认,避免影响后续用例
   await evalJs(`return (async () => { await window.nebula.invoke('settings:save', { keybindings: { 'tab.rename': null } }); return 1; })()`);
-  await sleep(200);
+  await settleUi(2);
 
   await evalJs(`document.querySelector('#rail-ai').click(); return 1`);
 
@@ -4618,7 +4730,7 @@ async function main() {
   // 在捕获阶段监听 scroll,任何滞后滚动都会 closeCtxMenu() 把刚打开的菜单切入 pop-out。
   // 无论开或关都先等面板过渡结束、再越过收口后的滚动派发窗口,再打开菜单量 pop-in。
   await waitEval(`return String(document.body.classList.contains('panel-transitioning'))`, 'false', 2000).catch(() => {});
-  await sleep(80);
+  await settleUi(2);
   const aiPanelShown = await evalJs(`return !document.querySelector('#ai-panel').classList.contains('hidden')`);
   if (aiPanelShown) {
     let prevTop = null;
@@ -4627,7 +4739,7 @@ async function main() {
       const top = Number(await evalJs(`const b = document.querySelector('#ai-messages'); return b ? b.scrollTop : -1`));
       settled = prevTop !== null && top === prevTop;
       prevTop = top;
-      if (!settled) await sleep(120);
+      if (!settled) await settleUi(2);
     }
     if (!settled) throw new Error('AI 面板首帧滚动未落定(40 次采样 scrollTop 仍在变)');
   }
@@ -4708,7 +4820,7 @@ async function main() {
       return t.left >= s.left - 0.5 && t.right <= s.right + 0.5; })()`;
     try {
       for (let i = 0; i < 12; i++) await evalJs(`window.__nbTest.runCommand('tab.new'); return 1`);
-      await sleep(400);
+      await settleUi(2);
       const over = asObj(await evalJs(`return JSON.stringify((() => {
         const strip = document.querySelector('#tabs'), btn = document.querySelector('#btn-tab-list');
         const snap = { overflow: strip.scrollWidth > strip.clientWidth, scrollbar: strip.offsetHeight - strip.clientHeight,
@@ -4720,12 +4832,12 @@ async function main() {
         strip.scrollLeft = 0;
         return snap;
       })())`));
-      await evalJs(`window.__nbTest.runCommand('tab.new'); return 1`); await sleep(300);
+      await evalJs(`window.__nbTest.runCommand('tab.new'); return 1`); await settleUi(2);
       const newInView = await evalJs(`return String(${activeInView})`);
       await openDropdown('#btn-tab-list');
       const list = await ctxSnapshot();
       const firstTab = await evalJs(`return window.__nbTest.workspaceState().tabs[0].id`);
-      await evalJs(`document.querySelector('#ctx-menu .ctx-item').click(); return 1`); await sleep(300);
+      await evalJs(`document.querySelector('#ctx-menu .ctx-item').click(); return 1`); await settleUi(2);
       const picked = asObj(await evalJs(`return JSON.stringify({ active: window.__nbTest.workspaceState().activeTabId, inView: ${activeInView},
         tabs: window.__nbTest.workspaceState().tabs.length })`));
       check('T94 标签溢出:无可见滚动条、滚轮横向滚动、新建后活动标签可见、「全部标签」列出全部并可切换',
@@ -4739,7 +4851,7 @@ async function main() {
       await evalJs(`const baseline = new Set(${JSON.stringify(base.tabs)});
         for (const tab of window.__nbTest.workspaceState().tabs) if (!baseline.has(tab.id)) document.querySelector('.tab[data-tab="' + tab.id + '"] .tab-close')?.click();
         document.querySelector('.tab[data-tab="${base.active}"]')?.click(); return 1`);
-      await sleep(300);
+      await settleUi(2);
     }
     const restored = asObj(await evalJs(`return JSON.stringify({ tabs: window.__nbTest.workspaceState().tabs.length, button: document.querySelector('#btn-tab-list').getClientRects().length > 0 })`));
     check('T94b 关掉多余标签后「全部标签」按钮隐藏', restored.tabs === base.tabs.length && !restored.button, JSON.stringify(restored));
@@ -4922,7 +5034,7 @@ async function main() {
   // 从「管理」菜单打开指纹弹窗,确认链路仍通
   await ctxFocus('[data-command="settings.fingerprints"]');
   await focusedKey('Enter');
-  await sleep(800);
+  await settleUi(4);
   const fpOpen = await evalJs(`return String(!document.querySelector('#modal-fp').classList.contains('hidden'))`);
   check('T50b 侧栏「管理」菜单可打开指纹管理', fpOpen === 'true', fpOpen);
   await evalJs(`document.querySelector('#btn-fp-close') && document.querySelector('#btn-fp-close').click(); return 1`);
@@ -4934,10 +5046,10 @@ async function main() {
   {
     const tb0 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.titlebar())`));
     await evalJs(`window.__nbTest.runCommand('panel.sidebar'); window.__nbTest.runCommand('panel.ai'); return 1`);
-    await sleep(250);
+    await settleUi(2);
     const tb1 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.titlebar())`));
     await evalJs(`window.__nbTest.runCommand('panel.sidebar'); window.__nbTest.runCommand('panel.ai'); return 1`);
-    await sleep(250);
+    await settleUi(2);
     const same = (a, b) => !!a && !!b && Math.abs(a.left - b.left) <= 1 && Math.abs(a.top - b.top) <= 1;
     await evalJs(`window.__nbTest.runCommand('app.about'); return 1`);
     await waitEval(`window.__nbTest.about().open`, 'true', 10000);
@@ -4962,13 +5074,38 @@ async function main() {
   // 回归,是宿主环境的产物。这里有 5 次开合,逐次处理会互相打断,故整块关过渡,
   // 由本块末尾的 style.cssText 还原一并恢复(与 layout-audit 的做法一致)。
   if (windowHidden) await evalJs(`document.querySelector('#sidebar').style.transition = 'none'; return 1`);
-  const settle = async () => { if (!windowHidden) await sleep(300); };
+  // 侧边栏宽度过渡 180–240ms（tokens.css）：等待 open 态、动画结束且几何宽度收敛，避免 2 帧采样到中间态。
+  const waitSidebarSettled = async (expectOpen, expectedWidth = null) => {
+    let prevW = -1;
+    let stableTicks = 0;
+    const ok = await waitLocal(async () => {
+      const info = asObj(await evalJs(`return JSON.stringify((() => {
+        const st = window.__nbTest.sidebar();
+        const sb = document.querySelector('#sidebar');
+        const w = sb ? sb.getBoundingClientRect().width : -1;
+        const running = sb && typeof sb.getAnimations === 'function'
+          ? sb.getAnimations().some((a) => a.playState === 'running')
+          : false;
+        return { open: st.open, w, mainW: st.mainW, running };
+      })())`, 3000));
+      if (info.open !== expectOpen || info.running) { stableTicks = 0; prevW = info.w; return false; }
+      if (!expectOpen && info.w > 44) { stableTicks = 0; prevW = info.w; return false; }
+      if (expectOpen && info.w <= 44) { stableTicks = 0; prevW = info.w; return false; }
+      if (expectedWidth != null && Math.abs(info.w - expectedWidth) > 1.5) {
+        stableTicks = 0; prevW = info.w; return false;
+      }
+      if (Math.abs(info.w - prevW) <= 0.5) stableTicks += 1;
+      else { prevW = info.w; stableTicks = windowHidden ? 2 : 1; }
+      return stableTicks >= 2;
+    }, 4000, 40);
+    if (!ok) throw new Error(`侧边栏状态未在超时内收敛: expectOpen=${expectOpen}`);
+  };
   {
     const sb0 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
     check('T63a 侧边栏初始展开', sb0.open === true && sb0.resizerOpen === true && sb0.btnActive === true, JSON.stringify(sb0));
     const w0 = sb0.mainW;
     await evalJs(`document.querySelector('#rail-hosts').click(); return 1`);
-    await settle();
+    await waitSidebarSettled(false);
     const sb1 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
     check(
       'T63b 标题栏开关收起(面板+把手隐藏,主区变宽)',
@@ -4976,15 +5113,15 @@ async function main() {
       JSON.stringify({ before: w0, after: sb1.mainW, hidden: windowHidden }),
     );
     await evalJs(`window.__nbTest.runCommand('panel.sidebar'); return 1`);
-    await settle();
+    await waitSidebarSettled(true);
     const sb2 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
     check('T63c 命令(菜单栏 / 快捷键 / 命令面板同一入口)恢复展开', sb2.open === true && sb2.resizerOpen === true && sb2.btnActive === true, JSON.stringify(sb2));
     await evalJs(`document.querySelector('#sidebar-resizer').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return 1`);
-    await settle();
+    await waitSidebarSettled(false);
     const sb3 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
     check('T63b2 把手双击收起', sb3.open === false && sb3.btnActive === false, JSON.stringify(sb3));
     await evalJs(`document.querySelector('#rail-hosts').click(); return 1`);
-    await settle();
+    await waitSidebarSettled(true);
     const sb4 = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
     check('T63d 再点恢复,状态完整回位', sb4.open === true && sb4.resizerOpen === true && sb4.btnActive === true && sb4.mainW === w0, JSON.stringify({ ...sb4, w0, hidden: windowHidden }));
 
@@ -5008,14 +5145,14 @@ async function main() {
     check('T63e 拖动侧栏留下真实 inline width 并释放拖动态', !!drag.inlineWidth
       && drag.after > drag.before + 40 && !drag.dragging, JSON.stringify(drag));
     await evalJs(`document.querySelector('#rail-hosts').click(); return 1`);
-    await settle();
+    await waitSidebarSettled(false);
     const collapsed = asObj(await evalJs(`return JSON.stringify({ ...window.__nbTest.sidebar(), width: document.querySelector('#sidebar').getBoundingClientRect().width,
       inlineWidth: document.querySelector('#sidebar').style.width, expanded: document.querySelector('#rail-hosts').getAttribute('aria-expanded') })`));
     check('T63f 拖宽后收起不被 inline width 撑开,主区收回空间', collapsed.open === false
       && !collapsed.resizerOpen && !collapsed.btnActive && collapsed.width <= 44 && collapsed.inlineWidth === ''
       && collapsed.expanded === 'false' && collapsed.mainW > drag.mainW + drag.after - collapsed.width - 8, JSON.stringify({ ...collapsed, hidden: windowHidden }));
     await evalJs(`window.__nbTest.runCommand('panel.sidebar'); return 1`);
-    await settle();
+    await waitSidebarSettled(true, drag.after);
     const expanded = asObj(await evalJs(`return JSON.stringify({ ...window.__nbTest.sidebar(), width: document.querySelector('#sidebar').getBoundingClientRect().width,
       expanded: document.querySelector('#rail-hosts').getAttribute('aria-expanded') })`));
     if (windowHidden) {
@@ -5126,7 +5263,7 @@ async function main() {
   // 表格宽度断言必须在执行完成、表格可见后进行(隐藏元素没有可断言的几何)。
   {
     await evalJs(`window.__nbTest.runCommand('tools.batch'); return 1`);
-    await sleep(300);
+    await settleUi(2);
     const alignDraft = asObj(await evalJs(`return JSON.stringify((() => {
       const R = (el) => { const r = el.getBoundingClientRect(); return { l: Math.round(r.left), r: Math.round(r.right), w: Math.round(r.width) }; };
       const issues = [];
@@ -5186,7 +5323,7 @@ async function main() {
       && batchExport[0].ok === true && batchExport[0].output.includes('EXEC-OK:echo ux-batch-export')
       && batchExport[0].detail === detail, JSON.stringify({ files: batchExportFiles, count: batchExport.length }));
     await evalJs(`document.querySelector('#btn-batch-close').click(); return 1`);
-    await sleep(200);
+    await settleUi(2);
   }
 
   // —— 1 新增分屏后自动整理为均衡网格 ——
@@ -5207,7 +5344,7 @@ async function main() {
       return 'closed';
     })()`);
     if (clicked !== 'closed') break;
-    await sleep(500);
+    await settleUi(4);
   }
   // 固定为可容纳 2×2 的最小尺寸:3 个窗格应为 2+1,不能用旧的 100px 下限。
   await evalJs(`const lr = document.querySelector('#layout-root'); window.__e2eLayoutStyle = lr.style.cssText;
@@ -5268,7 +5405,7 @@ async function main() {
     const n = Number(await evalJs(`return document.querySelectorAll('.term-pane').length`));
     if (n <= 1) break;
     await evalJs(`(document.querySelector('.term-pane.focused .pane-close-btn') || document.querySelector('.term-pane .pane-close-btn')).click(); return 1`);
-    await sleep(400);
+    await settleUi(2);
   }
 
   /* ===== 菜单重构(P0)的回归:标签/主机右键菜单、功能菜单分组与快捷键列 ===== */
@@ -5288,10 +5425,10 @@ async function main() {
   );
   // 重命名走应用内输入框(prompt 在 WKWebView 下不返回),留空可恢复默认
   await evalJs(`[...document.querySelectorAll('#ctx-menu .ctx-item')].find((b) => b.querySelector('.ctx-label').textContent === '重命名标签').click(); return 1`);
-  await sleep(200);
+  await settleUi(2);
   const renameOpen = asObj(await evalJs(`return JSON.stringify({ open: window.__nbTest.promptOpen(), title: window.__nbTest.promptTitle() })`));
   await evalJs(`window.__nbTest.promptFill('生产机'); window.__nbTest.promptClickOk(); return 1`);
-  await sleep(200);
+  await settleUi(2);
   const renamed = await evalJs(`return document.querySelector('.tab.active .tab-title').textContent`);
   check(
     'T58b 重命名标签生效',
@@ -5303,11 +5440,11 @@ async function main() {
     const r = tab.getBoundingClientRect();
     tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 8 }));
     return 1`);
-  await sleep(150);
+  await settleUi(2);
   await evalJs(`[...document.querySelectorAll('#ctx-menu .ctx-item')].find((b) => b.querySelector('.ctx-label').textContent === '重命名标签').click(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   await evalJs(`window.__nbTest.promptFill(''); window.__nbTest.promptClickOk(); return 1`);
-  await sleep(150);
+  await settleUi(2);
   const restoredTitle = await evalJs(`return document.querySelector('.tab.active .tab-title').textContent`);
   check('T58c 清空重命名恢复默认(跟随主机名)', restoredTitle !== '生产机', `title=${restoredTitle}`);
 
@@ -5498,7 +5635,7 @@ async function main() {
   for (let i = 0; i < 4; i++) {
     await evalJs(`const el = document.querySelector('#prompt-input'); if (el) el.focus(); return 1`);
     await focusedKey('Escape');
-    await sleep(300);
+    await settleUi(2);
     if (Number(await evalJs(`return String(window.__e2eDialogResults.length)`)) >= 3) break;
   }
   await waitEval(`return window.__e2eDialogResults.length`, '3', 10000);
@@ -5745,7 +5882,7 @@ async function main() {
     const atGated = await palette();
     await evalJs(`window.__gatedCmds = []; window.__gatedListen = (e) => window.__gatedCmds.push(e.detail.id);
       document.addEventListener('nebula:command', window.__gatedListen); window.__nbTest.paletteKey('Enter'); return 1`);
-    await sleep(100);
+    await settleUi(2);
     const gated = asObj(await evalJs(`document.removeEventListener('nebula:command', window.__gatedListen);
       return JSON.stringify({ open: window.__nbTest.paletteOpen(), cmds: window.__gatedCmds })`));
     const row = atGated.rows[gatedIndex];
@@ -5757,7 +5894,7 @@ async function main() {
   const sidebarBefore = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
   await paletteQuery('主机侧栏');
   await evalJs(`window.__nbTest.paletteKey('Enter'); return 1`);
-  await sleep(150);
+  await settleUi(2);
   const sidebarAfter = asObj(await evalJs(`return JSON.stringify(window.__nbTest.sidebar())`));
   const runBack = await focusWhere();
   const menuState = asObj(await evalJs(`return JSON.stringify(window.__nbTest.nativeMenu())`));
@@ -5832,7 +5969,7 @@ async function main() {
     await evalJs(`window.__nbTest.runCommand('palette.open'); return 1`);
     await pickHost();
     await evalJs(`window.__nbTest.paletteKey('Enter'); return 1`);
-    await sleep(300);
+    await settleUi(2);
     const switched = asObj(await evalJs(`return JSON.stringify(window.__nbTest.workspaceState())`));
     switchCheck = { sessions: switched.sessions.length, tabs: switched.tabs.length,
       activeHost: switched.sessions.find((x) => x.id === switched.activeId)?.host, open: await evalJs(`return window.__nbTest.paletteOpen()`) };
@@ -5877,7 +6014,7 @@ async function main() {
   await waitEval(`window.__nbTest.confirmOpen()`, 'true', 10000);
   const closeAsk = asObj(await evalJs(`return JSON.stringify({ title: window.__nbTest.confirmTitle(), text: window.__nbTest.confirmText(), focus: window.__nbTest.confirmFocus() })`));
   await evalJs(`window.__nbTest.confirmClickCancel(); return 1`);
-  await sleep(300);
+  await settleUi(2);
   const closeAfter = asObj(await evalJs(`return JSON.stringify(window.__nbTest.workspaceState())`));
   check('T91b 有会话时关闭窗口先弹一次确认(列出会话数,默认取消);取消后窗口与会话都在',
     closeAsk.title === '退出 NebulaShell' && /\d+ 个已连接的会话/.test(closeAsk.text) && closeAsk.focus === 'cancel'
@@ -5968,7 +6105,7 @@ async function main() {
     const termIds = bcItems.map((i) => i.command).filter(Boolean);
     await focusedKey('Escape');
     await evalJs(`document.querySelector('#btn-broadcast-stop').click(); return 1`);
-    await sleep(300);
+    await settleUi(2);
     const stopped = await bcState();
     check('T92d 广播成员在开始后锁定:终端右键没有加入/退出广播,横幅显示已选数量,停止按钮收尾',
       live.members.length >= 2 && live.banner && new RegExp('已选 ' + live.members.length).test(live.barText)

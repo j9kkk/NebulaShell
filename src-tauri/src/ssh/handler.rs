@@ -59,6 +59,16 @@ impl DisconnectSignal {
         self.info.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    pub async fn wait(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_fired() {
+            return;
+        }
+        notified.await;
+    }
+
     pub async fn wait_or_timeout(&self, timeout: std::time::Duration) {
         let notified = self.notify.notified();
         tokio::pin!(notified);
@@ -194,13 +204,10 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin> Asyn
 pub type BoxStream = Box<dyn AsyncReadWrite>;
 
 pub struct SshHandler {
-    pub host_id: String,
     pub key: String, // TOFU 键 host:port
-    pub password: String,
     pub store: Arc<crate::config::Store>,
     pub remote_targets: RemoteTargets,
     pub pending_remote_forwards: PendingRemoteForwards, // 启动登记在途计数（避免误取消首包回连）
-    pub remote_pump: Option<(String, u32)>,             // 回连目的地缓存
     pub fp_mismatch: FpMismatch, // 指纹不匹配时回填,供上层给出可操作的恢复提示
     pub disconnect_signal: Arc<DisconnectSignal>, // 传输断开原因与即时唤醒信号
 }

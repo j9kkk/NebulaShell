@@ -70,4 +70,9 @@ export {
   startNetStat,
   stopNetStat,
   beginDesktopOverlay,
+  desktopPanesIn,
+  findDesktopPane,
+  focusedDesktopPane,
+  activeDesktopPane,
+  routeDesktopEventPane,
 } from './desktop-pipeline/net-stat.js';

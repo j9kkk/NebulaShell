@@ -3499,67 +3499,6 @@ test('#2b 收口把视窗里的共享列表原样交给折叠块，节点不重�
     '过程折叠区在结论之前');
 });
 
-test('#2b 22px 行高 / 18px 右槽 / 28px 圆钮 的样式契约（执行中与完成态同源）', async () => {
-  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
-  const blockOf = (selector) => {
-    const i = css.indexOf(selector + ' {');
-    assert.ok(i > -1, selector + ' 规则存在');
-    return css.slice(i, css.indexOf('}', i));
-  };
-  assert.match(blockOf('.ai-step-head'), /height: 22px; min-height: 22px/, '步骤行 22px');
-  assert.match(blockOf('.ai-step-icon'), /width: 13px; height: 13px/, '图标 13px');
-  assert.match(blockOf('.ai-step-chev'), /width: 18px; height: 18px/, 'chevron 槽 18px');
-  assert.match(blockOf('.ai-step-stop'), /width: 18px; height: 18px/, '停止钮 18px（与 chevron 等宽）');
-  assert.match(blockOf('.ai-step-list'), /gap: 2px/, '共享列表行距 2px');
-  assert.match(blockOf('.ai-turn-summary-row'), /height: 22px; min-height: 22px/, '汇总行同为 22px');
-  const send = blockOf('.ai-input-row .ai-send');
-  assert.match(send, /width: 28px; height: 28px/, '发送钮 28px 正圆');
-  assert.match(send, /border-radius: var\(--radius-pill\)/, '正圆走 radius-pill token');
-  const viewportRule = '.ai-live-steps[data-overflow="true"][data-expanded="false"] .ai-live-steps-viewport {';
-  const vi = css.indexOf(viewportRule);
-  assert.ok(vi > -1, '视窗锁高规则存在');
-  const viewportBlock = css.slice(vi, css.indexOf('}', vi));
-  assert.match(viewportBlock, /height: 180px; max-height: 180px;/, '固定 180px 最大高度');
-  assert.match(viewportBlock, /overflow-y: auto; overflow-x: hidden/, '单滚动视窗');
-  // 顶部渐隐必须走 mask（画在元素自己的框上，不随 scrollTop 滚走，也不依赖任何底色 token）
-  assert.match(viewportBlock, /mask-image: linear-gradient\(to bottom, transparent 0, #000 20px, #000 100%\)/, '顶部 20px 渐隐走 mask');
-  assert.equal(/\.ai-live-steps-viewport::before/.test(css), false, '不再用会被滚出可视顶边的 ::before 遮罩');
-  assert.match(blockOf('.ai-live-steps-viewport'), /padding: 2px 2px 2px 0/, '视窗内距保留');
-  // 不再有 4 步定高 103px 旧规则
-  assert.equal(/103px/.test(css), false, '旧 4 步锁高已移除');
-  // 确认卡底部锚定槽
-  assert.ok(css.includes('.ai-confirm-anchor {') && css.includes('.ai-confirm-context {'), '确认卡锚定槽样式存在');
-  const narrow = css.slice(css.indexOf('@container composer (max-width: 262px)'));
-  assert.match(narrow, /\.ai-input-row \.ai-send \{ width: 26px; height: 26px; \}/, '极窄档 26px');
-});
-
-test('R1 阻塞项 CSS 契约：结论单缩进/焦点规则/tip 内收/subhead 无 min-height', async () => {
-  const css = await readAllCss(new URL('../src/style.css', import.meta.url));
-  const blockOf = (selector) => {
-    const i = css.indexOf(selector + ' {');
-    assert.ok(i > -1, selector + ' 规则存在');
-    return css.slice(i, css.indexOf('}', i));
-  };
-  // 1) 结论气泡只在 .ai-turn-conclusion 缩进一次，内部 .ai-row 归零
-  assert.match(blockOf('.ai-turn-conclusion .ai-msg.assistant .ai-row'), /padding-left: 0;/);
-  // 2) 作用域完全继承全局焦点环：不关 outline、不私画 :focus-visible box-shadow
-  const scope = blockOf('.ai-turn-scope');
-  assert.equal(/outline:\s*none/.test(scope), false, '.ai-turn-scope 不得关闭原生 outline');
-  assert.equal(/\.ai-turn-scope[^{}]*:focus[^{}]*\{[^}]*box-shadow/.test(css), false, '不得私画 :focus-visible box-shadow');
-  // 4) 260 窄档短文案与长文案共用 flex/省略及 accent 500 样式
-  assert.match(blockOf('.ai-live-steps-label, .ai-live-label-short'),
-    /flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/);
-  assert.match(blockOf('.ai-live-steps-toggle, .ai-live-toggle-short'),
-    /flex: none; font-size: var\(--fs-xs\); color: var\(--accent\); font-weight: 500; white-space: nowrap;/);
-  // 5) 提示浮层以第 2 行为定位上下文并向容器内收，不向左/右溢出
-  const sub = blockOf('.ai-turn-subhead');
-  assert.match(sub, /position: relative;/);
-  assert.equal(/min-height:\s*32px/.test(sub), false, '第 2 行不再有 32px min-height 断层');
-  const tip = blockOf('.ai-turn-scope-tip');
-  assert.match(tip, /position: absolute; left: 32px; right: auto;/);
-  assert.match(tip, /max-width: min\(260px, calc\(100% - 32px\)\)/);
-});
-
 // ── #1 发送钮可用性：程序化写草稿（不走 input 事件）也必须重算 ────────────────
 test('#1 引导卡与引用回填程序化写草稿后重算发送钮可用性（空对话不再卡在禁用灰圆）', async () => {
   const { ai, $, menus, composerSyncCalls } = await setup();

@@ -138,7 +138,7 @@ pub(super) fn log_error_callback<R: tauri::Runtime>(
 ) -> impl Fn(String) + Send + 'static {
     move |message| {
         let current = app.try_state::<AppState>().and_then(|state| {
-            let logs = state.logs.lock().unwrap();
+            let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
             let entry = logs.get(&sid)?;
             if entry.file == log_file {
                 let seq = next_log_state_seq();
@@ -235,7 +235,7 @@ pub(super) async fn start_auto_log<R: tauri::Runtime>(
     cancel_token: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<AutoLogHandle>, String> {
     {
-        let logs = state.logs.lock().unwrap();
+        let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
         if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(None);
         }
@@ -272,7 +272,7 @@ pub(super) async fn start_auto_log<R: tauri::Runtime>(
     )?;
     entry.push_header(&meta.name, &meta.userhost, 80, 24);
     let (owned_handle, superseded, superseded_seq, run_seq) = {
-        let mut logs = state.logs.lock().unwrap();
+        let mut logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
         if cancel_token.load(std::sync::atomic::Ordering::Acquire)
             || logs.get(sid).is_some_and(try_reuse_existing_log)
         {
@@ -330,7 +330,7 @@ pub(super) async fn start_auto_log<R: tauri::Runtime>(
         }
     }
     let emit_bytes = owned_handle.entry.as_ref().and_then(|current_entry| {
-        let logs = state.logs.lock().unwrap();
+        let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
         let is_current = logs
             .get(sid)
             .is_some_and(|entry| Arc::ptr_eq(entry, current_entry));
@@ -376,7 +376,7 @@ pub(super) async fn stop_auto_log_on_failure<R: tauri::Runtime>(
         return;
     };
     let removed = {
-        let mut logs = state.logs.lock().unwrap();
+        let mut logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
         let owns_current = logs.get(sid).is_some_and(|current| {
             Arc::ptr_eq(current, &expected) && current.release_pending_owner(owner_id)
         });
@@ -457,7 +457,12 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 )
             })?;
             // 主机元信息来自连接时缓存的 log_hosts;快速连接等场景缺缓存时退回 hostLabel
-            let meta = state.log_hosts.lock().unwrap().get(&sid).cloned();
+            let meta = state
+                .log_hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned();
             let meta = meta.unwrap_or_else(|| HostMeta {
                 name: payload["hostLabel"]
                     .as_str()
@@ -480,7 +485,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             // 失活残留(写错/收尾后 sender 已放掉但条目没摘表)允许清理重建,否则该
             // 会话会被永久拒录 —— 前端此时已经没有停止入口了。
             // 查重→建文件→入表全程无 await,持锁完成,不给并发 IPC 留插队窗口。
-            let mut logs = state.logs.lock().unwrap();
+            let mut logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
             let existing = logs.get(&sid).map(|entry| (entry.name(), entry.active()));
             if let Some(message) = duplicate_start_reason(existing) {
                 return err_msg(message);
@@ -559,7 +564,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 _ => "手动停止",
             };
             let removed = {
-                let mut logs = state.logs.lock().unwrap();
+                let mut logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
                 logs.remove(&sid).map(|entry| (entry, next_log_state_seq()))
             };
             match removed {
@@ -612,7 +617,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         }
         "log:status" => {
             let sid = payload["sessionId"].as_str().unwrap_or("").to_string();
-            let logs = state.logs.lock().unwrap();
+            let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
             match logs.get(&sid) {
                 Some(e) => {
                     let mut body = log_state_body(
@@ -694,7 +699,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let new_name = payload["newName"].as_str().unwrap_or("");
             let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
             let busy = {
-                let logs = state.logs.lock().unwrap();
+                let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
                 cast_busy_reason(logs.values().map(|e| (e.file.as_path(), e.active())), &path)
             };
             if let Some(message) = busy {
@@ -714,7 +719,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             let raw = payload["path"].as_str().unwrap_or("");
             let path = crate::session_log::cast_in_log_dir(&dir, raw)?;
             let busy = {
-                let logs = state.logs.lock().unwrap();
+                let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
                 cast_busy_reason(logs.values().map(|e| (e.file.as_path(), e.active())), &path)
             };
             if let Some(message) = busy {

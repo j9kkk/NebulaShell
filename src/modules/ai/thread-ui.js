@@ -541,7 +541,7 @@ export async function requestClearAiThread() {
   if (!thread) return;
 
   const hasContent = thread.history?.length > 0;
-  const isBusy = !!thread.req;
+  const isBusy = !!thread.req || threadBusy(thread);
 
   if (hasContent || isBusy) {
     let msg = '确定要清空当前对话的消息记录吗？此操作不可撤销。';

@@ -2220,7 +2220,10 @@ async fn russh_sftp_stream_drop_fails_fast_without_waiting_30s_timeout() {
         elapsed,
         err
     );
-    assert!(crate::sftp::is_channel_dead_error(&err.to_string()), "{err}");
+    assert!(
+        crate::sftp::is_channel_dead_error(&err.to_string()),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2257,7 +2260,10 @@ async fn pipelined_download_handles_non_power_of_two_short_reads_cleanly() {
     assert_eq!(r["bytes"], json!(len));
     let written = std::fs::read(&local).unwrap();
     assert_eq!(written.len(), data.len());
-    assert!(written == *data, "非对齐短读补齐后必须与远端逐字节 100% 一致");
+    assert!(
+        written == *data,
+        "非对齐短读补齐后必须与远端逐字节 100% 一致"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2524,10 +2530,20 @@ async fn resumable_download_preserves_checkpoint_after_exhausted_retries_and_res
     .expect("resumable 耗尽重试后应返回结构化断点失败信封");
     assert_eq!(r1["failed"], json!(true), "{r1}");
     assert_eq!(r1["resumable"], json!(true), "{r1}");
-    let cp_id = r1["checkpointId"].as_str().expect("应返回 checkpointId").to_string();
+    let cp_id = r1["checkpointId"]
+        .as_str()
+        .expect("应返回 checkpointId")
+        .to_string();
     let saved_bytes = r1["bytes"].as_u64().unwrap();
-    assert!(saved_bytes >= 256 * 1024 && saved_bytes < len, "断点偏移应有效: {saved_bytes}");
-    assert_eq!(std::fs::read(&local).unwrap(), orig, "失败期间原正式文件绝不被触碰");
+    assert!(
+        saved_bytes >= 256 * 1024 && saved_bytes < len,
+        "断点偏移应有效: {saved_bytes}"
+    );
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        orig,
+        "失败期间原正式文件绝不被触碰"
+    );
 
     // 清除故障后带 checkpointId 手动继续下载
     fx.observed.read_offsets.lock().unwrap().clear();
@@ -2554,7 +2570,11 @@ async fn resumable_download_preserves_checkpoint_after_exhausted_retries_and_res
     .expect("手动续传应成功完成并原子发布");
     assert_eq!(r2["bytes"], json!(len));
     assert_eq!(std::fs::read(&local).unwrap(), *data);
-    assert_eq!(list_dir_names(&sub), vec!["movie.bin".to_string()], "发布后无残留 .nbpart");
+    assert_eq!(
+        list_dir_names(&sub),
+        vec!["movie.bin".to_string()],
+        "发布后无残留 .nbpart"
+    );
     let offsets = fx.observed.read_offsets.lock().unwrap().clone();
     assert!(
         !offsets.contains(&0),
@@ -2619,7 +2639,10 @@ async fn resume_validation_restarts_cleanly_when_remote_size_or_content_mutates(
     let saved_bytes = r1["bytes"].as_u64().unwrap() as usize;
     v2[saved_bytes - 1024] ^= 0xFF;
     v2[10] ^= 0xAA;
-    files.lock().unwrap().insert("/remote/mut.bin".to_string(), (v2.clone(), 0o644));
+    files
+        .lock()
+        .unwrap()
+        .insert("/remote/mut.bin".to_string(), (v2.clone(), 0o644));
 
     let r2 = crate::sftp::download_orchestrated(
         &fx.ssh,
@@ -2642,12 +2665,17 @@ async fn resume_validation_restarts_cleanly_when_remote_size_or_content_mutates(
     .await
     .expect("远端内容变化时应自动放弃旧断点并从头下载新文件");
     assert_eq!(r2["bytes"], json!(len));
-    assert_eq!(std::fs::read(&local).unwrap(), v2, "绝不可拼接旧半段与新半段");
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        v2,
+        "绝不可拼接旧半段与新半段"
+    );
     assert_eq!(list_dir_names(&sub), vec!["mut.bin".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resume_crash_recovery_truncates_unconfirmed_trailing_bytes_after_bidirectional_tail_check() {
+async fn resume_crash_recovery_truncates_unconfirmed_trailing_bytes_after_bidirectional_tail_check()
+{
     use std::sync::atomic::AtomicUsize;
     let len = 768 * 1024;
     let data = Arc::new(pattern(len));
@@ -2700,7 +2728,10 @@ async fn resume_crash_recovery_truncates_unconfirmed_trailing_bytes_after_bidire
         .path();
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&part_entry).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part_entry)
+            .unwrap();
         f.write_all(&vec![0xDEu8; 8192]).unwrap();
     }
 
@@ -2784,7 +2815,10 @@ async fn resume_store_rejects_symlink_part_and_pause_vs_cancel_semantics() {
     assert_eq!(pause_res["ok"], json!(true), "{pause_res}");
     assert_eq!(pause_res["data"]["paused"], json!(true), "{pause_res}");
     assert_eq!(pause_res["data"]["resumable"], json!(true), "{pause_res}");
-    let cp_id = pause_res["data"]["checkpointId"].as_str().unwrap().to_string();
+    let cp_id = pause_res["data"]["checkpointId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(
         list_dir_names(&sub).iter().any(|n| n.contains(".nbpart-")),
         "暂停后必须保留 .nbpart"
@@ -2800,7 +2834,10 @@ async fn resume_store_rejects_symlink_part_and_pause_vs_cancel_semantics() {
     .await
     .unwrap();
     assert_eq!(disc["data"]["removed"], json!(true));
-    assert!(list_dir_names(&sub).is_empty(), "discardCheckpoint 后不得残留 .nbpart");
+    assert!(
+        list_dir_names(&sub).is_empty(),
+        "discardCheckpoint 后不得残留 .nbpart"
+    );
 
     // 2) 取消优先于暂停：先发 keepPart=true 再发 keepPart=false -> 最终按取消清理 .nbpart
     crate::sftp::record_stop_intent("intent-priority-test", true);
@@ -2860,7 +2897,10 @@ async fn resume_store_rejects_symlink_part_and_pause_vs_cancel_semantics() {
             .unwrap();
         let removed = rstore.discard_checkpoint("cp-symlink-test").await.unwrap();
         assert!(removed, "应从台账移除符号链接断点");
-        assert!(fake_part.symlink_metadata().is_ok(), "不得删除符号链接本身或跟随删除目标");
+        assert!(
+            fake_part.symlink_metadata().is_ok(),
+            "不得删除符号链接本身或跟随删除目标"
+        );
         assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-delete");
         let _ = std::fs::remove_file(&fake_part);
     }
@@ -2898,7 +2938,11 @@ async fn zero_byte_download_requires_open_and_eof_probe_before_publishing() {
     )
     .await
     .unwrap();
-    assert_eq!(res["ok"], json!(false), "OPEN 失败的 0 字节文件绝不可返回成功: {res}");
+    assert_eq!(
+        res["ok"],
+        json!(false),
+        "OPEN 失败的 0 字节文件绝不可返回成功: {res}"
+    );
     assert_eq!(std::fs::read(&local).unwrap(), b"original-must-survive");
 
     // 正常可读的 0 字节文件应完成 OPEN + EOF 探针并成功覆盖
@@ -2951,7 +2995,12 @@ async fn non_resumable_auto_retry_tracks_tail_and_restarts_cleanly_on_mutation()
     let v2_bg = v2.clone();
     tokio::spawn(async move {
         let _ = wait_until(Duration::from_secs(3), || {
-            observed_bg.read_offsets.lock().unwrap().iter().any(|&o| o >= 256 * 1024)
+            observed_bg
+                .read_offsets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&o| o >= 256 * 1024)
         })
         .await;
         files_bg
@@ -3065,7 +3114,9 @@ async fn cancel_arriving_during_pause_save_atomically_cleans_checkpoint_and_part
             crate::sftp::TerminalGateOutcome::Cancelled
         };
         if outcome != crate::sftp::TerminalGateOutcome::Cancelled
-            && aborts.get(task_id).is_some_and(|c| Arc::ptr_eq(c, &flag_for_gate))
+            && aborts
+                .get(task_id)
+                .is_some_and(|c| Arc::ptr_eq(c, &flag_for_gate))
         {
             aborts.remove(task_id);
         }
@@ -3142,8 +3193,14 @@ async fn cancel_arriving_during_pause_save_atomically_cleans_checkpoint_and_part
 
     let res = dl_task.await.unwrap().expect("应返回 cancelled 信封");
     assert_eq!(res["cancelled"], json!(true), "{res}");
-    assert!(res.get("paused").is_none(), "升级为取消后绝不可返回 paused:true: {res}");
-    assert!(list_dir_names(&sub).is_empty(), "升级为取消后必须删除 .nbpart");
+    assert!(
+        res.get("paused").is_none(),
+        "升级为取消后绝不可返回 paused:true: {res}"
+    );
+    assert!(
+        list_dir_names(&sub).is_empty(),
+        "升级为取消后必须删除 .nbpart"
+    );
     assert!(
         crate::sftp::DownloadResumeStore::for_store(&state.store)
             .list_checkpoints()
@@ -3154,7 +3211,8 @@ async fn cancel_arriving_during_pause_save_atomically_cleans_checkpoint_and_part
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn list_checkpoints_discovers_after_restart_and_mismatch_never_deletes_unrelated_checkpoint() {
+async fn list_checkpoints_discovers_after_restart_and_mismatch_never_deletes_unrelated_checkpoint()
+{
     // P1 #5 + P1 #6 + P1 #7: 持久化重启发现、规范化路径别名防重锁、身份不匹配不删无关断点、缺 mtime 拒续传
     use std::sync::atomic::AtomicUsize;
     let len = 768 * 1024;
@@ -3212,9 +3270,13 @@ async fn list_checkpoints_discovers_after_restart_and_mismatch_never_deletes_unr
     .unwrap();
     assert_eq!(listed["ok"], json!(true));
     assert_eq!(listed["data"]["checkpoints"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["data"]["checkpoints"][0]["checkpointId"], json!(cp_id));
+    assert_eq!(
+        listed["data"]["checkpoints"][0]["checkpointId"],
+        json!(cp_id)
+    );
     let restarted_store = Arc::new(crate::config::Store::load_plain(fx.dir.clone()));
-    let restarted_cps = crate::sftp::DownloadResumeStore::for_store(&restarted_store).list_checkpoints();
+    let restarted_cps =
+        crate::sftp::DownloadResumeStore::for_store(&restarted_store).list_checkpoints();
     assert_eq!(restarted_cps.len(), 1);
     assert_eq!(restarted_cps[0].checkpoint_id, cp_id);
 
@@ -3253,7 +3315,10 @@ async fn list_checkpoints_discovers_after_restart_and_mismatch_never_deletes_unr
         1,
         "任务身份不匹配时绝不可删除无关断点"
     );
-    assert!(sub.join(&part_before[0]).exists(), "无关断点的 .nbpart 必须保留");
+    assert!(
+        sub.join(&part_before[0]).exists(),
+        "无关断点的 .nbpart 必须保留"
+    );
 
     // 3) 远端 stat 丢失 mtime 时（cp 记录了 Some(mtime)）严格判定失效并从头重下，不静默续拼
     omit_mtime.store(true, Ordering::SeqCst);
@@ -3302,7 +3367,8 @@ async fn list_checkpoints_discovers_after_restart_and_mismatch_never_deletes_unr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeated_dedicated_downloads_explicitly_close_ssh_channels_under_quota_and_fallback_on_subsystem_failure() {
+async fn repeated_dedicated_downloads_explicitly_close_ssh_channels_under_quota_and_fallback_on_subsystem_failure(
+) {
     // P1 #8: 严格 max_sftp_channels=2（1 条控制通道 + 1 条专用通道），连续执行 4 次大文件下载，
     // 若专用通道未显式发 SSH CHANNEL_CLOSE 释放名额，第 2 次起就会耗尽配额。
     {
@@ -3370,9 +3436,17 @@ async fn repeated_dedicated_downloads_explicitly_close_ssh_channels_under_quota_
         )
         .await
         .unwrap();
-        assert_eq!(res["ok"], json!(true), "子系统拒绝应回退共享通道成功: {res}");
+        assert_eq!(
+            res["ok"],
+            json!(true),
+            "子系统拒绝应回退共享通道成功: {res}"
+        );
         assert_eq!(std::fs::read(&local).unwrap(), *data);
-        let cached_after = fx.ssh.cached_sftp(&fx.sid).await.expect("控制通道应保持可用");
+        let cached_after = fx
+            .ssh
+            .cached_sftp(&fx.sid)
+            .await
+            .expect("控制通道应保持可用");
         assert!(Arc::ptr_eq(&cached_before, &cached_after));
         assert!(cached_after.metadata("/remote/sub-fb.bin").await.is_ok());
     }
@@ -3395,8 +3469,15 @@ async fn shared_channel_close_nowait_and_timed_out_close_never_leak_handle_accou
         let h = sftp
             .open_read_handle("/remote/handles.bin")
             .await
-            .unwrap_or_else(|e| panic!("第 {i} 次 close_nowait 后打开句柄不应触发 handle limit: {e}"));
-        let d = sftp.read_nowait(&h, 0, 1024).unwrap().recv(5).await.unwrap();
+            .unwrap_or_else(|e| {
+                panic!("第 {i} 次 close_nowait 后打开句柄不应触发 handle limit: {e}")
+            });
+        let d = sftp
+            .read_nowait(&h, 0, 1024)
+            .unwrap()
+            .recv(5)
+            .await
+            .unwrap();
         assert_eq!(d.data.len(), 1024);
         sftp.close_handle_nowait(h);
     }
@@ -3437,7 +3518,12 @@ async fn retry_backoff_aborts_promptly_when_ssh_session_disconnects() {
     let obs_bg = fx.observed.clone();
     tokio::spawn(async move {
         let _ = wait_until(Duration::from_secs(3), || {
-            obs_bg.read_offsets.lock().unwrap().iter().any(|&o| o >= 256 * 1024)
+            obs_bg
+                .read_offsets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&o| o >= 256 * 1024)
         })
         .await;
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -3499,21 +3585,35 @@ async fn file_drop_during_pending_shutdown_does_not_double_decrement_shared_hand
     let mut f1 = sftp.open("/remote/h1.bin").await.unwrap();
     let f2 = sftp.open("/remote/h2.bin").await.unwrap();
     // 此时已占 2/2，再开第 3 个应触发 handle limit reached
-    let limit_err = sftp.open("/remote/h3.bin").await.err().expect("应触发 handle limit");
-    assert!(limit_err.to_string().contains("handle limit"), "{limit_err}");
+    let limit_err = sftp
+        .open("/remote/h3.bin")
+        .await
+        .err()
+        .expect("应触发 handle limit");
+    assert!(
+        limit_err.to_string().contains("handle limit"),
+        "{limit_err}"
+    );
 
     // 让 f1 进入 pending shutdown，然后在完成前强行 drop f1
     let _ = tokio::time::timeout(Duration::from_millis(15), f1.shutdown()).await;
     drop(f1);
 
     // 应恰好腾出 1 个名额（可开 f3），但绝不能把 f2 的名额一并扣成 0（开 f4 仍必须被限流）
-    let f3 = sftp.open("/remote/h3.bin").await.ok().expect("释放 f1 后应腾出 1 个名额");
+    let f3 = sftp
+        .open("/remote/h3.bin")
+        .await
+        .ok()
+        .expect("释放 f1 后应腾出 1 个名额");
     let still_limited = sftp
         .open("/remote/h4.bin")
         .await
         .err()
         .expect("f2 与 f3 均仍存活，计数不得被双扣到允许第 3 个并发句柄");
-    assert!(still_limited.to_string().contains("handle limit"), "{still_limited}");
+    assert!(
+        still_limited.to_string().contains("handle limit"),
+        "{still_limited}"
+    );
     drop(f3);
     drop(f2);
 }
@@ -3529,9 +3629,10 @@ async fn shared_sftp_cache_eviction_explicitly_closes_ssh_channel_under_strict_q
     })
     .await;
     for i in 0..4 {
-        let sftp = fx.ssh.open_sftp(&fx.sid).await.unwrap_or_else(|e| {
-            panic!("第 {i} 次重建共享 SFTP 通道不应被旧半开通道占满配额: {e}")
-        });
+        let sftp =
+            fx.ssh.open_sftp(&fx.sid).await.unwrap_or_else(|e| {
+                panic!("第 {i} 次重建共享 SFTP 通道不应被旧半开通道占满配额: {e}")
+            });
         assert!(sftp.metadata("/remote/f.bin").await.is_ok());
         drop(sftp);
         fx.ssh.forget_sftp(&fx.sid).await;
@@ -3540,7 +3641,8 @@ async fn shared_sftp_cache_eviction_explicitly_closes_ssh_channel_under_strict_q
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_during_failure_checkpoint_save_rolls_back_and_non_download_cancel_never_leaks_stop_intents() {
+async fn cancel_during_failure_checkpoint_save_rolls_back_and_non_download_cancel_never_leaks_stop_intents(
+) {
     // P1 #3a: 上传/目录等非单文件下载任务的 sftp:cancel 不得向 STOP_INTENTS 泄漏条目
     let before = crate::sftp::stop_intents_len_for_test();
     crate::sftp::record_stop_intent("upload-task-no-leak-1", true);
@@ -3593,7 +3695,9 @@ async fn cancel_during_failure_checkpoint_save_rolls_back_and_non_download_cance
             crate::sftp::TerminalGateOutcome::Cancelled
         };
         if outcome != crate::sftp::TerminalGateOutcome::Cancelled
-            && aborts.get(task_id).is_some_and(|c| Arc::ptr_eq(c, &flag_for_gate))
+            && aborts
+                .get(task_id)
+                .is_some_and(|c| Arc::ptr_eq(c, &flag_for_gate))
         {
             aborts.remove(task_id);
         }
@@ -3655,15 +3759,16 @@ async fn cancel_during_failure_checkpoint_save_rolls_back_and_non_download_cance
     assert_eq!(cancel_ack["data"]["ok"], json!(true));
     resume_tx.send(()).unwrap();
 
-    let res = dl_task.await.unwrap().expect("失败保存期间收到取消应返回 cancelled");
+    let res = dl_task
+        .await
+        .unwrap()
+        .expect("失败保存期间收到取消应返回 cancelled");
     assert_eq!(res["cancelled"], json!(true), "{res}");
     assert!(res.get("failed").is_none(), "取消优先于失败断点保留: {res}");
     assert!(list_dir_names(&sub).is_empty(), "必须清理 .nbpart");
-    assert!(
-        crate::sftp::DownloadResumeStore::for_store(&state.store)
-            .list_checkpoints()
-            .is_empty()
-    );
+    assert!(crate::sftp::DownloadResumeStore::for_store(&state.store)
+        .list_checkpoints()
+        .is_empty());
     state.transfer_aborts.lock().unwrap().remove(task_id);
 }
 
@@ -3726,7 +3831,10 @@ async fn host_mismatch_checkpoint_refuses_overwrite_and_oversized_reply_and_eof_
         b"keep-local-intact",
         "跨主机断点不匹配时绝不可覆盖本地目标文件"
     );
-    assert!(part.exists(), "跨主机断点不匹配时绝不可删除原主机断点的 .nbpart");
+    assert!(
+        part.exists(),
+        "跨主机断点不匹配时绝不可删除原主机断点的 .nbpart"
+    );
     assert_eq!(rstore.list_checkpoints().len(), 1);
 
     // P2 #10: 远端文件被截短（尾窗读遇到 SFTP EOF）应作为短切片不匹配从头重下，而非误报 TransportError
@@ -4020,7 +4128,9 @@ async fn late_pause_during_failure_checkpoint_save_preserves_checkpoint_as_pause
             crate::sftp::TerminalGateOutcome::Cancelled
         };
         if outcome != crate::sftp::TerminalGateOutcome::Cancelled
-            && aborts.get(task_id).is_some_and(|c| Arc::ptr_eq(c, &flag_for_gate))
+            && aborts
+                .get(task_id)
+                .is_some_and(|c| Arc::ptr_eq(c, &flag_for_gate))
         {
             aborts.remove(task_id);
         }
@@ -4082,7 +4192,10 @@ async fn late_pause_during_failure_checkpoint_save_preserves_checkpoint_as_pause
     assert_eq!(pause_ack["data"]["ok"], json!(true));
     resume_tx.send(()).unwrap();
 
-    let res = dl_task.await.unwrap().expect("失败落盘期间迟到 Pause 应保留断点并返回 paused:true");
+    let res = dl_task
+        .await
+        .unwrap()
+        .expect("失败落盘期间迟到 Pause 应保留断点并返回 paused:true");
     assert_eq!(res["paused"], json!(true), "{res}");
     assert_eq!(res["resumable"], json!(true), "{res}");
     assert!(res["checkpointId"].as_str().is_some_and(|s| !s.is_empty()));
@@ -4097,7 +4210,8 @@ async fn late_pause_during_failure_checkpoint_save_preserves_checkpoint_as_pause
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incoming_sftp_frame_exceeding_cap_is_rejected_before_allocation_and_no_overwrite_policies_verify_fd() {
+async fn incoming_sftp_frame_exceeding_cap_is_rejected_before_allocation_and_no_overwrite_policies_verify_fd(
+) {
     // P2 #9: 恶意/畸形对端声明超过 MAX_INCOMING_FRAME_LEN 的帧长必须在分配前拒绝并立刻唤醒等待者
     use tokio::io::AsyncWriteExt;
     let (client_io, mut server_io) = tokio::io::duplex(4096);
@@ -4113,7 +4227,10 @@ async fn incoming_sftp_frame_exceeding_cap_is_rejected_before_allocation_and_no_
         .await
         .err()
         .expect("超限 SFTP 帧长必须被立刻拒绝");
-    assert!(started.elapsed() < Duration::from_secs(1), "应毫秒级失败而非超时: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "应毫秒级失败而非超时: {err}"
+    );
     srv.abort();
 
     // P1 #5: 非覆盖策略（error / rename）均经由已打开 FD 身份+长度校验安全提交
@@ -4230,19 +4347,23 @@ async fn local_disk_error_never_saves_unconfirmed_checkpoint_and_ledger_io_is_se
     // 构造一个已推进到 128 KiB 但尚未落盘确认的 RollingTail，验证 local_disk_error=true 不会覆盖 cp-confirmed-1
     let mut advanced_tail = crate::sftp::RollingTail::new();
     advanced_tail.push(&pattern(128 * 1024));
+    let mut ctx = crate::sftp::DownloadFinalizerCtx {
+        resume_store: &resume_store,
+        active_guard: &mut guard,
+        active_cp_id: &mut active_cp_id,
+        superseded_cp: None,
+        last_confirmed_cp: Some(("cp-confirmed-1".into(), confirmed_bytes)),
+        host_summary: "root@10.0.0.1:22",
+        req: &req,
+        part_path: &part_path,
+        expected_len: Some(256 * 1024),
+        remote_mtime: Some(12345),
+        committed: 128 * 1024,
+        tail: &advanced_tail,
+    };
     let res = crate::sftp::finalize_failure(
-        &resume_store,
-        &mut guard,
-        &mut active_cp_id,
-        Some(("cp-confirmed-1".into(), confirmed_bytes)),
-        "root@10.0.0.1:22",
-        &req,
-        &part_path,
+        &mut ctx,
         local_file,
-        Some(256 * 1024),
-        Some(12345),
-        128 * 1024,
-        &advanced_tail,
         "写入本地临时文件失败: No space left on device".into(),
         true,
         None,
@@ -4255,8 +4376,14 @@ async fn local_disk_error_never_saves_unconfirmed_checkpoint_and_ledger_io_is_se
     assert_eq!(res["checkpointId"], json!("cp-confirmed-1"), "{res}");
     assert_eq!(res["bytes"], json!(confirmed_bytes), "{res}");
     let kept = resume_store.get("cp-confirmed-1").expect("旧断点必须保留");
-    assert_eq!(kept.written_bytes, confirmed_bytes, "绝不可被未确认的 128 KiB 覆盖");
-    assert_eq!(kept.tail_sha256, prev_cp.tail_sha256, "旧断点 tail_sha256 必须原样保留");
+    assert_eq!(
+        kept.written_bytes, confirmed_bytes,
+        "绝不可被未确认的 128 KiB 覆盖"
+    );
+    assert_eq!(
+        kept.tail_sha256, prev_cp.tail_sha256,
+        "旧断点 tail_sha256 必须原样保留"
+    );
     drop(guard);
 
     // 无旧断点时发生 local_disk_error=true 必须清理 .nbpart 并返回 Err（绝不保存新断点）
@@ -4268,26 +4395,28 @@ async fn local_disk_error_never_saves_unconfirmed_checkpoint_and_ledger_io_is_se
         checkpoint_id: None,
         ..req.clone()
     };
-    let mut guard2 = resume_store
-        .try_acquire_active(None, &local2)
-        .unwrap();
+    let mut guard2 = resume_store.try_acquire_active(None, &local2).unwrap();
     let mut active_cp2 = None;
     let (f2, _) = crate::sftp::open_regular_part_nofollow(&part2)
         .await
         .unwrap();
+    let mut ctx2 = crate::sftp::DownloadFinalizerCtx {
+        resume_store: &resume_store,
+        active_guard: &mut guard2,
+        active_cp_id: &mut active_cp2,
+        superseded_cp: None,
+        last_confirmed_cp: None,
+        host_summary: "root@10.0.0.1:22",
+        req: &req2,
+        part_path: &part2,
+        expected_len: Some(256 * 1024),
+        remote_mtime: Some(12345),
+        committed: confirmed_bytes,
+        tail: &advanced_tail,
+    };
     let err = crate::sftp::finalize_failure(
-        &resume_store,
-        &mut guard2,
-        &mut active_cp2,
-        None,
-        "root@10.0.0.1:22",
-        &req2,
-        &part2,
+        &mut ctx2,
         f2,
-        Some(256 * 1024),
-        Some(12345),
-        confirmed_bytes,
-        &advanced_tail,
         "刷新本地临时文件失败: I/O error".into(),
         true,
         None,
@@ -4410,26 +4539,23 @@ async fn pause_after_local_disk_error_retains_only_last_confirmed_checkpoint() {
         .unwrap();
     let mut advanced_tail = crate::sftp::RollingTail::new();
     advanced_tail.push(&pattern(128 * 1024));
-    let res = crate::sftp::finalize_cancelled_or_paused(
-        &resume_store,
-        &mut guard,
-        &mut active_cp,
-        None,
-        Some(("cp-r4-prev".into(), confirmed_bytes)),
-        "root@10.0.0.1:22",
-        &req,
-        &part_path,
-        local_file,
-        Some(256 * 1024),
-        Some(12345),
-        128 * 1024,
-        &advanced_tail,
-        true,
-        None,
-        None,
-    )
-    .await
-    .expect("LocalDisk 后 Pause 应仅保留旧已确认断点");
+    let mut ctx = crate::sftp::DownloadFinalizerCtx {
+        resume_store: &resume_store,
+        active_guard: &mut guard,
+        active_cp_id: &mut active_cp,
+        superseded_cp: None,
+        last_confirmed_cp: Some(("cp-r4-prev".into(), confirmed_bytes)),
+        host_summary: "root@10.0.0.1:22",
+        req: &req,
+        part_path: &part_path,
+        expected_len: Some(256 * 1024),
+        remote_mtime: Some(12345),
+        committed: 128 * 1024,
+        tail: &advanced_tail,
+    };
+    let res = crate::sftp::finalize_cancelled_or_paused(&mut ctx, local_file, true, None, None)
+        .await
+        .expect("LocalDisk 后 Pause 应仅保留旧已确认断点");
     assert_eq!(res["paused"], json!(true), "{res}");
     assert_eq!(res["checkpointId"], json!("cp-r4-prev"), "{res}");
     assert_eq!(res["bytes"], json!(confirmed_bytes), "{res}");
@@ -4449,27 +4575,26 @@ async fn pause_after_local_disk_error_retains_only_last_confirmed_checkpoint() {
     };
     let mut guard2 = resume_store.try_acquire_active(None, &local2).unwrap();
     let mut active_cp2 = None;
-    let (f2, _) = crate::sftp::open_regular_part_nofollow(&part2).await.unwrap();
-    let res2 = crate::sftp::finalize_cancelled_or_paused(
-        &resume_store,
-        &mut guard2,
-        &mut active_cp2,
-        None,
-        None,
-        "root@10.0.0.1:22",
-        &req2,
-        &part2,
-        f2,
-        Some(256 * 1024),
-        Some(12345),
-        128 * 1024,
-        &advanced_tail,
-        true,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let (f2, _) = crate::sftp::open_regular_part_nofollow(&part2)
+        .await
+        .unwrap();
+    let mut ctx2 = crate::sftp::DownloadFinalizerCtx {
+        resume_store: &resume_store,
+        active_guard: &mut guard2,
+        active_cp_id: &mut active_cp2,
+        superseded_cp: None,
+        last_confirmed_cp: None,
+        host_summary: "root@10.0.0.1:22",
+        req: &req2,
+        part_path: &part2,
+        expected_len: Some(256 * 1024),
+        remote_mtime: Some(12345),
+        committed: 128 * 1024,
+        tail: &advanced_tail,
+    };
+    let res2 = crate::sftp::finalize_cancelled_or_paused(&mut ctx2, f2, true, None, None)
+        .await
+        .unwrap();
     assert_eq!(res2["cancelled"], json!(true), "{res2}");
     assert!(res2.get("paused").is_none());
     assert!(!part2.exists());
@@ -4539,7 +4664,10 @@ async fn ledger_pre_rename_rollback_holds_io_gate_and_post_rename_sync_keeps_mem
         "rename 已在磁盘生效，内存不得回滚至与磁盘不一致状态"
     );
     let reloaded = crate::sftp::DownloadResumeStore::load(good_ledger);
-    assert!(reloaded.get("cp-pre-fail").is_some(), "磁盘台账确实包含已 rename 条目");
+    assert!(
+        reloaded.get("cp-pre-fail").is_some(),
+        "磁盘台账确实包含已 rename 条目"
+    );
 
     // 验证 finalize_failure 遇到 PostRenameSync 时对外返回的 bytes 与磁盘新断点一致（不回退到旧 last_confirmed_cp）
     let local_sync = dir.join("sync-agree.bin");
@@ -4559,22 +4687,28 @@ async fn ledger_pre_rename_rollback_holds_io_gate_and_post_rename_sync_keeps_mem
         .try_acquire_active(Some("cp-sync-agree"), &local_sync)
         .unwrap();
     let mut active_sync = Some("cp-sync-agree".to_string());
-    let (f_sync, _) = crate::sftp::open_regular_part_nofollow(&part_sync).await.unwrap();
+    let (f_sync, _) = crate::sftp::open_regular_part_nofollow(&part_sync)
+        .await
+        .unwrap();
     let mut tail_sync = crate::sftp::RollingTail::new();
     tail_sync.push(&new_payload);
+    let mut ctx_sync = crate::sftp::DownloadFinalizerCtx {
+        resume_store: &good_store,
+        active_guard: &mut guard_sync,
+        active_cp_id: &mut active_sync,
+        superseded_cp: None,
+        last_confirmed_cp: Some(("cp-sync-agree".into(), 64 * 1024)),
+        host_summary: "root@10.0.0.1:22",
+        req: &req_sync,
+        part_path: &part_sync,
+        expected_len: Some(256 * 1024),
+        remote_mtime: Some(12345),
+        committed: 128 * 1024,
+        tail: &tail_sync,
+    };
     let sync_res = crate::sftp::finalize_failure(
-        &good_store,
-        &mut guard_sync,
-        &mut active_sync,
-        Some(("cp-sync-agree".into(), 64 * 1024)),
-        "root@10.0.0.1:22",
-        &req_sync,
-        &part_sync,
+        &mut ctx_sync,
         f_sync,
-        Some(256 * 1024),
-        Some(12345),
-        128 * 1024,
-        &tail_sync,
         "channel closed".into(),
         false,
         None,
@@ -4583,8 +4717,15 @@ async fn ledger_pre_rename_rollback_holds_io_gate_and_post_rename_sync_keeps_mem
     )
     .await
     .unwrap();
-    assert_eq!(sync_res["bytes"], json!(128 * 1024), "返回偏移必须与已 rename 磁盘台账一致");
-    assert_eq!(good_store.get("cp-sync-agree").unwrap().written_bytes, 128 * 1024);
+    assert_eq!(
+        sync_res["bytes"],
+        json!(128 * 1024),
+        "返回偏移必须与已 rename 磁盘台账一致"
+    );
+    assert_eq!(
+        good_store.get("cp-sync-agree").unwrap().written_bytes,
+        128 * 1024
+    );
     drop(guard_sync);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4630,7 +4771,9 @@ async fn post_publish_identity_check_detects_part_replacement_across_overwrite_a
             },
         )
         .await
-        .expect_err(&format!("策略 {policy} 在发布窗口被替换 .nbpart 时必须报身份校验失败"));
+        .expect_err(&format!(
+            "策略 {policy} 在发布窗口被替换 .nbpart 时必须报身份校验失败"
+        ));
         assert!(
             err.contains("发布后的目标文件身份校验失败"),
             "策略 {policy} 应明确报身份校验失败，实际: {err}"
@@ -4642,7 +4785,10 @@ async fn post_publish_identity_check_detects_part_replacement_across_overwrite_a
                 "Overwrite 身份校验失败时绝不可破坏原有目标文件内容"
             );
         } else if policy == "error" {
-            assert!(!target.exists(), "Error 策略身份校验失败后绝不可残留未校验目标文件");
+            assert!(
+                !target.exists(),
+                "Error 策略身份校验失败后绝不可残留未校验目标文件"
+            );
         } else {
             assert!(
                 !list_dir_names(&sub)
@@ -4652,7 +4798,9 @@ async fn post_publish_identity_check_detects_part_replacement_across_overwrite_a
             );
         }
         assert!(
-            !list_dir_names(&sub).iter().any(|n| n.starts_with(".nbstage-")),
+            !list_dir_names(&sub)
+                .iter()
+                .any(|n| n.starts_with(".nbstage-")),
             "策略 {policy} 失败后不得残留私有暂存目录 .nbstage-*"
         );
     }
@@ -4977,12 +5125,12 @@ async fn cancelled_read_dir_future_releases_opendir_handle_and_in_flight_request
     })
     .await;
     let sftp = fx.open_sftp().await;
-    let timed_out = tokio::time::timeout(
-        Duration::from_millis(40),
-        sftp.read_dir("/slow-dir"),
-    )
-    .await;
-    assert!(timed_out.is_err(), "外层 80ms 超时应先取消并 drop 在途 read_dir future");
+    let timed_out =
+        tokio::time::timeout(Duration::from_millis(40), sftp.read_dir("/slow-dir")).await;
+    assert!(
+        timed_out.is_err(),
+        "外层 80ms 超时应先取消并 drop 在途 read_dir future"
+    );
     // 若 opendir 句柄未通过 Drop close_nowait 释放，在 max_open_handles=1 下紧接着的 open 必受阻/失败
     let fh = tokio::time::timeout(
         Duration::from_secs(2),
@@ -4999,7 +5147,10 @@ async fn dropped_open_future_auto_closes_orphan_handle_in_reader_loop() {
     // Round 6 P2 #3: OPEN future 在收到服务端 HANDLE 回包前被取消 drop 后，
     // 客户端读循环收到无人认领的 Packet::Handle 必须立刻自动回发 CLOSE，不泄漏服务端句柄。
     let mut slow_opens = std::collections::HashMap::new();
-    slow_opens.insert("/remote/slow-open.bin".to_string(), Duration::from_millis(120));
+    slow_opens.insert(
+        "/remote/slow-open.bin".to_string(),
+        Duration::from_millis(120),
+    );
     let fx = Fixture::start(MockSftpOpts {
         data: Arc::new(b"ok".to_vec()),
         delay_first_read_open_paths: slow_opens,
@@ -5013,7 +5164,10 @@ async fn dropped_open_future_auto_closes_orphan_handle_in_reader_loop() {
         sftp.open_read_handle("/remote/slow-open.bin"),
     )
     .await;
-    assert!(timed_out.is_err(), "OPEN future 应在服务端回包前被取消 drop");
+    assert!(
+        timed_out.is_err(),
+        "OPEN future 应在服务端回包前被取消 drop"
+    );
     // 等待迟到的 HANDLE 到达并由 SessionInner::close_orphan_handle 自动回发 CLOSE
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while fx.observed.closed_handles.load(Ordering::SeqCst) == 0

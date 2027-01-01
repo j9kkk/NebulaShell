@@ -378,6 +378,8 @@ export function syncHostIndicator() {
 /// D3 发射台首屏：按「已连接/连接中 → 常用星标 → 主机列表顺位」挑最多 3 台直达卡；
 /// 无主机时渲染清晰引导空态，保持 #welcome 在空库与满库两种状态下都均衡可用。
 export function renderWelcomeLaunchpad() {
+  const welcome = $('#welcome');
+  if (welcome?.classList?.contains('hidden')) return;
   const wrap = $('#welcome-recent');
   if (!wrap) return;
   const countEl = $('#welcome-host-count');

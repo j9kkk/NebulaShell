@@ -147,7 +147,8 @@ pub(super) async fn connect_session<R: tauri::Runtime + 'static>(
                     state.stop_monitor(&session_id);
                     state
                         .forwards
-                        .stop_by_session(&app, state.ssh.clone(), &session_id);
+                        .stop_by_session_async(&app, state.ssh.clone(), &session_id)
+                        .await;
                     stop_auto_log_on_failure(state, &app, &session_id, owned_auto_log).await;
                     if token.load(Ordering::Acquire) {
                         return ok(json!({ "sessionId": session_id, "cancelled": true }));
@@ -238,7 +239,8 @@ pub(super) async fn disconnect_session<R: tauri::Runtime + 'static>(
         state.stop_monitor(&sid);
         state
             .forwards
-            .stop_by_session(&app, state.ssh.clone(), &sid);
+            .stop_by_session_async(&app, state.ssh.clone(), &sid)
+            .await;
     }
     ok(json!(null))
 }

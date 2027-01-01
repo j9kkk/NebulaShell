@@ -17,6 +17,7 @@ fn http_client() -> Result<reqwest::Client, String> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| format!("初始化云 API HTTP 客户端失败: {e}"))
         })
@@ -89,6 +90,12 @@ pub async fn tencent_call(
         .send()
         .await
         .map_err(|e| format!("腾讯云请求失败: {}", e))?;
+    if res.status().is_redirection() {
+        return Err(format!(
+            "腾讯云请求拒绝重定向 HTTP {}",
+            res.status().as_u16()
+        ));
+    }
     let text = res.text().await.map_err(|e| e.to_string())?;
     let json: Value = serde_json::from_str(&text)
         .map_err(|_| format!("腾讯云响应解析失败: {}", error_excerpt(&text, 200)))?;
@@ -397,6 +404,12 @@ pub async fn aliyun_call(
         .send()
         .await
         .map_err(|e| format!("阿里云请求失败: {}", e))?;
+    if res.status().is_redirection() {
+        return Err(format!(
+            "阿里云请求拒绝重定向 HTTP {}",
+            res.status().as_u16()
+        ));
+    }
     let text = res.text().await.map_err(|e| e.to_string())?;
     let json: Value = serde_json::from_str(&text)
         .map_err(|_| format!("阿里云响应解析失败: {}", error_excerpt(&text, 200)))?;
@@ -412,7 +425,7 @@ pub async fn aliyun_call(
 
 /// 阿里云:给定地域表并发分页拉取 ECS 实例,结果带 region。
 /// 凭据校验与"拉取全部"共用本函数,保证两处行为一致。
-async fn aliyun_scan_regions(
+pub(crate) async fn aliyun_scan_regions(
     access_key_id: &str,
     access_key_secret: &str,
     regions: &[(String, String)],
@@ -425,7 +438,11 @@ async fn aliyun_scan_regions(
         let sk = access_key_secret.to_string();
         let ep = endpoint.to_string();
         let region = region.clone();
+        let permit = sem.clone();
         handles.push(tokio::spawn(async move {
+            let Ok(_p) = permit.acquire_owned().await else {
+                return (region, Err("并发调度器已关闭".into()));
+            };
             let mut all: Vec<Value> = Vec::new();
             let mut page: i64 = 1;
             loop {
@@ -570,23 +587,4 @@ pub async fn aliyun_probe(
         vec!["ecs".into()],
         errors.len(),
     ))
-}
-
-// 保留单区域调用(旧签名兼容;mock 测试与既有调用方使用)
-pub async fn aliyun_describe_instances(
-    access_key_id: &str,
-    access_key_secret: &str,
-    region: &str,
-    endpoint: &str,
-) -> Result<Vec<Value>, String> {
-    let json = aliyun_call(
-        access_key_id,
-        access_key_secret,
-        "DescribeInstances",
-        region,
-        endpoint,
-        json!({ "PageSize": 100, "PageNumber": 1 }),
-    )
-    .await?;
-    Ok(map_aliyun_instances(&json, region))
 }

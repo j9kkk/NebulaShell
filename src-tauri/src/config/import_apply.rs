@@ -420,8 +420,6 @@ impl Store {
                 if !skip {
                     staged[idx]["jumpIds"] = json!(jumps);
                 }
-            } else if is_new {
-                staged[idx]["jumpIds"] = json!(jumps);
             }
 
             let mut graph_host = staged[idx].clone();
@@ -527,19 +525,20 @@ impl Store {
         // 写盘前备份当前主机库(明文密码/私钥/口令置空,但保留 *Enc 密文——恢复时凭据还能用)。
         let backup = {
             let dir = self.dir.join("backup");
-            let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(format!(
+            let name = format!(
                 "nebulashell-backup-{}.json",
                 chrono::Local::now().format("%Y%m%d-%H%M%S")
-            ));
+            );
+            let path = dir.join(&name);
             let snapshot = json!({
                 "app": "nebulashell", "version": 4,
                 "exportedAt": chrono::Utc::now().to_rfc3339(),
                 "hosts": data["hosts"],
             });
-            std::fs::write(
-                &path,
-                serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
+            super::write_body_atomic(
+                &dir,
+                &name,
+                &serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
             )
             .ok()
             .map(|_| path.to_string_lossy().to_string())

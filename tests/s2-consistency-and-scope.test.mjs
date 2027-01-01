@@ -546,6 +546,7 @@ test('persistence: 设置保存（常规/AI 凭据）遇加密失败或保护态
         aiEndpointIdentity: () => '',
         aiTimeoutSec: () => 90,
         draftEndpoint: () => ({}),
+        invalidateAiApiKeyReveal() {},
         onAiApiKeyInput() {},
         onAiEndpointChange() {},
         readAiDraft: () => ({

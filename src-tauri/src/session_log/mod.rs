@@ -40,7 +40,7 @@ const MAX_COLS: usize = 16 * 1024;
 const MAX_PENDING: usize = 4096;
 
 fn fail_once(error: &LogError, message: String) -> bool {
-    let mut error = error.lock().unwrap();
+    let mut error = error.lock().unwrap_or_else(|e| e.into_inner());
     if error.is_some() {
         return false;
     }
@@ -329,8 +329,17 @@ impl LogEntry {
     }
 
     pub fn active(&self) -> bool {
-        let failed = self.error.lock().unwrap().is_some();
-        !failed && self.sender.lock().unwrap().is_some()
+        let failed = self
+            .error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        !failed
+            && self
+                .sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     pub fn bytes(&self) -> u64 {
@@ -406,9 +415,13 @@ impl LogEntry {
     }
 
     fn send(&self, msg: LogMsg) -> Result<(), RecordError> {
-        let failed = self.error.lock().unwrap().is_some();
+        let failed = self
+            .error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         if failed {
-            self.sender.lock().unwrap().take();
+            self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
             return Ok(());
         }
         let is_content = matches!(msg, LogMsg::Data { .. } | LogMsg::Preamble { .. });
@@ -416,7 +429,7 @@ impl LogEntry {
         if self.queued.load(Ordering::Relaxed) + len as u64 > MAX_QUEUED_BYTES as u64 {
             return self.note_drop(len);
         }
-        let mut guard = self.sender.lock().unwrap();
+        let mut guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sender) = guard.as_ref() else {
             return Ok(());
         };
@@ -513,13 +526,13 @@ impl LogEntry {
                 reason: reason.to_string(),
             },
         });
-        self.sender.lock().unwrap().take();
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if worker.join().is_err() {
                 fail_once(&self.error, "日志线程异常退出".into());
             }
         }
-        match self.error.lock().unwrap().clone() {
+        match self.error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -528,8 +541,16 @@ impl LogEntry {
 
 impl Drop for LogEntry {
     fn drop(&mut self) {
-        self.sender.get_mut().unwrap().take();
-        if let Some(worker) = self.worker.get_mut().unwrap().take() {
+        self.sender
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = worker.join();
         }
     }

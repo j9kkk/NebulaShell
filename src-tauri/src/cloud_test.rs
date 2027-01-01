@@ -193,3 +193,132 @@ fn error_excerpt_handles_mixed_error_body() {
         assert!(mixed.starts_with(&out));
     }
 }
+
+#[tokio::test]
+async fn aliyun_scan_enforces_concurrency_limit_and_rejects_redirects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. 验证阿里云全区域并发上限 <= 8（20 个区域、每请求停留 40ms）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_srv = active.clone();
+    let peak_srv = peak.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..20 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let a = active_srv.clone();
+            let p = peak_srv.clone();
+            tokio::spawn(async move {
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(cur, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                let body = r#"{"TotalCount":0,"Instances":{"Instance":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                a.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    let regions: Vec<(String, String)> = (0..20)
+        .map(|i| (format!("cn-test-{i}"), format!("测试区{i}")))
+        .collect();
+    let endpoint = format!("http://{addr}");
+    let (_instances, errors) =
+        crate::cloud::aliyun_scan_regions("ak", "sk", &regions, &endpoint).await;
+    server.abort();
+    assert!(errors.is_empty(), "mock 扫描应无错误: {errors:?}");
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2 && observed_peak <= 8,
+        "阿里云并发峰值必须在 2..=8 之间，实际: {observed_peak}"
+    );
+
+    // 2. 验证 HTTP 客户端不跟随 302 重定向（防自定义 endpoint 转发签名参数）
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let hits_srv = target_hits.clone();
+    let target_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+    let redir_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = redir_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let err = crate::cloud::aliyun_call(
+        "ak",
+        "sk",
+        "DescribeRegions",
+        "cn-hangzhou",
+        &format!("http://{redir_addr}"),
+        json!({}),
+    )
+    .await
+    .expect_err("302 重定向必须被拒绝而非自动跟随");
+    redir_srv.abort();
+    target_srv.abort();
+    assert!(err.contains("302"), "错误应反映 302 状态码: {err}");
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "重定向目标绝对不得收到带签名的转发请求"
+    );
+
+    // 3. 验证腾讯云 302 带合法空 JSON 体也不得被误判为成功空列表
+    let tc_redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tc_redir_addr = tc_redir_listener.local_addr().unwrap();
+    let tc_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = tc_redir_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"Response":{"InstanceSet":[]}}"#;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/stolen\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let tc_err = crate::cloud::tencent_call(
+        "sid",
+        "skey",
+        "cvm",
+        "DescribeInstances",
+        "2017-03-12",
+        "ap-guangzhou",
+        json!({}),
+        &format!("http://{tc_redir_addr}"),
+    )
+    .await
+    .expect_err("腾讯云 302 即使带 JSON 体也必须拒绝");
+    tc_srv.abort();
+    assert!(tc_err.contains("302"), "期望 302 错误，实际: {tc_err}");
+}

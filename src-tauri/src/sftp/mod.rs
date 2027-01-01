@@ -23,15 +23,16 @@ mod resume_io;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod upload;
 
 pub(crate) use crate::session_meta::normalize_abs;
 pub use crate::session_meta::{is_windows_drive_path, normalize_sftp_path};
 
-pub(crate) use download_finalize::{
-    OrchestratedDownloadRequest, PauseGate, TerminalGateOutcome,
-};
 #[cfg(test)]
-pub(crate) use download_finalize::{finalize_cancelled_or_paused, finalize_failure};
+pub(crate) use download_finalize::{
+    finalize_cancelled_or_paused, finalize_failure, DownloadFinalizerCtx,
+};
+pub(crate) use download_finalize::{OrchestratedDownloadRequest, PauseGate, TerminalGateOutcome};
 pub(crate) use download_orchestrator::download_orchestrated;
 #[cfg(test)]
 pub(crate) use download_orchestrator::download_orchestrated_for_test;
@@ -51,18 +52,18 @@ pub use meta::{
     parse_stat_meta, parse_windows_drives, stat_meta, stat_meta_bsd_cmd, stat_meta_gnu_cmd,
     DRIVES_PROBE_CMD,
 };
-pub(crate) use resume::{record_stop_intent, stop_intent_of, StopIntent};
 #[cfg(test)]
 pub(crate) use resume::{open_regular_part_nofollow, PersistOutcome, RollingTail, StopIntentGuard};
+pub(crate) use resume::{record_stop_intent, stop_intent_of, StopIntent};
+pub use resume::{DownloadCheckpoint, DownloadResumeStore};
 #[cfg(test)]
 pub(crate) use resume_io::stop_intents_len_for_test;
-pub use resume::{DownloadCheckpoint, DownloadResumeStore};
 pub use transfer::{download, download_with_policy, upload, upload_with_policy};
-pub(crate) use transfer::{upload_with_policy_and_gate, PublishGate};
 #[cfg(test)]
 pub(crate) use transfer::{
     download_with_policy_for_test, download_with_policy_inject_flush_error, DownloadTestHooks,
 };
+pub(crate) use transfer::{upload_with_policy_and_gate, PublishGate};
 
 use serde_json::{json, Value};
 

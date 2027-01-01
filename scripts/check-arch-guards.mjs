@@ -238,7 +238,10 @@ export async function runArchGuards({ rootDir = ROOT, limits = DEFAULT_ARCH_LIMI
   ]);
 
   const graph = analyzeMetafileGraph(graphBuild.metafile, rootDir);
-  const prodJs = prodBuild.outputFiles.find((f) => f.path.endsWith('.js'))?.text || '';
+  const prodJs = prodBuild.outputFiles
+    .filter((f) => f.path.endsWith('.js'))
+    .map((f) => f.text)
+    .join('\n');
   const probes = checkProductionProbeStripping(prodJs);
   const lineCheck = checkLineLimits(rootDir, merged);
 

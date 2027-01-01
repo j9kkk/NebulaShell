@@ -574,7 +574,10 @@ impl SshService {
     pub fn extract_probed_cwd(out: &str, require_prefix: bool) -> Option<String> {
         for line in out.lines().rev() {
             let candidate = if require_prefix {
-                line.trim_start().strip_prefix("NB_CWD ")?.trim()
+                let Some(rest) = line.trim_start().strip_prefix("NB_CWD ") else {
+                    continue;
+                };
+                rest.trim()
             } else {
                 line.trim()
             };

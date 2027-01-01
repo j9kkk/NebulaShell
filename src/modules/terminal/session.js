@@ -678,8 +678,21 @@ export function fitActive() {
   } catch { /* ignore */ }
 }
 
+let welcomeRenderer = null;
+
+export function setWelcomeRenderer(fn) {
+  welcomeRenderer = typeof fn === 'function' ? fn : null;
+}
+
 export function updateWelcome() {
-  $('#welcome').classList.toggle('hidden', state.workspace?.mode === 'tiled' ? state.tabs.size > 0 : !!state.layout);
+  const welcome = $('#welcome');
+  if (!welcome) return;
+  const hide = state.workspace?.mode === 'tiled' ? state.tabs.size > 0 : !!state.layout;
+  const wasHidden = typeof welcome.classList?.contains === 'function' ? welcome.classList.contains('hidden') : false;
+  welcome.classList.toggle('hidden', hide);
+  if (!hide && wasHidden) {
+    welcomeRenderer?.();
+  }
 }
 
 export function syncFirstPaintForLayout() {

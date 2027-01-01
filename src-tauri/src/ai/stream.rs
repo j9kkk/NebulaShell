@@ -5,14 +5,57 @@ use super::usage::{collect_finish_reason, collect_usage, done_payload, Usage};
 use crate::events::emit_evt;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 服务端拒绝工具调用时 Err 文本的前缀；commands 据此给 ai:error 加 code。
 pub const TOOLS_UNSUPPORTED: &str = "[tools_unsupported]";
 
-/// 流式对话请求参数（替代原 12 参数的 `chat_stream_with_tools` 签名）。
+/// 单行 SSE 字节缓冲上限（4 MiB），防止异常网关发送无换行无限流触发 OOM。
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// 错误响应体读取上限（64 KiB），避免大错误页占满内存。
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// 非 data 行（如 Anthropic `event:` 行或 keep-alive 注释）触发 `ai:progress` 的最小间隔。
+const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// 禁止 `reasoning_params` 覆写的顶层核心请求键。
+const RESERVED_CHAT_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+];
+
+fn merge_reasoning_params(body: &mut Value, reasoning_params: Option<&Value>) {
+    if let Some(obj) = reasoning_params.and_then(Value::as_object) {
+        for (k, v) in obj {
+            if !RESERVED_CHAT_KEYS.contains(&k.as_str()) {
+                body[k] = v.clone();
+            }
+        }
+    }
+}
+
+async fn read_bounded_body(res: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = res.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 流式对话请求参数。
 pub struct ChatStreamRequest {
     pub request_id: String,
     pub protocol: String,
@@ -25,18 +68,13 @@ pub struct ChatStreamRequest {
     pub reasoning_params: Option<Value>,
     /// 空闲超时：等响应头 / 等错误体 / 等每个流分片，每段各自独立计时。
     pub idle_timeout: Duration,
-    pub abort_flag: Arc<AtomicBool>,
-    /// 事件驱动取消令牌（生产 `ai:chat` 必传，消除 `wait_cancellable` 100ms 轮询切片）。
-    pub abort_token: Option<Arc<crate::state::CancelToken>>,
+    /// 事件驱动取消令牌（消除 100ms 轮询切片）。
+    pub abort_token: Arc<crate::state::CancelToken>,
 }
 
 impl ChatStreamRequest {
     fn is_aborted(&self) -> bool {
-        self.abort_flag.load(Ordering::Acquire)
-            || self
-                .abort_token
-                .as_deref()
-                .is_some_and(crate::state::CancelToken::is_cancelled)
+        self.abort_token.is_cancelled()
     }
 }
 
@@ -84,46 +122,7 @@ async fn wait_request_op<F: std::future::Future>(
     operation: F,
     req: &ChatStreamRequest,
 ) -> Result<Option<F::Output>, String> {
-    if req.is_aborted() {
-        return Ok(None);
-    }
-    match req.abort_token.as_deref() {
-        Some(token) => wait_cancellable_token(operation, token, req.idle_timeout).await,
-        None => wait_cancellable(operation, &req.abort_flag, req.idle_timeout).await,
-    }
-}
-
-// 取消覆盖等待 HTTP headers/error body/流式 chunk 的每一段,而不是仅在有 chunk
-// 之后检查。固定 pin 住操作;轮询 timeout 不能重发请求或丢掉半个网络操作。
-pub(super) async fn wait_cancellable<F: std::future::Future>(
-    operation: F,
-    abort: &AtomicBool,
-    idle_timeout: Duration,
-) -> Result<Option<F::Output>, String> {
-    tokio::pin!(operation);
-    let started = Instant::now();
-    loop {
-        if abort.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let remaining = idle_timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(format!(
-                "AI 响应超时（{} 秒未收到数据），请重试",
-                idle_timeout.as_secs()
-            ));
-        }
-        match tokio::time::timeout(remaining.min(Duration::from_millis(100)), &mut operation).await
-        {
-            Ok(value) => {
-                if abort.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                return Ok(Some(value));
-            }
-            Err(_) => continue,
-        }
-    }
+    wait_cancellable_token(operation, &req.abort_token, req.idle_timeout).await
 }
 
 /// 流式对话;每 250ms 一帧,SSE 逐行解析(与 Electron 版 ai.js 语义一致)。
@@ -141,7 +140,7 @@ pub async fn chat_stream<
     api_key: String,
     model: String,
     messages: Value,
-    abort_flag: Arc<AtomicBool>,
+    abort_token: Arc<crate::state::CancelToken>,
 ) -> Result<(), String> {
     chat_stream_request(
         app,
@@ -156,47 +155,7 @@ pub async fn chat_stream<
             max_tokens: None,
             reasoning_params: None,
             idle_timeout: super::config::timeout_duration(None),
-            abort_flag,
-            abort_token: None,
-        },
-    )
-    .await
-}
-
-/// 兼容旧 12 参数签名的薄包装；新调用请优先构造 `ChatStreamRequest` 并调用 `chat_stream_request`。
-#[allow(dead_code, clippy::too_many_arguments)]
-pub async fn chat_stream_with_tools<
-    R: tauri::Runtime,
-    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
->(
-    app: E,
-    request_id: String,
-    protocol: String,
-    base_url: String,
-    api_key: String,
-    model: String,
-    messages: Value,
-    tools: Value,
-    max_tokens: Option<i64>,
-    reasoning_params: Option<Value>,
-    idle_timeout: Duration,
-    abort_flag: Arc<AtomicBool>,
-) -> Result<(), String> {
-    chat_stream_request(
-        app,
-        ChatStreamRequest {
-            request_id,
-            protocol,
-            base_url,
-            api_key,
-            model,
-            messages,
-            tools,
-            max_tokens,
-            reasoning_params,
-            idle_timeout,
-            abort_flag,
-            abort_token: None,
+            abort_token,
         },
     )
     .await
@@ -219,11 +178,7 @@ fn build_chat_endpoint_and_body(
         if let Some(t) = wire_tools {
             body["tools"] = t.clone();
         }
-        if let Some(obj) = req.reasoning_params.as_ref().and_then(Value::as_object) {
-            for (k, v) in obj {
-                body[k] = v.clone();
-            }
-        }
+        merge_reasoning_params(&mut body, req.reasoning_params.as_ref());
         (url, body)
     } else {
         let url = format!(
@@ -244,11 +199,7 @@ fn build_chat_endpoint_and_body(
         if let Some(t) = wire_tools {
             body["tools"] = t.clone();
         }
-        if let Some(obj) = req.reasoning_params.as_ref().and_then(Value::as_object) {
-            for (k, v) in obj {
-                body[k] = v.clone();
-            }
-        }
+        merge_reasoning_params(&mut body, req.reasoning_params.as_ref());
         (url, body)
     }
 }
@@ -316,21 +267,17 @@ pub async fn chat_stream_request<
                     "ai:progress",
                     json!({ "requestId": req.request_id, "retry": 1 }),
                 );
-                if let Some(token) = req.abort_token.as_deref() {
-                    tokio::select! {
-                        biased;
-                        _ = token.cancelled() => {
-                            emit_evt(
-                                &app,
-                                "ai:done",
-                                done_payload(&req.request_id, "aborted", Usage::default(), started),
-                            );
-                            return Ok(());
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                tokio::select! {
+                    biased;
+                    _ = req.abort_token.cancelled() => {
+                        emit_evt(
+                            &app,
+                            "ai:done",
+                            done_payload(&req.request_id, "aborted", Usage::default(), started),
+                        );
+                        return Ok(());
                     }
-                } else {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
             }
             Err(e) => return Err(format!("AI 请求失败: {}", e)),
@@ -339,9 +286,12 @@ pub async fn chat_stream_request<
     // 响应头到达即发心跳:前端空闲计时只看"收没收到事件",不区分内容,
     // 慢网关下首帧 SSE 之前的这段时间也必须计入活跃。
     emit_evt(&app, "ai:progress", json!({ "requestId": req.request_id }));
+    let mut last_activity_at = Instant::now();
     if !res.status().is_success() {
         let status = res.status();
-        let Some(text) = wait_request_op(res.text(), &req).await? else {
+        let Some(text) =
+            wait_request_op(read_bounded_body(res, MAX_ERROR_BODY_BYTES), &req).await?
+        else {
             emit_evt(
                 &app,
                 "ai:done",
@@ -349,7 +299,6 @@ pub async fn chat_stream_request<
             );
             return Ok(());
         };
-        let text = text.unwrap_or_default();
         let prefix = if with_tools && crate::ai_wire::is_tools_unsupported(status.as_u16(), &text) {
             TOOLS_UNSUPPORTED
         } else {
@@ -377,6 +326,61 @@ pub async fn chat_stream_request<
         acc.attach(&mut payload);
         payload
     };
+    let process_line = |line_bytes: &[u8],
+                        usage: &mut Usage,
+                        finish_reason: &mut Option<String>,
+                        acc: &mut crate::ai_wire::ToolAcc,
+                        last_activity_at: &mut Instant|
+     -> Result<Option<String>, String> {
+        let line = String::from_utf8_lossy(line_bytes);
+        let trimmed = line.trim();
+        if !trimmed.starts_with("data:") {
+            // 显式 SSE 注释行（`: keepalive`）立即发心跳；`event:` 等高频帧前导行按 1s 节流，
+            // 避免 Anthropic 每 token 伴随 `event: content_block_delta` 产生双倍 IPC。
+            if trimmed.starts_with(':')
+                || (!trimmed.is_empty()
+                    && last_activity_at.elapsed() >= PROGRESS_HEARTBEAT_INTERVAL)
+            {
+                emit_evt(&app, "ai:progress", json!({ "requestId": req.request_id }));
+                *last_activity_at = Instant::now();
+            }
+            return Ok(None);
+        }
+        let data = trimmed[5..].trim();
+        if data.is_empty() {
+            return Ok(None);
+        }
+        if data == "[DONE]" {
+            return Ok(Some(finish_reason.as_deref().unwrap_or("stop").to_string()));
+        }
+        let evt: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        collect_usage(req.protocol.as_str(), &evt, usage);
+        collect_finish_reason(req.protocol.as_str(), &evt, finish_reason);
+        if let Some(name) = acc.feed(&req.protocol, &evt) {
+            emit_evt(
+                &app,
+                "ai:tool-delta",
+                json!({ "requestId": req.request_id, "name": name }),
+            );
+            *last_activity_at = Instant::now();
+        }
+        match emit_deltas(&app, &req.request_id, req.protocol.as_str(), &evt) {
+            Ok(FrameOutcome::Continue { emitted }) => {
+                if emitted {
+                    *last_activity_at = Instant::now();
+                }
+                Ok(None)
+            }
+            // Anthropic 用 message_stop 收尾,保留此前 message_delta 的明确原因
+            Ok(FrameOutcome::Done) => {
+                Ok(Some(finish_reason.as_deref().unwrap_or("stop").to_string()))
+            }
+            Err(e) => Err(e),
+        }
+    };
     loop {
         let Some(chunk) = wait_request_op(stream.next(), &req).await? else {
             emit_evt(
@@ -396,52 +400,39 @@ pub async fn chat_stream_request<
         buffer.extend_from_slice(&bytes);
         let mut start = 0usize;
         while let Some(pos) = buffer[start..].iter().position(|&b| b == b'\n') {
+            if pos > MAX_SSE_LINE_BYTES {
+                return Err("AI 流式响应单行超过 4 MiB 上限".into());
+            }
             let line_bytes = &buffer[start..start + pos];
             start += pos + 1;
-            let line = String::from_utf8_lossy(line_bytes).to_string();
-            let trimmed = line.trim();
-            if !trimmed.starts_with("data:") {
-                // 非 data 行(event:/冒号注释)也是活跃信号:网关 keep-alive
-                // 注释常在长静默期到达,漏掉会被前端误判空闲超时。
-                if !trimmed.is_empty() {
-                    emit_evt(&app, "ai:progress", json!({ "requestId": req.request_id }));
-                }
-                continue;
-            }
-            let data = trimmed[5..].trim();
-            if data.is_empty() {
-                continue;
-            }
-            if data == "[DONE]" {
-                let finish = finish_reason.as_deref().unwrap_or("stop");
-                emit_evt(&app, "ai:done", finished(finish, usage, &acc));
+            if let Some(finish) = process_line(
+                line_bytes,
+                &mut usage,
+                &mut finish_reason,
+                &mut acc,
+                &mut last_activity_at,
+            )? {
+                emit_evt(&app, "ai:done", finished(&finish, usage, &acc));
                 return Ok(());
-            }
-            let evt: Value = match serde_json::from_str(data) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            collect_usage(req.protocol.as_str(), &evt, &mut usage);
-            collect_finish_reason(req.protocol.as_str(), &evt, &mut finish_reason);
-            if let Some(name) = acc.feed(&req.protocol, &evt) {
-                emit_evt(
-                    &app,
-                    "ai:tool-delta",
-                    json!({ "requestId": req.request_id, "name": name }),
-                );
-            }
-            match emit_deltas(&app, &req.request_id, req.protocol.as_str(), &evt) {
-                Ok(FrameOutcome::Continue) => {}
-                // Anthropic 用 message_stop 收尾,保留此前 message_delta 的明确原因
-                Ok(FrameOutcome::Done) => {
-                    let finish = finish_reason.as_deref().unwrap_or("stop");
-                    emit_evt(&app, "ai:done", finished(finish, usage, &acc));
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
             }
         }
         buffer.drain(..start);
+        if buffer.len() > MAX_SSE_LINE_BYTES {
+            return Err("AI 流式响应单行超过 4 MiB 上限".into());
+        }
+    }
+    // 冲刷流末尾缺少 `\n` 的最后一行，避免部分兼容网关的尾帧被丢弃。
+    if !buffer.is_empty() {
+        if let Some(finish) = process_line(
+            &buffer,
+            &mut usage,
+            &mut finish_reason,
+            &mut acc,
+            &mut last_activity_at,
+        )? {
+            emit_evt(&app, "ai:done", finished(&finish, usage, &acc));
+            return Ok(());
+        }
     }
     emit_evt(&app, "ai:done", finished("end", usage, &acc));
     Ok(())

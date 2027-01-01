@@ -124,7 +124,11 @@ fn run_scope_whitelist_is_fail_closed_and_rejects_missing_or_invalid_types() {
         "runScope": ["h-web-01", "h-db-02"]
     });
     assert!(host_key_in_run_scope(&p, "h-web-01"));
-    assert!(host_key_in_run_scope(&p, "@H-DB-02"));
+    assert!(host_key_in_run_scope(&p, "@h-db-02"));
+    assert!(
+        !host_key_in_run_scope(&p, "H-DB-02"),
+        "仅大小写不同的规范 ID 在 IPC 边界必须被拒绝，防止串机"
+    );
     assert!(
         !host_key_in_run_scope(&p, "h-cache-03"),
         "不在 runScope 内的 hostKey 必须被拒"

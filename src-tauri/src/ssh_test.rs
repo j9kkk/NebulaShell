@@ -110,13 +110,10 @@ async fn check_server_key_accepts_legacy_hex_and_upgrades_it() {
     let legacy_hex = data_encoding::HEXLOWER.encode(&digest);
 
     let mut handler = SshHandler {
-        host_id: "h1".into(),
         key: "127.0.0.1:22".into(),
-        password: String::new(),
         store: std::sync::Arc::new(store),
         remote_targets: RemoteTargets::default(),
         pending_remote_forwards: Default::default(),
-        remote_pump: None,
         fp_mismatch: Default::default(),
         disconnect_signal: Default::default(),
     };
@@ -303,13 +300,10 @@ async fn check_server_key_marks_store_dirty_when_persistence_fails() {
     let fp = pk.fingerprint();
 
     let mut handler = SshHandler {
-        host_id: "h-unwritable".into(),
         key: "127.0.0.1:2202".into(),
-        password: String::new(),
         store: store.clone(),
         remote_targets: RemoteTargets::default(),
         pending_remote_forwards: Default::default(),
-        remote_pump: None,
         fp_mismatch: Default::default(),
         disconnect_signal: Default::default(),
     };

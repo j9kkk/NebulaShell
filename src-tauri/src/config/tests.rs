@@ -1248,3 +1248,77 @@ fn save_hosts_disk_write_failure_keeps_memory_and_reload_unchanged() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn list_hosts_strips_encrypted_creds_and_host_full_hides_pointer() {
+    let dir = std::env::temp_dir().join(format!("nb-cfg-f001-{}", uuid::Uuid::new_v4()));
+    let store = Store::load_plain(dir.clone());
+    let saved = store
+        .save_host(&json!({
+            "name": "sec-host",
+            "host": "192.0.2.55",
+            "username": "root",
+            "authType": "password",
+            "password": "s3cr3t-value"
+        }))
+        .unwrap();
+    let saved_id = saved["id"].as_str().unwrap().to_string();
+
+    let listed = store.list_hosts();
+    assert_eq!(listed.len(), 1);
+    for forbidden in [
+        "password",
+        "privateKey",
+        "passphrase",
+        "passwordEnc",
+        "privateKeyEnc",
+        "passphraseEnc",
+    ] {
+        assert!(
+            listed[0].get(forbidden).is_none(),
+            "list_hosts 返回不得含敏感字段 {forbidden}"
+        );
+    }
+    assert_eq!(listed[0]["hasPassword"], json!(true));
+
+    let err = store.host_full("non-existent-id").unwrap_err();
+    assert!(
+        !err.contains("0x") && !err.contains(&saved_id) && !err.contains("non-existent-id"),
+        "host_full 错误不得泄漏堆指针、其它主机 ID 或请求 ID: {err}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("nebulashell-config.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "配置文件权限应为 0o600");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decrypt_with_passphrase_rejects_excessive_scrypt_params() {
+    use base64::Engine as _;
+    let build_blob = |log_n: u8, r: u32, p: u32| {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"NBS1");
+        blob.push(log_n);
+        blob.extend_from_slice(&r.to_be_bytes());
+        blob.extend_from_slice(&p.to_be_bytes());
+        blob.extend_from_slice(&[0u8; 16 + 12 + 16]);
+        base64::engine::general_purpose::STANDARD.encode(&blob)
+    };
+    for (log_n, r, p) in [(24, 8, 1), (15, 64, 1), (15, 8, 32), (0, 8, 1), (18, 16, 1)] {
+        let err = super::crypto::decrypt_with_passphrase("pass", &build_blob(log_n, r, p))
+            .expect_err("超大或零 scrypt 参数必须被立即拒绝");
+        assert!(
+            err.contains("超出安全范围"),
+            "期望安全范围错误，实际: {err}"
+        );
+    }
+}

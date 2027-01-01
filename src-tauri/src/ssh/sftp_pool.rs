@@ -1,8 +1,7 @@
 // SFTP 通道缓存:按会话代次复用连接、协商互斥去重与失效清理。
 // 锁序严格为 `sessions` → `sftp_sessions`,且显式关闭通道在释放全部锁之后。
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -15,61 +14,27 @@ use super::session::is_alive;
 use super::{Session, SshService};
 
 /// 专用/共享 SFTP 通道显式关闭原语：`(触发显式 CHANNEL_CLOSE 的 Notify, 等待关闭完成的 oneshot)`。
-pub(crate) type SftpClosePair = (Arc<tokio::sync::Notify>, oneshot::Receiver<()>);
-
-/// 缓存共享 SFTP 通道的显式关闭句柄表（按 `Arc::as_ptr` 索引，零侵入 `ssh/mod.rs`）：
-/// 缓存被驱逐或连接断开时同步触发有界排空 + 显式 SSH `CHANNEL_CLOSE`，防止半开通道占满 `MaxSessions`。
-static SHARED_SFTP_CLOSERS: OnceLock<StdMutex<HashMap<usize, SftpClosePair>>> = OnceLock::new();
-
-/// 旧代次迟到回收专用协商闸门表（按 `(service_ptr, session_id, epoch)` 索引 + `Weak` 自动回收），
-/// 确保迟到的 `forget_sftp_if_match(old_epoch)` 绝不覆写 `sftp_open_locks` 中新一代已登记的闸门。
-type StaleEpochLockMap = HashMap<(usize, String, u64), Weak<AsyncMutex<()>>>;
-static STALE_EPOCH_LOCKS: OnceLock<StdMutex<StaleEpochLockMap>> = OnceLock::new();
-
-fn stale_epoch_locks() -> &'static StdMutex<StaleEpochLockMap> {
-    STALE_EPOCH_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn shared_sftp_closers() -> &'static StdMutex<HashMap<usize, SftpClosePair>> {
-    SHARED_SFTP_CLOSERS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn register_shared_sftp_closer(
-    sftp: &Arc<russh_sftp::client::SftpSession>,
-    pair: SftpClosePair,
-) {
-    let key = Arc::as_ptr(sftp) as usize;
-    shared_sftp_closers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, pair);
-}
+pub type SftpClosePair = (Arc<tokio::sync::Notify>, oneshot::Receiver<()>);
 
 async fn close_cached_sftp_with_channel(
     sftp: Arc<russh_sftp::client::SftpSession>,
+    pair: SftpClosePair,
     immediate: bool,
 ) {
     let _ = tokio::time::timeout(super::SFTP_CLOSE_TIMEOUT, sftp.close()).await;
-    let key = Arc::as_ptr(&sftp) as usize;
-    let pair = shared_sftp_closers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    if let Some(pair) = pair {
-        // 死通道自愈（forget_sftp_if_match）与换代回收（forget_sftp_for）必须立即显式发
-        // CHANNEL_CLOSE 释放服务端 1-channel 配额，即使调用方局部仍持有只读 `Arc` 副本。
-        if immediate || Arc::strong_count(&sftp) <= 1 {
+    // 死通道自愈（forget_sftp_if_match）与换代回收（forget_sftp_for）必须立即显式发
+    // CHANNEL_CLOSE 释放服务端 1-channel 配额，即使调用方局部仍持有只读 `Arc` 副本。
+    if immediate || Arc::strong_count(&sftp) <= 1 {
+        close_sftp_channel_pair(pair).await;
+    } else {
+        let weak = Arc::downgrade(&sftp);
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while weak.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             close_sftp_channel_pair(pair).await;
-        } else {
-            let weak = Arc::downgrade(&sftp);
-            tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                while weak.strong_count() > 0 && tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                close_sftp_channel_pair(pair).await;
-            });
-        }
+        });
     }
 }
 
@@ -185,7 +150,9 @@ fn build_sftp_channel_bridge(
             if explicit_close {
                 // 短暂有界排空对端 Close，若对端保留半开则立即显式发送 CHANNEL_CLOSE 释放名额。
                 let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
-                while let Ok(Some(msg)) = tokio::time::timeout_at(drain_deadline, channel.wait()).await {
+                while let Ok(Some(msg)) =
+                    tokio::time::timeout_at(drain_deadline, channel.wait()).await
+                {
                     if matches!(msg, russh::ChannelMsg::Close) {
                         peer_closed = true;
                         break;
@@ -254,8 +221,8 @@ impl SshService {
     pub async fn forget_sftp(&self, session_id: &str) {
         let removed = self.sftp_sessions.lock().await.remove(session_id);
         // 显式失效保留本代协商闸门，避免与在途协商并发开两条通道。
-        if let Some((_, sftp)) = removed {
-            close_cached_sftp_with_channel(sftp, false).await;
+        if let Some((_, sftp, pair)) = removed {
+            close_cached_sftp_with_channel(sftp, pair, false).await;
         }
     }
 
@@ -277,7 +244,7 @@ impl SshService {
             let cache = self.sftp_sessions.lock().await;
             matches!(
                 cache.get(session_id),
-                Some((cached_epoch, cached_sftp))
+                Some((cached_epoch, cached_sftp, _))
                     if *cached_epoch == epoch && Arc::ptr_eq(cached_sftp, target)
             )
         };
@@ -288,19 +255,19 @@ impl SshService {
         let _evicting = lock.lock().await;
         let removed = {
             let mut cache = self.sftp_sessions.lock().await;
-            match cache.get(session_id) {
-                Some((cached_epoch, cached_sftp))
-                    if *cached_epoch == epoch && Arc::ptr_eq(cached_sftp, target) =>
-                {
-                    let sftp = cached_sftp.clone();
-                    cache.remove(session_id);
-                    Some(sftp)
-                }
-                _ => None,
+            let still_matches = matches!(
+                cache.get(session_id),
+                Some((cached_epoch, cached_sftp, _))
+                    if *cached_epoch == epoch && Arc::ptr_eq(cached_sftp, target)
+            );
+            if still_matches {
+                cache.remove(session_id).map(|(_, sftp, pair)| (sftp, pair))
+            } else {
+                None
             }
         };
-        if let Some(sftp) = removed {
-            close_cached_sftp_with_channel(sftp, true).await;
+        if let Some((sftp, pair)) = removed {
+            close_cached_sftp_with_channel(sftp, pair, true).await;
         }
     }
 
@@ -313,19 +280,16 @@ impl SshService {
         // 先移出缓存通道，再回收协商闸门，避免并发 `forget_sftp_if_match` 读到旧缓存后为已断开会话重建强锁。
         let removed = {
             let mut cache = self.sftp_sessions.lock().await;
-            match cache.get(session_id) {
-                Some((cached, sftp)) if *cached == epoch => {
-                    let sftp = sftp.clone();
-                    cache.remove(session_id);
-                    Some(sftp)
-                }
-                _ => None,
+            if matches!(cache.get(session_id), Some((cached, _, _)) if *cached == epoch) {
+                cache.remove(session_id).map(|(_, sftp, pair)| (sftp, pair))
+            } else {
+                None
             }
         };
         self.reclaim_open_lock_for(session_id, epoch);
         // 关闭在锁外做:SFTP close 要等对端确认,不能持缓存锁。
-        if let Some(sftp) = removed {
-            close_cached_sftp_with_channel(sftp, true).await;
+        if let Some((sftp, pair)) = removed {
+            close_cached_sftp_with_channel(sftp, pair, true).await;
         }
     }
 
@@ -336,14 +300,19 @@ impl SshService {
     /// SID)无界积累。按代次判归属就够了 —— 在途持有者手里的 Arc 继续有效(它
     /// 自己会在代次校验处失败退出),后来者拿到的是新一代的闸门。
     fn reclaim_open_lock_for(&self, session_id: &str, epoch: u64) {
-        let mut locks = self.sftp_open_locks.lock().unwrap();
+        let mut locks = self
+            .sftp_open_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if matches!(locks.get(session_id), Some((cached, _)) if *cached == epoch) {
             locks.remove(session_id);
         }
         drop(locks);
-        let service_key = self as *const Self as usize;
-        let mut stale = stale_epoch_locks().lock().unwrap_or_else(|e| e.into_inner());
-        stale.remove(&(service_key, session_id.to_string(), epoch));
+        let mut stale = self
+            .stale_epoch_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stale.remove(&(session_id.to_string(), epoch));
         stale.retain(|_, w| w.strong_count() > 0);
     }
 
@@ -353,15 +322,21 @@ impl SshService {
     /// 若表里已登记更新代次（`*cached > epoch`），绝不覆写新代闸门，转由按 `(sid, epoch)`
     /// 隔离的弱引用表提供旧代独立闸门，杜绝迟到 `forget_sftp_if_match(old_epoch)` 挤掉新代锁。
     fn open_lock_for(&self, session_id: &str, epoch: u64) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.sftp_open_locks.lock().unwrap();
+        let mut locks = self
+            .sftp_open_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((cached, lock)) = locks.get(session_id) {
             if *cached == epoch {
                 return lock.clone();
             }
             if *cached > epoch {
                 drop(locks);
-                let key = (self as *const Self as usize, session_id.to_string(), epoch);
-                let mut stale = stale_epoch_locks().lock().unwrap_or_else(|e| e.into_inner());
+                let key = (session_id.to_string(), epoch);
+                let mut stale = self
+                    .stale_epoch_locks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 stale.retain(|_, w| w.strong_count() > 0);
                 if let Some(existing) = stale.get(&key).and_then(Weak::upgrade) {
                     return existing;
@@ -414,7 +389,7 @@ impl SshService {
             .filter(|s| s.is_transport_alive())
             .map(|s| s.epoch)?;
         let cache = self.sftp_sessions.lock().await;
-        let (epoch, s) = cache.get(session_id)?;
+        let (epoch, s, _) = cache.get(session_id)?;
         (current == *epoch).then(|| (current, s.clone()))
     }
 
@@ -491,7 +466,8 @@ impl SshService {
         Ok(summary)
     }
 
-    /// 退避等待：同时监听取消标志与本代 SSH 连接断开/换代信号，连接已死时立即中止退避。
+    /// 退避等待：事件驱动监听本代 SSH 判死与断开信号（不再每 50ms 持 `sessions` 锁轮询），
+    /// 连接断开或换代时立即中止退避。
     /// 返回 `Ok(true)` = 退避完成，`Ok(false)` = 收到取消，`Err(())` = 会话断开或换代。
     pub(crate) async fn wait_backoff_or_disconnect(
         &self,
@@ -515,17 +491,28 @@ impl SshService {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Ok(false);
             }
-            if !session.is_transport_alive()
-                || self.live_epoch(session_id).await != Some(expected_epoch)
-            {
+            if !session.is_transport_alive() {
                 return Err(());
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Ok(true);
+                return if self.live_epoch(session_id).await == Some(expected_epoch) {
+                    Ok(true)
+                } else {
+                    Err(())
+                };
             }
-            let step = (deadline - now).min(Duration::from_millis(50));
-            session.disconnect_signal.wait_or_timeout(step).await;
+            let step = if cancel.is_some() {
+                (deadline - now).min(Duration::from_millis(50))
+            } else {
+                deadline - now
+            };
+            tokio::select! {
+                biased;
+                _ = session.wait_dead() => return Err(()),
+                _ = session.disconnect_signal.wait() => return Err(()),
+                _ = tokio::time::sleep(step) => {}
+            }
         }
     }
 
@@ -590,7 +577,9 @@ impl SshService {
                 OpenChannelError::CallerTimeout
                 | OpenChannelError::TransportTimeout
                 | OpenChannelError::LockTimeout,
-            ) => Err(SftpNegotiateError::Other(OPEN_CHANNEL_TIMEOUT_MSG.to_string())),
+            ) => Err(SftpNegotiateError::Other(
+                OPEN_CHANNEL_TIMEOUT_MSG.to_string(),
+            )),
             Err(OpenChannelError::Failed(e)) => {
                 let is_quota = matches!(
                     e,
@@ -750,7 +739,7 @@ impl SshService {
         // 入缓存前再校验一次代次:先拿 sessions 再拿 sftp_sessions(统一锁顺序)。
         // 协商期间连接被替换/断开:这条通道挂在废弃的 SSH 连接上,直接报错,
         // 让调用方(及下一轮调用)重建,绝不入缓存;关闭动作必须在释放全部锁之后。
-        let mut stale: Option<Arc<russh_sftp::client::SftpSession>> = None;
+        let mut stale: Option<(Arc<russh_sftp::client::SftpSession>, SftpClosePair)> = None;
         {
             let sessions = self.sessions.lock().await;
             let current = sessions
@@ -770,17 +759,14 @@ impl SshService {
             drop(sessions);
             // 缓存里若躺着别的代次的旧通道(上一代回收漏掉/并发竞态),显式关掉再
             // 覆盖 —— 直接 and_modify 覆盖会把它裸 drop,服务端通道就没人关了。
-            if let Some((cached, _)) = cache.get(session_id) {
-                if *cached != epoch {
-                    stale = cache.remove(session_id).map(|(_, s)| s);
-                }
+            if matches!(cache.get(session_id), Some((cached, _, _)) if *cached != epoch) {
+                stale = cache.remove(session_id).map(|(_, s, p)| (s, p));
             }
-            register_shared_sftp_closer(&sftp, close_pair);
-            cache.insert(session_id.to_string(), (epoch, sftp.clone()));
+            cache.insert(session_id.to_string(), (epoch, sftp.clone(), close_pair));
             unpublished.0 = None;
         }
-        if let Some(old) = stale {
-            close_cached_sftp_with_channel(old, false).await;
+        if let Some((old, old_pair)) = stale {
+            close_cached_sftp_with_channel(old, old_pair, false).await;
         }
         Ok((epoch, sftp))
     }
@@ -812,10 +798,7 @@ mod sftp_pool_tests {
 
     #[test]
     fn late_old_epoch_open_lock_never_clobbers_new_epoch_lock() {
-        let dir = std::env::temp_dir().join(format!(
-            "nb-open-lock-epoch-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("nb-open-lock-epoch-{}", std::process::id()));
         let store = std::sync::Arc::new(crate::config::Store::load_plain(dir));
         let ssh = super::SshService::new(store, Default::default());
         let lock_new = ssh.open_lock_for("sid-epoch-race", 20);

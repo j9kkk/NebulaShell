@@ -1,5 +1,9 @@
 import { aiBridge } from './bridge.js';
-import { $, api, state, toast } from '../core.js';
+import * as core from '../core.js';
+const { $, api, state, toast } = core;
+const isModalSurfaceOpen = (el) => (typeof core.isSurfaceOpen === 'function'
+  ? core.isSurfaceOpen(el)
+  : !!el && el.isConnected !== false && !el.hidden && !el._closing && !el.classList?.contains('hidden') && !el.classList?.contains('is-closing'));
 import { icon } from '../../shared/icons.js';
 import { normModel } from '../../shared/ai-context-reasoning.js';
 import { normalizeMaxThreads } from '../../shared/ai-thread-store.js';
@@ -17,6 +21,8 @@ let aiKeySecretState = {
   plain: null,
   revealed: false,
   endpoint: '',
+  revealSeq: 0,
+  inputVer: 0,
 };
 
 
@@ -118,6 +124,7 @@ export function onAiEndpointChange() {
   if (aiDraftState.draft.endpoint !== endpoint) {
     // 即使用户已输入新密钥,换端点后也不能悄悄把它发送给另一家。
     $('#ai-apikey').value = '';
+    $('#ai-apikey').type = 'password';
     aiDraftState.draft.endpoint = endpoint;
     state.aiModels = [];
     aiDraftState.fetchSeq++;
@@ -128,40 +135,74 @@ export function onAiEndpointChange() {
   const usableSavedKey = same && savedAi().apiKeySet;
   const keyInput = $('#ai-apikey');
   const revealBtn = $('#btn-reveal-ai-apikey');
+  const nextSeq = aiKeySecretState.revealSeq + 1;
+  const nextVer = aiKeySecretState.inputVer + 1;
+  const wasSavedPlain = aiKeySecretState.plain !== null && keyInput.value === aiKeySecretState.plain;
   if (usableSavedKey) {
     const len = savedAi().apiKeyLen || 8;
     const mask = secretMask(len);
+    const sameEndpoint = aiKeySecretState.endpoint === endpoint;
     aiKeySecretState = {
       has: true,
       len,
       mask,
-      plain: aiKeySecretState.endpoint === endpoint ? aiKeySecretState.plain : null,
-      revealed: false,
+      plain: sameEndpoint ? aiKeySecretState.plain : null,
+      revealed: sameEndpoint ? aiKeySecretState.revealed : false,
       endpoint,
+      revealSeq: nextSeq,
+      inputVer: nextVer,
     };
-    if (!keyInput.value || keyInput.value === MASKED_SECRET || keyInput.value === mask) {
+    if (!keyInput.value || keyInput.value === MASKED_SECRET || keyInput.value === mask || (!sameEndpoint && wasSavedPlain)) {
       keyInput.value = mask;
       keyInput.type = 'password';
     }
     keyInput.placeholder = '密钥';
     if (revealBtn) {
       revealBtn.classList.remove('hidden');
-      revealBtn.title = '显示密钥';
-      revealBtn.innerHTML = icon('eyeOff');
+      revealBtn.title = aiKeySecretState.revealed ? '隐藏密钥' : '显示密钥';
+      revealBtn.innerHTML = icon(aiKeySecretState.revealed ? 'eye' : 'eyeOff');
     }
   } else {
-    if (keyInput.value === MASKED_SECRET || keyInput.value === aiKeySecretState.mask) {
+    if (!keyInput.value || keyInput.value === MASKED_SECRET || keyInput.value === aiKeySecretState.mask || wasSavedPlain) {
       keyInput.value = '';
       keyInput.type = 'password';
     }
-    aiKeySecretState = { has: false, len: 0, mask: '', plain: null, revealed: false, endpoint };
+    aiKeySecretState = {
+      has: false,
+      len: 0,
+      mask: '',
+      plain: null,
+      revealed: false,
+      endpoint,
+      revealSeq: nextSeq,
+      inputVer: nextVer,
+    };
     keyInput.placeholder = '新端点需填写密钥（本地服务可留空）';
-    if (revealBtn) revealBtn.classList.toggle('hidden', !keyInput.value);
+    if (revealBtn) {
+      revealBtn.classList.toggle('hidden', !keyInput.value);
+      revealBtn.title = '显示密钥';
+      revealBtn.innerHTML = icon('eyeOff');
+    }
   }
   const status = $('#ai-key-status');
   if (status) status.textContent = '';
 }
 
+
+/// 关闭/重开 AI 设置窗口时立刻作废任何在途 `ai:revealApiKey` 响应并清除缓存明文。
+export function invalidateAiApiKeyReveal() {
+  aiKeySecretState.revealSeq += 1;
+  aiKeySecretState.inputVer += 1;
+  aiKeySecretState.revealed = false;
+  aiKeySecretState.plain = null;
+  const input = $('#ai-apikey');
+  const btn = $('#btn-reveal-ai-apikey');
+  if (input && input.type === 'text') input.type = 'password';
+  if (btn) {
+    btn.title = '显示密钥';
+    btn.innerHTML = icon('eyeOff');
+  }
+}
 
 export async function toggleAiApiKeyVisibility() {
   const input = $('#ai-apikey');
@@ -169,14 +210,29 @@ export async function toggleAiApiKeyVisibility() {
   if (!input || !btn) return;
   if (!aiKeySecretState.revealed) {
     if (aiKeySecretState.has && aiKeySecretState.plain === null && (input.value === aiKeySecretState.mask || input.value === MASKED_SECRET)) {
+      const seq = ++aiKeySecretState.revealSeq;
+      const ver = aiKeySecretState.inputVer;
+      const ep = aiKeySecretState.endpoint;
       try {
         const res = await api('ai:revealApiKey');
+        const modal = typeof input.closest === 'function' ? input.closest('.modal') : null;
+        if (
+          seq !== aiKeySecretState.revealSeq
+          || ver !== aiKeySecretState.inputVer
+          || ep !== aiKeySecretState.endpoint
+          || input.isConnected === false
+          || (modal && !isModalSurfaceOpen(modal))
+        ) {
+          return;
+        }
         aiKeySecretState.plain = res?.apiKey || '';
         aiKeySecretState.len = aiKeySecretState.plain.length;
         aiKeySecretState.mask = secretMask(aiKeySecretState.len);
         input.value = aiKeySecretState.plain;
       } catch (e) {
-        toast('获取 API Key 明文失败：' + e.message, 'error');
+        if (seq === aiKeySecretState.revealSeq) {
+          toast('获取 API Key 明文失败：' + e.message, 'error');
+        }
         return;
       }
     }
@@ -185,6 +241,7 @@ export async function toggleAiApiKeyVisibility() {
     btn.title = '隐藏密钥';
     btn.innerHTML = icon('eye');
   } else {
+    aiKeySecretState.revealSeq += 1;
     input.type = 'password';
     aiKeySecretState.revealed = false;
     btn.title = '显示密钥';
@@ -197,12 +254,17 @@ export function onAiApiKeyInput() {
   const input = $('#ai-apikey');
   const btn = $('#btn-reveal-ai-apikey');
   if (!input || !btn) return;
+  aiKeySecretState.inputVer += 1;
+  aiKeySecretState.revealSeq += 1;
   const val = input.value;
   btn.classList.toggle('hidden', val.length === 0);
-  if (val.length === 0 && input.type === 'text') {
-    input.type = 'password';
-    btn.title = '显示密钥';
-    btn.innerHTML = icon('eyeOff');
+  if (val.length === 0) {
+    aiKeySecretState.revealed = false;
+    if (input.type === 'text') {
+      input.type = 'password';
+      btn.title = '显示密钥';
+      btn.innerHTML = icon('eyeOff');
+    }
   }
 }
 

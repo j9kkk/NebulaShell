@@ -5,7 +5,6 @@
 //! - 未知 channel 的错误信封(`{ok:false,error:"IPC 通道未授权: …"}`);
 //! - `hosts:*` / `settings:*` / `sessionLog:*` 核心分发契约、参数校验失败信封;
 //! - 只读调用不改状态、活跃录制护栏、本地路径与外链协议守卫。
-#![cfg(not(windows))]
 
 use nebulashell_lib::commands::{nebula_invoke_generic, AppState};
 use nebulashell_lib::config::Store;
@@ -1085,7 +1084,7 @@ async fn forwards_delete_keeps_active_forward_running_when_store_unwritable() {
             kind: 'L',
             bind_host: "127.0.0.1".to_string(),
             bound_port: 18080,
-            task: tokio::spawn(std::future::pending()),
+            task: Some(tokio::spawn(std::future::pending())),
             remote_forward: None,
         },
     );

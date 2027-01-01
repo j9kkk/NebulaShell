@@ -237,13 +237,21 @@ pub struct SshService {
     /// 数据泵持有同代 Arc 做存活判断,均不长期占用这张表。
     pub sessions: AsyncMutex<std::collections::HashMap<String, Arc<Session>>>,
     pub(crate) pending: AsyncMutex<HashMap<String, Arc<PendingConnection>>>,
-    /// 按 sessionId 缓存的 SFTP 会话(值含建立该通道时的连接代次)。
+    /// 按 sessionId 缓存的 SFTP 会话(值含建立该通道时的连接代次与显式关闭对)。
     ///
     /// 每次 SFTP 操作都新开一条通道要付"channel_open_session + sftp 子系统协商"
     /// 的往返成本;文件面板的每次列目录/上传/下载都会用到它。
     /// 连接被替换/回收/断开时必须清理,否则残留通道挂在已废弃的 SSH 连接上。
-    pub sftp_sessions:
-        AsyncMutex<std::collections::HashMap<String, (u64, Arc<russh_sftp::client::SftpSession>)>>,
+    pub sftp_sessions: AsyncMutex<
+        std::collections::HashMap<
+            String,
+            (
+                u64,
+                Arc<russh_sftp::client::SftpSession>,
+                sftp_pool::SftpClosePair,
+            ),
+        >,
+    >,
     /// 按 sessionId 的协商互斥:open_sftp 缓存未命中后先取本会话的锁再协商。
     /// 连接预热(连接成功即后台 open_sftp)与首个 sftp:list 并发未命中时,
     /// 只有持锁者真正协商,其余等锁后直接命中缓存,不会各开一条通道。
@@ -254,6 +262,9 @@ pub struct SshService {
     /// 旧实现只在 strong_count==1 时删除,一旦回收时有人正在持锁/排队就永远删不掉,
     /// 登记随唯一 SID 无界积累。
     sftp_open_locks: std::sync::Mutex<HashMap<String, (u64, Arc<AsyncMutex<()>>)>>,
+    /// 旧代次迟到回收专用协商闸门表（按 `(session_id, epoch)` 隔离 + `Weak` 自动回收），
+    /// 内联到 `SshService` 实例内消除进程级裸指针全局表。
+    stale_epoch_locks: std::sync::Mutex<HashMap<(String, u64), std::sync::Weak<AsyncMutex<()>>>>,
     /// AiLink 轻量延迟探活任务,按 sessionId 一台一条,值里带上登记时的连接代次。
     ///
     /// 与 `AppState::monitors` 同理:JoinHandle 被 drop 只是解绑、不取消,
@@ -285,6 +296,7 @@ impl SshService {
             pending: AsyncMutex::new(HashMap::new()),
             sftp_sessions: AsyncMutex::new(std::collections::HashMap::new()),
             sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
+            stale_epoch_locks: std::sync::Mutex::new(HashMap::new()),
             latency_probes: std::sync::Mutex::new(HashMap::new()),
             page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
             monitor_focus: std::sync::Mutex::new(MonitorFocus::default()),
@@ -294,23 +306,6 @@ impl SshService {
             store,
             remote_targets,
         }
-    }
-
-    pub fn clone_shared(&self) -> Arc<Self> {
-        Arc::new(SshService {
-            sessions: AsyncMutex::new(std::collections::HashMap::new()),
-            pending: AsyncMutex::new(HashMap::new()),
-            sftp_sessions: AsyncMutex::new(std::collections::HashMap::new()),
-            sftp_open_locks: std::sync::Mutex::new(HashMap::new()),
-            latency_probes: std::sync::Mutex::new(HashMap::new()),
-            page_bindings: std::sync::Mutex::new(page::PageRegistry::default()),
-            monitor_focus: std::sync::Mutex::new(MonitorFocus::default()),
-            monitor_focus_notify: Arc::new(tokio::sync::Notify::new()),
-            connect_budget_ms: AtomicU64::new(CONNECT_BUDGET.as_millis() as u64),
-            open_channel_timeout_ms: AtomicU64::new(OPEN_CHANNEL_TIMEOUT.as_millis() as u64),
-            store: self.store.clone(),
-            remote_targets: self.remote_targets.clone(),
-        })
     }
 
     /// 文件面板/传输任务使用的端点描述:代次 + 展示名 + 主机摘要。

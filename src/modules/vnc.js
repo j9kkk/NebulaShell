@@ -12,12 +12,12 @@ import { bindDesktopResize, disposeDesktopResize } from './desktop-resize.js';
 import { icon } from '../shared/icons.js';
 import { escapeHtml } from '../shared/host-util.js';
 import {
-  KEYSYMS, MAC_VNC_SHORTCUTS, VNC_WHEEL_UP, VNC_WHEEL_DOWN, bindDesktopPointer, canInflateFrames,
-  beginDesktopOverlay, compositePackets, createVncPaneState, disposeFramePipeline, findVncShortcut,
-  desktopPoint as vncDesktopPoint, hasNonLatin1, initDesktopPipeline, keysymForCode, keysymForEvent, makeFrameChannel,
-  requestFrameResync, resetFramePipeline, sendVncClipboard, shortcutKeyEvents, sizeVisibleCanvas,
-  updateDesktopStatusbar, vncButtonBit, vncClipboardEnabled, vncWheelBit, applyVncClipboardText,
-  syncVncClipboardFromLocal,
+  KEYSYMS, MAC_VNC_SHORTCUTS, VNC_WHEEL_UP, VNC_WHEEL_DOWN, activeDesktopPane, bindDesktopPointer, canInflateFrames,
+  beginDesktopOverlay, compositePackets, createVncPaneState, desktopPanesIn, disposeFramePipeline, findDesktopPane,
+  findVncShortcut, focusedDesktopPane, desktopPoint as vncDesktopPoint, hasNonLatin1, initDesktopPipeline,
+  keysymForCode, keysymForEvent, makeFrameChannel, requestFrameResync, resetFramePipeline, routeDesktopEventPane,
+  sendVncClipboard, shortcutKeyEvents, sizeVisibleCanvas, updateDesktopStatusbar, vncButtonBit, vncClipboardEnabled,
+  vncWheelBit, applyVncClipboardText, syncVncClipboardFromLocal,
 } from './desktop-pipeline.js';
 
 initDesktopPipeline({
@@ -55,31 +55,10 @@ export function vncChainText(pane) {
   return jump ? `本机 → 跳板机 ×${jump} → ${target} · SSH 隧道` : `本机 → ${target} · SSH 隧道`;
 }
 
-export function vncPanesIn(tab) {
-  return tab ? [...tab.panes.values()].filter((p) => p.kind === 'vnc') : [];
-}
-
-export function findVncPane(paneId) {
-  if (!paneId) return null;
-  for (const tab of state.tabs.values()) {
-    const pane = tab.panes.get(paneId);
-    if (pane && pane.kind === 'vnc') return pane;
-  }
-  return null;
-}
-
-export function focusedVncPane() {
-  const el = document.querySelector?.('.term-pane.vnc-pane.focused');
-  return el ? findVncPane(el.dataset.pane) : null;
-}
-
-export function activeVncPane() {
-  const focused = focusedVncPane();
-  if (focused) return focused;
-  const active = state.tabs.get(state.activeTabId);
-  const pane = active?.activePaneId ? active.panes.get(active.activePaneId) : null;
-  return pane?.kind === 'vnc' ? pane : null;
-}
+export const vncPanesIn = (tab) => desktopPanesIn(tab, 'vnc');
+export const findVncPane = (paneId) => findDesktopPane(state.tabs, 'vnc', paneId);
+export const focusedVncPane = () => focusedDesktopPane(state.tabs, 'vnc', 'vnc-pane');
+export const activeVncPane = () => activeDesktopPane(state, 'vnc', 'vnc-pane');
 
 /* ---------------- DOM ---------------- */
 
@@ -659,6 +638,12 @@ export async function connectVncPane(pane) {
   });
   pane.connecting = true;
   pane.sessionId = null;
+  // 握手前预分配本次尝试的 sessionId 并存入 pendingSessionId（不提前写 pane.sessionId，
+  // 保持帧管线对“未连接态”的不变量），使握手期间调用断开/关闭/重连可直接中止后端握手。
+  const pendingSessionId = `vnc-${typeof globalThis?.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`}`;
+  pane.pendingSessionId = pendingSessionId;
   pane.phase = 'connecting';
   pane.reason = '';
   pane.pendingPaste = null;
@@ -674,16 +659,21 @@ export async function connectVncPane(pane) {
   try {
     const data = await api('vnc:connect', {
       hostId: pane.host.id,
+      sessionId: pendingSessionId,
       compression: canInflateFrames() ? 'deflate' : undefined,
       frameChannel: channel || undefined,
     });
     if (!data?.sessionId) throw new Error('后端未返回会话');
     // 等待期间被取消 / 关闭 / 重连:刚建好的后端会话立刻回收,不能把窗格拉回已连接
     if (pane.disposed || pane.connectToken !== token || pane.phase === 'down') {
-      if (!pane.disposed && pane.connectToken === token) pane.sessionId = null;
+      if (!pane.disposed && pane.connectToken === token) {
+        pane.sessionId = null;
+        pane.pendingSessionId = null;
+      }
       api('vnc:disconnect', { sessionId: data.sessionId }).catch(() => {});
       return;
     }
+    pane.pendingSessionId = null;
     pane.sessionId = data.sessionId;
     pane.desktopName = data.desktopName || '';
     pane.tunneled = !!data.tunneled;
@@ -699,12 +689,17 @@ export async function connectVncPane(pane) {
     pane.surface?.focus?.({ preventScroll: true });
   } catch (error) {
     if (pane.disposed || pane.connectToken !== token) return;
+    pane.pendingSessionId = null;
+    pane.sessionId = null;
     disposeFramePipeline(pane, { releaseFramebuffer: true });
     pane.phase = 'down';
     pane.reason = String(error?.message || error || '连接失败');
     renderVncOverlay(pane);
   } finally {
-    if (pane.connectToken === token) pane.connecting = false;
+    if (pane.connectToken === token) {
+      pane.connecting = false;
+      pane.pendingSessionId = null;
+    }
   }
 }
 
@@ -714,8 +709,9 @@ function teardownVncPane(pane, { phase = 'idle', reason = '', dispose = false } 
   pane.connectToken = (pane.connectToken || 0) + 1;
   disposeFramePipeline(pane, { releaseFramebuffer: true });
   if (dispose) disposeDesktopResize(pane);
-  const sessionId = pane.sessionId;
+  const sessionId = pane.sessionId || pane.pendingSessionId || null;
   pane.sessionId = null;
+  pane.pendingSessionId = null;
   pane.phase = phase;
   if (reason !== undefined) pane.reason = reason;
   pane.connecting = false;
@@ -757,25 +753,7 @@ let eventsBound = false;
 export function bindVncEvents() {
   if (eventsBound || typeof window === 'undefined' || !window.nebula?.on) return;
   eventsBound = true;
-  const route = (sessionId) => {
-    for (const tab of state.tabs.values()) {
-      for (const pane of tab.panes.values()) {
-        if (pane.kind === 'vnc' && pane.sessionId === sessionId) return pane;
-      }
-    }
-    // connect 的 Promise 尚未落地时 sessionId 还没交到前端:按「正在等待的 VNC 窗格」兜底,
-    // 多个在连的窗格无法判定归属就不猜。
-    let pending = null;
-    for (const tab of state.tabs.values()) {
-      for (const pane of tab.panes.values()) {
-        if (pane.kind === 'vnc' && !pane.sessionId && pane.connecting) {
-          if (pending) return null;
-          pending = pane;
-        }
-      }
-    }
-    return pending;
-  };
+  const route = (sessionId) => routeDesktopEventPane(state.tabs, 'vnc', sessionId);
   window.nebula.on('vnc:state', (payload) => {
     const pane = route(payload?.sessionId);
     if (!pane) return;

@@ -1,8 +1,8 @@
 // 应用入口装配:启动流程与对外导出(原 entry.js 的薄门面)。
 import { $, api, applyAccelTitles, bindExternalLinks, bindHelpTips, bindModalInteractions, state, toast } from './core.js';
 import { bindOverlayManager } from './overlay-manager.js';
-import { applyTheme, bindPaneToolbars, bindTabStrip, bindSelectionExplain, syncTabChrome } from './terminal.js';
-import { refreshHosts } from './hosts.js';
+import { applyTheme, bindPaneToolbars, bindTabStrip, bindSelectionExplain, setWelcomeRenderer, syncTabChrome } from './terminal.js';
+import { refreshHosts, renderWelcomeLaunchpad } from './hosts.js';
 import { bindRdpEvents } from './rdp.js';
 import { bindVncEvents } from './vnc.js';
 import { aiSend, bindAiCodeActions, bindAiScroll, ensureDefaultAiThread, loadAiThreadsFromDisk, refreshAiModels, renderAiMessage, setAiBusy, activeAiThread, updateAiContextIndicator } from './ai.js';
@@ -79,6 +79,7 @@ export async function boot() {
   bindWindowControls();
   bindUpdaterUi();
   setAboutOpener(openAbout);
+  setWelcomeRenderer(renderWelcomeLaunchpad);
   // 发送钮初始图标:HTML 里不放 SVG,统一由 setAiBusy 渲染(否则首帧按钮为空,
   // 要等第一次发送才有图标)
   setAiBusy(false);

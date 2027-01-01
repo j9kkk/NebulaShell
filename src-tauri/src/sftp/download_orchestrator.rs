@@ -6,7 +6,7 @@
 use super::download_finalize::{
     finalize_cancelled_or_paused, finalize_failure, finalize_publish, is_transient_retry_error,
     resumable_failed_envelope, verify_remote_unchanged_for_retry, ActiveDownloadSftp,
-    OrchestratedDownloadRequest, PauseGate, RetryCheckOutcome,
+    DownloadFinalizerCtx, OrchestratedDownloadRequest, PauseGate, PublishTarget, RetryCheckOutcome,
 };
 use super::download_pipeline::{
     calc_pct, is_cancelled, pipelined_read_to_local, PeriodicCheckpointCtx, PipelineConfig,
@@ -15,9 +15,7 @@ use super::download_pipeline::{
 use super::resume::{
     remove_regular_part_only, DownloadResumeStore, ResumeValidation, RollingTail, StopIntentGuard,
 };
-use super::transfer::{
-    create_exclusive_local_temp, parse_download_policy, DownloadConflictPolicy,
-};
+use super::transfer::{create_exclusive_local_temp, parse_download_policy, DownloadConflictPolicy};
 use crate::config::Store;
 use crate::events::emit_evt;
 use crate::ssh::SshService;
@@ -46,8 +44,16 @@ pub(crate) async fn download_orchestrated<
     cfg: PipelineConfig,
 ) -> Result<Value, String> {
     download_orchestrated_inner(
-        ssh, store, app, req, cancel, publish_gate, pause_gate, cfg,
-        #[cfg(test)] None,
+        ssh,
+        store,
+        app,
+        req,
+        cancel,
+        publish_gate,
+        pause_gate,
+        cfg,
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -69,7 +75,15 @@ pub(crate) async fn download_orchestrated_for_test<
     on_before_pause_finalize: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<Value, String> {
     download_orchestrated_inner(
-        ssh, store, app, req, cancel, publish_gate, pause_gate, cfg, on_before_pause_finalize,
+        ssh,
+        store,
+        app,
+        req,
+        cancel,
+        publish_gate,
+        pause_gate,
+        cfg,
+        on_before_pause_finalize,
     )
     .await
 }
@@ -153,16 +167,21 @@ async fn download_orchestrated_inner<
 
     // 初始 metadata 复用预热缓存通道；首次命中通道死亡则同 epoch 清理并重建一次。
     let (epoch, cached_sftp) = ssh.open_sftp_with_epoch(&req.session_id).await?;
-    let host_summary = ssh.session_summary_for_epoch(&req.session_id, epoch).await?;
+    let host_summary = ssh
+        .session_summary_for_epoch(&req.session_id, epoch)
+        .await?;
     let (meta, cached_sftp) = match cached_sftp.metadata(&req.remote_path).await {
         Ok(m) => (m, cached_sftp),
         Err(e) if super::is_channel_dead_error(&e.to_string()) => {
             let first_err = e.to_string();
-            ssh.forget_sftp_if_match(&req.session_id, epoch, &cached_sftp).await;
+            ssh.forget_sftp_if_match(&req.session_id, epoch, &cached_sftp)
+                .await;
             let sftp2 = ssh
                 .open_sftp_for_epoch(&req.session_id, epoch)
                 .await
-                .map_err(|reopen_err| format!("首次失败: {first_err}；重试建连失败: {reopen_err}"))?;
+                .map_err(|reopen_err| {
+                    format!("首次失败: {first_err}；重试建连失败: {reopen_err}")
+                })?;
             let m = sftp2
                 .metadata(&req.remote_path)
                 .await
@@ -175,7 +194,12 @@ async fn download_orchestrated_inner<
     if is_cancelled(cancel.as_ref()) {
         if !super::resume::is_pause_requested(req.task_id.as_deref()) {
             if let Some(cp_id) = req.checkpoint_id.as_deref() {
-                if let Ok(cp) = resume_store.check_checkpoint_ownership(cp_id, &host_summary, &req.remote_path, &final_path) {
+                if let Ok(cp) = resume_store.check_checkpoint_ownership(
+                    cp_id,
+                    &host_summary,
+                    &req.remote_path,
+                    &final_path,
+                ) {
                     if resume_store.remove_entry(&cp.checkpoint_id).await.is_ok() {
                         remove_regular_part_only(Path::new(&cp.part_path)).await;
                     }
@@ -192,11 +216,20 @@ async fn download_orchestrated_inner<
     let mut last_confirmed_cp: Option<(String, u64)> = None;
 
     if let Some(cp_id) = req.checkpoint_id.as_deref() {
-        match resume_store.check_checkpoint_ownership(cp_id, &host_summary, &req.remote_path, &final_path) {
+        match resume_store.check_checkpoint_ownership(
+            cp_id,
+            &host_summary,
+            &req.remote_path,
+            &final_path,
+        ) {
             Ok(cp) if expected_len.is_none() => {
                 superseded_cp = Some((cp.checkpoint_id, std::path::PathBuf::from(cp.part_path)));
             }
-            Err(ResumeValidation::HostMismatch { reason, written_bytes, remote_size: cp_total }) => {
+            Err(ResumeValidation::HostMismatch {
+                reason,
+                written_bytes,
+                remote_size: cp_total,
+            }) => {
                 if req.resumable {
                     return Ok(json!({
                         "localPath": req.local_path, "failed": true, "error": reason, "errorCode": "host_mismatch",
@@ -209,87 +242,119 @@ async fn download_orchestrated_inner<
         }
     }
 
-    let (mut part_path, mut local, mut committed, mut tail) =
-        if let (Some(cp_id), Some(remote_size)) = (req.checkpoint_id.as_deref(), expected_len) {
-            match resume_store
-                .validate_for_resume(
-                    &cached_sftp, cp_id, &host_summary, &req.remote_path,
-                    &final_path, remote_size, remote_mtime,
-                )
-                .await
-            {
-                ResumeValidation::Valid { part_path, local_file, offset, tail } => {
-                    active_cp_id = Some(cp_id.to_string());
-                    last_confirmed_cp = Some((cp_id.to_string(), offset));
-                    emit_evt(
-                        &app, "sftp:progress",
-                        json!({
-                            "sessionId": req.session_id, "taskId": req.task_id, "op": "download", "name": name,
-                            "phase": "transferring", "resumedFrom": offset, "bytes": offset,
-                            "total": remote_size, "pct": calc_pct(offset, remote_size),
-                        }),
-                    );
-                    (part_path, local_file, offset, tail)
-                }
-                ResumeValidation::HostMismatch { reason, written_bytes, remote_size: cp_total } => {
-                    if req.resumable {
-                        return Ok(json!({
-                            "localPath": req.local_path, "failed": true, "error": reason, "errorCode": "host_mismatch",
-                            "resumable": true, "checkpointId": cp_id, "bytes": written_bytes, "total": cp_total,
-                        }));
-                    }
-                    return Err(format!("host_mismatch: {reason}"));
-                }
-                ResumeValidation::PathMismatch { reason } => {
-                    emit_evt(
-                        &app, "sftp:progress",
-                        json!({
-                            "sessionId": req.session_id, "taskId": req.task_id,
-                            "op": "download", "name": name, "phase": "restarting",
-                            "note": reason, "bytes": 0, "total": remote_size, "pct": 0,
-                        }),
-                    );
-                    let (p, f) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
-                    (p, f, 0u64, RollingTail::new())
-                }
-                ResumeValidation::Invalid { reason, stale_part } => {
-                    let removed = resume_store.remove_entry(cp_id).await;
-                    if removed.is_ok() {
-                        if let Some(stale) = stale_part {
-                            remove_regular_part_only(&stale).await;
-                        }
-                    }
-                    emit_evt(
-                        &app, "sftp:progress",
-                        json!({
-                            "sessionId": req.session_id, "taskId": req.task_id,
-                            "op": "download", "name": name, "phase": "restarting",
-                            "note": reason, "bytes": 0, "total": remote_size, "pct": 0,
-                        }),
-                    );
-                    let (p, f) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
-                    (p, f, 0u64, RollingTail::new())
-                }
-                ResumeValidation::TransportError { message, written_bytes, remote_size } => {
-                    if req.resumable {
-                        return Ok(resumable_failed_envelope(
-                            &req.local_path, &message, cp_id, written_bytes, remote_size,
-                        ));
-                    }
-                    return Err(message);
-                }
+    let (mut part_path, mut local, mut committed, mut tail) = if let (
+        Some(cp_id),
+        Some(remote_size),
+    ) =
+        (req.checkpoint_id.as_deref(), expected_len)
+    {
+        match resume_store
+            .validate_for_resume(
+                &cached_sftp,
+                cp_id,
+                &host_summary,
+                &req.remote_path,
+                &final_path,
+                remote_size,
+                remote_mtime,
+            )
+            .await
+        {
+            ResumeValidation::Valid {
+                part_path,
+                local_file,
+                offset,
+                tail,
+            } => {
+                active_cp_id = Some(cp_id.to_string());
+                last_confirmed_cp = Some((cp_id.to_string(), offset));
+                emit_evt(
+                    &app,
+                    "sftp:progress",
+                    json!({
+                        "sessionId": req.session_id, "taskId": req.task_id, "op": "download", "name": name,
+                        "phase": "transferring", "resumedFrom": offset, "bytes": offset,
+                        "total": remote_size, "pct": calc_pct(offset, remote_size),
+                    }),
+                );
+                (part_path, local_file, offset, tail)
             }
-        } else {
-            let (p, f) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
-            (p, f, 0u64, RollingTail::new())
-        };
+            ResumeValidation::HostMismatch {
+                reason,
+                written_bytes,
+                remote_size: cp_total,
+            } => {
+                if req.resumable {
+                    return Ok(json!({
+                        "localPath": req.local_path, "failed": true, "error": reason, "errorCode": "host_mismatch",
+                        "resumable": true, "checkpointId": cp_id, "bytes": written_bytes, "total": cp_total,
+                    }));
+                }
+                return Err(format!("host_mismatch: {reason}"));
+            }
+            ResumeValidation::PathMismatch { reason } => {
+                emit_evt(
+                    &app,
+                    "sftp:progress",
+                    json!({
+                        "sessionId": req.session_id, "taskId": req.task_id,
+                        "op": "download", "name": name, "phase": "restarting",
+                        "note": reason, "bytes": 0, "total": remote_size, "pct": 0,
+                    }),
+                );
+                let (p, f) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
+                (p, f, 0u64, RollingTail::new())
+            }
+            ResumeValidation::Invalid { reason, stale_part } => {
+                let removed = resume_store.remove_entry(cp_id).await;
+                if removed.is_ok() {
+                    if let Some(stale) = stale_part {
+                        remove_regular_part_only(&stale).await;
+                    }
+                }
+                emit_evt(
+                    &app,
+                    "sftp:progress",
+                    json!({
+                        "sessionId": req.session_id, "taskId": req.task_id,
+                        "op": "download", "name": name, "phase": "restarting",
+                        "note": reason, "bytes": 0, "total": remote_size, "pct": 0,
+                    }),
+                );
+                let (p, f) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
+                (p, f, 0u64, RollingTail::new())
+            }
+            ResumeValidation::TransportError {
+                message,
+                written_bytes,
+                remote_size,
+            } => {
+                if req.resumable {
+                    return Ok(resumable_failed_envelope(
+                        &req.local_path,
+                        &message,
+                        cp_id,
+                        written_bytes,
+                        remote_size,
+                    ));
+                }
+                return Err(message);
+            }
+        }
+    } else {
+        let (p, f) = create_exclusive_local_temp(&parent_dir, &file_name).await?;
+        (p, f, 0u64, RollingTail::new())
+    };
 
     // 小文件（< 512 KiB）直走已预热的共享缓存通道省 3 RTT；大文件/未知长度开专用通道（配额/子系统拒绝回退）。
     let mut active_sftp: Option<ActiveDownloadSftp> =
         if expected_len.is_some_and(|n| n < DEDICATED_CHANNEL_MIN_BYTES) {
             Some(ActiveDownloadSftp::shared(cached_sftp))
         } else {
-            match ssh.open_dedicated_sftp_for_epoch(&req.session_id, epoch).await {
+            match ssh
+                .open_dedicated_sftp_for_epoch(&req.session_id, epoch)
+                .await
+            {
                 Ok(pair) => Some(ActiveDownloadSftp::from_dedicated(pair)),
                 Err(e) => {
                     drop(local);
@@ -297,7 +362,11 @@ async fn download_orchestrated_inner<
                         last_confirmed_cp.as_ref().filter(|_| req.resumable)
                     {
                         return Ok(resumable_failed_envelope(
-                            &req.local_path, &e, cp_id, *prev_bytes, expected_len.unwrap_or(0),
+                            &req.local_path,
+                            &e,
+                            cp_id,
+                            *prev_bytes,
+                            expected_len.unwrap_or(0),
                         ));
                     }
                     remove_regular_part_only(&part_path).await;
@@ -335,7 +404,9 @@ async fn download_orchestrated_inner<
         } else {
             None
         };
-        let sftp_ref = active_sftp.as_ref().expect("active_sftp present in download loop");
+        let sftp_ref = active_sftp
+            .as_ref()
+            .expect("active_sftp present in download loop");
         let run_res = pipelined_read_to_local(
             sftp_ref.session(),
             &req.remote_path,
@@ -387,18 +458,27 @@ async fn download_orchestrated_inner<
                 was_cancelled = true;
                 break;
             }
-            Err(PipelineError::LocalDisk { message, committed: c }) => {
+            Err(PipelineError::LocalDisk {
+                message,
+                committed: c,
+            }) => {
                 committed = c;
                 local_disk_error = true;
                 final_failure = Some(message);
                 break;
             }
-            Err(PipelineError::Fatal { message, committed: c }) => {
+            Err(PipelineError::Fatal {
+                message,
+                committed: c,
+            }) => {
                 committed = c;
                 final_failure = Some(message);
                 break;
             }
-            Err(PipelineError::Recoverable { message, committed: c }) => {
+            Err(PipelineError::Recoverable {
+                message,
+                committed: c,
+            }) => {
                 committed = c;
                 if let Err(e) = local.flush().await {
                     local_disk_error = true;
@@ -441,7 +521,10 @@ async fn download_orchestrated_inner<
             );
             match ssh
                 .wait_backoff_or_disconnect(
-                    &req.session_id, epoch, Duration::from_millis(backoff_ms), cancel.as_ref(),
+                    &req.session_id,
+                    epoch,
+                    Duration::from_millis(backoff_ms),
+                    cancel.as_ref(),
                 )
                 .await
             {
@@ -479,7 +562,12 @@ async fn download_orchestrated_inner<
             if committed > 0 {
                 let sftp_check = active_sftp.as_ref().expect("active_sftp reopened");
                 match verify_remote_unchanged_for_retry(
-                    sftp_check.session(), &req.remote_path, expected_len, remote_mtime, committed, &tail,
+                    sftp_check.session(),
+                    &req.remote_path,
+                    expected_len,
+                    remote_mtime,
+                    committed,
+                    &tail,
                 )
                 .await
                 {
@@ -502,24 +590,28 @@ async fn download_orchestrated_inner<
                                     local = new_file;
                                 }
                                 Err(e) => {
-                                    final_failure = Some(format!("远端文件已变化，创建新临时文件失败: {e}"));
+                                    final_failure =
+                                        Some(format!("远端文件已变化，创建新临时文件失败: {e}"));
                                     break false;
                                 }
                             }
                         } else {
                             if let Err(e) = local.set_len(0).await {
-                                final_failure = Some(format!("远端文件已变化，截断本地临时文件失败: {e}"));
+                                final_failure =
+                                    Some(format!("远端文件已变化，截断本地临时文件失败: {e}"));
                                 break false;
                             }
                             if let Err(e) = local.seek(std::io::SeekFrom::Start(0)).await {
-                                final_failure = Some(format!("远端文件已变化，重置本地临时文件偏移失败: {e}"));
+                                final_failure =
+                                    Some(format!("远端文件已变化，重置本地临时文件偏移失败: {e}"));
                                 break false;
                             }
                         }
                         committed = 0;
                         tail.clear();
                         emit_evt(
-                            &app, "sftp:progress",
+                            &app,
+                            "sftp:progress",
                             json!({
                                 "sessionId": req.session_id, "taskId": req.task_id,
                                 "op": "download", "name": name, "phase": "restarting",
@@ -556,30 +648,60 @@ async fn download_orchestrated_inner<
         ch.close().await;
     }
 
+    let mut finalizer = DownloadFinalizerCtx {
+        resume_store: &resume_store,
+        active_guard: &mut active_guard,
+        active_cp_id: &mut active_cp_id,
+        superseded_cp,
+        last_confirmed_cp,
+        host_summary: &host_summary,
+        req: &req,
+        part_path: &part_path,
+        expected_len,
+        remote_mtime,
+        committed,
+        tail: &tail,
+    };
+
     if was_cancelled || is_cancelled(cancel.as_ref()) {
         return finalize_cancelled_or_paused(
-            &resume_store, &mut active_guard, &mut active_cp_id, superseded_cp, last_confirmed_cp,
-            &host_summary, &req, &part_path, local, expected_len, remote_mtime, committed,
-            &tail, local_disk_error, pause_gate.as_ref(),
-            #[cfg(test)] on_before_pause_finalize,
-        ).await;
+            &mut finalizer,
+            local,
+            local_disk_error,
+            pause_gate.as_ref(),
+            #[cfg(test)]
+            on_before_pause_finalize,
+        )
+        .await;
     }
 
     if let Some(err_msg) = final_failure {
         return finalize_failure(
-            &resume_store, &mut active_guard, &mut active_cp_id, last_confirmed_cp,
-            &host_summary, &req, &part_path, local, expected_len, remote_mtime, committed,
-            &tail, err_msg, local_disk_error, cancel.as_ref(), pause_gate.as_ref(),
-            #[cfg(test)] on_before_pause_finalize,
-        ).await;
+            &mut finalizer,
+            local,
+            err_msg,
+            local_disk_error,
+            cancel.as_ref(),
+            pause_gate.as_ref(),
+            #[cfg(test)]
+            on_before_pause_finalize,
+        )
+        .await;
     }
 
     finalize_publish(
-        &resume_store, &mut active_guard, &mut active_cp_id, superseded_cp, last_confirmed_cp,
-        &host_summary, &req, &part_path, &final_path, &file_name, policy, local,
-        expected_len, remote_mtime, committed, &tail, cancel.as_ref(),
-        publish_gate.as_ref(), pause_gate.as_ref(),
-        #[cfg(test)] on_before_pause_finalize,
+        &mut finalizer,
+        local,
+        PublishTarget {
+            final_path: &final_path,
+            file_name: &file_name,
+            policy,
+        },
+        cancel.as_ref(),
+        publish_gate.as_ref(),
+        pause_gate.as_ref(),
+        #[cfg(test)]
+        on_before_pause_finalize,
     )
     .await
 }

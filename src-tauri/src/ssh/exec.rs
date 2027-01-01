@@ -542,7 +542,7 @@ impl SshService {
             Err(()) => return Err(EXEC_TIMEOUT_MSG.into()),
         }
         Ok(ExecChannel {
-            channel: guard.take(),
+            channel: Some(guard.take()),
         })
     }
 }
@@ -554,14 +554,15 @@ pub enum ExecEvent {
 }
 
 pub struct ExecChannel {
-    channel: russh::Channel<russh::client::Msg>,
+    channel: Option<russh::Channel<russh::client::Msg>>,
 }
 
 impl ExecChannel {
     /// 下一条有意义的事件；None 表示通道已关闭。可安全地放在 select! 里取消。
     pub async fn next(&mut self) -> Option<ExecEvent> {
+        let ch = self.channel.as_mut()?;
         loop {
-            match self.channel.wait().await? {
+            match ch.wait().await? {
                 russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. } => {
                     return Some(ExecEvent::Data(data.to_vec()))
                 }
@@ -577,10 +578,25 @@ impl ExecChannel {
         }
     }
 
-    pub async fn close(self) {
+    pub async fn close(mut self) {
         // 收尾统一 1s 上限:连接僵死时 close 会一直等发送队列,不能卡住工具调用。
         // 超时即放弃 —— 连接已经不可用,服务端通道随之作废。
-        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, self.channel.close()).await;
+        if let Some(ch) = self.channel.take() {
+            let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, ch.close()).await;
+        }
+    }
+}
+
+impl Drop for ExecChannel {
+    fn drop(&mut self) {
+        if let Some(ch) = self.channel.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = tokio::time::timeout(CHANNEL_EOF_TIMEOUT, ch.eof()).await;
+                    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, ch.close()).await;
+                });
+            }
+        }
     }
 }
 

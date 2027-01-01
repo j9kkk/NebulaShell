@@ -197,8 +197,9 @@ fn session_allowed(p: &Value, sid: &str) -> bool {
 /// 前端必须显式传递本轮快照 `runScope`（非空字符串数组）；
 /// 缺失、非数组、含非字符串/空元素、空数组、或 `hostKey` / 目标会话的 `session.host`
 /// 不在 `runScope` 内，一律立即拒绝（返回 `out_of_scope`），绝不默认放行。
+/// 规范主机 ID 严格区分大小写（Store 允许仅大小写不同的 ID），IPC 边界一律按精确匹配判定。
 fn scope_key_matches(entry: &str, candidate: &str) -> bool {
-    !entry.is_empty() && !candidate.is_empty() && entry.eq_ignore_ascii_case(candidate)
+    !entry.is_empty() && !candidate.is_empty() && entry == candidate
 }
 
 fn host_key_in_run_scope(p: &Value, host_key: &str) -> bool {

@@ -58,7 +58,11 @@ impl ActiveResumeGuard {
         if self.checkpoint_id.as_deref() == Some(checkpoint_id.as_str()) {
             return;
         }
-        let mut active = self.store.active_checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .store
+            .active_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(old) = self.checkpoint_id.take() {
             active.remove(&old);
         }
@@ -70,9 +74,17 @@ impl ActiveResumeGuard {
 impl Drop for ActiveResumeGuard {
     fn drop(&mut self) {
         if let Some(id) = self.checkpoint_id.take() {
-            self.store.active_checkpoints.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            self.store
+                .active_checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
         }
-        self.store.active_locals.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.local_key);
+        self.store
+            .active_locals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.local_key);
     }
 }
 
@@ -90,9 +102,7 @@ pub(crate) enum ResumeValidation {
         remote_size: u64,
     },
     /// 断点路径/安全临时路径不匹配：绝不删除无关断点或 `.nbpart`。
-    PathMismatch {
-        reason: String,
-    },
+    PathMismatch { reason: String },
     /// 同任务断点因远端内容变化或本地文件损坏失效：可安全清理本任务旧断点与普通 `.nbpart`。
     Invalid {
         reason: String,
@@ -156,7 +166,9 @@ impl DownloadResumeStore {
             let part = PathBuf::from(&cp.part_path);
             let local = PathBuf::from(&cp.local_path);
             let valid_file = is_safe_part_for_local(&part, &local)
-                && std::fs::symlink_metadata(&part).map(|m| m.file_type().is_file()).unwrap_or(false);
+                && std::fs::symlink_metadata(&part)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false);
             let keep = !id.is_empty() && cp.checkpoint_id == *id && !expired && valid_file;
             if !keep {
                 pruned = true;
@@ -177,7 +189,11 @@ impl DownloadResumeStore {
             fail_post_rename_sync: std::sync::atomic::AtomicBool::new(false),
         };
         if pruned {
-            let snap = store.items.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let snap = store
+                .items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let _ = Self::write_snapshot_sync(&store.ledger_path, &snap, 0, false);
         }
         store
@@ -192,7 +208,9 @@ impl DownloadResumeStore {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return HashMap::new();
         };
-        serde_json::from_str::<PersistedCheckpoints>(&raw).map(|p| p.items).unwrap_or_default()
+        serde_json::from_str::<PersistedCheckpoints>(&raw)
+            .map(|p| p.items)
+            .unwrap_or_default()
     }
 
     fn write_snapshot_sync(
@@ -231,10 +249,12 @@ impl DownloadResumeStore {
         }
         #[cfg(unix)]
         if let Some(parent) = ledger_path.parent() {
-            let dir = std::fs::File::open(parent)
-                .map_err(|e| PersistError::PostRenameSync(format!("打开断点台账父目录失败: {e}")))?;
-            dir.sync_all()
-                .map_err(|e| PersistError::PostRenameSync(format!("同步断点台账父目录落盘失败: {e}")))?;
+            let dir = std::fs::File::open(parent).map_err(|e| {
+                PersistError::PostRenameSync(format!("打开断点台账父目录失败: {e}"))
+            })?;
+            dir.sync_all().map_err(|e| {
+                PersistError::PostRenameSync(format!("同步断点台账父目录落盘失败: {e}"))
+            })?;
         }
         Ok(())
     }
@@ -285,7 +305,10 @@ impl DownloadResumeStore {
     ) -> Result<ActiveResumeGuard, String> {
         let local_key = normalize_local_key(local_path);
         let mut locals = self.active_locals.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cps = self.active_checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cps = self
+            .active_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(id) = checkpoint_id.filter(|s| !s.is_empty()) {
             if cps.contains(id) {
                 return Err("该下载断点正在恢复或清理中，请勿重复启动".into());
@@ -299,18 +322,34 @@ impl DownloadResumeStore {
             cps.insert(id.to_string());
             id.to_string()
         });
-        Ok(ActiveResumeGuard { store: Arc::clone(self), checkpoint_id: bound, local_key })
+        Ok(ActiveResumeGuard {
+            store: Arc::clone(self),
+            checkpoint_id: bound,
+            local_key,
+        })
     }
 
     pub(crate) fn get(&self, checkpoint_id: &str) -> Option<DownloadCheckpoint> {
-        self.items.lock().unwrap_or_else(|e| e.into_inner()).get(checkpoint_id).cloned()
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(checkpoint_id)
+            .cloned()
     }
 
     /// 列出所有尚未过期、本地 `.nbpart` 普通文件仍存在且当前不在活跃下载中的断点（供重启后恢复发现）。
     pub fn list_checkpoints(&self) -> Vec<DownloadCheckpoint> {
         let now = now_ms();
-        let active_cps = self.active_checkpoints.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let active_locals = self.active_locals.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let active_cps = self
+            .active_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_locals = self
+            .active_locals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let snapshot: Vec<DownloadCheckpoint> = self
             .items
             .lock()
@@ -365,9 +404,9 @@ impl DownloadResumeStore {
             (removed, items.clone())
         };
         if let Some(old) = removed {
-            if let PersistOutcome::CommittedDirSyncFailed(warn) =
-                self.persist_owned(gate, snapshot, old.checkpoint_id.clone(), Some(old.clone()))
-                    .await?
+            if let PersistOutcome::CommittedDirSyncFailed(warn) = self
+                .persist_owned(gate, snapshot, old.checkpoint_id.clone(), Some(old.clone()))
+                .await?
             {
                 eprintln!("[sftp:resume] {warn}");
             }
@@ -386,7 +425,10 @@ impl DownloadResumeStore {
         }
         let (cp, _guard) = {
             let mut locals = self.active_locals.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cps = self.active_checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cps = self
+                .active_checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if cps.contains(checkpoint_id) {
                 return Err("该下载任务正在进行中，无法清理断点".into());
             }
@@ -423,9 +465,9 @@ impl DownloadResumeStore {
         let Some(old) = removed else {
             return Ok(false);
         };
-        if let PersistOutcome::CommittedDirSyncFailed(warn) =
-            self.persist_owned(gate, snapshot, old.checkpoint_id.clone(), Some(old))
-                .await?
+        if let PersistOutcome::CommittedDirSyncFailed(warn) = self
+            .persist_owned(gate, snapshot, old.checkpoint_id.clone(), Some(old))
+            .await?
         {
             eprintln!("[sftp:resume] {warn}");
         }
@@ -446,7 +488,8 @@ impl DownloadResumeStore {
                 reason: "断点记录已失效，已从头重新下载".into(),
             });
         };
-        if host_summary.is_empty() || cp.host_summary.is_empty() || cp.host_summary != host_summary {
+        if host_summary.is_empty() || cp.host_summary.is_empty() || cp.host_summary != host_summary
+        {
             return Err(ResumeValidation::HostMismatch {
                 reason: format!(
                     "目标主机与断点记录不匹配（断点属于 {}，当前连接为 {}），已拒绝跨主机覆盖",
@@ -518,7 +561,8 @@ impl DownloadResumeStore {
         if local_len < cp.written_bytes {
             return invalid("本地断点文件已被截断，已从头重新下载", stale);
         }
-        let Ok(tail) = RollingTail::from_file_prefix(&mut local_file, cp.written_bytes).await else {
+        let Ok(tail) = RollingTail::from_file_prefix(&mut local_file, cp.written_bytes).await
+        else {
             return invalid("读取本地断点尾窗失败，已从头重新下载", stale);
         };
         let (local_sha, local_tail_len) = tail.digest();
@@ -526,26 +570,36 @@ impl DownloadResumeStore {
             return invalid("本地断点校验不匹配，已从头重新下载", stale);
         }
         let tail_start = cp.written_bytes - cp.tail_len;
-        let remote_tail = match read_remote_slice(sftp, remote_path, tail_start, cp.tail_len as usize).await {
-            Ok(b) => b,
-            Err(e) => {
-                // 传输/网络错误期间绝不能误删已有 `.nbpart` 断点，交由调用方保留断点并报错。
-                return ResumeValidation::TransportError {
-                    message: format!("校验远端断点尾窗失败: {}", e.message()),
-                    written_bytes: cp.written_bytes,
-                    remote_size: cp.remote_size,
-                };
-            }
-        };
+        let remote_tail =
+            match read_remote_slice(sftp, remote_path, tail_start, cp.tail_len as usize).await {
+                Ok(b) => b,
+                Err(e) => {
+                    // 传输/网络错误期间绝不能误删已有 `.nbpart` 断点，交由调用方保留断点并报错。
+                    return ResumeValidation::TransportError {
+                        message: format!("校验远端断点尾窗失败: {}", e.message()),
+                        written_bytes: cp.written_bytes,
+                        remote_size: cp.remote_size,
+                    };
+                }
+            };
         if remote_tail.len() as u64 != cp.tail_len || sha256_of(&remote_tail) != cp.tail_sha256 {
             return invalid("远端文件内容已变化，已从头重新下载", stale);
         }
         if local_len > cp.written_bytes && local_file.set_len(cp.written_bytes).await.is_err() {
             return invalid("截齐本地断点文件失败，已从头重新下载", stale);
         }
-        if local_file.seek(std::io::SeekFrom::Start(cp.written_bytes)).await.is_err() {
+        if local_file
+            .seek(std::io::SeekFrom::Start(cp.written_bytes))
+            .await
+            .is_err()
+        {
             return invalid("定位本地断点偏移失败，已从头重新下载", stale);
         }
-        ResumeValidation::Valid { part_path, local_file, offset: cp.written_bytes, tail }
+        ResumeValidation::Valid {
+            part_path,
+            local_file,
+            offset: cp.written_bytes,
+            tail,
+        }
     }
 }

@@ -1,7 +1,24 @@
 //! AI 模型列表发现：兼容 OpenAI / Anthropic / OpenRouter / DeepSeek 的 `/models` 响应归一。
 use super::config::{error_excerpt, http_client};
+use futures::StreamExt;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+const MAX_MODELS_ERROR_BYTES: usize = 64 * 1024;
+const MAX_MODELS_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_body_limited(res: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut stream = res.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读取模型列表响应失败: {e}"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("模型列表响应体超过大小上限".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 /// 拉取可用模型。返回归一化后的对象数组,而非纯 id:
 /// 不同协议的属性名不同(OpenAI 用 id/owned_by/created,Anthropic 用
@@ -35,14 +52,29 @@ pub async fn list_models(
         .map_err(|e| format!("获取模型列表失败: {}", e))?;
     if !res.status().is_success() {
         let status = res.status();
-        let t = res.text().await.unwrap_or_default();
+        let mut stream = res.bytes_stream();
+        let mut err_buf = Vec::new();
+        while let Some(Ok(chunk)) = stream.next().await {
+            let take = chunk
+                .len()
+                .min(MAX_MODELS_ERROR_BYTES.saturating_sub(err_buf.len()));
+            if take == 0 {
+                break;
+            }
+            err_buf.extend_from_slice(&chunk[..take]);
+            if err_buf.len() >= MAX_MODELS_ERROR_BYTES {
+                break;
+            }
+        }
+        let t = String::from_utf8_lossy(&err_buf);
         return Err(format!(
             "获取模型列表失败 HTTP {}: {}",
             status,
             error_excerpt(&t, 200)
         ));
     }
-    let j: Value = res.json().await.map_err(|e| e.to_string())?;
+    let body = read_body_limited(res, MAX_MODELS_JSON_BYTES).await?;
+    let j: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let list = j["data"].as_array().cloned().unwrap_or_default();
     let out = parse_model_entries(&list);
     if out.is_empty() {

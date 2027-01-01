@@ -452,7 +452,11 @@ impl RdpService {
                                             .await
                                             {
                                                 Flow::Continue => {}
-                                                Flow::DeactivateAll | Flow::Terminate(_) => {}
+                                                Flow::DeactivateAll => {}
+                                                Flow::Terminate(why) => {
+                                                    reason = why;
+                                                    break;
+                                                }
                                             }
                                         }
                                         Err(e) => {
@@ -495,8 +499,13 @@ impl RdpService {
                             break;
                         }
                         Flow::DeactivateAll => {
-                            match drive_reactivation(&mut reader, &mut writer, &activation_factory)
-                                .await
+                            match drive_reactivation(
+                                &mut reader,
+                                &mut writer,
+                                &activation_factory,
+                                &mut cancel,
+                            )
+                            .await
                             {
                                 Ok(next) => {
                                     stage.reactivate(

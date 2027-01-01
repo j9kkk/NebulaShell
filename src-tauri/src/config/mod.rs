@@ -63,6 +63,8 @@ pub struct Store {
     load_error: Arc<Mutex<Option<String>>>,
     /// 是否有未落盘的变更(由后台去抖任务消费)
     dirty: std::sync::atomic::AtomicBool,
+    /// 脏位变更唤醒器：避免后台刷盘任务在空载时每 2 秒无条件唤醒。
+    dirty_notify: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) fail_encrypt: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -224,7 +226,22 @@ pub(crate) fn write_body_atomic(
         nanos
     ));
     let file = dir.join(file_name);
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
     match std::fs::rename(&tmp, &file) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -632,6 +649,7 @@ impl Store {
             write_lock: Arc::new(Mutex::new(())),
             load_error: Arc::new(Mutex::new(load_err)),
             dirty: std::sync::atomic::AtomicBool::new(dirty_init),
+            dirty_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             fail_encrypt: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -945,6 +963,20 @@ impl Store {
     /// 真正的持久化由 `flush_if_dirty` 在去抖周期到达时执行。
     pub fn mark_dirty(&self) {
         self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.dirty_notify.notify_one();
+    }
+
+    /// 等待直到配置变脏（零空闲轮询唤醒；若已有脏数据立即返回）。
+    pub async fn wait_dirty(&self) {
+        loop {
+            let notified = self.dirty_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.dirty.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// 若有未落盘的变更则立即写入;返回是否真的写了。(同步路径：退出事件/显式破坏性动作)
@@ -993,6 +1025,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn list_fingerprints_for_test(&self) -> Vec<Value> {
         self.list_fingerprints()
     }

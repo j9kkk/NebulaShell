@@ -73,7 +73,15 @@ async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
   const ctxMenu = [];
   const state = { tabs: new Map(), activeTabId: null, activeId: null, hosts: [] };
   const $ = () => new FakeElement();
-  const windowStub = { devicePixelRatio: 2, nebula: { on() {}, invoke: null } };
+  const listeners = new Map();
+  const windowStub = {
+    devicePixelRatio: 2,
+    nebula: {
+      on(ch, fn) { (listeners.get(ch) || listeners.set(ch, []).get(ch)).push(fn); },
+      invoke: null,
+    },
+  };
+  const emit = (ch, payload) => { for (const fn of listeners.get(ch) || []) fn(payload); };
   const context = vm.createContext({
     console,
     setTimeout,
@@ -138,7 +146,7 @@ async function fixture({ clipboardText = 'from-local', apiImpl = null } = {}) {
     await mod.link(resolveMod);
     await mod.evaluate();
   }
-  return { vnc: modules.get('./vnc.js').namespace, rdp: modules.get('./desktop-pipeline.js').namespace, calls, toasts, copies, ctxMenu, state, windowStub };
+  return { vnc: modules.get('./vnc.js').namespace, rdp: modules.get('./desktop-pipeline.js').namespace, calls, toasts, copies, ctxMenu, state, windowStub, emit };
 }
 
 const keyEvent = (code, key, extra = {}) => ({ code, key, preventDefault() {}, ...extra });
@@ -426,7 +434,7 @@ test('disconnectVncPane:断开后立即刷新 UI 为 idle(遮罩/状态栏/重�
   assert.equal(disc[0].payload.sessionId, 's1');
 });
 
-test('连接中取消:迟到的 vnc:connect 结果立即回收会话,不把窗格拉回已连接', async () => {
+test('连接中取消:握手期即携带预分配 sessionId 通知后端取消，迟到结果同样回收不拉回已连接', async () => {
   let resolveConnect;
   const { vnc, calls } = await fixture({
     apiImpl: (channel) => (channel === 'vnc:connect'
@@ -436,19 +444,28 @@ test('连接中取消:迟到的 vnc:connect 结果立即回收会话,不把窗�
   const pane = vnc.createVncPaneState({ id: 'h1', host: 'm.local' });
   const overlay = wireOverlay(pane);
   const connecting = vnc.connectVncPane(pane);
+  const connectCall = calls.find((c) => c.channel === 'vnc:connect');
+  assert.ok(connectCall?.payload?.sessionId, 'vnc:connect 必须在握手前携带预分配 sessionId');
+  const pendingSid = connectCall.payload.sessionId;
+  assert.equal(pane.sessionId, null, '握手完成前 pane.sessionId 保持 null');
+  assert.equal(pane.pendingSessionId, pendingSid);
   assert.equal(pane.phase, 'connecting');
   assert.equal(pane.connecting, true);
   await vnc.disconnectVncPane(pane);
   assert.equal(pane.phase, 'idle');
   assert.equal(overlay.dataset.state, 'idle');
+  // 握手尚未返回时 disconnectVncPane 必须已发出 vnc:disconnect
+  const discBefore = calls.filter((c) => c.channel === 'vnc:disconnect');
+  assert.equal(discBefore.length, 1);
+  assert.equal(discBefore[0].payload.sessionId, pendingSid);
   resolveConnect({ sessionId: 'late-s1', width: 100, height: 50 });
   await connecting;
   assert.equal(pane.sessionId, null, '迟到的会话不落到窗格上');
   assert.equal(pane.phase, 'idle');
   assert.equal(pane.connecting, false);
   const disc = calls.filter((c) => c.channel === 'vnc:disconnect');
-  assert.equal(disc.length, 1);
-  assert.equal(disc[0].payload.sessionId, 'late-s1');
+  assert.equal(disc.length, 2);
+  assert.equal(disc[1].payload.sessionId, 'late-s1');
 });
 
 test('⌘V / Ctrl+V:先等剪贴板上行再发按键,keyup 按序补发', async () => {
@@ -575,4 +592,70 @@ test('VNC 建连完成前发生帧溢流:sessionId 落地后立刻补发 vnc:res
     '节流过期后继续收到脏帧应重试 vnc:resync',
   );
   vnc.disposeVncPane(pane);
+});
+
+test('Carbon Major #1: bindVncEvents 按 pendingSessionId 精准路由，握手期重连与双窗格取消互不误杀', async () => {
+  const connects = [];
+  const { vnc, calls, state, emit } = await fixture({
+    apiImpl: (channel, payload) => {
+      if (channel === 'vnc:connect') {
+        const d = createDeferred();
+        connects.push({ sessionId: payload.sessionId, deferred: d });
+        return d.promise;
+      }
+      return Promise.resolve({});
+    },
+  });
+  vnc.bindVncEvents();
+
+  const paneA = vnc.createVncPaneState({ id: 'h-a', host: 'a.local' });
+  const paneB = vnc.createVncPaneState({ id: 'h-b', host: 'b.local' });
+  assert.equal(paneA.pendingSessionId, null, 'createVncPaneState 必须初始化 pendingSessionId 为 null');
+  wireCanvas(paneA);
+  wireOverlay(paneA);
+  wireCanvas(paneB);
+  wireOverlay(paneB);
+  state.tabs.set('tab-1', { panes: new Map([['pA', paneA], ['pB', paneB]]) });
+
+  // 1) 握手期重连：Attempt 1 (sid1) 尚未返回时立刻 reconnectVncPane 启动 Attempt 2 (sid2)
+  const p1 = vnc.connectVncPane(paneA);
+  const sid1 = connects[0].sessionId;
+  assert.ok(sid1);
+  assert.equal(paneA.pendingSessionId, sid1);
+
+  const p2 = vnc.reconnectVncPane(paneA);
+  const sid2 = connects[1].sessionId;
+  assert.ok(sid2 && sid2 !== sid1);
+  assert.equal(paneA.pendingSessionId, sid2);
+  assert.ok(calls.some((c) => c.channel === 'vnc:disconnect' && c.payload.sessionId === sid1));
+
+  // 旧代 sid1 的握手取消错误事件到达：绝不能误杀正在握手的 Attempt 2 (sid2)
+  emit('vnc:state', { sessionId: sid1, state: 'error', message: '已手动断开' });
+  assert.equal(paneA.connecting, true, '旧代 sid1 的 error 不得撕毁新代 Attempt 2');
+  assert.equal(paneA.pendingSessionId, sid2);
+  assert.equal(paneA.phase, 'connecting');
+
+  // 2) 双窗格并发握手：paneB (sidB) 同时握手中；取消 paneA (sid2) 收到 error 不得误杀 paneB
+  const pB = vnc.connectVncPane(paneB);
+  const sidB = connects[2].sessionId;
+  assert.ok(sidB);
+  emit('vnc:state', { sessionId: sidB, state: 'connecting' });
+  assert.equal(paneB.phase, 'connecting');
+
+  await vnc.disconnectVncPane(paneA);
+  emit('vnc:state', { sessionId: sid2, state: 'error', message: '已手动断开' });
+  assert.equal(paneB.connecting, true, '取消 paneA 后的 error 事件不得兜底误杀兄弟窗格 paneB');
+  assert.equal(paneB.pendingSessionId, sidB);
+
+  // paneB 握手成功落地
+  connects[2].deferred.resolve({ sessionId: sidB, width: 64, height: 64 });
+  await pB;
+  assert.equal(paneB.sessionId, sidB);
+  assert.equal(paneB.phase, 'connected');
+
+  connects[0].deferred.reject(new Error('cancelled'));
+  connects[1].deferred.reject(new Error('cancelled'));
+  await Promise.allSettled([p1, p2]);
+  vnc.disposeVncPane(paneA);
+  vnc.disposeVncPane(paneB);
 });

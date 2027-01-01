@@ -317,6 +317,88 @@ fn macos_scutil_exceptions_list_bypasses_system_proxy() {
 }
 
 #[test]
+fn run_command_stdout_with_timeout_handles_success_failure_and_hang() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    // 1) 正常快速返回 stdout
+    #[cfg(unix)]
+    let mut ok_cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", "printf 'HTTPSEnable : 1\\n'"]);
+        c
+    };
+    #[cfg(windows)]
+    let mut ok_cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "echo HTTPSEnable : 1"]);
+        c
+    };
+    let out = run_command_stdout_with_timeout(&mut ok_cmd, Duration::from_secs(2))
+        .expect("快速命令应返回 stdout");
+    assert!(out.contains("HTTPSEnable : 1"), "got {out:?}");
+
+    // 2) 非零退出码降级返回 None
+    #[cfg(unix)]
+    let mut fail_cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", "exit 7"]);
+        c
+    };
+    #[cfg(windows)]
+    let mut fail_cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "exit /B 7"]);
+        c
+    };
+    assert_eq!(
+        run_command_stdout_with_timeout(&mut fail_cmd, Duration::from_secs(2)),
+        None
+    );
+
+    // 3) 挂起子进程必须在超时后被强杀回收并降级返回 None
+    #[cfg(unix)]
+    let mut hang_cmd = {
+        let mut c = Command::new("sleep");
+        c.arg("10");
+        c
+    };
+    #[cfg(windows)]
+    let mut hang_cmd = {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+        c
+    };
+    let started = Instant::now();
+    assert_eq!(
+        run_command_stdout_with_timeout(&mut hang_cmd, Duration::from_millis(80)),
+        None
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "挂起探测进程必须在超时后迅速返回，实际耗时 {:?}",
+        started.elapsed()
+    );
+
+    // 4) 父进程成功退出但孙进程继承了 stdout 管道：stdout 读完同样受同一 deadline 约束，不得绕过超时
+    #[cfg(unix)]
+    {
+        let mut inherited_pipe_cmd = Command::new("sh");
+        inherited_pipe_cmd.args(["-c", "printf 'HTTPSEnable : 1\\n'; sleep 2 &"]);
+        let t0 = Instant::now();
+        assert_eq!(
+            run_command_stdout_with_timeout(&mut inherited_pipe_cmd, Duration::from_millis(80)),
+            None
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "继承 stdout 的后代进程不得拖长超时，实际耗时 {:?}",
+            t0.elapsed()
+        );
+    }
+}
+
+#[test]
 fn socks_proxies_are_skipped_or_rejected_and_never_reach_reqwest() {
     // 显式 socks → 明确不支持错误
     let explicit = pick_proxy_choice(

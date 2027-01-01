@@ -1,12 +1,14 @@
 // RDP 窗格模型/渲染/状态栏/尺寸与重采样调度。
 
-import { $, api, parseFpError, showCtxMenu, state, stripFpMark, toast } from '../core.js';
+import * as core from '../core.js';
+const { api, state, toast } = core;
 import { bindDesktopResize } from '../desktop-resize.js';
 import { icon } from '../../shared/icons.js';
 import { escapeHtml } from '../../shared/host-util.js';
 import {
-  REMOTE_PIXEL_BUDGET, beginDesktopOverlay, deviceScale, sizeVisibleCanvas, createFrameState,
-  updateDesktopStatusbar,
+  REMOTE_PIXEL_BUDGET, activeDesktopPane, beginDesktopOverlay, createFrameState,
+  desktopPanesIn, deviceScale, findDesktopPane, focusedDesktopPane,
+  sizeVisibleCanvas, updateDesktopStatusbar,
 } from '../desktop-pipeline.js';
 import { bindRdpInput } from './input.js';
 
@@ -59,38 +61,10 @@ export function rdpPaneAddress(pane) {
   return `${host.host || ''}:${host.port || 3389}`;
 }
 
-function ownerTab(pane) {
-  for (const tab of state.tabs.values()) {
-    if (tab.panes.get(pane?.id) === pane) return tab;
-  }
-  return null;
-}
-
-export function rdpPanesIn(tab) {
-  return tab ? [...tab.panes.values()].filter((p) => p.kind === 'rdp') : [];
-}
-
-export function findRdpPane(paneId) {
-  if (!paneId) return null;
-  for (const tab of state.tabs.values()) {
-    const pane = tab.panes.get(paneId);
-    if (pane && pane.kind === 'rdp') return pane;
-  }
-  return null;
-}
-
-export function focusedRdpPane() {
-  const el = document.querySelector?.('.term-pane.rdp-pane.focused');
-  return el ? findRdpPane(el.dataset.pane) : null;
-}
-
-export function activeRdpPane() {
-  const focused = focusedRdpPane();
-  if (focused) return focused;
-  const active = state.tabs.get(state.activeTabId);
-  const pane = active?.activePaneId ? active.panes.get(active.activePaneId) : null;
-  return pane?.kind === 'rdp' ? pane : null;
-}
+export const rdpPanesIn = (tab) => desktopPanesIn(tab, 'rdp');
+export const findRdpPane = (paneId) => findDesktopPane(state.tabs, 'rdp', paneId);
+export const focusedRdpPane = () => focusedDesktopPane(state.tabs, 'rdp', 'rdp-pane');
+export const activeRdpPane = () => activeDesktopPane(state, 'rdp', 'rdp-pane');
 
 /* ---------------- DOM ---------------- */
 
@@ -230,8 +204,11 @@ export function renderRdpOverlay(pane) {
     card.querySelector('.rdp-fp-copy').innerHTML = icon('copy');
     card.querySelector('.rdp-fp-copy').addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(fpText);
-        toast('指纹已复制');
+        const ok = typeof core.copyText === 'function'
+          ? await core.copyText(fpText)
+          : (await navigator.clipboard.writeText(fpText), true);
+        if (ok) toast('指纹已复制');
+        else toast('复制失败,请手动选择指纹文本', 'error');
       } catch {
         toast('复制失败,请手动选择指纹文本', 'error');
       }

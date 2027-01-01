@@ -2,6 +2,50 @@
 use super::{err_msg, ok, string_array, AppState};
 use serde_json::{json, Value};
 
+/// AI 会话历史写操作共享实现（供 `ai_data_invoke` 同步单测入口与 `dispatch` 异步 `spawn_blocking` 共用）。
+fn run_ai_threads_mutation(
+    threads: &crate::ai_threads::AiThreads,
+    max_threads: usize,
+    channel: &str,
+    payload: &Value,
+) -> Option<Result<Value, String>> {
+    Some(match channel {
+        // 保存/更新单条脏会话。evicted 是被上限挤掉的会话 id,前端据此同步内存态。
+        "ai:threadsSave" => {
+            let thread = payload["thread"].clone();
+            if !thread.is_object() {
+                return Some(err_msg("缺少会话数据"));
+            }
+            match threads.upsert(thread, max_threads) {
+                Ok(evicted) => ok(json!({
+                    "saved": true,
+                    "evicted": evicted,
+                    "maxThreads": max_threads
+                })),
+                Err(e) => err_msg(e),
+            }
+        }
+        // 删除单条或批量:ids 为空时不动任何数据(防误清)。
+        "ai:threadsDelete" => {
+            let ids = string_array(payload, "ids");
+            match threads.remove(&ids) {
+                Ok(removed) => ok(json!({ "removed": removed })),
+                Err(e) => err_msg(e),
+            }
+        }
+        // 批量清理:all / unpinned / empty;keepId 为当前活动会话,永不清理。
+        "ai:threadsClear" => {
+            let mode = payload["mode"].as_str().unwrap_or("all");
+            let keep = payload["keepId"].as_str().filter(|s| !s.is_empty());
+            match threads.clear(mode, keep) {
+                Ok(removed) => ok(json!({ "removed": removed })),
+                Err(e) => err_msg(e),
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// AI 会话历史 / 路径守卫 / 凭据脱敏这几条纯数据 IPC 的实现。
 ///
 /// 与 `nebula_invoke` 里的分支一一对应，但不依赖 `AppHandle`：单元测试可以直接
@@ -12,6 +56,17 @@ pub fn ai_data_invoke(
     channel: &str,
     payload: &Value,
 ) -> Option<Result<Value, String>> {
+    if matches!(
+        channel,
+        "ai:threadsSave" | "ai:threadsDelete" | "ai:threadsClear"
+    ) {
+        let max = if channel == "ai:threadsSave" {
+            state.store.ai_max_threads()
+        } else {
+            0
+        };
+        return run_ai_threads_mutation(&state.ai_threads, max, channel, payload);
+    }
     Some(match channel {
         // 列表:顺带把生效上限与保护态信息一起给前端,避免两边各读一份配置算出不同结果。
         "ai:threads" => {
@@ -23,35 +78,6 @@ pub fn ai_data_invoke(
                 "degraded": load_err.is_some(),
                 "error": load_err,
             }))
-        }
-        // 保存/更新单条脏会话。evicted 是被上限挤掉的会话 id,前端据此同步内存态。
-        "ai:threadsSave" => {
-            let thread = payload["thread"].clone();
-            if !thread.is_object() {
-                return Some(err_msg("缺少会话数据"));
-            }
-            let max = state.store.ai_max_threads();
-            match state.ai_threads.upsert(thread, max) {
-                Ok(evicted) => ok(json!({ "saved": true, "evicted": evicted, "maxThreads": max })),
-                Err(e) => err_msg(e),
-            }
-        }
-        // 删除单条或批量:ids 为空时不动任何数据(防误清)。
-        "ai:threadsDelete" => {
-            let ids = string_array(payload, "ids");
-            match state.ai_threads.remove(&ids) {
-                Ok(removed) => ok(json!({ "removed": removed })),
-                Err(e) => err_msg(e),
-            }
-        }
-        // 批量清理:all / unpinned / empty;keepId 为当前活动会话,永不清理。
-        "ai:threadsClear" => {
-            let mode = payload["mode"].as_str().unwrap_or("all");
-            let keep = payload["keepId"].as_str().filter(|s| !s.is_empty());
-            match state.ai_threads.clear(mode, keep) {
-                Ok(removed) => ok(json!({ "removed": removed })),
-                Err(e) => err_msg(e),
-            }
         }
         // 导出:空内容直接拒绝;测试模式落 NEBULA_TEST_SAVE_PATH,否则交给调用方弹对话框。
         "ai:threadsExport" => {
@@ -324,8 +350,7 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                         max_tokens: config.max_tokens,
                         reasoning_params: config.reasoning_params,
                         idle_timeout: config.idle_timeout,
-                        abort_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                        abort_token: Some(token),
+                        abort_token: token,
                     },
                 )
                 .await
@@ -363,41 +388,27 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
         "ai:rollback-edit" => ok(crate::ai_tools::rollback_edit(&state, &payload).await),
         "ai:guard-classify" => ok(crate::ai_tools::guard_classify(&payload)),
         // ---- AI 会话历史写入（事务式先落盘再发布内存，下放阻塞线程池避免占 tokio worker） ----
-        "ai:threadsSave" => {
-            let thread = payload["thread"].clone();
-            if !thread.is_object() {
-                return err_msg("缺少会话数据");
-            }
-            let max = state.store.ai_max_threads();
+        "ai:threadsSave" | "ai:threadsDelete" | "ai:threadsClear" => {
+            let max = if channel == "ai:threadsSave" {
+                state.store.ai_max_threads()
+            } else {
+                0
+            };
             let threads = state.ai_threads.clone();
-            match tokio::task::spawn_blocking(move || threads.upsert(thread, max)).await {
-                Ok(Ok(evicted)) => {
-                    ok(json!({ "saved": true, "evicted": evicted, "maxThreads": max }))
-                }
-                Ok(Err(e)) => err_msg(e),
-                Err(e) => err_msg(format!("保存会话历史失败: {e}")),
-            }
-        }
-        "ai:threadsDelete" => {
-            let ids = string_array(&payload, "ids");
-            let threads = state.ai_threads.clone();
-            match tokio::task::spawn_blocking(move || threads.remove(&ids)).await {
-                Ok(Ok(removed)) => ok(json!({ "removed": removed })),
-                Ok(Err(e)) => err_msg(e),
-                Err(e) => err_msg(format!("删除会话历史失败: {e}")),
-            }
-        }
-        "ai:threadsClear" => {
-            let mode = payload["mode"].as_str().unwrap_or("all").to_string();
-            let keep = payload["keepId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let threads = state.ai_threads.clone();
-            match tokio::task::spawn_blocking(move || threads.clear(&mode, keep.as_deref())).await {
-                Ok(Ok(removed)) => ok(json!({ "removed": removed })),
-                Ok(Err(e)) => err_msg(e),
-                Err(e) => err_msg(format!("清理会话历史失败: {e}")),
+            let ch = channel.to_string();
+            let fail_label = match channel {
+                "ai:threadsSave" => "保存会话历史失败",
+                "ai:threadsDelete" => "删除会话历史失败",
+                _ => "清理会话历史失败",
+            };
+            match tokio::task::spawn_blocking(move || {
+                run_ai_threads_mutation(&threads, max, &ch, &payload)
+            })
+            .await
+            {
+                Ok(Some(res)) => res,
+                Ok(None) => err_msg("未知的 AI 会话历史写入命令"),
+                Err(e) => err_msg(format!("{fail_label}: {e}")),
             }
         }
         // ---- AI 会话列表 / 路径守卫 / 凭据脱敏 ----

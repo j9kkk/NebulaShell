@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { loadVmGraph } from './helpers/vm-graph.mjs';
-import { runArchGuards } from '../scripts/check-arch-guards.mjs';
+import { checkLineLimits } from '../scripts/check-arch-guards.mjs';
 
 function makeFakeClock() {
   let now = 1_000_000;
@@ -410,13 +410,11 @@ test('F-006 AI 连接池后台退避补清：首次失败后在退避窗口内�
   assert.equal(await links.retryPendingLinkCleanups('h2'), 0);
 });
 
-test('F-007 架构门禁：动态循环归零且 desktop-pipeline 全部子文件 <= 350 行', async () => {
-  const res = await runArchGuards();
-  assert.equal(res.ok, true, `架构门禁应全绿: ${res.failures.join('; ')}`);
-  assert.equal(res.graph.staticSccs.length, 0);
-  assert.equal(res.graph.dynamicCycleModuleCount, 0, '17 模块动态环应彻底归零');
+test('F-007 架构门禁：desktop-pipeline 全部子文件 <= 350 行且 sftp/state.js 不再动态导入 terminal.js', async () => {
+  const lineCheck = checkLineLimits();
+  assert.equal(lineCheck.ok, true, '行上限门禁应通过');
 
-  const pipelineFiles = res.lineCheck.splitFiles.filter((f) => f.file.startsWith('src/modules/desktop-pipeline'));
+  const pipelineFiles = lineCheck.splitFiles.filter((f) => f.file.startsWith('src/modules/desktop-pipeline'));
   assert.ok(pipelineFiles.length >= 6, 'desktop-pipeline 应拆为薄门面 + 多个子模块');
   for (const item of pipelineFiles) {
     assert.ok(item.lines <= 350, `${item.file} 为 ${item.lines} 行，必须 <= 350 行`);

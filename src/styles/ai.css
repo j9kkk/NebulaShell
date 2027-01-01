@@ -544,4 +544,3 @@
 .ai-batch-host-chip:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .ai-batch-host-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-

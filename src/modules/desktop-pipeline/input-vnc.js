@@ -167,6 +167,7 @@ export function createVncPaneState(host) {
     kind: 'vnc',
     host: host ? { ...host } : null,
     sessionId: null,
+    pendingSessionId: null,
     phase: 'idle', // idle | connecting | connected | down
     reason: '',
     readOnly: host?.vncViewOnly === true,

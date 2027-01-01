@@ -20,9 +20,7 @@ pub use config::{
 #[allow(unused_imports)]
 pub use models::{list_models, parse_model_entries};
 #[allow(unused_imports)]
-pub use stream::{
-    chat_stream_request, chat_stream_with_tools, ChatStreamRequest, TOOLS_UNSUPPORTED,
-};
+pub use stream::{chat_stream_request, ChatStreamRequest, TOOLS_UNSUPPORTED};
 
 #[cfg(test)]
 pub use stream::chat_stream;
@@ -30,9 +28,8 @@ pub use stream::chat_stream;
 use {
     config::error_excerpt,
     serde_json::{json, Value},
-    std::sync::atomic::{AtomicBool, Ordering},
     std::time::{Duration, Instant},
-    stream::{wait_cancellable, wait_cancellable_token},
+    stream::wait_cancellable_token,
     usage::{collect_usage, done_payload, Usage},
 };
 

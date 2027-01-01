@@ -44,7 +44,7 @@ export function buildScopedToolPayload(basePayload, { sessionId, hostKey, runSco
   const hk = typeof hostKey === 'string' ? hostKey.trim() : '';
   const scope = normalizeScopeStrings(runScope);
   const sessions = normalizeScopeStrings(linkedSessions);
-  if (!scope || !scope.length || !hk || !scope.some((k) => k.toLowerCase() === hk.toLowerCase())) {
+  if (!scope || !scope.length || !hk || !scope.includes(hk)) {
     return {
       ok: false,
       error: {
@@ -100,7 +100,7 @@ export function resolveLiveRollbackContext({ thread, state, hostKey, hostName, g
   }
   const hk = typeof hostKey === 'string' ? hostKey.trim() : '';
   const liveScope = normalizeScopeStrings(getLiveScope());
-  if (!liveScope || !liveScope.length || !hk || !liveScope.some((k) => k.toLowerCase() === hk.toLowerCase())) {
+  if (!liveScope || !liveScope.length || !hk || !liveScope.includes(hk)) {
     return {
       ok: false,
       error: {

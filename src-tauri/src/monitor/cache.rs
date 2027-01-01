@@ -445,7 +445,13 @@ pub(crate) fn test_round5_win_probe_epoch_and_null_used_bytes_cooldown() -> bool
         false,
         Some(Ok(win_partial)),
     );
-    if !remember_win || outcome.as_ref().ok().and_then(|v| v["incomplete"].as_bool()) != Some(true) {
+    if !remember_win
+        || outcome
+            .as_ref()
+            .ok()
+            .and_then(|v| v["incomplete"].as_bool())
+            != Some(true)
+    {
         return false;
     }
     ports_entry.win_probe_epoch = Some(5);

@@ -33,14 +33,19 @@ pub(super) const PUMP_IDLE_THRESHOLD: std::time::Duration = std::time::Duration:
 pub(super) const PUMP_INPUT_MAX_MSGS: usize = 16;
 pub(super) const PUMP_INPUT_MAX_BYTES: usize = 32 * 1024;
 
-#[async_trait::async_trait]
 pub(super) trait ShellPumpChannel: Send {
-    async fn wait_msg(&mut self) -> Option<russh::ChannelMsg>;
-    async fn send_data(&mut self, data: &[u8]) -> Result<(), String>;
-    async fn send_window_change(&mut self, cols: u32, rows: u32) -> Result<(), String>;
+    fn wait_msg(&mut self) -> impl std::future::Future<Output = Option<russh::ChannelMsg>> + Send;
+    fn send_data(
+        &mut self,
+        data: &[u8],
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    fn send_window_change(
+        &mut self,
+        cols: u32,
+        rows: u32,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
 }
 
-#[async_trait::async_trait]
 impl ShellPumpChannel for russh::Channel<client::Msg> {
     async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
         self.wait().await
@@ -417,6 +422,25 @@ pub(super) async fn run_shell_pump_with_coalesce<C: ShellPumpChannel, S: ShellPu
 /// 超过上限就由独立任务继续跑,绝不把它变成重连或断开的阻塞点。
 const REPLACED_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+pub(super) fn parse_ssh_port_or(
+    val: &Value,
+    default_port: u16,
+    label: &str,
+) -> Result<u16, String> {
+    match val {
+        Value::Null => Ok(default_port),
+        Value::Number(n) => match n.as_i64() {
+            Some(p) if (1..=65535).contains(&p) => Ok(p as u16),
+            _ => Err(format!("无效的{label}: {val}")),
+        },
+        _ => Err(format!("无效的{label}: {val}")),
+    }
+}
+
+pub(super) fn parse_ssh_port(val: &Value, label: &str) -> Result<u16, String> {
+    parse_ssh_port_or(val, 22, label)
+}
+
 impl SshService {
     pub(super) fn make_config() -> Arc<client::Config> {
         let mut config = client::Config::default();
@@ -446,7 +470,7 @@ impl SshService {
         String,
     > {
         let host_addr = host["host"].as_str().unwrap_or("");
-        let port = host["port"].as_i64().unwrap_or(22);
+        let port = parse_ssh_port(&host["port"], "SSH 端口")?;
         let user = host["username"].as_str().unwrap_or("root");
         let key = format!("{}:{}", host_addr, port);
         // 每一跳各持一个槽:check_server_key 填入后由 connect_err 读出,
@@ -456,13 +480,10 @@ impl SshService {
         // 每个 SSH 会话各自独立的远端转发启动在途计数，避免会话 A 的启动窗口掩盖会话 B 的孤儿监听。
         let pending_remote_forwards = super::PendingRemoteForwards::default();
         let handler = SshHandler {
-            host_id: host["id"].as_str().unwrap_or("").to_string(),
             key,
-            password: host["password"].as_str().unwrap_or("").to_string(),
             store: store.clone(),
             remote_targets: self.remote_targets.clone(),
             pending_remote_forwards: pending_remote_forwards.clone(),
-            remote_pump: None,
             fp_mismatch: fp_mismatch.clone(),
             disconnect_signal: disconnect_signal.clone(),
         };
@@ -496,6 +517,53 @@ impl SshService {
         Ok((handle, killer, signal, pending_remote))
     }
 
+    /// 预加载并严格校验整条跳板链的端口与主机存在性，防止后跳畸形端口触发前跳拨号。
+    fn load_and_validate_jumps(&self, jump_ids: &[String]) -> Result<Vec<Value>, String> {
+        let mut jumps = Vec::with_capacity(jump_ids.len());
+        for jid in jump_ids {
+            let jump = self
+                .store
+                .host_full(jid)
+                .map_err(|e| format!("跳板: {}", e))?;
+            parse_ssh_port(&jump["port"], "跳板目标端口")?;
+            jumps.push(jump);
+        }
+        Ok(jumps)
+    }
+
+    /// 按序逐跳建立跳板 SSH 连接并通过 `direct_tcpip` 转发至最终目标 `(final_host, final_port)`。
+    async fn dial_jump_chain(
+        &self,
+        jumps: &[Value],
+        final_host: &str,
+        final_port: u16,
+    ) -> Result<(Option<BoxStream>, SetupHandles), String> {
+        let mut setup = SetupHandles::default();
+        let mut prev_sock: Option<BoxStream> = None;
+        for (i, jump) in jumps.iter().enumerate() {
+            let jhost = jump["host"].as_str().unwrap_or("").to_string();
+            let (target_host, target_port) = if i + 1 < jumps.len() {
+                let next = &jumps[i + 1];
+                let next_port = u32::from(parse_ssh_port(&next["port"], "跳板目标端口")?);
+                (next["host"].as_str().unwrap_or("").to_string(), next_port)
+            } else {
+                (final_host.to_string(), u32::from(final_port))
+            };
+            let jh = self
+                .connect_one(self.store.clone(), jump, prev_sock.take())
+                .await
+                .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
+            setup.push(jh.0, jh.1, jh.2, jh.3);
+            let ch = setup
+                .last_mut()
+                .channel_open_direct_tcpip(&target_host, target_port, "127.0.0.1", 0)
+                .await
+                .map_err(|e| format!("跳板 {} 建立直连失败: {}", jhost, e))?;
+            prev_sock = Some(Box::new(ch.into_stream()));
+        }
+        Ok((prev_sock, setup))
+    }
+
     /// 打开到 `host_full` 的底层字节流（支持无跳板 TCP 直连，或多跳 SSH `direct_tcpip` 隧道）。
     ///
     /// 返回 `(stream, setup_handles)`：
@@ -510,11 +578,7 @@ impl SshService {
         if host_addr.is_empty() {
             return Err("未配置目标主机地址".into());
         }
-        let port = host_full["port"]
-            .as_i64()
-            .filter(|&p| (1..=65535).contains(&p))
-            .map(|p| p as u16)
-            .unwrap_or(default_port);
+        let port = parse_ssh_port_or(&host_full["port"], default_port, "目标端口")?;
         let jump_ids: Vec<String> = host_full["jumpIds"]
             .as_array()
             .map(|a| {
@@ -524,48 +588,18 @@ impl SshService {
             })
             .unwrap_or_default();
 
-        let mut setup = SetupHandles::default();
         if jump_ids.is_empty() {
             let addr = format!("{}:{}", host_addr, port);
             let sock = tokio::net::TcpStream::connect(&addr)
                 .await
                 .map_err(|e| format!("{}:连接失败: {}", host_addr, e))?;
             let _ = sock.set_nodelay(true);
-            return Ok((Box::new(sock), setup));
+            return Ok((Box::new(sock), SetupHandles::default()));
         }
 
-        let mut prev_sock: Option<BoxStream> = None;
-        for (i, jid) in jump_ids.iter().enumerate() {
-            let jump = self
-                .store
-                .host_full(jid)
-                .map_err(|e| format!("跳板: {}", e))?;
-            let jhost = jump["host"].as_str().unwrap_or("").to_string();
-            let (target_host, target_port) = if i + 1 < jump_ids.len() {
-                let next = self
-                    .store
-                    .host_full(&jump_ids[i + 1])
-                    .map_err(|e| format!("跳板: {}", e))?;
-                (
-                    next["host"].as_str().unwrap_or("").to_string(),
-                    next["port"].as_i64().unwrap_or(22) as u32,
-                )
-            } else {
-                (host_addr.to_string(), port as u32)
-            };
-            let jh = self
-                .connect_one(self.store.clone(), &jump, prev_sock.take())
-                .await
-                .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.push(jh.0, jh.1, jh.2, jh.3);
-            let ch = setup
-                .last_mut()
-                .channel_open_direct_tcpip(&target_host, target_port, "127.0.0.1", 0)
-                .await
-                .map_err(|e| format!("跳板 {} 建立直连失败: {}", jhost, e))?;
-            prev_sock = Some(Box::new(ch.into_stream()));
-        }
-        Ok((prev_sock.expect("jump_ids non-empty"), setup))
+        let jumps = self.load_and_validate_jumps(&jump_ids)?;
+        let (stream, setup) = self.dial_jump_chain(&jumps, host_addr, port).await?;
+        Ok((stream.expect("jump_ids non-empty"), setup))
     }
 
     pub(super) async fn connect_pending<R: tauri::Runtime>(
@@ -601,48 +635,21 @@ impl SshService {
             }
         }
 
-        // 跳板链:逐级 forwardOut 直通流到最终目标
-        let mut setup = SetupHandles::default();
-        let mut prev_sock: Option<BoxStream> = None;
-        let chain_len = jump_ids.len();
-        for (i, jid) in jump_ids.iter().enumerate() {
-            let jump = match resolved_jumps.as_ref() {
-                Some(jumps) => jumps[i].clone(),
-                None => self
-                    .store
-                    .host_full(jid)
-                    .map_err(|e| format!("跳板: {}", e))?,
-            };
-            let jhost = jump["host"].as_str().unwrap_or("").to_string();
-            let target = if i + 1 < jump_ids.len() {
-                match resolved_jumps.as_ref() {
-                    Some(jumps) => jumps[i + 1].clone(),
-                    None => self
-                        .store
-                        .host_full(&jump_ids[i + 1])
-                        .map_err(|e| format!("跳板: {}", e))?,
+        // 预加载并严格校验整条跳板链及最终目标端口，防止后跳畸形端口触发前跳拨号。
+        let final_port = parse_ssh_port(&host_full["port"], "SSH 端口")?;
+        let jumps: Vec<Value> = match resolved_jumps {
+            Some(jumps) => {
+                for j in &jumps {
+                    parse_ssh_port(&j["port"], "跳板目标端口")?;
                 }
-            } else {
-                host_full.clone()
-            };
-            let jh = self
-                .connect_one(self.store.clone(), &jump, prev_sock.take())
-                .await
-                .map_err(|e| format!("跳板 {} 失败: {}", jhost, e))?;
-            setup.push(jh.0, jh.1, jh.2, jh.3);
-            let ch = setup
-                .last_mut()
-                .channel_open_direct_tcpip(
-                    target["host"].as_str().unwrap_or(""),
-                    target["port"].as_i64().unwrap_or(22) as u32,
-                    "127.0.0.1",
-                    0,
-                )
-                .await
-                .map_err(|e| format!("跳板 {} 建立直连失败: {}", jhost, e))?;
-            let stream: BoxStream = Box::new(ch.into_stream());
-            prev_sock = Some(stream);
-        }
+                jumps
+            }
+            None => self.load_and_validate_jumps(&jump_ids)?,
+        };
+
+        // 跳板链:逐级 forwardOut 直通流到最终目标
+        let chain_len = jumps.len();
+        let (prev_sock, mut setup) = self.dial_jump_chain(&jumps, &host_addr, final_port).await?;
 
         let (handle, killer, signal, pending_remote) = self
             .connect_one(self.store.clone(), &host_full, prev_sock)

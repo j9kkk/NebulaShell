@@ -550,12 +550,14 @@ export async function refreshForwards() {
     const dest = r.type === 'D' ? '—' : `${r.destHost}:${r.destPort}`;
     const tr = document.createElement('tr');
     tr.innerHTML = `<td>${escapeHtml(r.name)}${r.autoStart ? ' <span class="tag">自动</span>' : ''}</td>
-      <td><span class="tag">${typeLabel}</span></td><td class="mono">${escapeHtml(bind)}</td>
+      <td><span class="tag">${escapeHtml(typeLabel)}</span></td><td class="mono">${escapeHtml(bind)}</td>
       <td class="mono">${escapeHtml(dest)}</td>
       <td>${running ? '<span class="badge-run">● 活跃</span>' : '<span class="badge-stop">■ 停止</span>'}</td>
       <td>${running ? '<button class="btn small fw-stop">停止</button>' : '<button class="btn small fw-start">启动</button>'} <button class="btn small fw-del">删除</button></td>`;
     const btn = running ? tr.querySelector('.fw-stop') : tr.querySelector('.fw-start');
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         if (running) { await api('forward:stop', { id: r.id }); toast('已停止', 'success'); }
         else {
@@ -563,8 +565,9 @@ export async function refreshForwards() {
           const started = forwardRuntimeView(r, { ...res, running: true });
           toast(`已启动,监听 ${started.address}`, 'success');
         }
-        refreshForwards();
+        await refreshForwards();
       } catch (e) { toast('转发失败:' + e.message, 'error'); }
+      finally { btn.disabled = false; }
     });
     tr.querySelector('.fw-del').addEventListener('click', async () => {
       if (!(await askConfirm(`删除规则「${r.name}」?`, { title: '删除转发规则', okText: '删除' }))) return;
@@ -600,19 +603,61 @@ export async function openForwardModal(opts = {}) {
   openModal('#modal-forward');
 }
 
+/// 解析 `host:port` 或 `[ipv6]:port`；仅填 `:port` 时沿用 defaultHost。
+/// 端口部分必须是非负整数；若提供了小数或非数字端口，标记 `invalidPort: true` 避免被静默当成 0。
+export function parseHostPort(raw, defaultHost = '') {
+  const s = String(raw || '').trim();
+  if (!s) return { host: defaultHost, port: 0, invalidPort: false };
+  const parsePortStr = (portStr) => {
+    const trimmed = String(portStr || '').trim();
+    if (!trimmed) return { port: 0, invalidPort: false };
+    if (!/^\d+$/.test(trimmed)) return { port: NaN, invalidPort: true };
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 0 || n > 65535) return { port: NaN, invalidPort: true };
+    return { port: n, invalidPort: false };
+  };
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']');
+    if (close > 0) {
+      const host = s.slice(1, close).trim() || defaultHost;
+      const rest = s.slice(close + 1).trim();
+      if (!rest) return { host, port: 0, invalidPort: false };
+      if (!rest.startsWith(':')) return { host, port: NaN, invalidPort: true };
+      return { host, ...parsePortStr(rest.slice(1)) };
+    }
+    return { host: s, port: NaN, invalidPort: true };
+  }
+  const idx = s.lastIndexOf(':');
+  if (idx < 0) return { host: s, port: 0, invalidPort: false };
+  // 多个冒号且无方括号（裸 IPv6 地址如 ::1）时不错误截断为 host:port
+  if (s.indexOf(':') !== idx) return { host: s, port: 0, invalidPort: false };
+  return {
+    host: s.slice(0, idx).trim() || defaultHost,
+    ...parsePortStr(s.slice(idx + 1)),
+  };
+}
+
 export async function saveForwardRule() {
-  const bind = $('#fw-bind').value.trim().split(':');
-  const bindHost = bind[0] || '127.0.0.1';
-  const bindPort = Number(bind[1]) || 0;
+  const bind = parseHostPort($('#fw-bind').value, '127.0.0.1');
+  if (bind.invalidPort) {
+    toast('保存失败: 绑定端口必须是 0~65535 的整数', 'error');
+    return;
+  }
+  const bindHost = bind.host || '127.0.0.1';
+  const bindPort = bind.port;
   const type = $('#fw-type').value;
-  const dest = $('#fw-dest').value.trim().split(':');
+  const dest = parseHostPort($('#fw-dest').value, '');
+  if (type !== 'D' && (dest.invalidPort || dest.port < 1)) {
+    toast('保存失败: 目标端口必须是 1~65535 的整数', 'error');
+    return;
+  }
   const rule = {
     name: $('#fw-name').value.trim() || `转发${Date.now() % 1000}`,
     type,
     hostId: $('#fw-host').value,
     bindHost, bindPort,
-    destHost: type === 'D' ? '' : (dest[0] || ''),
-    destPort: type === 'D' ? 0 : (Number(dest[1]) || 0),
+    destHost: type === 'D' ? '' : dest.host,
+    destPort: type === 'D' ? 0 : dest.port,
     autoStart: $('#fw-auto').checked,
   };
   try {
@@ -628,6 +673,8 @@ export async function saveForwardRule() {
 /* ---------------- 命令历史 ---------------- */
 // 历史范围:'host' = 当前活动终端主机,'all' = 全部主机混排。
 let historyScope = 'host';
+let histSearchTimer = null;
+let histReqSeq = 0;
 
 function activeHistoryHost() {
   const s = state.sessions && state.sessions.get ? state.sessions.get(state.activeId) : null;
@@ -678,32 +725,57 @@ export function openHistoryModal() {
 /// 命令历史管理弹窗(亦可在历史页内使用);绑定控件与关闭逻辑。
 export function bindHistoryPage() {
   ensureHistGlide();
-  $('#hist-search')?.addEventListener('input', (e) => renderHistory(e.target.value));
+  const scheduleHistSearch = (val, immediate = false) => {
+    if (histSearchTimer) { clearTimeout(histSearchTimer); histSearchTimer = null; }
+    // 输入变更瞬间立即递增序号，作废防抖窗口内迟到的旧响应（既不覆盖列表也不误弹错）。
+    histReqSeq += 1;
+    if (immediate || !val) { renderHistory(val); return; }
+    histSearchTimer = setTimeout(() => { histSearchTimer = null; renderHistory(val); }, 120);
+  };
+  $('#hist-search')?.addEventListener('input', (e) => scheduleHistSearch(e.target.value, false));
+  $('#hist-search')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') scheduleHistSearch(e.target.value, true);
+  });
   $('#hist-search-clear')?.addEventListener('click', () => {
     const q = $('#hist-search');
-    if (q) { q.value = ''; renderHistory(''); q.focus(); }
+    if (q) { q.value = ''; scheduleHistSearch('', true); q.focus(); }
   });
   $('#hist-scope-host')?.addEventListener('click', () => {
     if (!activeHistoryHost()) return toast('当前没有活动终端会话,无法只看单机历史', 'info');
     historyScope = 'host';
-    renderHistory($('#hist-search')?.value || '');
+    scheduleHistSearch($('#hist-search')?.value || '', true);
   });
-  $('#hist-scope-all')?.addEventListener('click', () => { historyScope = 'all'; renderHistory($('#hist-search')?.value || ''); });
+  $('#hist-scope-all')?.addEventListener('click', () => {
+    historyScope = 'all';
+    scheduleHistSearch($('#hist-search')?.value || '', true);
+  });
   $('#hist-clear')?.addEventListener('click', async () => {
     const { host } = applyHistoryScope();
     const message = host ? `清空 ${host.label} 的命令历史?` : '清空全部命令历史?';
     if (!(await askConfirm(message, { title: '清空历史', okText: '清空' }))) return;
-    await api('history:clear', host ? { hostId: host.id } : {});
-    window.dispatchEvent(new CustomEvent('nb:history-changed'));
-    renderHistory($('#hist-search')?.value || '');
+    try {
+      await api('history:clear', host ? { hostId: host.id } : {});
+      window.dispatchEvent(new CustomEvent('nb:history-changed'));
+      await renderHistory($('#hist-search')?.value || '');
+    } catch (e) {
+      toast('清空历史失败:' + (e?.message || '未知错误'), 'error');
+    }
   });
   $('#btn-hist-close')?.addEventListener('click', () => closeModal('#modal-history'));
 }
 
 /// 重新拉取并渲染。keepScroll:保留滚动位置;行尾 ★ 一键收藏为常用命令。
 export async function renderHistory(kw, { keepScroll = false } = {}) {
+  const reqSeq = ++histReqSeq;
   const { scope, host } = applyHistoryScope();
-  const list = await api('history:list', host ? { kw, hostId: host.id } : { kw });
+  let list;
+  try {
+    list = await api('history:list', host ? { kw, hostId: host.id } : { kw });
+  } catch (e) {
+    if (reqSeq === histReqSeq) toast('加载命令历史失败:' + (e?.message || '未知错误'), 'error');
+    return;
+  }
+  if (reqSeq !== histReqSeq) return;
   const box = $('#hist-list');
   if (!box) return;
   const top = box.scrollTop;

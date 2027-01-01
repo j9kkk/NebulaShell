@@ -1462,3 +1462,31 @@ async fn rdp_input_queue_preserves_order_releases_resync_and_disconnect() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn crop_rgb24_matches_crop_rgba_and_skips_alpha() {
+    let width = 4u16;
+    let height = 3u16;
+    let stride = usize::from(width) * 4;
+    let mut data = vec![0u8; stride * usize::from(height)];
+    for y in 0..usize::from(height) {
+        for x in 0..usize::from(width) {
+            let i = y * stride + x * 4;
+            data[i] = (x * 10 + y) as u8;
+            data[i + 1] = (y * 20 + x) as u8;
+            data[i + 2] = 0xAA;
+            data[i + 3] = 0x00;
+        }
+    }
+    let rect = ironrdp_pdu::geometry::InclusiveRectangle {
+        left: 1,
+        top: 1,
+        right: 3,
+        bottom: 2,
+    };
+    let (_, _, w1, h1, rgba) = crop_rgba(&data, stride, 4, width, height, &rect).unwrap();
+    let (_, _, w2, h2, rgb) =
+        crate::rdp::crop_rgb24(&data, stride, 4, width, height, &rect).unwrap();
+    assert_eq!((w1, h1), (w2, h2));
+    assert_eq!(rgb, crate::rdp::rgba_to_rgb24(&rgba));
+}

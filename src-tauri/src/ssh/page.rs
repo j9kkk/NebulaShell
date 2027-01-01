@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 
 use crate::document_lease::{DocumentLease, LeaseError, PageLease, ViewInstanceId};
 
-use super::session::{shut_down_session, PendingConnection, Session};
+use super::session::{PendingConnection, Session};
 use super::SshService;
 
 /// 租约已换代时 AI 建连被拒的统一文案。
@@ -219,12 +219,8 @@ impl SshService {
         drop(sessions);
         drop(pending);
         if let Some(session) = session {
-            self.stop_latency_probe_for(&session_id, session.epoch);
-            if !newer {
-                crate::ai_tools::hostinfo::clear_session_cache(&session_id);
-            }
-            self.forget_sftp_for(&session_id, session.epoch).await;
-            shut_down_session(session).await;
+            self.finalize_session_teardown(&session_id, session, !newer, true)
+                .await;
         }
     }
 
@@ -266,12 +262,8 @@ impl SshService {
         drop(sessions);
         drop(pending);
         if let Some(session) = removed {
-            if !newer {
-                crate::ai_tools::hostinfo::clear_session_cache(session_id);
-            }
-            let epoch = session.epoch;
-            shut_down_session(session).await;
-            self.forget_sftp_for(session_id, epoch).await;
+            self.finalize_session_teardown(session_id, session, !newer, false)
+                .await;
         }
         epoch
     }

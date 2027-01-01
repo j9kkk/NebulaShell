@@ -68,13 +68,10 @@ mod lifecycle_tests {
         ));
         let pending_remote_forwards = crate::ssh::PendingRemoteForwards::default();
         let handler = SshHandler {
-            host_id: "host".into(),
             key: key.into(),
-            password: String::new(),
             store: ssh.store.clone(),
             remote_targets: ssh.remote_targets.clone(),
             pending_remote_forwards: pending_remote_forwards.clone(),
-            remote_pump: None,
             fp_mismatch: Default::default(),
             disconnect_signal: Default::default(),
         };
@@ -356,7 +353,6 @@ mod lifecycle_tests {
         resize_notify: Arc<tokio::sync::Notify>,
     }
 
-    #[async_trait::async_trait]
     impl super::super::connect::ShellPumpChannel for FloodShellChannel {
         async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
             if self.stop_flood.load(Ordering::Acquire) {
@@ -833,7 +829,6 @@ mod lifecycle_tests {
         // 将只读置 true 避免泵消费第一批数据时把容量释放给 blocked，而是直接因 Close 退出
         // 即使被 Close 退出，先 drop receiver 同样必须立刻报错
         struct ImmediateCloseChannel;
-        #[async_trait::async_trait]
         impl super::super::connect::ShellPumpChannel for ImmediateCloseChannel {
             async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
                 Some(russh::ChannelMsg::Close)
@@ -1077,7 +1072,6 @@ mod lifecycle_tests {
             input_notify: Arc<tokio::sync::Notify>,
         }
 
-        #[async_trait::async_trait]
         impl super::super::connect::ShellPumpChannel for TenMbFloodChannel {
             async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
                 if self.remaining_chunks == 0 {
@@ -1219,7 +1213,6 @@ mod lifecycle_tests {
             fail_write: bool,
         }
 
-        #[async_trait::async_trait]
         impl super::super::connect::ShellPumpChannel for ScriptedChannel {
             async fn wait_msg(&mut self) -> Option<russh::ChannelMsg> {
                 self.rx.recv().await
@@ -1616,5 +1609,102 @@ mod lifecycle_tests {
         }
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_ssh_port_rejects_malformed_values_instead_of_defaulting_to_22() {
+        assert_eq!(
+            crate::ssh::connect::parse_ssh_port(&json!(null), "SSH 端口").unwrap(),
+            22
+        );
+        assert_eq!(
+            crate::ssh::connect::parse_ssh_port_or(&json!(null), 5900, "目标端口").unwrap(),
+            5900
+        );
+        assert_eq!(
+            crate::ssh::connect::parse_ssh_port(&json!(2222), "SSH 端口").unwrap(),
+            2222
+        );
+        for bad in [
+            json!(22.5),
+            json!("22"),
+            json!("abc"),
+            json!(true),
+            json!(0),
+            json!(-1),
+            json!(65536),
+        ] {
+            assert!(
+                crate::ssh::connect::parse_ssh_port(&bad, "SSH 端口").is_err(),
+                "畸形端口 {bad} 必须被拒绝而非静默回落 22"
+            );
+            assert!(
+                crate::ssh::connect::parse_ssh_port_or(&bad, 5900, "目标端口").is_err(),
+                "目标流畸形端口 {bad} 必须被拒绝而非静默回落默认端口"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_target_stream_rejects_malformed_intermediate_jump_port_before_dial() {
+        let j1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let j1_port = j1_listener.local_addr().unwrap().port();
+        let j1_dialed = Arc::new(AtomicBool::new(false));
+        let j1_dialed_c = j1_dialed.clone();
+        let j1_srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = j1_listener.accept().await {
+                j1_dialed_c.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("nb-jump-port-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(crate::config::Store::load_plain(dir.clone()));
+        let j1 = store
+            .save_host(&json!({ "name": "j1", "host": "127.0.0.1", "port": j1_port }))
+            .unwrap();
+        let j2 = store
+            .save_host(&json!({ "name": "j2", "host": "127.0.0.1", "port": 22 }))
+            .unwrap();
+        let j3 = store
+            .save_host(&json!({ "name": "j3", "host": "127.0.0.1", "port": 22 }))
+            .unwrap();
+        let j1_id = j1["id"].as_str().unwrap().to_string();
+        let j2_id = j2["id"].as_str().unwrap().to_string();
+        let j3_id = j3["id"].as_str().unwrap().to_string();
+        // 三跳链中仅第三跳端口为畸形浮点 22.5：整条链必须在向第一跳拨号前就全部拒绝
+        {
+            let mut raw: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("nebulashell-config.json")).unwrap(),
+            )
+            .unwrap();
+            for h in raw["hosts"].as_array_mut().unwrap() {
+                if h["id"] == j3_id {
+                    h["port"] = json!(22.5);
+                }
+            }
+            std::fs::write(
+                dir.join("nebulashell-config.json"),
+                serde_json::to_string(&raw).unwrap(),
+            )
+            .unwrap();
+        }
+        let store = Arc::new(crate::config::Store::load_plain(dir.clone()));
+        let ssh = crate::ssh::SshService::new(store, Default::default());
+        let target = json!({
+            "host": "10.0.0.9",
+            "port": 5900,
+            "jumpIds": [j1_id, j2_id, j3_id]
+        });
+        let err = match ssh.open_target_stream(&target, 5900).await {
+            Ok(_) => panic!("三跳链中第三跳畸形端口 22.5 必须在向第一跳拨号前被拒绝"),
+            Err(e) => e,
+        };
+        assert!(err.contains("无效的跳板目标端口"), "实际错误: {err}");
+        assert!(
+            !j1_dialed.load(Ordering::SeqCst),
+            "后跳端口畸形时绝不可先向第一跳发起 TCP 拨号"
+        );
+        j1_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

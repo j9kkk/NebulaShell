@@ -1,7 +1,7 @@
 // CodeMirror 6 引擎装配:语言映射、主题/高亮、查找/缩进装饰与文本/选区门面。
 // 只依赖 state + shared 纯函数;业务流程通过 hooks 回调回上层。
 
-import { EditorState, Compartment, StateEffect, StateField } from '@codemirror/state';
+import { EditorState, Compartment } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
@@ -21,20 +21,6 @@ import { autocompletion, closeBrackets, closeBracketsKeymap, completeAnyWord, co
 import { lintGutter, setDiagnostics } from '@codemirror/lint';
 import { highlightSelectionMatches } from '@codemirror/search';
 import { tags } from '@lezer/highlight';
-import { css as cssLang } from '@codemirror/lang-css';
-import { html as htmlLang } from '@codemirror/lang-html';
-import { javascript as jsLang } from '@codemirror/lang-javascript';
-import { json as jsonLang } from '@codemirror/lang-json';
-import { markdown as markdownLang } from '@codemirror/lang-markdown';
-import { python as pythonLang } from '@codemirror/lang-python';
-import { sql as sqlLang } from '@codemirror/lang-sql';
-import { xml as xmlLang } from '@codemirror/lang-xml';
-import { yaml as yamlLang } from '@codemirror/lang-yaml';
-import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
-import { nginx } from '@codemirror/legacy-modes/mode/nginx';
-import { properties } from '@codemirror/legacy-modes/mode/properties';
-import { shell } from '@codemirror/legacy-modes/mode/shell';
-import { toml } from '@codemirror/legacy-modes/mode/toml';
 
 import { $ } from '../core.js';
 import { ed } from './state.js';
@@ -53,25 +39,63 @@ const editableSlot = new Compartment();
 let state = null; // 无视图时是文档真相;有视图时跟随 view.state
 let view = null;
 let suppress = 0; // 换文件/重载时自己触发的 update 不要让脏态/校验再跑一遍
+let langSeq = 0; // 异步语言分包加载代次，防慢 chunk 晚到覆盖新切换的语言或新打开的文件
 let hooks = { onDocChanged: () => {}, onCursorChange: () => {} };
 
-function languageExtension(lang) {
-  switch (lang) {
-    case 'yaml': return yamlLang();
-    case 'json': return jsonLang();
-    case 'javascript': return jsLang();
-    case 'python': return pythonLang();
-    case 'xml': return xmlLang();
-    case 'html': return htmlLang();
-    case 'css': return cssLang();
-    case 'sql': return sqlLang();
-    case 'markdown': return markdownLang();
-    case 'shell': return StreamLanguage.define(shell);
-    case 'nginx': return StreamLanguage.define(nginx);
-    case 'ini': return StreamLanguage.define(properties);
-    case 'toml': return StreamLanguage.define(toml);
-    case 'dockerfile': return StreamLanguage.define(dockerFile);
-    default: return [];
+/// 14 种远程编辑器语言按需动态导入，配合 esbuild `format: 'esm', splitting: true` 拆离首屏主包。
+const LANGUAGE_LOADERS = {
+  yaml: async () => (await import('@codemirror/lang-yaml')).yaml(),
+  json: async () => (await import('@codemirror/lang-json')).json(),
+  javascript: async () => (await import('@codemirror/lang-javascript')).javascript(),
+  python: async () => (await import('@codemirror/lang-python')).python(),
+  xml: async () => (await import('@codemirror/lang-xml')).xml(),
+  html: async () => (await import('@codemirror/lang-html')).html(),
+  css: async () => (await import('@codemirror/lang-css')).css(),
+  sql: async () => (await import('@codemirror/lang-sql')).sql(),
+  markdown: async () => (await import('@codemirror/lang-markdown')).markdown(),
+  shell: async () => StreamLanguage.define((await import('@codemirror/legacy-modes/mode/shell')).shell),
+  nginx: async () => StreamLanguage.define((await import('@codemirror/legacy-modes/mode/nginx')).nginx),
+  ini: async () => StreamLanguage.define((await import('@codemirror/legacy-modes/mode/properties')).properties),
+  toml: async () => StreamLanguage.define((await import('@codemirror/legacy-modes/mode/toml')).toml),
+  dockerfile: async () => StreamLanguage.define((await import('@codemirror/legacy-modes/mode/dockerfile')).dockerFile),
+};
+
+const loadedLanguages = new Map();
+const inflightLanguages = new Map();
+
+function cachedLanguageExtension(lang) {
+  return loadedLanguages.get(lang) || [];
+}
+
+/// 按语言名懒加载并缓存对应 CodeMirror 语言扩展；失败不缓存以允许后续重试。
+export function loadLanguageExtension(lang) {
+  if (!lang || !Object.prototype.hasOwnProperty.call(LANGUAGE_LOADERS, lang)) {
+    return Promise.resolve([]);
+  }
+  if (loadedLanguages.has(lang)) {
+    return Promise.resolve(loadedLanguages.get(lang));
+  }
+  if (inflightLanguages.has(lang)) {
+    return inflightLanguages.get(lang);
+  }
+  const promise = Promise.resolve()
+    .then(() => LANGUAGE_LOADERS[lang]())
+    .then((ext) => {
+      loadedLanguages.set(lang, ext);
+      return ext;
+    })
+    .finally(() => {
+      inflightLanguages.delete(lang);
+    });
+  inflightLanguages.set(lang, promise);
+  return promise;
+}
+
+function applyLanguageExtension(ext) {
+  if (view) {
+    view.dispatch({ effects: langSlot.reconfigure(ext) });
+  } else if (state) {
+    state = state.update({ effects: langSlot.reconfigure(ext) }).state;
   }
 }
 
@@ -194,9 +218,9 @@ const scalarClasses = ViewPlugin.fromClass(
       return ed.lang === 'yaml' ? classifyScalars(v) : Decoration.none;
     }
     update(u) {
-      // 语言切换靠 reconfigure 事务触发,不带 docChanged/viewportChanged;
-      // 必须比对 ed.lang,否则 plaintext→yaml 标量不着色、yaml→plaintext 残留
-      if (u.docChanged || u.viewportChanged || ed.lang !== this.lang) {
+      // 语言切换或懒加载语言包完成靠 reconfigure 事务触发,不带 docChanged/viewportChanged;
+      // 必须同时比对 ed.lang 与语法树引用,否则懒加载 YAML 后或切语言后标量高亮不会刷新
+      if (u.docChanged || u.viewportChanged || ed.lang !== this.lang || syntaxTree(u.state) !== syntaxTree(u.startState)) {
         this.lang = ed.lang;
         this.decorations = this.build(u.view);
       }
@@ -301,6 +325,7 @@ export function replaceAllText(next) {
 
 /// 换文件:重建状态以清空撤销栈(否则 Cmd/Ctrl+Z 会退回到上一个文件的内容)。
 export function loadDocument(next) {
+  const seq = ++langSeq;
   if (canRender) {
     suppress++;
     try {
@@ -308,6 +333,15 @@ export function loadDocument(next) {
       if (view) view.setState(state);
     } finally {
       suppress--;
+    }
+    const targetLang = ed.lang;
+    if (targetLang && Object.prototype.hasOwnProperty.call(LANGUAGE_LOADERS, targetLang) && !loadedLanguages.has(targetLang)) {
+      loadLanguageExtension(targetLang)
+        .then((ext) => {
+          if (seq !== langSeq || ed.lang !== targetLang) return;
+          applyLanguageExtension(ext);
+        })
+        .catch(() => {});
     }
     return;
   }
@@ -331,7 +365,25 @@ export function setEditable(on) {
 }
 
 export function setLanguage(lang) {
-  if (view) view.dispatch({ effects: langSlot.reconfigure(languageExtension(lang)) });
+  const seq = ++langSeq;
+  if (!lang || !Object.prototype.hasOwnProperty.call(LANGUAGE_LOADERS, lang)) {
+    applyLanguageExtension([]);
+    return Promise.resolve([]);
+  }
+  if (loadedLanguages.has(lang)) {
+    const ext = loadedLanguages.get(lang);
+    applyLanguageExtension(ext);
+    return Promise.resolve(ext);
+  }
+  // 切换至未缓存语言时先清掉旧语言高亮，待新分包加载完成且代次未过期再应用
+  applyLanguageExtension([]);
+  return loadLanguageExtension(lang)
+    .then((ext) => {
+      if (seq !== langSeq) return null;
+      applyLanguageExtension(ext);
+      return ext;
+    })
+    .catch(() => null);
 }
 
 export function showDiagnostics(list) {
@@ -378,7 +430,7 @@ export function baseExtensions() {
     syntaxHighlighting(nebulaHighlight),
     nebulaTheme,
     EditorState.tabSize.of(2),
-    langSlot.of(languageExtension(ed.lang)),
+    langSlot.of(cachedLanguageExtension(ed.lang)),
     editableSlot.of(EditorView.editable.of(false)),
     keymap.of([...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
     EditorView.contentAttributes.of({ 'aria-label': '远端文件内容', spellcheck: 'false', autocapitalize: 'off' }),
@@ -400,6 +452,7 @@ function onViewUpdate(update) {
 }
 
 export function mountEditor(host, nextHooks = {}) {
+  langSeq += 1;
   hooks = { onDocChanged: () => {}, onCursorChange: () => {}, ...nextHooks };
   state = buildState('');
   view = new EditorView({ state, parent: host });

@@ -158,8 +158,7 @@ fn threads_save_redacts_secrets_on_disk() {
         "ai:threadsSave",
         json!({ "thread": thread("t1", "口令") }),
     );
-    // 队列是去抖落盘的：这里直接触发一次同步刷盘，断言真正写进磁盘的内容。
-    state.ai_threads.flush_now();
+    // ai:threadsSave 事务式同步落盘，直接断言磁盘文件内容。
     let path = state.ai_threads.path();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(!raw.contains("hunter2"), "明文口令不得落盘: {raw}");
@@ -325,7 +324,7 @@ fn threads_ipc_reports_degraded_and_blocks_writes_when_file_corrupt() {
     let clear_res = invoke(&state, "ai:threadsClear", json!({ "mode": "all" }));
     assert_eq!(clear_res["ok"], json!(false), "保护态下清理必须被拒绝");
 
-    state.ai_threads.flush_now();
+    assert!(state.ai_threads.save_blocking().is_err());
     assert_eq!(
         std::fs::read(&threads_file).unwrap(),
         corrupt_bytes,

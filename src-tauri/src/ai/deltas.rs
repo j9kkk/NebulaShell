@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 
 /// 一帧 SSE 事件的解析结果
 pub(super) enum FrameOutcome {
-    /// 普通增量,继续读流
-    Continue,
+    /// 普通增量,继续读流；`emitted` 标明本帧是否真实向前端发射过事件（静默帧不得重置心跳节流计时）
+    Continue { emitted: bool },
     /// 收到流结束标记(Anthropic 的 message_stop),不代表内容正常完成
     Done,
 }
@@ -26,6 +26,7 @@ pub(super) fn emit_deltas<
     evt: &Value,
 ) -> Result<FrameOutcome, String> {
     if protocol == "anthropic" {
+        let mut emitted = false;
         match evt["type"].as_str().unwrap_or("") {
             "content_block_delta" => {
                 if let Some(text) = evt["delta"]["text"].as_str() {
@@ -34,6 +35,7 @@ pub(super) fn emit_deltas<
                         "ai:delta",
                         json!({ "requestId": request_id, "text": text }),
                     );
+                    emitted = true;
                 } else if let Some(text) = evt["delta"]["thinking"].as_str() {
                     if !text.is_empty() {
                         emit_evt(
@@ -41,10 +43,12 @@ pub(super) fn emit_deltas<
                             "ai:thinking",
                             json!({ "requestId": request_id, "text": text }),
                         );
+                        emitted = true;
                     }
                 } else {
                     // 工具参数(input_json_delta)、签名等分片:不是正文,但流仍活跃。
                     emit_evt(app, "ai:progress", json!({ "requestId": request_id }));
+                    emitted = true;
                 }
             }
             "message_stop" => return Ok(FrameOutcome::Done),
@@ -54,9 +58,12 @@ pub(super) fn emit_deltas<
                     error_excerpt(&evt.to_string(), 300)
                 ));
             }
-            _ => emit_evt(app, "ai:progress", json!({ "requestId": request_id })),
+            _ => {
+                emit_evt(app, "ai:progress", json!({ "requestId": request_id }));
+                emitted = true;
+            }
         }
-        return Ok(FrameOutcome::Continue);
+        return Ok(FrameOutcome::Continue { emitted });
     }
     if !evt["error"].is_null() {
         return Err(format!(
@@ -70,12 +77,14 @@ pub(super) fn emit_deltas<
         .or_else(|| delta["text"].as_str())
         .or_else(|| evt["choices"][0]["message"]["content"].as_str())
         .unwrap_or("");
+    let mut emitted = false;
     if !text.is_empty() {
         emit_evt(
             app,
             "ai:delta",
             json!({ "requestId": request_id, "text": text }),
         );
+        emitted = true;
     } else if let Some(think) = delta["reasoning_content"]
         .as_str()
         .filter(|t| !t.is_empty())
@@ -86,6 +95,7 @@ pub(super) fn emit_deltas<
             "ai:thinking",
             json!({ "requestId": request_id, "text": think }),
         );
+        emitted = true;
     } else if !delta["role"].is_null()
         || !delta["tool_calls"].is_null()
         || !evt["choices"][0]["finish_reason"].is_null()
@@ -93,6 +103,7 @@ pub(super) fn emit_deltas<
     {
         // role 帧、收尾帧证明流仍活着,但不能作为正文转发。
         emit_evt(app, "ai:progress", json!({ "requestId": request_id }));
+        emitted = true;
     }
-    Ok(FrameOutcome::Continue)
+    Ok(FrameOutcome::Continue { emitted })
 }

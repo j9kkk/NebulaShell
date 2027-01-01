@@ -2777,3 +2777,51 @@ async fn hardlink_publish_with_temp_remove_failure_retains_ledger_reclaimable_wi
         ));
     }
 }
+
+#[tokio::test]
+async fn alloc_part_in_root_dir_avoids_double_slash() {
+    let h = RelayHarness::start("alloc-part-root", 16).await;
+    let sftp = h.ssh.open_sftp("dst-s").await.unwrap();
+    let part = super::alloc_part(&sftp, "/", "rootfile.bin", "task-12345678")
+        .await
+        .expect("root alloc_part should succeed");
+    assert!(
+        part.starts_with("/.rootfile.bin.nbpart-"),
+        "根目录临时文件路径不得包含双斜杠: {part}"
+    );
+    assert!(!part.starts_with("//"), "不得出现双斜杠: {part}");
+}
+
+#[tokio::test]
+async fn stream_pipe_wakes_immediately_on_cancel_during_stalled_read() {
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct StalledReader;
+    impl AsyncRead for StalledReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    let task = Arc::new(Task::for_test("cancel-stalled-read"));
+    let task_cancel = task.clone();
+    let cancel_driver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        task_cancel.request_cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(1),
+        super::engine::stream_pipe(StalledReader, Vec::<u8>::new(), Some(1024), &task),
+    )
+    .await
+    .expect("stream_pipe 必须在阻塞读期间立即响应取消");
+    cancel_driver.await.unwrap();
+    assert_eq!(res, Err(super::engine::StreamError::Cancelled));
+    assert!(started.elapsed() < Duration::from_millis(300));
+}

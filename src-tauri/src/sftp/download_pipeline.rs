@@ -71,11 +71,22 @@ pub(crate) struct PeriodicCheckpointCtx {
 
 #[derive(Debug)]
 pub(crate) enum PipelineError {
-    Cancelled { committed: u64 },
-    Recoverable { message: String, committed: u64 },
+    Cancelled {
+        committed: u64,
+    },
+    Recoverable {
+        message: String,
+        committed: u64,
+    },
     /// 本地磁盘写入/刷盘/落盘错误：绝不可用已推进的内存尾窗保存新断点。
-    LocalDisk { message: String, committed: u64 },
-    Fatal { message: String, committed: u64 },
+    LocalDisk {
+        message: String,
+        committed: u64,
+    },
+    Fatal {
+        message: String,
+        committed: u64,
+    },
 }
 
 struct HandleGuard<'a> {
@@ -85,7 +96,10 @@ struct HandleGuard<'a> {
 
 impl<'a> HandleGuard<'a> {
     fn new(sftp: &'a russh_sftp::client::SftpSession, handle: String) -> Self {
-        Self { sftp, handle: Some(handle) }
+        Self {
+            sftp,
+            handle: Some(handle),
+        }
     }
     fn as_str(&self) -> &str {
         self.handle.as_deref().unwrap_or("")
@@ -114,7 +128,11 @@ struct InFlight {
 }
 
 pub(crate) fn calc_pct(bytes: u64, total: u64) -> i64 {
-    if total > 0 { (bytes.min(total) * 100 / total) as i64 } else { -1 }
+    if total > 0 {
+        (bytes.min(total) * 100 / total) as i64
+    } else {
+        -1
+    }
 }
 
 pub(crate) fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
@@ -140,7 +158,9 @@ where
     F: FnMut(PipelineEvent),
 {
     if is_cancelled(cancel) {
-        return Err(PipelineError::Cancelled { committed: start_offset });
+        return Err(PipelineError::Cancelled {
+            committed: start_offset,
+        });
     }
     let open_started = Instant::now();
     let handle_str = sftp
@@ -202,9 +222,7 @@ where
                 let fits_budget = reserved_entries < max_reorder_entries
                     && reserved_bytes.saturating_add(first_len as usize) <= max_reorder_bytes;
                 if is_blocking_gap || fits_budget {
-                    retry_queue
-                        .pop_first()
-                        .map(|(off, len)| (off, len, false))
+                    retry_queue.pop_first().map(|(off, len)| (off, len, false))
                 } else {
                     None
                 }
@@ -236,7 +254,9 @@ where
                 }
             };
 
-            let Some((off, len, is_probe)) = next_req else { break };
+            let Some((off, len, is_probe)) = next_req else {
+                break;
+            };
             let pending = sftp
                 .read_nowait(handle.as_str(), off, len)
                 .map_err(|e| classify_pipeline_err(e.to_string(), committed))?;
@@ -250,8 +270,16 @@ where
             });
         }
 
-        let Some(front) = in_flight.pop_front() else { break };
-        let InFlight { offset, requested, is_growth_probe, issued_at, pending } = front;
+        let Some(front) = in_flight.pop_front() else {
+            break;
+        };
+        let InFlight {
+            offset,
+            requested,
+            is_growth_probe,
+            issued_at,
+            pending,
+        } = front;
         in_flight_bytes = in_flight_bytes.saturating_sub(requested as usize);
 
         let recv_fut = pending.recv(timeout_secs);
@@ -376,10 +404,13 @@ where
                             });
                         }
                     }
-                    local.write_all(&buf).await.map_err(|e| PipelineError::LocalDisk {
-                        message: e.to_string(),
-                        committed: last_cp_bytes,
-                    })?;
+                    local
+                        .write_all(&buf)
+                        .await
+                        .map_err(|e| PipelineError::LocalDisk {
+                            message: e.to_string(),
+                            committed: last_cp_bytes,
+                        })?;
                     if let Some(t) = tail.as_deref_mut() {
                         t.push(&buf);
                     }
@@ -405,10 +436,13 @@ where
                                 message: format!("刷新本地临时文件失败: {e}"),
                                 committed: last_cp_bytes,
                             })?;
-                            local.sync_data().await.map_err(|e| PipelineError::LocalDisk {
-                                message: format!("同步本地临时文件落盘失败: {e}"),
-                                committed: last_cp_bytes,
-                            })?;
+                            local
+                                .sync_data()
+                                .await
+                                .map_err(|e| PipelineError::LocalDisk {
+                                    message: format!("同步本地临时文件落盘失败: {e}"),
+                                    committed: last_cp_bytes,
+                                })?;
                             let (sha, tlen) = t.digest();
                             let saved = ctx
                                 .store
@@ -427,7 +461,9 @@ where
                                 })
                                 .await;
                             if let Ok(outcome) = saved {
-                                if let super::resume::PersistOutcome::CommittedDirSyncFailed(w) = outcome {
+                                if let super::resume::PersistOutcome::CommittedDirSyncFailed(w) =
+                                    outcome
+                                {
                                     eprintln!("[sftp:resume] {w}");
                                 }
                                 last_cp_bytes = committed;
@@ -491,7 +527,8 @@ pub(crate) fn classify_error_code(msg: &str) -> &'static str {
         "permission_denied"
     } else if lower.contains("no such file") || msg.contains("不存在") {
         "not_found"
-    } else if lower.contains("no space") || lower.contains("enospc") || msg.contains("磁盘空间") {
+    } else if lower.contains("no space") || lower.contains("enospc") || msg.contains("磁盘空间")
+    {
         "disk_full"
     } else if msg.contains("长度在传输中发生变化") || msg.contains("提前 EOF") {
         "remote_changed"

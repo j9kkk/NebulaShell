@@ -126,10 +126,7 @@ pub const WIN_PORTS_PS_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'
 
 /// 将原始 PowerShell 脚本编码为 UTF-16LE + Base64 的 `-EncodedCommand` 命令行（免疫 cmd.exe/PowerShell/MSYS 展开）。
 pub(crate) fn encode_powershell_command(script: &str) -> String {
-    let utf16le: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16le);
     format!("powershell -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
 }
@@ -171,7 +168,9 @@ struct MergedPort {
 fn dedup_and_merge(raw_rows: Vec<RawPortRow>) -> Vec<MergedPort> {
     let mut exact: BTreeMap<(String, String, u16, Option<String>), BTreeSet<u32>> = BTreeMap::new();
     for r in raw_rows {
-        let entry = exact.entry((r.proto, r.addr, r.port, r.process)).or_default();
+        let entry = exact
+            .entry((r.proto, r.addr, r.port, r.process))
+            .or_default();
         if let Some(pid) = r.pid {
             entry.insert(pid);
         }
@@ -193,15 +192,17 @@ fn dedup_and_merge(raw_rows: Vec<RawPortRow>) -> Vec<MergedPort> {
             ("127.0.0.1", "::1", "127.0.0.1 / ::1"),
         ];
         for &(v4, v6, label) in pairs {
-            let i4 = entries
-                .iter()
-                .position(|(p, a, _)| p == &base && a == v4);
+            let i4 = entries.iter().position(|(p, a, _)| p == &base && a == v4);
             let v6_proto = format!("{base}6");
             let i6 = entries
                 .iter()
                 .position(|(p, a, _)| p == &v6_proto && a == v6);
             if let (Some(idx4), Some(idx6)) = (i4, i6) {
-                let (hi, lo) = if idx4 > idx6 { (idx4, idx6) } else { (idx6, idx4) };
+                let (hi, lo) = if idx4 > idx6 {
+                    (idx4, idx6)
+                } else {
+                    (idx6, idx4)
+                };
                 let (_, _, p_hi) = entries.remove(hi);
                 let (_, _, mut p_lo) = entries.remove(lo);
                 p_lo.extend(p_hi);
@@ -239,7 +240,7 @@ fn dedup_and_merge(raw_rows: Vec<RawPortRow>) -> Vec<MergedPort> {
     merged
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_listening_ports(text: &str) -> Value {
     parse_listening_ports_with_truncation(text, false)
 }

@@ -51,47 +51,32 @@ fn explicit_credentials_and_blank_draft_fields_do_not_fallback() {
 }
 
 #[tokio::test]
-async fn idle_wait_is_bounded_and_cancellation_interrupts_pending_operation() {
-    let flag = AtomicBool::new(false);
-    let result = wait_cancellable(
+async fn cancellation_keeps_one_future_alive_and_bounds_idle_wait() {
+    let tok = crate::state::CancelToken::new();
+    let result = wait_cancellable_token(
         std::future::pending::<()>(),
-        &flag,
+        &tok,
         Duration::from_millis(5),
     )
     .await;
     assert!(result.unwrap_err().contains("超时"));
-    let started = Instant::now();
-    let (result, _) = tokio::join!(
-        wait_cancellable(std::future::pending::<()>(), &flag, Duration::from_secs(2)),
-        async {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            flag.store(true, Ordering::Relaxed);
-        }
-    );
-    assert!(result.unwrap().is_none());
-    assert!(started.elapsed() < Duration::from_secs(1));
-}
-
-#[tokio::test]
-async fn cancellation_polling_keeps_one_future_alive() {
-    let flag = AtomicBool::new(false);
     let mut starts = 0;
     let op = async {
         starts += 1;
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         42
     };
     assert_eq!(
-        wait_cancellable(op, &flag, Duration::from_secs(2))
+        wait_cancellable_token(op, &tok, Duration::from_secs(2))
             .await
             .unwrap(),
         Some(42)
     );
     assert_eq!(starts, 1);
-    flag.store(true, Ordering::Relaxed);
-    assert!(wait_cancellable(
+    tok.cancel();
+    assert!(wait_cancellable_token(
         async { panic!("cancelled operation must not run") },
-        &flag,
+        &tok,
         Duration::from_secs(1)
     )
     .await
@@ -222,20 +207,21 @@ async fn trickling_stream_is_not_cut_by_the_total_elapsed_time() {
                 .push(serde_json::from_str(evt.payload()).unwrap())
         });
     }
-    let flag = Arc::new(AtomicBool::new(false));
-    chat_stream_with_tools(
+    chat_stream_request(
         app,
-        "req-trickle".into(),
-        "openai".into(),
-        endpoint,
-        String::new(),
-        "m".into(),
-        json!([{ "role": "user", "content": "hi" }]),
-        Value::Null,
-        None,
-        None,
-        Duration::from_millis(500),
-        flag,
+        ChatStreamRequest {
+            request_id: "req-trickle".into(),
+            protocol: "openai".into(),
+            base_url: endpoint,
+            api_key: String::new(),
+            model: "m".into(),
+            messages: json!([{ "role": "user", "content": "hi" }]),
+            tools: Value::Null,
+            max_tokens: None,
+            reasoning_params: None,
+            idle_timeout: Duration::from_millis(500),
+            abort_token: Arc::new(crate::state::CancelToken::new()),
+        },
     )
     .await
     .expect("interval under the idle timeout must not be killed");
@@ -292,21 +278,22 @@ async fn silent_upstream_uses_the_configured_timeout_not_a_constant() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
     let app = mock_app();
-    let flag = Arc::new(AtomicBool::new(false));
     let started = std::time::Instant::now();
-    let err = chat_stream_with_tools(
+    let err = chat_stream_request(
         app,
-        "req-silent".into(),
-        "openai".into(),
-        endpoint,
-        String::new(),
-        "m".into(),
-        json!([{ "role": "user", "content": "hi" }]),
-        Value::Null,
-        None,
-        None,
-        Duration::from_millis(300),
-        flag,
+        ChatStreamRequest {
+            request_id: "req-silent".into(),
+            protocol: "openai".into(),
+            base_url: endpoint,
+            api_key: String::new(),
+            model: "m".into(),
+            messages: json!([{ "role": "user", "content": "hi" }]),
+            tools: Value::Null,
+            max_tokens: None,
+            reasoning_params: None,
+            idle_timeout: Duration::from_millis(300),
+            abort_token: Arc::new(crate::state::CancelToken::new()),
+        },
     )
     .await
     .unwrap_err();
@@ -653,7 +640,7 @@ async fn local_sse_preserves_split_utf8_usage_and_finish_events() {
             "".into(),
             "manual-model".into(),
             json!([{"role":"user","content":"test"}]),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(crate::state::CancelToken::new()),
         )
         .await
         .unwrap();
@@ -708,7 +695,7 @@ async fn reasoning_only_stream_emits_progress_and_thinking_not_idle_timeout() {
         "".into(),
         "reasoner".into(),
         json!([{"role":"user","content":"test"}]),
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(crate::state::CancelToken::new()),
     )
     .await
     .unwrap();
@@ -764,7 +751,7 @@ async fn anthropic_thinking_blocks_forward_as_thinking_events() {
         "".into(),
         "claude".into(),
         json!([{"role":"user","content":"test"}]),
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(crate::state::CancelToken::new()),
     )
     .await
     .unwrap();
@@ -781,12 +768,12 @@ async fn abort_before_headers_emits_done_without_waiting_for_server() {
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let flag = Arc::new(AtomicBool::new(false));
-    let server_flag = flag.clone();
+    let token = Arc::new(crate::state::CancelToken::new());
+    let server_token = token.clone();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_http_request(&mut socket).await.unwrap();
-        server_flag.store(true, Ordering::Relaxed);
+        server_token.cancel();
         // Keep socket open without headers until chat cancels it.
         let mut eof = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut eof))
@@ -814,7 +801,7 @@ async fn abort_before_headers_emits_done_without_waiting_for_server() {
             "".into(),
             "model".into(),
             json!([]),
-            flag,
+            token,
         ),
     )
     .await

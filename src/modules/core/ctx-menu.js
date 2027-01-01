@@ -237,7 +237,7 @@ export function bindMenuKeyboard(menu, close, back = null) {
 }
 
 /// restore === false:关闭但不挪焦点(按在菜单外、或开新菜单前先关旧的)。
-export function closeCtxMenu(restore = true, immediate = false) {
+export function closeCtxMenu(restore = true, immediate = false, meta = null) {
   const m = $('#ctx-menu');
   const inSub = !!$('#ctx-sub')?.contains?.(document.activeElement);
   closeCtxSubmenu(false, immediate);
@@ -257,7 +257,7 @@ export function closeCtxMenu(restore = true, immediate = false) {
   // 不管怎么关(选中项、点外、Esc)都要走到这里。
   const onClose = m._onClose;
   m._onClose = null;
-  if (onClose) { try { onClose(); } catch { /* 复位失败不影响菜单关闭 */ } }
+  if (onClose) { try { onClose(meta || { selected: false }); } catch { /* 复位失败不影响菜单关闭 */ } }
   if (restore && focused && m._returnFocus?.isConnected) m._returnFocus.focus();
   if (immediate) { cancelExitTransition(m); m._closing = false; m.classList.add('hidden'); return; }
   m._closing = true;
@@ -503,7 +503,7 @@ function bindMenuRow(btn, it, menu) {
   }
   btn.addEventListener('click', () => {
     if (isMenuItemDisabled(btn)) return;
-    closeCtxMenu();
+    closeCtxMenu(true, false, { selected: true });
     Promise.resolve().then(() => it.run?.()).catch((error) => toast(error.message || '操作失败', 'error'));
   });
   // 二级菜单的方向键 / Esc / ← 与首字母跳转不再逐行挂 keydown:bindMenuKeyboard 在

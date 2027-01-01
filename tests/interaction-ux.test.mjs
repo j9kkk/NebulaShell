@@ -2298,3 +2298,55 @@ test('UX #5 #ctx-menu: 指针悬停 0ms 瞬移、禁项/分隔线隐藏滑块、
   await new Promise((r) => setImmediate(r));
   assert.equal(subRan, 'split-v', '指针悬停在子菜单项上按 Enter 应执行该子菜单项');
 });
+
+test('F-005 Sol Major: 真实 ctx-menu 点击菜单项传 onClose({selected:true}) 并运行 run，按 Escape 传 onClose({selected:false})', async () => {
+  const h = await setup();
+  const events = [];
+  h.core.showCtxMenu(10, 10, [
+    { label: '目标主机 A', run() { events.push('run:A'); } },
+    { label: '目标主机 B', run() { events.push('run:B'); } },
+  ], {
+    onClose: (info) => { events.push(`close:${Boolean(info?.selected)}`); },
+  });
+  const rows = [...h.ctx.querySelectorAll('.menu-items-host .ctx-item')];
+  assert.equal(rows.length, 2);
+  rows[0].dispatchEvent(new DomEvent('click', { bubbles: true, cancelable: true }));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(events, ['close:true', 'run:A'], '真实点击菜单项应先以 selected:true 触发 onClose，再执行微任务 run');
+
+  events.length = 0;
+  h.core.showCtxMenu(10, 10, [
+    { label: '目标主机 A', run() { events.push('run:A'); } },
+  ], {
+    onClose: (info) => { events.push(`close:${Boolean(info?.selected)}`); },
+  });
+  h.document.dispatchEvent(new DomEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(events, ['close:false'], '按 Escape 关闭菜单应以 selected:false 触发 onClose 且不执行项动作');
+});
+
+test('Carbon Major #2: askConfirm 支持 AbortSignal（打开中即时关闭，排队中取消则出队时不弹窗）', async () => {
+  const { core, confirm, cancelConfirm, app } = await setup();
+
+  // 1) 弹窗已打开时触发 abort -> 立即关闭 #modal-confirm 并以 false 结算，释放 #app.inert
+  const ac1 = new AbortController();
+  const p1 = core.askConfirm('继续执行？', { danger: false, signal: ac1.signal });
+  await flush();
+  assert.equal(confirm.classList.contains('hidden'), false);
+  ac1.abort();
+  assert.equal(await p1, false, 'abort 必须立即以 false 结算 askConfirm');
+  assert.equal(confirm.classList.contains('hidden'), true, 'abort 必须立即关闭 #modal-confirm');
+  assert.equal(app.inert, false, 'abort 关闭弹窗后 #app 不得残留 inert');
+
+  // 2) 排队中的第二个 askConfirm 在等待期间已 abort -> 前一个关闭后绝不弹出孤儿弹窗
+  const first = core.askConfirm('First');
+  const ac2 = new AbortController();
+  const second = core.askConfirm('Second (aborted in queue)', { danger: false, signal: ac2.signal });
+  await flush();
+  ac2.abort();
+  cancelConfirm.click();
+  assert.equal(await first, false);
+  assert.equal(await second, false, '排队期间已中止的确认框必须直接返回 false');
+  await flush();
+  assert.equal(confirm.classList.contains('hidden'), true, '已中止的排队确认框绝不可在清空后弹出');
+});

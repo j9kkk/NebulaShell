@@ -39,7 +39,7 @@ pub use cert::{
     TofuVerdict,
 };
 pub use frame_out::{
-    crop_rgba, encode_full_frame, extract_dirty_rect_rgb24, extract_dirty_rect_rgba,
+    crop_rgb24, crop_rgba, encode_full_frame, extract_dirty_rect_rgb24, extract_dirty_rect_rgba,
     frame_interval_for, union_rect, PointerMode,
 };
 pub(crate) use frame_out::{poll_interval, FrameOut, PointerState, CLIPBOARD_TICK};

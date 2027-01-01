@@ -83,14 +83,24 @@ pub(crate) struct ConnectionLifecycle {
 impl ConnectionLifecycle {
     pub(crate) fn begin(&self) -> Arc<CancelToken> {
         let token = Arc::new(CancelToken::new());
-        if let Some(previous) = self.current.lock().unwrap().replace(token.clone()) {
+        if let Some(previous) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(token.clone())
+        {
             previous.cancel();
         }
         token
     }
 
     pub(crate) fn cancel(&self) {
-        if let Some(token) = self.current.lock().unwrap().as_ref() {
+        if let Some(token) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             token.cancel();
         }
     }
@@ -155,7 +165,7 @@ impl RequestRegistration {
     ) -> Result<Self, String> {
         let flag = Arc::new(AtomicBool::new(false));
         {
-            let mut requests = registry.lock().unwrap();
+            let mut requests = registry.lock().unwrap_or_else(|e| e.into_inner());
             if requests.contains_key(&id) {
                 return Err(duplicate_error.to_string());
             }
@@ -168,7 +178,7 @@ impl RequestRegistration {
 impl Drop for RequestRegistration {
     fn drop(&mut self) {
         self.flag.store(true, Ordering::Release);
-        let mut requests = self.registry.lock().unwrap();
+        let mut requests = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if requests
             .get(&self.id)
             .is_some_and(|flag| Arc::ptr_eq(flag, &self.flag))
@@ -268,7 +278,7 @@ pub fn record_session_log<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &st
     // 防止已取到旧 entry 但尚未置位 content_enqueued 时重连接管把它当空录制替换拆文件；
     // 事件发射严格留在锁外，避免同步监听器重入死锁。
     let outcome = {
-        let logs = state.logs.lock().unwrap();
+        let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = logs.get(sid) else {
             return;
         };
@@ -324,7 +334,12 @@ pub fn record_session_resize<R: tauri::Runtime>(
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    let entry = state
+        .logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sid)
+        .cloned();
     if let Some(entry) = entry {
         entry.record_resize(cols, rows);
     }
@@ -336,11 +351,16 @@ pub fn record_session_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sid: &
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    let entry = state
+        .logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sid)
+        .cloned();
     let Some(entry) = entry else { return };
     if let Err(crate::session_log::RecordError::Fatal(message)) = entry.event_marker(text) {
         let current = {
-            let logs = state.logs.lock().unwrap();
+            let logs = state.logs.lock().unwrap_or_else(|e| e.into_inner());
             logs.get(sid)
                 .filter(|current| Arc::ptr_eq(current, &entry))
                 .map(|current| {
@@ -374,7 +394,12 @@ pub fn record_session_connected<R: tauri::Runtime>(
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let entry = state.logs.lock().unwrap().get(sid).cloned();
+    let entry = state
+        .logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sid)
+        .cloned();
     let Some(entry) = entry else { return };
     let reconnected = entry.mark_connected();
     if reconnected {
@@ -422,7 +447,7 @@ pub struct AppState {
     /// 会话的主机元信息(文件头/文件名/手动开始时使用),连接时写入
     pub log_hosts: Mutex<HashMap<String, HostMeta>>,
     pub ai_aborts: CancelRegistry,
-    pub batch_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    pub batch_aborts: CancelRegistry,
     pub test_results: Arc<Mutex<HashMap<String, String>>>,
     pub test_mode: bool,
     /// AI 会话历史(独立 ai-threads.json,与主配置分开落盘)
@@ -468,7 +493,10 @@ impl AppState {
         type Lifecycles = Mutex<HashMap<(usize, String), std::sync::Weak<ConnectionLifecycle>>>;
         static LIFECYCLES: std::sync::OnceLock<Lifecycles> = std::sync::OnceLock::new();
         let key = (Arc::as_ptr(&self.ssh) as usize, sid.to_string());
-        let mut lifecycles = LIFECYCLES.get_or_init(Mutex::default).lock().unwrap();
+        let mut lifecycles = LIFECYCLES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         lifecycles.retain(|_, lifecycle| lifecycle.strong_count() > 0);
         if let Some(lifecycle) = lifecycles.get(&key).and_then(std::sync::Weak::upgrade) {
             return lifecycle;
@@ -515,9 +543,16 @@ async fn finish_document_reclaim<R: tauri::Runtime + 'static>(
         state.ssh.cleanup_revoked(conn).await;
         // 同 SID 的新代(新会话或新在途建连)已存在时不碰全局元数据,避免误伤。
         if !state.ssh.has_live_or_pending(&sid).await {
-            state.log_hosts.lock().unwrap().remove(&sid);
+            state
+                .log_hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sid);
             state.stop_monitor(&sid);
-            state.forwards.stop_by_session(app, state.ssh.clone(), &sid);
+            state
+                .forwards
+                .stop_by_session_async(app, state.ssh.clone(), &sid)
+                .await;
         }
     }
 }

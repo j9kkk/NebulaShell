@@ -45,13 +45,19 @@ pub(crate) fn record_stop_intent(task_id: &str, keep_part: bool) {
     if !keep_part {
         reg.intents.insert(task_id.to_string(), StopIntent::Cancel);
     } else {
-        reg.intents.entry(task_id.to_string()).or_insert(StopIntent::Pause);
+        reg.intents
+            .entry(task_id.to_string())
+            .or_insert(StopIntent::Pause);
     }
 }
 
 #[cfg(test)]
 pub(crate) fn stop_intents_len_for_test() -> usize {
-    stop_registry().lock().unwrap_or_else(|e| e.into_inner()).intents.len()
+    stop_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .intents
+        .len()
 }
 
 pub(crate) fn stop_intent_of(task_id: Option<&str>) -> Option<StopIntent> {
@@ -105,7 +111,9 @@ pub(crate) struct RollingTail {
 
 impl RollingTail {
     pub(crate) fn new() -> Self {
-        Self { buf: VecDeque::with_capacity(TAIL_WINDOW_BYTES) }
+        Self {
+            buf: VecDeque::with_capacity(TAIL_WINDOW_BYTES),
+        }
     }
     pub(crate) fn clear(&mut self) {
         self.buf.clear();
@@ -119,7 +127,11 @@ impl RollingTail {
             self.buf.extend(&bytes[bytes.len() - TAIL_WINDOW_BYTES..]);
             return;
         }
-        let overflow = self.buf.len().saturating_add(bytes.len()).saturating_sub(TAIL_WINDOW_BYTES);
+        let overflow = self
+            .buf
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(TAIL_WINDOW_BYTES);
         if overflow > 0 {
             self.buf.drain(..overflow);
         }
@@ -130,15 +142,22 @@ impl RollingTail {
         let (a, b) = self.buf.as_slices();
         hasher.update(a);
         hasher.update(b);
-        (crate::signing::hex(&hasher.finalize()), self.buf.len() as u64)
+        (
+            crate::signing::hex(&hasher.finalize()),
+            self.buf.len() as u64,
+        )
     }
-    pub(crate) async fn from_file_prefix(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<Self> {
+    pub(crate) async fn from_file_prefix(
+        file: &mut tokio::fs::File,
+        offset: u64,
+    ) -> std::io::Result<Self> {
         let len = offset.min(TAIL_WINDOW_BYTES as u64) as usize;
         let mut tail = Self::new();
         if len == 0 {
             return Ok(tail);
         }
-        file.seek(std::io::SeekFrom::Start(offset - len as u64)).await?;
+        file.seek(std::io::SeekFrom::Start(offset - len as u64))
+            .await?;
         let mut raw = vec![0u8; len];
         file.read_exact(&mut raw).await?;
         tail.push(&raw);
@@ -164,7 +183,9 @@ pub(crate) fn canonical_parent_dir(path: &Path) -> PathBuf {
     let abs = if parent.is_absolute() {
         parent.to_path_buf()
     } else {
-        std::env::current_dir().map(|c| c.join(parent)).unwrap_or_else(|_| parent.to_path_buf())
+        std::env::current_dir()
+            .map(|c| c.join(parent))
+            .unwrap_or_else(|_| parent.to_path_buf())
     };
     let mut out = PathBuf::new();
     for comp in abs.components() {
@@ -182,8 +203,15 @@ pub(crate) fn canonical_parent_dir(path: &Path) -> PathBuf {
 /// 统一目标路径锁键：规范化父目录（解析相对路径/`.`/符号链接父目录）并按平台大小写语义归一化文件名。
 pub(crate) fn normalize_local_key(path: &Path) -> String {
     let parent = canonical_parent_dir(path);
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let joined = if name.is_empty() { parent } else { parent.join(name) };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let joined = if name.is_empty() {
+        parent
+    } else {
+        parent.join(name)
+    };
     let raw = joined.to_string_lossy().to_string();
     #[cfg(windows)]
     {
@@ -201,7 +229,10 @@ pub(crate) fn normalize_local_key(path: &Path) -> String {
 
 /// 校验 `part_path` 属于 `local_path` 同一规范化父目录下的合法 `.nbpart-*` 私有临时文件名。
 pub(crate) fn is_safe_part_for_local(part_path: &Path, local_path: &Path) -> bool {
-    if part_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if part_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return false;
     }
     if canonical_parent_dir(part_path) != canonical_parent_dir(local_path) {
@@ -281,7 +312,11 @@ fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
         return Err(std::io::Error::last_os_error());
     }
     let info = unsafe { info.assume_init() };
-    Ok((info.volume_serial_number, info.file_index_high, info.file_index_low))
+    Ok((
+        info.volume_serial_number,
+        info.file_index_high,
+        info.file_index_low,
+    ))
 }
 
 /// 已验证 `.nbpart` 句柄的底层文件身份标识（用于发布后 `lstat`/句柄复核，防 TOCTOU 替换）。
@@ -309,14 +344,16 @@ fn identity_of_open_file(file: &std::fs::File) -> Result<PartFileIdentity, Strin
         if (fd_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err("本地临时文件为重解析点/符号链接，已拒绝操作".into());
         }
-        let win_id =
-            windows_file_id(file).map_err(|e| format!("读取临时文件句柄标识失败: {e}"))?;
+        let win_id = windows_file_id(file).map_err(|e| format!("读取临时文件句柄标识失败: {e}"))?;
         return Ok(PartFileIdentity { win_id });
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(PartFileIdentity { dev: fd_meta.dev(), ino: fd_meta.ino() })
+        Ok(PartFileIdentity {
+            dev: fd_meta.dev(),
+            ino: fd_meta.ino(),
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -354,8 +391,8 @@ pub(crate) fn verify_path_matches_identity(
             return Err(err_mismatch.into());
         }
     }
-    let lstat = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("复核本地文件元数据失败: {e}"))?;
+    let lstat =
+        std::fs::symlink_metadata(path).map_err(|e| format!("复核本地文件元数据失败: {e}"))?;
     if !lstat.file_type().is_file() {
         return Err("本地文件路径已被替换为非普通文件".into());
     }
@@ -411,7 +448,9 @@ pub(crate) fn verify_published_path_identity(
 }
 
 /// 以 `O_NOFOLLOW`（Windows `FILE_FLAG_OPEN_REPARSE_POINT`）+ 句柄 `fstat` 身份校验安全打开已有 `.nbpart` 普通文件。
-pub(crate) async fn open_regular_part_nofollow(part_path: &Path) -> Result<(tokio::fs::File, u64), String> {
+pub(crate) async fn open_regular_part_nofollow(
+    part_path: &Path,
+) -> Result<(tokio::fs::File, u64), String> {
     let lstat = tokio::fs::symlink_metadata(part_path)
         .await
         .map_err(|_| "本地断点文件不存在，已从头重新下载".to_string())?;
@@ -492,8 +531,7 @@ impl RemoteSliceError {
 
 pub(crate) fn is_typed_transient_sftp_err(err: &russh_sftp::client::error::Error) -> bool {
     match err {
-        russh_sftp::client::error::Error::Timeout
-        | russh_sftp::client::error::Error::IO(_) => true,
+        russh_sftp::client::error::Error::Timeout | russh_sftp::client::error::Error::IO(_) => true,
         other => {
             let msg = other.to_string();
             crate::sftp::is_channel_dead_error(&msg)
@@ -522,7 +560,10 @@ pub(crate) async fn read_remote_slice(
     if len == 0 {
         return Ok(Vec::new());
     }
-    let handle = sftp.open_read_handle(remote_path).await.map_err(map_slice_err)?;
+    let handle = sftp
+        .open_read_handle(remote_path)
+        .await
+        .map_err(map_slice_err)?;
     let timeout_secs = sftp.timeout_secs();
     let max_chunk = sftp.max_read_len().min(TAIL_WINDOW_BYTES).max(1);
     let mut out = Vec::with_capacity(len);
@@ -530,7 +571,9 @@ pub(crate) async fn read_remote_slice(
     let res = async {
         while out.len() < len {
             let want = (len - out.len()).min(max_chunk) as u32;
-            let pending = sftp.read_nowait(&handle, pos, want).map_err(map_slice_err)?;
+            let pending = sftp
+                .read_nowait(&handle, pos, want)
+                .map_err(map_slice_err)?;
             match pending.recv(timeout_secs).await {
                 Ok(data) => {
                     if data.data.is_empty() {

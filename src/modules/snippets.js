@@ -323,52 +323,10 @@ export async function addSnippetFromCmd(cmd) {
   return true;
 }
 
-/// 标题栏 hover 说明:全局 #nb-tooltip 已接入时由它统一渲染;本弹窗在独立分支
-/// 基线里还没有全局浮层时,用同一契约(.nb-help-tip[data-help-tip])提供轻量提示。
-function bindSnippetHelpTip() {
-  const modal = $('#modal-snippets');
-  const trigger = modal?.querySelector?.('.nb-help-tip[data-help-tip]');
-  if (!modal || !trigger || trigger._snippetTipBound) return;
-  if (typeof document !== 'undefined' && document.getElementById?.('nb-tooltip')) return;
-  trigger._snippetTipBound = true;
-  const tip = document.createElement('div');
-  tip.className = 'modal-snippets-tip';
-  tip.setAttribute('role', 'tooltip');
-  document.body.appendChild(tip);
-  const place = () => {
-    const r = trigger.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    tip.style.left = '0px';
-    tip.style.top = '0px';
-    const tw = tip.offsetWidth;
-    const th = tip.offsetHeight;
-    const left = Math.max(8, Math.min(r.left + r.width / 2 - tw / 2, vw - 8 - tw));
-    let top = r.bottom + 6;
-    const flipTop = top + th > vh - 8;
-    if (flipTop) top = Math.max(8, r.top - 6 - th);
-    if (tip.dataset) tip.dataset.side = flipTop ? 'top' : 'bottom';
-    tip.style.left = `${Math.round(left)}px`;
-    tip.style.top = `${Math.round(top)}px`;
-  };
-  const show = () => {
-    if (!trigger.isConnected) return;
-    tip.textContent = trigger.dataset.helpTip || '';
-    tip.classList.add('show');
-    place();
-  };
-  const hide = () => tip.classList.remove('show');
-  trigger.addEventListener('pointerenter', show);
-  trigger.addEventListener('pointerleave', hide);
-  trigger.addEventListener('focus', show);
-  trigger.addEventListener('blur', hide);
-}
-
 export function openSnippetsModal() {
   cancelSearchDebounce();
   closeModal('#modal-history');   // 两个管理弹窗互斥:同时叠开会互相遮挡且焦点游移
   openModal('#modal-snippets');
-  bindSnippetHelpTip();
   renderSnippets();
   const search = $('#snippet-search');
   if (search) {

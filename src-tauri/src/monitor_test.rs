@@ -590,7 +590,11 @@ __NB_DONE__";
     assert_eq!(items[0]["path"], json!("/var"));
     assert_eq!(items[1]["path"], json!("/usr"));
     assert_eq!(items[2]["path"], json!("/home"));
-    assert_eq!(items[3]["path"], json!("/My Data"), "制表符切分必须保留路径空格");
+    assert_eq!(
+        items[3]["path"],
+        json!("/My Data"),
+        "制表符切分必须保留路径空格"
+    );
 
     // 非 root 返回码 1：保留已读目录并置 partial=true
     let non_root = linux_ok
@@ -674,7 +678,11 @@ __NB_DONE__";
     let r = parse_listening_ports(ss_out);
     assert_eq!(r["supported"], json!(true));
     assert_eq!(r["source"], json!("ss"));
-    assert_eq!(r["limitedPermission"], json!(true), "非 root 且 port 22 缺进程名");
+    assert_eq!(
+        r["limitedPermission"],
+        json!(true),
+        "非 root 且 port 22 缺进程名"
+    );
     let items = r["items"].as_array().unwrap();
     // 22 (dual-stack), 53 (udp), 80 (dual-stack, 3 pids), 5432 (dual-stack loopback), 8080 (single-stack tcp6)
     assert_eq!(items.len(), 5);
@@ -758,7 +766,11 @@ __NB_PROC_UDP6__
 __NB_DONE__";
     let rp = parse_listening_ports(proc_out);
     assert_eq!(rp["source"], json!("proc"));
-    assert_eq!(rp["limitedPermission"], json!(true), "/proc/net 无法解析进程名须置 limitedPermission");
+    assert_eq!(
+        rp["limitedPermission"],
+        json!(true),
+        "/proc/net 无法解析进程名须置 limitedPermission"
+    );
     let pitems = rp["items"].as_array().unwrap();
     assert_eq!(pitems.len(), 4);
     assert_eq!(pitems[0]["port"], json!(22));
@@ -888,13 +900,18 @@ __NB_DONE__";
     let r_bsd = parse_listening_ports(bsd_ns);
     assert_eq!(r_bsd["source"], json!("bsd_netstat"));
     let bitems = r_bsd["items"].as_array().unwrap();
-    assert_eq!(bitems.len(), 2, "BSD netstat 必须包含 TCP LISTEN 与未连接 UDP，过滤已连接 UDP");
+    assert_eq!(
+        bitems.len(),
+        2,
+        "BSD netstat 必须包含 TCP LISTEN 与未连接 UDP，过滤已连接 UDP"
+    );
     assert_eq!(bitems[0]["port"], json!(22));
     assert_eq!(bitems[1]["port"], json!(5353));
     assert_eq!(bitems[1]["proto"], json!("udp"));
 
     // P1 #8: SSH 截断标记传播与缺失 __NB_DONE__ 判不完整
-    let incomplete_ports = "__NB_PORTS_OS__=linux\n__NB_PORTS_SS__\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n";
+    let incomplete_ports =
+        "__NB_PORTS_OS__=linux\n__NB_PORTS_SS__\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n";
     assert_eq!(
         parse_listening_ports_with_truncation(incomplete_ports, false)["incomplete"],
         json!(true),
@@ -902,8 +919,16 @@ __NB_DONE__";
     );
     let truncated_ports = "__NB_PORTS_OS__=linux\n__NB_PORTS_SS__\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\ntcp LISTEN 0 128 0.0.0.0:80";
     let r_tr = parse_listening_ports_with_truncation(truncated_ports, true);
-    assert_eq!(r_tr["truncated"], json!(true), "SSH 字节截断必须向上游透传 truncated=true");
-    assert_eq!(r_tr["items"].as_array().unwrap().len(), 1, "截断末尾残行(port 80)必须丢弃");
+    assert_eq!(
+        r_tr["truncated"],
+        json!(true),
+        "SSH 字节截断必须向上游透传 truncated=true"
+    );
+    assert_eq!(
+        r_tr["items"].as_array().unwrap().len(),
+        1,
+        "截断末尾残行(port 80)必须丢弃"
+    );
 
     // P1 #9: /proc/net 大小端自动适配 + 非 ASCII 畸形十六进制安全拒绝不 panic
     assert!(PORTS_PROBE.contains("__NB_PROC_ENDIAN__="));
@@ -924,7 +949,11 @@ __NB_DONE__";
     let r_be = parse_listening_ports(proc_be);
     let be_items = r_be["items"].as_array().unwrap();
     assert_eq!(be_items.len(), 2);
-    assert_eq!(be_items[0]["addr"], json!("127.0.0.1"), "大端 IPv4 7F000001 -> 127.0.0.1");
+    assert_eq!(
+        be_items[0]["addr"],
+        json!("127.0.0.1"),
+        "大端 IPv4 7F000001 -> 127.0.0.1"
+    );
     assert_eq!(be_items[0]["port"], json!(22));
     assert_eq!(be_items[1]["addr"], json!("::1"), "大端 IPv6 -> ::1");
     assert_eq!(be_items[1]["port"], json!(80));
@@ -949,8 +978,7 @@ fn round2_sol_regression_windows_fallback_darwin_per_proto_timeout_k_and_endian_
         resolve_windows_fallback_outcome, should_try_windows_ports_fallback,
     };
     use crate::monitor::{
-        parse_listening_ports, parse_listening_ports_with_truncation, DISK_USAGE_PROBE,
-        PORTS_PROBE,
+        parse_listening_ports, parse_listening_ports_with_truncation, DISK_USAGE_PROBE, PORTS_PROBE,
     };
     use serde_json::json;
 
@@ -962,7 +990,8 @@ fn round2_sol_regression_windows_fallback_darwin_per_proto_timeout_k_and_endian_
         should_try_windows_ports_fallback(cmd_err, false, &parsed_cmd),
         "cmd.exe 语法报错必须进入 WIN_PORTS_PROBE 回退"
     );
-    let linux_cut = "__NB_PORTS_OS__=linux\n__NB_PORTS_SS__\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n";
+    let linux_cut =
+        "__NB_PORTS_OS__=linux\n__NB_PORTS_SS__\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n";
     let parsed_linux_cut = parse_listening_ports_with_truncation(linux_cut, false);
     assert!(
         !should_try_windows_ports_fallback(linux_cut, false, &parsed_linux_cut),
@@ -971,9 +1000,14 @@ fn round2_sol_regression_windows_fallback_darwin_per_proto_timeout_k_and_endian_
     let (win_ok_res, remember_ok) = resolve_windows_fallback_outcome(
         parsed_cmd.clone(),
         true,
-        Some(Ok(json!({ "supported": true, "incomplete": false, "items": [] }))),
+        Some(Ok(
+            json!({ "supported": true, "incomplete": false, "items": [] }),
+        )),
     );
-    assert!(win_ok_res.is_ok() && remember_ok, "Windows 成功必须记住 use_win_probe");
+    assert!(
+        win_ok_res.is_ok() && remember_ok,
+        "Windows 成功必须记住 use_win_probe"
+    );
     let (win_err_res, remember_err) = resolve_windows_fallback_outcome(
         parsed_cmd.clone(),
         true,
@@ -987,7 +1021,9 @@ fn round2_sol_regression_windows_fallback_darwin_per_proto_timeout_k_and_endian_
     let (win_inc_res, _) = resolve_windows_fallback_outcome(
         parsed_cmd.clone(),
         true,
-        Some(Ok(json!({ "supported": true, "incomplete": true, "error": "不完整" }))),
+        Some(Ok(
+            json!({ "supported": true, "incomplete": true, "error": "不完整" }),
+        )),
     );
     assert_eq!(win_inc_res.unwrap()["incomplete"], json!(true));
     let (win_budget_out, _) = resolve_windows_fallback_outcome(parsed_cmd, true, None);
@@ -1015,7 +1051,11 @@ __NB_DONE__";
     assert_eq!(r_mix["source"], json!("lsof+bsd_netstat"));
     assert_eq!(r_mix["incomplete"], json!(false));
     let mitems = r_mix["items"].as_array().unwrap();
-    assert_eq!(mitems.len(), 2, "TCP(lsof) + 未连接 UDP(bsd_netstat) 必须同时保留");
+    assert_eq!(
+        mitems.len(),
+        2,
+        "TCP(lsof) + 未连接 UDP(bsd_netstat) 必须同时保留"
+    );
     assert_eq!(mitems[0]["port"], json!(80));
     assert_eq!(mitems[0]["process"], json!("nginx"));
     assert_eq!(mitems[1]["port"], json!(5353));
@@ -1065,7 +1105,11 @@ __NB_DONE__";
         std::fs::write(&fake_od, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&fake_od, std::fs::Permissions::from_mode(0o755)).unwrap();
         let fake_uname = fake_bin.join("uname");
-        std::fs::write(&fake_uname, "#!/bin/sh\nif [ \"$1\" = \"-m\" ]; then echo s390x; else echo Linux; fi\n").unwrap();
+        std::fs::write(
+            &fake_uname,
+            "#!/bin/sh\nif [ \"$1\" = \"-m\" ]; then echo s390x; else echo Linux; fi\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&fake_uname, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = r#"
 ENDIAN="unknown";
@@ -1100,19 +1144,25 @@ echo "$ENDIAN"
 
 #[test]
 fn round3_sol_regression_win_encoded_cmd_darwin_double_fail_and_mips_ambiguous() {
-    use base64::Engine as _;
     use crate::monitor::{
         parse_listening_ports, win_ports_probe_cmd, PORTS_PROBE, WIN_PORTS_PS_SCRIPT,
     };
+    use base64::Engine as _;
     use serde_json::json;
 
     // P1 #1: Windows 探针走 -EncodedCommand（UTF-16LE Base64），免受外层 PowerShell 变量展开，
     // 且解码还原后与 WIN_PORTS_PS_SCRIPT 逐字一致；双失败返回 __NB_PORTS_INCOMPLETE__=windows_failed
     let cmd = win_ports_probe_cmd();
     let prefix = "powershell -NoLogo -NoProfile -NonInteractive -EncodedCommand ";
-    assert!(cmd.starts_with(prefix), "Windows 探针必须走 -EncodedCommand");
+    assert!(
+        cmd.starts_with(prefix),
+        "Windows 探针必须走 -EncodedCommand"
+    );
     let b64 = &cmd[prefix.len()..];
-    assert!(!b64.contains('$') && !b64.contains('"'), "EncodedCommand 负载不得含未编码 shell 元字符");
+    assert!(
+        !b64.contains('$') && !b64.contains('"'),
+        "EncodedCommand 负载不得含未编码 shell 元字符"
+    );
     let raw_bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .expect("valid base64");
@@ -1149,7 +1199,9 @@ __NB_DONE__\r\n";
     let (bsd_res, bsd_remember) = crate::monitor::cache::resolve_windows_fallback_outcome(
         json!({ "supported": false }),
         false,
-        Some(Ok(json!({ "supported": true, "incomplete": true, "error": "powershell: not found" }))),
+        Some(Ok(
+            json!({ "supported": true, "incomplete": true, "error": "powershell: not found" }),
+        )),
     );
     assert_eq!(bsd_res.unwrap()["supported"], json!(false));
     assert!(!bsd_remember);
@@ -1170,7 +1222,8 @@ __NB_DONE__";
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/proc/net/tcp").exists() {
         use std::os::unix::fs::PermissionsExt;
-        let fake_bin = std::env::temp_dir().join(format!("nb-ports-probe-mips64-{}", std::process::id()));
+        let fake_bin =
+            std::env::temp_dir().join(format!("nb-ports-probe-mips64-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&fake_bin);
         std::fs::create_dir_all(&fake_bin).unwrap();
         let write_shim = |name: &str, body: &str| {
@@ -1200,7 +1253,11 @@ __NB_DONE__";
         );
         let parsed = parse_listening_ports(&stdout);
         assert_eq!(parsed["supported"], json!(true));
-        assert_eq!(parsed["incomplete"], json!(true), "mips64 + od 失败必须判 incomplete");
+        assert_eq!(
+            parsed["incomplete"],
+            json!(true),
+            "mips64 + od 失败必须判 incomplete"
+        );
     }
 
     // Round 5 P1 #1 & #2: 缺 __NB_DONE__ 时保留已识别 os="windows"；win_probe_epoch 跨不完整重试持久化；
@@ -1221,7 +1278,8 @@ __NB_DONE__";
     // supported=true, timedOut=true, incomplete=true 并记住 win_probe_epoch，绝不退回 POSIX supported=false；
     // 而真正的 FreeBSD（非 Windows 且 powershell 立即返回非超时错误）仍返回 POSIX supported=false。
     assert!(PORTS_PROBE.contains("MINGW*|MSYS*|CYGWIN*)"));
-    let msys_posix = parse_listening_ports("__NB_PORTS_OS__=windows\n__NB_PORTS_UNSUPPORTED__\n__NB_DONE__\n");
+    let msys_posix =
+        parse_listening_ports("__NB_PORTS_OS__=windows\n__NB_PORTS_UNSUPPORTED__\n__NB_DONE__\n");
     assert_eq!(msys_posix["supported"], json!(false));
     assert_eq!(msys_posix["os"], json!("windows"));
     let (msys_to, msys_to_rem) = crate::monitor::cache::resolve_windows_fallback_outcome(
@@ -1245,7 +1303,10 @@ __NB_DONE__";
 
     // Round 7 P1 #1 & P2 #2: WIN_PROBE 也走 -EncodedCommand 解码一致，且端口超时/不完整保留结构化负载并受 3s 冷却约束
     let metrics_cmd = crate::monitor::win_probe_cmd();
-    assert!(metrics_cmd.starts_with(prefix), "WIN_PROBE 也应走 -EncodedCommand 兼容 MSYS/PowerShell");
+    assert!(
+        metrics_cmd.starts_with(prefix),
+        "WIN_PROBE 也应走 -EncodedCommand 兼容 MSYS/PowerShell"
+    );
     let m_raw = base64::engine::general_purpose::STANDARD
         .decode(&metrics_cmd[prefix.len()..])
         .expect("valid base64");
@@ -1253,7 +1314,10 @@ __NB_DONE__";
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
-    assert_eq!(String::from_utf16(&m_u16).unwrap(), crate::monitor::WIN_PROBE_SCRIPT);
+    assert_eq!(
+        String::from_utf16(&m_u16).unwrap(),
+        crate::monitor::WIN_PROBE_SCRIPT
+    );
     assert!(
         crate::monitor::cache::test_ports_incomplete_preserves_structured_payload_under_cooldown(),
         "Round 7 P2: 端口超时/不完整必须保留 supported=true, timedOut=true, incomplete=true 且受短冷却约束"

@@ -428,3 +428,13 @@ async fn short_probe_open_timeout_does_not_kill_session_or_disable_ping() {
     ssh.disconnect(sid).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn extract_probed_cwd_ignores_trailing_output_lines() {
+    let out = "banner line\nNB_CWD /srv/app\nwarning: motd trailing\n\n";
+    assert_eq!(
+        SshService::extract_probed_cwd(out, true).as_deref(),
+        Some("/srv/app")
+    );
+    assert_eq!(SshService::extract_probed_cwd("warning only\n", true), None);
+}

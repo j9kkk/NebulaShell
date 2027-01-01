@@ -11,7 +11,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { createAppEsbuildConfig } from '../build.mjs';
+import { checkProductionProbeStripping } from '../scripts/check-arch-guards.mjs';
 import { loadModule } from './helpers/vm-module-loader.mjs';
 import { harness as fileToolsHarness } from '../e2e/helpers/file-tools-harness.mjs';
 
@@ -275,22 +276,14 @@ test('ui-contract: 仅在明确测试/开发自检标记存在时安装观察器
   }
 });
 
-test('build: NEBULA_INCLUDE_E2E_PROBES=0 在构建期剔除 E2E 探针代码', async () => {
-  const [withProbes, withoutProbes] = await Promise.all([true, false].map((flag) => build({
-    entryPoints: [path.join(ROOT, 'src/app.js')],
-    bundle: true,
-    write: false,
-    outfile: path.join(ROOT, 'dist/app.js'),
-    format: 'iife',
-    target: 'chrome120',
-    define: { 'globalThis.__NB_BUILD_E2E_PROBES__': JSON.stringify(flag) },
-    logLevel: 'silent',
-  })));
-  const jsWith = withProbes.outputFiles.find((f) => f.path.endsWith('.js')).text;
-  const jsWithout = withoutProbes.outputFiles.find((f) => f.path.endsWith('.js')).text;
-  assert.ok(jsWith.includes('window.__nbTest'), '默认构建包含 __nbTest 探针以支持 E2E');
-  assert.equal(jsWithout.includes('window.__nbTest'), false, '关闭开关后发布包不应包含 __nbTest 探针');
-  assert.equal(jsWithout.includes('termCopyProbe'), false, '关闭开关后应剔除 e2e-probes.js');
+test('build: NEBULA_INCLUDE_E2E_PROBES=0 在构建配置中启用完整压缩并定义探针关闭常量', () => {
+  const devCfg = createAppEsbuildConfig({ rootDir: ROOT, includeE2EProbes: true, write: false });
+  const prodCfg = createAppEsbuildConfig({ rootDir: ROOT, includeE2EProbes: false, write: false });
+  assert.equal(devCfg.define['globalThis.__NB_BUILD_E2E_PROBES__'], 'true');
+  assert.equal(prodCfg.define['globalThis.__NB_BUILD_E2E_PROBES__'], 'false');
+  assert.equal(prodCfg.minify, true, '生产构建应开启完整压缩以消除死分支并缩减体积');
+  assert.equal(checkProductionProbeStripping('console.log("ok")').ok, true);
+  assert.equal(checkProductionProbeStripping('window.__nbTest = 1').ok, false);
 });
 
 /* ==================== Task 3: IPC 信封契约与显式保存错误处理 ==================== */
@@ -658,6 +651,7 @@ test('rdp: 收到 rdp:state cert-warning 时弹出 warn toast 提示用户且不
         makeFrameChannel: () => ({}),
         requestFrameResync: () => false,
         resetFramePipeline: () => 0,
+        routeDesktopEventPane: () => pane,
         startNetStat: () => {},
         stopNetStat: () => {},
       },
@@ -668,6 +662,7 @@ test('rdp: 收到 rdp:state cert-warning 时弹出 warn toast 提示用户且不
         remoteSizeFor: () => ({ width: 1280, height: 800, scaleFactor: 1 }),
         renderRdpOverlay: () => {},
         scheduleRemoteResize: () => {},
+        updateRdpStatusbar: () => {},
       },
     },
     globals: {

@@ -188,6 +188,24 @@ pub(super) fn decrypt_with_passphrase(passphrase: &str, b64: &str) -> Result<Vec
     let log_n = blob[4];
     let r = u32::from_be_bytes([blob[5], blob[6], blob[7], blob[8]]);
     let p = u32::from_be_bytes([blob[9], blob[10], blob[11], blob[12]]);
+    // 防止恶意/损坏导入文件的超大 scrypt 成本因子触发 OOM 或长时间阻塞（合法导出默认 log_n=15, r=8, p=1 => 32 MiB）。
+    const MAX_SCRYPT_LOG_N: u8 = 18;
+    const MAX_SCRYPT_R: u32 = 32;
+    const MAX_SCRYPT_P: u32 = 16;
+    const MAX_SCRYPT_MEM_BYTES: u64 = 256 * 1024 * 1024;
+    let mem_bytes = 128u64
+        .checked_mul(u64::from(r))
+        .and_then(|v| v.checked_shl(u32::from(log_n)));
+    if log_n == 0
+        || log_n > MAX_SCRYPT_LOG_N
+        || r == 0
+        || r > MAX_SCRYPT_R
+        || p == 0
+        || p > MAX_SCRYPT_P
+        || mem_bytes.map_or(true, |m| m > MAX_SCRYPT_MEM_BYTES)
+    {
+        return Err("凭据块加密参数超出安全范围".into());
+    }
     let salt = &blob[13..29];
     let nonce_bytes = &blob[29..41];
     let ct = &blob[41..];

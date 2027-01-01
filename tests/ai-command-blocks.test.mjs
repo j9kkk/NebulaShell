@@ -138,6 +138,20 @@ test('table collection does not swallow a fence whose info includes a pipe', () 
   assert.deepEqual(result.codeBlocks, [block('x', { language: 'python' })]);
 });
 
+test('multi-host comparison table tags 状态 column with md-cell-status only', () => {
+  const md = [
+    '| 主机 | 状态 | 结果 |',
+    '| --- | --- | --- |',
+    '| web-prod-01 | ✓ 成功 | ok |',
+    '| db-prod-02 | ⚠ 跳过 | 已取消 |',
+  ].join('\n');
+  const { html } = renderMarkdown(md);
+  assert.match(html, /<th class="md-cell-status">状态<\/th>/);
+  assert.match(html, /<td class="md-cell-status">✓ 成功<\/td>/);
+  assert.match(html, /<td class="md-cell-status">⚠ 跳过<\/td>/);
+  assert.ok(!/class="md-cell-status">web-prod-01/.test(html));
+});
+
 test('existing lists, quotes, links and tables still render with safe text', () => {
   const source = '- a\n- b\n\n1. c\n2. d\n\n> quote\n\n---\n\n[x](https://example.com) [bad](javascript:evil) <b>\n\n| A | B |\n| -- | -- |\n| <x> | `y` |';
   const result = renderMarkdown(source);

@@ -155,7 +155,6 @@ pub fn flush_before_plugin_exit(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         crate::stop_session_logs(&state);
         state.store.flush_now();
-        state.ai_threads.flush_now();
     }
     app.cleanup_before_exit();
 }
@@ -199,7 +198,6 @@ pub async fn cleanup_before_exit(state: &AppState) {
     state.rdp.disconnect_all().await;
     state.vnc.disconnect_all().await;
     state.store.flush_now();
-    state.ai_threads.flush_now();
 }
 
 /// IPC 入口:commands.rs 只做信封包装,业务全在这里。

@@ -500,6 +500,7 @@ function scheduleMonitorRefresh() {
     }
   });
   window.nebula.on('ai:error', ({ requestId, message, code }) => {
+    clearToolPrep(requestId);
     const match = findRequestHolder(requestId);
     if (match) {
       const h = match.holder;

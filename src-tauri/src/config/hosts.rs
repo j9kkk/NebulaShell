@@ -146,17 +146,7 @@ impl Store {
             .iter()
             .find(|h| h["id"] == *id)
             .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "主机不存在: 查询 {} 在 {:?} (store={:p})",
-                    id,
-                    hosts
-                        .iter()
-                        .map(|x| x["id"].as_str().unwrap_or(""))
-                        .collect::<Vec<_>>(),
-                    self
-                )
-            })?;
+            .ok_or_else(|| "主机不存在".to_string())?;
         let mut out = h.clone();
         if out["protocol"].as_str().filter(|s| !s.is_empty()).is_none() {
             out["protocol"] = json!("ssh");
@@ -480,18 +470,11 @@ impl Store {
     }
 
     pub fn list_hosts(&self) -> Vec<Value> {
-        // 先克隆再算公开形态:public_host 会再拿锁,std Mutex 不可重入
         let hosts: Vec<Value> = {
             let data = self.data.lock().unwrap();
             data["hosts"].as_array().cloned().unwrap_or_default()
         };
-        hosts
-            .iter()
-            .map(|h| {
-                self.public_host(h["id"].as_str().unwrap_or(""))
-                    .unwrap_or_else(|| h.clone())
-            })
-            .collect()
+        hosts.iter().map(|h| self.public_host_value(h)).collect()
     }
 
     pub fn delete_host(&self, id: &str) -> Result<i64, String> {

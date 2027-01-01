@@ -968,7 +968,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_SLOTS);
+    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, usize)>(PIPE_SLOTS);
+    // 有界缓冲池：跨整份文件复用最多 PIPE_SLOTS + 1 块 64 KiB 缓冲，消除大文件每块分配+清零开销。
+    let (pool_tx, mut pool_rx) = mpsc::channel::<Vec<u8>>(PIPE_SLOTS + 1);
+    let mut allocated_bufs = 0usize;
     let reader = async move {
         let mut read_err: Option<StreamError> = None;
         let mut read_bytes = 0u64;
@@ -977,8 +980,35 @@ where
                 read_err = Some(StreamError::Cancelled);
                 break;
             }
-            let mut buf = vec![0u8; CHUNK];
-            match src.read(&mut buf).await {
+            let mut buf = match pool_rx.try_recv() {
+                Ok(b) => b,
+                Err(_) if allocated_bufs < PIPE_SLOTS + 1 => {
+                    allocated_bufs += 1;
+                    vec![0u8; CHUNK]
+                }
+                Err(_) => {
+                    tokio::select! {
+                        biased;
+                        _ = task.wait_cancelled() => {
+                            read_err = Some(StreamError::Cancelled);
+                            break;
+                        }
+                        recycled = pool_rx.recv() => match recycled {
+                            Some(b) => b,
+                            None => break,
+                        }
+                    }
+                }
+            };
+            let read_res = tokio::select! {
+                biased;
+                _ = task.wait_cancelled() => {
+                    read_err = Some(StreamError::Cancelled);
+                    break;
+                }
+                res = src.read(&mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(n) => {
                     read_bytes = read_bytes.saturating_add(n as u64);
@@ -990,8 +1020,15 @@ where
                             break;
                         }
                     }
-                    buf.truncate(n);
-                    if tx.send(buf).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        _ = task.wait_cancelled() => {
+                            read_err = Some(StreamError::Cancelled);
+                            break;
+                        }
+                        res = tx.send((buf, n)) => res,
+                    };
+                    if sent.is_err() {
                         // writer 已退出(写错/取消):错误由 writer 侧负责上报
                         break;
                     }
@@ -1010,16 +1047,36 @@ where
         let mut pending = 0u64;
         let mut last_flush = Instant::now();
         let mut write_err: Option<StreamError> = None;
-        while let Some(buf) = rx.recv().await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = task.wait_cancelled() => {
+                    write_err = Some(StreamError::Cancelled);
+                    break;
+                }
+                res = rx.recv() => res,
+            };
+            let Some((buf, n)) = item else {
+                break;
+            };
             if task.cancelled() {
                 write_err = Some(StreamError::Cancelled);
                 break;
             }
-            if let Err(e) = dst.write_all(&buf).await {
+            let write_res = tokio::select! {
+                biased;
+                _ = task.wait_cancelled() => {
+                    write_err = Some(StreamError::Cancelled);
+                    break;
+                }
+                res = dst.write_all(&buf[..n]) => res,
+            };
+            if let Err(e) = write_res {
                 write_err = Some(StreamError::Io(e.to_string()));
                 break;
             }
-            let n = buf.len() as u64;
+            let _ = pool_tx.try_send(buf);
+            let n = n as u64;
             written += n;
             pending += n;
             let pct = match expected_len {
@@ -1040,6 +1097,7 @@ where
                 }
             }
         }
+        drop(pool_tx);
         // 收尾:把未落账字节写入 state;取消/出错/长度不符时不伪装成功,也不 shutdown
         flush_progress(task, &mut pending, &mut last_flush);
         let len_ok = expected_len.is_none_or(|expected| written == expected);

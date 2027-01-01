@@ -46,17 +46,22 @@ impl SshService {
             if !ok {
                 // 退化到键盘交互(与 Electron 版 keyboard-interactive 自动应答一致)
                 use russh::client::KeyboardInteractiveAuthResponse as Kir;
+                const MAX_KI_ROUNDS: usize = 16;
                 let mut r = handle
                     .authenticate_keyboard_interactive_start(user, None)
                     .await
                     .map_err(|e| e.to_string())?;
+                let mut rounds = 0usize;
                 loop {
                     match r {
-                        Kir::InfoRequest { .. } => {
+                        Kir::InfoRequest { prompts, .. } => {
+                            rounds += 1;
+                            if rounds > MAX_KI_ROUNDS {
+                                return Err("键盘交互认证超过最大轮次".into());
+                            }
+                            let answers = vec![password.to_string(); prompts.len()];
                             r = handle
-                                .authenticate_keyboard_interactive_respond(vec![
-                                    password.to_string()
-                                ])
+                                .authenticate_keyboard_interactive_respond(answers)
                                 .await
                                 .map_err(|e| e.to_string())?;
                         }

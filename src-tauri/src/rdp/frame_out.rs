@@ -12,8 +12,7 @@ use serde_json::json;
 
 use super::StateEmitter;
 use crate::remote_frame::{
-    encode_frame_packet_rgb24_mode, force_opaque_rgba, rgba_to_rgb24, FrameSink, FRAME_KIND_DIRTY,
-    FRAME_KIND_FULL,
+    encode_frame_packet_rgb24_mode, force_opaque_rgba, FrameSink, FRAME_KIND_DIRTY, FRAME_KIND_FULL,
 };
 
 /// 从原始 RGBA 缓冲裁剪 `rect`（越界自动收敛，空矩形返回 `None`）。
@@ -75,20 +74,70 @@ pub fn extract_dirty_rect_rgba(
     Some((x, y, width, height, pixels))
 }
 
+/// 从原始 RGBA 缓冲直接裁剪 `rect` 为 RGB24（跳过 alpha 通道，避免热路径双倍分配与无用遍历）。
+pub fn crop_rgb24(
+    data: &[u8],
+    stride: usize,
+    bytes_per_pixel: usize,
+    image_width: u16,
+    image_height: u16,
+    rect: &InclusiveRectangle,
+) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+    if image_width == 0 || image_height == 0 || bytes_per_pixel < 3 {
+        return None;
+    }
+    if rect.left > rect.right || rect.top > rect.bottom {
+        return None;
+    }
+    if rect.left >= image_width || rect.top >= image_height {
+        return None;
+    }
+    let clamped = InclusiveRectangle {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right.min(image_width - 1),
+        bottom: rect.bottom.min(image_height - 1),
+    };
+    let width = clamped.width();
+    let height = clamped.height();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = usize::from(width) * bytes_per_pixel;
+    let mut out = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+    for row in clamped.top..=clamped.bottom {
+        let start = usize::from(row) * stride + usize::from(clamped.left) * bytes_per_pixel;
+        let end = start + row_bytes;
+        if end > data.len() {
+            return None;
+        }
+        for px in data[start..end].chunks_exact(bytes_per_pixel) {
+            out.extend_from_slice(&px[..3]);
+        }
+    }
+    Some((clamped.left, clamped.top, width, height, out))
+}
+
 /// 裁一块脏矩形并转成 RGB24（帧泵热路径）。
 pub fn extract_dirty_rect_rgb24(
     image: &DecodedImage,
     rect: &InclusiveRectangle,
 ) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
-    let (x, y, width, height, pixels) = extract_dirty_rect_rgba(image, rect)?;
-    Some((x, y, width, height, rgba_to_rgb24(&pixels)))
+    crop_rgb24(
+        image.data(),
+        image.stride(),
+        image.bytes_per_pixel(),
+        image.width(),
+        image.height(),
+        rect,
+    )
 }
 
 /// 整桌面一帧（前端据此建立/重建离屏缓冲区）。
 /// `compress == false` 时固定输出未压缩 RGB24 —— 前端没有 DecompressionStream
 /// 时收到压缩帧会解不开直接黑屏。
 pub fn encode_full_frame(image: &DecodedImage, compress: bool) -> Option<Vec<u8>> {
-    let (_, _, _, _, mut pixels) = crop_rgba(
+    let (_, _, _, _, rgb) = crop_rgb24(
         image.data(),
         image.stride(),
         image.bytes_per_pixel(),
@@ -101,8 +150,6 @@ pub fn encode_full_frame(image: &DecodedImage, compress: bool) -> Option<Vec<u8>
             bottom: image.height().saturating_sub(1),
         },
     )?;
-    force_opaque_rgba(&mut pixels);
-    let rgb = rgba_to_rgb24(&pixels);
     Some(encode_frame_packet_rgb24_mode(
         FRAME_KIND_FULL,
         0,
@@ -186,7 +233,8 @@ impl PointerMode {
 pub(crate) struct PointerState {
     pub(crate) mode: PointerMode,
     last_mode: Option<PointerMode>,
-    last_shape: Option<usize>,
+    /// 持有上一次发送的 `Arc<DecodedPointer>` 并用 `Arc::ptr_eq` 判等，避免裸指针地址复用（ABA）吞掉新光标。
+    last_shape: Option<Arc<DecodedPointer>>,
     pub(super) shape: Option<Arc<DecodedPointer>>,
     painter: bool,
 }
@@ -200,19 +248,23 @@ impl PointerState {
         shape: Option<&Arc<DecodedPointer>>,
     ) {
         let shape = shape.or(self.shape.as_ref());
-        let key = shape.map(|p| Arc::as_ptr(p) as usize);
-        if self.painter && self.last_mode == Some(self.mode) && self.last_shape == key {
+        let same_shape = match (self.last_shape.as_ref(), shape) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if self.painter && self.last_mode == Some(self.mode) && same_shape {
             return;
         }
         self.painter = true;
         self.last_mode = Some(self.mode);
-        self.last_shape = key;
+        self.last_shape = shape.cloned();
         let mut payload = json!({
             "sessionId": session_id,
             "state": "pointer",
             "mode": self.mode.as_str(),
         });
-        if let (Some(pointer), Some(_)) = (shape, key) {
+        if let Some(pointer) = shape {
             // 形状很小(通常 32×32)，base64 直传；形状只在真正变化时发，不是每帧
             payload["cursor"] = json!({
                 "width": pointer.width,
@@ -235,9 +287,6 @@ pub(crate) fn poll_interval(period: Duration) -> tokio::time::Interval {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
 }
-
-/// 默认帧率：30fps。主机里可以改成 15/24/60 或不限，用来验证卡顿是否来自帧率。
-const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(30);
 
 /// 把主机设置的帧率换算成发送间隔；0 = 不节流（每批脏矩形立刻发）。
 pub fn frame_interval_for(fps: u64) -> Duration {
@@ -280,8 +329,8 @@ fn cheapest_merge_pair(rects: &[InclusiveRectangle]) -> (usize, usize) {
     for i in 0..rects.len() {
         for j in (i + 1)..rects.len() {
             let waste = rect_area(&union_pair(&rects[i], &rects[j]))
-                - rect_area(&rects[i])
-                - rect_area(&rects[j]);
+                .saturating_sub(rect_area(&rects[i]))
+                .saturating_sub(rect_area(&rects[j]));
             if waste < best_waste {
                 best_waste = waste;
                 best = (i, j);

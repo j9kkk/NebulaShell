@@ -26,7 +26,7 @@ export function scheduleRender() {
   if (renderTimer) return;
   renderTimer = setTimeout(() => {
     renderTimer = null;
-    renderTaskCenter();
+    renderTaskCenter({ badgeOnly: !taskPopoverOpen });
   }, 150);
 }
 
@@ -587,7 +587,7 @@ function updateTaskRow(r, t) {
   }
 }
 
-export function renderTaskCenter() {
+export function renderTaskCenter({ badgeOnly = false } = {}) {
   if (renderTimer) {
     clearTimeout(renderTimer);
     renderTimer = null;
@@ -629,6 +629,7 @@ export function renderTaskCenter() {
   const list = $('#file-task-list');
   if (!list) return;
   list.classList.toggle('hidden', !taskPopoverOpen);
+  if (badgeOnly && !taskPopoverOpen) return;
   if (!tasks.length) {
     rowEls.clear();
     list.innerHTML = '<div class="fp-task-empty muted">暂无传输任务。跨主机复制、上传、下载都会出现在这里。</div>';

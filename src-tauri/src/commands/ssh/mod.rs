@@ -301,7 +301,10 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
             if let Err(e) = state.store.delete_forward(&req.id) {
                 return err_msg(e);
             }
-            state.forwards.stop(&app, state.ssh.clone(), &req.id);
+            state
+                .forwards
+                .stop_async(&app, state.ssh.clone(), &req.id)
+                .await;
             ok(json!(null))
         }
         "forward:start" => {
@@ -329,7 +332,10 @@ pub(super) async fn dispatch<R: tauri::Runtime + 'static>(
                 Ok(req) => req,
                 Err(e) => return err_msg(e),
             };
-            state.forwards.stop(&app, state.ssh.clone(), &req.id);
+            state
+                .forwards
+                .stop_async(&app, state.ssh.clone(), &req.id)
+                .await;
             ok(json!(null))
         }
         "forward:states" => {

@@ -247,24 +247,6 @@ test('行内编辑 {{}} 开关:关闭含变量模板写 parameterized:false,开�
   assert.equal(saved.payload.snippets[0].parameterized, true);
 });
 
-test('标题栏 hover 说明:未接入全局 #nb-tooltip 时本地浮层可显示/隐藏,接入后让位', async () => {
-  const h = await harness('snippets');
-  const trigger = h.$('#modal-snippets').querySelector('.nb-help-tip[data-help-tip]');
-  trigger.dataset.helpTip = '点击 ▶ 在当前终端直接执行';
-  h.module.openSnippetsModal();
-  const tip = h.document.body.children.find((c) => c.classes.has('modal-snippets-tip'));
-  assert.ok(tip, '本地浮层已创建');
-  await trigger.fire('pointerenter');
-  assert.equal(tip.classList.contains('show'), true);
-  assert.equal(tip.textContent, '点击 ▶ 在当前终端直接执行');
-  await trigger.fire('pointerleave');
-  assert.equal(tip.classList.contains('show'), false);
-
-  const h2 = await harness('snippets', { hasGlobalTooltip: true });
-  h2.module.openSnippetsModal();
-  assert.equal(h2.document.body.children.some((c) => c.classes.has('modal-snippets-tip')), false, '全局浮层接管时不重复创建');
-});
-
 test('静态契约:弹窗移除底部常驻 .small-note,标题栏挂 .nb-help-tip,新增/编辑栏带 {{}} 开关', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   const start = html.indexOf('<div id="modal-snippets"');

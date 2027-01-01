@@ -2,7 +2,7 @@
 //! 登记会话表并启动帧泵任务。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -13,10 +13,34 @@ use crate::remote_frame::FrameSink;
 use crate::ssh::{BoxStream, SetupHandles};
 
 use super::{
-    map_vnc_error, run_session, start_client, validate_ard_credentials, FrameBuffer, SessionCtx,
-    VncAuth, VncEmitter, VncService, VncSession, VncSettings, HANDSHAKE_TIMEOUT, INIT_TIMEOUT,
-    NEXT_EPOCH,
+    map_vnc_error, prune_expired_pre_cancelled, run_session, start_client,
+    validate_ard_credentials, FrameBuffer, PendingConnect, SessionCtx, VncAuth, VncEmitter,
+    VncService, VncSession, VncSettings, HANDSHAKE_TIMEOUT, INIT_TIMEOUT, NEXT_EPOCH,
+    PRE_CANCEL_TTL,
 };
+
+/// 建连期 pending 注册的 RAII 守卫：即使外部 abort/drop 建连 future，也能同步只移除自身槽位。
+struct PendingConnectGuard {
+    service: Arc<VncService>,
+    session_id: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for PendingConnectGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .service
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            pending.get(&self.session_id),
+            Some(PendingConnect::Active(cur)) if cur.same_channel(&self.tx)
+        ) {
+            pending.remove(&self.session_id);
+        }
+    }
+}
 
 impl VncService {
     /// 测试与生产共用的连接主流程：校验凭据 → 建流 → 握手 → 注册会话 → 起帧泵。
@@ -31,12 +55,57 @@ impl VncService {
         let session_id = session_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("vnc-{}", uuid::Uuid::new_v4()));
+        let (pending_tx, mut pending_rx) = watch::channel(false);
+        let pre_cancelled = {
+            let now = Instant::now();
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired_pre_cancelled(&mut pending, now);
+            match pending.remove(&session_id) {
+                Some(PendingConnect::PreCancelled(at))
+                    if now.saturating_duration_since(at) < PRE_CANCEL_TTL =>
+                {
+                    true
+                }
+                Some(PendingConnect::Active(prev)) => {
+                    let _ = prev.send(true);
+                    pending.insert(
+                        session_id.clone(),
+                        PendingConnect::Active(pending_tx.clone()),
+                    );
+                    false
+                }
+                _ => {
+                    pending.insert(
+                        session_id.clone(),
+                        PendingConnect::Active(pending_tx.clone()),
+                    );
+                    false
+                }
+            }
+        };
+        if pre_cancelled {
+            let message = "已手动断开".to_string();
+            emit(
+                "vnc:state",
+                json!({
+                    "sessionId": session_id,
+                    "state": "error",
+                    "message": message,
+                }),
+            );
+            return Err(message);
+        }
+        let _pending_guard = PendingConnectGuard {
+            service: self.clone(),
+            session_id: session_id.clone(),
+            tx: pending_tx.clone(),
+        };
         emit(
             "vnc:state",
             json!({ "sessionId": session_id, "state": "connecting" }),
         );
 
-        let result = async {
+        let connect_fut = async {
             let host = self.store.host_full(host_id)?;
             let settings = VncSettings::from_host(&host);
             let host_addr = host["host"].as_str().unwrap_or("").trim().to_string();
@@ -87,7 +156,7 @@ impl VncService {
                 (Box::new(sock) as BoxStream, SetupHandles::default())
             };
             let tunneled = !setup_handles.0.is_empty();
-            self.start_session(
+            self.start_session_inner(
                 host,
                 session_id.clone(),
                 stream,
@@ -97,10 +166,17 @@ impl VncService {
                 frame_sink,
                 emit.clone(),
                 tunneled,
+                Some(&pending_tx),
             )
             .await
-        }
-        .await;
+        };
+
+        let result = tokio::select! {
+            biased;
+            _ = super::wait_vnc_disconnect(&mut pending_rx) => Err("已手动断开".to_string()),
+            res = connect_fut => res,
+        };
+        drop(_pending_guard);
 
         if let Err(message) = &result {
             emit(
@@ -129,6 +205,35 @@ impl VncService {
         frame_sink: Option<FrameSink>,
         emit: VncEmitter,
         tunneled: bool,
+    ) -> Result<Value, String> {
+        self.start_session_inner(
+            host,
+            session_id,
+            stream,
+            setup_handles,
+            settings,
+            compress_frames,
+            frame_sink,
+            emit,
+            tunneled,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_session_inner(
+        self: &Arc<Self>,
+        host: Value,
+        session_id: String,
+        stream: BoxStream,
+        setup_handles: SetupHandles,
+        settings: VncSettings,
+        compress_frames: bool,
+        frame_sink: Option<FrameSink>,
+        emit: VncEmitter,
+        tunneled: bool,
+        pending_tx: Option<&watch::Sender<bool>>,
     ) -> Result<Value, String> {
         let username = host["username"]
             .as_str()
@@ -202,6 +307,24 @@ impl VncService {
         let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
         {
             let mut sessions = self.sessions.lock().await;
+            if let Some(ptx) = pending_tx {
+                let still_pending = {
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let ok = matches!(
+                        pending.get(&session_id),
+                        Some(PendingConnect::Active(cur)) if cur.same_channel(ptx)
+                    ) && !*ptx.borrow();
+                    if ok {
+                        pending.remove(&session_id);
+                    }
+                    ok
+                };
+                if !still_pending {
+                    drop(sessions);
+                    let _ = client.close().await;
+                    return Err("已手动断开".to_string());
+                }
+            }
             if let Some(old) = sessions.insert(
                 session_id.clone(),
                 VncSession {

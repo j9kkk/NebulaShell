@@ -1,11 +1,10 @@
 //! 批量命令并发执行与批量结果导出编排。
-use super::super::{err_msg, ok, string_array, uid, AppState, RequestRegistration};
+use super::super::{err_msg, ok, string_array, uid, AppState};
 use crate::config::{extract_host_connection_identity, extract_jump_ids, BatchTargetProjection};
+use crate::state::{CancelRegistration, CancelToken};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::Notify;
+use std::sync::{Arc, Mutex};
 
 pub(in crate::commands) const BATCH_MAX_PER_HOST_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(in crate::commands) const BATCH_TOTAL_OUTPUT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
@@ -23,60 +22,6 @@ pub(in crate::commands) struct BatchTarget {
 pub(in crate::commands) struct LoadedBatchTarget {
     pub(in crate::commands) host: Value,
     pub(in crate::commands) jumps: Vec<Value>,
-}
-
-fn batch_cancel_notifiers() -> &'static Mutex<HashMap<usize, Arc<Notify>>> {
-    static NOTIFIERS: OnceLock<Mutex<HashMap<usize, Arc<Notify>>>> = OnceLock::new();
-    NOTIFIERS.get_or_init(Default::default)
-}
-
-struct CancelNotifyGuard {
-    key: usize,
-    notify: Arc<Notify>,
-}
-
-impl CancelNotifyGuard {
-    fn register(flag: &Arc<AtomicBool>) -> Self {
-        let key = Arc::as_ptr(flag) as usize;
-        let notify = Arc::new(Notify::new());
-        batch_cancel_notifiers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, notify.clone());
-        Self { key, notify }
-    }
-}
-
-impl Drop for CancelNotifyGuard {
-    fn drop(&mut self) {
-        batch_cancel_notifiers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-    }
-}
-
-fn notify_batch_cancel(flag: &Arc<AtomicBool>) {
-    let key = Arc::as_ptr(flag) as usize;
-    let notify = batch_cancel_notifiers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned();
-    if let Some(notify) = notify {
-        notify.notify_waiters();
-    }
-}
-
-async fn wait_for_batch_cancel(flag: &AtomicBool, notify: &Notify) {
-    while !flag.load(Ordering::Acquire) {
-        let notified = notify.notified();
-        if flag.load(Ordering::Acquire) {
-            break;
-        }
-        // 正常由 `batch:cancel` 通过 Notify 立即唤醒；超时兜底兼容外部直接置位 AtomicBool。
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), notified).await;
-    }
 }
 
 pub(in crate::commands) fn batch_test_export_path(
@@ -353,14 +298,13 @@ pub(in crate::commands) async fn run_batch_pool<F, Fut, P>(
     targets: Vec<BatchTarget>,
     parallel: usize,
     request_id: String,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancelled: Arc<CancelToken>,
     output_limit_bytes: usize,
     on_progress: P,
     exec_one: F,
 ) -> Vec<Value>
 where
-    F: Fn(BatchTarget, Arc<AtomicBool>, Arc<Notify>, usize) -> Fut + Send + Sync + 'static,
+    F: Fn(BatchTarget, Arc<CancelToken>, usize) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Value> + Send + 'static,
     P: Fn(Value) + Send + Sync + 'static,
 {
@@ -383,12 +327,11 @@ where
         let remaining_budget = remaining_budget.clone();
         let slots = slots.clone();
         let cancelled = cancelled.clone();
-        let cancel_notify = cancel_notify.clone();
         let on_progress = on_progress.clone();
         let exec_one = exec_one.clone();
         workers.push(tokio::spawn(async move {
             loop {
-                if cancelled.load(Ordering::Acquire) {
+                if cancelled.is_cancelled() {
                     break;
                 }
                 let idx = next_index.fetch_add(1, Ordering::AcqRel);
@@ -396,16 +339,10 @@ where
                     break;
                 };
                 let slot_index = target.index;
-                let mut out = exec_one(
-                    target,
-                    cancelled.clone(),
-                    cancel_notify.clone(),
-                    output_limit_bytes,
-                )
-                .await;
+                let mut out = exec_one(target, cancelled.clone(), output_limit_bytes).await;
                 enforce_batch_output_budget(&mut out, output_limit_bytes, &remaining_budget);
                 on_progress(batch_progress_summary(&out));
-                slots.lock().unwrap()[slot_index] = Some(out);
+                slots.lock().unwrap_or_else(|e| e.into_inner())[slot_index] = Some(out);
             }
         }));
     }
@@ -419,8 +356,8 @@ where
         }
     }
 
-    let is_cancelled = cancelled.load(Ordering::Acquire);
-    let mut taken = slots.lock().unwrap();
+    let is_cancelled = cancelled.is_cancelled();
+    let mut taken = slots.lock().unwrap_or_else(|e| e.into_inner());
     let mut results = Vec::with_capacity(total);
     for (idx, slot) in taken.iter_mut().enumerate() {
         let out = match slot.take() {
@@ -475,14 +412,12 @@ pub(super) fn batch_exec<R: tauri::Runtime + 'static>(
             .map(String::from)
             .unwrap_or_else(uid);
         let registration =
-            match RequestRegistration::new(aborts, request_id.clone(), "批量任务标识已存在")
+            match CancelRegistration::new(aborts, request_id.clone(), "批量任务标识已存在")
             {
                 Ok(registration) => registration,
                 Err(error) => return err_msg(error),
             };
-        let cancelled = registration.flag.clone();
-        let notify_guard = CancelNotifyGuard::register(&cancelled);
-        let cancel_notify = notify_guard.notify.clone();
+        let cancelled = registration.token.clone();
         let targets = snapshot_batch_targets(&store, &host_ids);
         let output_limit_bytes = batch_per_host_output_limit(targets.len());
         let timeout_ms = payload["timeoutMs"]
@@ -499,12 +434,11 @@ pub(super) fn batch_exec<R: tauri::Runtime + 'static>(
             parallel,
             request_id,
             cancelled,
-            cancel_notify,
             output_limit_bytes,
             move |summary| {
                 crate::events::emit_evt(&progress_app, "batch:progress", summary);
             },
-            move |target, cancelled, cancel_notify, output_limit| {
+            move |target, cancelled, output_limit| {
                 let app = exec_app.clone();
                 let ssh = ssh.clone();
                 let store = store.clone();
@@ -512,7 +446,7 @@ pub(super) fn batch_exec<R: tauri::Runtime + 'static>(
                 let request_id = exec_request_id.clone();
                 async move {
                     let started = std::time::Instant::now();
-                    if cancelled.load(Ordering::Acquire) {
+                    if cancelled.is_cancelled() {
                         return batch_error_result(
                             &request_id,
                             &target,
@@ -550,7 +484,7 @@ pub(super) fn batch_exec<R: tauri::Runtime + 'static>(
                     };
                     let result = tokio::select! {
                         biased;
-                        _ = wait_for_batch_cancel(&cancelled, &cancel_notify) => Err("已取消".to_string()),
+                        _ = cancelled.cancelled() => Err("已取消".to_string()),
                         result = work => result,
                     };
                     if connect_started.load(Ordering::Acquire) {
@@ -581,7 +515,6 @@ pub(super) fn batch_exec<R: tauri::Runtime + 'static>(
         )
         .await;
 
-        drop(notify_guard);
         drop(registration);
         ok(json!(results))
     })
@@ -616,10 +549,13 @@ pub(super) async fn batch_export_dialog(
 }
 
 pub(super) fn batch_cancel(state: &AppState, request_id: &str) -> Result<Value, String> {
-    let flag = state.batch_aborts.lock().unwrap().get(request_id).cloned();
-    if let Some(flag) = flag {
-        flag.store(true, Ordering::Release);
-        notify_batch_cancel(&flag);
+    if let Some(token) = state
+        .batch_aborts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(request_id)
+    {
+        token.cancel();
     }
     ok(json!(null))
 }

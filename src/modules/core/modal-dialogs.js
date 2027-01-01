@@ -344,10 +344,12 @@ function runPrompt(message, opts) {
 // 重新信任)必须传 'cancel' —— 弹窗一弹出就高亮"信任"会让用户顺手回车放行,
 // 而这正是中间人攻击最希望发生的动作。
 export function askConfirm(message, opts = {}) {
+  if (opts?.signal?.aborted) return Promise.resolve(false);
   return queueDialog('confirm', () => runConfirm(message, opts));
 }
 
-function runConfirm(message, { title = '确认操作', okText = '确定', cancelText = '取消', danger = true, defaultFocus = danger ? 'cancel' : 'ok' } = {}) {
+function runConfirm(message, { title = '确认操作', okText = '确定', cancelText = '取消', danger = true, defaultFocus = danger ? 'cancel' : 'ok', signal = null } = {}) {
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     const modal = $('#modal-confirm');
     $('#confirm-title').textContent = title;
@@ -362,6 +364,7 @@ function runConfirm(message, { title = '确认操作', okText = '确定', cancel
       if (settled) return;
       settled = true;
       modalDismiss.delete(modal);
+      signal?.removeEventListener?.('abort', onCancel);
       okBtn.removeEventListener('click', onOk);
       cancelBtn.removeEventListener('click', onCancel);
       modal.removeEventListener('keydown', onKey);
@@ -380,6 +383,7 @@ function runConfirm(message, { title = '确认操作', okText = '确定', cancel
     okBtn.addEventListener('click', onOk);
     cancelBtn.addEventListener('click', onCancel);
     modal.addEventListener('keydown', onKey);
+    signal?.addEventListener?.('abort', onCancel, { once: true });
     setModalDismissHandler(modal, onCancel);
     openModal(modal);
     (defaultFocus === 'cancel' ? cancelBtn : okBtn).focus();

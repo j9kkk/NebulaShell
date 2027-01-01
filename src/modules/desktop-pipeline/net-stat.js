@@ -94,3 +94,60 @@ export function beginDesktopOverlay(pane, selector, refreshBar, syncStatus) {
   syncStatus?.(pane);
   return host;
 }
+
+/* ---------------- 远程桌面窗格查找与事件路由（RDP / VNC 共享） ---------------- */
+
+export function desktopPanesIn(tab, kind) {
+  return tab ? [...tab.panes.values()].filter((p) => p.kind === kind) : [];
+}
+
+export function findDesktopPane(tabs, kind, paneId) {
+  if (!paneId || !tabs) return null;
+  for (const tab of tabs.values()) {
+    const pane = tab.panes.get(paneId);
+    if (pane && pane.kind === kind) return pane;
+  }
+  return null;
+}
+
+export function focusedDesktopPane(tabs, kind, paneClass) {
+  const el = typeof document !== 'undefined' ? document.querySelector?.(`.term-pane.${paneClass}.focused`) : null;
+  return el ? findDesktopPane(tabs, kind, el.dataset.pane) : null;
+}
+
+export function activeDesktopPane(stateObj, kind, paneClass) {
+  const focused = focusedDesktopPane(stateObj?.tabs, kind, paneClass);
+  if (focused) return focused;
+  const active = stateObj?.tabs?.get?.(stateObj.activeTabId);
+  const pane = active?.activePaneId ? active.panes.get(active.activePaneId) : null;
+  return pane?.kind === kind ? pane : null;
+}
+
+/// 全局通道按 sessionId 精准路由到对应远程桌面窗格（含握手期 pendingSessionId）。
+export function routeDesktopEventPane(tabs, kind, sessionId) {
+  if (!tabs) return null;
+  if (sessionId) {
+    for (const tab of tabs.values()) {
+      for (const pane of tab.panes.values()) {
+        if (
+          pane.kind === kind
+          && !pane.disposed
+          && (pane.sessionId === sessionId || pane.pendingSessionId === sessionId)
+        ) {
+          return pane;
+        }
+      }
+    }
+  }
+  // 兼容未预填 pendingSessionId 的孤立单连接场景；若已有明确 pendingSessionId 则绝不误路由旧代事件。
+  let pending = null;
+  for (const tab of tabs.values()) {
+    for (const pane of tab.panes.values()) {
+      if (pane.kind === kind && !pane.disposed && !pane.sessionId && !pane.pendingSessionId && pane.connecting) {
+        if (pending) return null;
+        pending = pane;
+      }
+    }
+  }
+  return pending;
+}

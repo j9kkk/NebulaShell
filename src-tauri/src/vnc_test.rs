@@ -2760,3 +2760,185 @@ async fn vnc_idle_backoff_throttles_refresh_and_bounds_command_queue() {
 /// 浮点/局部测试辅助避免未使用告警：DuplexStream 仅用于类型标注。
 #[allow(dead_code)]
 async fn _type_check(_io: DuplexStream) {}
+
+#[tokio::test]
+async fn disconnect_cancels_pending_vnc_handshake() {
+    use tokio::net::TcpListener;
+
+    // 接收 TCP 后永不响应，模拟握手挂起
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _stalled_srv = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("nb-vnc-cancel-{}", uuid::Uuid::new_v4()));
+    let store = Arc::new(Store::load_plain(dir.clone()));
+    let saved = store
+        .save_host(&json!({
+            "name": "vnc-hang",
+            "host": "127.0.0.1",
+            "port": port,
+            "protocol": "vnc",
+            "username": "macos",
+            "password": "secret",
+            "vncAuthMode": "vnc-password"
+        }))
+        .unwrap();
+    let host_id = saved["id"].as_str().unwrap().to_string();
+    let ssh = Arc::new(crate::ssh::SshService::new(
+        store.clone(),
+        Default::default(),
+    ));
+    let svc = VncService::new(store.clone(), ssh);
+    let sid = "vnc-pending-cancel".to_string();
+    let emit: crate::vnc::VncEmitter = Arc::new(|_, _| {});
+
+    let svc2 = svc.clone();
+    let sid2 = sid.clone();
+    let connect_task = tokio::spawn(async move {
+        svc2.connect_with_emitter(&host_id, Some(sid2), false, None, emit)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    svc.disconnect(&sid)
+        .await
+        .expect("握手期调用 disconnect 必须命中 pending 并返回 Ok");
+
+    let err = tokio::time::timeout(Duration::from_millis(500), connect_task)
+        .await
+        .expect("握手取消必须在 500ms 内返回")
+        .unwrap()
+        .expect_err("取消后建连应返回错误");
+    assert!(err.contains("已手动断开"), "期望手动断开错误，实际: {err}");
+
+    // 2. 外部直接 abort/drop 建连任务时，RAII 守卫必须同步清理 pending 槽位不留脏表项
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let _stalled_srv2 = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener2.accept().await {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    let saved2 = store
+        .save_host(&json!({
+            "name": "vnc-abort-drop",
+            "host": "127.0.0.1",
+            "port": port2,
+            "protocol": "vnc",
+            "username": "macos",
+            "password": "secret",
+            "vncAuthMode": "vnc-password"
+        }))
+        .unwrap();
+    let host_id2 = saved2["id"].as_str().unwrap().to_string();
+    let sid_drop = "vnc-pending-abort-drop".to_string();
+    let svc3 = svc.clone();
+    let sid_drop2 = sid_drop.clone();
+    let emit2: crate::vnc::VncEmitter = Arc::new(|_, _| {});
+    let abortable = tokio::spawn(async move {
+        let _ = svc3
+            .connect_with_emitter(&host_id2, Some(sid_drop2), false, None, emit2)
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    abortable.abort();
+    let _ = abortable.await;
+    let after_drop_err = svc
+        .disconnect(&sid_drop)
+        .await
+        .expect_err("建连 future 被 abort/drop 后 pending 槽位必须已自动清理");
+    assert!(
+        after_drop_err.contains("不存在"),
+        "期望不存在错误，实际: {after_drop_err}"
+    );
+
+    // 3. disconnect 抢跑于 connect_with_emitter 之前到达时（Tauri 异步派发竞态），
+    //    预取消墓碑必须立即拦截随后到达的 connect，不发起任何 TCP 连接且立刻报已手动断开。
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_c = accepted.clone();
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port3 = listener3.local_addr().unwrap().port();
+    let _stalled_srv3 = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener3.accept().await {
+            accepted_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    let saved3 = store
+        .save_host(&json!({
+            "name": "vnc-pre-cancel",
+            "host": "127.0.0.1",
+            "port": port3,
+            "protocol": "vnc",
+            "username": "macos",
+            "password": "secret",
+            "vncAuthMode": "vnc-password"
+        }))
+        .unwrap();
+    let host_id3 = saved3["id"].as_str().unwrap().to_string();
+    let sid_pre = "vnc-pre-cancelled-race".to_string();
+    let _ = svc.disconnect(&sid_pre).await;
+    let pre_events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pre_events_c = pre_events.clone();
+    let emit3: crate::vnc::VncEmitter = Arc::new(move |ev, payload| {
+        if ev == "vnc:state" {
+            pre_events_c.lock().unwrap().push(payload);
+        }
+    });
+    let pre_err = svc
+        .connect_with_emitter(&host_id3, Some(sid_pre.clone()), false, None, emit3)
+        .await
+        .expect_err("预取消的 sid 到达 connect 时必须立即失败");
+    assert!(
+        pre_err.contains("已手动断开"),
+        "期望已手动断开，实际: {pre_err}"
+    );
+    assert!(
+        !accepted.load(std::sync::atomic::Ordering::SeqCst),
+        "预取消会话绝不可发起真实 TCP 连接"
+    );
+    assert!(
+        pre_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v["sessionId"] == sid_pre && v["state"] == "error"),
+        "预取消失败应发射 vnc:state error 事件"
+    );
+
+    // 4. 恰好写满 256 条预取消墓碑时，connect_with_emitter 查询最旧那条绝不可先驱逐自身墓碑
+    let svc_cap = VncService::new(
+        store.clone(),
+        Arc::new(crate::ssh::SshService::new(
+            store.clone(),
+            Default::default(),
+        )),
+    );
+    for i in 0..crate::vnc::MAX_PRE_CANCEL {
+        let _ = svc_cap.disconnect(&format!("vnc-cap-{i}")).await;
+    }
+    let cap_err = svc_cap
+        .connect_with_emitter(
+            &host_id3,
+            Some("vnc-cap-0".to_string()),
+            false,
+            None,
+            Arc::new(|_, _| {}),
+        )
+        .await
+        .expect_err("满 256 条墓碑时最旧条目的 connect 仍必须命中预取消");
+    assert!(
+        cap_err.contains("已手动断开"),
+        "期望已手动断开，实际: {cap_err}"
+    );
+    assert!(
+        !accepted.load(std::sync::atomic::Ordering::SeqCst),
+        "满上限命中预取消时同样绝不可发起 TCP 连接"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

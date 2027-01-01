@@ -1,8 +1,7 @@
-import { $, api, askConfirm, askConflict, askPrompt, bindMenuButton, copyText, PLATFORM, showCtxMenu, state, toast } from '../core.js';
+import { api, askConfirm, askConflict, askPrompt, copyText, showCtxMenu, state, toast } from '../core.js';
 import { ctxSections } from '../../shared/menu-spec.js';
-import { fmtDateTime, fmtMtime, fmtSize } from '../../shared/format.js';
+import { fmtSize } from '../../shared/format.js';
 import { accelOf } from '../keymap.js';
-import { escapeHtml } from '../../shared/host-util.js';
 import { classifyTransferError, isUncertainSftpError } from '../../shared/sftp-error.js';
 import { openRemoteEditor } from '../remote-editor.js';
 import {
@@ -11,15 +10,14 @@ import {
 } from '../file-transfer.js';
 import { getTransferActions, releaseTaskOp, tryAcquireTaskOp } from '../file-transfer/actions.js';
 import {
-  allFilePanes, fileActions, filePaneFromEl, filePanesIn, findFilePane, focusedFilePane, formatModeOctal, isFilePaneCurrent,
-  lastCtxPos, noteCtxPos, ownerOf, paneSession, paneSnapshot, q, remoteEntryPath,
+  allFilePanes, findFilePane, focusedFilePane, formatModeOctal, isFilePaneCurrent,
+  lastCtxPos, noteCtxPos, paneSession, paneSnapshot, q, remoteEntryPath,
   setFilePaneStatus, snapshotFileTarget, validEntryName,
 } from './state.js';
 import {
   focusFileList, selectedEntryObjects, selectAllEntries, viewDirSize,
 } from './list.js';
 import { loadFileDir } from './pane.js';
-import { openBookmarkManager } from './bookmarks.js';
 
 export function openFileCtxMenu(x, y, en, pane) {
   if (!pane) return;
@@ -93,7 +91,7 @@ export function openFileCtxMenu(x, y, en, pane) {
     ],
     // ⑤ 危险操作:删除置底
     [
-      { label: group ? `删除${batchLabel}` : (en.dir ? '删除目录' : '删除文件'), icon: 'trash', danger: true, tooltip: '从远端删除,不可撤销', keywords: ['delete', 'remove', 'sc', 'shanchu'], disabled: !connected, run: guarded((p) => removeEntry(en, p)) },
+      { label: group ? `删除${batchLabel}` : (en.dir ? '删除目录' : '删除文件'), icon: 'trash', danger: true, tooltip: '从远端删除,不可撤销', keywords: ['delete', 'remove', 'sc', 'shanchu'], disabled: !connected, run: guarded((p) => removeEntry(group || en, p)) },
     ],
   ]));
 }
@@ -105,14 +103,22 @@ export async function copyEntriesToHost(items, pane) {
   const sessions = [...state.sessions.values()].filter((s) => s.status === 'connected');
   if (!sessions.length) return toast('没有已连接会话', 'error');
   const pick = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     const menu = sessions.map((s) => ({
       label: `${s.host.name} · ${s.host.username}@${s.host.host}:${s.host.port}`,
       checked: paneSession(pane)?.sessionId === s.sessionId,
-      run: () => resolve(s),
+      run: () => finish(s),
     }));
     menu.push('-');
-    menu.push({ label: '取消', run: () => resolve(null) });
-    showCtxMenu(lastCtxPos.x, lastCtxPos.y, menu);
+    menu.push({ label: '取消', run: () => finish(null) });
+    showCtxMenu(lastCtxPos.x, lastCtxPos.y, menu, {
+      onClose: ({ selected } = {}) => { if (!selected) finish(null); },
+    });
   });
   if (!pick) return;
   const srcSession = paneSession(pane);
@@ -658,7 +664,7 @@ export function startChmod(en, pane) {
 export async function removeEntry(en, paneArg) {
   const pane = paneArg || focusedFilePane();
   if (!pane) return toast('请先连接主机', 'error');
-  const items = en ? [en] : selectedEntryObjects(pane);
+  const items = Array.isArray(en) ? en : (en ? [en] : selectedEntryObjects(pane));
   if (!items.length) return toast('请先选择要删除的项', 'error');
   const target = paneSnapshot(pane);
   if (!target) return toast('请先连接并打开目录', 'error');

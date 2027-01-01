@@ -1,7 +1,8 @@
 // 回合主控：范围预检/补连、工具循环、确认与审计、收尾清理。
-import { api, state, toast } from '../core.js';
+import * as core from '../core.js';
+const { api, state, toast } = core;
 import { buildHostSystemPrompt, runAgentTurn } from '../ai-agent.js';
-import { hostLabelOf, snapshotRunScope, threadExecMode, threadScope, validateToolHost } from '../../shared/ai-target-state.js';
+import { hostKeyOf, hostLabelOf, snapshotRunScope, threadExecMode, threadScope, validateToolHost } from '../../shared/ai-target-state.js';
 import { createAgentAdapter, createAiNoticeElement } from '../ai-agent-ui.js';
 import { AI_AGENT_TOOLS, AI_AGENT_TOOLS_MULTI } from '../../shared/ai-tools-schema.js';
 import { clearThreadLinks, ensureScopeOwners, reviveLink, unlinkHost } from '../ai-links.js';
@@ -30,7 +31,30 @@ export async function runAgentSend(thread, binding, {
   const scopeEntries = [];
   const reachableEntries = [];
   const unreachableEntries = [];
-  const hostIndex = new Map();
+  // 规范主机 ID（hostKey）严格区分大小写（Store 允许仅大小写不同的 ID），并与别名（名称/IP）严格分表。
+  // 必须先基于全量主机库建立规范 ID 集合，再做范围过滤：否则当主机库同时含 host-b 与 Host-B、
+  // 仅 host-b 在范围时，请求范围外的 Host-B 会因大小写不敏感匹配被误路由到 host-b。
+  const scopeCanonicalKeys = new Set(runScope.map((k) => String(k)));
+  const allKnownCanonicalKeys = new Set(scopeCanonicalKeys);
+  for (const h of (state.hosts || [])) {
+    const k = hostKeyOf(h);
+    if (k) allKnownCanonicalKeys.add(String(k));
+  }
+  const allCanonicalByLower = new Map();
+  for (const k of allKnownCanonicalKeys) {
+    const lower = k.toLowerCase();
+    const list = allCanonicalByLower.get(lower);
+    if (list) list.push(k);
+    else allCanonicalByLower.set(lower, [k]);
+  }
+  const hostByKey = new Map();
+  const hostByAlias = new Map();
+  const registerAliases = (record, name, hostAddr) => {
+    const n = String(name || '').trim().toLowerCase();
+    const a = String(hostAddr || '').trim().toLowerCase();
+    if (n && !allCanonicalByLower.has(n)) hostByAlias.set(n, record);
+    if (a && !allCanonicalByLower.has(a)) hostByAlias.set(a, record);
+  };
   const connectedScopeNames = [];
   const allowedIds = [];
   const clearEpoch = thread.__clearEpoch || 0;
@@ -79,27 +103,94 @@ export async function runAgentSend(thread, binding, {
         host: h,
         status: 'connected',
       };
-      hostIndex.set(String(key).toLowerCase(), record);
-      hostIndex.set(String(name).toLowerCase(), record);
-      if (hostAddr) hostIndex.set(String(hostAddr).toLowerCase(), record);
+      hostByKey.set(String(key), record);
+      registerAliases(record, name, hostAddr);
     } else {
       unreachableEntries.push(entry);
     }
   }
-  // 会话在回合中途被静默重连后，同步刷新 hostIndex、scopeEntries（含 primaryEntry / reachableEntries）与 allowedIds。
+  const resolveTargetHost = (rawToken) => {
+    const clean = String(rawToken || '').replace(/^@/, '').trim();
+    if (!clean) return { ok: false, link: null, canonicalKey: '', ambiguous: false };
+    const lower = clean.toLowerCase();
+    // 1. 先按全量主机库做精确规范 ID 匹配，再施加范围过滤：
+    //    若精确 ID 属于范围外主机（如范围外存在 Host-B 而范围内仅有 host-b），立即越界拒绝，绝不滑落到 host-b。
+    if (allKnownCanonicalKeys.has(clean)) {
+      if (!scopeCanonicalKeys.has(clean)) {
+        return { ok: false, link: null, canonicalKey: clean, ambiguous: false };
+      }
+      const inRunScope = runScope.includes(clean);
+      const link = inRunScope ? (hostByKey.get(clean) || null) : null;
+      return { ok: !!link, link, canonicalKey: clean, ambiguous: false };
+    }
+    // 2. 大小写不敏感命中全量规范 ID：若主机库中存在多台仅大小写不同的规范 ID，直接拒绝歧义；
+    //    若唯一，再按范围过滤，绝不因目标在范围外或离线而滑落到别台别名。
+    const ciMatches = allCanonicalByLower.get(lower);
+    if (ciMatches && ciMatches.length > 0) {
+      if (ciMatches.length > 1) {
+        return { ok: false, link: null, canonicalKey: '', ambiguous: true };
+      }
+      const exactKey = ciMatches[0];
+      if (!scopeCanonicalKeys.has(exactKey)) {
+        return { ok: false, link: null, canonicalKey: exactKey, ambiguous: false };
+      }
+      const inRunScope = runScope.includes(exactKey);
+      const link = inRunScope ? (hostByKey.get(exactKey) || null) : null;
+      return { ok: !!link, link, canonicalKey: exactKey, ambiguous: false };
+    }
+    // 3. 经硬边界 validateToolHost 解析名称/IP 别名；一旦明确解析出规范 hostKey，只按精确键查 hostByKey。
+    const check = validateToolHost({ runScope, requested: clean, hosts: state.hosts });
+    if (check.ok && check.hostKey) {
+      const exactKey = String(check.hostKey);
+      const link = runScope.includes(exactKey) ? (hostByKey.get(exactKey) || null) : null;
+      return { ok: !!link, link, canonicalKey: exactKey, ambiguous: false };
+    }
+    // 4. 若命中不可达/已降级主机的名称或 IP，直接返回不可达，不回退到其他在线主机。
+    const unreachMatch = unreachableEntries.find(
+      (u) => u.hostKey === clean
+        || String(u.name || '').toLowerCase() === lower
+        || String(u.host?.host || u.host?.ip || '').toLowerCase() === lower,
+    );
+    if (unreachMatch) {
+      return { ok: false, link: null, canonicalKey: String(unreachMatch.hostKey), ambiguous: false };
+    }
+    // 5. 仅当 state.hosts 未收录时兜底非冲突别名表，且必须仍在 runScope 内。
+    const aliasRec = hostByAlias.get(lower) || null;
+    if (aliasRec && runScope.includes(aliasRec.hostKey)) {
+      return { ok: true, link: aliasRec, canonicalKey: String(aliasRec.hostKey), ambiguous: false };
+    }
+    return { ok: false, link: null, canonicalKey: '', ambiguous: false };
+  };
+  // 会话在回合中途被静默重连后，同步刷新 hostByKey/hostByAlias、scopeEntries 与 allowedIds。
   const syncHostIndex = (hostKey, sessionId) => {
-    const key = String(hostKey || '').trim().toLowerCase();
+    const key = String(hostKey || '').trim();
     if (!key || !sessionId) return;
     if (!allowedIds.includes(sessionId)) allowedIds.push(sessionId);
-    for (const rec of hostIndex.values()) {
-      if (rec && String(rec.hostKey || '').toLowerCase() === key) {
-        rec.sessionId = sessionId;
-        rec.status = 'connected';
-      }
+    const existing = hostByKey.get(key);
+    if (existing) {
+      existing.sessionId = sessionId;
+      existing.status = 'connected';
     }
     for (const e of scopeEntries) {
-      if (e && String(e.hostKey || '').toLowerCase() === key) {
+      if (e && String(e.hostKey || '') === key) {
+        e.unreachable = false;
+        e.errorText = '';
         e.session = e.session ? { ...e.session, sessionId } : { sessionId, host: e.host };
+        if (!reachableEntries.includes(e)) reachableEntries.push(e);
+        const uIdx = unreachableEntries.indexOf(e);
+        if (uIdx >= 0) unreachableEntries.splice(uIdx, 1);
+        if (e.name && !connectedScopeNames.includes(e.name)) connectedScopeNames.push(e.name);
+        if (!existing) {
+          const record = {
+            hostKey: e.hostKey,
+            sessionId,
+            hostName: e.name,
+            host: e.host,
+            status: 'connected',
+          };
+          hostByKey.set(key, record);
+          registerAliases(record, e.name, e.host?.host || e.host?.ip);
+        }
       }
     }
   };
@@ -173,6 +264,22 @@ export async function runAgentSend(thread, binding, {
       const headText = names.length > 1
         ? `${names.length} 台主机不可达（${names.join('、')}${reasons ? `：${reasons}` : ''}）`
         : `${names[0]} 当前不可达（${reasons}）`;
+      const unlinkUnreachableHosts = async () => {
+        const removed = [];
+        for (const u of unreachableEntries.slice()) {
+          if (!unreachableEntries.includes(u) || hostByKey.has(u.hostKey)) continue;
+          const live = connectedSessionForKey(u.hostKey);
+          if (live?.sessionId) {
+            syncHostIndex(u.hostKey, live.sessionId);
+            continue;
+          }
+          await unlinkHost(thread, u.hostKey).catch(() => {});
+          const idx = unreachableEntries.indexOf(u);
+          if (idx >= 0) unreachableEntries.splice(idx, 1);
+          removed.push(u.name);
+        }
+        return removed;
+      };
       const warnNotice = createAiNoticeElement({
         kind: 'unreachable-hosts',
         level: 'warn',
@@ -209,9 +316,7 @@ export async function runAgentSend(thread, binding, {
             action: 'remove-scope-all',
             className: 'is-lost-ghost',
             onClick: async (_e, row) => {
-              for (const u of unreachableEntries) {
-                await unlinkHost(thread, u.hostKey).catch(() => {});
-              }
+              const removedNames = await unlinkUnreachableHosts();
               const left = threadScope(thread, state.hosts);
               if (!left.length) await clearThreadLinks(thread).catch(() => {});
               thread.hostId = left[0] || null;
@@ -219,7 +324,11 @@ export async function runAgentSend(thread, binding, {
               thread.hostName = firstH ? hostLabelOf(firstH) : null;
               // 批量移出不可达主机同样真实缩减了范围：授权/污点清零、full 按全局默认降级并落盘。
               resetScopeGuards(thread);
-              if (row.__label) row.__label.textContent = `已将 ${names.join('、')} 从本会话允许范围移除`;
+              if (row.__label) {
+                row.__label.textContent = removedNames.length
+                  ? `已将 ${removedNames.join('、')} 从本会话允许范围移除`
+                  : '当前范围内无不可达主机';
+              }
               row.querySelector('.ai-notice-actions')?.remove();
               syncScopeUi(true);
             },
@@ -233,15 +342,24 @@ export async function runAgentSend(thread, binding, {
     thread.history.push({ role: 'user', content: activeContent, ...(activeEntryId ? { entryId: activeEntryId } : {}) });
     thread.updatedAt = Date.now();
     bridge.trimAiHistory(thread);
+    bridge.scheduleThreadPersist?.(thread);
     bridge.refreshThreadUi();
     return;
   }
   const primaryEntry = (() => {
     if (normalizedMentions.length === 1) {
       const m = normalizedMentions[0];
-      const hit = reachableEntries.find(
-        (e) => e.hostKey.toLowerCase() === m.hostKey.toLowerCase() || e.name.toLowerCase() === m.label.toLowerCase(),
-      );
+      let hit = null;
+      if (m.hostKey) {
+        if (allKnownCanonicalKeys.has(m.hostKey)) {
+          hit = reachableEntries.find((e) => e.hostKey === m.hostKey) || null;
+        } else {
+          const ci = allCanonicalByLower.get(m.hostKey.toLowerCase());
+          if (ci && ci.length === 1) hit = reachableEntries.find((e) => e.hostKey === ci[0]) || null;
+        }
+      } else {
+        hit = reachableEntries.find((e) => e.name.toLowerCase() === m.label.toLowerCase()) || null;
+      }
       if (hit) return hit;
     }
     return reachableEntries[0];
@@ -288,9 +406,9 @@ export async function runAgentSend(thread, binding, {
   const demoteHost = (hostKey, reason) => {
     const key = String(hostKey || '').trim();
     if (!key) return;
-    const rec = hostIndex.get(key.toLowerCase());
+    const rec = hostByKey.get(key);
     const name = rec?.hostName || hostLabelOf(hostForKey(key)) || key;
-    const idx = reachableEntries.findIndex((e) => String(e.hostKey).toLowerCase() === key.toLowerCase());
+    const idx = reachableEntries.findIndex((e) => String(e.hostKey) === key);
     const entry = idx >= 0 ? reachableEntries.splice(idx, 1)[0] : null;
     if (entry) {
       entry.unreachable = true;
@@ -304,11 +422,14 @@ export async function runAgentSend(thread, binding, {
       const aIdx = sid ? allowedIds.indexOf(sid) : -1;
       if (aIdx >= 0) allowedIds.splice(aIdx, 1);
     }
-    for (const k of [...hostIndex.keys()]) {
-      if (hostIndex.get(k)?.hostName === name) hostIndex.delete(k);
+    hostByKey.delete(key);
+    for (const [alias, aliasRec] of [...hostByAlias.entries()]) {
+      if (aliasRec && String(aliasRec.hostKey || '') === key) {
+        hostByAlias.delete(alias);
+      }
     }
-    if (thread.hostId && String(thread.hostId).toLowerCase() === key.toLowerCase()) {
-      const next = threadScope(thread, state.hosts).find((k) => k.toLowerCase() !== key.toLowerCase());
+    if (thread.hostId && String(thread.hostId) === key) {
+      const next = threadScope(thread, state.hosts).find((k) => k !== key);
       if (next) {
         thread.hostId = next;
         const nextHost = hostForKey(next);
@@ -347,6 +468,11 @@ export async function runAgentSend(thread, binding, {
             await unlinkHost(thread, key).catch(() => {});
             // 移出范围 = 真实改变 thread.scope：授权/污点清零、full 档按全局默认降级、落盘。
             resetScopeGuards(thread);
+            for (let i = unreachableEntries.length - 1; i >= 0; i -= 1) {
+              if (String(unreachableEntries[i]?.hostKey || '') === key) {
+                unreachableEntries.splice(i, 1);
+              }
+            }
             if (row.__label) row.__label.textContent = `${name} 已移出本会话主机范围`;
             row.querySelector('.ai-notice-actions')?.remove();
             syncScopeUi(true);
@@ -443,22 +569,22 @@ export async function runAgentSend(thread, binding, {
     const wanted = String(req.args?.host || '').trim();
     if (wanted) {
       const cleanWanted = wanted.replace(/^@/, '').trim();
-      const check = validateToolHost({
-        runScope,
-        requested: cleanWanted,
-        hosts: state.hosts,
-      });
-      const link = hostIndex.get(cleanWanted.toLowerCase())
-        || (check.ok && check.hostKey ? hostIndex.get(String(check.hostKey).toLowerCase()) : null);
-      if (!check.ok && !link) {
-        return {
-          code: 'out_of_scope',
-          error: `越界拒绝：主机「${cleanWanted}」不在本会话允许范围（${connectedScopeNames.join('、') || '无'}）内，已拒绝连接与执行。`,
-        };
-      }
+      const resolved = resolveTargetHost(cleanWanted);
+      const link = resolved.link;
       if (!link || link.status !== 'connected') {
+        if (resolved.ambiguous) {
+          return {
+            code: 'out_of_scope',
+            error: `目标主机「${cleanWanted}」存在仅大小写不同的重名 ID，请使用精确大小写的主机 ID。`,
+          };
+        }
+        const lower = cleanWanted.toLowerCase();
         const unreach = unreachableEntries.find(
-          (u) => u.hostKey.toLowerCase() === cleanWanted.toLowerCase() || u.name.toLowerCase() === cleanWanted.toLowerCase(),
+          (u) => (resolved.canonicalKey
+            ? String(u.hostKey || '') === resolved.canonicalKey
+            : (String(u.hostKey || '') === cleanWanted
+              || String(u.name || '').toLowerCase() === lower
+              || String(u.host?.host || u.host?.ip || '').toLowerCase() === lower)),
         );
         if (unreach) {
           return {
@@ -606,15 +732,41 @@ export async function runAgentSend(thread, binding, {
           if (isActive()) bridge.aiStickScroll();
         },
         onToolsUnsupported: () => toast('当前模型不支持工具调用，本次改为普通对话', 'info'),
+        confirmContinueRounds: async ({ rounds, maxRounds }) => {
+          if (ctrl.signal.aborted || typeof core.askConfirm !== 'function') return false;
+          thread.pendingConfirm = true;
+          bridge.refreshThreadUi();
+          try {
+            return !!(await core.askConfirm(
+              `本轮 AI 已连续执行 ${rounds} 轮工具调用（单回合软上限 ${maxRounds} 轮），是否继续执行？`,
+              { title: '继续工具调用', okText: '继续执行', cancelText: '暂停', danger: false, signal: ctrl.signal },
+            ));
+          } finally {
+            if (!thread.agentRun || thread.agentRun === agentRun) {
+              thread.pendingConfirm = false;
+              bridge.refreshThreadUi();
+            }
+          }
+        },
+        onMaxRoundsReached: ({ rounds, maxRounds, error }) => {
+          const notice = createAiNoticeElement({
+            kind: 'max-rounds',
+            level: 'warn',
+            iconName: 'alert',
+            text: error || `已达到单回合连续工具调用上限（${maxRounds || rounds} 轮），已自动暂停`,
+          });
+          bridge.appendToThreadView(thread, notice);
+          if (isActive()) bridge.aiStickScroll();
+        },
       },
       signal: ctrl.signal,
       sudoCache,
       sessionIdForHost: (hostName) => {
-        const wanted = String(hostName || '').replace(/^@/, '').trim().toLowerCase();
+        const wanted = String(hostName || '').replace(/^@/, '').trim();
         if (!wanted) {
           return resolveLiveSid(primaryEntry?.hostKey || '', primaryEntry?.session?.sessionId || session?.sessionId);
         }
-        const rec = hostIndex.get(wanted);
+        const rec = resolveTargetHost(wanted).link;
         return rec ? resolveLiveSid(rec.hostKey, rec.sessionId) : null;
       },
       uuid: () => crypto.randomUUID(),

@@ -1,5 +1,7 @@
 //! 会话主循环的 I/O 辅助：输出写出与帧推送、Deactivation-Reactivation 与剪贴板同步。
 
+use std::time::Duration;
+
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::connection_activation::{
@@ -10,10 +12,13 @@ use ironrdp_core::WriteBuf;
 use ironrdp_session::{ActiveStage, ActiveStageOutput};
 use ironrdp_tokio::FramedWrite;
 use tokio::io::{AsyncReadExt as _, ReadHalf, WriteHalf};
+use tokio::sync::watch;
 
 use crate::rdp_clipboard::{build_format_data_response, write_local_clipboard, SharedClip};
 
-use super::{FrameOut, PointerMode, PointerState, RdpTlsStream};
+use super::{wait_cancelled, FrameOut, PointerMode, PointerState, RdpTlsStream};
+
+const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 一帧输出的后续动作。
 pub(super) enum Flow {
@@ -121,45 +126,56 @@ pub(super) async fn drive_reactivation(
     reader: &mut ironrdp_tokio::TokioFramed<ReadHalf<RdpTlsStream>>,
     writer: &mut ironrdp_tokio::TokioFramed<WriteHalf<RdpTlsStream>>,
     factory: &ConnectionActivationFactory,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<Reactivated, String> {
-    let mut sequence = factory.create();
-    let mut buf = WriteBuf::new();
+    let inner = async {
+        let mut sequence = factory.create();
+        let mut buf = WriteBuf::new();
 
-    loop {
-        buf.clear();
-        let written = if sequence.next_pdu_hint().is_some() {
-            let pdu = Box::pin(read_activation_frame(reader, &sequence)).await?;
-            let received_at = reader.last_read_at();
-            sequence
-                .step(&pdu, received_at, &mut buf)
-                .map_err(|e| format!("重激活失败: {e}"))?
-        } else {
-            sequence
-                .step_no_input(&mut buf)
-                .map_err(|e| format!("重激活失败: {e}"))?
-        };
-        if let Some(len) = written.size() {
-            Box::pin(writer.write_all(&buf[..len]))
-                .await
-                .map_err(|e| format!("重激活发送失败: {e}"))?;
-        }
+        loop {
+            buf.clear();
+            let written = if sequence.next_pdu_hint().is_some() {
+                let pdu = Box::pin(read_activation_frame(reader, &sequence)).await?;
+                let received_at = reader.last_read_at();
+                sequence
+                    .step(&pdu, received_at, &mut buf)
+                    .map_err(|e| format!("重激活失败: {e}"))?
+            } else {
+                sequence
+                    .step_no_input(&mut buf)
+                    .map_err(|e| format!("重激活失败: {e}"))?
+            };
+            if let Some(len) = written.size() {
+                Box::pin(writer.write_all(&buf[..len]))
+                    .await
+                    .map_err(|e| format!("重激活发送失败: {e}"))?;
+            }
 
-        if let ConnectionActivationState::Finalized {
-            desktop_size,
-            share_id,
-            static_channel_chunk_size,
-            enable_server_pointer,
-            pointer_software_rendering,
-            ..
-        } = sequence.connection_activation_state()
-        {
-            return Ok(Reactivated {
+            if let ConnectionActivationState::Finalized {
                 desktop_size,
                 share_id,
                 static_channel_chunk_size,
                 enable_server_pointer,
                 pointer_software_rendering,
-            });
+                ..
+            } = sequence.connection_activation_state()
+            {
+                return Ok(Reactivated {
+                    desktop_size,
+                    share_id,
+                    static_channel_chunk_size,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                });
+            }
+        }
+    };
+
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => Err("已手动断开".to_string()),
+        res = tokio::time::timeout(REACTIVATION_TIMEOUT, inner) => {
+            res.map_err(|_| "重激活超时".to_string())?
         }
     }
 }

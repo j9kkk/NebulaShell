@@ -3,12 +3,17 @@ pub mod cache;
 pub mod disk;
 pub mod ports;
 mod ports_parsers;
+pub mod runner;
 
 pub use cache::{clear_session_cache, fetch_disk_usage, fetch_listening_ports};
 #[allow(unused_imports)]
 pub use disk::{parse_disk_usage, DISK_USAGE_PROBE};
+#[cfg(test)]
+pub use ports::parse_listening_ports;
 #[allow(unused_imports)]
-pub use ports::{parse_listening_ports, parse_listening_ports_with_truncation, win_ports_probe_cmd, PORTS_PROBE, WIN_PORTS_PS_SCRIPT};
+pub use ports::{
+    parse_listening_ports_with_truncation, win_ports_probe_cmd, PORTS_PROBE, WIN_PORTS_PS_SCRIPT,
+};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
@@ -62,8 +67,6 @@ esac; echo __NB_DONE__";
 
 /// Windows OpenSSH 资源监控探针原始脚本（经 `-EncodedCommand` 下发，兼容 cmd.exe / PowerShell / MSYS）。
 pub const WIN_PROBE_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; Write-Output '__NB_OS_WINDOWS__'; $cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; $os=Get-CimInstance Win32_OperatingSystem; Write-Output ('CPU=' + $cpu); Write-Output ('MEM=' + $os.TotalVisibleMemorySize + '|' + $os.FreePhysicalMemory); Write-Output '__NB_SEC__'; Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { Write-Output ($_.DeviceID + '|' + $_.Size + '|' + $_.FreeSpace) }; Write-Output '__NB_SEC__'; $rx=0; $tx=0; Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface | Where-Object { $_.Name -notmatch 'Loopback|isatap|Teredo' } | ForEach-Object { $rx += [int64]$_.BytesReceivedPersec; $tx += [int64]$_.BytesSentPersec }; Write-Output ('NET=' + $rx + '|' + $tx); Write-Output '__NB_SEC__'; $d=Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\"; if($d){ Write-Output ('DISKIO=' + $d.DiskReadBytesPersec + '|' + $d.DiskWriteBytesPersec) }; Write-Output '__NB_DONE__'";
-#[allow(dead_code)]
-pub const WIN_PROBE: &str = WIN_PROBE_SCRIPT;
 pub fn win_probe_cmd() -> &'static str {
     static CMD: OnceLock<String> = OnceLock::new();
     CMD.get_or_init(|| ports::encode_powershell_command(WIN_PROBE_SCRIPT))

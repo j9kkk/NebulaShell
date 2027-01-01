@@ -1,262 +1,17 @@
-// 上传(冲突策略)与下载(≥8 MiB 并发分段 + 进度节流)传输原语。
+// 下载(滑窗流水线 + 原子发布 + 进度节流)传输原语；上传实现位于 `upload.rs`。
 use crate::events::emit_evt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+
+pub(crate) use super::upload::upload_with_policy_and_gate;
+#[cfg(test)]
+pub(super) use super::upload::{renamed_upload_name, upload_flags, valid_remote_name};
+pub use super::upload::{upload, upload_with_policy};
 
 /// 与 `sftp:cancel` 共享互斥边界的发布门闩：返回 `true` 表示已原子锁定进入发布
 /// （此后取消请求返回 `gone: true`），返回 `false` 表示取消已被接受、绝不发起发布。
 pub(crate) type PublishGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
-
-/// Backwards-compatible entry point: existing callers must never silently truncate.
-pub async fn upload<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + Sync + 'static>(
-    sftp: &russh_sftp::client::SftpSession,
-    app: E,
-    session_id: String,
-    local_path: &str,
-    remote_dir: &str,
-) -> Result<Value, String> {
-    upload_with_policy(
-        sftp, app, session_id, local_path, remote_dir, None, "error", None, None,
-    )
-    .await
-}
-
-pub(super) fn upload_flags(policy: &str) -> Result<russh_sftp::protocol::OpenFlags, String> {
-    use russh_sftp::protocol::OpenFlags;
-    match policy {
-        "error" | "skip" | "rename" | "overwrite" => {
-            // 所有策略都先写任务私有 .nbpart 临时文件(独占创建),成功后
-            // rename 发布 —— 绝不直接写正式路径,取消/失败不留半截文件,
-            // 覆盖也不再提前 TRUNCATE 原文件(rename 即原子替换)。
-            Ok(OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE)
-        }
-        _ => Err("未知上传冲突策略".into()),
-    }
-}
-
-pub(super) fn valid_remote_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-}
-
-pub(super) fn renamed_upload_name(name: &str, index: usize) -> String {
-    crate::session_meta::numbered_name(name, index)
-}
-
-/// Exclusive CREATE is the backend guard, including a race after a frontend list.
-/// Only the explicitly selected overwrite policy can ever request TRUNCATE.
-/// task_id/cancel:任务中心归属与在途取消;取消返回 cancelled 而非报错。
-#[allow(clippy::too_many_arguments)]
-pub async fn upload_with_policy<
-    R: tauri::Runtime,
-    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
->(
-    sftp: &russh_sftp::client::SftpSession,
-    app: E,
-    session_id: String,
-    local_path: &str,
-    remote_dir: &str,
-    remote_name: Option<&str>,
-    conflict_policy: &str,
-    task_id: Option<&str>,
-    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<Value, String> {
-    upload_with_policy_and_gate(
-        sftp,
-        app,
-        session_id,
-        local_path,
-        remote_dir,
-        remote_name,
-        conflict_policy,
-        task_id,
-        cancel,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn upload_with_policy_and_gate<
-    R: tauri::Runtime,
-    E: tauri::Emitter<R> + Clone + Send + Sync + 'static,
->(
-    sftp: &russh_sftp::client::SftpSession,
-    app: E,
-    session_id: String,
-    local_path: &str,
-    remote_dir: &str,
-    remote_name: Option<&str>,
-    conflict_policy: &str,
-    task_id: Option<&str>,
-    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    publish_gate: Option<PublishGate>,
-) -> Result<Value, String> {
-    use std::sync::atomic::Ordering;
-    let default_name = PathBuf::from(local_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .ok_or("本地文件名无效")?;
-    let name = remote_name.unwrap_or(&default_name);
-    if !valid_remote_name(name) || !remote_dir.starts_with('/') || remote_dir.contains('\0') {
-        return Err("上传目标必须是绝对目录与单个文件名".into());
-    }
-    let mut local = tokio::fs::File::open(local_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let metadata = local.metadata().await.map_err(|e| e.to_string())?;
-    if !metadata.is_file() {
-        return Err("仅支持上传普通文件".into());
-    }
-    let total = metadata.len();
-    let mut chosen_name = name.to_string();
-    let mut remote_path;
-    let mut attempt = 0;
-    // 冲突探测循环:确定一个"不存在(skip 除外)或允许覆盖"的最终名字
-    if conflict_policy != "overwrite" {
-        loop {
-            remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), chosen_name);
-            match sftp
-                .open_with_flags(&remote_path, upload_flags(conflict_policy)?)
-                .await
-            {
-                // 独占创建成功 = 名字可用。探测本身已在服务器留下 0 字节占位
-                // 文件 —— 必须立即删除:发布若走普通 RENAME(不支持
-                // posix-rename 的服务端)目标存在必失败,占位文件就会以
-                // "0 字节上传成功"的假象留在服务器上。
-                Ok(f) => {
-                    drop(f);
-                    if let Err(e) = sftp.remove_file(&remote_path).await {
-                        return Err(format!("上传冲突探测清理失败: {e}"));
-                    }
-                    break;
-                }
-                Err(e) => {
-                    // SFTP v3 servers commonly report generic Failure for EEXIST.
-                    // lstat distinguishes a collision from permissions/transport failures.
-                    if sftp.symlink_metadata(&remote_path).await.is_err() {
-                        return Err(e.to_string());
-                    }
-                    match conflict_policy {
-                        "skip" => return Ok(json!({ "remotePath": remote_path, "skipped": true })),
-                        "rename" if attempt < 1000 => {
-                            attempt += 1;
-                            chosen_name = renamed_upload_name(name, attempt);
-                        }
-                        "rename" => return Err("找不到可用的上传文件名(已尝试 1000 个)".into()),
-                        _ => return Ok(json!({ "remotePath": remote_path, "conflict": true })),
-                    }
-                }
-            }
-        }
-    } else {
-        // 覆盖:发布前确认目标不是目录/符号链接 —— rename 到这些对象上
-        // 会失败或造成替换语义错误,提前如实报错。
-        remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), chosen_name);
-        if let Ok(meta) = sftp.symlink_metadata(&remote_path).await {
-            if meta.is_dir() || meta.is_symlink() {
-                return Err("不能覆盖目录或符号链接".into());
-            }
-        }
-    }
-    // 写入任务私有的 .nbpart 临时文件:取消/失败/断连都只留临时文件,
-    // 正式路径永远看不到半成品(与跨主机复制、目录下载同一契约)。
-    let final_path = remote_path.clone();
-    let part_path = format!(
-        "{}/.{}.nbpart-{}",
-        remote_dir.trim_end_matches('/'),
-        chosen_name,
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
-    let mut remote = match sftp
-        .open_with_flags(&part_path, upload_flags(conflict_policy)?)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut sent: u64 = 0;
-    let mut throttle = ProgressThrottle::new();
-    let mut cancelled = false;
-    loop {
-        if cancel
-            .as_ref()
-            .map(|c| c.load(Ordering::Acquire))
-            .unwrap_or(false)
-        {
-            cancelled = true;
-            break;
-        }
-        let n = match local.read(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
-                drop(remote);
-                let _ = sftp.remove_file(&part_path).await;
-                return Err(e.to_string());
-            }
-        };
-        if n == 0 {
-            break;
-        }
-        if let Err(e) = remote.write_all(&buf[..n]).await {
-            drop(remote);
-            let _ = sftp.remove_file(&part_path).await;
-            return Err(e.to_string());
-        }
-        sent += n as u64;
-        if let Some(pct) = throttle.tick(sent, total) {
-            crate::events::emit_evt(
-                &app,
-                "sftp:progress",
-                json!({ "sessionId": session_id, "taskId": task_id, "op": "upload", "name": chosen_name, "remoteDir": remote_dir, "remotePath": final_path, "pct": pct, "bytes": sent, "total": total }),
-            );
-        }
-    }
-    if cancelled {
-        remote.shutdown().await.ok();
-        let _ = sftp.remove_file(&part_path).await;
-        return Ok(json!({ "remotePath": final_path, "cancelled": true }));
-    }
-    if let Err(e) = remote.shutdown().await {
-        let _ = sftp.remove_file(&part_path).await;
-        return Err(e.to_string());
-    }
-    // 紧挨发布前检查取消/提交门闩，避免在 shutdown 期间被接受的取消仍发起发布。
-    let can_publish = match &publish_gate {
-        Some(gate) => gate(),
-        None => !cancel
-            .as_ref()
-            .map(|c| c.load(Ordering::Acquire))
-            .unwrap_or(false),
-    };
-    if !can_publish {
-        let _ = sftp.remove_file(&part_path).await;
-        return Ok(json!({ "remotePath": final_path, "cancelled": true }));
-    }
-    // 发布:non-overwrite 优先走 hardlink@openssh.com(未声明扩展的标准 SFTP v3 回退普通 RENAME);
-    // 仅显式 overwrite 走 posix-rename 原子替换。若服务端不支持 posix-rename,
-    // russh-sftp 仅回退普通 RENAME 而不会删除目标,确保不会误删原件。
-    let published = super::publish_remote_file(
-        sftp,
-        &part_path,
-        &final_path,
-        conflict_policy == "overwrite",
-    )
-    .await;
-    if let Err(e) = published {
-        let _ = sftp.remove_file(&part_path).await;
-        return Err(format!("发布上传文件失败: {e}"));
-    }
-    Ok(
-        json!({ "remotePath": final_path, "renamed": chosen_name != name, "skipped": false, "bytes": sent }),
-    )
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DownloadConflictPolicy {
@@ -345,11 +100,11 @@ pub(super) enum PublishNoOverwriteError {
     Other(String),
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
-pub(super) enum PublishNoReplaceMode {
+pub(crate) enum PublishNoReplaceMode {
     #[default]
     Native,
-    #[cfg(test)]
     SimulateUnsupported,
 }
 
@@ -405,29 +160,25 @@ where
     Ok(())
 }
 
-pub(super) async fn publish_no_overwrite_keep_part_with_mode(
+pub(super) async fn publish_no_overwrite_keep_part(
     part_path: &std::path::Path,
     target_path: &std::path::Path,
-    mode: PublishNoReplaceMode,
+    #[cfg(test)] mode: PublishNoReplaceMode,
 ) -> Result<(), PublishNoOverwriteError> {
-    match mode {
-        PublishNoReplaceMode::Native => {
-            publish_no_overwrite_keep_part_with(part_path, target_path, |src, dst| {
-                tokio::fs::hard_link(src, dst)
-            })
-            .await
-        }
-        #[cfg(test)]
-        PublishNoReplaceMode::SimulateUnsupported => {
-            publish_no_overwrite_keep_part_with(part_path, target_path, |_, _| async {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "simulated hard_link unsupported",
-                ))
-            })
-            .await
-        }
+    #[cfg(test)]
+    if matches!(mode, PublishNoReplaceMode::SimulateUnsupported) {
+        return publish_no_overwrite_keep_part_with(part_path, target_path, |_, _| async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "simulated hard_link unsupported",
+            ))
+        })
+        .await;
     }
+    publish_no_overwrite_keep_part_with(part_path, target_path, |src, dst| {
+        tokio::fs::hard_link(src, dst)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -436,7 +187,7 @@ pub(super) async fn publish_no_overwrite_with_mode(
     target_path: &std::path::Path,
     mode: PublishNoReplaceMode,
 ) -> Result<(), PublishNoOverwriteError> {
-    publish_no_overwrite_keep_part_with_mode(part_path, target_path, mode).await?;
+    publish_no_overwrite_keep_part(part_path, target_path, mode).await?;
     remove_temp_file(part_path).await;
     Ok(())
 }
@@ -478,16 +229,24 @@ where
     Err("找不到可用的本地文件名(已尝试 1000 个)".into())
 }
 
-pub(super) async fn publish_local_with_rename_keep_part_with_mode(
+pub(super) async fn publish_local_with_rename_keep_part(
     part_path: &std::path::Path,
     base_target: &std::path::Path,
     file_name: &str,
-    mode: PublishNoReplaceMode,
+    #[cfg(test)] mode: PublishNoReplaceMode,
 ) -> Result<PathBuf, String> {
     publish_local_with_rename_with(part_path, base_target, file_name, move |src, dst| {
         let src = src.to_path_buf();
         let dst = dst.to_path_buf();
-        async move { publish_no_overwrite_keep_part_with_mode(&src, &dst, mode).await }
+        async move {
+            publish_no_overwrite_keep_part(
+                &src,
+                &dst,
+                #[cfg(test)]
+                mode,
+            )
+            .await
+        }
     })
     .await
 }
@@ -534,7 +293,7 @@ pub async fn download<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
     task_id: Option<&str>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
-    download_with_policy(
+    download_with_policy_and_gate(
         sftp,
         app,
         session_id,
@@ -544,6 +303,7 @@ pub async fn download<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + S
         "overwrite",
         task_id,
         cancel,
+        None,
     )
     .await
 }
@@ -605,8 +365,6 @@ pub(crate) async fn download_with_policy_and_gate<
         task_id,
         cancel,
         publish_gate,
-        false,
-        PublishNoReplaceMode::Native,
         #[cfg(test)]
         DownloadTestHooks::default(),
     )
@@ -619,6 +377,8 @@ pub(crate) struct DownloadTestHooks {
     pub(crate) before_overwrite_commit: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) after_overwrite_gate: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) before_commit_link_or_rename: Option<Box<dyn FnOnce(&std::path::Path) + Send>>,
+    pub(crate) inject_flush_error: bool,
+    pub(crate) publish_mode: PublishNoReplaceMode,
 }
 
 #[cfg(test)]
@@ -650,8 +410,6 @@ pub(crate) async fn download_with_policy_for_test<
         task_id,
         cancel,
         publish_gate,
-        false,
-        PublishNoReplaceMode::Native,
         hooks,
     )
     .await
@@ -684,9 +442,10 @@ pub(crate) async fn download_with_policy_inject_flush_error<
         task_id,
         cancel,
         None,
-        true,
-        PublishNoReplaceMode::Native,
-        DownloadTestHooks::default(),
+        DownloadTestHooks {
+            inject_flush_error: true,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -719,9 +478,10 @@ pub(super) async fn download_with_policy_publish_mode<
         task_id,
         cancel,
         None,
-        false,
-        publish_mode,
-        DownloadTestHooks::default(),
+        DownloadTestHooks {
+            publish_mode,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -745,8 +505,6 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
     task_id: Option<&str>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     publish_gate: Option<PublishGate>,
-    inject_flush_error: bool,
-    publish_mode: PublishNoReplaceMode,
     #[cfg(test)] test_hooks: DownloadTestHooks,
 ) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
@@ -891,7 +649,8 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
                 remove_temp_file(&part_path).await;
                 return Err(format!("刷新本地临时文件失败: {e}"));
             }
-            if inject_flush_error {
+            #[cfg(test)]
+            if test_hooks.inject_flush_error {
                 drop(local);
                 remove_temp_file(&part_path).await;
                 return Err("刷新本地临时文件失败: simulated flush error".to_string());
@@ -927,7 +686,6 @@ async fn download_impl<R: tauri::Runtime, E: tauri::Emitter<R> + Clone + Send + 
         publish_gate.as_ref(),
         None,
         Some(open_part),
-        publish_mode,
         #[cfg(test)]
         test_hooks,
     )
@@ -999,6 +757,127 @@ fn stage_verified_part(
     Ok(staged)
 }
 
+/// 非覆盖策略（Error / Skip / Rename）共用的原子暂存、硬链接发布与临时文件回收流程。
+#[allow(clippy::too_many_arguments)]
+async fn publish_no_overwrite_staged(
+    part_path: &std::path::Path,
+    final_path: &std::path::Path,
+    local_path: &str,
+    file_name: &str,
+    policy: DownloadConflictPolicy,
+    bytes: u64,
+    open_part: Option<std::fs::File>,
+    #[cfg(test)] test_hooks: DownloadTestHooks,
+) -> Result<Value, String> {
+    let expected_id = if let Some(ref file) = open_part {
+        match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
+            Ok(id) => Some(id),
+            Err(msg) => {
+                drop(open_part);
+                remove_temp_file(part_path).await;
+                return Err(msg);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if let Some(hook) = test_hooks.before_commit_link_or_rename {
+        hook(part_path);
+    }
+    #[cfg(test)]
+    let use_native_stage = matches!(test_hooks.publish_mode, PublishNoReplaceMode::Native);
+    #[cfg(not(test))]
+    let use_native_stage = true;
+    let staged = if let (Some(ref id), true) = (&expected_id, use_native_stage) {
+        match stage_verified_part(part_path, id) {
+            Ok(s) => Some(s),
+            Err(StagePartError::IdentityMismatch(msg)) => {
+                drop(open_part);
+                return Err(msg);
+            }
+            Err(StagePartError::HardLinkUnsupported(e)) => {
+                drop(open_part);
+                remove_temp_file(part_path).await;
+                return Err(format!(
+                    "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
+                ));
+            }
+            Err(StagePartError::Io(e)) => {
+                drop(open_part);
+                remove_temp_file(part_path).await;
+                return Err(format!("发布下载文件失败: {e}"));
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    drop(open_part);
+    let src_for_link = staged
+        .as_ref()
+        .map(|s| s.path.as_path())
+        .unwrap_or(part_path);
+    let outcome = match policy {
+        DownloadConflictPolicy::Rename => {
+            let res = publish_local_with_rename_keep_part(
+                src_for_link,
+                final_path,
+                file_name,
+                #[cfg(test)]
+                test_hooks.publish_mode,
+            )
+            .await;
+            res.map(|published| {
+                json!({
+                    "localPath": published.to_string_lossy(),
+                    "renamed": published != final_path,
+                    "skipped": false,
+                    "bytes": bytes,
+                })
+            })
+        }
+        DownloadConflictPolicy::Error | DownloadConflictPolicy::Skip => {
+            match publish_no_overwrite_keep_part(
+                src_for_link,
+                final_path,
+                #[cfg(test)]
+                test_hooks.publish_mode,
+            )
+            .await
+            {
+                Ok(()) if policy == DownloadConflictPolicy::Skip => {
+                    Ok(json!({ "localPath": local_path, "bytes": bytes, "skipped": false }))
+                }
+                Ok(()) => Ok(json!({ "localPath": local_path, "bytes": bytes })),
+                Err(PublishNoOverwriteError::AlreadyExists)
+                    if policy == DownloadConflictPolicy::Skip =>
+                {
+                    Ok(json!({ "localPath": local_path, "skipped": true }))
+                }
+                Err(PublishNoOverwriteError::AlreadyExists) => {
+                    Ok(json!({ "localPath": local_path, "conflict": true }))
+                }
+                Err(
+                    PublishNoOverwriteError::Unsupported(e) | PublishNoOverwriteError::Other(e),
+                ) => Err(format!("发布下载文件失败: {e}")),
+            }
+        }
+        DownloadConflictPolicy::Overwrite => unreachable!("overwrite handled separately"),
+    };
+    drop(staged);
+    if let Some(ref id) = expected_id {
+        if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
+            remove_temp_file(part_path).await;
+        }
+    } else {
+        remove_temp_file(part_path).await;
+    }
+    #[cfg(not(windows))]
+    drop(open_part);
+    outcome
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_downloaded_part(
     part_path: &std::path::Path,
@@ -1011,15 +890,10 @@ pub(super) async fn publish_downloaded_part(
     publish_gate: Option<&PublishGate>,
     pause_task_id: Option<&str>,
     open_part: Option<std::fs::File>,
-    publish_mode: PublishNoReplaceMode,
     #[cfg(test)] test_hooks: DownloadTestHooks,
 ) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
-    let cancelled = || {
-        cancel
-            .map(|c| c.load(Ordering::Acquire))
-            .unwrap_or(false)
-    };
+    let cancelled = || cancel.map(|c| c.load(Ordering::Acquire)).unwrap_or(false);
     let handle_cancelled = |part: &std::path::Path| {
         let keep_for_pause =
             pause_task_id.is_some_and(|id| super::resume::is_pause_requested(Some(id)));
@@ -1119,7 +993,8 @@ pub(super) async fn publish_downloaded_part(
                     #[cfg(unix)]
                     if let Some(mode) = preserved_mode {
                         use std::os::unix::fs::PermissionsExt;
-                        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode))
+                        {
                             return OverwritePublishOutcome::IoErr(e);
                         }
                     }
@@ -1230,9 +1105,7 @@ pub(super) async fn publish_downloaded_part(
                 OverwritePublishOutcome::Published => {
                     Ok(json!({ "localPath": local_path, "bytes": bytes }))
                 }
-                OverwritePublishOutcome::Cancelled => {
-                    handle_cancelled(part_path).await
-                }
+                OverwritePublishOutcome::Cancelled => handle_cancelled(part_path).await,
                 OverwritePublishOutcome::TargetIsDir => {
                     remove_temp_file(part_path).await;
                     Err("不能覆盖本地目录".into())
@@ -1243,225 +1116,25 @@ pub(super) async fn publish_downloaded_part(
                 }
             }
         }
-        DownloadConflictPolicy::Error => {
+        DownloadConflictPolicy::Error
+        | DownloadConflictPolicy::Skip
+        | DownloadConflictPolicy::Rename => {
             if !enter_publish() {
                 drop(open_part);
                 return handle_cancelled(part_path).await;
             }
-            let expected_id = if let Some(ref file) = open_part {
-                match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
-                    Ok(id) => Some(id),
-                    Err(msg) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(msg);
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(test)]
-            if let Some(hook) = test_hooks.before_commit_link_or_rename {
-                hook(part_path);
-            }
-            let staged = if let (Some(ref id), PublishNoReplaceMode::Native) =
-                (&expected_id, publish_mode)
-            {
-                match stage_verified_part(part_path, id) {
-                    Ok(s) => Some(s),
-                    Err(StagePartError::IdentityMismatch(msg)) => {
-                        drop(open_part);
-                        return Err(msg);
-                    }
-                    Err(StagePartError::HardLinkUnsupported(e)) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(format!(
-                            "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
-                        ));
-                    }
-                    Err(StagePartError::Io(e)) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(format!("发布下载文件失败: {e}"));
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(windows)]
-            drop(open_part);
-            let src_for_link = staged.as_ref().map(|s| s.path.as_path()).unwrap_or(part_path);
-            let pub_res =
-                publish_no_overwrite_keep_part_with_mode(src_for_link, final_path, publish_mode)
-                    .await;
-            drop(staged);
-            if let Some(ref id) = expected_id {
-                if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
-                    remove_temp_file(part_path).await;
-                }
-            } else {
-                remove_temp_file(part_path).await;
-            }
-            #[cfg(not(windows))]
-            drop(open_part);
-            match pub_res {
-                Ok(()) => Ok(json!({ "localPath": local_path, "bytes": bytes })),
-                Err(PublishNoOverwriteError::AlreadyExists) => {
-                    Ok(json!({ "localPath": local_path, "conflict": true }))
-                }
-                Err(
-                    PublishNoOverwriteError::Unsupported(e) | PublishNoOverwriteError::Other(e),
-                ) => Err(format!("发布下载文件失败: {e}")),
-            }
-        }
-        DownloadConflictPolicy::Skip => {
-            if !enter_publish() {
-                drop(open_part);
-                return handle_cancelled(part_path).await;
-            }
-            let expected_id = if let Some(ref file) = open_part {
-                match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
-                    Ok(id) => Some(id),
-                    Err(msg) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(msg);
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(test)]
-            if let Some(hook) = test_hooks.before_commit_link_or_rename {
-                hook(part_path);
-            }
-            let staged = if let (Some(ref id), PublishNoReplaceMode::Native) =
-                (&expected_id, publish_mode)
-            {
-                match stage_verified_part(part_path, id) {
-                    Ok(s) => Some(s),
-                    Err(StagePartError::IdentityMismatch(msg)) => {
-                        drop(open_part);
-                        return Err(msg);
-                    }
-                    Err(StagePartError::HardLinkUnsupported(e)) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(format!(
-                            "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
-                        ));
-                    }
-                    Err(StagePartError::Io(e)) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(format!("发布下载文件失败: {e}"));
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(windows)]
-            drop(open_part);
-            let src_for_link = staged.as_ref().map(|s| s.path.as_path()).unwrap_or(part_path);
-            let pub_res =
-                publish_no_overwrite_keep_part_with_mode(src_for_link, final_path, publish_mode)
-                    .await;
-            drop(staged);
-            if let Some(ref id) = expected_id {
-                if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
-                    remove_temp_file(part_path).await;
-                }
-            } else {
-                remove_temp_file(part_path).await;
-            }
-            #[cfg(not(windows))]
-            drop(open_part);
-            match pub_res {
-                Ok(()) => Ok(json!({ "localPath": local_path, "bytes": bytes, "skipped": false })),
-                Err(PublishNoOverwriteError::AlreadyExists) => {
-                    Ok(json!({ "localPath": local_path, "skipped": true }))
-                }
-                Err(
-                    PublishNoOverwriteError::Unsupported(e) | PublishNoOverwriteError::Other(e),
-                ) => Err(format!("发布下载文件失败: {e}")),
-            }
-        }
-        DownloadConflictPolicy::Rename => {
-            if !enter_publish() {
-                drop(open_part);
-                return handle_cancelled(part_path).await;
-            }
-            let expected_id = if let Some(ref file) = open_part {
-                match super::resume::verify_open_part_ready_for_publish(file, part_path, bytes) {
-                    Ok(id) => Some(id),
-                    Err(msg) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(msg);
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(test)]
-            if let Some(hook) = test_hooks.before_commit_link_or_rename {
-                hook(part_path);
-            }
-            let staged = if let (Some(ref id), PublishNoReplaceMode::Native) =
-                (&expected_id, publish_mode)
-            {
-                match stage_verified_part(part_path, id) {
-                    Ok(s) => Some(s),
-                    Err(StagePartError::IdentityMismatch(msg)) => {
-                        drop(open_part);
-                        return Err(msg);
-                    }
-                    Err(StagePartError::HardLinkUnsupported(e)) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(format!(
-                            "发布下载文件失败: 当前文件系统不支持原子非覆盖发布（硬链接不可用: {e}），为避免覆盖已有文件已安全中止，未修改或删除目标文件"
-                        ));
-                    }
-                    Err(StagePartError::Io(e)) => {
-                        drop(open_part);
-                        remove_temp_file(part_path).await;
-                        return Err(format!("发布下载文件失败: {e}"));
-                    }
-                }
-            } else {
-                None
-            };
-            #[cfg(windows)]
-            drop(open_part);
-            let src_for_link = staged.as_ref().map(|s| s.path.as_path()).unwrap_or(part_path);
-            let pub_res = publish_local_with_rename_keep_part_with_mode(
-                src_for_link,
+            publish_no_overwrite_staged(
+                part_path,
                 final_path,
+                local_path,
                 file_name,
-                publish_mode,
+                policy,
+                bytes,
+                open_part,
+                #[cfg(test)]
+                test_hooks,
             )
-            .await;
-            drop(staged);
-            if let Some(ref id) = expected_id {
-                if super::resume::verify_path_matches_identity(id, part_path, "").is_ok() {
-                    remove_temp_file(part_path).await;
-                }
-            } else {
-                remove_temp_file(part_path).await;
-            }
-            #[cfg(not(windows))]
-            drop(open_part);
-            match pub_res {
-                Ok(published) => Ok(json!({
-                    "localPath": published.to_string_lossy(),
-                    "renamed": published != final_path,
-                    "skipped": false,
-                    "bytes": bytes,
-                })),
-                Err(e) => Err(e),
-            }
+            .await
         }
     }
 }

@@ -379,10 +379,9 @@ impl SftpHandler for MockSftpFs {
             );
         }
         if self.advertised_limits.is_some() {
-            version.extensions.insert(
-                russh_sftp::extensions::LIMITS.to_string(),
-                "1".to_string(),
-            );
+            version
+                .extensions
+                .insert(russh_sftp::extensions::LIMITS.to_string(), "1".to_string());
         }
         std::future::ready(Ok(version))
     }
@@ -557,26 +556,27 @@ impl SftpHandler for MockSftpFs {
             && self
                 .drop_armed
                 .swap(false, std::sync::atomic::Ordering::SeqCst);
-        let should_drop_offset = self.drop_stream_after_offset.as_ref().is_some_and(
-            |(min_off, remaining)| {
-                if offset < *min_off {
-                    return false;
-                }
-                let mut cur = remaining.load(Ordering::SeqCst);
-                while cur > 0 {
-                    match remaining.compare_exchange(
-                        cur,
-                        cur - 1,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => return true,
-                        Err(actual) => cur = actual,
+        let should_drop_offset =
+            self.drop_stream_after_offset
+                .as_ref()
+                .is_some_and(|(min_off, remaining)| {
+                    if offset < *min_off {
+                        return false;
                     }
-                }
-                false
-            },
-        );
+                    let mut cur = remaining.load(Ordering::SeqCst);
+                    while cur > 0 {
+                        match remaining.compare_exchange(
+                            cur,
+                            cur - 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => return true,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                    false
+                });
         let should_drop = should_drop_path || should_drop_offset;
         let stall_delay = self
             .stall_once_at_offset
@@ -882,9 +882,10 @@ impl SftpHandler for MockSftpFs {
                     reply_data.extend_from_slice(&max_read.to_be_bytes());
                     reply_data.extend_from_slice(&(262144u64).to_be_bytes());
                     reply_data.extend_from_slice(&max_handles.to_be_bytes());
-                    return Ok(Packet::ExtendedReply(
-                        russh_sftp::protocol::ExtendedReply { id, data: reply_data },
-                    ));
+                    return Ok(Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                        id,
+                        data: reply_data,
+                    }));
                 }
                 return Err(StatusReply::new(StatusCode::OpUnsupported));
             }

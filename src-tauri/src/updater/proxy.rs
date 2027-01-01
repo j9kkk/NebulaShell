@@ -439,16 +439,77 @@ fn read_windows_system_proxy(target_host: &str) -> Option<String> {
     windows_system_proxy(enable != 0, &server, &override_list, target_host)
 }
 
+/// macOS `scutil --proxy` 外部命令探测超时上限，避免系统 configd 异常时卡死检查更新状态机。
 #[cfg(target_os = "macos")]
-fn read_macos_system_proxy(target_host: &str) -> Option<String> {
-    let output = std::process::Command::new("scutil")
-        .arg("--proxy")
-        .output()
+const SCUTIL_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 带超时上限与输出读取线程执行只读探测子进程（最大读取 256 KiB）：
+/// - 独立线程持续排空 stdout 并经 `sync_channel` 回传，避免输出超过管道缓冲区时互锁；
+/// - 同一 `deadline` 同时约束子进程退出与 stdout EOF 读完，即使后代进程继承了 stdout 管道也不会绕过超时；
+/// - 超时后立即 `kill()` 并 `wait()` 回收直接子进程，随后降级返回 `None`。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_command_stdout_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const MAX_STDOUT_BYTES: u64 = 256 * 1024;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                };
+                std::thread::sleep(rem.min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
         return None;
     }
-    parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout), target_host)
+    let bytes = rx.try_recv().ok().or_else(|| {
+        deadline
+            .checked_duration_since(Instant::now())
+            .and_then(|rem| rx.recv_timeout(rem).ok())
+    })?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_system_proxy(target_host: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("scutil");
+    cmd.arg("--proxy");
+    let stdout = run_command_stdout_with_timeout(&mut cmd, SCUTIL_PROXY_TIMEOUT)?;
+    parse_scutil_proxy(&stdout, target_host)
 }
 
 /// 去掉文本里所有 `scheme://userinfo@host` 的 userinfo 段,避免代理账号密码进错误详情。

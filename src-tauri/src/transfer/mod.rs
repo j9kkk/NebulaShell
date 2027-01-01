@@ -271,7 +271,7 @@ pub(super) async fn alloc_part(
 ) -> Option<String> {
     let tag = &task_id[..8.min(task_id.len())];
     for i in 0..8 {
-        let candidate = format!("{dir}/.{name}.nbpart-{tag}-{i}");
+        let candidate = join_remote(dir, &format!(".{name}.nbpart-{tag}-{i}"));
         let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
         if let Ok(f) = sftp.open_with_flags(&candidate, flags).await {
             let _ = f.close().await;

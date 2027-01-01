@@ -40,14 +40,16 @@ function sidebarDom() {
     <input id="host-search" type="text" />
     <span id="host-count"></span>
     <div id="host-list"></div>
-    <div id="welcome-recent"></div>
-    <span id="welcome-host-count"></span>`;
+    <div id="welcome">
+      <div id="welcome-recent"></div>
+      <span id="welcome-host-count"></span>
+    </div>`;
   return dom;
 }
 
 async function loadSidebar({ hosts, ui = {}, onGroupOf, api, askConfirm, bindMenuButton, showCtxMenu, toast } = {}) {
   const dom = sidebarDom();
-  const state = { settings: { ui }, hosts, sessions: new Map(), activeId: null };
+  const state = { settings: { ui }, hosts, sessions: new Map(), tabs: new Map(), layout: null, workspace: { mode: 'tabbed' }, activeId: null };
   const stubs = {
     'src/modules/core.js': {
       $: (sel) => dom.document.querySelector(sel),
@@ -307,4 +309,118 @@ test('F-003 首次键盘聚焦 .hi-menu 按 ArrowDown 直接打开菜单（捕�
   menuBtn.dispatchEvent(ev);
   assert.equal(opened.length, 1, '首次键盘 ArrowDown 必须直接触发共用菜单逻辑');
   assert.ok(opened[0].length > 0, '菜单应包含主机操作项');
+});
+
+test('F-014 回归:标签打开期间新增主机后关闭最后一个标签，#welcome 发射台立即可见刷新', async () => {
+  const dom = sidebarDom();
+  const state = {
+    settings: { ui: {} },
+    hosts: [],
+    sessions: new Map(),
+    tabs: new Map(),
+    layout: null,
+    workspace: { mode: 'tabbed' },
+    activeId: null,
+  };
+  const coreStub = {
+    $: (sel) => dom.document.querySelector(sel),
+    activeTab: () => null,
+    api: async () => ({}),
+    askConfirm: async () => true,
+    bindMenuButton() {},
+    closeModal() {},
+    copyText: async () => true,
+    hasOpenModal: () => false,
+    openExternalLink() {},
+    openModal() {},
+    showCtxMenu() {},
+    toast() {},
+    state,
+  };
+  const noop = () => {};
+  const sessionMod = await loadModule('src/modules/terminal/session.js', {
+    stubs: {
+      'src/modules/core.js': coreStub,
+      'src/modules/terminal/shared-state.js': { focusState: {}, lastResize: new WeakMap() },
+      'src/modules/keymap.js': { appShortcutOf: noop, matchAction: noop },
+      'src/modules/monitor.js': { dropSessionMetrics: noop, renderMonitorBar: noop, renderMonitorDrawer: noop },
+      'src/modules/sftp.js': { syncFilePaneTerminalEntries: noop },
+      'src/modules/file-transfer.js': { confirmTransferInterrupt: async () => true },
+      'src/shared/cmdline.js': { feed: noop },
+      '@xterm/xterm': { Terminal: class {} },
+      '@xterm/addon-fit': { FitAddon: class {} },
+      '@xterm/addon-search': { SearchAddon: class {} },
+      '@xterm/addon-web-links': { WebLinksAddon: class {} },
+      '@xterm/addon-image': { ImageAddon: class {} },
+      'src/modules/theme.js': { clampTermFontSize: (v) => v, termFontStack: () => '', termTheme: () => ({}) },
+      'src/modules/terminal/hub.js': { hub: {} },
+      'src/modules/terminal/clipboard.js': { readClipboardText: async () => '' },
+      'src/modules/terminal/stream.js': { enqueueSshData: noop, flushSshData: noop, appendCollectedOutput: noop, initOutputBuffer: noop },
+    },
+    globals: dom.globals,
+  });
+  const sidebarMod = await loadModule('src/modules/hosts/sidebar.js', {
+    stubs: {
+      'src/modules/core.js': coreStub,
+      'src/modules/overlay-manager.js': { openOverlay: noop, closeOverlay: noop },
+      'src/modules/terminal.js': {
+        connectHost: noop,
+        refreshPickers: noop,
+        rankPickerHosts: (q, list) => ({ hosts: list || [], filtered: false }),
+      },
+      'src/shared/icons.js': { icon: () => '' },
+      'src/shared/menu-spec.js': { ctxSections },
+      'src/shared/host-util.js': {
+        DEFAULT_GROUP: '我的主机',
+        escapeHtml: (v) => String(v ?? ''),
+        groupOf: (h) => h.group || '我的主机',
+        hostAddressLabel: (h) => `${h.username || 'root'}@${h.host}:${h.port || 22}`,
+      },
+    },
+    globals: dom.globals,
+  });
+  // 与 src/modules/entry.js boot() 一致的装配回调
+  sessionMod.setWelcomeRenderer(sidebarMod.renderWelcomeLaunchpad);
+
+  // 1. 初始无主机，#welcome 可见，显示空态引导
+  sidebarMod.renderHosts();
+  const welcome = dom.document.querySelector('#welcome');
+  assert.equal(welcome.classList.contains('hidden'), false);
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-empty').length, 1);
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-card').length, 0);
+
+  // 2. 打开空标签 → #welcome 隐藏
+  state.layout = { type: 'leaf', paneId: 'pane-1' };
+  sessionMod.updateWelcome();
+  assert.equal(welcome.classList.contains('hidden'), true);
+
+  // 3. 隐藏期间新增主机：跳过发射台重绘（仍保持旧空态 DOM，避免隐藏态白干活）
+  state.hosts.push({ id: 'h1', name: 'prod-1', host: '10.0.0.1', port: 22, username: 'root' });
+  sidebarMod.renderHosts();
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-empty').length, 1);
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-card').length, 0);
+
+  // 4. 关闭最后一个标签 → #welcome 恢复可见，自动触发发射台重绘，显示新主机卡片
+  state.layout = null;
+  sessionMod.updateWelcome();
+  assert.equal(welcome.classList.contains('hidden'), false);
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-empty').length, 0);
+  const cards = dom.document.querySelectorAll('#welcome-recent .launch-card');
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].textContent, /prod-1/);
+  assert.equal(dom.document.querySelector('#welcome-host-count').textContent, '共 1 台');
+
+  // 5. 平铺模式下同样适用：隐藏期间再加一台主机，退出平铺关闭全部标签后立即同步 2 张卡
+  state.workspace.mode = 'tiled';
+  state.tabs.set('tab-1', { id: 'tab-1' });
+  sessionMod.updateWelcome();
+  assert.equal(welcome.classList.contains('hidden'), true);
+  state.hosts.push({ id: 'h2', name: 'prod-2', host: '10.0.0.2', port: 22, username: 'root' });
+  sidebarMod.renderHosts();
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-card').length, 1);
+  state.tabs.clear();
+  sessionMod.updateWelcome();
+  assert.equal(welcome.classList.contains('hidden'), false);
+  assert.equal(dom.document.querySelectorAll('#welcome-recent .launch-card').length, 2);
+  assert.equal(dom.document.querySelector('#welcome-host-count').textContent, '共 2 台');
 });

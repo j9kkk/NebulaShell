@@ -423,9 +423,12 @@ async fn diagnostics_snapshot_returns_complete_fields_and_leaks_zero_secrets() {
         "dup"
     )
     .is_err());
-    let batch_reg =
-        RequestRegistration::new(state.batch_aborts.clone(), "batch-secret-1".into(), "dup")
-            .unwrap();
+    let batch_reg = crate::state::CancelRegistration::new(
+        state.batch_aborts.clone(),
+        "batch-secret-1".into(),
+        "dup",
+    )
+    .unwrap();
     let transfer_reg =
         RequestRegistration::new(state.transfer_aborts.clone(), "xfer-secret-1".into(), "dup")
             .unwrap();
@@ -1196,7 +1199,7 @@ async fn forwards_ipc_preserves_explicit_nulls_legacy_autostart_and_mixed_state_
             kind: 'L',
             bind_host: "127.0.0.1".to_string(),
             bound_port: 18080,
-            task,
+            task: Some(task),
             remote_forward: None,
         },
     );
@@ -1270,11 +1273,10 @@ async fn batch_output_budget_enforces_16_mib_hard_cap_for_invalid_utf8_and_20k_h
         targets_16.clone(),
         4,
         "req-invalid-utf8".into(),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(crate::state::CancelToken::new()),
         limit_16,
         |_| {},
-        |target, _cancelled, _notify, output_limit| async move {
+        |target, _cancelled, output_limit| async move {
             let mut bounded = crate::ssh::BoundedOutput::new(output_limit);
             bounded.push(&vec![0xFFu8; output_limit]);
             let (text, truncated, original_bytes) = bounded.finish();
@@ -1318,11 +1320,10 @@ async fn batch_output_budget_enforces_16_mib_hard_cap_for_invalid_utf8_and_20k_h
         targets_16,
         4,
         "req-invalid-raw".into(),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(crate::state::CancelToken::new()),
         limit_16,
         |_| {},
-        |target, _cancelled, _notify, output_limit| async move {
+        |target, _cancelled, output_limit| async move {
             let expanded = "\u{FFFD}".repeat(output_limit); // 3 MiB decoded
             json!({
                 "requestId": "req-invalid-raw",
@@ -1374,13 +1375,12 @@ async fn batch_output_budget_enforces_16_mib_hard_cap_for_invalid_utf8_and_20k_h
         targets_20k,
         10,
         "req-20k".into(),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(crate::state::CancelToken::new()),
         limit_20k,
         move |_| {
             progress_sink.fetch_add(1, Ordering::Relaxed);
         },
-        |target, _cancelled, _notify, output_limit| async move {
+        |target, _cancelled, output_limit| async move {
             let mut bounded = crate::ssh::BoundedOutput::new(output_limit);
             bounded.push(&[b'X'; 2048]);
             let (text, truncated, original_bytes) = bounded.finish();
@@ -1495,13 +1495,12 @@ async fn batch_pool_uses_fixed_concurrency_preserves_order_and_emits_summary_onl
         targets,
         4,
         "req-pool".into(),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(crate::state::CancelToken::new()),
         limit,
         move |summary| {
             progress_sink.lock().unwrap().push(summary);
         },
-        move |target, _cancelled, _notify, output_limit| {
+        move |target, _cancelled, output_limit| {
             let active = active_w.clone();
             let peak = peak_w.clone();
             async move {
@@ -1576,8 +1575,7 @@ async fn batch_pool_cancellation_is_prompt_and_skips_unstarted_targets() {
     }
 
     let targets = snapshot_batch_targets(&state.store, &host_ids);
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(crate::state::CancelToken::new());
     let started_count = Arc::new(AtomicUsize::new(0));
     let all_workers_busy = Arc::new(tokio::sync::Notify::new());
     let summaries = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -1592,21 +1590,18 @@ async fn batch_pool_cancellation_is_prompt_and_skips_unstarted_targets() {
         3,
         "req-cancel".into(),
         cancelled.clone(),
-        cancel_notify.clone(),
         limit,
         move |summary| {
             summaries_sink.lock().unwrap().push(summary);
         },
-        move |target, cancelled, notify, output_limit| {
+        move |target, cancelled, output_limit| {
             let started = started_w.clone();
             let busy = busy_w.clone();
             async move {
                 if started.fetch_add(1, Ordering::AcqRel) + 1 >= 3 {
                     busy.notify_waiters();
                 }
-                while !cancelled.load(Ordering::Acquire) {
-                    notify.notified().await;
-                }
+                cancelled.cancelled().await;
                 json!({
                     "requestId": "req-cancel",
                     "hostId": target.host_id,
@@ -1634,8 +1629,7 @@ async fn batch_pool_cancellation_is_prompt_and_skips_unstarted_targets() {
     .expect("3 个 worker 应迅速启动");
 
     let cancel_started = std::time::Instant::now();
-    cancelled.store(true, Ordering::Release);
-    cancel_notify.notify_waiters();
+    cancelled.cancel();
     let results = tokio::time::timeout(std::time::Duration::from_secs(2), pool_task)
         .await
         .expect("取消后必须迅速收敛")

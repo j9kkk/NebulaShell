@@ -121,26 +121,10 @@ where
     F: FnOnce(Option<Arc<AtomicBool>>, Option<crate::sftp::PublishGate>) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
-    let reg = register_transfer_abort_id(state, task_id)?;
-    let cancel = reg.as_ref().map(|r| r.flag.clone());
-    let gate = reg.as_ref().zip(task_id).map(|(r, id)| {
-        let registry = state.transfer_aborts.clone();
-        let id = id.to_string();
-        let flag = r.flag.clone();
-        Arc::new(move || -> bool {
-            let mut aborts = registry.lock().unwrap();
-            if flag.load(Ordering::Acquire) {
-                return false;
-            }
-            if aborts.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &flag)) {
-                aborts.remove(&id);
-            }
-            true
-        }) as crate::sftp::PublishGate
-    });
-    let res = f(cancel, gate).await;
-    drop(reg);
-    res
+    with_transfer_abort_and_pause_gate(state, task_id, |cancel, publish_gate, _pause_gate| {
+        f(cancel, publish_gate)
+    })
+    .await
 }
 
 /// 同 [`with_transfer_abort_gate`]，额外提供与 `sftp:cancel` 共享同一 `transfer_aborts` 锁的
@@ -165,7 +149,7 @@ where
         let id = id.to_string();
         let flag = r.flag.clone();
         Arc::new(move || -> bool {
-            let mut aborts = registry.lock().unwrap();
+            let mut aborts = registry.lock().unwrap_or_else(|e| e.into_inner());
             if flag.load(Ordering::Acquire) {
                 return false;
             }
@@ -179,30 +163,32 @@ where
         let registry = state.transfer_aborts.clone();
         let id = id.to_string();
         let flag = r.flag.clone();
-        Arc::new(move |want_pause: bool| -> crate::sftp::TerminalGateOutcome {
-            let mut aborts = registry.lock().unwrap();
-            let intent = crate::sftp::stop_intent_of(Some(&id));
-            let cancelled_flag = flag.load(Ordering::Acquire);
-            let outcome = if want_pause {
-                if intent == Some(crate::sftp::StopIntent::Pause) {
+        Arc::new(
+            move |want_pause: bool| -> crate::sftp::TerminalGateOutcome {
+                let mut aborts = registry.lock().unwrap_or_else(|e| e.into_inner());
+                let intent = crate::sftp::stop_intent_of(Some(&id));
+                let cancelled_flag = flag.load(Ordering::Acquire);
+                let outcome = if want_pause {
+                    if intent == Some(crate::sftp::StopIntent::Pause) {
+                        crate::sftp::TerminalGateOutcome::PauseRequested
+                    } else {
+                        crate::sftp::TerminalGateOutcome::Cancelled
+                    }
+                } else if !cancelled_flag {
+                    crate::sftp::TerminalGateOutcome::Allow
+                } else if intent == Some(crate::sftp::StopIntent::Pause) {
                     crate::sftp::TerminalGateOutcome::PauseRequested
                 } else {
                     crate::sftp::TerminalGateOutcome::Cancelled
+                };
+                if outcome != crate::sftp::TerminalGateOutcome::Cancelled
+                    && aborts.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &flag))
+                {
+                    aborts.remove(&id);
                 }
-            } else if !cancelled_flag {
-                crate::sftp::TerminalGateOutcome::Allow
-            } else if intent == Some(crate::sftp::StopIntent::Pause) {
-                crate::sftp::TerminalGateOutcome::PauseRequested
-            } else {
-                crate::sftp::TerminalGateOutcome::Cancelled
-            };
-            if outcome != crate::sftp::TerminalGateOutcome::Cancelled
-                && aborts.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &flag))
-            {
-                aborts.remove(&id);
-            }
-            outcome
-        }) as crate::sftp::PauseGate
+                outcome
+            },
+        ) as crate::sftp::PauseGate
     });
     let res = f(cancel, publish_gate, pause_gate).await;
     drop(reg);

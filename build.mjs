@@ -11,30 +11,50 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.');
 
 /// 构造真实前端应用 esbuild 打包配置（供 build.mjs 与 scripts/check-arch-guards.mjs 共用）。
-/// 当 includeE2EProbes=false（即 NEBULA_INCLUDE_E2E_PROBES=0 发布构建）时开启 minifySyntax，
-/// 彻底消除 `if (false)` / `false && ...` 死分支，确保 E2E 与终端探针标识零残留。
+/// 使用 ESM 代码分割（`format: 'esm', splitting: true`），将远程编辑器 14 种 CodeMirror 语言包拆分为按需 chunk；
+/// 当 includeE2EProbes=false（即 NEBULA_INCLUDE_E2E_PROBES=0 发布构建）时开启完整压缩（minify），
+/// 彻底消除 `if (false)` / `false && ...` 死分支并确保主入口与所有分包中 E2E 与终端探针标识零残留。
 export function createAppEsbuildConfig({
   rootDir = root,
   includeE2EProbes = true,
-  outfile = path.join(rootDir, 'dist', 'app.js'),
+  outfile = null,
+  outdir = outfile ? path.dirname(outfile) : path.join(rootDir, 'dist'),
   write = true,
   metafile = false,
   logLevel = 'warning',
 } = {}) {
-  return {
-    entryPoints: [path.join(rootDir, 'src/app.js')],
+  const outExt = outfile ? path.extname(outfile) : '';
+  const common = {
     bundle: true,
     write,
     metafile,
-    format: 'iife',
+    format: 'esm',
     target: 'chrome120',
     absWorkingDir: rootDir,
-    minifySyntax: !includeE2EProbes,
+    minify: !includeE2EProbes,
     define: {
       'globalThis.__NB_BUILD_E2E_PROBES__': JSON.stringify(includeE2EProbes),
     },
-    outfile,
     logLevel,
+  };
+  // esbuild 不允许 `outExtension: { '.js': '' }` 与 `splitting: true` 组合；
+  // 当调用方显式传入无扩展名 `outfile` 时退回单文件 ESM 输出以精确保留目标路径。
+  if (outfile && !outExt) {
+    return {
+      ...common,
+      entryPoints: [path.join(rootDir, 'src/app.js')],
+      outfile,
+    };
+  }
+  const entryName = outfile ? (path.basename(outfile, outExt) || 'app') : 'app';
+  return {
+    ...common,
+    entryPoints: { [entryName]: path.join(rootDir, 'src/app.js') },
+    splitting: true,
+    outdir,
+    entryNames: '[name]',
+    chunkNames: 'chunk-[name]-[hash]',
+    ...(outExt && outExt !== '.js' ? { outExtension: { '.js': outExt } } : {}),
   };
 }
 
@@ -58,7 +78,7 @@ async function runWebBuild() {
   await build(createAppEsbuildConfig({
     rootDir: root,
     includeE2EProbes,
-    outfile: path.join(dist, 'app.js'),
+    outdir: dist,
     write: true,
     metafile: false,
     logLevel: 'warning',

@@ -605,11 +605,54 @@ impl SessionCtx {
     }
 }
 
+pub(super) const PRE_CANCEL_TTL: Duration = Duration::from_secs(60);
+pub(crate) const MAX_PRE_CANCEL: usize = 256;
+
+/// 握手期注册表条目：活跃握手取消句柄，或 `vnc:disconnect` 抢跑于 `vnc:connect` 之前的短 TTL 预取消墓碑。
+pub(super) enum PendingConnect {
+    Active(watch::Sender<bool>),
+    PreCancelled(Instant),
+}
+
+/// 仅淘汰已过期的预取消墓碑，绝不在查询阶段误驱逐仍在 TTL 内的有效取消记录。
+pub(super) fn prune_expired_pre_cancelled(
+    pending: &mut HashMap<String, PendingConnect>,
+    now: Instant,
+) {
+    pending.retain(|_, slot| match slot {
+        PendingConnect::Active(_) => true,
+        PendingConnect::PreCancelled(at) => now.saturating_duration_since(*at) < PRE_CANCEL_TTL,
+    });
+}
+
+/// 仅在准备写入新预取消墓碑且已达容量上限时，淘汰最旧的一条墓碑以保持表有界。
+pub(super) fn evict_oldest_pre_cancelled_if_full(pending: &mut HashMap<String, PendingConnect>) {
+    let pre_count = pending
+        .values()
+        .filter(|slot| matches!(slot, PendingConnect::PreCancelled(_)))
+        .count();
+    if pre_count >= MAX_PRE_CANCEL {
+        if let Some(oldest_key) = pending
+            .iter()
+            .filter_map(|(k, slot)| match slot {
+                PendingConnect::PreCancelled(at) => Some((k.clone(), *at)),
+                PendingConnect::Active(_) => None,
+            })
+            .min_by_key(|(_, at)| *at)
+            .map(|(k, _)| k)
+        {
+            pending.remove(&oldest_key);
+        }
+    }
+}
+
 /// VNC 会话服务：连接串通 SSH 隧道 / 直连、注册会话、帧泵循环与输入分发。
 pub struct VncService {
     store: Arc<Store>,
     ssh: Arc<SshService>,
     sessions: AsyncMutex<HashMap<String, VncSession>>,
+    /// 握手与隧道建立期间的取消表（同步短锁，供 RAII Drop 守卫在建连 future 被取消/丢弃时同步回收）。
+    pending: StdMutex<HashMap<String, PendingConnect>>,
     active: AtomicUsize,
     /// 同主机 SSH 隧道（`vncSshTunnel=true` 且无跳板机）连接的 SSH 端口。
     /// 生产恒为 22；单测注入 mock sshd 端口验证真实加密转发链路。
@@ -622,6 +665,7 @@ impl VncService {
             store,
             ssh,
             sessions: AsyncMutex::new(HashMap::new()),
+            pending: StdMutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
             ssh_tunnel_port: AtomicU16::new(SshService::SAME_HOST_SSH_PORT),
         })
@@ -729,17 +773,47 @@ impl VncService {
 
     pub async fn disconnect(&self, session_id: &str) -> Result<(), String> {
         let sessions = self.sessions.lock().await;
-        let Some(session) = sessions.get(session_id) else {
-            return Err(format!("VNC 会话不存在: {session_id}"));
+        let has_session = sessions.contains_key(session_id);
+        let cancelled_pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = match pending.remove(session_id) {
+                Some(PendingConnect::Active(tx)) => {
+                    let _ = tx.send(true);
+                    true
+                }
+                Some(PendingConnect::PreCancelled(_)) => false,
+                None => false,
+            };
+            if !hit && !has_session {
+                let now = Instant::now();
+                prune_expired_pre_cancelled(&mut pending, now);
+                evict_oldest_pre_cancelled_if_full(&mut pending);
+                pending.insert(session_id.to_string(), PendingConnect::PreCancelled(now));
+            }
+            hit
         };
-        // 同步置位断开信号 + 置位队列断开标志，确保满载队列与阻塞发送下均能即时断开。
-        let _ = session.disconnect_tx.send(true);
-        session.queue.request_disconnect();
-        Ok(())
+        if let Some(session) = sessions.get(session_id) {
+            // 同步置位断开信号 + 置位队列断开标志，确保满载队列与阻塞发送下均能即时断开。
+            let _ = session.disconnect_tx.send(true);
+            session.queue.request_disconnect();
+            return Ok(());
+        }
+        if cancelled_pending {
+            return Ok(());
+        }
+        Err(format!("VNC 会话不存在: {session_id}"))
     }
 
     pub async fn disconnect_all(&self) {
         let sessions = self.sessions.lock().await;
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, slot) in pending.drain() {
+                if let PendingConnect::Active(tx) = slot {
+                    let _ = tx.send(true);
+                }
+            }
+        }
         for session in sessions.values() {
             let _ = session.disconnect_tx.send(true);
             session.queue.request_disconnect();

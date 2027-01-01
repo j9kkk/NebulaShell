@@ -4,11 +4,11 @@ import { api, parseFpError, state, stripFpMark, toast } from '../core.js';
 import { disposeDesktopResize } from '../desktop-resize.js';
 import {
   canInflateFrames, disposeFramePipeline, makeFrameChannel, requestFrameResync,
-  resetFramePipeline, startNetStat, stopNetStat,
+  resetFramePipeline, routeDesktopEventPane, startNetStat, stopNetStat,
 } from '../desktop-pipeline.js';
 import {
   activeRdpPane, overlayHost, refreshRdpBar, remoteSizeFor, renderRdpOverlay,
-  scheduleRemoteResize,
+  scheduleRemoteResize, updateRdpStatusbar,
 } from './pane.js';
 
 let rdpSessionSeq = 0;
@@ -234,32 +234,7 @@ let eventsBound = false;
 export function bindRdpEvents() {
   if (eventsBound || typeof window === 'undefined' || !window.nebula?.on) return;
   eventsBound = true;
-  const route = (sessionId) => {
-    if (sessionId) {
-      for (const tab of state.tabs.values()) {
-        for (const pane of tab.panes.values()) {
-          if (
-            pane.kind === 'rdp'
-            && !pane.disposed
-            && (pane.sessionId === sessionId || pane.pendingSessionId === sessionId)
-          ) {
-            return pane;
-          }
-        }
-      }
-    }
-    // 兼容未预填 pendingSessionId 的孤立单连接场景；若已有明确 pendingSessionId 则绝不误路由旧代事件。
-    let pending = null;
-    for (const tab of state.tabs.values()) {
-      for (const pane of tab.panes.values()) {
-        if (pane.kind === 'rdp' && !pane.disposed && !pane.sessionId && !pane.pendingSessionId && pane.connecting) {
-          if (pending) return null; // 多个在连的窗格无法判定归属,不猜
-          pending = pane;
-        }
-      }
-    }
-    return pending;
-  };
+  const route = (sessionId) => routeDesktopEventPane(state.tabs, 'rdp', sessionId);
   window.nebula.on('rdp:state', (payload) => {
     const next = payload?.state;
     if (next === 'cert-warning') {
@@ -326,4 +301,5 @@ export function setRdpReadOnly(pane, value) {
     pane.pressedButtons?.clear?.();
     if (pane.sessionId) api('rdp:input', { sessionId: pane.sessionId, input: { kind: 'release_all' } }).catch(() => {});
   }
+  if (pane.el?.classList?.contains('focused')) updateRdpStatusbar(pane);
 }

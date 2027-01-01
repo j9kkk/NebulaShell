@@ -67,15 +67,30 @@ async fn graceful_close(session: &Session) {
     }
 }
 
-/// 退役一代会话(同 SID 替换):缓存与协商登记按代次回收 + 有界断开。
-///
-/// 调用点必须**先**同步强关旧代传输(见 connect::connect_pending),这里负责
-/// 剩下的收尾 —— 它跑在独立任务里,调用方被取消也不会漏。
+/// 退役一代会话(同 SID 替换 / 断开 / 回收 / 页面换代共用收尾)：
+/// 按需停本代探活、清主机缓存、有界关闭传输并按 epoch 回收 SFTP 缓存。
 impl SshService {
-    pub(super) async fn retire_session(&self, session_id: String, session: Arc<Session>) {
+    pub(super) async fn finalize_session_teardown(
+        &self,
+        session_id: &str,
+        session: Arc<Session>,
+        clear_hostinfo_cache: bool,
+        stop_probe: bool,
+    ) {
         let epoch = session.epoch;
+        if stop_probe {
+            self.stop_latency_probe_for(session_id, epoch);
+        }
+        if clear_hostinfo_cache {
+            crate::ai_tools::hostinfo::clear_session_cache(session_id);
+        }
         shut_down_session(session).await;
-        self.forget_sftp_for(&session_id, epoch).await;
+        self.forget_sftp_for(session_id, epoch).await;
+    }
+
+    pub(super) async fn retire_session(&self, session_id: String, session: Arc<Session>) {
+        self.finalize_session_teardown(&session_id, session, false, false)
+            .await;
     }
 }
 
@@ -97,13 +112,9 @@ pub(super) async fn reclaim_session(
         return false;
     };
     removed.mark_dead();
-    crate::ai_tools::hostinfo::clear_session_cache(session_id);
-    // 只回收这一代的探活:`.await` 期间同 sessionId 可能已经重连出新一代并挂上
-    // 自己的循环,按 epoch 匹配才不会误杀新代际、也不留下死会话的句柄。
-    service.stop_latency_probe_for(session_id, removed.epoch);
-    let epoch = removed.epoch;
-    shut_down_session(removed).await;
-    service.forget_sftp_for(session_id, epoch).await;
+    service
+        .finalize_session_teardown(session_id, removed, true, true)
+        .await;
     true
 }
 
@@ -675,10 +686,9 @@ impl Drop for PendingGuard {
                 drop(sessions);
                 drop(pending);
                 if let Some(session) = removed {
-                    crate::ai_tools::hostinfo::clear_session_cache(&sid);
-                    let epoch = session.epoch;
-                    shut_down_session(session).await;
-                    service.forget_sftp_for(&sid, epoch).await;
+                    service
+                        .finalize_session_teardown(&sid, session, true, false)
+                        .await;
                 }
             });
         }
@@ -841,9 +851,8 @@ impl SshService {
         crate::ai_tools::hostinfo::clear_session_cache(session_id);
         if let Some(s) = removed {
             drop(sessions);
-            let epoch = s.epoch;
-            shut_down_session(s).await;
-            self.forget_sftp_for(session_id, epoch).await;
+            self.finalize_session_teardown(session_id, s, false, false)
+                .await;
         }
     }
 

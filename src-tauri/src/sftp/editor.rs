@@ -267,6 +267,70 @@ async fn create_exclusive_temp_file(
     Err(TempOpenError::Failure("无法分配唯一的远端临时文件".into()))
 }
 
+/// 写入临时文件并关闭远端句柄（供 `temp_replace` 与 `save_as_new_file` 共用）。
+/// 返回 `Err((stage, message, uncertain))`：`uncertain == true` 表示通道死亡/超时，不得盲删或回退。
+async fn write_and_close_temp(
+    mut tmp: russh_sftp::client::fs::File,
+    bytes: &[u8],
+) -> Result<(), (&'static str, String, bool)> {
+    let write_res = match tmp.write_all(bytes).await {
+        Ok(()) => tmp.flush().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = write_res {
+        let msg = e.to_string();
+        let uncertain = super::is_channel_dead_error(&msg);
+        if !uncertain {
+            // 先关闭远端句柄再清理临时文件(Windows SFTP 服务端打开中的句柄可能阻止删除)
+            let _ = tmp.shutdown().await;
+        }
+        drop(tmp);
+        return Err(("write", msg, uncertain));
+    }
+    if let Err(e) = tmp.shutdown().await {
+        let msg = e.to_string();
+        drop(tmp);
+        let uncertain = super::is_channel_dead_error(&msg);
+        return Err(("close", msg, uncertain));
+    }
+    Ok(())
+}
+
+/// 将 `set_metadata` 错误统一归类为 `TempReplaceError`（区分 `Uncertain` / `AtomicUnsupported` / `WriteFailure`）。
+fn classify_chmod_error(
+    err: russh_sftp::client::error::Error,
+    tmp_path: String,
+) -> TempReplaceError {
+    use russh_sftp::client::error::Error as SftpErr;
+    use russh_sftp::protocol::StatusCode;
+    if is_sftp_error_uncertain(&err) {
+        TempReplaceError::Uncertain {
+            stage: "chmod",
+            message: err.to_string(),
+            created_tmp: Some(tmp_path),
+        }
+    } else if matches!(
+        err,
+        SftpErr::Status(ref s)
+            if matches!(
+                s.status_code,
+                StatusCode::OpUnsupported | StatusCode::PermissionDenied
+            )
+    ) {
+        TempReplaceError::AtomicUnsupported {
+            stage: "chmod",
+            message: err.to_string(),
+            created_tmp: Some(tmp_path),
+        }
+    } else {
+        TempReplaceError::WriteFailure {
+            stage: "chmod",
+            message: err.to_string(),
+            created_tmp: Some(tmp_path),
+        }
+    }
+}
+
 /// 写入临时文件后原子替换。按阶段精确区分写入失败、能力不支持与结果未知，
 /// 并精确携带本次是否成功创建临时文件，确保调用方只清理本次私有临时文件。
 async fn temp_replace(
@@ -311,71 +375,25 @@ async fn temp_replace(
     {
         if is_sftp_error_uncertain(&e) {
             drop(tmp);
-            return Err(TempReplaceError::Uncertain {
-                stage: "chmod",
-                message: e.to_string(),
-                created_tmp: Some(tmp_path),
-            });
+        } else {
+            let _ = tmp.shutdown().await;
         }
-        let _ = tmp.shutdown().await;
-        if matches!(
-            e,
-            SftpErr::Status(ref s)
-                if matches!(
-                    s.status_code,
-                    StatusCode::OpUnsupported | StatusCode::PermissionDenied
-                )
-        ) {
-            return Err(TempReplaceError::AtomicUnsupported {
-                stage: "chmod",
-                message: e.to_string(),
-                created_tmp: Some(tmp_path),
-            });
-        }
-        return Err(TempReplaceError::WriteFailure {
-            stage: "chmod",
-            message: e.to_string(),
-            created_tmp: Some(tmp_path),
-        });
+        return Err(classify_chmod_error(e, tmp_path));
     }
 
-    let write_res = match tmp.write_all(bytes).await {
-        Ok(()) => tmp.flush().await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = write_res {
-        let msg = e.to_string();
-        if super::is_channel_dead_error(&msg) {
-            drop(tmp);
-            return Err(TempReplaceError::Uncertain {
-                stage: "write",
-                message: msg,
+    if let Err((stage, message, uncertain)) = write_and_close_temp(tmp, bytes).await {
+        return Err(if uncertain {
+            TempReplaceError::Uncertain {
+                stage,
+                message,
                 created_tmp: Some(tmp_path),
-            });
-        }
-        // 先关闭远端句柄再清理临时文件(Windows SFTP 服务端打开中的句柄可能阻止删除)
-        let _ = tmp.shutdown().await;
-        drop(tmp);
-        return Err(TempReplaceError::WriteFailure {
-            stage: "write",
-            message: msg,
-            created_tmp: Some(tmp_path),
-        });
-    }
-    if let Err(e) = tmp.shutdown().await {
-        let msg = e.to_string();
-        drop(tmp);
-        if super::is_channel_dead_error(&msg) {
-            return Err(TempReplaceError::Uncertain {
-                stage: "close",
-                message: msg,
+            }
+        } else {
+            TempReplaceError::WriteFailure {
+                stage,
+                message,
                 created_tmp: Some(tmp_path),
-            });
-        }
-        return Err(TempReplaceError::WriteFailure {
-            stage: "close",
-            message: msg,
-            created_tmp: Some(tmp_path),
+            }
         });
     }
 
@@ -386,32 +404,7 @@ async fn temp_replace(
             .set_metadata(&tmp_path, attrs_with_permissions(target_mode))
             .await
         {
-            if is_sftp_error_uncertain(&e) {
-                return Err(TempReplaceError::Uncertain {
-                    stage: "chmod",
-                    message: e.to_string(),
-                    created_tmp: Some(tmp_path),
-                });
-            }
-            if matches!(
-                e,
-                SftpErr::Status(ref s)
-                    if matches!(
-                        s.status_code,
-                        StatusCode::OpUnsupported | StatusCode::PermissionDenied
-                    )
-            ) {
-                return Err(TempReplaceError::AtomicUnsupported {
-                    stage: "chmod",
-                    message: e.to_string(),
-                    created_tmp: Some(tmp_path),
-                });
-            }
-            return Err(TempReplaceError::WriteFailure {
-                stage: "chmod",
-                message: e.to_string(),
-                created_tmp: Some(tmp_path),
-            });
+            return Err(classify_chmod_error(e, tmp_path));
         }
     }
 
@@ -536,29 +529,11 @@ async fn save_as_new_file(
         }
     };
 
-    let write_res = match tmp.write_all(bytes).await {
-        Ok(()) => tmp.flush().await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = write_res {
-        let msg = e.to_string();
-        if super::is_channel_dead_error(&msg) {
-            drop(tmp);
-            return Err(format!("另存失败(write): {msg}"));
-        }
-        let _ = tmp.shutdown().await;
-        drop(tmp);
-        let _ = sftp.remove_file(&tmp_path).await;
-        return Err(format!("另存失败(write): {msg}"));
-    }
-
-    if let Err(e) = tmp.shutdown().await {
-        let msg = e.to_string();
-        drop(tmp);
-        if !super::is_channel_dead_error(&msg) {
+    if let Err((stage, msg, uncertain)) = write_and_close_temp(tmp, bytes).await {
+        if !uncertain {
             let _ = sftp.remove_file(&tmp_path).await;
         }
-        return Err(format!("另存失败(close): {msg}"));
+        return Err(format!("另存失败({stage}): {msg}"));
     }
 
     if setstat_supported && target_mode != TEMP_FILE_RESTRICTED_MODE {

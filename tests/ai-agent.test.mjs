@@ -803,3 +803,48 @@ test('edit_file：用户跳过则不写入，也不会自动重试', async () =>
   const msg = h.thread.history.find((m) => m.role === 'tool');
   assert.match(String(msg.content), /拒绝写入/);
 });
+
+test('工具轮次软上限：默认防无限循环并在用户确认后可续跑', async () => {
+  const infinite = () => ({ toolCalls: [call('c' + Math.random(), 'host_info', {})] });
+  let maxNotified = 0;
+  const h1 = harness({
+    rounds: [infinite, infinite, infinite, infinite],
+    maxRounds: 2,
+    adapter: { onMaxRoundsReached: () => { maxNotified += 1; } },
+  });
+  const r1 = await runAgentTurn(h1.ctx);
+  assert.equal(r1.status, 'max_rounds', '超过 maxRounds 且未确认继续时应自动暂停');
+  assert.equal(h1.execs.length, 2, '只应执行 2 轮工具调用');
+  assert.equal(maxNotified, 1);
+  assertPaired(h1.thread.history);
+
+  // 用户在软上限确认继续后可完成剩余轮次
+  let confirmCalls = 0;
+  const h2 = harness({
+    rounds: [infinite, infinite, infinite, { content: '完成' }],
+    maxRounds: 2,
+    adapter: { confirmContinueRounds: async () => { confirmCalls += 1; return true; } },
+  });
+  const r2 = await runAgentTurn(h2.ctx);
+  assert.equal(r2.status, 'done');
+  assert.equal(confirmCalls, 1);
+  assert.equal(h2.execs.length, 3);
+  assertPaired(h2.thread.history);
+
+  // 确认弹窗挂起期间点击停止（AbortController.abort），回合必须立即中止而非卡死
+  const ctrl = new AbortController();
+  const h3 = harness({
+    rounds: [infinite, infinite, infinite],
+    maxRounds: 1,
+    signal: ctrl.signal,
+    adapter: {
+      confirmContinueRounds: () => new Promise(() => {
+        setTimeout(() => ctrl.abort(), 5);
+      }),
+    },
+  });
+  const r3 = await runAgentTurn(h3.ctx);
+  assert.equal(r3.status, 'aborted', '等待继续确认期间中止必须立刻结束回合');
+  assert.equal(h3.execs.length, 1);
+  assertPaired(h3.thread.history);
+});

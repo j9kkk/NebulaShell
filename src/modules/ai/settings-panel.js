@@ -1,5 +1,5 @@
 import { detectSecretsViaIpc, showAiSecretWarn } from './compact-guard.js';
-import { AI_TIMEOUT_DEFAULT_SEC, AI_TIMEOUT_MAX_SEC, AI_TIMEOUT_MIN_SEC, aiDraftState, aiEndpointIdentity, aiTimeoutSec, draftEndpoint, onAiApiKeyInput, onAiEndpointChange, readAiDraft, resetModelFetchButton, savedAi, savedModels } from './config.js';
+import { AI_TIMEOUT_DEFAULT_SEC, AI_TIMEOUT_MAX_SEC, AI_TIMEOUT_MIN_SEC, aiDraftState, aiEndpointIdentity, aiTimeoutSec, draftEndpoint, invalidateAiApiKeyReveal, onAiApiKeyInput, onAiEndpointChange, readAiDraft, resetModelFetchButton, savedAi, savedModels } from './config.js';
 import { aiSend } from './send.js';
 import { aiBridge } from './bridge.js';
 import { $, api, closeModal, openModal, state, toast } from '../core.js';
@@ -76,6 +76,7 @@ export function closeAiSettings() {
   aiDraftState.draft = null;
   aiDraftState.fetchSeq++;
   resetModelFetchButton();
+  invalidateAiApiKeyReveal();
   state.aiModels = savedModels();
   $('#ai-apikey').value = '';
   setAiPasteNote('');
@@ -147,6 +148,7 @@ export function openAiSettings() {
   aiDraftState.draft = null;
   aiDraftState.fetchSeq++;
   resetModelFetchButton();
+  invalidateAiApiKeyReveal();
   state.aiModels = [];
   $('#ai-apikey').value = '';
   const inline = $('#ai-model-inline');

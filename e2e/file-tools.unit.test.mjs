@@ -1062,4 +1062,155 @@ test('removeEntry: recursive directory delete error reports failure toast and ne
   await h.module.removeEntry(null, pane);
   assert.equal(h.toasts.some(([, kind]) => kind === 'success'), false, '部分失败不得报纯成功');
   assert.ok(h.toasts.some(([msg, kind]) => kind === 'error' && msg.includes('已删除 1 项') && msg.includes('删除失败(1)') && msg.includes('locked-dir')));
+
+  // F-005 回归：removeEntry 直接接收多选数组（右键菜单 group）时必须删除全部选中项
+  const removedPaths = [];
+  const h2 = await harness('sftp', { invoke: async (channel, payload) => {
+    if (channel === 'sftp:list') return { path: '/d', entries: [] };
+    if (channel === 'sftp:statMeta') return { entries: [] };
+    if (channel === 'sftp:remove') { removedPaths.push(payload.path); return { ok: true }; }
+    return [];
+  } });
+  h2.connect('a', '/d');
+  const f1 = { name: 'a.txt', dir: false, size: 1, mtime: 1, mode: 0o100644, perms: '-rw-r--r--' };
+  const f2 = { name: 'b.txt', dir: false, size: 1, mtime: 1, mode: 0o100644, perms: '-rw-r--r--' };
+  const pane2 = h2.mkPane('a', { cwd: '/d', entries: [f1, f2] });
+  await h2.module.removeEntry([f1, f2], pane2);
+  assert.deepEqual(removedPaths, ['/d/a.txt', '/d/b.txt'], '传入多选数组必须删除全部选中文件而非单条');
+});
+
+test('F-005: parseHostPort 支持 [IPv6]:port、拒绝畸形/小数端口且不截断裸 IPv6', async () => {
+  const h = await harness('tools');
+  assert.deepEqual({ ...h.module.parseHostPort('[::1]:8080', '127.0.0.1') }, { host: '::1', port: 8080, invalidPort: false });
+  assert.deepEqual({ ...h.module.parseHostPort('[2001:db8::1]:22', '') }, { host: '2001:db8::1', port: 22, invalidPort: false });
+  assert.deepEqual({ ...h.module.parseHostPort('127.0.0.1:9000', '127.0.0.1') }, { host: '127.0.0.1', port: 9000, invalidPort: false });
+  assert.deepEqual({ ...h.module.parseHostPort(':8080', '127.0.0.1') }, { host: '127.0.0.1', port: 8080, invalidPort: false });
+  assert.deepEqual({ ...h.module.parseHostPort('127.0.0.1:0', '127.0.0.1') }, { host: '127.0.0.1', port: 0, invalidPort: false });
+  assert.deepEqual({ ...h.module.parseHostPort('::1', '127.0.0.1') }, { host: '::1', port: 0, invalidPort: false });
+  assert.equal(h.module.parseHostPort('127.0.0.1:80.5', '127.0.0.1').invalidPort, true, '小数端口必须标为非法');
+  assert.equal(h.module.parseHostPort('[::1]:abc', '127.0.0.1').invalidPort, true, '非数字端口必须标为非法');
+  assert.equal(h.module.parseHostPort('127.0.0.1:70000', '127.0.0.1').invalidPort, true, '越界端口必须标为非法');
+});
+
+test('F-005 Sol Major: copyEntriesToHost 区分点击选中（先 onClose({selected:true}) 后微任务 run）与 Esc 关闭', async () => {
+  const { loadModule } = await import('../tests/helpers/vm-module-loader.mjs');
+  let promptOpened = 0;
+  let menuOpts = null;
+  let menuItems = null;
+  const session = { sessionId: 's1', status: 'connected', host: { id: 'h1', name: 'srv-a', username: 'root', host: '10.0.0.1', port: 22 } };
+  const ops = await loadModule('src/modules/sftp/ops.js', {
+    stubs: {
+      'src/modules/core.js': {
+        $: () => null,
+        api: async () => ({}),
+        applyAccelTitles: () => {},
+        askConfirm: async () => false,
+        askConflict: async () => ({}),
+        askPrompt: async () => { promptOpened += 1; return null; },
+        bindMenuButton: () => {},
+        closeModal: () => {},
+        copyText: async () => true,
+        openModal: () => {},
+        PLATFORM: 'linux',
+        showCtxMenu: (_x, _y, items, opts) => { menuItems = items; menuOpts = opts; },
+        state: { sessions: new Map([['s1', session]]) },
+        toast: () => {},
+      },
+      'src/shared/format.js': { fmtDateTime: () => '', fmtMtime: () => '', fmtSize: () => '' },
+      'src/shared/host-util.js': { escapeHtml: (s) => String(s) },
+      'src/shared/menu-spec.js': { ctxSections: (x) => x },
+      'src/modules/keymap.js': { accelOf: () => '' },
+      'src/modules/file-transfer.js': {
+        openLocalPath: async () => {},
+        registerDownloadTask: () => ({}),
+        registerTreeDownloadTask: () => ({}),
+        registerUploadTask: () => ({}),
+        revealLocalPath: async () => {},
+        submitCopyTask: async () => {},
+        taskProgressFromEvent: () => false,
+      },
+      'src/modules/remote-editor.js': { openRemoteEditor: async () => {} },
+      'src/modules/sftp/state.js': {
+        allFilePanes: () => [], fileActions: {}, filePaneFromEl: () => null, filePanesIn: () => [],
+        fileParent: () => null, findFilePane: () => null, focusedFilePane: () => null, formatModeOctal: () => '',
+        isFilePaneCurrent: () => true, joinPath: (a, b) => `${a}/${b}`,
+        lastCtxPos: { x: 10, y: 10 }, noteCtxPos: () => {}, ownerOf: () => null,
+        paneSession: () => session, paneSnapshot: () => ({ sessionId: 's1', cwd: '/d' }),
+        paneTransferRef: () => ({}), paneTransportSessionOf: () => session, q: () => null,
+        reconnectFilePane: async () => {}, remoteEntryPath: (c, n) => `${c}/${n}`,
+        selectedEntryObjects: () => [], setFilePaneStatus: () => {}, snapshotFileTarget: () => ({}),
+        syncFileActionState: () => {}, tabHasTerminalPane: () => false, uploadQueueFor: () => ({}), validEntryName: () => true,
+      },
+      'src/modules/sftp/list.js': {
+        cancelFileListRender: () => {},
+        clearFileSelection: () => {},
+        focusFileList: () => {},
+        loadFileDir: async () => {},
+        moveFileSelection: () => {},
+        renderFilePane: () => {},
+        scheduleStatMeta: () => {},
+        selectAllEntries: () => {},
+        selectFileEntry: () => {},
+        selectedEntryObjects: () => [],
+        viewDirSize: async () => null,
+      },
+      'src/modules/sftp/bookmarks.js': {
+        bookmarkMenuItems: () => [],
+        isBookmarked: () => false,
+        openBookmarkManager: () => {},
+        toggleBookmark: async () => {},
+      },
+    },
+  });
+  const pane = { cwd: '/d', sessionId: 's1' };
+  const item = { name: 'x.txt', dir: false, size: 1, mtime: 1 };
+
+  // 1. 模拟真实 ctx-menu.js 点击链路：先同步调 onClose({ selected: true })，再微任务执行 it.run()
+  const pSelect = ops.copyEntriesToHost([item], pane);
+  assert.ok(menuOpts?.onClose, 'copyEntriesToHost 必须注册 onClose');
+  menuOpts.onClose({ selected: true });
+  Promise.resolve().then(() => menuItems[0].run());
+  await pSelect;
+  assert.equal(promptOpened, 1, '点击选中项必须继续打开目标目录输入弹窗，不得被 onClose 误判取消');
+
+  // 2. 模拟 Esc / 点击外部取消：onClose({ selected: false }) 立即结算 Promise 且不弹输入框
+  const pDismiss = ops.copyEntriesToHost([item], pane);
+  menuOpts.onClose({ selected: false });
+  await pDismiss;
+  assert.equal(promptOpened, 1, 'Esc 关闭菜单必须立即 resolve(null) 而不挂起也不弹输入框');
+});
+
+test('F-005 Sol Minor: 命令历史在防抖窗口内输入新字符时立即作废在途旧响应（不渲染也不误弹错）', async () => {
+  const pending = [];
+  const h = await harness('tools', {
+    invoke: (channel, payload) => {
+      if (channel === 'history:list') {
+        return new Promise((resolve, reject) => pending.push({ kw: payload.kw, resolve, reject }));
+      }
+      return [];
+    },
+  });
+  h.module.bindHistoryPage();
+  const search = h.$('#hist-search');
+  const list = h.$('#hist-list');
+
+  // 先发起一次立即请求（回车触发）
+  search.value = 'a';
+  await search.fire('keydown', { type: 'keydown', key: 'Enter', target: search });
+  assert.equal(pending.length, 1);
+
+  // 在 'a' 尚未返回前输入 'ab'（进入 120ms 防抖窗口，尚未发出 'ab' 请求）
+  search.value = 'ab';
+  await search.fire('input', { type: 'input', target: search });
+  assert.equal(pending.length, 1, '防抖窗口内尚未发出新请求');
+
+  // 旧请求 'a' 此时返回报错，必须被已递增的 histReqSeq 丢弃
+  pending[0].reject(new Error('stale boom'));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.toasts.length, 0, '防抖窗口内迟到的旧请求失败不得弹错');
+  assert.equal(list.children.length, 0, '旧请求不得渲染列表');
+  // 清理防抖定时器，防止测试句柄悬留
+  search.value = '';
+  await search.fire('input', { type: 'input', target: search });
+  if (pending[1]) pending[1].resolve([]);
 });
