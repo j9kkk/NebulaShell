@@ -62,7 +62,13 @@ test('DOM 桩在大型互引用树上触发 assert.equal 失败时毫秒级返�
   const elapsed = performance.now() - t0;
   assert.ok(caught, '断言必须抛出 AssertionError');
   assert.ok(elapsed < 200, `AssertionError 格式化耗时过长: ${elapsed.toFixed(1)}ms`);
-  assert.ok(caught.message.length < 1000, `AssertionError 消息异常膨胀: ${caught.message.length} chars`);
+  // Node 20 未折叠所有未变标量行时约 ~1100 chars，Node 22+ 折叠后 ~700 chars；
+  // 真正防回归的是 O(1) 体积上限（< 2000）且 diff 不得展开兄弟/子节点。
+  assert.ok(caught.message.length < 2000, `AssertionError 消息异常膨胀: ${caught.message.length} chars`);
+  assert.ok(
+    !caught.message.includes('菜单项 0') && !caught.message.includes('菜单项 39'),
+    'AssertionError diff 不得展开互引用树中的其他 DOM 节点',
+  );
 
   // 2) ai-mock-dom MockElement / MockDocument 互引用树
   const { doc, $ } = createMockDocument();
