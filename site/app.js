@@ -12,23 +12,23 @@
   const RELEASE_LINKS = {
     'mac-arm64': {
       label: '下载 macOS Apple Silicon · 7.2 MB',
-      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_aarch64.dmg',
+      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.13/NebulaShell_0.21.13_aarch64.dmg',
     },
     'mac-x64': {
       label: '下载 macOS Intel · 8.0 MB',
-      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_x64.dmg',
+      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.13/NebulaShell_0.21.13_x64.dmg',
     },
     'win-exe': {
       label: '下载 Windows 64位 · 6.0 MB',
-      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_x64-setup.exe',
+      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.13/NebulaShell_0.21.13_x64-setup.exe',
     },
     'linux-appimage': {
       label: '下载 Linux AppImage · 82.4 MB',
-      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_amd64.AppImage',
+      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.13/NebulaShell_0.21.13_amd64.AppImage',
     },
     'linux-deb': {
       label: '下载 Linux .deb · 8.3 MB',
-      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.12/NebulaShell_0.21.12_amd64.deb',
+      href: 'https://github.com/j9kkk/NebulaShell/releases/download/v0.21.13/NebulaShell_0.21.13_amd64.deb',
     },
   };
 
