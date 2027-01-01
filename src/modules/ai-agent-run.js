@@ -2,7 +2,7 @@
 // 对外导出签名与原 ai-agent-run.js 完全一致；ai.js 通过 setAgentRunBridge 注入回调（0 循环依赖）。
 export { setAgentRunBridge } from './ai-agent-run/bridge.js';
 export {
-  modelToolsCapable, markToolsUnsupported, resetThreadGrants, addTaint, addGrant,
+  modelToolsCapable, markToolsUnsupported, resetThreadGrants, resetScopeGuards, addTaint, addGrant,
   agentAvailable, syncComposerScopeCheck, getScopeMentionHosts, restoreOutChipsToScope,
   removeOutChipsFromComposer, refreshAgentHostBar, resetExpandedFoldersForMenu,
   getTargetMenuData, getTargetMenuQuery, setTargetMenuQuery, redrawTargetMenu,

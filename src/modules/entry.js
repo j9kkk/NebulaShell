@@ -2,7 +2,7 @@
 import { $, api, applyAccelTitles, bindExternalLinks, bindHelpTips, bindModalInteractions, state, toast } from './core.js';
 import { bindOverlayManager } from './overlay-manager.js';
 import { applyTheme, bindPaneToolbars, bindTabStrip, bindSelectionExplain, setWelcomeRenderer, syncTabChrome } from './terminal.js';
-import { refreshHosts, renderWelcomeLaunchpad } from './hosts.js';
+import { bindHostAiAction, refreshHosts, renderWelcomeLaunchpad } from './hosts.js';
 import { bindRdpEvents } from './rdp.js';
 import { bindVncEvents } from './vnc.js';
 import { aiSend, bindAiCodeActions, bindAiScroll, ensureDefaultAiThread, loadAiThreadsFromDisk, refreshAiModels, renderAiMessage, setAiBusy, activeAiThread, updateAiContextIndicator } from './ai.js';
@@ -23,6 +23,7 @@ import { installUiContract } from './ui-contract.js';
 import { bindDomEvents } from './entry/dom-bindings.js';
 import { bindIpcListeners } from './entry/ipc-listeners.js';
 import { installE2EProbes } from './entry/e2e-probes.js';
+import { startAiThreadForHost } from './entry/host-ai-launcher.js';
 
 export { termFromEvent, openTermCtxMenu, bindContextMenu, bindFileDrop } from './entry/context-menus.js';
 export { openAbout } from './entry/about-modal.js';
@@ -80,6 +81,7 @@ export async function boot() {
   bindUpdaterUi();
   setAboutOpener(openAbout);
   setWelcomeRenderer(renderWelcomeLaunchpad);
+  bindHostAiAction(startAiThreadForHost);
   // 发送钮初始图标:HTML 里不放 SVG,统一由 setAiBusy 渲染(否则首帧按钮为空,
   // 要等第一次发送才有图标)
   setAiBusy(false);

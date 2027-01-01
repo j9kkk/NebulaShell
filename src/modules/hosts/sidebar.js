@@ -12,6 +12,12 @@ import { openHostModal } from './modal.js';
 import { refreshHosts, setHostListRenderer } from './refresh.js';
 
 let activeSidebarGroup = '';
+let hostAiAction = null;
+
+/// 单向注入主机行「开启 AI 新会话」动作（由 entry.js 装配，避免 hosts → ai / right-panel 循环依赖）。
+export function bindHostAiAction(fn) {
+  hostAiAction = typeof fn === 'function' ? fn : null;
+}
 
 const ensureHostListGlide = (nav) => bindGlideHighlight(nav, {
   itemSelector: '.host-item',
@@ -455,6 +461,13 @@ function toggleHostFavorite(hostId) {
 function hostRowMenuItems(h) {
   const addr = hostAddressLabel(h);
   const isStar = new Set(uiPrefs().favoriteHostIds).has(h.id);
+  const aiProto = String(h.protocol || 'ssh').toLowerCase();
+  const aiIsRemoteDesktop = aiProto === 'rdp' || aiProto === 'vnc';
+  const aiDenied = h.aiAccess === 'deny';
+  const aiDisabled = aiIsRemoteDesktop || aiDenied;
+  const aiReason = aiIsRemoteDesktop
+    ? '远程桌面主机不支持 AI 命令执行'
+    : (aiDenied ? '该主机已禁止 AI 访问' : undefined);
   const hasSessionNow = () => [...state.sessions.values()].some((s) =>
     s.host && s.host.id === h.id && ['connected', 'connecting'].includes(s.status));
   const cloneThis = async () => {
@@ -502,6 +515,15 @@ function hostRowMenuItems(h) {
         keywords: ['switch', 'existing session', 'qd', 'qiehuan'],
         run: () => connectHost(h.id, null, { reuseExisting: true }),
       }] : []),
+      {
+        label: '开启 AI 新会话',
+        icon: 'sparkles',
+        tooltip: aiReason || '为这台主机新建 AI 对话并自动建立连接',
+        disabled: aiDisabled,
+        reason: aiReason,
+        keywords: ['ai', 'chat', 'new ai', 'assistant', '对话', '新会话', '助手'],
+        run: () => hostAiAction?.(h.id, { triggerEl: typeof document !== 'undefined' ? document.activeElement : null }),
+      },
     ],
     [
       {

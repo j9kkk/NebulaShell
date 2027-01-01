@@ -5,7 +5,7 @@ export { DEFAULT_GROUP, escapeHtml, groupOf, hostAddressLabel } from '../shared/
 export { STAR_NOTE, uiPrefs, sortGroupsByPref, saveUiPrefs, isCloudGroup, filterHosts } from './hosts/prefs.js';
 export { refreshHosts } from './hosts/refresh.js';
 export {
-  regionLabel, bindHostGroupStrip, renderHosts, syncHostIndicator, renderWelcomeLaunchpad,
+  regionLabel, bindHostAiAction, bindHostGroupStrip, renderHosts, syncHostIndicator, renderWelcomeLaunchpad,
 } from './hosts/sidebar.js';
 export { renderRailStatus, isActiveHost } from './hosts/status.js';
 export { MASKED_SECRET, secretMask, syncProtocolCards, toggleProtocolRows,
